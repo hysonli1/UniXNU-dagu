@@ -84,11 +84,12 @@ kernel_args = ["-v", "serial=3"]
 entry_probe_reset_delay = 6
 # Stage 4: reset six seconds after PE_create_console() returns, so one boot answers
 # whether the kernel got past the video console setup.
-# Reset after PE_create_console returns: with the panic-log fix in place this proves
-# the video console setup completed.
-entry_probe_reset_after = "_PE_create_console"
-entry_probe_reset_in = "_arm_init"
+# Reset at vm_mem_bootstrap inside kernel_bootstrap: a reset proves the early printf
+# and scale_setup returned, so the kernel version line reached the console.
+entry_probe_reset_after = "_vm_mem_bootstrap"
+entry_probe_reset_in = "_kernel_bootstrap"
 entry_probe_reset_occurrence = 1
+entry_probe_reset_before = true
 
 [package]
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.

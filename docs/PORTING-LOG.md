@@ -295,3 +295,21 @@ Probe bisect that led here (all points verified in the disassembly):
 
 Image: boot-panicfix.img, sha256 055c9ea7bbc8ba0af21155b36ba2f5bdcdf4721f34149fb8aecf9d848a7bd2bc
 (firmware untouched at 21:52, kernel rebuilt 22:46).
+
+
+## Milestone: arm_init completes; kernel_bootstrap reached (2026-11-14 23:00)
+
+After the device tree panic region fix the boot walks straight through the rest of arm_init:
+
+| Point | Result |
+| --- | --- |
+| PE_create_console | passes (was the hang) |
+| PE_init_platform(TRUE) after call 2 | passes |
+| machine_startup call site | reached (immediate reset from the probe) |
+
+The stop was never in the platform code: PE_create_console runs before PE_init_printf and
+PE_init_platform in arm_init, so every earlier bisect point reported "hung" simply because
+execution never got that far.
+
+Next stage is kernel_bootstrap. Its first action is printf("%s\n", version), which now goes
+through PE_putc set by PE_init_printf, then scale_setup, then vm_mem_bootstrap.
