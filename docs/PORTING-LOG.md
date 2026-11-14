@@ -236,3 +236,28 @@ Lessons recorded for the rest of the bring-up:
    step is enough, it succeeded on the second attempt.
 3. Always compare the artefact timestamps (SILICIUM_UEFI.fd, DarwinBoot.obj,
    mach.development...) before trusting a test result.
+
+
+## First trustworthy test of the video patch (2026-11-14 22:17)
+
+Why the earlier attempts proved nothing:
+- boot-vf.img changed DarwinBoot but only rebuilt the payload, so the firmware still
+  had the old driver.
+- boot-vf2.img rebuilt the firmware with "Args->Video[0] |= 1", which broke the entry
+  probe's aligned 8-byte stores and left only the green bar.
+- boot-vp.img reverted that bit but its script never ran "build firmware", so the image
+  carried the old firmware plus the new kernel. The patch was never exercised.
+- boot-vid1.img rebuilt the kernel but the kernel step failed on the Apple header
+  download and prelink silently reused the previous object.
+
+This build is controlled:
+- firmware untouched (21:52 clean baseline, DarwinBoot without the low bit)
+- kernel rebuilt with patches/xnu/dagu-video-physical.patch (makeMapping = TRUE
+  confirmed at video_console.c:2850 before compiling)
+- entry probe stage 4 after _PE_create_console, so a reset means the call returned
+- image: boot-vid2.img, sha256 85e9ec9567e9f512d7e4facee012289d1d387f890fd186c3ae9e18901f4db116
+
+Build rule that caught the bad cases: after every kernel change, check that
+prepare-xnu-source.py succeeded, that video_console.c holds the expected edit, and that
+kernel.macho is newer than the kernel object. prepare-xnu-source.py fails often on the
+SSL handshake; retrying the kernel step is enough and it succeeded on attempt 2.
