@@ -44,3 +44,38 @@ Next: fetch kernel sources and apply patches to verify SM8250 SMP patches work w
 - Configuration: mockfs disabled, boot-progress skipped (line mismatch)
 
 Next: compile device tree (dagu.dtb) and generate ADT
+
+
+## Milestone: UEFI firmware and boot image built (2026-11-14 12:07)
+
+### uefi-dagu repository
+- Created ../uefi-dagu from Project-Silicium/Mu-Silicium commit fb4efb37b4ac289ce83ad94c7acb73defb87955c (full tree committed).
+- Board package Platforms/Xiaomi/daguPkg derived from pipaPkg (pipa = Xiaomi Pad 6, same SM8250-AC): new GUID, SMBIOS Pad 5 Pro 12.4 / dagu / 22081281AC, frame buffer 1600x2560, Binaries/dagu INF paths.
+- Resources/Configs/dagu.toml: FD base 0x9FC00000, size 0x300000 (also free in dagu's stock tree).
+- Resources/DTBs/dagu.dtb = tablet's own /sys/firmware/fdt (939166 bytes, sha256 11debe3b...9784).
+- Submodules pinned from upstream gitlinks: Binaries 9f4dbfd (sparse pipa), Common/Mu 566cf5c, Common/Mu_OEM_Sample 9292f92, Silicium-ACPI 8c4cdc4.
+- ACPI: copied Silicium-ACPI/Platforms/Xiaomi/pipa to dagu (precompiled Kona tables; XNU uses the ADT, so ACPI is not load-bearing yet).
+- BootShim.S patched: image_size = (_Payload - _Head) + FD_SIZE, because UniXNU bootimg requires the header to describe shim plus FD.
+
+### Known deviation: Qualcomm binaries
+Device-Binaries has no dagu directory. scripts/prepare-dagu-firmware.py copies Binaries/pipa to Binaries/dagu so the daguPkg INFs resolve. UFS/display/PMIC/USB drivers are therefore pipa's SM8250 builds. Replace with dagu-extracted drivers when available.
+
+### Host environment fixes (macOS 14.5, no Homebrew)
+- Python 3.12 at /Library/Frameworks/Python.framework/Versions/3.12; ~/bin/python3 wrapper so build scripts get tomllib.
+- cmake 4.4.4 via pip; dtc 1.6.1 built from source (make NO_PYTHON=1 NO_YAML=1); mtools 4.0.43 built from source.
+- lld/lld-link, llvm-objcopy, llvm-nm via micromamba (conda-forge lld + llvm-tools), plus conda-forge bash 5 because BaseTools wrappers use ${BASH_SOURCE[-1]} (macOS bash 3.2 fails).
+- edk2 (Mu_Basecore) submodules initialized: Brotli (BaseTools and MdeModulePkg), libfdt, mipisyst, oniguruma, libspdm, cmocka, googletest, subhook.
+- BaseTools C tools rebuilt completely so LzmaCompress, TianoCompress and BrotliCompress exist.
+- board.toml defines ENABLE_SECUREBOOT = "0": SiliciumPkg evaluates "#if ENABLE_SECUREBOOT == 1" and an empty define is a preprocessor error.
+
+### Artifacts
+- Firmware: uefi-dagu/Build/daguPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd, 3145728 bytes.
+- Payload: out/.../payload/payload.img 201326592 bytes.
+- Kernel: out/.../kernel/kernel.macho 53776384 bytes.
+- Boot image: out/.../boot/boot.img 203444224 bytes, image_sha256 bdb09df4de467d233b79c4a83cfff3e88da26e627c2c177d00fe762444e57aab.
+- Firmware-only test image: boot-fw-only.img 2117632 bytes.
+
+### Not yet done on this path
+- Trust cache bundle and Data ramdisk seed: payload currently has none, so the menu will list no bootable entry.
+- userdata images: not built.
+- First boot on hardware: not attempted.
