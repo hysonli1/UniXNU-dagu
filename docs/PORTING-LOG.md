@@ -412,3 +412,36 @@ There is now a single docs/STATUS.md that always describes the current state.
 Dated STATUS-* files were retired: the 2026-11-14 one is superseded because its
 conclusions came from probe bars and reset timings before the kernel could print.
 History stays in this PORTING-LOG, newest last.
+
+## boot.img shrunk to fit slot b (2026-11-15 02:56)
+
+payload.size_mib went from 192 to 124, so the boot image now fits a boot slot with
+room to spare:
+
+| Item | Bytes |
+| --- | --- |
+| payload.img | 130,023,424 (124 MiB); contents use 53,949,540, 75,042,816 free |
+| boot-128.img | 132,067,328 (125.9 MiB) |
+| boot_b partition | 201,326,592 (192 MiB), so 69,259,264 spare |
+
+Nothing was removed from the payload: kernel.macho 53,874,688 bytes, trust cache 61,356,
+ADT 13,496, unixnu.toml 331.
+
+### Slot comparison (measured on the tablet)
+
+| Target | sha256 of the first 128 MiB |
+| --- | --- |
+| firmware images/boot.img | e8b4b6c5662ce9ff962fca0b865c88974b58ebc97799cd5e537739aace411b41 |
+| device boot_b | e8b4b6c5662ce9ff962fca0b865c88974b58ebc97799cd5e537739aace411b41 (matches: untouched factory image) |
+| device boot_a | 281bcef48243a9f81e269e428412d63a9d784d300a9deb19f38742ae9ee7a9ee (Magisk patched) |
+
+The firmware package boot.img is 134,217,728 bytes while the partition is 201,326,592, so
+the comparison uses the first 128 MiB of each slot.
+
+flash_all.bat in the MIUI package does not touch the partition table: it only erases
+boot_ab, metadata and imagefv_ab. Changing the GPT therefore would not be undone by
+reflashing the factory package, which is why sharing the existing userdata partition
+(through a UniXNU root window at an offset) is the safer dual-boot shape.
+
+Artifact: boot-128.img, 132,067,328 bytes,
+sha256 10b516e33070cfe39a18a93c3cb3895f768224e5d38c9f122a44cc5e6e445662.
