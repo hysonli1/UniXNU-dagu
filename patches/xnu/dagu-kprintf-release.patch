@@ -1,15 +1,18 @@
 From: dagu port
 Subject: [PATCH] dagu: make the kernel log and the bsd_init progress visible
 
-Three gates kept the kernel silent on this board:
+Four gates kept the kernel silent on this board:
 
 1. pe_kprintf.c only clears disable_kprintf_output in DEBUG and DEVELOPMENT builds,
    while this port builds RELEASE.
-2. vc_initialize() calls gc_enable(FALSE) for kPEAcquireScreen, which sets
+2. vc_initialize() for kPEAcquireScreen calls gc_enable(FALSE), which sets
    disableConsoleOutput back to TRUE so the boot progress image can own the screen.
-3. bsd_init.c hard-codes DEBUG_BSDINIT 0, so bsd_init_kprintf() is an empty macro.
+3. The same gc_enable(FALSE) also clears gc_enabled, and vcputc_options() only paints
+   when gc_initialized && gc_enabled.
+4. bsd_init.c hard-codes DEBUG_BSDINIT 0, so bsd_init_kprintf() is an empty macro.
 
-Clear all three. The board has no serial console, so the framebuffer is the only output.
+Clear all four. This board has no serial console, so the framebuffer is the only output,
+and cons_ops_index already defaults to the video console.
 
 diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
 --- a/pexpert/arm/pe_kprintf.c
@@ -32,17 +35,18 @@ diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
 diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 --- a/osfmk/console/video_console.c
 +++ b/osfmk/console/video_console.c
-@@ -2966,7 +2966,13 @@
+@@ -2966,7 +2966,14 @@
  #if !defined(XNU_TARGET_OS_BRIDGE)
  		vc_progress_set( graphics_now, delay );
  #endif /* !defined(XNU_TARGET_OS_BRIDGE) */
  		gc_enable( !graphics_now );
 +/*
-+ * dagu: gc_enable(FALSE) turns disableConsoleOutput back on while the boot
-+ * progress image owns the screen. Keep text output alive so the kernel log is
-+ * readable on a board without a serial console.
++ * dagu: gc_enable(FALSE) turns disableConsoleOutput back on and clears gc_enabled,
++ * because the boot progress image is meant to own the screen. This board has no
++ * serial console, so keep the text console alive to make the kernel log readable.
 + */
 +		disableConsoleOutput = FALSE;
++		gc_enabled = TRUE;
  		gc_acquired = TRUE;
  		gc_desire_text = FALSE;
  		break;
