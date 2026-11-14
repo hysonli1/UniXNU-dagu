@@ -116,3 +116,13 @@ Approach: board-owned debug logging that needs no menu and no serial port.
 - Recovery of a crashed boot: reboot to Android, dd /dev/block/by-name/logfs, pull, then mdir/mcopy with mtools to read DAGU.LOG.
 
 Scope of the change: one DebugLib override, one driver, one reserved memory region, one PCD pair, and a FAT16 volume in the existing logfs partition. No other driver, memory region or boot path was touched.
+
+
+## Firmware log capture works; DXE heap fix confirmed (2026-11-14 13:30)
+
+- The DaguDebugLib + DaguLogDxe path works: after the test boot, logfs (FAT16) contained DAGU.LOG, 10352 bytes, with the whole firmware log.
+- Evidence saved as dagu-measured/DAGU-heap141.log.
+- The 141 MiB DXE heap fixed the earlier failure: TzDxe.efi loads and no ASSERT Out of Resources appears. DxeCore now reports one conventional region 0x92F00000-0x9BBFFFFF.
+- Firmware reaches BDS: every driver loads, RamManagerDxe maps RAM ranges, Smbios and ACPI tables install, Fat installs twice (payload volume and the logfs partition), BDS prints "[Bds]Booting Internal Storage", then the firmware hangs because the firmware volume has no boot option: the UniXNU application was still reverted at that point.
+- Non-fatal errors kept for later: SPSSDxe start failed with Load Error; AcpiPlatform start failed (00000001); PlatformUpdateSmBiosType17 could not read DDR speeds.
+- Next single change: add the documented UniXNU integration (menu application, UniXNUDxe registrar, UniXNURamDiskDxe payload volume, DarwinBoot loader). The firmware keeps DEBUG and the log capture, so a further stall is readable from logfs.
