@@ -16,6 +16,7 @@
 [LibraryClasses]
   BaseLib
   BaseMemoryLib
+  HobLib
   DebugLib
   MemoryAllocationLib
   PcdLib

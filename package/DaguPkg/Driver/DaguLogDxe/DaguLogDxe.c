@@ -13,6 +13,7 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/PcdLib.h>
+#include <Library/HobLib.h>
 #include <Library/PrintLib.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <DaguLogBuffer.h>
@@ -21,6 +22,104 @@
 #define DAGU_LOG_PERIOD     (500 * 1000) /* 100 ns units, 500 ms: flush often before an assert halts dispatch */
 
 STATIC EFI_EVENT  mTimerEvent = NULL;
+
+//
+// Diagnostic HOB published by the SEC patch: the raw bootloader x0.
+//
+STATIC CONST EFI_GUID  mSecEntryArgRawHobGuid = {
+  0x5B2C7D14, 0x3E86, 0x4A51, { 0x9C, 0x2B, 0x7D, 0x40, 0xE8, 0x15, 0x63, 0xA9 }
+};
+
+STATIC
+UINT32
+DaguBe32 (
+  IN CONST UINT8  *P
+  )
+{
+  return ((UINT32)P[0] << 24) | ((UINT32)P[1] << 16) | ((UINT32)P[2] << 8) | (UINT32)P[3];
+}
+
+STATIC
+VOID
+DaguReportBootFdt (
+  VOID
+  )
+{
+  EFI_HOB_GUID_TYPE  *Hob;
+  UINT64             Dtb;
+  CONST UINT8        *D;
+  UINT32             Total;
+  UINT32             OffStruct;
+  UINT32             OffStrings;
+  CONST UINT8        *P;
+  CONST UINT8        *Strings;
+  INT32              Depth;
+
+  Hob = GetFirstGuidHob (&mSecEntryArgRawHobGuid);
+  if (Hob == NULL) {
+    DEBUG ((DEBUG_ERROR, "DAGULOG: no raw entry argument HOB\n"));
+    return;
+  }
+
+  Dtb = ReadUnaligned64 ((CONST UINT64 *)GET_GUID_HOB_DATA (Hob));
+  DEBUG ((DEBUG_ERROR, "DAGULOG: bootloader x0 0x%lx\n", Dtb));
+  if ((Dtb == 0) || ((Dtb & 3) != 0)) {
+    return;
+  }
+
+  D = (CONST UINT8 *)(UINTN)Dtb;
+  if (DaguBe32 (D) != 0xD00DFEED) {
+    DEBUG ((DEBUG_ERROR, "DAGULOG: x0 is not an FDT (0x%x)\n", DaguBe32 (D)));
+    return;
+  }
+
+  Total      = DaguBe32 (D + 4);
+  OffStruct  = DaguBe32 (D + 8);
+  OffStrings = DaguBe32 (D + 12);
+  DEBUG ((DEBUG_ERROR, "DAGULOG: FDT totalsize 0x%x struct 0x%x strings 0x%x\n", Total, OffStruct, OffStrings));
+
+  P       = D + OffStruct;
+  Strings = D + OffStrings;
+  Depth   = 0;
+  for ( ; ; ) {
+    UINT32 Token = DaguBe32 (P);
+    P += 4;
+
+    if (Token == 1) {
+      CONST CHAR8 *Name = (CONST CHAR8 *)P;
+      UINTN       Len   = AsciiStrLen (Name) + 1;
+      if (Depth <= 1) {
+        DEBUG ((DEBUG_ERROR, "DAGULOG: fdt node %a\n", Name));
+      }
+      P += (Len + 3) & ~3U;
+      Depth++;
+    } else if (Token == 2) {
+      Depth--;
+    } else if (Token == 3) {
+      UINT32       Len     = DaguBe32 (P);
+      UINT32       NameOff = DaguBe32 (P + 4);
+      CONST UINT8  *Value  = P + 8;
+      CONST CHAR8  *Name   = (CONST CHAR8 *)(Strings + NameOff);
+
+      if ((AsciiStrCmp (Name, "linux,initrd-start") == 0) || (AsciiStrCmp (Name, "linux,initrd-end") == 0)) {
+        UINT64 V64 = 0;
+        UINT32 V32 = 0;
+        if (Len == 8) {
+          V64 = ((UINT64)DaguBe32 (Value) << 32) | DaguBe32 (Value + 4);
+        } else if (Len == 4) {
+          V32 = DaguBe32 (Value);
+        }
+        DEBUG ((DEBUG_ERROR, "DAGULOG: /chosen %a len %u 0x%lx/0x%x\n", Name, Len, V64, V32));
+      }
+      P = Value + ((Len + 3) & ~3U);
+    } else if (Token == 4) {
+      continue;
+    } else {
+      break;
+    }
+  }
+}
+
 
 STATIC
 VOID
@@ -136,6 +235,8 @@ DaguLogDxeEntry (
   )
 {
   EFI_STATUS  Status;
+
+  DaguReportBootFdt ();
 
   //
   // Write the log accumulated so far immediately: a crash right after dispatch
