@@ -126,3 +126,10 @@ Scope of the change: one DebugLib override, one driver, one reserved memory regi
 - Firmware reaches BDS: every driver loads, RamManagerDxe maps RAM ranges, Smbios and ACPI tables install, Fat installs twice (payload volume and the logfs partition), BDS prints "[Bds]Booting Internal Storage", then the firmware hangs because the firmware volume has no boot option: the UniXNU application was still reverted at that point.
 - Non-fatal errors kept for later: SPSSDxe start failed with Load Error; AcpiPlatform start failed (00000001); PlatformUpdateSmBiosType17 could not read DDR speeds.
 - Next single change: add the documented UniXNU integration (menu application, UniXNUDxe registrar, UniXNURamDiskDxe payload volume, DarwinBoot loader). The firmware keeps DEBUG and the log capture, so a further stall is readable from logfs.
+
+
+## Milestone summary
+
+The menu milestone and the full file/pitfall inventory now live in
+docs/MILESTONE-2026-11-14-MENU.md. Keep that file updated at each milestone; this
+log stays the chronological record.
