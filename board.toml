@@ -42,7 +42,7 @@ include_dirs = ["soc:dts"]
 config = "dagu"
 dsc = "Platforms/Xiaomi/daguPkg/dagu.dsc"
 fd = "Build/daguPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
-submodules = ["Binaries", "Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
+submodules = ["Binaries", "Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI"]
 preflight = ["scripts/prepare-dagu-firmware.py"]
 packages = [
   "{uefi}/Platforms/Xiaomi",
