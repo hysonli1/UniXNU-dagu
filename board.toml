@@ -65,6 +65,8 @@ packages = [
 
 [firmware.defines]
 DEVICE_MODEL = "dagu"
+# SiliciumPkg evaluates "#if ENABLE_SECUREBOOT == 1"; an empty value is a preprocessor error.
+ENABLE_SECUREBOOT = "0"
 
 [payload]
 volume = "DAGU"
