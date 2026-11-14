@@ -1,0 +1,30 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = DaguDebugLib
+  FILE_GUID      = 5E1C2B84-6D3F-4A97-8E25-1B7C9D4F60A3
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = DebugLib
+  CONSTRUCTOR    = DaguDebugLibConstructor
+
+[Sources]
+  DebugLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  DaguPkg/DaguPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  PcdLib
+  PrintLib
+  SerialPortLib
+  DebugPrintErrorLevelLib
+
+[Pcd]
+  gDaguPkgTokenSpaceGuid.PcdDaguLogBufferBase
+  gDaguPkgTokenSpaceGuid.PcdDaguLogBufferSize
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask
+  gEfiMdePkgTokenSpaceGuid.PcdDebugClearMemoryValue
+  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel

@@ -55,6 +55,7 @@ packages = [
   "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
   "{tree}/package",
   "{tree}/drivers/DarwinBoot",
+  "{tree}/kits/dagu",
   "{edk2}",
 ]
 

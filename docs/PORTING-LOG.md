@@ -102,3 +102,17 @@ Device-Binaries has no dagu directory. scripts/prepare-dagu-firmware.py copies B
 ### Next: manual boot test (user-controlled)
 - Image: boot-release.img, 203366400 bytes, sha256 48ff78e663b9564a908c9ae85e303aa54b5699b2a502feadbbe8dec837089230
 - Payload menu timeout raised to 30 s so the menu stays visible for a photograph.
+
+
+## Digital firmware log capture (2026-11-14 13:16)
+
+Problem: firmware output only reached the framebuffer, several pages long, impractical to photograph.
+
+Approach: board-owned debug logging that needs no menu and no serial port.
+- package/DaguPkg: device kit (mapped into the tree as kits/dagu).
+  - Library/DaguDebugLib: DebugLib instance adapted from MdePkg BaseDebugLibSerialPort. It still writes to SerialPortWrite (the framebuffer console) and appends the same text to a 1 MiB reserved RAM buffer at PcdDaguLogBufferBase (0x9E400000, declared as a Reserved region in MemoryMapLib).
+  - Driver/DaguLogDxe: every 500 ms rewrites \\DAGU.LOG on every writable SimpleFileSystem with the buffer contents. Depex on gEfiSimpleFileSystemProtocolGuid.
+- The tablet's logfs partition (8 MiB, sda13) is formatted FAT16 from Android so the firmware FAT driver can mount it; the original 8 MiB content was saved as inputs/logfs.bin before overwriting and can be written back with dd.
+- Recovery of a crashed boot: reboot to Android, dd /dev/block/by-name/logfs, pull, then mdir/mcopy with mtools to read DAGU.LOG.
+
+Scope of the change: one DebugLib override, one driver, one reserved memory region, one PCD pair, and a FAT16 volume in the existing logfs partition. No other driver, memory region or boot path was touched.

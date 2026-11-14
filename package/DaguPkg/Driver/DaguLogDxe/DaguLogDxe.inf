@@ -1,0 +1,35 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = DaguLogDxe
+  FILE_GUID      = 3F8D2A61-9C47-4B15-8E63-7A2B5C4D9E08
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = DaguLogDxeEntry
+
+[Sources]
+  DaguLogDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  DaguPkg/DaguPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+  PcdLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiSimpleFileSystemProtocolGuid
+
+[Pcd]
+  gDaguPkgTokenSpaceGuid.PcdDaguLogBufferBase
+  gDaguPkgTokenSpaceGuid.PcdDaguLogBufferSize
+
+[Depex]
+  gEfiSimpleFileSystemProtocolGuid
