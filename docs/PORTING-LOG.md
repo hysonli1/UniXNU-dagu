@@ -261,3 +261,37 @@ Build rule that caught the bad cases: after every kernel change, check that
 prepare-xnu-source.py succeeded, that video_console.c holds the expected edit, and that
 kernel.macho is newer than the kernel object. prepare-xnu-source.py fails often on the
 SSL handshake; retrying the kernel step is enough and it succeeded on attempt 2.
+
+
+## Root cause of the PE_create_console hang: the Apple pram address (2026-11-14 22:47)
+
+Disassembly of PE_create_console (0xfffffff00796d474) shows check_for_panic_log inlined as
+its first action:
+
+    mov w0, #0x3c0fc000     ; PLATFORM_PANIC_LOG_PADDR
+    mov w1, #0x4000
+    bl  _ml_io_map_wcomb
+    ldr w8, [x0]            ; first word of the mapped region
+
+PLATFORM_PANIC_LOG_PADDR is defined in pexpert/pexpert/arm64/BCM2837.h, the Raspberry Pi
+machine header this port builds with: 0x3c0fc000 is an Apple pram address that does not
+exist on dagu, where RAM starts at 0x80000000. check_for_panic_log therefore mapped an
+absent physical page and dereferenced it, stopping the boot inside PE_create_console
+before the video console was ever set up.
+
+patches/xnu/native-dt-panic-region.patch already provides the switch:
+
+    #if defined(PLATFORM_PANIC_LOG_PADDR) && !(defined(XNU_DT_PANIC_REGION) && XNU_DT_PANIC_REGION)
+
+With CONFIG_XNU_DT_PANIC_REGION=y the function takes the device tree branch, and the ADT
+this board gets has no pram node, so it returns without mapping anything. The patch also
+adds size, overflow, zero-address and mapping-failure checks to that branch.
+
+Probe bisect that led here (all points verified in the disassembly):
+- reset before PE_create_console in _arm_init: fires, so the earlier kprintf is fine
+- reset before ml_io_map_unmappable in _initialize_screen: never fires
+- hence the stop is between entering PE_create_console and calling initialize_screen,
+  which is check_for_panic_log.
+
+Image: boot-panicfix.img, sha256 055c9ea7bbc8ba0af21155b36ba2f5bdcdf4721f34149fb8aecf9d848a7bd2bc
+(firmware untouched at 21:52, kernel rebuilt 22:46).
