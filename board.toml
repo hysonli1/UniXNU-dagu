@@ -74,6 +74,8 @@ dram_size = "0x1c0000000"
 size_mib = 192
 loader = "firmware"
 title = "UniXNU"
+# Keep the menu on screen long enough to read and photograph during bring-up.
+timeout = 30
 kernel_args = ["-v", "serial=3"]
 
 [package]
