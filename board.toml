@@ -40,9 +40,23 @@ include_dirs = ["soc:dts"]
 
 # Replace with this board's UEFI configuration and paths.
 config = "dagu"
-dsc = "Platforms/Vendor/examplePkg/example.dsc"
-fd = "Build/examplePkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
-packages = ["{uefi}", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}"]
+dsc = "Platforms/Xiaomi/daguPkg/dagu.dsc"
+fd = "Build/daguPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+submodules = ["Binaries", "Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
+preflight = ["scripts/prepare-dagu-firmware.py"]
+packages = [
+  "{uefi}/Platforms/Xiaomi",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI",
+  "{uefi}/Silicium-ACPI/Platforms/Xiaomi",
+  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+]
 
 [bootimg]
 # The device tree of the boot image, relative to the build tree; a firmware preflight
