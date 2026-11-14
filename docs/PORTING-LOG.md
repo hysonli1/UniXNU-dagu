@@ -79,3 +79,26 @@ Device-Binaries has no dagu directory. scripts/prepare-dagu-firmware.py copies B
 - Trust cache bundle and Data ramdisk seed: payload currently has none, so the menu will list no bootable entry.
 - userdata images: not built.
 - First boot on hardware: not attempted.
+
+
+## First boot attempts (2026-11-14 12:20-12:35)
+
+### Attempt 1: firmware-only image (DEBUG), fastboot boot
+- fastboot accepted the image: "Sending boot.img OKAY", "Booting OKAY". No partition written.
+- Device reset back to Android; ro.boot.bootreason=bootloader, Android uptime confirms the reset.
+- Screen: firmware debug log scrolled, no menu UI, then reset.
+
+### Attempt 2: full image with payload (DEBUG), fastboot boot
+- Same path; screen photograph shows DXE drivers loading: NpaDxe, PdcDxe, VcsDxe, ClockDxe, SPMI, ShmBridge, Scal, TLMM, PmicDxe, SdccDxe, then:
+  - "AllocatePoolPages: failed to allocate 30 pages" (twice)
+  - "ASSERT_EFI_ERROR (Status = Out of Resources)"
+  - "ASSERT UncachedMemoryAllocationLib.c +389: !EFI_ERROR (Status)"
+  - assert raised while dispatching TzDxe.efi
+- Root causes identified:
+  1. The daguPkg DSC/FDF copied from pipa lacked the required UniXNU integration: UniXNU application, UniXNUDxe, UniXNURamDiskDxe and DarwinBoot were not in the firmware volume, so no menu could appear.
+  2. DEBUG build: the TzDxe assert is fatal in DEBUG; release builds compile ASSERT out.
+- Fix applied: added those four modules plus UniXNULib and PcdUniXNUDeviceModel="dagu"; built the RELEASE target.
+
+### Next: manual boot test (user-controlled)
+- Image: boot-release.img, 203366400 bytes, sha256 48ff78e663b9564a908c9ae85e303aa54b5699b2a502feadbbe8dec837089230
+- Payload menu timeout raised to 30 s so the menu stays visible for a photograph.
