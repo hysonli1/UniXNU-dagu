@@ -73,6 +73,7 @@ ENABLE_SECUREBOOT = "0"
 volume = "DAGU"
 dram_size = "0x1c0000000"
 size_mib = 124
+tools = true
 loader = "firmware"
 title = "UniXNU"
 # Keep the menu on screen long enough to read and photograph during bring-up.
