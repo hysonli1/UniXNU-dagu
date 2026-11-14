@@ -313,3 +313,35 @@ execution never got that far.
 
 Next stage is kernel_bootstrap. Its first action is printf("%s\n", version), which now goes
 through PE_putc set by PE_init_printf, then scale_setup, then vm_mem_bootstrap.
+
+
+## Milestone: kernel bootstrap reaches bsd_init (2026-11-14 23:25)
+
+The entry probe walked the whole kernel bootstrap. Every point below returned:
+
+arm_init:            arm_vm_init, kernel_startup_initialize_upto, PE_create_console,
+                     PE_init_platform(TRUE), machine_startup
+kernel_bootstrap:    printf(version), scale_setup, vm_mem_bootstrap, console_init,
+                     stackshot_init, sched_init, mac_policy_init, PMAP_ACTIVATE_KERNEL,
+                     mapping_free_prime, machine_init, clock_init, task_init,
+                     thread_init, workq_init, exception_init, kernel_thread_create,
+                     load_context
+kernel_bootstrap_thread: idle_thread_create, sched_startup, PE_init_iokit,
+                     initialize_screen(kPEAcquireScreen), ..., bsd_init (reached)
+
+Two fixes carried the boot through:
+
+1. CONFIG_XNU_DT_PANIC_REGION=y. check_for_panic_log() mapped the BCM2837 machine
+   header's PLATFORM_PANIC_LOG_PADDR 0x3c0fc000, an Apple pram address absent on this
+   board, and faulted inside PE_create_console(). With the device tree region selected
+   the ADT has no pram node, so the function returns.
+2. patches/xnu/dagu-video-physical.patch (makeMapping = TRUE). Kept for the frame
+   buffer path; it was not the cause of the earlier hang but is the correct behaviour
+   for a board that always receives a physical address.
+
+Kernel console output: RELEASE builds leave disable_kprintf_output = true, so kprintf
+prints nothing on this target. panic() output is separate and is what to watch from
+here on.
+
+Next stage is BSD: bsd_init() mounts the root volume, and the payload currently has no
+trust cache, no Data seed and no userdata image, so a panic at mount is expected.
