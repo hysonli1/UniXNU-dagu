@@ -445,3 +445,52 @@ reflashing the factory package, which is why sharing the existing userdata parti
 
 Artifact: boot-128.img, 132,067,328 bytes,
 sha256 10b516e33070cfe39a18a93c3cb3895f768224e5d38c9f122a44cc5e6e445662.
+
+## Advanced Logger QR export: attempted, reverted (2026-11-15 03:35)
+
+Goal: enable Tools -> Advanced Logger in the UniXNU menu so the firmware log can be
+scanned as QR codes, removing the adb step from log collection.
+
+### What is already in the tree
+
+| Piece | Location |
+| --- | --- |
+| QR renderer plugin | UniXNU/package/UniXNUPkg/Driver/AdvancedLogDxe |
+| Log producer | uefi-dagu/Common/Mu/AdvLoggerPkg |
+| QR encoder | uefi-dagu/Common/Mu/MsGraphicsPkg/Library/QrEncoderLib |
+
+### Wiring attempted
+
+- dagu.dsc: AdvancedLoggerLib (Dxe + DxeCore), AdvancedLoggerAccessLib, QrEncoderLib,
+  PcdAdvancedLoggerPages 16, AdvancedLogDxe component.
+- dagu.fdf: the AdvancedLogDxe INF inside [FV.FvMain].
+- DaguDebugLib: call AdvancedLoggerWrite next to SerialPortWrite, so the FAT log and the
+  Advanced Logger buffer are both fed.
+- board.toml: tools = true.
+
+### Obstacles hit, in order
+
+| Error | Cause |
+| --- | --- |
+| expected [FD.] near line 77 | the INF was appended after !include Common.fdf.inc, which ends in [Rule.*] sections; it must sit inside [FV.FvMain] |
+| Module type SEC not supported by AdvancedLoggerLib/Dxe | DaguDebugLib now links the Dxe library, and SEC/PEI cannot consume it; need Null DebugLib for early stages |
+| Module type DXE_RUNTIME_DRIVER not supported | same reason; RuntimeDxe needs its own mapping |
+| Library/AdvancedLoggerLib.h not found | AutoGen emits -I$(WORKSPACE)/Common/Mu/AdvLoggerPkg/Include for packages found through PACKAGES_PATH, but the header still did not resolve; adding AdvLoggerPkg.dec to the INF [Packages] and a [BuildOptions] include flag did not fix it |
+
+The last one is the blocker: the DaguDebugLib module builds with include paths that do not
+reach AdvLoggerPkg headers in this checkout, and the attempts above did not change that.
+
+### State after revert
+
+- uefi-dagu and UniXNU-dagu are clean; dagu.dsc, dagu.fdf, DaguDebugLib and board.toml are back.
+- The firmware remains the working 21:52 RELEASE build.
+- boot-128.img and boot-dbg.img (both 132067328 bytes) are unaffected.
+- The payload keeps debug=0x14e and kextlog=0xfff (commit e4298d7).
+
+### If this is picked up again
+
+Budget a full session and try in this order: first make one trivial consumer of
+AdvLoggerPkg compile (a test DXE driver that only includes the header), so the include-path
+question is answered without the DebugLib entanglement. Only then wire DaguDebugLib, and
+keep the FAT log path working in parallel. The logfs channel already covers firmware logs,
+so this remains an optimisation rather than a blocker.
