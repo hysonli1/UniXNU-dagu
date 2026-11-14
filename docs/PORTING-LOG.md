@@ -405,3 +405,10 @@ payload.json now reports trust_cache_sha256
 
 fastboot flash userdata writes the 106.7 GiB partition and erases its current contents.
 It waits for explicit approval.
+
+## Documentation layout (2026-11-15)
+
+There is now a single docs/STATUS.md that always describes the current state.
+Dated STATUS-* files were retired: the 2026-11-14 one is superseded because its
+conclusions came from probe bars and reset timings before the kernel could print.
+History stays in this PORTING-LOG, newest last.
