@@ -1,0 +1,60 @@
+From: dagu port
+Subject: [PATCH] dagu: make the kernel log and the bsd_init progress visible
+
+Three gates kept the kernel silent on this board:
+
+1. pe_kprintf.c only clears disable_kprintf_output in DEBUG and DEVELOPMENT builds,
+   while this port builds RELEASE.
+2. vc_initialize() calls gc_enable(FALSE) for kPEAcquireScreen, which sets
+   disableConsoleOutput back to TRUE so the boot progress image can own the screen.
+3. bsd_init.c hard-codes DEBUG_BSDINIT 0, so bsd_init_kprintf() is an empty macro.
+
+Clear all three. The board has no serial console, so the framebuffer is the only output.
+
+diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -41,6 +41,13 @@
+ 	if (debug_boot_arg & DB_KPRT) {
+ 		disable_serial_output = false;
+ 	}
+ 
++/*
++ * dagu: no serial console here, and the RELEASE build would otherwise leave kprintf
++ * and unbuffered panic output off. Route both to the framebuffer console.
++ */
++	disable_serial_output = false;
++	disable_kprintf_output = false;
++
+ #if DEBUG
+ 	disable_kprintf_output = false;
+ #elif DEVELOPMENT
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2966,7 +2966,13 @@
+ #if !defined(XNU_TARGET_OS_BRIDGE)
+ 		vc_progress_set( graphics_now, delay );
+ #endif /* !defined(XNU_TARGET_OS_BRIDGE) */
+ 		gc_enable( !graphics_now );
++/*
++ * dagu: gc_enable(FALSE) turns disableConsoleOutput back on while the boot
++ * progress image owns the screen. Keep text output alive so the kernel log is
++ * readable on a board without a serial console.
++ */
++		disableConsoleOutput = FALSE;
+ 		gc_acquired = TRUE;
+ 		gc_desire_text = FALSE;
+ 		break;
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -496,7 +496,7 @@
+ #if (DEVELOPMENT || DEBUG)
+ 	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_BSD_INIT);
+ #endif
+ 
+-#define DEBUG_BSDINIT 0
++#define DEBUG_BSDINIT 1
+ 
+ #if DEBUG_BSDINIT

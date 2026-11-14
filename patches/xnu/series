@@ -1,6 +1,9 @@
 # Device-specific XNU patch series for dagu.
 # dagu-video-physical.patch: map the frame buffer the firmware hands over instead
-# of dereferencing its physical address (targets the PE_create_console() hang).
+# of dereferencing its physical address.
 dagu-video-physical.patch
+# dagu-kprintf-release.patch: enable kprintf and panic output in RELEASE so the panel
+# shows where the kernel stops.
+dagu-kprintf-release.patch
 # Skipped: arch:patches/xnu/zzz-boot-progress.patch fails on xnu-10063.141.1
 # (needs sheng-platform-power.patch context). To be revisited.

@@ -363,3 +363,45 @@ Next step is the root file system, all three parts:
 - Data ramdisk seed
 
 Then fastboot flash userdata, which writes the 106.7 GiB partition for the first time.
+
+## Root file system prepared; kernel output made visible (2026-11-15 00:25)
+
+### Step 1: kernel output
+
+Three separate gates kept the kernel silent, all now handled by
+patches/xnu/dagu-kprintf-release.patch:
+
+1. pe_kprintf.c clears disable_kprintf_output only under DEBUG or DEVELOPMENT; this port
+   builds RELEASE. Cleared unconditionally now (disable_serial_output too, which also gates
+   unbuffered panic output).
+2. vc_initialize() calls gc_enable(FALSE) for kPEAcquireScreen, and that sets
+   disableConsoleOutput back to TRUE so the boot progress image can own the screen. The
+   patch turns text output back on right after that call.
+3. bsd_init.c hard-codes DEBUG_BSDINIT 0, so bsd_init_kprintf() is an empty macro. Set to 1
+   so the "calling vfsinit" style lines are compiled in.
+
+### Step 3: root file system
+
+| Part | Result |
+| --- | --- |
+| userdata image | out/.../userdata/userdata-root.img, 9,382,658,048 bytes (8.74 GiB), built from the IPSW OS (4918 MiB) and Cryptex1,SystemOS (3150 MiB) volumes |
+| trust cache | bundled with scripts/bundle-ipsw-trust.py from StaticTrustCache (58 KiB) and Cryptex1,SystemTrustCache (1.8 KiB) -> trust.bundle, 61356 bytes, modules at offsets [2478, 76] |
+| Data seed | not required: the kernel config has no XNU_OWNER_DATA_MOUNT |
+
+board.toml gained the [userdata] geometry measured from the tablet GPT:
+first_lba 0x290000, last_lba 0x1D3AFFA, lba_bytes 4096.
+
+payload.json now reports trust_cache_sha256
+7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7.
+
+### Artefacts
+
+| File | Size | sha256 |
+| --- | --- | --- |
+| boot-full.img (kernel with output + payload with trust cache) | 203370496 | 63a7f4d8760b163b0befd9ea77267e176c992418586d64cf1cd418acc6047940 |
+| userdata-root.img | 9382658048 | transferred to the Windows host for flashing |
+
+### Step 4 is the only destructive one
+
+fastboot flash userdata writes the 106.7 GiB partition and erases its current contents.
+It waits for explicit approval.

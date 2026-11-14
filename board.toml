@@ -81,15 +81,8 @@ kernel_args = ["-v", "serial=3"]
 # No serial console on this tablet: the entry probe paints stage bars on the
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is
 # off because its padding cave is occupied in this kernel build.
-entry_probe_reset_delay = 6
 # Stage 4: reset six seconds after PE_create_console() returns, so one boot answers
 # whether the kernel got past the video console setup.
-# Reset at the vfs_mountroot call site inside bsd_init: a reset proves the BSD layer
-# initialised and the root volume is what it is waiting for.
-entry_probe_reset_after = "_vfs_mountroot"
-entry_probe_reset_in = "_bsd_init"
-entry_probe_reset_occurrence = 1
-entry_probe_reset_before = true
 
 [package]
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
@@ -108,3 +101,10 @@ unixnu = "../UniXNU"
 # Supply the board's identity seed through --unique-chip-id.
 chip_id = "356"
 unique_chip_id = "required"
+
+# userdata partition geometry, read from the tablet GPT (entry 34, lba 4096 bytes).
+# first_lba 0x290000 and last_lba 0x1D3AFFA match the sysfs start/size divided by 8.
+[userdata]
+first_lba = 0x290000
+last_lba = 0x1D3AFFA
+lba_bytes = 4096
