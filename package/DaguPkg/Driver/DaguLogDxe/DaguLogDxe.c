@@ -137,6 +137,12 @@ DaguLogDxeEntry (
 {
   EFI_STATUS  Status;
 
+  //
+  // Write the log accumulated so far immediately: a crash right after dispatch
+  // must not lose everything that happened before the first timer tick.
+  //
+  FlushLog ();
+
   Status = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, DaguLogTimer, NULL, &mTimerEvent);
   if (EFI_ERROR (Status)) {
     return Status;
