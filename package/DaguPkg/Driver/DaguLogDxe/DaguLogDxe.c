@@ -24,6 +24,16 @@
 STATIC EFI_EVENT  mTimerEvent = NULL;
 
 //
+// Values parsed from the bootloader device tree, repeated on the console so the
+// last screen keeps them after the boot manager stops printing.
+//
+STATIC UINT64  mBootX0      = 0;
+STATIC UINT32  mFdtTotal    = 0;
+STATIC UINT64  mInitrdStart = 0;
+STATIC UINT64  mInitrdEnd   = 0;
+STATIC UINT32  mSummaryTick = 0;
+
+//
 // Diagnostic HOB published by the SEC patch: the raw bootloader x0.
 //
 STATIC CONST EFI_GUID  mSecEntryArgRawHobGuid = {
@@ -62,6 +72,7 @@ DaguReportBootFdt (
   }
 
   Dtb = ReadUnaligned64 ((CONST UINT64 *)GET_GUID_HOB_DATA (Hob));
+  mBootX0 = Dtb;
   DEBUG ((DEBUG_ERROR, "DAGULOG: bootloader x0 0x%lx\n", Dtb));
   if ((Dtb == 0) || ((Dtb & 3) != 0)) {
     return;
@@ -74,6 +85,7 @@ DaguReportBootFdt (
   }
 
   Total      = DaguBe32 (D + 4);
+  mFdtTotal  = Total;
   OffStruct  = DaguBe32 (D + 8);
   OffStrings = DaguBe32 (D + 12);
   DEBUG ((DEBUG_ERROR, "DAGULOG: FDT totalsize 0x%x struct 0x%x strings 0x%x\n", Total, OffStruct, OffStrings));
@@ -107,7 +119,12 @@ DaguReportBootFdt (
         if (Len == 8) {
           V64 = ((UINT64)DaguBe32 (Value) << 32) | DaguBe32 (Value + 4);
         } else if (Len == 4) {
-          V32 = DaguBe32 (Value);
+          V64 = DaguBe32 (Value);
+        }
+        if (AsciiStrCmp (Name, "linux,initrd-start") == 0) {
+          mInitrdStart = V64;
+        } else {
+          mInitrdEnd = V64;
         }
         DEBUG ((DEBUG_ERROR, "DAGULOG: /chosen %a len %u 0x%lx/0x%x\n", Name, Len, V64, V32));
       }
@@ -225,6 +242,20 @@ DaguLogTimer (
   )
 {
   FlushLog ();
+
+  //
+  // Keep a one-line summary on the console after the boot manager goes quiet.
+  //
+  if ((++mSummaryTick % 4) == 0) {
+    DEBUG ((
+      DEBUG_ERROR,
+      "DAGU: x0=0x%lx dt=0x%x initrd=0x%lx-0x%lx\n",
+      mBootX0,
+      mFdtTotal,
+      mInitrdStart,
+      mInitrdEnd
+      ));
+  }
 }
 
 EFI_STATUS
