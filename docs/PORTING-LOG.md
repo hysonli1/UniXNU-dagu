@@ -186,3 +186,27 @@ the diagnostic text still paint.
 Expected side benefit: once the video console is up, kernel printf output and a
 panic message can reach the panel, which this tablet needs because it has no
 serial console.
+
+
+## Correction: the framebuffer physical bit was the wrong tool (2026-11-14 21:45)
+
+The previous attempt set the low bit of boot_args.Video[0] in DarwinBoot so that
+vc_initialize() would take its mapping branch. That broke the kernel entry: the
+entry probe reads v_baseAddr and stores the bar with aligned 8-byte writes
+
+    ldr x1, [x0, #0x28]     ; v_baseAddr = 0x9C000001 after the bit
+    stp w6, w6, [x1], #8    ; unaligned 8-byte store with the MMU off
+
+so the first instruction after the branch to the cave faulted. The screen showed
+the green handoff bar only, with no blue or magenta bar, which is exactly the
+signature of "the probe never ran".
+
+DarwinBoot is back to the plain physical address. The kernel side now owns the
+decision, in a device patch: patches/xnu/dagu-video-physical.patch makes
+vc_initialize() map the frame buffer unconditionally. kernel_map == VM_MAP_NULL
+already implied a mapping, so the only behaviour that changes is the case this
+board hits: an already-initialised kernel map plus a physical address.
+
+Expected: three bars again, then a reset about six seconds after the MMU is on if
+PE_create_console() returns, and kernel printf output on the panel once the video
+console exists.

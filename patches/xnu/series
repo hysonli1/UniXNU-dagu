@@ -1,4 +1,6 @@
 # Device-specific XNU patch series for dagu.
-# Empty: the board uses only arch, soc and os patches.
+# dagu-video-physical.patch: map the frame buffer the firmware hands over instead
+# of dereferencing its physical address (fixes the PE_create_console() hang).
+dagu-video-physical.patch
 # Skipped: arch:patches/xnu/zzz-boot-progress.patch fails on xnu-10063.141.1
-# (line number mismatch in bsd/kern/bsd_init.c). To be adapted after first boot.
+# (needs sheng-platform-power.patch context). To be revisited.

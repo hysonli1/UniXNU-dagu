@@ -1,0 +1,32 @@
+From: dagu port
+Subject: [PATCH] dagu: always map the frame buffer handed over by the firmware
+
+DarwinBoot passes the physical frame buffer base and never sets the low bit of
+v_baseAddr, because that value also feeds the entry probe's 8-byte frame buffer
+stores, which must stay aligned. With kernel_map already created by arm_vm_init,
+vc_initialize() therefore took the physical address for a kernel virtual address
+and faulted on the first draw inside PE_create_console().
+
+Map the frame buffer unconditionally. kernel_map == VM_MAP_NULL already implied
+mapping, so this only changes the case this board hits.
+
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2840,7 +2840,15 @@
+ 		 *  If VM is up, we are given a virtual address, unless b0 is set to indicate physical.
+ 		 */
+ 		newVideoVirt = boot_vinfo->v_baseAddr;
+-		makeMapping = (kernel_map == VM_MAP_NULL) || (0 != (1 & newVideoVirt));
++		/*
++		 * dagu: the firmware hands over the physical frame buffer base and does
++		 * not set the low bit that marks it physical, because that same value
++		 * feeds the entry probe's aligned 8-byte frame buffer stores. Map the
++		 * frame buffer here instead of treating a physical address as virtual.
++		 * kernel_map == VM_MAP_NULL already implied a mapping, so only the
++		 * already-initialised case changes.
++		 */
++		makeMapping = TRUE;
+ 		if (makeMapping) {
+ 			newVideoVirt = 0;
+ 			new_vinfo.v_physaddr = boot_vinfo->v_baseAddr & ~3UL;           /* Get the physical address */
