@@ -148,3 +148,41 @@ with "Padding at 0xfffffff0073fe500 is not empty".
   entry with the MMU off, magenta bar = just before the MMU is enabled, reset about six
   seconds after the MMU is on.
 * panic_screen stays off: its padding cave is occupied in this kernel build.
+
+
+## Kernel bisect result: PE_create_console (2026-11-14 night)
+
+Entry probe bisect along _arm_init, one reset point per build:
+
+| Reset after | Result | Conclusion |
+| --- | --- | --- |
+| MMU enable + 6 s | reset | kernel entry, early init and MMU enable all succeed |
+| _arm_vm_init | reset | virtual memory bootstrap returns |
+| _PE_init_platform (call 2) | hang | stuck inside the platform init called with vm_initialized=TRUE |
+| _pe_arm_init_interrupts | hang | stuck in interrupt/timer init |
+| _kernel_startup_initialize_upto | reset (after ~6 s) | startup subsystem init returns |
+| _PE_create_console | hang | PE_create_console() never returns |
+
+Root cause in vc_initialize() (osfmk/console/video_console.c):
+
+    newVideoVirt = boot_vinfo->v_baseAddr;
+    makeMapping  = (kernel_map == VM_MAP_NULL) || (0 != (1 & newVideoVirt));
+
+arm_vm_init has already created kernel_map, and DarwinBoot handed XNU the raw
+physical frame buffer 0x9C000000 whose low bit is clear. makeMapping therefore
+stayed FALSE, the kernel took the physical address as a kernel virtual address
+and faulted on the first write.
+
+Fix: DarwinBoot sets the low bit in the boot_args copy only (drivers/DarwinBoot,
+local edit of the submodule, not upstream):
+
+    Args->Video[0] |= 1;
+
+The kernel then keeps v_physaddr = 0x9C000000 & ~3 and maps the frame buffer
+through ml_io_map_unmappable(), which is what vc_initialize does for every Apple
+board. The local Video array keeps the raw address so the green handoff bar and
+the diagnostic text still paint.
+
+Expected side benefit: once the video console is up, kernel printf output and a
+panic message can reach the panel, which this tablet needs because it has no
+serial console.
