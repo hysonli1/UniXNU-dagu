@@ -20,3 +20,16 @@ Options:
 
 Follow-up task: after first boot works, port the excluded-ranges patch to xnu-10063.141.1 to recover bank 0.
 
+
+
+## Progress checkpoint 2026-11-14 10:17
+
+Completed:
+- Filled board.toml with dagu hardware values (chip_id 356, dram_size 0x1c0000000)
+- Wrote dts/dagu.dts: memory bank1 only (0xc0000000+7GiB), includes sm8250.dtsi
+- Fixed Python dependency: installed tomli for 3.9, found system Python 3.12
+- Verified defconfig resolves successfully
+- Updated all required git submodules (XnuPrelink, ArmCpu, ArmDTPlatform, DarwinBoot, SoftwareAES)
+- Ran unixnu status: 38 patches listed, including SM8250 SMP patches and XnuPrelink patches
+
+Next: fetch kernel sources and apply patches to verify SM8250 SMP patches work with xnu-10063.141.1
