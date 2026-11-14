@@ -133,3 +133,18 @@ Scope of the change: one DebugLib override, one driver, one reserved memory regi
 The menu milestone and the full file/pitfall inventory now live in
 docs/MILESTONE-2026-11-14-MENU.md. Keep that file updated at each milestone; this
 log stays the chronological record.
+
+
+## Entry probe on dagu (2026-11-14 evening)
+
+The XNU entry probe from UniXNU targets the reference kernel layout: its code caves sit
+right after the entry point. This board's kernel links elsewhere, so the probe stopped
+with "Padding at 0xfffffff0073fe500 is not empty".
+
+* A free zero run inside __TEXT_EXEC was located at 0xFFFFFFF0073F92D8 (0xD29 bytes).
+* scripts/patch-xnu-entry-probe.py in the UniXNU checkout accepts UNIXNU_PROBE_CAVE_BASE
+  to use a cave from the actual kernel layout (local edit, not upstream).
+* board.toml [payload] entry_probe_reset_delay = 6 enables the probe: blue bar = kernel
+  entry with the MMU off, magenta bar = just before the MMU is enabled, reset about six
+  seconds after the MMU is on.
+* panic_screen stays off: its padding cave is occupied in this kernel build.
