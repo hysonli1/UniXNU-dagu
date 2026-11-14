@@ -33,3 +33,14 @@ Completed:
 - Ran unixnu status: 38 patches listed, including SM8250 SMP patches and XnuPrelink patches
 
 Next: fetch kernel sources and apply patches to verify SM8250 SMP patches work with xnu-10063.141.1
+
+
+## Milestone: Kernel compiled successfully (2026-11-14 11:18)
+
+- Kernel binary: mach.development.bcm2837 (15 MB, arm64 Mach-O)
+- SM8250 SMP patches applied: native-smp-secondary, native-smp-type-clusters
+- Build artifacts: unstripped kernel (20 MB), dSYM, static archive (121 MB)
+- Symbol count: 68,527
+- Configuration: mockfs disabled, boot-progress skipped (line mismatch)
+
+Next: compile device tree (dagu.dtb) and generate ADT
