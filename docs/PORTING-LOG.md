@@ -345,3 +345,21 @@ here on.
 
 Next stage is BSD: bsd_init() mounts the root volume, and the payload currently has no
 trust cache, no Data seed and no userdata image, so a panic at mount is expected.
+
+
+## Confirmed: the boot stops waiting for the root volume (2026-11-14 23:40)
+
+Probe before vfs_mountroot in bsd_init fired, so every BSD layer step before the root
+mount completes. The panel then holds the menu with the three bars left over from the
+entry probe, and the device cycles back into the image after the reset.
+
+That is the expected wall: payload.json still reports trust_cache_sha256 null and no Data
+seed, and no userdata image has ever been built or flashed. bsd_init retries the root
+mount and sleeps, which is why there is no panic text.
+
+Next step is the root file system, all three parts:
+- ./unixnu build userdata   (OS and SystemOS volumes from the iPadOS 17.7.11 IPSW)
+- trust cache extracted from the same IPSW
+- Data ramdisk seed
+
+Then fastboot flash userdata, which writes the 106.7 GiB partition for the first time.
