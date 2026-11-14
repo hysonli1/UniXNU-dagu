@@ -81,9 +81,12 @@ DebugPrintMarker (
 
   ASSERT (Format != NULL);
 
-  if ((ErrorLevel & GetDebugPrintErrorLevel ()) == 0) {
-    return;
-  }
+  //
+  // Deliberately ignore the error-level mask: during bring-up every message the
+  // firmware emits must reach both the console and the log buffer, including in
+  // RELEASE builds where the DEBUG macro would otherwise be compiled out.
+  //
+  (VOID)ErrorLevel;
 
   if (BaseListMarker == NULL) {
     AsciiVSPrint (Buffer, sizeof (Buffer), Format, VaListMarker);

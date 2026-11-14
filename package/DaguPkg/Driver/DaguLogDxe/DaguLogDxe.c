@@ -18,6 +18,13 @@
 #include <Protocol/SimpleFileSystem.h>
 #include <DaguLogBuffer.h>
 
+//
+// Keep bring-up logging in RELEASE builds: DEBUG() expands to nothing when
+// MDEPKG_NDEBUG is set, DebugPrint() is always callable.
+//
+#undef DEBUG
+#define DEBUG(Expression)  DebugPrint Expression
+
 #define DAGU_LOG_FILE_NAME  L"DAGU.LOG"
 #define DAGU_LOG_PERIOD     (500 * 1000) /* 100 ns units, 500 ms: flush often before an assert halts dispatch */
 
