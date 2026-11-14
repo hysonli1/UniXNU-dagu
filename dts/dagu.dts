@@ -1,16 +1,17 @@
 /dts-v1/;
-/include/ "sm8550.dtsi"
+/include/ "sm8250.dtsi"
 
 / {
-    model = "REQUIRED_BOARD_MODEL";
-    compatible = "vendor,REQUIRED_BOARD", "qcom,sm8550";
+    model = "Xiaomi Pad 5 Pro 12.4 (dagu)";
+    compatible = "xiaomi,dagu", "qcom,sm8250";
 
-    // Replace address and size from the board memory map.
-    memory@0 {
+    // Bank 1 only (user decision, see docs/PORTING-LOG.md): 0xc0000000 + 0x1c0000000 (7 GiB), contiguous.
+    // Stock bank 0 (0x80000000 + 0x3bb00000) is left out until the excluded-ranges patch is ported.
+    memory@c0000000 {
         device_type = "memory";
-        reg = <0 0 0 0>;
+        reg = <0 0xc0000000 0x1 0xc0000000>;
     };
 };
 
-// Set CPU status, reserved memory, peripheral wiring, and firmware inputs
-// from this board's hardware documentation.
+// Not written yet: reserved-memory (stock values in docs/STOCK-FDT-ANALYSIS.md), unixnu,cluster-type tags
+// (first boot runs a single cluster), peripheral enablement.

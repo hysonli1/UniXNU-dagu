@@ -1,26 +1,26 @@
 schema_version = 2
 
 [board]
-example = true
-name = "example"
-soc = "SM8550"
-soc_source = "sm8550"
+# example = true
+name = "dagu"
+soc = "SM8250-AC"
+soc_source = "sm8250"
 os_profile = "ipados-17.7.11-21H461"
-description = "Hardware values required"
-kit = "example"
+description = "Xiaomi Pad 5 Pro 12.4 (dagu, 22081281AC), SM8250-AC, 8 GB model"
+kit = "dagu"
 
 [components]
 include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
 
 [kernel]
-defconfig = "example_defconfig"
+defconfig = "dagu_defconfig"
 
 # The packaging script selects the defconfig of each OS profile from [package.defconfig].
-config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "os:configs/ipados.config"]
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
 
 [device_tree]
-source = "device:dts/board.dts"
+source = "device:dts/dagu.dts"
 include_dirs = ["soc:dts"]
 
 [firmware]
@@ -39,7 +39,7 @@ include_dirs = ["soc:dts"]
 # "bytes" = 0
 
 # Replace with this board's UEFI configuration and paths.
-config = "example"
+config = "dagu"
 dsc = "Platforms/Vendor/examplePkg/example.dsc"
 fd = "Build/examplePkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 packages = ["{uefi}", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}"]
@@ -50,10 +50,11 @@ packages = ["{uefi}", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}"]
 # dtb = "build/example/example.dtb"
 
 [firmware.defines]
-DEVICE_MODEL = "example"
+DEVICE_MODEL = "dagu"
 
 [payload]
-volume = "EXAMPLE"
+volume = "DAGU"
+dram_size = "0x1c0000000"
 size_mib = 192
 loader = "firmware"
 title = "UniXNU"
@@ -64,7 +65,7 @@ kernel_args = ["-v", "serial=3"]
 unixnu = "../UniXNU"
 
 [package.defconfig]
-"ipados-17.7.11-21H461" = "example_defconfig"
+"ipados-17.7.11-21H461" = "dagu_defconfig"
 # A second OS profile of the same branch: only the values that differ, merged over the
 # board, with remove listing the dotted keys the board sets and this profile does not.
 # [os_overrides."ipados-26.5.2-23F84".kernel]
@@ -74,5 +75,5 @@ unixnu = "../UniXNU"
 
 [payload.adt]
 # Supply the board's identity seed through --unique-chip-id.
-chip_id = "207"
+chip_id = "356"
 unique_chip_id = "required"
