@@ -210,3 +210,29 @@ board hits: an already-initialised kernel map plus a physical address.
 Expected: three bars again, then a reset about six seconds after the MMU is on if
 PE_create_console() returns, and kernel printf output on the panel once the video
 console exists.
+
+
+## Back to the three-bar baseline (2026-11-14 22:00)
+
+Reverted the board files to f80855d and removed patches/xnu/dagu-video-physical.patch,
+then rebuilt everything from scratch: kernel work tree, build directory and the whole
+RELEASE_CLANGPDB firmware output were deleted first, so no cached artefact could leak
+into the image.
+
+State of this build:
+- device repository: board.toml and patches/xnu/series as of f80855d
+  (entry_probe_reset_delay = 6, no reset_after, no device XNU patch)
+- firmware: rebuilt 21:52 from a clean Build directory, DarwinBoot without the low bit
+- kernel: full rebuild 21:59, patch list without dagu-video-physical.patch
+- image: boot-base.img, 203370496 bytes,
+  sha256 6cd237bcdcf8f2265cd89a8785d13fd407ad419989dcbe64d5e091f6aa41b153
+
+Lessons recorded for the rest of the bring-up:
+1. A change to DarwinBoot or any DXE driver needs "build firmware"; a change to the
+   kernel patch series needs "build kernel" then "build prelink". Rebuilding only the
+   payload silently keeps the old code in the image.
+2. Deleting out/<device>/.../tree/.cache/xnu-work forces a fresh source download.
+   prepare-xnu-source.py can fail with an SSL handshake timeout; retrying the kernel
+   step is enough, it succeeded on the second attempt.
+3. Always compare the artefact timestamps (SILICIUM_UEFI.fd, DarwinBoot.obj,
+   mach.development...) before trusting a test result.

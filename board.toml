@@ -82,10 +82,6 @@ kernel_args = ["-v", "serial=3"]
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is
 # off because its padding cave is occupied in this kernel build.
 entry_probe_reset_delay = 6
-# Bisect the boot: reset right after arm_vm_init returns (was: right after the MMU is on).
-entry_probe_reset_after = "_PE_create_console"
-entry_probe_reset_in = "_arm_init"
-entry_probe_reset_occurrence = 1
 
 [package]
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
