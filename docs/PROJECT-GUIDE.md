@@ -44,6 +44,37 @@ PBL → XBL → ABL → BootShim → Mu-Silicium UEFI → UniXNU 菜单 → Darw
 
 连接方式：从 Windows 用 SSH 连 Mac；从 Mac 用 `scp` 把产物推回 Windows。
 
+### 两端工作目录绝对路径
+
+| 端 | 绝对路径 |
+| --- | --- |
+| **Mac 工作区** | `/Users/mymac/Desktop/work/unixnu-dagu-3` |
+| Mac 主仓库 | `/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU` |
+| Mac 设备仓库 | `/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU-dagu` |
+| Mac 输入资源 | `/Users/mymac/Desktop/work/unixnu-dagu-3/inputs` |
+| Mac UEFI 源码 | `/Users/mymac/Desktop/work/unixnu-dagu-3/uefi-dagu` |
+| Mac 共享目录 | `/Volumes/VMware Shared Folders/shared-folder` |
+| **Windows 工作区** | `D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3` |
+| Windows 镜像库 | `D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\dagu-measured\images` |
+| Windows 分区工具 | `D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\dual_sys` |
+| Windows TWRP | `D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\tools\twrp\RE0479boot\boot.img` |
+| Windows 共享目录 | `D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\shared-folder` |
+
+注意两处不对称：`shared-folder` 和 `tools` 只存在于 Windows 侧，Mac 通过 VMware 挂载点访问共享目录；`inputs` 和 `uefi-dagu` 只在 Mac 侧。
+
+常用命令里的路径都基于上表：
+
+```bash
+# Mac 上构建
+cd /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU
+python3 ./unixnu build kernel -D ../UniXNU-dagu
+
+# Mac 推镜像到 Windows
+scp -i ~/.ssh/id_ed25519_dsh \
+  /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU/out/dagu/ipados-17.7.11-21H461/dagu/boot/boot-unixnu2.img \
+  <windows-user>@<windows-host>:"D:\...\dagu-measured\images\"
+```
+
 ---
 
 ## 二、工具链与版本
