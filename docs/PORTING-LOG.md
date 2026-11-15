@@ -515,3 +515,49 @@ Two fixes from the earlier work are kept because they addressed real defects:
 What remains from the protocol investigation, kept in QR-LOG.md: only four block lengths
 are legal, the profile byte in the header must match, and the QR region must use the full
 panel height because the symbol is square.
+
+## Kernel console scroll fixed; UFS nodes broke the boot (2026-11-15 10:00)
+
+### The console printed but never scrolled
+
+The earlier visibility patch did this:
+
+~~~c
+gc_enable( !graphics_now );    /* graphics_now is true, so this is gc_enable(FALSE) */
+disableConsoleOutput = FALSE;
+gc_enabled = TRUE;             /* set by hand */
+~~~
+
+`gc_enable(FALSE)` frees the character ring and sets `gc_buffer_size = 0`. Painting
+worked because `gc_enabled` had been forced true, but the very first statement of
+`gc_scroll_up()` is `if (!gc_buffer_size) return;`, so every new line overwrote the
+previous one and the panel only ever showed the last line.
+
+Fixed by calling `gc_enable(TRUE)` instead of flipping the flag: that allocates the ring,
+sets `gc_buffer_size` and enables the console. Scroll, and therefore the whole log, works.
+
+### Adding the UFS nodes to the board DTS killed the boot
+
+With `&ufs { status = "okay"; ... }` and `&ufsphy { status = "okay"; ... }` in
+`dts/dagu.dts`, the boot shows the DarwinBoot green bar and then freezes: no kernel log at
+all. Removing those nodes restores the normal kernel log immediately, so the device tree is
+the trigger, not the kernel patch or the log buffer size.
+
+Not yet isolated which property does it. Candidates, in order of suspicion:
+
+1. `phys = <&ufsphy>` plus `#phy-cells` creates a provider/client link that IOKit may act on.
+2. `interrupts = <0 0x109 4 0>` makes the platform expert try to install GIC SPI 265.
+3. `status = "okay"` alone turns a previously disabled node into one the expert enumerates.
+
+Until that is understood, the UFS work continues **without** device tree changes: ShengUfs
+addresses the controller through compiled-in constants, so the board DTS does not need the
+nodes at all.
+
+State of the tree after this session:
+
+| Item | State |
+| --- | --- |
+| `dts/dagu.dts` | reverted to the memory-only original (`fe0bc83`) |
+| log buffer | 1 MiB, the original size |
+| kernel console scroll | fixed (`6195adc`) |
+| UFS probe in DaguLogDxe | present, read-only, reports the controller as ready |
