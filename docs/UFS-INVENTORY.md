@@ -1230,3 +1230,50 @@ GUID, not an APFS UUID. Verify before relying on it.
 3. Set `root_match_volume_uuid`, add a Data seed or `--skip-setup`, rebuild payload and
    boot image.
 4. `fastboot flash userdata userdata-root.img`, then boot and read the root-mount result.
+
+## Dual-boot path: what was found (2026-11-15 23:05)
+
+### Correction first
+
+Nothing was flashed. `userdata` is untouched; only the root image and the ADT UUID were
+prepared. The earlier message that treated option A as chosen was a misreading.
+
+### TWRP for dagu exists
+
+| Source | What it is |
+| --- | --- |
+| `github.com/akers4238/devicetree-dagu-twrp` | a TWRP **device tree** for dagu, updated 2026-11-09, no prebuilt releases |
+| `mi.fiime.cn/recovery/4094.html` | a downloadable recovery for dagu, mirrored from `sourceforge.net/projects/recovery-for-xiaomi-devices/files/dagu/boot.img` |
+
+The download page states the image can be used with `fastboot boot` without flashing, which
+is what a dual-boot trial wants: temporary recovery, no partition changes until the plan is
+applied.
+
+Direct download from this environment returns HTTP 403 from SourceForge, so the image has to
+be fetched from a browser. That is the one thing blocking the next step.
+
+### The split does not need `/data` decryption
+
+`scripts/dual_sys/twrp.sh` works on the raw block device: it reads `$RAW` from
+`readlink -f /dev/block/by-name/userdata` and passes it to `f2fs-shrink probe`. Nothing in it
+mounts or decrypts the filesystem, and the checks are root, `ro.twrp.version`, Android not
+running, tool availability, kernel, serial, partition path/size and matching GPT copies.
+
+So the FBE/ICE encryption on this partition is not the obstacle it looked like.
+
+### Real remaining gaps
+
+| Gap | Detail |
+| --- | --- |
+| recovery image | must be downloaded by hand; our network returns 403 |
+| `f2fs-shrink` helper | 262-line C file in `scripts/dual_sys/`. Docs build it with `aarch64-linux-gnu-gcc -static`; this Mac has no cross toolchain, no Homebrew, and GitHub was unreachable on the last check |
+| device must be unlocked | TWRP and `fastboot boot` both need an unlocked bootloader |
+
+### Order once the recovery image is on disk
+
+1. `fastboot boot <dagu recovery>.img` — temporary, no writes.
+2. `adb devices` shows `recovery`; `python3 scripts/dual_sys/partition.py inspect` prints the
+   layout and architecture.
+3. Build `f2fs-shrink` for that ABI and `partition.py plan --size-gib N --helper ... --output ...`.
+4. Review the plan, then `apply`; restart recovery and `verify`.
+5. UniXNU then installs into the new `unixnu` partition instead of userdata.
