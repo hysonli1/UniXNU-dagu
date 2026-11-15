@@ -253,7 +253,9 @@ DaguLogTimer (
   //
   // Keep a one-line summary on the console after the boot manager goes quiet.
   //
-  if ((++mSummaryTick % 4) == 0) {
+  // dagu: print the bootloader summary exactly once. It used to repeat every two
+  // seconds, which flooded the Advanced Logger ring and hid every other line.
+  if (++mSummaryTick == 1) {
     DEBUG ((
       DEBUG_ERROR,
       "DAGU: x0=0x%lx dt=0x%x initrd=0x%lx-0x%lx\n",
