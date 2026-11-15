@@ -1180,3 +1180,53 @@ is absent.
 
 This belongs to the UFS task: without those nodes the storage driver cannot match, however
 correct the driver itself is.
+
+## Pre-flight for the userdata flash (2026-11-15 22:40)
+
+Chose the destructive path: wipe userdata and flash the UniXNU root image. Checked the
+prerequisites from `docs/guide/userdata.md` before touching the device.
+
+### What is ready
+
+| Item | State |
+| --- | --- |
+| `userdata-root.img` | present on the Windows host, 9,382,658,048 bytes |
+| image sha256 | `fd43ee7035ce185ce4215ac93fdc006fd784a54b3b7442e21457c226cbe03093`, **matches the report** |
+| windows | OS 6.08 GB at +1 MiB, SystemOS 3.30 GB, both hashed in the report |
+| capacity check | report says 114,538,033,152 bytes, the partition is the same |
+| driver side | reads the GPT and locates userdata correctly, so the flash target is right |
+
+### What is not ready
+
+| Item | Problem |
+| --- | --- |
+| `[payload.adt] root_match_volume_uuid` | **not set**. The kernel mounts root by UUID, so without it the boot cannot select the volume even with a correct image |
+| source DMGs | only metadata and trustcache remain under `out/ipsw/21H461`; the .dmg files are gone, so the image cannot be rebuilt without fetching the IPSW again |
+| `[userdata] windows` | not in board.toml; the existing image was built from a configuration that is no longer present |
+| Data volume seed | no `--data-ramdisk`, so there is no writable Data volume |
+| **disk space** | **C: and D: both report 0 GiB free** on the host that holds the image |
+
+### The UUID
+
+`scripts/build-owner-os-policy.py` pins the OS volume of this exact image:
+
+~~~python
+expected_uuid = uuid.UUID('04769D26-2CA0-4825-B443-E2E5F88300F2')
+~~~
+
+and the IPSW member it validates is `044-76040-038.dmg` with sha256
+`3f99b859c9728379110b66657c7b15285bcb1925ad8b5726542e2cdcf8b1028d`, which is the same
+member the userdata image was built from. So `04769D26-2CA0-4825-B443-E2E5F88300F2` is the
+strong candidate for `root_match_volume_uuid`.
+
+It is a candidate, not a measurement: the earlier DAEE82E6-... hit turned out to be an SEC HOB
+GUID, not an APFS UUID. Verify before relying on it.
+
+### Order of work
+
+1. Free space on the host that will run fastboot; 0 GiB free is not a state to flash from.
+2. Confirm the root volume UUID, either by fetching the IPSW and reading `diskutil apfs list`
+   on the OS volume, or by attaching the OS window of the existing image.
+3. Set `root_match_volume_uuid`, add a Data seed or `--skip-setup`, rebuild payload and
+   boot image.
+4. `fastboot flash userdata userdata-root.img`, then boot and read the root-mount result.
