@@ -1277,3 +1277,44 @@ So the FBE/ICE encryption on this partition is not the obstacle it looked like.
 3. Build `f2fs-shrink` for that ABI and `partition.py plan --size-gib N --helper ... --output ...`.
 4. Review the plan, then `apply`; restart recovery and `verify`.
 5. UniXNU then installs into the new `unixnu` partition instead of userdata.
+
+## Risk preparation before the split (2026-11-15 23:55)
+
+### What the split changes, stated precisely
+
+GPT entry diff between `gpt-primary.before` and `gpt-primary.after`, parsed from the plan
+bundle:
+
+| Region | Change |
+| --- | --- |
+| protective MBR, bytes 0-509 | **byte identical** |
+| usable range | unchanged (6 .. 30650362) |
+| header CRC and entry-table CRC | recomputed, both verify |
+| entry 34 `userdata` | LastLBA 30650362 -> **18067199** |
+| entry 35 `unixnu` | **new**, FirstLBA **18067200**, LastLBA **30650111** |
+| the other 62 entries | **byte identical** |
+
+So userdata keeps its start, type, GUID and attributes and loses its tail; the tail becomes
+`unixnu`. Nothing else moves.
+
+### Consequence for flashing firmware later
+
+| Case | Result |
+| --- | --- |
+| firmware package includes a partition table | restores the original layout; `unixnu` disappears |
+| `fastboot flash userdata` with a full-size image | **fails**, the partition is 58.67 GiB now |
+| firmware without a userdata image | fine, Android formats the smaller userdata on first boot |
+
+### The restore path, and its limit
+
+`scripts/dual_sys/restore.sh` plus `restore_gpt.py` write the original table back, backup
+region first with a readback, then the primary, then both again. It refuses to run without
+TWRP, root, an unmounted /data and a matching bundle checksum.
+
+It does **not** grow the filesystem back. Per the porting doc, restoring GPT does not undo the
+F2FS relocation, so after a restore userdata is larger than its filesystem. Android boots on
+that, and TWRP has no `resize.f2fs` to grow it, so recovering the full capacity needs a
+separate grow step or a stock firmware flash that includes the partition table.
+
+Tested on the running recovery before any split: the check mode pushed the bundle, verified
+SHA256SUMS for the four files, read both GPT regions and reported the original table present.
