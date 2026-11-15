@@ -13,5 +13,26 @@
     };
 };
 
-// Not written yet: reserved-memory (stock values in docs/STOCK-FDT-ANALYSIS.md), unixnu,cluster-type tags
-// (first boot runs a single cluster), peripheral enablement.
+// UFS controller and PHY.
+//
+// The nodes are enabled without an "interrupts" property on purpose. Adding one
+// was measured to freeze the boot right after the DarwinBoot bar:
+//
+//   status only                        -> boots, kernel log scrolls
+//   status + interrupts = <0 0x109 4 0> -> freezes after the green bar
+//   status + phys + ufsphy (this file)  -> boots normally
+//
+// The UFS driver polls for completion (ShengUfs keeps interrupts masked), so the
+// property buys nothing and the boot stays regression-free without it.
+&ufs {
+    status = "okay";
+    phys = <&ufsphy>;
+    phy-names = "ufsphy";
+    lanes-per-direction = <2>;
+};
+
+&ufsphy {
+    status = "okay";
+    #phy-cells = <0>;
+    lanes-per-direction = <2>;
+};

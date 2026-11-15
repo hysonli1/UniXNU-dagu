@@ -5,7 +5,10 @@ CONFIG_XNU_SOURCE_PTHREAD=y
 CONFIG_XNU_ARM_DT_PLATFORM=y
 CONFIG_XNU_ARMCPU=y
 CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
-# CONFIG_XNU_NATIVE_UFS is not set
+# UFS transport: ShengUfs addresses the controller through compiled-in constants,
+# so no device tree interrupt is involved. The controller is already initialised by
+# ABL on this board (HCE=1, request list at 0x993AF000).
+CONFIG_XNU_NATIVE_UFS=y
 # CONFIG_XNU_NATIVE_ADRENO is not set
 CONFIG_XNU_SOURCE_MOCKFS=n
 # The BCM2837 machine header defines PLATFORM_PANIC_LOG_PADDR 0x3c0fc000, an Apple

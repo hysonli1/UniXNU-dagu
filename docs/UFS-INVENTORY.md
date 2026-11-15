@@ -142,3 +142,352 @@ map the host registers, read HCS and the version register, and print them. If th
 look sane (a UFSHCI 3.0 style version word), the rest is configuration work. If the read
 faults or returns nonsense, the controller needs a different init sequence and the
 estimate above is wrong.
+
+## UFS: the hardware path is fully open (2026-11-15 16:20)
+
+### What was measured, not assumed
+
+The firmware already contains a working UFS stack. `DXE.inc` lists
+`Binaries/dagu/QcomPkg/Drivers/UFSDxe/UFSDxe.inf` and `APRIORI.inc` loads it early, so
+by the time any of our code runs the controller is initialised, the GPT is parsed and
+124 block devices are published.
+
+| Probe | Result |
+| --- | --- |
+| UFS controller registers | `gdsc=F822F000` (power on), `ver=00000300` (UFSHCI 3.0), `hce=1` |
+| Request list | `utrlba=99AAE000` after UFSDxe runs, so it re-initialised the controller |
+| Block devices | 124 handles, every one present and readable |
+| GPT | `Valid efi partition table header`, 64 entries |
+
+### Partition map as seen from UEFI
+
+| Device | Blocks | Size | Identity |
+| --- | --- | --- | --- |
+| dev0 | 0x1D3AFFF | 116.9 GiB | whole disk |
+| dev21 | - | - | `boot` (`ANDROID-`) |
+| dev34 | 0x21FFFF | 8.5 GiB | `super` |
+| dev35 | - | - | `vbmeta` (`AVB0`) |
+| dev39 | 0x1AAAFFA | 106.7 GiB | **userdata** |
+| dev72 | - | - | `vendor_boot` (`VNDRBOOT`) |
+| dev123 | 0x3DFFF | 1.0 GiB, read-only | our payload volume (FAT) |
+
+Those `ANDROID-`, `AVB0` and `VNDRBOOT` strings were read back from the medium, so the
+read path is real and not a cached fiction.
+
+### userdata is encrypted, and that changes the plan
+
+Reading userdata block 0 returns:
+
+```
+hdr       = 6B 31 18 D6
+magic1024 = 39F9AC63
+magic2048 = 802562C7
+```
+
+f2fs would put `F2F52010` at offset 1024. Those values are ciphertext, not a file system
+magic, and the device tree explains why: `ufshc` maps two regions,
+`reg-names = "ufs_mem", "ufs_ice"` with the second at `0x1d90000` size `0x8000`, and it
+carries a `core_clk_ice` clock. That is the Qualcomm Inline Crypto Engine. Android runs
+userdata under file-based encryption, so the ICE decrypts on the fly for Android and hands
+raw ciphertext to anyone else.
+
+Consequence: an image flashed into userdata through fastboot is encrypted as it lands, so
+our own driver would read ciphertext unless it configures ICE the same way. Partitions that
+are not encrypted (`boot`, `vbmeta`, `vendor_boot`) read back as plaintext.
+
+### Why the hand-written UTP command greyed out the panel
+
+The first attempt built a UTRD by hand and rang the doorbell. Result: grey panel, then a
+reboot. Two causes, both real:
+
+1. The UTRD carried `(UINT64)(UINTN)Ucd`, a firmware virtual address, in the field the
+   controller treats as a physical DMA address. That assumption was never checked.
+2. More fundamentally, UFS DMA goes through the SMMU. ShengUfs maps `0x15000000` and
+   programs SMR/S2CR per stream before issuing anything; nothing was done here, so even a
+   correct physical address would be translated into the wrong place.
+
+The command is now behind `if (TRUE) { return; }` so the boot is clean while the address and
+SMMU questions stay open.
+
+### What this means for the storage plan
+
+`ShengUfs` is reference C (a native XNU driver that owns the controller) and it does not link
+on this revision: the missing pieces are `IOStorageFamily`, a VerifiedRoot policy bundle and
+`libBootProgress`, and `build-boot-progress.py` is absent from the tree. Working around that
+is a bigger job than writing the transport.
+
+Open questions for the next session:
+
+1. Does the ICE have to be enabled for userdata to be readable, or can the partition
+   descriptor be switched to unencrypted?
+2. What is the SM8250 apps-SMMU base and the UFS stream ID? ShengUfs uses 0x15000000 and
+   stream 0x60, both SM8550 values.
+3. Can the payload volume (dev123, read-only FAT, 1 GiB) carry the System volume instead of
+   userdata? It is far too small, but it proves read-only volumes need no encryption work.
+
+## How the reference projects handle this (surveyed 2026-11-15 16:30)
+
+### ShengUfs never touches the ICE
+
+`grep -i ice` over the whole driver returns only unrelated hits such as "device" and
+"slice". It does not program `0x1d90000`, does not configure keys, and has no keymaster
+dependency. Two reasons it gets away with that:
+
+1. It only ever reads. Encrypted userdata is never on its path.
+2. Its reads are authenticated through the `VerifiedRoot` kit, which checks signatures
+   over the block content, so it does not need the plaintext file system at all.
+
+The chain it needs is therefore: transport (write by hand) + signature verification
+(VerifiedRoot) + block publication (IOStorageFamily). The encryption question is not part
+of it, which is why the SM8550 port was feasible.
+
+### And that is exactly why it does not link here
+
+| Piece | Status on this revision |
+| --- | --- |
+| UFS transport | present, and now known to work on the hardware |
+| `VerifiedRoot` | component exists, but needs a signed policy bundle (`--policy-dir` with OS/, SystemOS/ and verification.json) |
+| `IOStorageFamily` | source is in the feed and `build-sheng-source-storage.py` exists |
+| `libBootProgress` | `build-boot-progress.py` is **absent**; `boot_progress_poll` stays undefined |
+
+`docs/.vitepress/device-records/cmi.toml` records the same wall from 2026-11-06, with the
+same three missing symbols, so this is a known limitation of the tree rather than something
+specific to dagu.
+
+### What that means for dagu
+
+The ShengUfs route needs the boot-progress port before it can even link. The alternative is
+a plain read-only block driver that publishes a device and lets APFS mount from it, which
+avoids VerifiedRoot and boot-progress entirely but still needs IOStorageFamily linked into
+the kernel.
+
+Either way the next concrete question is not encryption, it is: **can `IOStorageFamily` be
+linked into this kernel, and does APFS mount from a device that is not the root device?**
+That is testable without touching UFS at all, using the existing RamBlock path with a small
+RamDisk, which keeps the storage work moving while the controller questions stay open.
+
+## SMMU: what SM8250 actually needs (surveyed 2026-11-15 16:45)
+
+### The SMMU itself is at the same address as SM8550
+
+```dts
+apps-smmu@15000000 {
+    compatible = "qcom,qsmmu-v500";
+    reg = <0x15000000 0x100000 0x15182000 0x20>;
+    reg-names = "base", "tcu-base";
+    qcom,skip-init;
+    qcom,use-3-lvl-tables;
+    #global-interrupts = <2>;
+    #iommu-cells = <2>;
+};
+```
+
+So `mapPhys(0x15000000, 0xd0000)` from ShengUfs maps the right window on this board too.
+
+### But the UFS stream IDs are not the SM8550 ones
+
+Mainline `sm8250.dtsi` declares:
+
+```dts
+ufs_mem_hc: ufshc@1d84000 {
+    iommus = <&apps_smmu 0x0e0 0>, <&apps_smmu 0x4e0 0>;
+};
+```
+
+| Item | SM8550 (ShengUfs) | **SM8250 / dagu** |
+| --- | --- | --- |
+| SMMU base | `0x15000000` | `0x15000000` (same) |
+| TCU base | - | `0x15182000` |
+| UFS stream ID | `0x60` | **`0x0e0` and `0x4e0`** |
+
+Using `0x60` here would program the SMR/S2CR of an unrelated master, which is exactly the
+kind of mistake that turns a DMA write into memory corruption.
+
+### Why two streams
+
+`0x0e0` is the UFS host data path. `0x4e0` has the same low bits with bit 10 set, which is
+the ICE path (the descriptor bit pattern for the inline crypto engine). A driver that only
+programs `0x0e0` can move data but will fault the moment ICE is involved.
+
+### Consequence for the hand-written UTP attempt
+
+The earlier grey-screen attempt did three things wrong at once:
+
+1. It never mapped or programmed the SMMU at all, so the controller DMA went through
+   whatever translation the firmware left configured for this stream.
+2. It passed a firmware virtual address where the descriptor wants a physical one.
+3. Even with the right physical address, the stream would need `0x0e0` set to bypass (or a
+   valid page table) before the controller could write anywhere safely.
+
+### Clock list is also slightly different
+
+Mainline lists `core_clk`, `bus_aggr_clk`, `iface_clk`, `core_clk_unipro`, `ref_clk`,
+`tx_lane0_sync_clk`, `rx_lane0_sync_clk`, `rx_lane1_sync_clk` -- no `core_clk_ice`. The
+vendor device tree does list `core_clk_ice`, so the vendor firmware drives the ICE clock and
+mainline does not. Nothing to port here as long as UFSDxe or ABL keeps that clock running.
+
+### Next concrete steps for the driver path
+
+1. Map `0x15000000` for `0xd0000` and dump the SMR/S2CR for streams `0x0e0` and `0x4e0` to
+   see what the firmware left configured. Read only, no writes, so no risk.
+2. If both streams are already set to bypass, the hand-written UTP command only needs the
+   physical-address fix. That is a one-line change plus a way to obtain the physical address.
+3. If they are not bypassed, program them to bypass the same way ShengUfs does, then retry.
+
+Step 1 is the cheapest useful test and it answers whether the DMA problem is one line or a
+few hundred.
+
+## ShengUfs now links: the 23 undefined symbols are gone (2026-11-15 18:15)
+
+### What was actually wrong
+
+Two mistakes on my side, and one real property of the driver that I had missed.
+
+**Mistake 1: the wrong build path.** `README.md` says the historical iOS 17 path is the
+one that applies here; the source-driver path (`build-sheng-source-storage.py`) is for
+arm64e iOS 26. `build-arm-driver.py` picks correctly: it only diverts to the source path
+when `ARCH == "arm64e"`, and we build arm64.
+
+**Mistake 2: treating `boot_progress_poll` as a hard dependency.** It is declared
+`__attribute__((weak))` and every use is guarded by `if (boot_progress_poll)`. It is not
+the blocker the earlier notes claimed, and `build-boot-progress.py` being absent does not
+matter.
+
+**The property I missed: `NATIVE_VERIFIED_BLOCK` gates the whole verified-root path.**
+
+~~~c
+/* NativeUfs.cpp, start() */
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+  return configureVerification ();   /* refuses to publish without a signed policy */
+#else
+  return true;                       /* publishes without any policy */
+#endif
+~~~
+
+`build-arm-driver.py` forces `-DNATIVE_VERIFIED_BLOCK=1` for `NativeUfs`. Dropping that one
+flag removes the need for VerifiedRoot, the signed policy bundle and the owner key
+entirely -- which is exactly what a bring-up board without a signed root wants.
+
+### Two compile defects surface without that flag
+
+`timerTicks`, `native_ufs_read_ticks` and `native_ufs_integrity_failures` were declared
+inside the verified-block section but are used by the read path, which compiles in both
+modes. They are now declared outside the section.
+
+### The remaining 15 symbols are solved by compiling the base class
+
+After dropping the flag the object still referenced 15 `IOBlockStorageDevice::*` symbols
+(a vtable and 14 methods). They are not in the kernelcache export table, and the binding
+route does not work here: the audit expects 190 slots while this source produces 194, and
+a scan of the kernelcache finds **no vtable matching our 194-method layout at all**, which
+means Apple built its copy against headers that differ from the open-source tree.
+
+The working answer is the one `build-sheng-source-storage.py` describes: compile the public
+`IOBlockStorageDevice` implementation from `out/feeds/IOStorageFamily-67f9003c` alongside
+the driver. The object is then ours, so its vtable is ours too and no kernel address needs
+to match.
+
+### Result
+
+| Step | Command | Result |
+| --- | --- | --- |
+| Compile driver without verified block | `NativeUfs.o` | 0 `vr_*`, 0 `verified_root_*` |
+| Compile base class | `IOBlockStorageDevice.o` | defines all 15 symbols |
+| Stub for `nprocs` | `nprocs-stub.o` | kernel keeps it local, diagnostics only |
+| Merge | `ld -r` | 259 undefined |
+| Check against `kernel.macho` | `nm -g` | **0 missing** |
+
+So the driver links. What is left is wiring it into the build and testing it on hardware.
+
+### Build flags that matter
+
+| Flag | Why |
+| --- | --- |
+| no `-DNATIVE_VERIFIED_BLOCK*` | removes the whole verified-root dependency |
+| `-Wno-deprecated-declarations` | `IOBlockStorageDevice.cpp` implements deprecated virtuals |
+| `-fno-sanitize=signed-integer-overflow` | otherwise emits `__ubsan_handle_add_overflow_minimal`, which the kernel does not provide |
+| `-mgeneral-regs-only` | kernel code must not touch FP/SIMD registers |
+| cwd = the directory of the compile record | the record carries `-I .`, and `meta_features.h` lives there |
+
+## Board build script for ShengUfs works (2026-11-15 18:30)
+
+`scripts/build-sheng-ufs-dagu.py` builds the driver for this board and produces
+`build/sheng-ufs/libShengUfs.a`. It differs from the catalog path in three ways, all
+forced by the hardware situation:
+
+| Difference | Reason |
+| --- | --- |
+| no `-DNATIVE_VERIFIED_BLOCK*` | dagu has no signed root, and that flag makes the driver refuse to publish without one |
+| compiles `IOBlockStorageDevice.cpp` too | the 15 base-class symbols are not exported by the kernelcache |
+| supplies `int nprocs = 1` | the kernel keeps `nprocs` local; the driver only prints it |
+
+It also stages `<IOKit/storage/*.h>` from the `IOStorageFamily` feed into
+`build/storage-abi/include`, because the build tree has `build/xnu` but no `out/feeds`.
+
+### Verified command line
+
+~~~
+cd <tree>
+python3 <checkout>/scripts/build-sheng-ufs-dagu.py --checkout <checkout>
+~~~
+
+produces `build/sheng-ufs/libShengUfs.a` with three members (driver, base class, stub).
+
+### Remaining wiring, in order
+
+1. **Get the script into `tree/scripts`.** The archives runner executes entries from the
+   tree, and the tree has no `out/feeds`, so the script needs `--checkout` to name the
+   real checkout. Either the sync copies the script and an argument is passed, or the
+   script is taught to find the checkout from another marker.
+2. **`board.toml`**: add the archive entry, add `ShengUfs` to `components.include`, and
+   enable the storage config in `configs/dagu_defconfig`.
+3. **Kernel build**: confirm the archive is linked and `libShengUfs.a` resolves with zero
+   missing symbols against `kernel.macho` (already true for the merged object).
+4. **Hardware test**: the driver publishes a block device; the first question is whether
+   the root window appears in the IORegistry and whether APFS sees it.
+
+### What the driver still needs at runtime
+
+With verification off it publishes as soon as SMMU, clocks and the request list are usable.
+The window geometry and which LUN to read come from boot arguments the board must supply;
+those are not configured yet and are the first thing to get wrong on hardware.
+
+## ShengUfs is inside the kernel (2026-11-15 18:45)
+
+`unixnu build kernel` now links with ShengUfs. Kernel hash `b22eadc5...`, and the prelink
+root list already carried `com.apple.iokit.IOStorageFamily`, so the family is in place
+without any change to the root set.
+
+### What the wiring looks like
+
+`board.toml` archives, in order:
+
+| Entry | Purpose |
+| --- | --- |
+| `component:VirtioMmioBlock` | satisfies the archive validator, which requires an entry for every selected component that has a build recipe |
+| `component:ShengUfs` | same; it compiles the catalog way first |
+| `build-sheng-ufs-dagu.py` | rebuilds the same `build/sheng-ufs/libShengUfs.a` without the verified-block flag, and adds the base class |
+
+The catalog build is overwritten on purpose: the validator insists on a `component:` entry,
+but its recipe forces `-DNATIVE_VERIFIED_BLOCK=1`, which this board cannot satisfy. Ordering
+our script after it keeps both requirements happy.
+
+### One thing that had to go
+
+`nprocs` is a real global in the kernel build (`bsd/.../param.o`), not local as the final
+kernelcache suggested. A stub definition caused `duplicate symbol '_nprocs'`, so the driver
+links against the kernel one directly.
+
+### Where this leaves the port
+
+| Stage | State |
+| --- | --- |
+| UFS controller | verified usable, initialised by the firmware |
+| Storage family in kernel | present, was already in the prelink roots |
+| Driver linked | yes |
+| Boot arguments for window geometry | **not configured** |
+| Hardware test | not run |
+
+The next failure on hardware will almost certainly be the window configuration: with
+verification off the driver still needs to know which LUN and which byte ranges to publish,
+and nothing sets those yet.

@@ -7,6 +7,7 @@
 **/
 #include <Uefi.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Protocol/BlockIo.h>
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/UefiLib.h>
 #include <Library/DebugLib.h>
@@ -307,6 +308,471 @@ DaguProbeUfs (
     ));
 }
 
+
+//
+// Minimal UTP command issue, enough to prove the controller accepts a command
+// and returns data. Layouts follow the UFSHCI 3.0 spec and match what ShengUfs
+// uses: a UTRD at 0x50, an upstream UPIU plus response UPIU plus PRDT in one
+// aligned block of memory, and polling on UTRLDBR/IS instead of interrupts.
+//
+#define DAGU_UFS_UTRLBA    0x50
+#define DAGU_UFS_UTRLBAU   0x54
+#define DAGU_UFS_UTRLDBR   0x58
+#define DAGU_UFS_UTRLRSR   0x60
+#define DAGU_UFS_IS        0x20
+#define DAGU_UFS_HCS       0x30
+
+#define DAGU_UCD_RSP_OFF   0x200
+#define DAGU_UCD_PRDT_OFF  0x400
+#define DAGU_UCD_SIZE      0x1000
+
+STATIC
+VOID
+DaguUfsRead (
+  VOID
+  )
+{
+  volatile UINT32  *Hc;
+  UINT8            *Ucd;
+  UINT32           *W;
+  UINT64           UcdPhys;
+  UINT32           Cap, Guard, Hcs;
+  UINT32           Ocs, Rsp, Sense;
+  UINT8            *Cmd;
+  UINT8            *RspUpiu;
+  UINT32           *Prdt;
+  UINT8            *Data;
+  UINT64           DataPhys;
+
+  //
+  // Disabled: the first attempt greyed out the panel and rebooted. The UTRD carries
+  // a UCD address taken from AllocateAlignedPages, which is only valid for DMA if
+  // that memory really is identity mapped. Until the physical address is proven,
+  // issuing the command risks the controller writing somewhere it should not.
+  //
+  if (TRUE) {
+    DEBUG ((DEBUG_ERROR, "UFSX: command issue disabled pending a DMA address check\n"));
+    return;
+  }
+
+  Hc  = (volatile UINT32 *)(UINTN)DAGU_UFS_HC_BASE;
+  Cap = Hc[0x00 / 4];
+  Hcs = Hc[DAGU_UFS_HCS / 4];
+
+  // The controller must be enabled and able to run a request list.
+  if ((Hc[0x34 / 4] & 0x1U) == 0) {
+    DEBUG ((DEBUG_ERROR, "UFSX: controller not enabled (HCE=0)\n"));
+    return;
+  }
+
+  Ucd = AllocateAlignedPages (EFI_SIZE_TO_PAGES (DAGU_UCD_SIZE), DAGU_UCD_SIZE);
+  if (Ucd == NULL) {
+    DEBUG ((DEBUG_ERROR, "UFSX: UCD allocation failed\n"));
+    return;
+  }
+  ZeroMem (Ucd, DAGU_UCD_SIZE);
+  UcdPhys = (UINT64)(UINTN)Ucd;   // identity mapped at this stage
+
+  Data = AllocateAlignedPages (EFI_SIZE_TO_PAGES (4096), 4096);
+  if (Data == NULL) {
+    FreeAlignedPages (Ucd, EFI_SIZE_TO_PAGES (DAGU_UCD_SIZE));
+    DEBUG ((DEBUG_ERROR, "UFSX: data allocation failed\n"));
+    return;
+  }
+  ZeroMem (Data, 4096);
+  DataPhys = (UINT64)(UINTN)Data;
+
+  // ---- upstream UPIU: INQUIRY, 36 bytes expected ----
+  Cmd = Ucd;
+  ZeroMem (Cmd, 32);
+  Cmd[0]  = 0x01;             // transaction code: UTP command
+  Cmd[1]  = 0x00;             // flags
+  Cmd[2]  = 0x00;             // LUN
+  Cmd[3]  = 0x01;             // task tag
+  Cmd[4]  = 0x00;
+  Cmd[5]  = 0x00;             // expected data transfer length (low byte)
+  Cmd[6]  = 0x00;
+  Cmd[7]  = 0x00;             // expected data transfer length (high byte)
+  Cmd[8]  = 0x00;             // EHS length
+  Cmd[9]  = 0x00;
+  Cmd[10] = 0x00; Cmd[11] = 0x00;
+  Cmd[12] = 0x00;             // CDB[0]
+  Cmd[13] = 0x00;
+  Cmd[14] = 0x00;
+  Cmd[15] = 0x00;
+  // UPIU header is 32 bytes; CDB starts at offset 16
+  Cmd[16] = 0x12;             // INQUIRY
+  Cmd[17] = 0x00;
+  Cmd[18] = 0x00;             // page code
+  Cmd[19] = 0x00;
+  Cmd[20] = 36;               // allocation length
+  Cmd[21] = 0x00;
+  // expected transfer length, big-endian, at offset 5..7
+  Cmd[5] = 0x00; Cmd[6] = 0x00; Cmd[7] = 36;
+
+  // ---- PRDT: one entry pointing at the data buffer ----
+  Prdt = (UINT32 *)(Ucd + DAGU_UCD_PRDT_OFF);
+  Prdt[0] = (UINT32)DataPhys;
+  Prdt[1] = (UINT32)(DataPhys >> 32);
+  Prdt[2] = 0;
+  Prdt[3] = 36 - 1;           // size - 1
+
+  // ---- UTRD ----
+  W = (UINT32 *)(Ucd + 0x800);   // UTRD placed after PRDT area
+  ZeroMem (W, 40);
+  W[0] = 0x00000000U;          // no interrupt, direction from device = data in
+  W[0] |= (2U << 25);          // data direction: device to host
+  W[1] = 0;
+  W[2] = 0x0fU;                // OCS reset value
+  W[3] = 0;
+  W[4] = (UINT32)UcdPhys;      // UCD base
+  W[5] = (UINT32)(UcdPhys >> 32);
+  W[6] = (512U >> 2) | ((DAGU_UCD_RSP_OFF >> 2) << 16);
+  W[7] = 1U | ((DAGU_UCD_PRDT_OFF >> 2) << 16);
+  W[8] = 0;
+  W[9] = 0;
+
+  // ---- stop the firmware list, point at ours, start it ----
+  Guard = Hc[DAGU_UFS_UTRLDBR / 4];
+  DEBUG ((DEBUG_ERROR, "UFSX: cap=%08x hcs=%08x doorbell_before=%08x\n", Cap, Hcs, Guard));
+
+  Hc[DAGU_UFS_UTRLRSR / 4] = 0;
+  Hc[DAGU_UFS_UTRLBA / 4]  = (UINT32)((UINT64)(UINTN)W);
+  Hc[DAGU_UFS_UTRLBAU / 4] = (UINT32)(((UINT64)(UINTN)W) >> 32);
+  Hc[DAGU_UFS_UTRLRSR / 4] = 1;
+  Hc[DAGU_UFS_UTRLDBR / 4] = 1;   // ring slot 0
+
+  // ---- poll for completion ----
+  for (Guard = 0; Guard < 2000000; Guard++) {
+    if ((Hc[DAGU_UFS_UTRLDBR / 4] & 1U) == 0) {
+      break;
+    }
+    if (Hc[DAGU_UFS_IS / 4] & 0x80000000U) {  // fatal
+      break;
+    }
+  }
+
+  Ocs = W[2] & 0xffU;
+  RspUpiu = Ucd + DAGU_UCD_RSP_OFF;
+  Rsp = RspUpiu[0];
+  Sense = RspUpiu[1];
+
+  DEBUG ((DEBUG_ERROR,
+    "UFSX: poll=%u ocs=%x rsp=%02x status=%02x doorbell=%08x is=%08x\n",
+    Guard, Ocs, Rsp, Sense, Hc[DAGU_UFS_UTRLDBR / 4], Hc[DAGU_UFS_IS / 4]));
+  DEBUG ((DEBUG_ERROR,
+    "UFSX: data=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+    Data[0], Data[1], Data[2], Data[3], Data[4], Data[5], Data[6], Data[7]));
+
+  FreeAlignedPages (Data, EFI_SIZE_TO_PAGES (4096));
+  FreeAlignedPages (Ucd, EFI_SIZE_TO_PAGES (DAGU_UCD_SIZE));
+}
+
+
+//
+// Walk the block devices the firmware published and read the first block of each.
+// UFSDxe (Qualcomm binary, loaded from DXE.inc) already brought the controller up and
+// parsed the GPT, so this proves the storage path without us issuing any UTP command.
+//
+STATIC
+VOID
+DaguBlockProbe (
+  VOID
+  )
+{
+  EFI_STATUS             Status;
+  EFI_HANDLE             *Handles;
+  UINTN                  Count, Index;
+  EFI_BLOCK_IO_PROTOCOL  *BlockIo;
+  EFI_BLOCK_IO_MEDIA     *Media;
+  VOID                   *Buffer;
+
+  Handles = NULL;
+  Status  = gBS->LocateHandleBuffer (
+                        ByProtocol,
+                        &gEfiBlockIoProtocolGuid,
+                        NULL,
+                        &Count,
+                        &Handles
+                        );
+  if (EFI_ERROR (Status) || (Handles == NULL)) {
+    DEBUG ((DEBUG_ERROR, "UFSB: no block devices (%r)\n", Status));
+    return;
+  }
+
+  DEBUG ((DEBUG_ERROR, "UFSB: %u block device handle(s)\n", (UINT32)Count));
+
+  for (Index = 0; Index < Count; Index++) {
+    BlockIo = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo)) ||
+        (BlockIo == NULL) || (BlockIo->Media == NULL))
+    {
+      continue;
+    }
+
+    Media = BlockIo->Media;
+    DEBUG ((
+      DEBUG_ERROR,
+      "UFSB: dev%u present=%u blksz=%u last=%lx ro=%u\n",
+      (UINT32)Index, (UINT32)Media->MediaPresent, Media->BlockSize,
+      (UINT64)Media->LastBlock, (UINT32)Media->ReadOnly
+      ));
+
+    if (!Media->MediaPresent || (Media->BlockSize == 0)) {
+      continue;
+    }
+
+    Buffer = AllocatePool (Media->BlockSize);
+    if (Buffer == NULL) {
+      continue;
+    }
+
+    Status = BlockIo->ReadBlocks (BlockIo, Media->MediaId, 0, Media->BlockSize, Buffer);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "UFSB: dev%u read failed %r\n", (UINT32)Index, Status));
+    } else {
+      UINT8  *Bytes = (UINT8 *)Buffer;
+      DEBUG ((
+        DEBUG_ERROR,
+        "UFSB: dev%u blk0=%02x %02x %02x %02x %02x %02x  mbr_sig=%02x%02x  gpt=%c%c%c%c%c%c%c%c\n",
+        (UINT32)Index,
+        Bytes[0], Bytes[1], Bytes[2], Bytes[3], Bytes[4], Bytes[5],
+        Bytes[510], Bytes[511],
+        Bytes[0], Bytes[1], Bytes[2], Bytes[3], Bytes[4], Bytes[5], Bytes[6], Bytes[7]
+        ));
+    }
+
+    FreePool (Buffer);
+  }
+
+  FreePool (Handles);
+}
+
+
+//
+// Read the first blocks of the largest non-disk device, which is the userdata
+// partition (106.7 GiB). Purpose: prove the partition we care about is reachable
+// and see what file system is on it right now. Runs through UFSDxe BlockIo, so no
+// UTP command and no SMMU programming is involved.
+//
+#define DAGU_USERDATA_MIN_BLOCKS  0x1000000ULL   // 64 GiB, rules out everything but userdata
+
+STATIC
+VOID
+DaguUserdataProbe (
+  VOID
+  )
+{
+  EFI_STATUS             Status;
+  EFI_HANDLE             *Handles;
+  UINTN                  Count, Index, Found;
+  EFI_BLOCK_IO_PROTOCOL  *BlockIo;
+  EFI_BLOCK_IO_MEDIA     *Media;
+  UINT8                  *Buffer;
+
+  Handles = NULL;
+  Found   = 0;
+  Status  = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles);
+  if (EFI_ERROR (Status) || (Handles == NULL)) {
+    return;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    BlockIo = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo)) ||
+        (BlockIo == NULL) || (BlockIo->Media == NULL))
+    {
+      continue;
+    }
+
+    Media = BlockIo->Media;
+    if (!Media->MediaPresent || (Media->BlockSize == 0) || (Media->LastBlock < DAGU_USERDATA_MIN_BLOCKS)) {
+      continue;
+    }
+
+    Found++;
+    Buffer = AllocatePool (Media->BlockSize * 2);
+    if (Buffer == NULL) {
+      continue;
+    }
+    ZeroMem (Buffer, Media->BlockSize * 2);
+
+    Status = BlockIo->ReadBlocks (BlockIo, Media->MediaId, 0, Media->BlockSize * 2, Buffer);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "UFSD: userdata read failed %r\n", Status));
+    } else {
+      // f2fs keeps its superblock at offset 1024 with magic 0xF2F52010.
+      UINT32  Magic1024;
+      UINT32  Magic2048;
+      Magic1024 = (UINT32)Buffer[1024] | ((UINT32)Buffer[1025] << 8) |
+                  ((UINT32)Buffer[1026] << 16) | ((UINT32)Buffer[1027] << 24);
+      Magic2048 = (UINT32)Buffer[2048] | ((UINT32)Buffer[2049] << 8) |
+                  ((UINT32)Buffer[2050] << 16) | ((UINT32)Buffer[2051] << 24);
+      DEBUG ((
+        DEBUG_ERROR,
+        "UFSD: userdata last=%lx bytes=%lx  magic1024=%08x magic2048=%08x  hdr=%02x %02x %02x %02x | %02x %02x %02x %02x\n",
+        (UINT64)Media->LastBlock,
+        (UINT64)(Media->LastBlock + 1) * Media->BlockSize,
+        Magic1024,
+        Magic2048,
+        Buffer[0], Buffer[1], Buffer[2], Buffer[3],
+        Buffer[1024], Buffer[1025], Buffer[1026], Buffer[1027]
+        ));
+    }
+
+    FreePool (Buffer);
+  }
+
+  if (Found == 0) {
+    DEBUG ((DEBUG_ERROR, "UFSD: no device larger than 64 GiB besides the whole disk\n"));
+  }
+
+  FreePool (Handles);
+}
+
+
+//
+// Read-only dump of the apps-SMMU state for the UFS streams.
+//
+// SM8250 declares iommus = <&apps_smmu 0x0e0 0>, <&apps_smmu 0x4e0 0> for ufshc, so
+// those two stream IDs are the ones that matter. ShengUfs uses 0x60, which is the SM8550
+// value and would program an unrelated master here.
+//
+// Nothing is written: this only reports what the firmware left behind, which decides
+// whether the UTP command needs a one-line address fix or a full page-table setup.
+//
+#define DAGU_SMMU_BASE          0x15000000U
+#define DAGU_SMMU_IDR0          0x20
+#define DAGU_SMMU_IDR1          0x24
+#define DAGU_SMMU_IDR2          0x28
+#define DAGU_SMMU_SMR_BASE      0x800
+#define DAGU_SMMU_S2CR_BASE     0xc00
+#define DAGU_SMMU_GROUP_MAX     96
+
+#define DAGU_UFS_STREAM_MEM     0x0e0U
+#define DAGU_UFS_STREAM_ICE     0x4e0U
+
+//
+// Put the UFS host data path into bypass so the controller does not need a page
+// table. S2CR sits at 0xc00 + 4i, and TYPE 0b10 means bypass.
+//
+// UFSDxe builds its own IOMMU domain and this write invalidates its translation, so
+// it stays behind DAGU_SMMU_FORCE_BYPASS until a run proves the controller still
+// works with the stream open.
+//
+#define DAGU_SMMU_FORCE_BYPASS 0
+
+STATIC
+VOID
+DaguSmmuProbe (
+  VOID
+  )
+{
+  volatile UINT32  *Smmu;
+  UINT32           Idr0, Idr1, Idr2;
+  UINT32           Count, Banks, SmrValue, S2CrValue;
+  UINT32           Index, StreamId, Matched;
+  UINT32           SmrMem, SmrIce, S2CrMem, S2CrIce;
+  BOOLEAN          FoundMem, FoundIce;
+
+  Smmu = (volatile UINT32 *)(UINTN)DAGU_SMMU_BASE;
+
+  Idr0 = Smmu[DAGU_SMMU_IDR0 / 4];
+  Idr1 = Smmu[DAGU_SMMU_IDR1 / 4];
+  Idr2 = Smmu[DAGU_SMMU_IDR2 / 4];
+
+  // Same decoding ShengUfs uses: IDR0 low byte is the SMR count, IDR1 low byte the
+  // context bank count.
+  Count = Idr0 & 0xFF;
+  Banks = Idr1 & 0xFF;
+
+  DEBUG ((
+    DEBUG_ERROR,
+    "SMMU: idr0=%08x idr1=%08x idr2=%08x smr=%u cb=%u\n",
+    Idr0, Idr1, Idr2, Count, Banks
+    ));
+
+  if (Count > DAGU_SMMU_GROUP_MAX) {
+    Count = DAGU_SMMU_GROUP_MAX;
+  }
+
+  SmrMem = 0;  SmrIce = 0;
+  S2CrMem = 0; S2CrIce = 0;
+  FoundMem = FALSE;
+  FoundIce = FALSE;
+  Matched  = 0;
+
+  for (Index = 0; Index < Count; Index++) {
+    SmrValue = Smmu[(DAGU_SMMU_SMR_BASE + 4 * Index) / 4];
+    if ((SmrValue & 0x80000000U) == 0) {
+      continue;   // SMR.V: group not valid
+    }
+
+    StreamId = SmrValue & 0xFFFF;
+    Matched++;
+
+    if ((StreamId == DAGU_UFS_STREAM_MEM) || (StreamId == DAGU_UFS_STREAM_ICE)) {
+      // S2CR sits in the context bank window: base + (pages + bank) * 4096, register
+      // offset 0x00 within the bank. Read it through the same window the spec names.
+      UINT32  S2CrOffset;
+
+      //
+      // SMMU-v2 fixes both arrays at constant offsets: SMR[i] at 0x800 + 4i and
+      // S2CR[i] at 0xc00 + 4i. Deriving one from the SMR count, or from the page
+      // and bank geometry, lands outside both and reads zero.
+      //
+      S2CrOffset = DAGU_SMMU_S2CR_BASE + 4 * Index;
+      S2CrValue  = Smmu[S2CrOffset / 4];
+
+      if (StreamId == DAGU_UFS_STREAM_MEM) {
+        SmrMem   = SmrValue;
+        S2CrMem  = S2CrValue;
+        FoundMem = TRUE;
+      } else {
+        SmrIce   = SmrValue;
+        S2CrIce  = S2CrValue;
+        FoundIce = TRUE;
+      }
+    }
+  }
+
+  DEBUG ((
+    DEBUG_ERROR,
+    "SMMU: valid groups=%u  mem_stream_found=%u ice_stream_found=%u\n",
+    Matched, (UINT32)FoundMem, (UINT32)FoundIce
+    ));
+
+  // S2CR bit31 type: 0 means translation (fault), 1 means bypass. Bits 27:24 hold the
+  // memory attribute, bit6 the fault behaviour.
+  DEBUG ((
+    DEBUG_ERROR,
+    "SMMU: mem smr=%08x s2cr=%08x bypass=%u | ice smr=%08x s2cr=%08x bypass=%u\n",
+    SmrMem, S2CrMem, (UINT32)((S2CrMem >> 31) & 1U),
+    SmrIce, S2CrIce, (UINT32)((S2CrIce >> 31) & 1U)
+    ));
+
+  if (DAGU_SMMU_FORCE_BYPASS) {
+    for (Index = 0; Index < Count; Index++) {
+      SmrValue = Smmu[(DAGU_SMMU_SMR_BASE + 4 * Index) / 4];
+      if ((SmrValue & 0x80000000U) == 0) {
+        continue;
+      }
+      if ((SmrValue & 0xFFFFU) != DAGU_UFS_STREAM_MEM) {
+        continue;
+      }
+      Smmu[(DAGU_SMMU_S2CR_BASE + 4 * Index) / 4] = 0x2;   // TYPE 0b10: bypass
+      DEBUG ((DEBUG_ERROR, "SMMU: forced bypass on group %u (smr=%08x)\n", Index, SmrValue));
+    }
+  }
+
+  // A short scan of the first few groups, useful when neither stream matched: it shows
+  // how the firmware laid out the groups.
+  for (Index = 0; Index < 8 && Index < Count; Index++) {
+    SmrValue = Smmu[(DAGU_SMMU_SMR_BASE + 4 * Index) / 4];
+    DEBUG ((DEBUG_ERROR, "SMMU: g%u=%08x\n", Index, SmrValue));
+  }
+}
+
 STATIC
 VOID
 EFIAPI
@@ -332,6 +798,10 @@ DaguLogTimer (
       mInitrdEnd
       ));
     DaguProbeUfs ();
+    DaguUfsRead ();
+    DaguBlockProbe ();
+    DaguUserdataProbe ();
+    DaguSmmuProbe ();
   }
 }
 
