@@ -976,3 +976,70 @@ The tree is back to the committed shim, which builds, and which moved the hardwa
 The first option is the one that stops fighting IOKit. The kext declares exactly one
 personality, IOClass AppleBringUpPMGR over IOProviderClass AppleARMIODevice, so if that
 provider existed the power manager would start by itself and AMFI would find what it wants.
+
+## The dependency chain behind the PMGR panic (2026-11-15 20:50)
+
+### Who needs whom
+
+```
+AMFI  (com.apple.driver.AppleMobileFileIntegrity, prelinked)
+  |  serviceMatching("ApplePMGRNub") + waitForMatchingService
+  v
+ApplePMGRNub      <- does not exist in this kernel
+  ^  created by
+AppleBringUpPMGR  <- class of ApplePMGR kext; personality:
+  |                   IOClass AppleBringUpPMGR
+  |                   IOProviderClass AppleARMIODevice
+  v  needs a provider of class
+AppleARMIODevice  <- NOT in this kernel: 0 symbols in kernel.macho,
+  ^                  and not in the open-source XNU tree either
+  |  would be produced by
+platform expert   <- ours is ArmDTPlatform : IODTPlatformExpert
+```
+
+### Where it breaks
+
+`IODTPlatformExpert::createNub` is unconditional:
+
+~~~c
+IODTPlatformExpert::createNub( IORegistryEntry * from )
+{
+    nub = new IOPlatformDevice;      /* always the base class */
+    if (nub) { if (!nub->init( from, gIODTPlane )) { ... } }
+    return nub;
+}
+~~~
+
+So every device tree node becomes a plain `IOPlatformDevice`. On Apple silicon the platform
+expert is `AppleARMPlatform`, which returns an `AppleARMIODevice` instead, and that is the
+class `ApplePMGR` matches on. We replace the platform expert with `ArmDTPlatform`
+(`IOPlatformExpert` > `IODTPlatformExpert` > `ArmDTPlatform`), so the subclass never appears,
+`ApplePMGR` never starts, no `ApplePMGRNub` is created, and AMFI panics.
+
+### Why the shim only moved the panic
+
+Publishing a fabricated `ApplePMGRNub` satisfied the AMFI lookup but left the real kext
+unstarted. Something in that path then tried to load `com.apple.driver.ApplePMGR`, whose
+`ApplePMGR` class is already in `__kernel__`, giving the duplicate-class panic instead.
+
+### The dependency-correct fix
+
+Define `AppleARMIODevice` ourselves (the name is what `IOProviderClass` matches, and the class
+is absent, so nothing collides) as a subclass of `IOPlatformDevice`, and override
+`ArmDTPlatform::createNub` to instantiate it. Then:
+
+| Step | Effect |
+| --- | --- |
+| DT nodes publish as `AppleARMIODevice` | still an `IOPlatformDevice`, so existing matches keep working |
+| `ApplePMGR` personality matches | the real `AppleBringUpPMGR` starts, on its own terms |
+| it creates the real `ApplePMGRNub` | AMFI finds what it waits for |
+| `sheng_pmgr_run` becomes unnecessary | the shim can go, or stay as a no-op |
+
+This is the path that stops fighting IOKit: instead of fabricating the object AMFI looks for,
+it supplies the provider the kext declares a dependency on.
+
+### Risk
+
+`AppleBringUpPMGR` will run real Apple code against a Qualcomm device tree. It may read a
+property the ADT does not have and fail, or fault. That is the next thing the panel will
+tell us, and it is a genuinely different failure from the two seen so far.
