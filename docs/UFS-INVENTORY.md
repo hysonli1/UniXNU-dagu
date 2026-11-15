@@ -1112,3 +1112,71 @@ Get a `NativeUfs` instance started. Two ways, both local to the device repositor
    matches, which is the design-correct route but needs platform work first.
 
 Option 1 is the UFS task. Option 2 is the platform task. They should not be mixed again.
+
+## Found it: the platform expert publishes no nubs at all (2026-11-15 21:10)
+
+### Two earlier conclusions were wrong, and this is why
+
+Wrong conclusion 1: "a static archive driver has no IOKit personality, so it can never
+match". The built kernel contains both personalities for our driver:
+
+~~~
+{ IOClass = NativeUfs; IOProviderClass = IOPlatformDevice; IOProbeScore = 1000 }
+{ IOClass = NativeUfs; IOMatchCategory = NativeUfsRoot;
+  IOProviderClass = IOPlatformExpertDevice; IOProbeScore = 500 }
+~~~
+
+so the driver is registered and would match. The same output also shows ArmDTPlatform, ArmCpu
+and NativeAES personalities, so archive drivers do get theirs.
+
+The real gate is in ArmDTPlatform:
+
+~~~c
+bool ArmDTPlatform::createDeviceNubs (IOService *provider)
+{
+    IORegistryEntry *bus = provider->childFromPath ("arm-io", gIODTPlane);
+    if (bus == nullptr) {
+        return false;      /* no /arm-io, so no device nubs at all */
+    }
+~~~
+
+and the file header states the full requirement: the DT must contain /chosen with a CHRP
+NVRAM proxy, /options, /cpus, /arm-io and /defaults.
+
+### What the board device tree actually has
+
+| Node | Present |
+| --- | --- |
+| cpus | yes, from the SoC dtsi |
+| **arm-io** | **no** |
+| chosen | no |
+| options | no |
+| defaults | no |
+
+### The chain that explains the silence
+
+~~~
+no /arm-io
+  -> ArmDTPlatform::createDeviceNubs returns false
+  -> no IOPlatformDevice nubs published for any device node
+  -> NativeUfs personality (IOProviderClass IOPlatformDevice) has nothing to match
+  -> NativeUfs::start never called
+  -> hostBringUp never runs, gHost.ready stays false
+  -> native_ufs_store_open answers "no root layout"
+~~~
+
+Every layer above that is verified good: controller working, driver linked with 102 symbols,
+the 23 undefined symbols resolved to 0, store interface well defined.
+
+### What this means
+
+The UFS blocker is a device tree problem, not a driver problem. The DTS needs the nodes the
+platform path consumes: /arm-io carrying the device nodes, /chosen with a CHRP NVRAM proxy,
+/options and /defaults.
+
+It also explains a symptom seen many times and never understood: "No _nvramController". The
+CHRP NVRAM proxy under /chosen is exactly what ArmDTPlatform requires for IODTNVRAM, and it
+is absent.
+
+This belongs to the UFS task: without those nodes the storage driver cannot match, however
+correct the driver itself is.
