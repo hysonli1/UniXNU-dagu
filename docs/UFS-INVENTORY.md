@@ -551,3 +551,50 @@ the same digest and still carried the driver, because the link line came from ca
 and the `board.toml` edit was made with a bulk string replace that mangled the `archives`
 list. It was restored with `git checkout`. Structural files need line-precise edits, not
 pattern replacements.
+
+## Why `NativeUfs` prints nothing (2026-11-15 19:00)
+
+Passing `native-ufs-probe=3` changed nothing: the boot log is identical and not one line
+starts with `NativeUfs`.
+
+### The boot argument is not the problem
+
+The payload really carries it:
+
+~~~
+args = "-v serial=3 native-ufs-probe=3"
+~~~
+
+and boot arguments do work on this board (`debug=0x14e` changed the log volume earlier).
+
+### The driver never gets instantiated
+
+`Info.plist` declares:
+
+~~~
+<key>IOProviderClass</key><string>IOPlatformDevice</string>
+<key>IOProbeScore</key><integer>1000</integer>
+~~~
+
+So it only starts against an **IOPlatformDevice** nub. The ADT does carry a `ufshc` node
+(status okay, PHY link, no interrupt), but nothing turns that node into an IOPlatformDevice,
+so IOKit has no candidate to match and `NativeUfs::start` is never called.
+
+The driver also has a second gate:
+
+~~~c
+native_ufs_probe_requested = probe != 0;   /* 0 means watch, never touch */
+~~~
+
+Both conditions have to hold before it does anything.
+
+### Two ways forward
+
+1. **Make the platform expert publish an IOPlatformDevice for `ufshc`.** That is the
+   intended design, but it means teaching ArmDTPlatform about this node.
+2. **Point the personality at a provider this board already has.** The driver works from
+   compiled-in physical addresses (`GCC_BASE`, `UFS_HC_BASE`), so it does not need anything
+   from the provider beyond being started. Matching a provider that exists is enough for a
+   bring-up test, and it is a one-line change in the driver `Info.plist`.
+
+Option 2 is the cheap experiment; option 1 is the correct long-term shape.
