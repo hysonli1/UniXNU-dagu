@@ -240,6 +240,73 @@ FlushLog (
   FreePool (Handles);
 }
 
+//
+// Read-only UFS probe. The SM8250 offsets come from Linux gcc-sm8250.c: every UFS
+// clock branch there sits 8 to 24 bytes below the SM8550 value ShengUfs ships, so the
+// SM8550 constants would read the wrong registers. Nothing is written: if the GDSC and
+// the AXI branch look alive, the controller registers are read once and printed.
+//
+#define DAGU_GCC_BASE            0x00100000U
+#define DAGU_GCC_UFS_PHY_GDSCR   0x77004U
+#define DAGU_GCC_UFS_PHY_AXI     0x77010U
+#define DAGU_GCC_UFS_PHY_AHB     0x77018U
+#define DAGU_GCC_UFS_PHY_TX0     0x7701cU
+#define DAGU_GCC_UFS_PHY_RX0     0x77020U
+#define DAGU_GCC_UFS_PHY_UNIPRO  0x7705cU
+#define DAGU_GCC_UFS_PHY_ICE     0x77064U
+#define DAGU_GCC_UFS_PHY_AUX     0x7709cU
+#define DAGU_UFS_HC_BASE         0x01d84000U
+
+STATIC
+VOID
+DaguProbeUfs (
+  VOID
+  )
+{
+  volatile UINT32  *Gcc;
+  volatile UINT32  *Hc;
+  UINT32           Gdsc, Axi, Ahb, Tx, Rx, Unipro, Ice, Aux;
+  UINT32           Cap, Ver, Is, Hcs, Hce, Utrlba;
+  BOOLEAN          Powered, BusClocks;
+
+  Cap = Ver = Is = Hcs = Hce = Utrlba = 0;
+  Gcc = (volatile UINT32 *)(UINTN)DAGU_GCC_BASE;
+
+  Gdsc   = Gcc[DAGU_GCC_UFS_PHY_GDSCR / 4];
+  Axi    = Gcc[DAGU_GCC_UFS_PHY_AXI / 4];
+  Ahb    = Gcc[DAGU_GCC_UFS_PHY_AHB / 4];
+  Tx     = Gcc[DAGU_GCC_UFS_PHY_TX0 / 4];
+  Rx     = Gcc[DAGU_GCC_UFS_PHY_RX0 / 4];
+  Unipro = Gcc[DAGU_GCC_UFS_PHY_UNIPRO / 4];
+  Ice    = Gcc[DAGU_GCC_UFS_PHY_ICE / 4];
+  Aux    = Gcc[DAGU_GCC_UFS_PHY_AUX / 4];
+
+  // GDSCR bit31 is PWR_ON; CBCR bit31 is CLK_OFF. A branch with bit0 set but
+  // bit31 also set is hardware gated and wakes on access, which is normal.
+  Powered   = (BOOLEAN)((Gdsc & 0x80000000U) != 0);
+  BusClocks = (BOOLEAN)(((Axi & 0x80000000U) == 0) && ((Axi & 0x1U) != 0));
+
+  if (Powered && BusClocks) {
+    Hc = (volatile UINT32 *)(UINTN)DAGU_UFS_HC_BASE;
+    Cap    = Hc[0x00 / 4];
+    Ver    = Hc[0x08 / 4];
+    Is     = Hc[0x20 / 4];
+    Hcs    = Hc[0x30 / 4];
+    Hce    = Hc[0x34 / 4];
+    Utrlba = Hc[0x50 / 4];
+  }
+
+  DEBUG ((
+    DEBUG_ERROR,
+    "UFS: gdsc=%08x axi=%08x ahb=%08x unipro=%08x\n"
+    "UFS: tx0=%08x rx0=%08x ice=%08x aux=%08x\n"
+    "UFS: powered=%u bus=%u cap=%08x ver=%08x\n"
+    "UFS: is=%08x hcs=%08x hce=%08x utrlba=%08x\n",
+    Gdsc, Axi, Ahb, Unipro, Tx, Rx, Ice, Aux,
+    (UINT32)Powered, (UINT32)BusClocks, Cap, Ver, Is, Hcs, Hce, Utrlba
+    ));
+}
+
 STATIC
 VOID
 EFIAPI
@@ -264,6 +331,7 @@ DaguLogTimer (
       mInitrdStart,
       mInitrdEnd
       ));
+    DaguProbeUfs ();
   }
 }
 
