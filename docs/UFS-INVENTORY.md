@@ -704,3 +704,44 @@ see whether they apply to xnu-10063.141.1 now that the tree has moved. The comme
 they fail may be stale. If they apply, `boot_progress_poll` resolves, PMGR runs, and one of
 the two known panics disappears. That is a build-and-read-the-log experiment, no hardware
 risk on the UFS path.
+
+## Verified: both platform patches apply, in order (2026-11-15 19:35)
+
+Measured with `patch -p1` against the extracted XNU source, not inferred:
+
+| Test | Command | Result |
+| --- | --- | --- |
+| `sheng-platform-power.patch` alone | `patch -p1 --dry-run` | **rc=0**, applies cleanly |
+| `zzz-boot-progress.patch` alone | `patch -p1 --dry-run` | rc=1, hunk #4 of `bsd_init.c` fails |
+| power, then progress | apply, then `--dry-run` | **rc=0, 0 failures** |
+| revert power | `patch -p1 -R` | rc=0, source restored |
+
+The failing hunk explains itself. It wants to insert into:
+
+~~~c
+#if defined(XNU_SHENG_PMGR) && XNU_SHENG_PMGR
+	extern void sheng_pmgr_run(void);
++	boot_progress_stage("original PMGR nub start");
+	sheng_pmgr_run();
+#endif
+~~~
+
+and that `#if XNU_SHENG_PMGR` block **is what `sheng-platform-power.patch` adds**. The two
+patches are complementary, not alternatives. Applied in the wrong order, or without the
+dependency, the second one fails exactly as the series comments claim.
+
+So the note "fails on xnu-10063.141.1" was a misdiagnosis of an ordering problem, not a real
+incompatibility.
+
+### What this changes
+
+`boot_progress_poll` stops being a missing dependency once progress is enabled, and PMGR runs
+once power is enabled, which is also the likely source of `AMFI: No PMGR root`.
+
+### Risk to check before enabling
+
+The arch series runs before the device series. `zzz-boot-progress` touches
+`osfmk/console/video_console.c` and `pexpert/arm/pe_kprintf.c`, and both `dagu-kprintf-release`
+and `dagu-video-physical` touch the same files. Our device patches may therefore fail once
+progress lands. That is the next thing to verify, the same way: dry-run the device series on
+top of the arch result before rebuilding.
