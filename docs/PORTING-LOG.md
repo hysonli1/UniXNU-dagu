@@ -494,3 +494,24 @@ AdvLoggerPkg compile (a test DXE driver that only includes the header), so the i
 question is answered without the DebugLib entanglement. Only then wire DaguDebugLib, and
 keep the FAT log path working in parallel. The logfs channel already covers firmware logs,
 so this remains an optimisation rather than a blocker.
+
+## QR export settled on the reliable profile (2026-11-15 08:35)
+
+The fast (1320/1700) and turbo (2921) profiles were implemented and did work, but the
+larger symbols read back inconsistently on the panel. The export is back to the
+systematic 720-byte profile and the LT fountain encoder was removed:
+
+- ONESEND_BLOCK_RELIABLE 720, profile byte 0, no fountain code.
+- mBlockLength is a fixed 720; the three larger profiles are gone.
+- Frame cadence stays aligned with OneSend: 1000/500/250/180/125 ms, default 250.
+
+Two fixes from the earlier work are kept because they addressed real defects:
+
+| Fix | Symptom it removes |
+| --- | --- |
+| Back buffer cached in a static, allocated once | A second visit to Tools -> Advanced Logger could not get the same 11 MB block back and appeared to hang |
+| Transcript budget 1 MiB | The ring holds 8 MiB; formatting all of it on a second visit took long enough to look like a hang |
+
+What remains from the protocol investigation, kept in QR-LOG.md: only four block lengths
+are legal, the profile byte in the header must match, and the QR region must use the full
+panel height because the symbol is square.
