@@ -814,3 +814,51 @@ because the guarded call compiles out without the define.
 The UFS port is not blocked on UFS. It is blocked on the sheng platform power integration,
 which this tree does not carry. Everything below that is done: controller verified, symbols
 resolved, driver linked, patches applied in a working order.
+
+## Where the port actually stands (2026-11-15 20:05)
+
+### The wall, measured
+
+`XNU_SHENG_PMGR=1` requires two archives that this checkout cannot produce:
+
+| Archive | Expected path | Builder in tree | Source in tree |
+| --- | --- | --- | --- |
+| `libShengPlatformPower.a` | `build/sheng-platform-power/` | **none** | **none** |
+| `libBootProgress.a` | `build/boot-progress/` | **none** | **none** |
+
+Searched for both by name across `kits/`, `drivers/`, `scripts/` and the whole checkout:
+the only hit is `_sheng_pmgr_run` inside `kits/XnuPrelink/fixtures/fileset-24A446-symbols.json`,
+a symbol list, not an implementation. `scripts/audit-amfi-pmgr-contract.py` only verifies the
+AMFI to PMGR boundary in an original binary; it does not build anything.
+
+### Everything below that wall is done
+
+| Layer | Evidence |
+| --- | --- |
+| UFS controller up | `ver=0x0300`, `hce=1`, GDSCR powered, every link clock running |
+| Firmware read path | 124 BlockIo devices, GPT parsed, partitions identified by their own strings |
+| userdata characterised | 106.7 GiB, ICE-encrypted (`magic1024=39F9AC63`) |
+| SMMU parameters | base `0x15000000`, UFS streams `0x0e0` and `0x4e0` |
+| ShengUfs symbols | 23 undefined to 0; 15 storage symbols bound, 15/15 confirmed after a rebuild |
+| Driver linked | 102 `NativeUfs` symbols in `kernel.macho` |
+| Device tree | `status` + PHY link, deliberately no `interrupts` (that one property froze the boot) |
+| Patch series | power then progress then ours; all four apply; kernel builds (`9bfa693e`) |
+
+### Why the last panic happens, in the project own words
+
+`scripts/unixnu/payload.py`:
+
+> native UFS root boot needs exactly one pmgr=2; **the unchanged target AMFI otherwise
+> panics with No PMGR**
+
+That is precisely the panic on the panel. It is not caused by the UFS driver, and it is not
+something this work introduced.
+
+### What a continuation would need
+
+1. Obtain `ShengPlatformPower` (the `sheng_pmgr_run()` implementation) for SM8250, or
+2. Write one: it has to start the ApplePMGR nub early enough for AMFI, which is platform
+   work rather than storage work, and
+3. the same for `libBootProgress` if the boot progress hooks are wanted.
+
+None of the three is reachable from the code in this checkout.
