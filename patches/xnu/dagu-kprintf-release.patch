@@ -41,12 +41,12 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  #endif /* !defined(XNU_TARGET_OS_BRIDGE) */
  		gc_enable( !graphics_now );
 +/*
-+ * dagu: gc_enable(FALSE) turns disableConsoleOutput back on and clears gc_enabled,
-+ * because the boot progress image is meant to own the screen. This board has no
-+ * serial console, so keep the text console alive to make the kernel log readable.
++ * dagu: gc_enable(FALSE) also clears the character ring (gc_buffer_size = 0), and
++ * gc_scroll_up returns immediately while that ring is empty. Setting gc_enabled by
++ * hand therefore painted characters but never scrolled: every new line simply
++ * overwrote the last one. Enable the text console properly so the ring exists.
 + */
-+		disableConsoleOutput = FALSE;
-+		gc_enabled = TRUE;
++		gc_enable( TRUE );
  		gc_acquired = TRUE;
  		gc_desire_text = FALSE;
  		break;
