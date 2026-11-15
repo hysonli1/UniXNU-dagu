@@ -951,3 +951,28 @@ has to supply one, which is the same shape of work the ADT normally does.
 
 Everything else is unchanged and still verified: the UFS driver stays linked at 102 symbols,
 the four patches apply in order, and the kernel builds with `XNU_SHENG_PMGR=1`.
+
+## Starting the existing class is not available this way (2026-11-15 20:40)
+
+Tried the follow-up the panic suggested: instantiate the ApplePMGR class that is already in
+__kernel__ instead of publishing a lookalike nub.
+
+OSMetaClass::lookup does not exist in this XNU. Grepping libkern/libkern/c++/OSMetaClass.h
+for "lookup" returns one hit, and it is a comment, not a declaration. The compiler agrees:
+no member named lookup in OSMetaClass. So there is no class-by-name instantiation path in
+xnu-10063.141.1, and the shim cannot reach the existing ApplePMGR that way.
+
+The tree is back to the committed shim, which builds, and which moved the hardware panic from
+"No PMGR root" to the duplicate-class report.
+
+### What is left to try, in order of cost
+
+| Option | Idea | Cost |
+| --- | --- | --- |
+| ADT node | give the platform expert a node that yields AppleARMIODevice, so the existing ApplePMGR personality matches on its own terms | medium: need to know what ArmDTPlatform requires before it publishes that class |
+| Platform expert hook | start the nub from inside the platform expert rather than from bsd_init | medium, and more correct than a shim |
+| Keep the fabricated nub | accept the duplicate panic and find what triggers the kext load | unknown, and it fights the platform |
+
+The first option is the one that stops fighting IOKit. The kext declares exactly one
+personality, IOClass AppleBringUpPMGR over IOProviderClass AppleARMIODevice, so if that
+provider existed the power manager would start by itself and AMFI would find what it wants.
