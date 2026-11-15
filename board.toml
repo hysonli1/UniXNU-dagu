@@ -124,6 +124,13 @@ unixnu = "../UniXNU"
 chip_id = "356"
 unique_chip_id = "required"
 
+# The APFS root volume the kernel mounts, read from the OS window of the target image:
+# hdiutil attach 044-76040-038.dmg, then diskutil info on the (System) volume gives
+# Volume UUID 04769D26-2CA0-4825-B443-E2E5F88300F2, name
+# DawnUpdate21H461.J120J121J207J208OS. The ADT generator turns this into
+# /chosen/root-matching so XNU picks that IOMedia.
+root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
+
 # userdata partition geometry, read from the tablet GPT (entry 34, lba 4096 bytes).
 # first_lba 0x290000 and last_lba 0x1D3AFFA match the sysfs start/size divided by 8.
 [userdata]
