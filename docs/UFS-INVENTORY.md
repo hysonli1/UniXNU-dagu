@@ -1318,3 +1318,67 @@ separate grow step or a stock firmware flash that includes the partition table.
 
 Tested on the running recovery before any split: the check mode pushed the bundle, verified
 SHA256SUMS for the four files, read both GPT regions and reported the original table present.
+
+## Dual-boot split achieved, and what it cost (2026-11-16 02:15)
+
+### Final state
+
+| Partition | Size | Contents |
+| --- | --- | --- |
+| userdata (sda34) | 62,997,397,504 bytes = 58.67 GiB | fresh F2FS, Android boots normally |
+| unixnu (sda35) | 51,539,607,552 bytes = 48 GiB | empty, reserved for UniXNU |
+| tail gap | 1,028,096 bytes | alignment |
+
+Both GPT regions were read back and are **byte identical to the planned images**.
+
+### The failure that cost the evening, and its proof
+
+`partition.py apply` shrinks F2FS with `F2FS_IOC_RESIZE_FS` and then writes the table. The
+ioctl reported `errno=11` (EAGAIN) and the helper called it a failure, but the resize had in
+fact happened: the superblock reported the new block count afterwards. What it left behind was
+a filesystem TWRP could mount and fsck could pass, but Android would not mount, so the tablet
+fell into the MIUI data-wipe screen.
+
+Isolated by a single-variable test: the original GPT was restored, leaving the shrunk
+filesystem in the full-size partition, and Android still refused to boot. That rules out the
+partition table and points at the filesystem the kernel resize produced. Attempts that changed
+nothing: fsck to clear the fsck checkpoint flag, checkpoint CRC repair, disabling MTP, mounting
+with minimal options. Diagnostics that came up empty: pstore (not populated), misc BCB (all
+zeroes), dropbox (no failure record).
+
+### What worked
+
+Inverted order, no resize at all:
+
+1. `partition.py plan --size-gib 48` only computes, it writes nothing.
+2. `write_gpt.sh apply "SPLIT <serial>"` writes the planned table, backup region first with a
+   readback, then the primary, then both again. No filesystem is touched.
+3. Restart recovery so the kernel re-reads the table. **This step is not optional**: formatting
+   before the restart would create a filesystem for the old, larger partition.
+4. `Wipe` then `Format Data` in TWRP, which builds a fresh F2FS at the new size.
+5. Boot Android.
+
+### Tooling now in the tree
+
+| File | Purpose |
+| --- | --- |
+| `scripts/dual_sys/write_gpt.sh` | writes the planned split, no filesystem work |
+| `scripts/dual_sys/restore.sh` | writes the original table back, no filesystem work |
+| `scripts/dual_sys/restore_gpt.py` | host driver for restore.sh; reuses a bundle left by a check run |
+| `scripts/dual_sys/f2fs-shrink.c` | geometry-only superblock comparison; see the earlier note |
+
+### Next: UniXNU onto unixnu
+
+The board still points at the old userdata geometry and must be repointed at unixnu before any
+image is built or flashed:
+
+```toml
+[userdata]
+first_lba = 18067200      # unixnu start
+last_lba  = 30650111      # unixnu end
+lba_bytes = 4096
+```
+
+Then rebuild the userdata image sized for 48 GiB, and flash it with
+`fastboot flash unixnu <image>`. The build command still defaults to userdata, which would
+write over Android.
