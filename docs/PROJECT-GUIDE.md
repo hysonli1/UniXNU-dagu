@@ -62,6 +62,42 @@ PBL → XBL → ABL → BootShim → Mu-Silicium UEFI → UniXNU 菜单 → Darw
 
 注意两处不对称：`shared-folder` 和 `tools` 只存在于 Windows 侧，Mac 通过 VMware 挂载点访问共享目录；`inputs` 和 `uefi-dagu` 只在 Mac 侧。
 
+### Windows 工作区目录说明
+
+Windows 侧不编译任何东西，它只负责连设备、存镜像、做分区操作。所以这里没有源码树，
+只有四类东西：
+
+| 目录 | 大小 | 作用 |
+| --- | --- | --- |
+| **`dagu-measured\images\`** | 24 GB | **历次测试的 boot 镜像库**（62 个文件）。文件名即用途，例如 `boot-unixnu2.img` 是当前在测的、`boot-smmu0e0.img` 是改 SMMU stream 那次、`boot-bank64.img` 是扩 bank 探测那次 |
+| `dagu-measured\backup\` | 329 MB | **刷机前的原厂镜像备份**：`boot_a.img`、`dtbo_a.img`、`logfs-original.bin` 等。**不要删**，出问题要还原 |
+| `dagu-measured\tools\` | — | 早期写的小脚本（`gpt.sh`、`logfs.py`、`measure.sh`），已被 `dual_sys\` 取代 |
+| `dagu-measured\logs\` | 空 | 预留的日志存放位置 |
+| **`dual_sys\`** | 0.3 MB | **双系统分区工具的工作副本**：从 Mac 的 `UniXNU/scripts/dual_sys/` 复制过来，因为设备连在 Windows 上，`adb` 也在这边。含 `partition.py`、`f2fs-shrink`（编译好的静态 AArch64）、`write_gpt.sh`、`restore_gpt.py`、`restore.sh` |
+| **`tools\twrp\`** | 128 MB | TWRP recovery 镜像 `RE0479boot\boot.img`，用于临时启动进 recovery |
+| **`shared-folder\`** | 10 GB | 与 Mac 的交换目录，见下表 |
+| `PROJECT-GUIDE.md` | — | 本文档的工作副本 |
+| `unixnu-dagu-3.code-workspace` | — | VS Code 工作区文件 |
+
+#### `shared-folder\` 里有什么
+
+| 文件 | 大小 | 用途 |
+| --- | --- | --- |
+| `iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw` | 6.8 GB | **目标固件**（Mac 上 `inputs/` 里也有一份） |
+| `Xcode_15.4.xip` | 3.4 GB | Xcode 安装包（已装好，可删） |
+| `aarch64-unknown-linux-musl-x86_64-darwin.tar.gz` | 149 MB | 交叉编译工具链（已解压到 Mac，可删） |
+| `cmake.tar.gz` | 77 MB | CMake 安装包（已装好，可删） |
+| `img2simg_mac.zip` | 14 KB | **稀疏镜像转换工具**，见第五章 |
+
+#### 日常操作在哪执行
+
+| 任务 | 在哪个目录 |
+| --- | --- |
+| 刷 boot 镜像 / 启动测试 | 任意（用绝对路径指定镜像） |
+| 双系统分区操作 | `dual_sys\`（`partition.py` 依赖同目录的 `f2fs-shrink`） |
+| 传镜像到设备 | 任意（`adb push` 用绝对路径） |
+| 从 Mac 拉文件 | 任意（`scp` 用绝对路径） |
+
 常用命令里的路径都基于上表：
 
 ```bash
