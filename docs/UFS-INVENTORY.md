@@ -908,3 +908,46 @@ here. It is a **compatibility shim**: an IOService named `ApplePMGRNub`, with a 
 The awkward part is the vtable geometry: AMFI dispatches at slot 321 and 324 of the provider,
 so the provider has to be a genuine IOService-descendant of the same shape the original
 ApplePMGRNub used, not a hand-built struct.
+
+## The PMGR shim moved the panic, and showed why the reference does not do this (2026-11-15 20:30)
+
+### What changed on hardware
+
+| Before the shim | With the shim |
+| --- | --- |
+| `AMFI: No PMGR root` | `OSMetaClass: Kext com.apple.driver.ApplePMGR class ApplePMGR is a duplicate; kext __kernel__ already has a class by that name` |
+
+So the service was found: AMFI stopped complaining about a missing power manager and the boot
+moved on. The new panic is a different problem, which is real progress.
+
+### Why the new panic happens
+
+`com.apple.driver.ApplePMGR` declares exactly one personality:
+
+| Key | Value |
+| --- | --- |
+| `IOClass` | `AppleBringUpPMGR` |
+| `IOProviderClass` | `AppleARMIODevice` |
+
+It does **not** publish `ApplePMGRNub`, and it does not declare `ApplePMGR` either, yet the
+panic names `ApplePMGR` as the duplicate with `__kernel__`. That means the kext binary defines
+`ApplePMGR` and the prelinked kernel already carries a copy. Normally the kext never loads, so
+the two never meet; with our nub present something went down the kext load path and the
+classes collided.
+
+### What this says about the reference implementation
+
+`sheng_pmgr_run()` almost certainly does **not** fabricate a `ApplePMGRNub`. It must start the
+power manager that already exists in `__kernel__`, and that path is what creates the real nub
+AMFI reads. Creating one by hand satisfies AMFI lookup but sends IOKit down a load path the
+platform never takes.
+
+### Next step
+
+Change `sheng_pmgr_run()` to start the existing `ApplePMGR` class instance instead of
+instantiating a lookalike: look the class up with `OSMetaClass::lookup("ApplePMGR")`, allocate
+it, and let IOKit start it. If that class needs an `AppleARMIODevice` provider, the board also
+has to supply one, which is the same shape of work the ADT normally does.
+
+Everything else is unchanged and still verified: the UFS driver stays linked at 102 symbols,
+the four patches apply in order, and the kernel builds with `XNU_SHENG_PMGR=1`.
