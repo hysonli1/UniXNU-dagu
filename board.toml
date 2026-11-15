@@ -33,6 +33,7 @@ archives = [
   # script that follows rebuilds the same archive without that flag and adds the
   # public IOBlockStorageDevice base class the kernelcache does not export.
   "build-sheng-ufs-dagu.py",
+"build-sheng-platform-power-dagu.py",
   "build-libpthread-kernel.py",
 ]
 
