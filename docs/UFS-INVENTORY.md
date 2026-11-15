@@ -598,3 +598,52 @@ Both conditions have to hold before it does anything.
    bring-up test, and it is a one-line change in the driver `Info.plist`.
 
 Option 2 is the cheap experiment; option 1 is the correct long-term shape.
+
+## The activation path is missing, not broken (2026-11-15 19:15)
+
+The driver is linked and silent. Chasing why turned up a structural answer rather than a
+bug.
+
+### Archive drivers are never matched by IOKit
+
+`Info.plist` personalities work because `emit_prelink` copies the entries of the original
+kernelcache into `__PRELINK_INFO`; it only *selects*, it never *adds*. A driver compiled to
+a static archive has no entry there, so IOKit has no candidate and `start()` is never
+called. That is why `native-ufs-probe=3` changes nothing even though the payload really
+carries `args = "-v serial=3 native-ufs-probe=3"`.
+
+### RamBlock is not a counterexample, it is the pattern
+
+`RamBlock` ships no `Info.plist` either. It is driven by kernel side calls into its
+`extern "C"` hooks (`native_ram_block_volume_seed`, `native_ram_block_volume_device`), which
+some patch in the mount path invokes. `NativeUfs` has the same shape: `start()` requires an
+`IOPlatformExpertDevice` provider and is meant to be reached from the platform, not found by
+matching.
+
+### The patches that would do it are absent from this tree
+
+The arch patch series is empty, and both patches the profile comment names as prerequisites
+are missing:
+
+| Patch | Purpose | Present |
+| --- | --- | --- |
+| `zzz-boot-progress.patch` | the boot progress hook that `boot_progress_poll` belongs to | **no** |
+| `sheng-platform-power.patch` | platform power setup the above needs as context | **no** |
+
+Both are commented out of every series with the same note: "fails on xnu-10063.141.1". So
+the sheng reference board runs with platform patches this checkout does not contain.
+
+### What that means
+
+The remaining work is no longer "fix a driver": it is **port the platform patch set** that
+creates the IOPlatformDevice, wires the storage stack into the mount path and provides the
+boot-progress hook. Without those sources in the tree, that is a from-scratch effort, not an
+edit.
+
+### Cheaper alternative that stays inside what we control
+
+`NativeUfs::start` does its work from compiled-in addresses and only insists on an
+`IOPlatformExpertDevice` provider. A small board patch could call it directly from the same
+place `DarwinBoot` hands off, or from a `bsd_init` hook, skipping both the IOKit match and
+the missing platform patches. That is a legitimate bring-up shortcut and it is fully inside
+our own device repository.
