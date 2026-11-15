@@ -745,3 +745,29 @@ The arch series runs before the device series. `zzz-boot-progress` touches
 and `dagu-video-physical` touch the same files. Our device patches may therefore fail once
 progress lands. That is the next thing to verify, the same way: dry-run the device series on
 top of the arch result before rebuilding.
+
+## Verified: the arch patches do not conflict with ours (2026-11-15 19:45)
+
+`zzz-boot-progress` touches `osfmk/console/video_console.c` and `pexpert/arm/pe_kprintf.c`,
+and both of our device patches touch the same two files, so a conflict was plausible. Tested
+against the extracted source by applying the arch pair for real and then dry-running ours:
+
+| Step | Result |
+| --- | --- |
+| apply `sheng-platform-power` | rc=0 |
+| apply `zzz-boot-progress` | rc=0 |
+| dry-run `dagu-video-physical` on top | **rc=0** |
+| dry-run `dagu-kprintf-release` on top | **rc=0** |
+| revert progress, then power | rc=0, rc=0 |
+
+So the arch pair can be enabled without breaking our patches, as long as power comes before
+progress. Nothing about the ordering problem blocks us any more.
+
+### What enabling them should change
+
+| Patch | Effect | Measured expectation |
+| --- | --- | --- |
+| `sheng-platform-power` | calls `sheng_pmgr_run()` from `bsd_init` | removes `AMFI: No PMGR root`, which is the last panic we saw |
+| `zzz-boot-progress` | `boot_progress_init/stage/start` | resolves `boot_progress_poll`, which the driver references as a weak symbol |
+
+Both are progress the boot needs regardless of whether UFS ever mounts anything.
