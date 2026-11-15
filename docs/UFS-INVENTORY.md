@@ -771,3 +771,46 @@ progress. Nothing about the ordering problem blocks us any more.
 | `zzz-boot-progress` | `boot_progress_init/stage/start` | resolves `boot_progress_poll`, which the driver references as a weak symbol |
 
 Both are progress the boot needs regardless of whether UFS ever mounts anything.
+
+## The AMFI panic is a known, documented requirement (2026-11-15 19:55)
+
+Enabling `XNU_SHENG_PMGR=1` fails at `test -f "$PMGR_ARCHIVE"` because it wants
+`build/sheng-platform-power/libShengPlatformPower.a`, which nothing in this tree builds.
+
+But `scripts/unixnu/payload.py` states the contract outright:
+
+~~~python
+raise Error('native UFS root boot needs exactly one pmgr=2; '
+            'the unchanged target AMFI otherwise panics with No PMGR')
+~~~
+
+and then:
+
+~~~python
+if not any(line.split()[-1:] == ['_sheng_pmgr_run'] for line in symbols.splitlines()):
+    raise Error('the native UFS root kernel lacks the linked sheng PMGR integration')
+~~~
+
+So two independent confirmations:
+
+1. `AMFI: No PMGR root` is exactly what this project expects when PMGR integration is absent.
+   It is not a new bug we introduced, and it is not caused by the UFS driver.
+2. A UFS root boot requires `_sheng_pmgr_run` linked plus `pmgr=2` in the boot args, and
+   that symbol comes from an archive this checkout cannot produce.
+
+### Verified state of the build
+
+| Configuration | Result |
+| --- | --- |
+| all four patches, `XNU_SHENG_PMGR` unset | **kernel builds**: sha256 `9bfa693e...` |
+| same, `XNU_SHENG_PMGR=1` | fails: `libShengPlatformPower.a` missing |
+
+In the successful build the driver is still linked (102 `NativeUfs` symbols) and
+`boot_progress_*` leaves no symbols because it is header-only. `sheng_pmgr_run` is absent
+because the guarded call compiles out without the define.
+
+### What this settles
+
+The UFS port is not blocked on UFS. It is blocked on the sheng platform power integration,
+which this tree does not carry. Everything below that is done: controller verified, symbols
+resolved, driver linked, patches applied in a working order.
