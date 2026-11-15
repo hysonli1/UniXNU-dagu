@@ -88,3 +88,38 @@ Two more errors appear in the kernel log itself:
 2. Only if the NVRAM error survives that: investigate whether IODTNVRAM is published
    late rather than missing.
 3. Later: SPSSDxe, and the pipa Qualcomm binaries, when TZ-backed services matter.
+
+---
+
+## Update 2026-11-16 05:00: UFS reads, dual-boot split in place
+
+The statements above are superseded: partitions **have** been written now.
+
+### Current state
+
+| Item | State |
+| --- | --- |
+| UFS driver | runs, reads the GPT, completes SCSI commands (`ocs=0000`) |
+| Root image | flashed into the new `unixnu` partition, prefix hash verified |
+| Dual boot | userdata 58.67 GiB with Android booting, unixnu 48 GiB for UniXNU |
+| Kernel boot | reaches media publication, then `instruction fetch abort` |
+
+### The open problem
+
+The driver publishes a block device and XNU calls back into it, which faults at
+`NativeUfsBlock::doSynchronize` through vtable slot 172. The cause is incomplete ABI
+binding: `patches/shengufs-dagu.patch` binds 15 storage symbols but not the 194-slot
+dispatch table, and the original table has 6 null slots that a partial binding cannot fill.
+
+`docs/porting/driver-development.md` section 4 requires class layout, virtual method slots
+and symbol bindings together; only the third is in place.
+
+### The blocker to fixing it
+
+`scripts/audit-storage-interface.py` produces the binding data but requires
+`build/darwinboot-storage-native-metadata/gdb-stop.json`, a QEMU observation. This machine
+has no `qemu-system-aarch64`, no package manager and no working network, so the observation
+cannot be produced here. VerifiedRoot, the other prerequisite, is present and matches its pin.
+
+See `MILESTONE-2026-11-16-UFS-DUALBOOT.md` for the full account, including the two
+detours that cost most of this session and the measurements that ended them.

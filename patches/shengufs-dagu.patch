@@ -131,6 +131,39 @@ index 7f57a00..425f227 100644
  bool NativeUfsBlock::start (IOService *provider)
  {
    if (!bounceFree || !windowLock || !IOBlockStorageDevice::start (provider)) {
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d6..4165a55 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -105,7 +105,9 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
++  // dagu keeps Android on userdata and puts the UniXNU root image in the unixnu partition
++  // that the dual-boot split created, so this is the partition the root is read from.
++  static const char wanted[] = "unixnu";
+   bool found = false;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+@@ -131,7 +133,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     }
+     if (match) {
+       if (found) {
+-        *why = "duplicate userdata partition";
++        *why = "duplicate root partition";
+         return false;
+       }
+       layout->userdataFirst = le64 (entry + 32);
+@@ -140,7 +142,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     }
+   }
+   if (!found || layout->userdataLast < layout->userdataFirst) {
+-    *why = "no userdata partition";
++    *why = "no root partition named unixnu";
+     return false;
+   }
+   gRootDiagnostic.first = layout->userdataFirst;
 diff --git a/SmmuTakeover.h b/SmmuTakeover.h
 index c30f5a9..a3081d9 100644
 --- a/SmmuTakeover.h

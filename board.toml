@@ -134,8 +134,11 @@ root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 # userdata partition geometry, read from the tablet GPT (entry 34, lba 4096 bytes).
 # first_lba 0x290000 and last_lba 0x1D3AFFA match the sysfs start/size divided by 8.
 [userdata]
-first_lba = 0x290000
-last_lba = 0x1D3AFFA
+# The unixnu partition created by the dual-boot split: LBA 18067200..30650111 of sda,
+# 48 GiB, leaving userdata at 58.67 GiB with Android intact. Replacing the old userdata
+# geometry here matters: the default build and flash commands still target userdata.
+first_lba = 0x113AF00
+last_lba = 0x1D3AEFF
 lba_bytes = 4096
 
 # ADT defaults the OS profile does not supply.
