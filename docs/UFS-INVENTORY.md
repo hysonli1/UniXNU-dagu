@@ -76,3 +76,69 @@ resets, interrupt and PHY link listed above. That is the first concrete task.
 2. Fetch ShengUfs and diff its SM8550 constants against the table above.
 3. Decide the SMMU stream ID from the SoC dtsi iommu entries.
 4. Add the `ShengUfs` component to `board.toml` and the kernel flags it needs.
+
+## SM8250 GCC offsets, measured from Linux gcc-sm8250.c
+
+The ShengUfs constants are SM8550 and cannot be reused: every UFS clock branch sits at a
+different offset. Values below are the `halt_reg` (CBCR) of each branch in
+`drivers/clk/qcom/gcc-sm8250.c`, which is what a branch enable/disable has to touch.
+
+| Clock | SM8550 (ShengUfs) | **SM8250 (dagu)** |
+| --- | --- | --- |
+| gcc_ufs_phy_axi_clk | 0x77018 | **0x77010** |
+| gcc_ufs_phy_ahb_clk | 0x77024 | **0x77018** |
+| gcc_ufs_phy_tx_symbol_0_clk | 0x77028 | **0x7701c** |
+| gcc_ufs_phy_rx_symbol_0_clk | 0x7702c | **0x77020** |
+| gcc_ufs_phy_unipro_core_clk | 0x77068 | **0x7705c** |
+| gcc_ufs_phy_ice_core_clk | 0x77074 | **0x77064** |
+| gcc_ufs_phy_phy_aux_clk | 0x770b0 | **0x7709c** |
+| gcc_ufs_phy_rx_symbol_1_clk | 0x770cc | **0x770b8** |
+| gcc_aggre_ufs_phy_axi_clk | 0x770e4 | **0x770cc** |
+| gcc_ufs_phy_gdsc | 0x77004 | **0x77004** (same) |
+
+Clock source PLL configuration on SM8250:
+
+| Item | Value |
+| --- | --- |
+| `gcc_ufs_phy_axi_clk_src` cmd_rcgr | `0x77024` |
+| supported rates | 25, 37.5, 75, 150, 300 MHz (GPLL0 based) |
+| `gcc_ufs_phy_ice_core_clk_src` | RCG, see the driver for cmd_rcgr |
+| `gcc_ufs_phy_phy_aux_clk_src` | RCG, see the driver for cmd_rcgr |
+
+Unchanged between the two SoCs:
+
+| Item | Value |
+| --- | --- |
+| UFS host base / size | `0x1d84000` / `0x3000` |
+| UFS PHY GDSCR | `0x77004` |
+| Branch enable bit | bit 0 |
+
+Different and needing per-board values:
+
+| Item | SM8550 | dagu |
+| --- | --- | --- |
+| PHY base / size | `0x1d80000` / `0x2000` | **`0x1d87000` / `0xe00`** |
+| PHY compatible | SM8550 QMP | **`qcom,ufs-phy-qmp-v4`** |
+| ICE region | not listed | `0x1d90000` / `0x8000` |
+| GIC interrupt | - | SPI 265 (`<0 0x109 4>`) |
+| GCC reset index | - | `0x21`, name `core_reset` |
+| lanes per direction | - | 2 |
+
+## Work estimate
+
+| Step | Effort | Risk |
+| --- | --- | --- |
+| Fill the `dts/dagu.dts` UFS nodes with the clocks/reset/interrupt above | 30 min | low |
+| Fork ShengUfs constants into an SM8250 variant (clock offsets, PHY base and QMP version) | 1-2 h | medium: the PHY init sequence is version specific |
+| SMMU stream ID and context bank | 1 h | medium: must match the SoC iommu entries |
+| Add the component to board.toml plus kernel flags | 30 min | low |
+| First read of block 0 through the driver | open ended | high: this is where hardware surprises appear |
+
+## What has to be proven first
+
+Before any of the above is worth doing, one question decides the design: **does the
+controller come up at all on SM8250 with the SM8550 register model?** A cheap test is to
+map the host registers, read HCS and the version register, and print them. If those values
+look sane (a UFSHCI 3.0 style version word), the rest is configuration work. If the read
+faults or returns nonsense, the controller needs a different init sequence and the
+estimate above is wrong.
