@@ -4,7 +4,9 @@
 
 ---
 
-## 一、项目目标
+## 一、项目目标与环境
+
+### 目标
 
 **把 UniXNU 移植到小米平板 5 Pro 12.4（代号 `dagu`，型号 22081281AC，SoC SM8250-AC，8 GB），最终在裸机上运行 iPadOS 17.7.11 (21H461)。**
 
@@ -20,7 +22,6 @@ PBL → XBL → ABL → BootShim → Mu-Silicium UEFI → UniXNU 菜单 → Darw
 
 ---
 
-## 二、系统环境
 
 ### 主机
 
@@ -29,7 +30,7 @@ PBL → XBL → ABL → BootShim → Mu-Silicium UEFI → UniXNU 菜单 → Darw
 | 系统 | macOS 14.5 (23F79)，运行在 VMware 虚拟机里 |
 | 架构 | **x86_64**（Intel i7-12700H）—— 注意不是 Apple Silicon |
 | 用户名 | `mymac` |
-| SSH | `ssh mymac@192.168.8.34`（从 Windows 主机连过去） |
+| SSH | `ssh mymac@192.168.8.34`，密码 `123456`（本地 VM，从 Windows 主机连过去） |
 
 ### 工作方式
 
@@ -45,7 +46,7 @@ PBL → XBL → ABL → BootShim → Mu-Silicium UEFI → UniXNU 菜单 → Darw
 
 ---
 
-## 三、工具链与版本
+## 二、工具链与版本
 
 ### Mac 上已装好的
 
@@ -84,7 +85,7 @@ export UNIXNU_PROBE_CAVE_BASE=0xFFFFFFF0073F92D8
 
 ---
 
-## 四、目录结构
+## 三、目录结构与重要资源
 
 ```
 D:\...\uinxnu-dagu-3\           (Windows)  ⇄  /Users/mymac/Desktop/work/unixnu-dagu-3/  (Mac)
@@ -138,7 +139,7 @@ D:\...\uinxnu-dagu-3\           (Windows)  ⇄  /Users/mymac/Desktop/work/unixnu
 
 ---
 
-## 五、重要资源
+### 重要资源
 
 | 资源 | 位置 | 大小 |
 | --- | --- | --- |
@@ -153,7 +154,7 @@ D:\...\uinxnu-dagu-3\           (Windows)  ⇄  /Users/mymac/Desktop/work/unixnu
 
 ---
 
-## 六、编译流程
+## 四、编译流程
 
 ### 基本命令
 
@@ -220,7 +221,104 @@ python3 ./unixnu bootimg -D ../UniXNU-dagu --uefi ../uefi-dagu \
 
 ---
 
-## 七、设备测试流程
+## 五、根镜像（userdata）构建与格式转换
+
+根镜像就是 iPadOS 的系统盘内容，最终写入平板的 `unixnu` 分区。
+
+### 先预览容量
+
+```bash
+cd /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU
+
+python3 ./unixnu build userdata -D ../UniXNU-dagu \
+  --ipsw "/Volumes/VMware Shared Folders/shared-folder/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw" \
+  --dry-run
+```
+
+输出会显示要提取哪些 dmg、各多大：
+
+```
+== userdata: OS would be extracted from 044-76040-038.dmg (4918 MiB)
+== userdata: SystemOS would be extracted from 044-76034-038.dmg (3150 MiB)
+== userdata: dry run, nothing extracted or written
+```
+
+### 正式构建
+
+```bash
+python3 ./unixnu build userdata -D ../UniXNU-dagu \
+  --ipsw "/Volumes/VMware Shared Folders/shared-folder/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw"
+```
+
+耗时约 5-10 分钟（解压 8 GB 的 dmg 并重组）。产物：
+
+```
+out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root.img    9,382,658,048 字节 (8.74 GiB)
+out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root.json   报告：窗口偏移、大小、哈希
+```
+
+镜像必须小于 `board.toml` 里 `[userdata]` 声明的分区大小（当前 unixnu = 48 GiB，绰绰有余）。
+
+### 格式转换（关键，别跳过）
+
+**9.38 GB 原始镜像直接用 `fastboot flash` 会失败**：
+
+```
+libc++abi: terminating due to uncaught exception of type std::bad_alloc
+```
+
+原因：fastboot 试图把整个镜像读进内存。
+
+**转成 Android 稀疏镜像（sparse image）**，fastboot 就能按块流式处理：
+
+```bash
+# 工具在 shared-folder 里，macOS x86_64 原生可执行
+cd /tmp && rm -rf img2simg && mkdir img2simg && cd img2simg
+unzip -o "/Volumes/VMware Shared Folders/shared-folder/img2simg_mac.zip"
+chmod +x img2simg_mac
+
+# raw -> sparse，块大小 4096
+./img2simg_mac \
+  /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU/out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root.img \
+  /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU/out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root-sparse.img \
+  4096
+```
+
+结果：9,382,658,048 → 8,811,031,268 字节。体积只小 6%（镜像几乎没有零区），但**关键是 fastboot 能处理了**。
+
+### 刷入
+
+两种方式都验证过，写入结果等价：
+
+**方式 A：fastboot 刷稀疏镜像**
+
+```powershell
+& $fb flash unixnu "D:\...\dagu-measured\images\userdata-unixnu-sparse.img"
+```
+
+**方式 B：TWRP 里 dd（不依赖 fastboot 内存，更可靠）**
+
+```powershell
+$adb = 'C:\env\platform-tools_r37.0.1-win\platform-tools\adb.exe'
+
+# 推送到设备（用 /data/local/tmp，不是 /data）
+& $adb push "D:\...\images\userdata-unixnu.img" /data/local/tmp/root.img
+
+# 写入 unixnu 分区（48 GiB，放得下）
+& $adb shell "dd if=/data/local/tmp/root.img of=/dev/block/by-name/unixnu bs=4M"
+
+# 验证：源和分区的前 64 MB 哈希应一致
+& $adb shell "dd if=/data/local/tmp/root.img bs=1M count=64 2>/dev/null | sha256sum"
+& $adb shell "dd if=/dev/block/by-name/unixnu bs=1M count=64 2>/dev/null | sha256sum"
+
+& $adb shell "rm -f /data/local/tmp/root.img"
+```
+
+⚠️ **目标是 `unixnu` 不是 `userdata`** —— 刷错会覆盖 Android。
+
+---
+
+## 六、设备测试与当前状态
 
 **所有设备操作在 Windows 上做。**
 
@@ -255,7 +353,7 @@ TWRP 里可以：读分区、dd 写入、格式化、跑 fsck、访问 `/data`�
 
 ---
 
-## 八、当前状态（2026-11-16）
+### 当前状态（2026-11-16）
 
 ### 已达成
 
@@ -280,7 +378,7 @@ TWRP 里可以：读分区、dd 写入、格式化、跑 fsck、访问 `/data`�
 
 ---
 
-## 九、踩过的坑（别再踩）
+## 七、踩过的坑（别再踩）
 
 | 坑 | 表现 | 正确做法 |
 | --- | --- | --- |
@@ -294,7 +392,7 @@ TWRP 里可以：读分区、dd 写入、格式化、跑 fsck、访问 `/data`�
 
 ---
 
-## 十、给接手者的建议
+## 八、给接手者的建议
 
 1. **先读 `docs/CONFIGURATION.md`** —— 那是当前配置的唯一权威，其他文档可能有历史遗留。
 2. **改任何东西前先 `git status`** —— 两个仓库都要干净。
