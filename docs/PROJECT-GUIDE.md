@@ -36,80 +36,13 @@ PBL → XBL → ABL → BootShim → Mu-Silicium UEFI → UniXNU 菜单 → Darw
 
 **所有编译都在 Mac 上做，所有设备操作都在 Windows 上做。**
 
-| 角色 | 位置 | 干什么 |
-| --- | --- | --- |
-| **Mac**（192.168.8.34） | 编译主机 | 跑 `unixnu` 构建命令、改代码、git 提交 |
-| **Windows** | 设备主机 | 跑 `adb` / `fastboot` 连平板、传镜像、看日志 |
-| **共享目录** | Windows `shared-folder\` ⇄ Mac `/Volumes/VMware Shared Folders/shared-folder/` | 大文件交换（IPSW、镜像、工具） |
+| 角色 | 位置 | 工作区绝对路径 | 干什么 |
+| --- | --- | --- | --- |
+| **Mac**（192.168.8.34） | 编译主机 | `/Users/mymac/Desktop/work/unixnu-dagu-3` | 跑 `unixnu` 构建命令、改代码、git 提交 |
+| **Windows** | 设备主机 | `D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3` | 跑 `adb` / `fastboot` 连平板、传镜像、看日志 |
+| **共享目录** | Windows ⇄ Mac | Windows: `...\uinxnu-dagu-3\shared-folder`<br>Mac: `/Volumes/VMware Shared Folders/shared-folder` | 大文件交换（IPSW、镜像、工具） |
 
 连接方式：从 Windows 用 SSH 连 Mac；从 Mac 用 `scp` 把产物推回 Windows。
-
-### 两端工作目录绝对路径
-
-| 端 | 绝对路径 |
-| --- | --- |
-| **Mac 工作区** | `/Users/mymac/Desktop/work/unixnu-dagu-3` |
-| Mac 主仓库 | `/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU` |
-| Mac 设备仓库 | `/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU-dagu` |
-| Mac 输入资源 | `/Users/mymac/Desktop/work/unixnu-dagu-3/inputs` |
-| Mac UEFI 源码 | `/Users/mymac/Desktop/work/unixnu-dagu-3/uefi-dagu` |
-| Mac 共享目录 | `/Volumes/VMware Shared Folders/shared-folder` |
-| **Windows 工作区** | `D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3` |
-| Windows 镜像库 | `D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\dagu-measured\images` |
-| Windows 分区工具 | `D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\dual_sys` |
-| Windows TWRP | `D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\tools\twrp\RE0479boot\boot.img` |
-| Windows 共享目录 | `D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\shared-folder` |
-
-注意两处不对称：`shared-folder` 和 `tools` 只存在于 Windows 侧，Mac 通过 VMware 挂载点访问共享目录；`inputs` 和 `uefi-dagu` 只在 Mac 侧。
-
-### Windows 工作区目录说明
-
-Windows 侧不编译任何东西，它只负责连设备、存镜像、做分区操作。所以这里没有源码树，
-只有四类东西：
-
-| 目录 | 大小 | 作用 |
-| --- | --- | --- |
-| **`dagu-measured\images\`** | 24 GB | **历次测试的 boot 镜像库**（62 个文件）。文件名即用途，例如 `boot-unixnu2.img` 是当前在测的、`boot-smmu0e0.img` 是改 SMMU stream 那次、`boot-bank64.img` 是扩 bank 探测那次 |
-| `dagu-measured\backup\` | 329 MB | **刷机前的原厂镜像备份**：`boot_a.img`、`dtbo_a.img`、`logfs-original.bin` 等。**不要删**，出问题要还原 |
-| `dagu-measured\tools\` | — | 早期写的小脚本（`gpt.sh`、`logfs.py`、`measure.sh`），已被 `dual_sys\` 取代 |
-| `dagu-measured\logs\` | 空 | 预留的日志存放位置 |
-| **`dual_sys\`** | 0.3 MB | **双系统分区工具的工作副本**：从 Mac 的 `UniXNU/scripts/dual_sys/` 复制过来，因为设备连在 Windows 上，`adb` 也在这边。含 `partition.py`、`f2fs-shrink`（编译好的静态 AArch64）、`write_gpt.sh`、`restore_gpt.py`、`restore.sh` |
-| **`tools\twrp\`** | 128 MB | TWRP recovery 镜像 `RE0479boot\boot.img`，用于临时启动进 recovery |
-| **`shared-folder\`** | 10 GB | 与 Mac 的交换目录，见下表 |
-| `PROJECT-GUIDE.md` | — | 本文档的工作副本 |
-| `unixnu-dagu-3.code-workspace` | — | VS Code 工作区文件 |
-
-#### `shared-folder\` 里有什么
-
-| 文件 | 大小 | 用途 |
-| --- | --- | --- |
-| `iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw` | 6.8 GB | **目标固件**（Mac 上 `inputs/` 里也有一份） |
-| `Xcode_15.4.xip` | 3.4 GB | Xcode 安装包（已装好，可删） |
-| `aarch64-unknown-linux-musl-x86_64-darwin.tar.gz` | 149 MB | 交叉编译工具链（已解压到 Mac，可删） |
-| `cmake.tar.gz` | 77 MB | CMake 安装包（已装好，可删） |
-| `img2simg_mac.zip` | 14 KB | **稀疏镜像转换工具**，见第五章 |
-
-#### 日常操作在哪执行
-
-| 任务 | 在哪个目录 |
-| --- | --- |
-| 刷 boot 镜像 / 启动测试 | 任意（用绝对路径指定镜像） |
-| 双系统分区操作 | `dual_sys\`（`partition.py` 依赖同目录的 `f2fs-shrink`） |
-| 传镜像到设备 | 任意（`adb push` 用绝对路径） |
-| 从 Mac 拉文件 | 任意（`scp` 用绝对路径） |
-
-常用命令里的路径都基于上表：
-
-```bash
-# Mac 上构建
-cd /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU
-python3 ./unixnu build kernel -D ../UniXNU-dagu
-
-# Mac 推镜像到 Windows
-scp -i ~/.ssh/id_ed25519_dsh \
-  /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU/out/dagu/ipados-17.7.11-21H461/dagu/boot/boot-unixnu2.img \
-  <windows-user>@<windows-host>:"D:\...\dagu-measured\images\"
-```
 
 ---
 
@@ -134,14 +67,51 @@ scp -i ~/.ssh/id_ed25519_dsh \
 
 GCC 15.2.0，产出静态 AArch64 ELF。来源：`messense/homebrew-macos-cross-toolchains`。
 
-### 每次开新 shell 需要设的环境
+### 每次开新 shell 必设（仅 macOS 侧）
+
+macOS 默认的 shell 环境缺三样东西，**不设就跑不了构建**。Windows 侧不需要这些。
 
 ```bash
 export PATH="$HOME/llvm-env/bin:$HOME/.local/bin:$HOME/bin:$HOME/Library/Python/3.12/bin:$PATH"
 export UNIXNU_PROBE_CAVE_BASE=0xFFFFFFF0073F92D8
 ```
 
-`UNIXNU_PROBE_CAVE_BASE` 是内核探针代码的植入地址，不设会导致内核构建失败。
+四段 PATH 各自的作用：
+
+| 路径 | 里面有什么 | 不设会怎样 |
+| --- | --- | --- |
+| `$HOME/llvm-env/bin` | `llvm-nm`、`llvm-objdump` | 绑定脚本找不到符号分析工具 |
+| `$HOME/.local/bin` | 用户级 pip 装的可执行文件 | 部分辅助脚本缺失 |
+| `$HOME/bin` | `dtc`（1.6.1） | 设备树编译失败 |
+| `$HOME/Library/Python/3.12/bin` | pip 装的模块入口 | 部分 Python 工具找不到 |
+
+`UNIXNU_PROBE_CAVE_BASE=0xFFFFFFF0073F92D8` 是内核探针代码的植入地址，**不设内核构建会失败**。
+
+#### 让新 shell 自动生效
+
+每次手输容易漏，写进 `~/.zshrc`（macOS 默认 shell 是 zsh）：
+
+```bash
+cat >> ~/.zshrc <<'EOF'
+export PATH="$HOME/llvm-env/bin:$HOME/.local/bin:$HOME/bin:$HOME/Library/Python/3.12/bin:$PATH"
+export UNIXNU_PROBE_CAVE_BASE=0xFFFFFFF0073F92D8
+EOF
+source ~/.zshrc
+```
+
+验证：
+
+```bash
+echo $UNIXNU_PROBE_CAVE_BASE    # 应输出 0xFFFFFFF0073F92D8
+which llvm-nm dtc               # 两个都应找到
+```
+
+#### 注意：脚本里调用时
+
+`unixnu` 的构建脚本会启动子进程，**继承当前 shell 的环境**。所以：
+
+- 在已设好变量的终端里跑 `python3 ./unixnu build kernel` → 正常
+- 从 cron、systemd 或某些 IDE 任务里跑 → 可能没有这些变量，需要显式设置
 
 ### Windows 侧
 
