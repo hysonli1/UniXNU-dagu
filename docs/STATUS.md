@@ -1,7 +1,11 @@
 # Status 2026-11-15: kernel log visible, boot reaches init_boot
 
-Xiaomi Pad 5 Pro 12.4 (dagu, 22081281AC, SM8250-AC, 8 GB). All tests use
-fastboot boot; no partition has been written yet.
+> **Historical. Read the 2026-11-16 update at the end of this file for the current state.**
+> Partitions have since been written: userdata was split and the root image was flashed into
+> the new unixnu partition.
+
+Xiaomi Pad 5 Pro 12.4 (dagu, 22081281AC, SM8250-AC, 8 GB). At the time of this section all
+tests used fastboot boot and no partition had been written.
 
 This file supersedes STATUS-2026-11-14.md. The earlier conclusions were drawn from
 the entry probe bars and reset timings because the kernel printed nothing; the kernel

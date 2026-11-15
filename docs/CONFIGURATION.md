@@ -1,0 +1,112 @@
+# Current configuration snapshot (2026-11-16)
+
+Everything on this page was read from the files it names, not from memory. When a document
+elsewhere disagrees with this page, check the file first; older documents describe earlier
+states and several of them are deliberately kept as history.
+
+## `board.toml` — the authoritative board definition
+
+| Key | Value |
+| --- | --- |
+| `[board] name` | `dagu` |
+| `[board] soc` | `SM8250-AC`, `soc_source = "sm8250"` |
+| `[board] os_profile` | `ipados-17.7.11-21H461` |
+| `[kernel] defconfig` | `dagu_defconfig` |
+| `[device_tree] source` | `device:dts/dagu.dts`, include dir `soc:dts` |
+| `[payload] dram_size` | `0x1c0000000` (7 GiB) |
+| `[payload] size_mib` | 124 |
+| `[payload] title` | `UniXNU` |
+
+### Components
+
+```toml
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs"]
+```
+
+### Kernel arguments
+
+```toml
+kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1"]
+```
+
+`native-ufs-root=1` selects the root publication path. `native-ufs-diagnostics=1` makes the
+driver panic with its own stage name and register dump instead of returning silently; keep it
+while the ABI binding is incomplete, because a silent failure is indistinguishable from the
+driver not running at all.
+
+### ADT
+
+| Key | Value | Source |
+| --- | --- | --- |
+| `[payload.adt] chip_id` | `356` | board identity |
+| `[payload.adt] unique_chip_id` | `required` (supplied by `--unique-chip-id`) | |
+| `[payload.adt] root_match_volume_uuid` | `04769D26-2CA0-4825-B443-E2E5F88300F2` | measured from the IPSW OS volume |
+| `[adt.defaults.u32] vmm-present` | `1` | makes AMFI stop waiting for PMGR |
+| `[adt.defaults.u32] sleep-disabled` | `1` | keeps the kernel from idling the platform |
+
+The UUID was read with `hdiutil attach` on `044-76040-038.dmg` from the target IPSW and
+`diskutil info` on its System volume, which reported name
+`DawnUpdate21H461.J120J121J207J208OS` and that UUID. It matches the value
+`scripts/build-owner-os-policy.py` pins for the same image.
+
+### Storage geometry
+
+```toml
+[userdata]
+first_lba = 0x113AF00      # 18067200, unixnu start
+last_lba  = 0x1D3AEFF      # 30650111, unixnu end
+lba_bytes = 4096
+```
+
+**This is the unixnu partition, not userdata.** The dual-boot split left userdata at
+LBA 2686976..18067199 (58.67 GiB) for Android and created unixnu at
+LBA 18067200..30650111 (48 GiB) for UniXNU. `[userdata]` in this file describes the
+partition the root image goes into, and after the split that is unixnu.
+
+## Device tree — `dts/dagu.dts`
+
+| Node | Setting |
+| --- | --- |
+| `memory@c0000000` | `reg = <0 0xc0000000 0x1 0xc0000000>`, bank 1 only, 7 GiB |
+| `&ufs` | `status = "okay"`, `phys = <&ufsphy>`, `lanes-per-direction = <2>` |
+| `&ufsphy` | `status = "okay"`, `#phy-cells = <0>`, `lanes-per-direction = <2>` |
+
+### Two deliberate omissions
+
+**No `interrupts` on `&ufs`.** Measured: adding `interrupts = <0 0x109 4 0>` freezes the boot
+right after the DarwinBoot bar, while `status` alone boots and `status` plus the PHY link also
+boots. The driver polls for completion, so the property buys nothing.
+
+**Bank 0 of DRAM is not described.** It holds hyp, smem and PIL reservations, and merging it
+needs the `window-memory-excluded-ranges` patch which exists only for xnu-12377, not for the
+xnu-10063.141.1 this profile uses. `PORTING-LOG.md` records the three options and why bank 1
+alone was chosen for bring-up.
+
+## Kernel patches
+
+`patches/xnu/series` applies, in this order:
+
+| Patch | Purpose |
+| --- | --- |
+| `arch:patches/xnu/sheng-platform-power.patch` | adds the `XNU_SHENG_PMGR` block to `bsd_init` |
+| `arch:patches/xnu/zzz-boot-progress.patch` | boot progress hooks; needs the block above |
+| `dagu-video-physical.patch` | map the frame buffer the firmware hands over |
+| `dagu-kprintf-release.patch` | kprintf and panic output in RELEASE |
+
+Measured: power alone applies; progress alone fails hunk 4 of `bsd/kern/bsd_init.c`; power then
+progress applies cleanly; both dagu patches apply on top.
+
+## ShengUfs board patch
+
+`patches/shengufs-dagu.patch` holds every board change to the fetched driver, and
+`scripts/build-sheng-ufs-dagu.py` applies it before compiling. Verified by reverting the driver
+to pristine and running the build: it reports `board patch applied` and all changes return.
+
+| Change | Reason |
+| --- | --- |
+| `GccUfs.h` SM8250 offsets | every UFS branch sits 8 to 24 bytes below the SM8550 value |
+| timing declarations hoisted | they sat inside `#if NATIVE_VERIFIED_BLOCK` and broke the build without that flag |
+| SMMU stream `0x60` to `0x0e0` | `sm8250.dtsi` declares `iommus = <&apps_smmu 0x0e0 0>, <&apps_smmu 0x4e0 0>` |
+| stale stream-match release | the firmware leaves the stream mapped to a bank of its choosing |
+| context-bank probes 8 to 64 | this SoC reports 74 banks and the firmware keeps the top ones |
+| root partition name `userdata` to `unixnu` | after the split the root image lives in unixnu |

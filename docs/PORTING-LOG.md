@@ -391,6 +391,11 @@ patches/xnu/dagu-kprintf-release.patch:
 board.toml gained the [userdata] geometry measured from the tablet GPT:
 first_lba 0x290000, last_lba 0x1D3AFFA, lba_bytes 4096.
 
+> **Superseded 2026-11-16.** That geometry described the unsplit tablet. After the dual-boot
+> split `[userdata]` carries the unixnu partition instead: `first_lba 0x113AF00`,
+> `last_lba 0x1D3AEFF`, `lba_bytes 4096` (48 GiB). The image size above is unchanged and still
+> fits. See `MILESTONE-2026-11-16-UFS-DUALBOOT.md`.
+
 payload.json now reports trust_cache_sha256
 7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7.
 

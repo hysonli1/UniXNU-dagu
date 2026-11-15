@@ -33,9 +33,16 @@ against is here.
 
 ## PHY: `ufsphy_mem@1d87000`
 
+These values come from the tablet own stock device tree (`inputs/stock.fdt`), which outranks
+a generic SoC dtsi: `docs/STOCK-FDT-ANALYSIS.md` records
+`ufsphy_mem@1d87000 qcom,ufs-phy-qmp-v4, reg 0x1d87000+0xe00, status ok`. The dtsi this repo
+builds against says `qcom,sm8250-qmp-ufs-phy` with a `0x1000` window instead; that file is a
+simplified board view and the driver does not read either property, since it maps the address
+from its own constants.
+
 | Property | Value |
 | --- | --- |
-| compatible | `qcom,ufs-phy-qmp-v4` |
+| compatible | `qcom,ufs-phy-qmp-v4` (stock FDT) |
 | reg | `0x1d87000` + `0xe00`, and `0x1d90000` + `0x8000` (ICE) |
 | reg-names | `phy_mem`, `ufs_ice` |
 | lanes-per-direction | 2 |
