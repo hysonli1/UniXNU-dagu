@@ -1043,3 +1043,72 @@ it supplies the provider the kext declares a dependency on.
 `AppleBringUpPMGR` will run real Apple code against a Qualcomm device tree. It may read a
 property the ADT does not have and fail, or fault. That is the next thing the panel will
 tell us, and it is a genuinely different failure from the two seen so far.
+
+## UFS status from the dependency graph, not from memory (2026-11-15 21:00)
+
+### The layers, and what each one actually needs
+
+```
+DarwinBoot / bsd_init
+   |
+   v
+RamBlock            publishes the block device that gets mounted
+   |  calls native_ufs_store_read/write, all declared
+   |  __attribute__((weak_import)) -- so RamBlock runs in pure RAM
+   |  mode when no store exists
+   v
+ShengUfs            implements native_ufs_store_open/read/write/sync
+   |  store_open refuses unless: storeMode() != 0, gStoreGeometry.valid,
+   |  and gHost.ready
+   v
+hostBringUp()       the only function that sets gHost.ready
+   |
+   v
+UFS controller      physical, already proven working
+```
+
+### Every gate, in order, with the boot argument that opens it
+
+| Layer | Gate | Opened by |
+| --- | --- | --- |
+| RamBlock | needs a seed or a store | `native_ram_block_volume_seed` present |
+| ShengUfs store | `storeMode() != 0` | **`data-persist=1` or `=2`** |
+| ShengUfs store | `gHost.ready` | `hostBringUp()`, reached from the probe modes |
+| ShengUfs store | `gStoreGeometry.valid` | root layout discovery |
+| ShengUfs driver | instance must exist at all | `native-ufs-probe=N` **and** an `IOPlatformExpertDevice` provider |
+
+### The actual blocker, stated precisely
+
+`native_ufs_store_open` returns "no root layout" because `gHost.ready` is false, and
+`gHost.ready` is only set inside `hostBringUp()`. `hostBringUp()` is only reached from
+`NativeUfs::start`, and `start` is never called because **nothing instantiates the driver**.
+
+Everything above that is ready:
+
+| Piece | State |
+| --- | --- |
+| Controller | verified working (UFSHCI 3.0, HCE=1, clocks on) |
+| Driver code | linked, 102 symbols in kernel.macho |
+| Driver symbols | 23 -> 0; 15 storage symbols bound to real kernel addresses |
+| Store interface | well defined, and RamBlock tolerates its absence |
+| Boot args | `native-ufs-probe=3` already passed |
+| **Instantiation** | **nothing calls `NativeUfs::start`** |
+
+### Why PMGR belongs to this and why it is not the same task
+
+The PMGR work was an attempt to satisfy AMFI. It is a *boot* dependency, not a storage one:
+RamBlock and ShengUfs do not reference PMGR at all. Fixing PMGR would let the boot continue
+past the AMFI panic, but it would not make `NativeUfs::start` run. Those are two separate
+gaps and the UFS one is the one this port is about.
+
+### The one thing to do next for UFS
+
+Get a `NativeUfs` instance started. Two ways, both local to the device repository:
+
+1. **Start it from `bsd_init`**, the same way the PMGR shim is called now: one `extern "C"`
+   entry that allocates `NativeUfs`, gives it the platform expert device as provider and
+   registers it. Smallest possible change, and it directly exercises `hostBringUp`.
+2. Make the platform expert publish an `IOPlatformExpertDevice`-derived nub the driver
+   matches, which is the design-correct route but needs platform work first.
+
+Option 1 is the UFS task. Option 2 is the platform task. They should not be mixed again.
