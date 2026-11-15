@@ -11,49 +11,7 @@
         device_type = "memory";
         reg = <0 0xc0000000 0x1 0xc0000000>;
     };
-
-    // Clock and reset providers, taken from the tablet own device tree
-    // (qcom,gcc@100000 with compatible "qcom,gcc-kona"). The SoC dtsi only
-    // describes the peripherals, so the providers are declared here.
-    gcc: clock-controller@100000 {
-        compatible = "qcom,gcc-kona", "syscon";
-        reg = <0 0x100000 0 0x1f0000>;
-        #clock-cells = <1>;
-        #reset-cells = <1>;
-    };
-
-    rpmhcc: clock-controller-rpmh {
-        compatible = "qcom,kona-rpmh-clk";
-        #clock-cells = <1>;
-    };
-};
-
-// UFS. The controller and PHY come up already initialised by ABL on this
-// board: a read-only probe found GDSCR power on, every link clock running,
-// HCE enabled and a request list published at 0x993AF000. The node is still
-// described in full so a device-tree driven driver can find its resources.
-&ufs {
-    status = "okay";
-    interrupts = <0 0x109 4 0>;
-    lanes-per-direction = <2>;
-    phys = <&ufsphy>;
-    phy-names = "ufsphy";
-    clock-names = "core_clk", "bus_aggr_clk", "iface_clk", "core_clk_unipro",
-                  "core_clk_ice", "ref_clk", "tx_lane0_sync_clk",
-                  "rx_lane0_sync_clk", "rx_lane1_sync_clk";
-    clocks = <&gcc 0xa7>, <&gcc 0x06>, <&gcc 0xa6>, <&gcc 0xb3>, <&gcc 0xaa>,
-             <&rpmhcc 0>, <&gcc 0xb2>, <&gcc 0xb0>, <&gcc 0xb1>;
-    resets = <&gcc 0x21>;
-    reset-names = "core_reset";
-};
-
-&ufsphy {
-    status = "okay";
-    #phy-cells = <0>;
-    lanes-per-direction = <2>;
-    clock-names = "ref_clk_src", "ref_aux_clk";
-    clocks = <&rpmhcc 0>, <&gcc 0xad>;
 };
 
 // Not written yet: reserved-memory (stock values in docs/STOCK-FDT-ANALYSIS.md), unixnu,cluster-type tags
-// (first boot runs a single cluster), remaining peripheral enablement.
+// (first boot runs a single cluster), peripheral enablement.
