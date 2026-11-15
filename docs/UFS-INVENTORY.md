@@ -647,3 +647,60 @@ edit.
 place `DarwinBoot` hands off, or from a `bsd_init` hook, skipping both the IOKit match and
 the missing platform patches. That is a legitimate bring-up shortcut and it is fully inside
 our own device repository.
+
+## Systematic review, and a correction (2026-11-15 19:25)
+
+### Correction: the platform patches do exist
+
+The previous section claimed `zzz-boot-progress.patch` and `sheng-platform-power.patch` were
+absent. That was wrong: I looked in `profiles/arch/patches/xnu/` instead of the repository
+root. Both are present:
+
+| File | Touches | Provides |
+| --- | --- | --- |
+| `patches/xnu/zzz-boot-progress.patch` | arm_init.c, startup.c, video_console.c, serial_console.c, pe_kprintf.c, bsd_init.c | `boot_progress_init/stage/start` |
+| `patches/xnu/sheng-platform-power.patch` | bsd_init.c | calls `sheng_pmgr_run()` under `XNU_SHENG_PMGR` |
+
+They are **disabled**, not missing: every series comments them out with "fails on
+xnu-10063.141.1", and `sheng-platform-power` has to land first because `zzz-boot-progress`
+needs its context.
+
+### How the reference stack actually fits together
+
+Reading `offline-owner-systemos-mount.patch` (it patches `bsd/kern/kern_exec.c`) shows the
+shape:
+
+~~~c
+if (!native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, device_path,
+    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; ... }
+~~~
+
+So: **ShengUfs is the persistent store underneath RamBlock**, and RamBlock is the block
+device that actually gets mounted. The mount hook calls into RamBlock, not into UFS. That is
+why nothing anywhere calls `native_ufs_*`: the driver is reached only through
+`native_ufs_store_read` / `native_ufs_store_write`, which RamBlock calls once its own store
+is attached.
+
+| Layer | Component | Activated by |
+| --- | --- | --- |
+| block device | RamBlock | `offline-owner-systemos-mount.patch` calling its extern "C" seed hook |
+| persistent store | ShengUfs | RamBlock, through `native_ufs_store_*` |
+| transport | UFS controller | ShengUfs, from compiled-in addresses |
+
+### So the remaining chain is two links, not one
+
+1. **ShengUfs has to be reachable at all.** It is a static archive with no personality, so
+   something must call into it. In the reference design that something is RamBlock, which is
+   itself only started by the mount patch.
+2. **The platform patches have to apply.** `sheng-platform-power` supplies PMGR, which also
+   explains `AMFI: No PMGR root`; `zzz-boot-progress` supplies the progress hooks.
+
+Neither is a driver bug. Both are wiring that this profile currently disables.
+
+### Next step that is actually cheap to try
+
+Enable `sheng-platform-power.patch` then `zzz-boot-progress.patch` in the device series and
+see whether they apply to xnu-10063.141.1 now that the tree has moved. The comment saying
+they fail may be stale. If they apply, `boot_progress_poll` resolves, PMGR runs, and one of
+the two known panics disappears. That is a build-and-read-the-log experiment, no hardware
+risk on the UFS path.
