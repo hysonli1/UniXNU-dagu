@@ -862,3 +862,49 @@ something this work introduced.
 3. the same for `libBootProgress` if the boot progress hooks are wanted.
 
 None of the three is reachable from the code in this checkout.
+
+## What a PMGR shim has to provide, read out of the contract audit (2026-11-15 20:15)
+
+`scripts/audit-amfi-pmgr-contract.py` checks the AMFI to PMGR boundary by decoding actual
+instructions in the original binaries. Reading it gives the whole interface:
+
+### AMFI looks the service up by name
+
+~~~python
+require(read(0xfffffff0042dde02, 13) == b'ApplePMGRNub\0', 'Matching class differs')
+~~~
+
+So the service has to be registered as **`ApplePMGRNub`**. AMFI imports
+`IOService::serviceMatching` and `IOService::waitForMatchingService`, so it blocks until that
+service exists. Our shim must publish it before AMFI runs.
+
+### Then AMFI calls two methods through the provider
+
+The audit states it plainly:
+
+> AMFI: read, OR bit 2, write. The imported methods dispatch through the provider stored at
+> **nub+0x88**; the slots belong to that provider, not the nub.
+
+The instruction words it pins down (`f9450101`, `f9450502`) are loads from the provider
+vtable at byte offsets `0xa20` and `0xa08`, i.e. slots **324** and **321** of an
+`IOService`-derived object. So the shim needs a real IOService subclass with those two slots
+overridden to serve a register read and a register write.
+
+### Consequence
+
+`sheng_pmgr_run()` is not hardware bring-up on a Qualcomm part; ApplePMGR has no counterpart
+here. It is a **compatibility shim**: an IOService named `ApplePMGRNub`, with a provider at
++0x88 whose vtable slot 324 can be read and 321 written, published early enough for AMFI.
+
+### What that means for effort
+
+| Piece | Difficulty |
+| --- | --- |
+| IOService subclass publishing as `ApplePMGRNub` | small, standard |
+| Provider object with a vtable shaped like IOService | moderate: 324 slots means inheriting from a real internal class, not composing one |
+| One register word AMFI can read, OR bit 2 into, and write back | small once the object exists |
+| Publishing early enough for AMFI | needs the same hook point `sheng_pmgr_run` has, i.e. in `bsd_init` before AMFI |
+
+The awkward part is the vtable geometry: AMFI dispatches at slot 321 and 324 of the provider,
+so the provider has to be a genuine IOService-descendant of the same shape the original
+ApplePMGRNub used, not a hand-built struct.
