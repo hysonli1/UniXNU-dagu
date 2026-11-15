@@ -1,9 +1,21 @@
 # Device-specific XNU patch series for dagu.
-# dagu-video-physical.patch: map the frame buffer the firmware hands over instead
-# of dereferencing its physical address.
+#
+# Order matters. The two platform patches come first because both are prerequisites for a
+# later boot stage and because zzz-boot-progress inserts into the #if XNU_SHENG_PMGR block
+# that sheng-platform-power adds; applied the other way round it fails hunk 4 of
+# bsd/kern/bsd_init.c. Measured 2026-11-15: power then progress is rc=0 with zero failed
+# hunks, and our own two patches still apply on top of them.
+#
+# sheng-platform-power.patch: calls sheng_pmgr_run() from bsd_init. Without PMGR the boot
+# ends in "AMFI: No PMGR root".
+arch:../../../patches/xnu/sheng-platform-power.patch
+# zzz-boot-progress.patch: boot_progress_init/stage/start, and the hook the UFS driver
+# references as a weak symbol.
+arch:../../../patches/xnu/zzz-boot-progress.patch
+#
+# dagu-video-physical.patch: map the frame buffer the firmware hands over instead of
+# dereferencing its physical address.
 dagu-video-physical.patch
-# dagu-kprintf-release.patch: enable kprintf and panic output in RELEASE so the panel
-# shows where the kernel stops.
+# dagu-kprintf-release.patch: enable kprintf and panic output in RELEASE so the panel shows
+# where the kernel stops.
 dagu-kprintf-release.patch
-# Skipped: arch:patches/xnu/zzz-boot-progress.patch fails on xnu-10063.141.1
-# (needs sheng-platform-power.patch context). To be revisited.
