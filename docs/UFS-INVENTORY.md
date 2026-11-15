@@ -491,3 +491,63 @@ links against the kernel one directly.
 The next failure on hardware will almost certainly be the window configuration: with
 verification off the driver still needs to know which LUN and which byte ranges to publish,
 and nothing sets those yet.
+
+## First boot with ShengUfs linked (2026-11-15 18:55)
+
+The kernel with the driver linked boots further than any earlier build. It reaches:
+
+~~~
+bsd_init: calling bsd_autoconf
+apfs_module_start:3232: load: com.apple.filesystems.apfs, v2236.140.6
+install_apfs_vfs_fs:8248: apfs: speculative telemetry feature ENABLED by boot-arg
+apfs_sysctl_register:1407: done registering sysctls.
+~~~
+
+then the root mount waits and the boot ends in a panic:
+
+~~~
+Waiting on <dict><key>IOProviderClass</key><string>IOMedia</string>
+           <key>Content</key><string>Apple_HFS</string></dict>
+panic(cpu 0 caller ...): "AMFI: No PMGR root\n" @IOConfigurationSettings.cpp
+MACH Reboot
+~~~
+
+### Three separate facts, do not conflate them
+
+1. **The root mount wants `Apple_HFS`.** It always did; our System volume is f2fs and the
+   Data side is APFS. This is the long-standing "no mountable root" condition, unchanged.
+2. **`AMFI: No PMGR root` comes from Apple AMFI**, not from our code: the string is absent
+   from the XNU tree. It appears late, after APFS is fully loaded. It may well be a
+   consequence of the boot reaching further than before.
+3. **`NativeUfs` never printed a single line.** The driver is linked (102 `NativeUfs`
+   symbols are present in `kernel.macho`) but its work is gated behind boot arguments, so
+   it did nothing. The panic therefore cannot be caused by driver logic.
+
+### Why the driver stayed silent
+
+`NativeUfs::start` reads `native-ufs-probe` and `native-ufs-root`; without them it neither
+probes nor publishes. The modes it offers:
+
+| Argument | Effect |
+| --- | --- |
+| `native-ufs-probe=1` | register probe |
+| `native-ufs-probe=2` | read-only inspection of what the firmware left |
+| `native-ufs-probe=3` | adopt the running controller and issue UTP commands |
+| `native-ufs-probe=6` | dump the firmware request list |
+| `native-ufs-probe=7` | SMMU match entry for a stream |
+| `native-ufs-probe=8` | context-bank survey |
+| `native-ufs-probe=12` | storage discovery report |
+
+### Next test
+
+Add `native-ufs-probe=3` to `kernel_args`. That is the mode that actually talks to the
+device, and its output appears early enough to be read before the late AMFI panic. If it
+returns a UPIU response the transport works end to end on this board.
+
+### A mistake worth recording
+
+An attempt to A/B the AMFI panic by removing the storage stack failed: the kernel rebuilt to
+the same digest and still carried the driver, because the link line came from cached state,
+and the `board.toml` edit was made with a bulk string replace that mangled the `archives`
+list. It was restored with `git checkout`. Structural files need line-precise edits, not
+pattern replacements.
