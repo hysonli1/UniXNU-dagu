@@ -28,12 +28,11 @@ archives = [
   "build-mockfs-fixture.py",
   "component:VirtioMmioBlock",
   "component:ShengUfs",
-  # The catalog build above forces -DNATIVE_VERIFIED_BLOCK=1, which makes the
-  # driver refuse to publish without a signed root. This board has none, so the
-  # script that follows rebuilds the same archive without that flag and adds the
-  # public IOBlockStorageDevice base class the kernelcache does not export.
+  # The catalog build forces -DNATIVE_VERIFIED_BLOCK=1, which makes the driver
+  # refuse to publish without a signed root; dagu has none. The script that
+  # follows rebuilds the same archive without that flag and binds the 15
+  # IOBlockStorageDevice symbols to the addresses the kernel already has.
   "build-sheng-ufs-dagu.py",
-"build-sheng-platform-power-dagu.py",
   "build-libpthread-kernel.py",
 ]
 
@@ -100,7 +99,7 @@ loader = "firmware"
 title = "UniXNU"
 # Keep the menu on screen long enough to read and photograph during bring-up.
 timeout = 30
-kernel_args = ["-v", "serial=3", "native-ufs-probe=3"]
+kernel_args = ["-v", "serial=3", "native-ufs-root=1"]
 # No serial console on this tablet: the entry probe paints stage bars on the
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is
 # off because its padding cave is occupied in this kernel build.
@@ -131,3 +130,13 @@ unique_chip_id = "required"
 first_lba = 0x290000
 last_lba = 0x1D3AFFA
 lba_bytes = 4096
+
+# ADT defaults the OS profile does not supply.
+#
+# vmm-present backs kern.hv_vmm_present. Without it watchdogd traps with SIGTRAP and the
+# kernel panics when the third instance exits. It also tells AMFI this board has no PMGR
+# to wait for, which is what keeps the native UFS root path from needing a PMGR stand-in.
+# sleep-disabled keeps the kernel from trying to idle the platform.
+[adt.defaults.u32]
+"vmm-present" = 1
+"sleep-disabled" = 1
