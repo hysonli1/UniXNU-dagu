@@ -16,3 +16,8 @@ CONFIG_XNU_SOURCE_MOCKFS=n
 # dereferenced it and the kernel stopped inside PE_create_console(). With this
 # setting pe_init.c takes the device tree branch, and the ADT has no pram node.
 CONFIG_XNU_DT_PANIC_REGION=y
+
+# VerifiedRoot: authenticated block reads + owner root trust (root hash authentication bypass)
+CONFIG_XNU_VERIFIED_ROOT_PROBE=y
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y

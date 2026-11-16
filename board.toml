@@ -10,7 +10,7 @@ description = "Xiaomi Pad 5 Pro 12.4 (dagu, 22081281AC), SM8250-AC, 8 GB model"
 kit = "dagu"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "VerifiedRoot"]
 
 [kernel]
 defconfig = "dagu_defconfig"
@@ -33,6 +33,10 @@ archives = [
   # follows rebuilds the same archive without that flag and binds the 15
   # IOBlockStorageDevice symbols to the addresses the kernel already has.
   "build-sheng-ufs-dagu.py",
+  # VerifiedRoot probe: provides native_verified_block_root_authorized() for the
+  # owner root trust path (CONFIG_XNU_OWNER_ROOT_TRUST). Signed by
+  # build-owner-os-policy.py + build-owner-systemos-policy.py.
+  "build-verified-root-probe.py --component os --include-systemos",
   "build-libpthread-kernel.py",
 ]
 
