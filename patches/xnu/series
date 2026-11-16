@@ -19,3 +19,6 @@ dagu-video-physical.patch
 # dagu-kprintf-release.patch: enable kprintf and panic output in RELEASE so the panel shows
 # where the kernel stops.
 dagu-kprintf-release.patch
+# dagu-source-storage-runtime.patch: call native_source_storage_start() after vfsinit so the
+# manually registered storage classes exist before the root wait needs them.
+dagu-source-storage-runtime.patch
