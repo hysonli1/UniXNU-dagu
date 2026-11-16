@@ -121,7 +121,9 @@ unixnu = "../UniXNU"
 
 [payload.adt]
 # Supply the board's identity seed through --unique-chip-id.
-chip_id = "356"
+# devicetree.py:313 parses this as HEX, so "356" became 0x356 (854). 0x164 is 356, the value
+# umi measured as platform_chip_id for this SM8250 platform.
+chip_id = "0x164"
 unique_chip_id = "required"
 
 # The APFS root volume the kernel mounts, read from the OS window of the target image:
