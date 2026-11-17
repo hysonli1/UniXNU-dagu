@@ -104,7 +104,7 @@ if component in ('NativeVirtioBlock', 'NativeRamBlock', 'NativeUfs'):
         import subprocess as _sp
         _sdk = _sp.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
         import shutil as _sh
-        _sh.copyfile(pathlib.Path(_sdk) / 'usr/include/TargetConditionals.h', _ios_tc / 'TargetConditionals.h')
+        _sh.copyfile(Path(_sdk) / 'usr/include/TargetConditionals.h', _ios_tc / 'TargetConditionals.h')
     command += ['-I', str(_ios_tc)]
     command += ['-I', str(ROOT / 'build/storage-abi/include')]
     if args.verified_root:
