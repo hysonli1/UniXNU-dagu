@@ -21,3 +21,8 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
 // implementation is provided by the boot progress infrastructure when present.
 extern "C" void boot_progress_poll(void) __attribute__((weak));
 extern "C" void boot_progress_poll(void) { }
+
+// Weak definition: ArmCpu.cpp declares arm64_platform_sleep_hook as weak_import
+// but assigns to it. Fresh UniXNU/ checkouts lack a definition. This provides
+// storage so the kernel link succeeds.
+extern "C" void (*arm64_platform_sleep_hook)(int) __attribute__((weak)) = nullptr;
