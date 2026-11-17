@@ -41,7 +41,7 @@ enum {
   LogBlock = 4096,
   LogMsgFirst = 1,
   LogMsgBlocks = 32,
-  LogPeriodMs = 200,
+  LogPeriodMs = 50,
   LogMaxErrors = 3,
 };
 
