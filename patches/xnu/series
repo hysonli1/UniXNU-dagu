@@ -27,6 +27,9 @@ dagu-kprintf-release.patch
 # dagu-source-storage-runtime.patch: call native_source_storage_start() after vfsinit so the
 # manually registered storage classes exist before the root wait needs them.
 dagu-source-storage-runtime.patch
+# dagu-owner-cache-report.patch: print the root/cache decision before the hard panic,
+# because the owner cache path is not soft-fail.
+dagu-owner-cache-report.patch
 # dagu-panic-capture.patch: keep the panic text channel alive without a DT pram region
 # (64 KiB debug_buf), print a frame-pointer backtrace and flush it through BootLog.
 dagu-panic-capture.patch

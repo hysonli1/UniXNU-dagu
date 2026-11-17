@@ -1,0 +1,36 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1235,6 +1235,16 @@
+ 	machine_timeout_bsd_init();
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
++	{
++		extern volatile int native_owner_root_readonly;
++		extern volatile int native_owner_root_decision;
++		extern volatile int native_owner_root_apple_autherr;
++		kprintf("dagu: owner root ro=%d decision=%d autherr=%d\n",
++		    native_owner_root_readonly, native_owner_root_decision,
++		    native_owner_root_apple_autherr);
++	}
++#endif
+ 	bsd_init_kprintf("done\n");
+ }
+ 
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8189,7 +8189,13 @@
+ 	boot_progress_stage("SystemOS mount enter");
+ 	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
+ 	boot_progress_stage("SystemOS mount returned");
+-	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
++	if (cache_error) {
++		kprintf("dagu: owner cache failed err=%d stage=%d mount=%d ro=%d auth=%d union=%d dev=%s\n",
++		    cache_error, native_owner_cache_stage, native_owner_cache_mount_status,
++		    native_owner_cache_readonly, native_owner_cache_authorized,
++		    native_owner_cache_native_union, native_owner_cache_device_path);
++		panic("offline owner SystemOS mount failed: %d", cache_error);
++	}
+ #endif
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+ 	boot_progress_stage("Data mount enter");

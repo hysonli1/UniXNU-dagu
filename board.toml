@@ -36,6 +36,10 @@ archives = [
   # follows rebuilds the same archive without that flag and binds the 15
   # IOBlockStorageDevice symbols to the addresses the kernel already has.
   "build-sheng-ufs-dagu.py",
+  # PMGR shim: CONFIG_XNU_SHENG_PMGR=1 makes the kernel build link
+  # build/sheng-platform-power/libShengPlatformPower.a, which nothing upstream
+  # produces; the shim publishes the ApplePMGRNub service AMFI waits for.
+  "build-sheng-platform-power-dagu.py",
   # VerifiedRoot probe: provides native_verified_block_root_authorized() for the
   # owner root trust path (CONFIG_XNU_OWNER_ROOT_TRUST). Signed by
   # build-owner-os-policy.py + build-owner-systemos-policy.py.
@@ -106,7 +110,7 @@ loader = "firmware"
 title = "UniXNU - iPadOS 17.7.11"
 # Keep the menu on screen long enough to read and photograph during bring-up.
 timeout = 30
-kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "native-ufs-probe=12", "log=1"]
+kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1"]
 # No serial console on this tablet: the entry probe paints stage bars on the
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is
 # off because its padding cave is occupied in this kernel build.
