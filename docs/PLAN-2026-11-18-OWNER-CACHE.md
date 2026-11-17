@@ -113,17 +113,23 @@ series 位置：放在 `dagu-bootlog-panic-flush.patch` 之前、`dagu-source-st
 ### A4 构建（Mac，后台 job，不要 sleep 轮询）
 
 ```bash
-export PATH="$HOME/env-llvm15/bin:$HOME/llvm-env/bin:$HOME/.local/bin:$HOME/bin:$HOME/Library/Python/3.12/bin:$PATH"
+# 工具链：clang/ld.lld 取 15（CLANGPDB 要求同版本），llvm-objcopy 取 23（MachO 支持）
+export PATH="$HOME/llvm-env/bin:$HOME/.local/bin:$HOME/bin:$HOME/Library/Python/3.12/bin:$PATH"
 export CLANG_BIN="$HOME/env-llvm15/bin"
 export UNIXNU_PROBE_CAVE_BASE=0xFFFFFFF0073F92D8
 cd /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU
-python3 ./unixnu defconfig dagu_defconfig -D ../UniXNU-dagu     # 必须先跑
-python3 ./unixnu build kernel -D ../UniXNU-dagu                # 后台 job，回调收结果
-python3 ./unixnu build payload -D ../UniXNU-dagu
-python3 ./unixnu bootimg -D ../UniXNU-dagu
+OUT=../UniXNU-dagu/out          # 必须显式给 --out，否则产物落到 UniXNU/out
+python3 ./unixnu defconfig dagu_defconfig -D ../UniXNU-dagu --out "$OUT"   # 改过 defconfig 才需要
+python3 ./unixnu build kernel  -D ../UniXNU-dagu --out "$OUT"
+python3 ./unixnu build payload -D ../UniXNU-dagu --out "$OUT" --unique-chip-id ac6ddcb54ddd360b
+python3 ./unixnu bootimg       -D ../UniXNU-dagu --out "$OUT" --uefi ../uefi-dagu \
+    --dtb ../uefi-dagu/Resources/DTBs/dagu.dtb --target RELEASE
 ```
 
 固件未改动，本轮**跳过** `firmware` 步骤（省时）。若 payload 报缺 firmware 产物再补。
+两个实测坑：① `PATH` 里若把 `env-llvm15` 放最前，`build-sheng-ufs-dagu.py` 会拿到 LLVM 15 的
+`llvm-objcopy`，报 `option is not supported for MachO`；② 不给 `--out` 时 `out_root` 默认是
+`UniXNU/out`（`config.py:117`），与既有产物目录不一致。
 
 ### A5 产物与校验（全部要通过才刷机）
 
@@ -166,48 +172,53 @@ python3 ./unixnu bootimg -D ../UniXNU-dagu
 
 保留刷机前的 `boot.img`（记录 sha256）；失败即 `fastboot flash boot` 回滚，不改分区几何。
 
-## 4. 任务 B：panic 正文/栈落进 bootlog
+## 4. 任务 B：panic 正文/栈落进 bootlog（已实现，待设备验证）
 
 ### B0 根因（不是「少一次 flush」）
 
 - `boot_log_panic_flush()` 挂在 `panic_trap_to_debugger()` **首行**（`osfmk/kern/debug.c:1137`），
   此刻 panic 正文还没打印；
-- 正文走 `consdebug_putc()`（`debug.c:1367-1374`），而唯一写 msgbuf 的 `conslog_putc()`
-  有 `if (!kernel_debugger_entry_count)` 早退（`osfmk/kern/printf.c:854-861`）→ panic 期间恒假；
-- `debug_buf` 通道因 `gPanicBase == 0` 恒 no-op（`debug.c:1777-1786`），因为 `dagu.dts` 既无
-  `pram` 节点也无 `/chosen/embedded-panic-log-size`；
-- 所以**必须换数据源**，再加钩子读不到。
+- 正文经 `consdebug_putc*()` → `debug_putc()` 写入 `debug_buf`，但 `debug_putc()` 只在
+  `debug_buf_size != 0` 时生效；`gPanicBase == 0`（dts 无 `pram`、ADT 无
+  `/chosen/embedded-panic-log-size`）时 `debug_log_init()` 早退，`debug_buf_size` 恒为 0，
+  所有 panic 字符被丢弃；
+- `conslog_putc()` 在 debugger 期间还早退（`osfmk/kern/printf.c:854-861`），msgbuf 同样拿不到；
+- 附带发现：`SavePanicInfo()` 开头是 `while (!panic_info …) ;`，本板 `panic_info == NULL`
+  → panic 打印完就**永久挂死**（这才是「panic 后必须长按电源」的真正原因）。
 
-### B1 方案 B-min：字符捕获环（先做，代价最小）
+### B1 已实现方案（不依赖 iBoot panic 区）
 
-1. `package/BootLog.cpp`：新增 `boot_log_capture_char(char)`（8 KiB 环，panic 后用）与
-   `boot_log_panic_flush_text(unsigned phase)`（把 msgbuf + 捕获文本 + marker 写进 msg 区）。
-2. XNU 设备补丁：`consdebug_putc()` 里调 weak `boot_log_capture_char()`；
-   在 `debug.c:1375` 与 `:1400` 各调一次 `boot_log_panic_flush_text(phase)`。
-3. header 用 `state=6`、`slots_written=phase`，现有解码器零改动。
+1. `osfmk/kern/debug.c`：`debug_log_init()` 在 `!gPanicBase` 时把 `debug_buf_base/ptr/size`
+   指向一块 64 KiB 内核静态缓冲（`dagu_panic_capture`），panic 字符通道恢复；
+2. `osfmk/arm/model_dep.c`：
+   - `paniclog_flush()` 在 `!gPanicBase` 时直接返回（否则会拿 0 当基址算长度）；
+   - `SavePanicInfo()` 在 `!gPanicBase` 时跳过 `while (!panic_info …)` 死循环，改为
+     「打印帧指针回溯 `dagu_panic_backtrace()`（≤24 帧，走 `paniclog_append_noflush`，
+     因而同时进控制台与 `debug_buf`）→ 调弱符号 `boot_log_panic_flush_text(2)` 落盘 →
+     `PEHaltRestart()` 重启」；
+3. `package/BootLog.cpp`：新增 `boot_log_panic_flush_text(phase)`——把 msgbuf +
+   `debug_buf` 文本（保留最新 16 KiB）+ marker 写进 msg 区，header 置 `state=6`、
+   `slots_written=phase`；同时修掉 `rounds` 恒为 0 的 bug（改用 `live->rounds`）；
+4. 新补丁 `patches/xnu/dagu-panic-capture.patch`，登记在 device series 的
+   `dagu-bootlog-panic-flush.patch` 之前。
 
-### B2 方案 B-full：复活 `gPanicBase`（能带栈快照，晚做）
+### B2 遗留（后续再做）
 
-`dagu.dts` 增加 `pram` 保留内存节点 + `/chosen/embedded-panic-log-size`，使
-`check_for_panic_log()` 成功；之后 `debug_putc()` 自动收 panic 头/正文/`panic_display_*`，
-`SavePanicInfo` 的栈快照也有落点；BootLog 只需在 flush 里多拷 `debug_buf_base`。
-风险：必须是真的保留区，不能与内核内存重叠——要配 `reserved-memory` 并在 DTS 里注明来源。
+- 真 pram 方案（dts 加 `pram` + `/chosen/embedded-panic-log-size`）能拿到 Apple 的完整
+  paniclog/stackshot，但要求一段可靠的保留内存，风险高于本轮收益；
+- panic 字符双打（`NAATTIIVVEE`）是 `dagu-kprintf-release.patch` 强制串口输出导致同一字符
+  经 `console_write_char` 与 `PE_kputc` 各画一次，纯观感问题。
 
-### B3 顺带修的两个真 bug
+### B3 验证（本轮）
 
-- `boot_log_rounds` 从未赋值（`BootLog.cpp:67` vs `:130/:192`）→ `rounds` 永远 0；
-  改为用 header 的 `h.rounds`。
-- panic 字符双打（`NAATTIIVVEE`）是 `dagu-kprintf-release.patch` 强制
-  `disable_serial_output=false`，导致同一字符经 `console_write_char` 与 `PE_kputc` 各画一次
-  （`serial_console.c:255` / `video_console.c:1234` / `pe_kprintf.c:69`）；在 release 模式下
-  选一条路径即可。
+刷 `boot-panic-20261118.img`（kernel `4ac22f0f…`、payload `33e22ddc…`、boot `a3ba2732…`）后：
 
-### B4 验证
-
-下一次带 `native-ufs-probe=12` 的启动（**仅验证用**）后，`msgbuf.txt` 尾部应依次出现
-`[boot_log] panic flush: round N` → `panic(cpu 0 …)` → media/disk 明细；
-`grep -c "panic(cpu" msgbuf.txt` 从 0 变 ≥1；`header.txt` 的 `msg_bytes` 明显大于 24643、
-`rounds>0`、`slots_written≥1`。
+| 检查 | 期望 |
+|---|---|
+| `msgbuf.txt` | 出现 `panic(cpu 0 caller 0x…): "NATIVE_UFS media report: …"` + disk 明细 + `[dagu] backtrace fp=… lr=…` + 若干 `[dagu]   #NN ret=…` |
+| marker | `[boot_log] panic text (N bytes):` 与 `[boot_log] panic flush: phase 2, round N` |
+| `header.txt` | `state=6`、`msg_bytes` 远大于 24643、`rounds>0`、`slots_written=2` |
+| 设备行为 | panic 后**自动重启**，不再需要长按电源 |
 
 ## 5. 后续里程碑
 
@@ -234,6 +245,8 @@ python3 ./unixnu bootimg -D ../UniXNU-dagu
 
 - 2026-11-18 初稿（基于 5 名取证 agent + 1 名对抗复核的结论；证据索引见
   `docs/TEAM-2026-11-18-OWNER-CACHE.md` 与 `build/analysis-2026-11-18/*.md`）。
+- 2026-11-18 03:1x：任务 B 按 B1 实现并构建通过（kernel `4ac22f0f…`、payload `33e22ddc…`、
+  boot `a3ba2732…`，169,930,752 B），待设备验证；A4 补 `--out` 与工具链 PATH 顺序两个实测坑。
 
 ## 附录：证据索引（按主题）
 

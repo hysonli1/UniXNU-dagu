@@ -171,7 +171,7 @@ extern "C" void boot_log_panic_flush(void) {
     if (!f) f = 19200000;
     char line[200];
     int len = snprintf(line, sizeof line, "\n[boot_log] panic flush: round %u, uptime %us\n",
-                       boot_log_rounds, live->uptime_s);
+                       live->rounds, live->uptime_s);
     if (len > 0) {
       uint32_t l = (uint32_t)len;
       if (n > cap - l - 64) {uint32_t drop = n - (cap - l - 64); memmove(boot_log_panic_buffer, boot_log_panic_buffer + drop, n - drop); n -= drop;}
@@ -189,7 +189,68 @@ extern "C" void boot_log_panic_flush(void) {
   }
   live->msg_bytes = n;
   live->state = 5;
-  live->rounds = boot_log_rounds;
+  native_ufs_log_write(0, 1, live);
+  native_ufs_log_sync();
+}
+
+// dagu: second flush, after the panic header, reason and backtrace have been written
+// into debug_buf (osfmk/kern/debug.c keeps that buffer alive without a DT pram region).
+extern "C" char *debug_buf_base;
+extern "C" char *debug_buf_ptr;
+
+extern "C" void boot_log_panic_flush_text(int phase) {
+  static volatile int flushed;
+  struct boot_log_header *live = boot_log_live;
+  if (flushed || !live || !boot_log_panic_buffer || !&native_ufs_log_panic) return;
+  if (!native_ufs_log_panic()) return;
+  flushed = 1;
+  boot_log_panicked = 1;
+  const uint32_t cap = LogMsgBlocks * LogBlock;
+  uint32_t n = copy_msgbuf(boot_log_panic_buffer);
+  // The panic text channel: panic header, reason and the frame-pointer backtrace.
+  const char *text = nullptr;
+  uint32_t textLen = 0;
+  if (debug_buf_base && debug_buf_ptr && debug_buf_ptr > debug_buf_base) {
+    uint32_t len = (uint32_t)(debug_buf_ptr - debug_buf_base);
+    const uint32_t keep = 16 * 1024;
+    text = debug_buf_base;
+    if (len > keep) {
+      text += len - keep;   // newest text wins
+      len = keep;
+    }
+    textLen = len;
+  }
+  char head[80], mark[200];
+  int hl = snprintf(head, sizeof head, "\n[boot_log] panic text (%u bytes):\n", textLen);
+  if (hl < 0) hl = 0;
+  int ml = snprintf(mark, sizeof mark, "\n[boot_log] panic flush: phase %d, round %u, uptime %us\n",
+                    phase, live->rounds, live->uptime_s);
+  if (ml < 0) ml = 0;
+  uint32_t extra = (uint32_t)hl + textLen + (uint32_t)ml;
+  if (n + extra > cap) {
+    uint32_t drop = n + extra - cap;
+    if (drop > n) drop = n;
+    memmove(boot_log_panic_buffer, boot_log_panic_buffer + drop, n - drop);
+    n -= drop;
+  }
+  memcpy(boot_log_panic_buffer + n, head, (uint32_t)hl);
+  n += (uint32_t)hl;
+  if (textLen) {
+    memcpy(boot_log_panic_buffer + n, text, textLen);
+    n += textLen;
+  }
+  memcpy(boot_log_panic_buffer + n, mark, (uint32_t)ml);
+  n += (uint32_t)ml;
+  const uint32_t msgBlocks = n ? (n + LogBlock - 1) / LogBlock : 0;
+  for (uint32_t at = 0; at < msgBlocks;) {
+    uint32_t chunk = msgBlocks - at;
+    if (chunk > LogMsgBlocks - at) chunk = LogMsgBlocks - at;
+    native_ufs_log_write(LogMsgFirst + at, chunk, boot_log_panic_buffer + (uint64_t)at * LogBlock);
+    at += chunk;
+  }
+  live->msg_bytes = n;
+  live->state = 6;
+  live->slots_written = (uint32_t)phase;
   native_ufs_log_write(0, 1, live);
   native_ufs_log_sync();
 }

@@ -1,0 +1,86 @@
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -489,6 +489,17 @@
+ {
+ #if defined(__arm64__)
+ 	if (!gPanicBase) {
++		/* dagu: this board has no DT pram region, so the iBoot panic buffer never
++		 * exists and debug_putc() would drop every panic char. Keep the panic
++		 * text channel alive on a kernel-owned buffer; SavePanicInfo() persists it
++		 * through BootLog before the machine restarts. */
++		if (!debug_buf_base) {
++			static char dagu_panic_capture[64 * 1024] __attribute__((aligned(4096)));
++			debug_buf_base = dagu_panic_capture;
++			debug_buf_ptr = dagu_panic_capture;
++			debug_buf_size = sizeof dagu_panic_capture;
++			printf("dagu: panic capture buffer %u bytes\n", (unsigned)sizeof dagu_panic_capture);
++		}
+ 		printf("debug_log_init: Error!! gPanicBase is still not initialized\n");
+ 		return;
+ 	}
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -854,12 +854,50 @@
+ #pragma unused(search)
+ 	// empty stub. Really only used on x86_64.
+ 	return;
++}
++
++/* dagu: bounded frame-pointer walk printed through the panic text channel, so
++ * BootLog can persist a stack even though this board has no iBoot panic region. */
++static void
++dagu_panic_backtrace(void)
++{
++	extern int paniclog_append_noflush(const char *, ...) __printflike(1, 2);
++	uintptr_t fp = 0, lr = 0;
++
++	__asm__ volatile ("mov %0, x29" : "=r"(fp));
++	__asm__ volatile ("mov %0, x30" : "=r"(lr));
++	paniclog_append_noflush("\n[dagu] backtrace fp=%p lr=%p\n", (void *)fp, (void *)lr);
++	for (unsigned i = 0; i < 24 && fp; ++i) {
++		uintptr_t const *frame = (uintptr_t const *)fp;
++		uintptr_t next = frame[0];
++		uintptr_t ret = frame[1];
++		paniclog_append_noflush("[dagu]   #%02u ret=%p frame=%p\n", i, (void *)ret, (void *)next);
++		if (next <= fp || next - fp > 0x20000) {
++			break;
++		}
++		fp = next;
++	}
+ }
+ 
+ void
+ SavePanicInfo(
+ 	const char *message, __unused void *panic_data, uint64_t panic_options)
+ {
++	/* dagu: panic_info is NULL without the iBoot panic region, so the spin loop
++	 * below never exits. Print the stack, persist the log, then restart. */
++	if (!gPanicBase) {
++		extern void boot_log_panic_flush_text(int) __attribute__((weak_import));
++
++		dagu_panic_backtrace();
++		if (boot_log_panic_flush_text) {
++			boot_log_panic_flush_text(2);
++		}
++		PEHaltRestart(kPEPanicDiagnosticsDone);
++		PEHaltRestart(kPEPanicRestartCPUNoCallouts);
++		for (;;) {
++			;
++		}
++	}
+ 	/*
+ 	 * This should be initialized by the time we get here, but
+ 	 * if it is not, asserting about it will be of no use (it will
+@@ -926,6 +964,12 @@
+ paniclog_flush()
+ {
+ 	unsigned int panicbuf_length = 0;
++
++	/* dagu: without a DT panic region there is no header to update and no region
++	 * to sync; the text already lives in the BootLog capture buffer. */
++	if (!gPanicBase) {
++		return;
++	}
+ 
+ 	panicbuf_length = (unsigned int)(debug_buf_ptr - gPanicBase);
+ 	if (!debug_buf_ptr || !panicbuf_length) {
