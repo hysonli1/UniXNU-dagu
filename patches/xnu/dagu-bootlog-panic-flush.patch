@@ -1,0 +1,17 @@
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1018,10 +1018,16 @@ panic_init(void)
+ 
+ void
+ panic(const char *str, ...)
+ {
++	extern void boot_log_panic_flush(void) __attribute__((weak_import));
+ 	va_list panic_str_args;
+ 
++	/* Flush the persistent boot log before the panic path takes over.
++	 * Weak import: no-op when BootLog is not linked. */
++	if (boot_log_panic_flush) boot_log_panic_flush();
+ 	va_start(panic_str_args, str);
+ 	panic_trap_to_debugger(str, &panic_str_args, 0, NULL, 0, NULL, (unsigned long)(char *)__builtin_return_address(0));
+ 	va_end(panic_str_args);
+ }
