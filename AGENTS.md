@@ -1,7 +1,7 @@
 # AGENTS.md — dagu 设备仓库
 
 > 本仓库是 dagu 设备的**私有专属仓库**。
-> **动手改代码前先读**：[docs/AGENTS-FULL.md](docs/AGENTS-FULL.md)（完整代码修改规范）、[docs/PROJECT-GUIDE.md](docs/PROJECT-GUIDE.md)
+> **动手改代码前先读**：[docs/PROJECT-GUIDE.md](docs/PROJECT-GUIDE.md)
 
 ## 三条铁律
 
@@ -47,4 +47,4 @@
 
 ## 详细规范
 
-见 [docs/AGENTS-FULL.md](docs/AGENTS-FULL.md)（§2 修改规则、§3 提交规范、§4 常见陷阱）。
+见本文档 §2 修改规则、§3 提交规范、§4 常见陷阱。
