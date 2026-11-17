@@ -201,9 +201,10 @@ extern "C" char *debug_buf_ptr;
 extern "C" void boot_log_panic_flush_text(int phase) {
   static volatile int flushed;
   struct boot_log_header *live = boot_log_live;
-  if (flushed || !live || !boot_log_panic_buffer || !&native_ufs_log_panic) return;
+  if (!live || !boot_log_panic_buffer || !&native_ufs_log_panic) return;
+  if (flushed && phase <= flushed) return;   // later phases overwrite earlier ones
   if (!native_ufs_log_panic()) return;
-  flushed = 1;
+  flushed = phase;
   boot_log_panicked = 1;
   const uint32_t cap = LogMsgBlocks * LogBlock;
   uint32_t n = copy_msgbuf(boot_log_panic_buffer);
