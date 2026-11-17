@@ -43,8 +43,8 @@ bootlog/untagged-XXXXXX/
 | `UniXNU-dagu/package/BootLog.cpp` | 写入器（header v5 + msgbuf + panic flush） |
 | `UniXNU-dagu/drivers/ShengUfs/NativeUfs.cpp` | `boot_log_tick(0)` 挂载点 |
 | `UniXNU-dagu/patches/xnu/dagu-bootlog-panic-flush.patch` | panic flush 钩子 |
-| `UniXNU/scripts/read-sheng-log.py` | 解码器（sheng 现成，Windows 兼容已修） |
-| `shared-folder/pull-bootlog.py` | 一键取日志+解码脚本 |
+| `docs/bootlog-tools/read-sheng-log.py` | 解码器（sheng 现成，Windows 兼容已修） |
+| `docs/bootlog-tools/pull-bootlog.py` | 一键取日志+解码脚本 |
 
 ---
 
@@ -55,7 +55,7 @@ bootlog/untagged-XXXXXX/
 ```bash
 # 1. 手动进 bootloader 模式（电源键+音量下）
 # 2. 一键执行
-python3 shared-folder/pull-bootlog.py
+python3 docs/bootlog-tools/pull-bootlog.py
 ```
 
 脚本自动完成：`fastboot boot TWRP` → `adb dd` → `adb pull` → `read-sheng-log.py --decode`
@@ -73,7 +73,7 @@ adb shell dd if=/dev/block/by-name/unixnu bs=4096 skip=12574720 count=8192 of=/t
 adb pull /tmp/bootlog.bin
 
 # 解码
-python3 UniXNU/scripts/read-sheng-log.py --decode bootlog.bin --out bootlog/
+python3 docs/bootlog-tools/read-sheng-log.py --decode bootlog.bin --out bootlog/
 ```
 
 ### 输出文件
