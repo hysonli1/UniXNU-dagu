@@ -5,9 +5,6 @@
 // sheng's read-sheng-log.py --decode (header v5, message area at blocks 1..32).
 // Only the writer and the message stream are kept; text slots, export and diagnostics
 // are not in this minimal version.
-#ifdef __cplusplus
-extern "C" {
-#endif
 #include <kern/startup.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -17,6 +14,7 @@ extern "C" {
 // Avoid IOLib.h: libkern.h's ffs/fls/ffsll lack extern "C" and conflict with
 // misc_protos.h's C-linkage declarations when compiled as C++.
 extern "C" {
+int snprintf(char *, unsigned long, const char *, ...) __printflike(3, 4);
 void *IOMallocAligned(vm_size_t size, vm_size_t alignment);
 void IOFree(void *address, vm_size_t size);
 void IOSleep(unsigned milliseconds);
@@ -206,6 +204,3 @@ extern "C" void boot_log_tick(unsigned now) {
   thread_t thread;
   if (kernel_thread_start(writer, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
-#ifdef __cplusplus
-}
-#endif
