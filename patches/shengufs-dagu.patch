@@ -1,8 +1,8 @@
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index 139be01..e8727f9 100644
+index 139be01..586d9cb 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
-@@ -2485,6 +2485,11 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+@@ -2485,6 +2485,20 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
        if (status != VR_OK) {
          gRootDiagnostic.stage = "read block integrity";
          gRootDiagnostic.verify = static_cast<uint32_t> (status);
@@ -11,6 +11,15 @@ index 139be01..e8727f9 100644
 +        gRootDiagnostic.lba = index;
 +        gRootDiagnostic.first = view->block_count;
 +        gRootDiagnostic.last = static_cast<uint64_t> (length);
++        /* dagu: the first eight bytes of what the media returned, so they can be
++         * compared with the original image offline. */
++        {
++          uint32_t first_word = 0, second_word = 0;
++          memcpy (&first_word, data, sizeof first_word);
++          memcpy (&second_word, static_cast<const char *> (data) + 4, sizeof second_word);
++          gRootDiagnostic.magic0 = first_word;
++          gRootDiagnostic.magic1 = second_word;
++        }
          __atomic_fetch_add (&native_ufs_integrity_failures, 1, __ATOMIC_RELAXED);
          return kIOReturnNotPrivileged;
        }
