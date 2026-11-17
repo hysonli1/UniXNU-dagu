@@ -91,7 +91,7 @@ _probe = subprocess.run([command[0], "-Wno-unnecessary-virtual-specifier", "-x",
                         "-c", "/dev/null", "-o", "/dev/null"], capture_output=True, text=True)
 if "unknown warning option" not in (_probe.stderr or ""):
     command.insert(command.index("-I"), "-Wno-unnecessary-virtual-specifier")
-if component in ('NativeVirtioBlock', 'NativeRamBlock', 'NativeUfs'):
+if component in ('NativeVirtioBlock', 'VirtioMmioBlock', 'NativeRamBlock', 'NativeUfs'):
     # Prepend the iPhoneOS SDK's TargetConditionals so TARGET_OS_OSX=0 and the
     # four legacy methods (doLockUnlockMedia, reportLockability,
     # reportPollRequirements, doDiscard) stay out of the class ABI. The tree's
