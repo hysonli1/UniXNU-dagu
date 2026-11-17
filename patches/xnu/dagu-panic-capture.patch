@@ -18,7 +18,26 @@
  		printf("debug_log_init: Error!! gPanicBase is still not initialized\n");
  		return;
  	}
-@@ -1372,6 +1383,12 @@
+@@ -1136,6 +1147,18 @@
+ 	 * Weak import: no-op when BootLog is not linked. */
+ 	extern void boot_log_panic_flush(void) __attribute__((weak_import));
+ 	if (boot_log_panic_flush) boot_log_panic_flush();
++	/* dagu: record what kind of debugger entry this is before anything below can
++	 * hang. op 3 is a real panic, op 4 a plain Debugger() call. */
++	{
++		extern int paniclog_append_noflush(const char *, ...);
++		extern void boot_log_panic_flush_text(int) __attribute__((weak_import));
++
++		paniclog_append_noflush("\n[dagu] debugger entry op=%d reason=%u options=0x%llx\n",
++		    (int)debugger_current_op, reason, (unsigned long long)panic_options_mask);
++		if (boot_log_panic_flush_text) {
++			boot_log_panic_flush_text(2);
++		}
++	}
+ #pragma clang diagnostic pop
+ 
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+@@ -1372,6 +1395,12 @@
  #pragma clang diagnostic pop
  		}
  		paniclog_append_noflush("\n");
