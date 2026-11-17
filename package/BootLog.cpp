@@ -5,6 +5,9 @@
 // sheng's read-sheng-log.py --decode (header v5, message area at blocks 1..32).
 // Only the writer and the message stream are kept; text slots, export and diagnostics
 // are not in this minimal version.
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <kern/startup.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -203,3 +206,6 @@ extern "C" void boot_log_tick(unsigned now) {
   thread_t thread;
   if (kernel_thread_start(writer, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
+#ifdef __cplusplus
+}
+#endif
