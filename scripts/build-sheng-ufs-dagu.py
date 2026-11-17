@@ -216,8 +216,17 @@ def main():
 
     archive = out / "libShengUfs.a"
     archive.unlink(missing_ok=True)
-    subprocess.run(["xcrun", "ar", "rcs", archive,
-                    str(parent_obj), str(base_obj), str(driver_obj), str(bootlog_obj)], check=True)
+    members = [str(parent_obj), str(base_obj), str(driver_obj), str(bootlog_obj)]
+    # A source-storage board keeps the RAM transport inside this combined archive: when
+    # XNU_SOURCE_STORAGE=1 the kernel build skips the standalone libRamBlock.a branch of
+    # build-xnu-4k-baseline.sh and only links libShengUfs.a, so NativeRamBlock.o must ride
+    # along or native_ram_block_volume_seed/native_ram_block_gpu_addon stay undefined.
+    if os.environ.get("XNU_NATIVE_RAM_BLOCK") == "1":
+        ram_object = out.parent / "ram-block" / "NativeRamBlock.o"
+        if not ram_object.is_file():
+            raise SystemExit(f"RamBlock object missing: {ram_object}")
+        members.append(str(ram_object))
+    subprocess.run(["xcrun", "ar", "rcs", archive, *members], check=True)
     print(f"ShengUfs: {archive} (source-compiled base, no address bindings)")
 
 

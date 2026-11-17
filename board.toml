@@ -10,7 +10,7 @@ description = "Xiaomi Pad 5 Pro 12.4 (dagu, 22081281AC), SM8250-AC, 8 GB model"
 kit = "dagu"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "VerifiedRoot"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "VerifiedRoot"]
 
 [kernel]
 defconfig = "dagu_defconfig"
