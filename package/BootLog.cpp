@@ -18,6 +18,7 @@ void *IOMallocAligned(vm_size_t size, vm_size_t alignment);
 void IOFree(void *address, vm_size_t size);
 void IOSleep(unsigned milliseconds);
 void IOLog(const char *format, ...) __printflike(1, 2);
+int snprintf(char *buf, unsigned long size, const char *fmt, ...) __printflike(3, 4);
 }
 
 // The UFS log window primitives (NativeUfs.cpp). Weak: the writer must link even
@@ -150,7 +151,7 @@ static void writer(void *arg, wait_result_t result) {
 // Called by the panic screen: the message buffer with the panic text appended, then a
 // state-5 header. Only the first call writes; a panic before the writer opened its
 // window writes nothing.
-void boot_log_panic_flush(void) {
+extern "C" void boot_log_panic_flush(void) {
   static volatile int done;
   struct boot_log_header *live = boot_log_live;
   if (done || !live || !boot_log_panic_buffer || !&native_ufs_log_panic || !native_ufs_log_panic()) return;
@@ -189,7 +190,7 @@ void boot_log_panic_flush(void) {
 }
 
 // Called by the board page's monitor once a second; starts the writer when log=1.
-void boot_log_tick(unsigned now) {
+extern "C" void boot_log_tick(unsigned now) {
   (void)now;
   if (boot_log_started) return;
   boot_log_started = 1;
