@@ -31,4 +31,6 @@ CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_SOURCE_STORAGE=y
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-bundle/libVirtioMmioBlock.a"
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
-CONFIG_XNU_SHENG_PMGR=y
+# Bisect 2026-11-18: off again until the owner-cache round is understood; the
+# PMGR shim (ApplePMGRNub) had never actually been compiled into this board.
+CONFIG_XNU_SHENG_PMGR=n

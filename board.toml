@@ -144,6 +144,11 @@ unique_chip_id = "required"
 # The Data seed built by scripts/make-data-seed.py is the packed (DBRDISK1) form, so
 # DarwinBoot must read it as such; see docs/reference/configuration.md [payload.adt].
 packed_data_ramdisk = true
+# DarwinBoot hands XNU one window of /chosen/darwinboot-memory-size bytes and
+# defaults to 256 MiB; with only that much the kernel hits memorystatus pressure
+# as soon as launchd runs. 4 GiB is a single contiguous run; the 4 KiB bootstrap
+# tables cap the window at 6 GiB.
+owned_memory_size = 0x100000000
 
 # The APFS root volume the kernel mounts, read from the OS window of the target image:
 # hdiutil attach 044-76040-038.dmg, then diskutil info on the (System) volume gives
