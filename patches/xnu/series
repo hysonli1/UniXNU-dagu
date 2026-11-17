@@ -22,4 +22,3 @@ dagu-kprintf-release.patch
 # dagu-source-storage-runtime.patch: call native_source_storage_start() after vfsinit so the
 # manually registered storage classes exist before the root wait needs them.
 dagu-source-storage-runtime.patch
-dagu-bootlog-panic-flush.patch
