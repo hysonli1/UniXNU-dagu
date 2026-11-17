@@ -15,3 +15,9 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
     if (!parent) panic("native_source_storage_parent: IOBlockStorageDevice metaclass not found");
     return parent;
 }
+
+// Weak no-op: the driver uses a strong reference (NATIVE_UFS_SOURCE_API path)
+// which would otherwise be an unresolved pointer-auth import. The real
+// implementation is provided by the boot progress infrastructure when present.
+extern "C" void boot_progress_poll(void) __attribute__((weak));
+extern "C" void boot_progress_poll(void) { }
