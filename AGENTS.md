@@ -24,7 +24,7 @@
 | `uefi-dagu/` | UEFI 固件仓库（Mu-Silicium）：`Platforms/Xiaomi/daguPkg/`、`Silicium-ACPI` 板级部分、固件资源（DTB 等） | ✅ **能** | UEFI/固件相关修改；dagu 专属固件代码放这里 |
 | `inputs/` | 输入文件：IPSW、原厂 FDT、交叉工具链等 | ⚠️ **谨慎** | **只读引用**。不修改、不移动、不删除；脚本中用绝对/配置路径引用。任何提取产物放 `out/` 或 `.cache/`，不回写 `inputs/` |
 | `refs/` | 参考实现（只读学习用） | ❌ 不改 | 参照资料，不是修改目标 |
-| `out/`、`dagu-measured/` | 构建产物与历史镜像 | — | 不入库、不手改；陈旧时整体删除重建（见 §4.4） |
+| `UniXNU-dagu/out/`、`dagu-measured/` | 构建产物（`unixnu build` 输出到**设备仓库**的 `out/`）与 Windows 侧历史镜像 | — | 不入库、不手改；陈旧时整体删除重建（见 §4.4） |
 
 ### 1.1 `UniXNU-dagu/` 内部落点速查
 
@@ -74,7 +74,7 @@
 
 | 主机 | 角色 | 仓库位置 |
 |---|---|---|
-| **Mac**（`ssh mymac@192.168.8.34`，`/Users/mymac/Desktop/work/unixnu-dagu-3`） | **唯一权威代码工作区** + 编译主机（macOS 14.5 x86_64 VM） | `UniXNU/`、`UniXNU-dagu/`、`uefi-dagu/`、`inputs/`、`refs/` 都是真实 git 仓库；构建产物在 `UniXNU/out/` |
+| **Mac**（`ssh mymac@192.168.8.34`，`/Users/mymac/Desktop/work/unixnu-dagu-3`） | **唯一权威代码工作区** + 编译主机（macOS 14.5 x86_64 VM） | `UniXNU/`、`UniXNU-dagu/`、`uefi-dagu/`、`inputs/`、`refs/` 都是真实 git 仓库；构建产物在 `UniXNU-dagu/out/` |
 | **Windows**（`D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3`） | 设备操作（adb/fastboot）+ **中转、参考区** | `mirror/{UniXNU,UniXNU-dagu,refs}` 是**无 `.git` 的静态快照，只读**；另有 `bootlog/`、`dagu-measured/images/`、`tools/twrp/`、`shared-folder/` |
 
 - 本文所有相对路径默认按 **Mac** 布局理解；在 Windows 上把 `UniXNU/`、`UniXNU-dagu/` 读作 `mirror/UniXNU/`、`mirror/UniXNU-dagu/`。
@@ -218,7 +218,7 @@ remove = ["payload.root_policies"]
 
 1. **基线对比**：改前记录产物 SHA-256（`kernel.macho`、`SILICIUM_UEFI.fd`、`out/.../boot/*.img`），改后重建比对；**bit-identical 是最强证据**，有意变更则 diff 范围与改动一致。
 2. **构建树组装**（涉及脚本移动/同名覆盖时）：
-   `unixnu tree -D ../UniXNU-dagu` → 检查 `out/dagu/<os>/<config>/tree/`：
+   `unixnu tree -D ../UniXNU-dagu` → 检查 `UniXNU-dagu/out/dagu/<os>/<config>/tree/`：
    - 设备脚本就位且**内容与设备仓库一致**；
    - `package` → `UniXNU/package`、`kits/dagu` → `UniXNU-dagu/package` 均为符号链接；
    - `find tree/scripts -type f` **无意外同名文件**。
@@ -262,7 +262,7 @@ python3 ./unixnu <命令> -D ../UniXNU-dagu
 - 改完 defconfig/fragments 后**显式重跑**：`python3 ./unixnu defconfig dagu_defconfig -D ../UniXNU-dagu`，再 `build kernel`。
 - 验证：diff 新 `.config` 与改动前，确认目标 `CONFIG_*` 变化符合预期。
 - `defconfig` 会拒绝格式错误的行（构建前报错）——不要绕过它手改 `.config`。
-- 清 `out/dagu/` 整树后同样需要先 `defconfig` 再构建。
+- 清 `UniXNU-dagu/out/dagu/` 整树后同样需要先 `defconfig` 再构建。
 
 ### 4.2 同名覆盖是静默的
 
@@ -281,7 +281,7 @@ python3 ./unixnu <命令> -D ../UniXNU-dagu
 
 ### 4.4 构建树缓存与陈旧副本
 
-- `out/<board>/<os>/<config>/tree/` 是**暂存树**，不是仓库；`scripts/` 为复制、其余模块为符号链接挂入。
+- `UniXNU-dagu/out/<board>/<os>/<config>/tree/` 是**暂存树**，不是仓库；`scripts/` 为复制、其余模块为符号链接挂入。
 - **复制操作从不删除陈旧副本**：文件移动/改名/删除后，旧文件仍留在 `tree/scripts/` 被构建使用。**移动或删除脚本后必须 `rm -rf out/dagu`（或至少清 `tree/scripts`）再重建**。
 - `unixnu build` 的 `prepare()` 每次会重新组装 tree，但只叠加、不清理——不能指望它自愈。
 - 验证产物真的更新了：每次构建后核对 `kernel.macho` 的 sha256，别被陈旧产物骗过。

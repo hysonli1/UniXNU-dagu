@@ -137,8 +137,8 @@ which llvm-nm dtc               # 两个都应找到
 ```
 /Users/mymac/Desktop/work/unixnu-dagu-3/
 ├── UniXNU/                     官方仓库（构建系统、通用驱动、OS profile、官方文档）
-│   └── out/dagu/               **构建产物实际在这里**（内核、payload、boot 镜像、logs、tree）
 ├── UniXNU-dagu/                设备仓库（dagu 专属的一切：board.toml、DTS、补丁、脚本、文档）
+│   └── out/dagu/               **构建产物实际在这里**（内核、payload、boot 镜像、logs、tree，约 27 GB）
 ├── uefi-dagu/                  UEFI 固件仓库（Mu-Silicium + daguPkg）
 ├── inputs/                     本地输入：IPSW、原厂 FDT、交叉工具链（只读）
 └── refs/                       参考实现（只读）
@@ -171,7 +171,6 @@ D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\
 | `profiles/os/` | OS profile（`ipados-17.7.11-21H461` 是目标，另有 26.5.2 / 27.0.1 / macos-27.3） |
 | `kits/` | 各种 kit（`VerifiedRoot`、`XnuPrelink` 等） |
 | `UniXNU/docs/porting/` | **官方移植文档**：`driver-development.md`、`ufs.md`、`dual-system-partition.md`、`bring-up.md` 等 |
-| `out/dagu/` | **构建产物**（内核、payload、boot 镜像、logs、组装树） |
 
 ### 设备仓库 `UniXNU-dagu/` 关键文件
 
@@ -231,7 +230,7 @@ D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\
 | 根镜像 | Windows | `dagu-measured/images/userdata-unixnu.img`（另有 `-sparse` 版） | 9.38 GB |
 | 最新 boot 镜像 | Windows | `dagu-measured/images/boot-unixnu2.img` | 132 MB |
 
-**磁盘占用大**：Mac 的 `UniXNU/out/` 与 Windows 的 `dagu-measured/images/` 加起来 40+ GB，清理时注意别删需要的镜像。
+**磁盘占用大**：Mac 的 `UniXNU-dagu/out/` 与 Windows 的 `dagu-measured/images/` 加起来 40+ GB，清理时注意别删需要的镜像。
 
 ---
 
@@ -281,7 +280,7 @@ cd /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU
 export PATH="$HOME/llvm-env/bin:$HOME/.local/bin:$HOME/bin:$HOME/Library/Python/3.12/bin:$PATH"
 export UNIXNU_PROBE_CAVE_BASE=0xFFFFFFF0073F92D8
 
-OUT=out/dagu/ipados-17.7.11-21H461/dagu
+OUT=../UniXNU-dagu/out/dagu/ipados-17.7.11-21H461/dagu
 
 python3 ./unixnu build kernel -D ../UniXNU-dagu
 python3 ./unixnu build prelink -D ../UniXNU-dagu
@@ -293,7 +292,7 @@ python3 ./unixnu bootimg -D ../UniXNU-dagu --uefi ../uefi-dagu \
 
 ### 产物位置
 
-以下路径都相对 Mac 的 `UniXNU/` 目录（绝对路径是 `/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU/out/...`），§五 同理：
+以下路径都相对 Mac 上**设备仓库**的 `out/`（绝对路径 `/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU-dagu/out/...`；`UniXNU/out/` 里只有 feeds 缓存），§五 同理：
 
 | 产物 | 路径 |
 | --- | --- |
@@ -338,8 +337,8 @@ python3 ./unixnu build userdata -D ../UniXNU-dagu \
 耗时约 5-10 分钟（解压 8 GB 的 dmg 并重组）。产物：
 
 ```
-out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root.img    9,382,658,048 字节 (8.74 GiB)
-out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root.json   报告：窗口偏移、大小、哈希
+../UniXNU-dagu/out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root.img    9,382,658,048 字节 (8.74 GiB)
+../UniXNU-dagu/out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root.json   报告：窗口偏移、大小、哈希
 ```
 
 镜像必须小于 `board.toml` 里 `[userdata]` 声明的分区大小（当前 unixnu = 48 GiB，绰绰有余）。
@@ -364,8 +363,8 @@ chmod +x img2simg_mac
 
 # raw -> sparse，块大小 4096
 ./img2simg_mac \
-  /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU/out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root.img \
-  /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU/out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root-sparse.img \
+  /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU-dagu/out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root.img \
+  /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU-dagu/out/dagu/ipados-17.7.11-21H461/dagu/userdata/userdata-root-sparse.img \
   4096
 ```
 
