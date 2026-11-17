@@ -1,0 +1,20 @@
+# UniXNU 本地构建配置
+#
+# 用法: 复制到 UniXNU/unixnu.local.toml（gitignored）
+#   cp UniXNU-dagu/unixnu.local.toml UniXNU/unixnu.local.toml
+#
+# 或使用环境变量（build-all.sh 自动设置）:
+#   export UNIXNU_OUT="$(pwd)/out"
+#
+# 注意: 此文件是本机配置，不同机器路径不同。
+# 私有仓库存模板，实际配置在 UniXNU/ 目录（gitignored）。
+
+[build]
+# 构建产物输出目录（相对于 UniXNU/ 目录）
+out = "../UniXNU-dagu/out"
+
+# 可选: 其他构建输入（按需填写）
+# kernelcache = "/path/to/kernelcache"
+# trust_cache = "/path/to/trustcache.bundle"
+# dtb = "../uefi-dagu/Resources/DTBs/dagu.dtb"
+# unique_chip_id = "ac6ddcb54ddd360b"
