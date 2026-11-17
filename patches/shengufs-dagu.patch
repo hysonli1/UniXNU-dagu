@@ -1,8 +1,8 @@
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index 139be01..586d9cb 100644
+index 139be01..3d11f15 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
-@@ -2485,6 +2485,20 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+@@ -2485,6 +2485,29 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
        if (status != VR_OK) {
          gRootDiagnostic.stage = "read block integrity";
          gRootDiagnostic.verify = static_cast<uint32_t> (status);
@@ -19,6 +19,15 @@ index 139be01..586d9cb 100644
 +          memcpy (&second_word, static_cast<const char *> (data) + 4, sizeof second_word);
 +          gRootDiagnostic.magic0 = first_word;
 +          gRootDiagnostic.magic1 = second_word;
++          memcpy (&first_word, static_cast<const char *> (data) + length - 8, sizeof first_word);
++          memcpy (&second_word, static_cast<const char *> (data) + length - 4, sizeof second_word);
++          gRootDiagnostic.smmuId2 = first_word;   // tail word 0 of the returned block
++          gRootDiagnostic.cba2r = second_word;    // tail word 1 of the returned block
++          if (view->hashes) {
++            uint64_t expected = 0;
++            memcpy (&expected, view->hashes + index * 32, sizeof expected);
++            gRootDiagnostic.far = expected;        // signed table entry, first 8 bytes
++          }
 +        }
          __atomic_fetch_add (&native_ufs_integrity_failures, 1, __ATOMIC_RELAXED);
          return kIOReturnNotPrivileged;
