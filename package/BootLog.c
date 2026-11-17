@@ -1,37 +1,26 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // BootLog minimal: persistent kernel message log on UFS.
-// Writes msgbufp (the kernel message buffer dmesg reads) to the log window every 2 s;
+// Writes msgbufp (the kernel message buffer dmesg reads) to the log window every 50 ms;
 // the panic path flushes the buffer with the panic text appended. The format matches
 // sheng's read-sheng-log.py --decode (header v5, message area at blocks 1..32).
 // Only the writer and the message stream are kept; text slots, export and diagnostics
 // are not in this minimal version.
+// Compiled as C (not C++) so the kernel headers' extern "C" / non-extern "C" declarations
+// do not conflict (libkern.h's ffs/fls/ffsll vs misc_protos.h's C-linkage ones).
 #include <kern/startup.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <string.h>
 #include <pexpert/pexpert.h>
-// Avoid IOLib.h: libkern.h's ffs/fls/ffsll lack extern "C" and conflict with
-// misc_protos.h's C-linkage declarations when compiled as C++.
-extern "C" {
-int snprintf(char *, unsigned long, const char *, ...) __printflike(3, 4);
-typedef int kern_return_t;
-typedef struct thread *thread_t;
-kern_return_t kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *);
-void thread_deallocate(thread_t);
-void thread_set_thread_name(thread_t, const char *);
-struct _opaque_pthread_t;
-void *IOMallocAligned(vm_size_t size, vm_size_t alignment);
-void IOFree(void *address, vm_size_t size);
-void IOSleep(unsigned milliseconds);
-void IOLog(const char *format, ...) __printflike(1, 2);
-}
+#include <kern/misc_protos.h>
+#include <IOKit/IOLib.h>
 
 // The UFS log window primitives (NativeUfs.cpp). Weak: the writer must link even
 // without them and refuse cleanly.
-extern "C" int native_ufs_log_open(uint64_t *, uint64_t *, const char **) __attribute__((weak_import));
-extern "C" int native_ufs_log_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
-extern "C" int native_ufs_log_sync(void) __attribute__((weak_import));
-extern "C" int native_ufs_log_panic(void) __attribute__((weak_import));
+extern int native_ufs_log_open(uint64_t *, uint64_t *, const char **) __attribute__((weak_import));
+extern int native_ufs_log_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+extern int native_ufs_log_sync(void) __attribute__((weak_import));
+extern int native_ufs_log_panic(void) __attribute__((weak_import));
 
 // The kernel message buffer (bsd/sys/msgbuf.h); only these leading fields are read.
 struct boot_log_msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};
@@ -153,10 +142,10 @@ static void writer(void *arg, wait_result_t result) {
   }
 }
 
-// Called by the panic screen: the message buffer with the panic text appended, then a
+// Called by the panic hook: the message buffer with the panic text appended, then a
 // state-5 header. Only the first call writes; a panic before the writer opened its
 // window writes nothing.
-extern "C" void boot_log_panic_flush(void) {
+void boot_log_panic_flush(void) {
   static volatile int done;
   struct boot_log_header *live = boot_log_live;
   if (done || !live || !boot_log_panic_buffer || !&native_ufs_log_panic || !native_ufs_log_panic()) return;
@@ -164,11 +153,7 @@ extern "C" void boot_log_panic_flush(void) {
   boot_log_panicked = 1;
   uint32_t n = copy_msgbuf(boot_log_panic_buffer);
   const uint32_t cap = LogMsgBlocks * LogBlock;
-  // Append the panic state line so the decoder shows when the writer died.
   {
-    uint64_t f = 0;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-    if (!f) f = 19200000;
     char line[200];
     int len = snprintf(line, sizeof line, "\n[boot_log] panic flush: round %u, uptime %us\n",
                        boot_log_rounds, live->uptime_s);
@@ -179,7 +164,6 @@ extern "C" void boot_log_panic_flush(void) {
       n += l;
     }
   }
-  // Write the message area and the state-5 header.
   const uint32_t msgBlocks = n ? (n + LogBlock - 1) / LogBlock : 0;
   for (uint32_t at = 0; at < msgBlocks;) {
     uint32_t chunk = msgBlocks - at;
@@ -194,8 +178,8 @@ extern "C" void boot_log_panic_flush(void) {
   native_ufs_log_sync();
 }
 
-// Called by the board page's monitor once a second; starts the writer when log=1.
-extern "C" void boot_log_tick(unsigned now) {
+// Called by native_source_storage_start after the driver starts; starts the writer when log=1.
+void boot_log_tick(unsigned now) {
   (void)now;
   if (boot_log_started) return;
   boot_log_started = 1;
@@ -207,5 +191,5 @@ extern "C" void boot_log_tick(unsigned now) {
   boot_log_panic_buffer = (uint8_t *)IOMallocAligned(LogMsgBlocks * LogBlock, LogBlock);
   if (!boot_log_panic_buffer) return;
   thread_t thread;
-  if (kernel_thread_start(writer, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+  if (kernel_thread_start(writer, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
