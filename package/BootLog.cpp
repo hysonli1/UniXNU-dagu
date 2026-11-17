@@ -11,7 +11,14 @@
 #include <string.h>
 #include <pexpert/pexpert.h>
 #include <kern/misc_protos.h>
-#include <IOKit/IOLib.h>
+// Avoid IOLib.h: libkern.h's ffs/fls/ffsll lack extern "C" and conflict with
+// misc_protos.h's C-linkage declarations when compiled as C++.
+extern "C" {
+void *IOMallocAligned(vm_size_t size, vm_size_t alignment);
+void IOFree(void *address, vm_size_t size);
+void IOSleep(unsigned milliseconds);
+void IOLog(const char *format, ...) __printflike(1, 2);
+}
 
 // The UFS log window primitives (NativeUfs.cpp). Weak: the writer must link even
 // without them and refuse cleanly.
