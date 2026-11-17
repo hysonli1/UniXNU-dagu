@@ -1,83 +1,49 @@
-# Device agent guide
+# AGENTS.md — dagu 设备仓库
 
-This repository owns the board DTS, peripheral wiring, component selections,
-firmware inputs, partition layout, and packaging.
+> 本仓库是 dagu 设备的**私有专属仓库**。通用规则见工作区根目录 `AGENTS.md`。
+> **动手改代码前先读**：[AGENTS.md](../AGENTS.md)（代码修改规范）、[docs/PROJECT-GUIDE.md](docs/PROJECT-GUIDE.md)
 
-## Read first
+## 三条铁律
 
-Read this README and the following UniXNU documentation before changing the port:
+1. **官方仓库 `UniXNU/` 零修改**——通用修复走上游 PR，不落工作区
+2. **设备专属代码放本仓库**（`UniXNU-dagu/`），UEFI 板级放 `uefi-dagu/`
+3. **能用机制覆盖就不改源**——同名覆盖、`os_overrides`、`feeds.toml` 覆盖
 
-| Task | Required reading |
-| --- | --- |
-| Every port | [Porting](https://unixnu.com/porting/), [device repository](https://unixnu.com/porting/device-repository), [component catalog](https://unixnu.com/reference/components), UniXNU `components.toml` |
-| Hardware | [Device tree](https://unixnu.com/porting/device-tree), [matching](https://unixnu.com/drivers/device-tree-matching), selected SoC README, AGENTS, soc.toml and DTSI |
-| Component | Its site page, README, catalog build command, dependencies and source |
-| Kernel | [Source and patches](https://unixnu.com/xnu/source-and-patches), [patch reference](https://unixnu.com/xnu/patch-reference), selected OS profile |
-| Images | [Prelink](https://unixnu.com/concepts/prelink), [payload](https://unixnu.com/concepts/payload), [UEFI](https://unixnu.com/porting/uefi-firmware) |
-| Verification | [Building](https://unixnu.com/building), [bring-up](https://unixnu.com/porting/bring-up) |
-| Migration | [Migration](https://unixnu.com/porting/migration) |
+## dagu 专属文件清单
 
-## Work
+| 文件/目录 | 用途 |
+|---|---|
+| `board.toml` | 板级配置（组件、archives、ADT、存储几何、os_overrides） |
+| `configs/dagu_defconfig` | 内核编译开关 |
+| `drivers/ShengUfs/` | UFS 驱动（子模块） |
+| `patches/xnu/` | XNU 补丁 + `series`（补丁顺序） |
+| `package/BootLog.cpp` | 持久化日志写入器 |
+| `package/native_source_storage_parent.cpp` | 存储父类注册 |
+| `scripts/build-sheng-ufs-dagu.py` | UFS 驱动构建（iOS TargetConditionals + VerifiedRoot） |
+| `scripts/build-sheng-platform-power-dagu.py` | PMGR shim |
+| `scripts/build-arm-driver.py` | 共享驱动构建（同名覆盖：iOS TargetConditionals） |
+| `scripts/build-owner-systemos-policy.py` | SystemOS 签名 |
+| `scripts/audit-storage-interface.py` | ABI 审计 |
+| `scripts/patch-xnu-entry-probe.py` | 入口探针 |
+| `scripts/dual_sys/` | 双系统工具 |
+| `scripts/prepare-dagu-firmware.py` | 固件输入准备 |
+| `dts/dagu.dts` | 设备树 |
+| `feeds.toml` | 组件版本覆盖 |
+| `docs/` | 项目文档 |
 
-Search the catalog and inspect existing component interfaces before adding code.
-Match hardware scope, OS ABI, and board dependencies. Shared SoC resources and
-operations belong in the selected SoC repository. Reusable drivers and libraries
-belong in their component repositories. Use canonical component IDs and preserve
-runtime identifiers recorded in the catalog.
+## 同名覆盖清单
 
-Replace every `REQUIRED_` value, set the board name and firmware paths, and select
-the complete dependency set. Verify memory ranges, CPU affinities, interrupts,
-firmware hashes, and partition geometry from board evidence. Set `example = false`
-after completing the inputs. Pin the SoC commit and inspect resolved profiles.
+| 文件 | 覆盖原因 | 上游对应 | 分叉日期 |
+|---|---|---|---|
+| `scripts/build-arm-driver.py` | 加 iOS TargetConditionals（190 槽 ABI） | `UniXNU/scripts/build-arm-driver.py` | 2026-11-16 |
 
-Build with the packaging script from the device repository; every value it needs
-comes from board.toml ([package], [os_overrides], the sections the steps read):
+## 关键陷阱
 
-```sh
-scripts/package.sh --check --os <profile>              # deps, preflight, patches; stops before building
-scripts/package.sh --os <profile> --uefi ../uefi-example
-```
+1. **改 defconfig 后必须 `unixnu defconfig` 重新生成 `.config`**
+2. **同名覆盖是静默的**——移动脚本后清 `tree/scripts/` 再建
+3. **补丁顺序**——`zzz-boot-progress` 必须在 `sheng-platform-power` 之后
+4. **`os_overrides` 去重补丁**——OS series 的 `zzz-boot-progress` 已被替换
 
-The platform seed (`UNIXNU_UNIQUE_CHIP_ID`) and the firmware checkout are not in
-any repository. `.github/workflows/package.yml` runs the same script on a macOS
-runner: run it in a fork, set the seed as the fork's secret, download the images,
-then delete the run.
+## 详细规范
 
-For a Mu-Silicium initrd payload, include `UniXNURamDiskDxe`, DiskIoDxe and
-FAT support in the firmware DSC and FDF. Follow
-[required firmware integration](https://unixnu.com/porting/uefi-firmware#required-integration)
-before building the firmware and boot image.
-
-Record commands, revisions, output paths, results, and unresolved inputs.
-Report hardware boot, storage, display, input, and GPU results separately.
-Finish both new ports and migrations with the same
-[repository checklist](https://unixnu.com/porting/device-repository#completion).
-Follow [publication](https://unixnu.com/porting/device-repository#publish), add
-the `unixnu` GitHub topic, and update the device revision in UniXNU's
-`devices.toml`. Keep this README concise.
-
-## Porting record
-
-Read the device's `porting.toml` and the
-[record guide](https://unixnu.com/porting/records) before implementation.
-For storage, also read the [UFS guide](https://unixnu.com/porting/ufs).
-Update each affected area's findings or evidence with its code change.
-The documentation site renders this same record. Follow its schema and
-completion levels for both maintainer and agent work.
-
-## Local builds and boot diagnosis
-
-Copy `unixnu.example.toml` to `unixnu.local.toml` in the main checkout and fill
-in device inputs using the [configuration reference](https://unixnu.com/reference/configuration#local-build-inputs).
-Read [boot arguments](https://unixnu.com/xnu/boot-arguments#apply-arguments)
-before changing the command line. Rebuild the payload and boot image after
-argument changes. Use the [green-bar diagnosis](https://unixnu.com/guide/debugging#green-bar)
-for stalls at loader handoff. Record the last confirmed stage and relevant logs.
-
-## Hardware adaptation
-
-Follow [Port a device](https://unixnu.com/porting/) in order. Read the
-[driver adaptation checklist](https://unixnu.com/porting/drivers) before selecting
-components. Follow each subsystem guide for board inputs, implementation paths,
-archive integration and expected results. Include board-package services such as
-brightness, buttons, Wi-Fi, DSP, battery and CPU frequency in the porting record.
+见工作区根目录 [AGENTS.md](../AGENTS.md)（§2 修改规则、§3 提交规范、§4 常见陷阱）。

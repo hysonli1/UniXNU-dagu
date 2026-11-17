@@ -1,4 +1,4 @@
-# Current configuration snapshot (2026-11-16)
+# Current configuration snapshot (2026-11-17)
 
 Everything on this page was read from the files it names, not from memory. When a document
 elsewhere disagrees with this page, check the file first; older documents describe earlier
@@ -14,19 +14,19 @@ states and several of them are deliberately kept as history.
 | `[kernel] defconfig` | `dagu_defconfig` |
 | `[device_tree] source` | `device:dts/dagu.dts`, include dir `soc:dts` |
 | `[payload] dram_size` | `0x1c0000000` (7 GiB) |
-| `[payload] size_mib` | 124 |
-| `[payload] title` | `UniXNU` |
+| `[payload] size_mib` | 160 |
+| `[payload] title` | `UniXNU - iPadOS 17.7.11` |
 
 ### Components
 
 ```toml
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "VerifiedRoot"]
 ```
 
 ### Kernel arguments
 
 ```toml
-kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1"]
+kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "native-ufs-probe=12", "log=1"]
 ```
 
 `native-ufs-root=1` selects the root publication path. `native-ufs-diagnostics=1` makes the
@@ -38,7 +38,7 @@ driver not running at all.
 
 | Key | Value | Source |
 | --- | --- | --- |
-| `[payload.adt] chip_id` | `356` | board identity |
+| `[payload.adt] chip_id` | `0x164` (=356) | board identity, HEX parsed by devicetree.py |
 | `[payload.adt] unique_chip_id` | `required` (supplied by `--unique-chip-id`) | |
 | `[payload.adt] root_match_volume_uuid` | `04769D26-2CA0-4825-B443-E2E5F88300F2` | measured from the IPSW OS volume |
 | `[adt.defaults.u32] vmm-present` | `1` | makes AMFI stop waiting for PMGR |
@@ -48,6 +48,29 @@ The UUID was read with `hdiutil attach` on `044-76040-038.dmg` from the target I
 `diskutil info` on its System volume, which reported name
 `DawnUpdate21H461.J120J121J207J208OS` and that UUID. It matches the value
 `scripts/build-owner-os-policy.py` pins for the same image.
+
+### os_overrides — patch deduplication
+
+```toml
+[os_overrides."ipados-17.7.11-21H461".kernel]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "device:patches/xnu/series"]
+```
+
+The official OS profile series includes `zzz-boot-progress.patch`, which the device series
+also lists (after `sheng-platform-power`, for the `#if XNU_SHENG_PMGR` block ordering).
+This override replaces the OS layer entirely, eliminating the duplicate. The two
+`component:XnuPrelink` patches from the OS series are re-listed at the top of the device series.
+
+### Build archives
+
+The `[kernel] archives` list includes device-specific scripts from `UniXNU-dagu/scripts/`:
+
+| Script | Purpose |
+| --- | --- |
+| `build-sheng-ufs-dagu.py` | ShengUfs driver with iOS TargetConditionals + VerifiedRoot |
+| `build-sheng-platform-power-dagu.py` | PMGR shim |
+| `build-verified-root-probe.py` | VerifiedRoot probe (signed hash tables) |
+| `build-arm-driver.py` | Shared driver build (same-name override with iOS TargetConditionals) |
 
 ### Storage geometry
 
