@@ -10,11 +10,16 @@
 #include <kern/clock.h>
 #include <string.h>
 #include <pexpert/pexpert.h>
-#include <kern/misc_protos.h>
 // Avoid IOLib.h: libkern.h's ffs/fls/ffsll lack extern "C" and conflict with
 // misc_protos.h's C-linkage declarations when compiled as C++.
 extern "C" {
 int snprintf(char *, unsigned long, const char *, ...) __printflike(3, 4);
+typedef int kern_return_t;
+typedef struct thread *thread_t;
+kern_return_t kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *);
+void thread_deallocate(thread_t);
+void thread_set_thread_name(thread_t, const char *);
+struct _opaque_pthread_t;
 void *IOMallocAligned(vm_size_t size, vm_size_t alignment);
 void IOFree(void *address, vm_size_t size);
 void IOSleep(unsigned milliseconds);
