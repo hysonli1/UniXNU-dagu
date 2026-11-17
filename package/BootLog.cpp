@@ -18,7 +18,6 @@ void *IOMallocAligned(vm_size_t size, vm_size_t alignment);
 void IOFree(void *address, vm_size_t size);
 void IOSleep(unsigned milliseconds);
 void IOLog(const char *format, ...) __printflike(1, 2);
-int snprintf(char *buf, unsigned long size, const char *fmt, ...) __printflike(3, 4);
 }
 
 // The UFS log window primitives (NativeUfs.cpp). Weak: the writer must link even
