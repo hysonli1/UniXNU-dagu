@@ -18,17 +18,45 @@
  		printf("debug_log_init: Error!! gPanicBase is still not initialized\n");
  		return;
  	}
-@@ -1136,6 +1147,18 @@
+@@ -1128,6 +1139,28 @@
+ 
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wmissing-noreturn"
++/* dagu: panic-time logging that never touches the console. Unbuffered console
++ * writes hang on this board once the kernel has handed over to init, which is why
++ * the panic text and even a paniclog_append_noflush() call produced nothing. */
++static void
++dagu_putc(char c)
++{
++	if (debug_buf_base && debug_buf_size &&
++	    (debug_buf_ptr - debug_buf_base) < (int)debug_buf_size) {
++		*debug_buf_ptr++ = c;
++	}
++}
++
++void
++dagu_logf(const char *fmt, ...)
++{
++	va_list args;
++
++	va_start(args, fmt);
++	_doprnt(fmt, &args, dagu_putc, 0);
++	va_end(args);
++}
++
+ void
+ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsigned int reason, void *ctx,
+     uint64_t panic_options_mask, void *panic_data_ptr, unsigned long panic_caller)
+@@ -1136,6 +1169,17 @@
  	 * Weak import: no-op when BootLog is not linked. */
  	extern void boot_log_panic_flush(void) __attribute__((weak_import));
  	if (boot_log_panic_flush) boot_log_panic_flush();
 +	/* dagu: record what kind of debugger entry this is before anything below can
 +	 * hang. op 3 is a real panic, op 4 a plain Debugger() call. */
 +	{
-+		extern int paniclog_append_noflush(const char *, ...);
 +		extern void boot_log_panic_flush_text(int) __attribute__((weak_import));
 +
-+		paniclog_append_noflush("\n[dagu] debugger entry op=%d reason=%u options=0x%llx\n",
++		dagu_logf("\n[dagu] debugger entry op=%d reason=%u options=0x%llx\n",
 +		    (int)debugger_current_op, reason, (unsigned long long)panic_options_mask);
 +		if (boot_log_panic_flush_text) {
 +			boot_log_panic_flush_text(2);
@@ -37,56 +65,59 @@
  #pragma clang diagnostic pop
  
  #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
-@@ -1372,6 +1395,12 @@
- #pragma clang diagnostic pop
- 		}
- 		paniclog_append_noflush("\n");
-+		/* dagu: persist the header and the reason now, before any later path
-+		 * (debugger options, local coredump, restart) can take the machine away. */
-+		extern void boot_log_panic_flush_text(int) __attribute__((weak_import));
-+		if (boot_log_panic_flush_text) {
-+			boot_log_panic_flush_text(2);
-+		}
- 	}
- #if defined(__x86_64__)
- 	else if (((debugger_current_op == DBOP_DEBUGGER) && debugger_is_panic)) {
+@@ -1366,6 +1410,14 @@
+ 	if (debugger_current_op == DBOP_PANIC) {
+ 		paniclog_append_noflush("panic(cpu %u caller 0x%lx): ", (unsigned) cpu_number(), debugger_panic_caller);
+ 		if (debugger_panic_str) {
++			/* dagu: keep the raw panic format, then persist it before the console
++			 * write below can take the machine away. */
++			extern void boot_log_panic_flush_text(int) __attribute__((weak_import));
++
++			dagu_logf("[dagu] panic_str=%.220s\n", debugger_panic_str);
++			if (boot_log_panic_flush_text) {
++				boot_log_panic_flush_text(2);
++			}
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wformat-nonliteral"
+ 			_doprnt(debugger_panic_str, debugger_panic_args, consdebug_putc, 0);
 --- a/osfmk/arm/model_dep.c
 +++ b/osfmk/arm/model_dep.c
-@@ -856,10 +856,51 @@
+@@ -854,12 +854,52 @@
+ #pragma unused(search)
+ 	// empty stub. Really only used on x86_64.
  	return;
- }
- 
-+/* dagu: bounded frame-pointer walk printed through the panic text channel, so
-+ * BootLog can persist a stack even though this board has no iBoot panic region. */
++}
++
++/* dagu: bounded frame-pointer walk written straight into the capture buffer (the
++ * console path hangs), so BootLog can persist a stack without an iBoot region. */
 +static void
 +dagu_panic_backtrace(void)
 +{
-+	extern int paniclog_append_noflush(const char *, ...) __printflike(1, 2);
++	extern void dagu_logf(const char *, ...);
 +	uintptr_t fp = 0, lr = 0;
 +
 +	__asm__ volatile ("mov %0, x29" : "=r"(fp));
 +	__asm__ volatile ("mov %0, x30" : "=r"(lr));
-+	paniclog_append_noflush("\n[dagu] backtrace fp=%p lr=%p\n", (void *)fp, (void *)lr);
++	dagu_logf("\n[dagu] backtrace fp=%p lr=%p\n", (void *)fp, (void *)lr);
 +	for (unsigned i = 0; i < 24 && fp; ++i) {
 +		uintptr_t const *frame = (uintptr_t const *)fp;
 +		uintptr_t next = frame[0];
 +		uintptr_t ret = frame[1];
-+		paniclog_append_noflush("[dagu]   #%02u ret=%p frame=%p\n", i, (void *)ret, (void *)next);
++		dagu_logf("[dagu]   #%02u ret=%p frame=%p\n", i, (void *)ret, (void *)next);
 +		if (next <= fp || next - fp > 0x20000) {
 +			break;
 +		}
 +		fp = next;
 +	}
-+}
-+
+ }
+ 
  void
  SavePanicInfo(
  	const char *message, __unused void *panic_data, uint64_t panic_options)
  {
 +	/* dagu: panic_info is NULL without the iBoot panic region, so the spin loop
 +	 * below never exits. Flush what we have, add a stack, flush again and stay
-+	 * here: the panic text only reaches the serial console, and an immediate
-+	 * restart flashes it away before anyone can read it. */
++	 * here so the log window keeps the last state. */
 +	if (!gPanicBase) {
 +		extern void boot_log_panic_flush_text(int) __attribute__((weak_import));
 +
@@ -104,7 +135,7 @@
  	/*
  	 * This should be initialized by the time we get here, but
  	 * if it is not, asserting about it will be of no use (it will
-@@ -927,6 +968,12 @@
+@@ -927,6 +967,12 @@
  {
  	unsigned int panicbuf_length = 0;
  
