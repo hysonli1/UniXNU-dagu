@@ -127,3 +127,81 @@ cannot be produced here. VerifiedRoot, the other prerequisite, is present and ma
 
 See `MILESTONE-2026-11-16-UFS-DUALBOOT.md` for the full account, including the two
 detours that cost most of this session and the measurements that ended them.
+
+---
+
+## Update 2026-11-17 20:15: 内核已走完 bsd_init，卡在 AMFI 拒绝 adhoc 签名
+
+上一节的 vtable 槽 172 / `instruction fetch abort` 已不再是问题。存储链全程贯通，内核起完 `bsd_init`，卡在加载用户态 init 的签名校验。
+
+### 本次启动的完整时间线（bootlog `untagged-1ec1696bc`，state=5 panic 落盘，329 行 kmsg）
+
+| 阶段 | 关键日志 |
+| --- | --- |
+| 内核入口 | `Darwin Kernel Version 23.6.0 ... Nov 17 2026 ... DEVELOPMENT_ARM64_BCM2837` |
+| 中断/调试接口 | `pe_arm_map_interrupt_controller: failed to find the interrupt-controller.`、`failed to find cpu-debug-interface`（无碍） |
+| 存储发布 | `NativeUfs: SystemOS volume 8846FE78-... ready`、`NativeUfs: published OS`、`NativeUfs: OS volume 04769D26-... ready` |
+| GPT/分区 | `disk2s1`、`disk3`（1483776 blocks × 4096）定位正确 |
+| APFS | `nx_mount: checkpoint search: largest xid 418`、`apfs_vfsop_mount: Promoter has been locked`、`handle_mount: vol-uuid 04769D26-... (unencrypted; flags: 0x1; features: 8.0.12)` |
+| 根卷认证 | `is_root_hash_authentication_required: Root Volume, root hash authentication is required`（仅声明必检，未提供 manifest，见下） |
+| bsd_init | `bsd_init: vfs_mountroot` → `VFS_ROOT` → `devfs_kernel_mount` → `siginit` → `bsd_utaskbootstrap` → `mountroot_post_hook` → **`bsd_init: done`** |
+| init 加载 | `load_init_program: attempting to load /usr/appleinternal/sbin/launchd.development` → `attempting to load /sbin/launchd` |
+| 失败 | AMFI 连续拒绝 `/sbin/launchd` 与 `/usr/lib/dyld`，见下 |
+
+### 失败点原文
+
+```
+AMFI: '/sbin/launchd' is adhoc signed.
+AMFI: '/sbin/launchd': unsuitable CT policy 0 for this platform/device, rejecting signature.
+AMFI: code signature validation failed.
+validation of code signature failed through MACF policy: 1
+check_signature[pid: 1]: error = 1
+proc 1: load code signature error 4 for file "launchd"
+AMFI: '/usr/lib/dyld' is adhoc signed.
+AMFI: '/usr/lib/dyld': unsuitable CT policy 0 for this platform/device, rejecting signature.
+AMFI: hook..execve() killing pid 1: dyld signature cannot be verified. You either have a corrupt
+      system image or are trying to run an unsigned application outside of a supported development configuration.
+Sandbox: hook..execve() killing <unsigned>[pid=1, uid=0]: only launchd is allowed to spawn untrusted binaries
+```
+
+### 结论：不是我们弄丢了签名，源镜像我方就是这么签的
+
+把 Mac 上已挂载的同一卷（`/Volumes/DawnUpdate21H461.J120J121J207J208OS`，与日志里挂载的根卷同名）直接用 `codesign -dvvv` 验证：
+
+```
+# /sbin/launchd
+Identifier=com.apple.xpc.launchd
+CodeDirectory v=20400 size=4526 flags=0x2(adhoc) hashes=131+7 location=embedded
+CDHash=1d52c69747dffc4b1937d241bdbc9cee3b22df18
+Signature=adhoc          TeamIdentifier=not set
+
+# /usr/lib/dyld
+Identifier=com.apple.darwin.ignition
+CodeDirectory v=20400 size=7314 flags=0x2(adhoc) hashes=223+2 location=embedded
+CDHash=b479f90e05545314cb843410c3d98ef84d926710
+Signature=adhoc
+```
+
+即：这个 "DawnUpdate … OS" 卷里的系统二进制本身只有 adhoc 代码目录、没有 Apple 的 CMS 签名（`dyld` 的标识符还是 `com.apple.darwin.ignition`，属于更新/ignition 载荷形态）。真机上这类 adhoc 系统二进制的信任来自 **SSV 根哈希 / 静态信任缓存**，而不是二进制自带的签名。
+
+### 为什么 AMFI 在真机上能接受、在 dagu 上不行
+
+两条信任来源目前都缺：
+
+1. **SSV / iBoot 转发的根哈希缺失** —— 日志里 `import_iboot_forwarded_roothash:3496: apfs_extract_root_hash_and_manifest failed with error: No such file or directory (2)`，以及 `apfs_vfsop_mount:2714: disk3s1 failed to find named root snapshot: Need authenticator (81)`。第三方 loader 没有 iBoot 的 boot-manifest，根哈希链没建立，AMFI 也就没有"卷级"信任可用。
+2. **信任缓存里没有这两个 cdhash** —— 实测在 `boot/boot.img`、`payload/payload.img` 中都搜不到 `1d52c697…`（launchd）和 `b479f90e…`（dyld）。当前 trust bundle 仍是「2 个原样 Apple 静态/System 模块」的形态，不含根卷里这批 adhoc 二进制。
+
+### 下一步（三条路，可先做 1 再决定 2/3）
+
+1. **先关 AMFI 看后续**（单次实验，最快知道 launchd 之后还有什么坑）：`amfi_get_out_of_my_way=1`，必要时叠加 `amfi_allow_any_signature=1` / `cs_enforcement_disable=1`。这几个 boot-arg 字符串确实在本内核里（`strings kernel.macho` 可见 `amfi_get_out_of_my_way`、`amfi_allow_any_signature`、`cs_enforcement_disable`）。注意这只是 bring-up 手段，不能作为交付形态。
+2. **补信任缓存（工程可行）**：用现成工具（`scripts/bundle-ipsw-trust.py`、`make-owner-trust-bundle.py`、`trust-append-module.py`）为根卷二进制生成一个 owner/extra v2 模块追加进 trust bundle。远期为整卷二进制生成，短期先放 `launchd` + `dyld` + `libSystem*`，按 AMFI 日志逐条迭代。需要确认 AMFI 的判定顺序是否「信任缓存优先于 CT policy 检查」。
+3. **补齐根哈希链（架构正确，成本最高）**：让 payload/ADT 提供 `/chosen` 下的 root hash / boot-manifest 相关属性，使 `import_iboot_forwarded_roothash` 成功、APFS 走 sealed root snapshot，从而恢复卷级信任。相关机制在 `scripts/unixnu/root_policies.py` 与 `[payload.adt]` 里。
+
+### 同一次启动里的其它观察（先记下，不阻塞）
+
+| 观察 | 说明 |
+| --- | --- |
+| `Failed to open swap file 30`（EROFS） + `vm_swap_create_file failed @ 430 secs` | 根卷只读，swap 建不起来；紧接着 `memorystatus: Pressure level has increased from 0 to 1. Scheduling jetsam.`。launchd 之后进入用户态会更快撞内存压力，需要单独计划可写 swap 卷或放宽 jetsam |
+| `IONVRAMCHRPHandler.cpp:serializeVariables:615 - No _nvramController` | 已知问题，`e00002d8`，与之前记录一致 |
+| `AppleImage4: magazine[cptx]/[zine] ... cannot be written: 30` | 同一 EROFS 原因，Secure Enclave 相关写入失败，非本阶段阻塞点 |
+| BootLog 本身工作正常 | `rounds=0` 但 `state=5`、`msgbuf 24983 字节`，说明这轮是 panic flush 落盘；取日志链路可用 |
