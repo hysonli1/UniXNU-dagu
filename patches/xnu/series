@@ -30,7 +30,11 @@ dagu-source-storage-runtime.patch
 # dagu-owner-cache-report.patch: print the root/cache decision before the hard panic,
 # because the owner cache path is not soft-fail.
 dagu-owner-cache-report.patch
-# dagu-panic-capture.patch: keep the panic text channel alive without a DT pram region
-# (64 KiB debug_buf), print a frame-pointer backtrace and flush it through BootLog.
-dagu-panic-capture.patch
+# dagu-bootlog-panic-flush.patch installs the first flush call at the top of
+# panic_trap_to_debugger; dagu-panic-capture.patch then extends that same spot, so the
+# order is fixed.
 dagu-bootlog-panic-flush.patch
+# dagu-panic-capture.patch: keep the panic text channel alive without a DT pram region
+# (64 KiB debug_buf), record the debugger entry, print a frame-pointer backtrace and
+# persist all of it through BootLog.
+dagu-panic-capture.patch
