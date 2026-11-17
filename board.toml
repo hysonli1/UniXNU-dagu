@@ -100,7 +100,7 @@ ENABLE_SECUREBOOT = "0"
 [payload]
 volume = "DAGU"
 dram_size = "0x1c0000000"
-size_mib = 124
+size_mib = 160
 tools = true
 loader = "firmware"
 title = "UniXNU"
