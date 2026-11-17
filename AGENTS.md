@@ -27,6 +27,7 @@
 | `scripts/patch-xnu-entry-probe.py` | 入口探针 |
 | `scripts/dual_sys/` | 双系统工具 |
 | `scripts/prepare-dagu-firmware.py` | 固件输入准备 |
+| `scripts/parse_fdt.py` | FDT 解析工具 |
 | `dts/dagu.dts` | 设备树 |
 | `feeds.toml` | 组件版本覆盖 |
 | `docs/` | 项目文档 |

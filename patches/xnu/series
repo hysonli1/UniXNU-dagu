@@ -6,6 +6,11 @@
 # bsd/kern/bsd_init.c. Measured 2026-11-15: power then progress is rc=0 with zero failed
 # hunks, and our own two patches still apply on top of them.
 #
+# OS-level XnuPrelink patches. The board no longer reads the official
+# os:patches/xnu/series: its zzz-boot-progress entry duplicates ours and would
+# apply before sheng-platform-power (fails hunk 4 of bsd/kern/bsd_init.c).
+component:XnuPrelink/patches/xnu-10063.141.1-security-init.patch
+component:XnuPrelink/patches/xnu-10063.141.1-sparse-index.patch
 # sheng-platform-power.patch: calls sheng_pmgr_run() from bsd_init. Without PMGR the boot
 # ends in "AMFI: No PMGR root".
 arch:../../../patches/xnu/sheng-platform-power.patch

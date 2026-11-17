@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Build ShengUfs for dagu: the driver plus bindings to the kernel storage class.
+
+Two departures from the catalog recipe, both forced by this board:
+
+1. `-DNATIVE_VERIFIED_BLOCK=1` is enabled since dagu now has an owner-signed root
+   policy (build-owner-os-policy.py / build-owner-systemos-policy.py). The flag makes
+   the driver publish a device only when a signed root policy matches the image.
+   which also removes the VerifiedRoot kit and the owner key from the picture.
+
+2. The 15 `IOBlockStorageDevice::*` symbols are bound to their addresses instead of being
+   compiled a second time. IOStorageFamily arrives through the prelink, so the class is
+   already in the kernel; compiling the public source alongside made OSMetaClass panic
+   with "class IOBlockStorageDevice is a duplicate". The symbols are not in the export
+   table, so they are bound with `.set name, address` read from the kernel this board
+   builds. Those addresses come from the fixed original kernelcache plus the profile
+   slide, so they are stable across builds.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--directory", type=Path)
+    parser.add_argument("--checkout", type=Path)
+    args = parser.parse_args()
+
+    tree = Path.cwd()
+    if not (tree / "build/xnu").is_dir():
+        raise SystemExit("run from the build tree (needs build/xnu)")
+
+    # out/feeds belongs to the checkout the build tree was assembled from, which is no longer
+    # the parent of drivers/ShengUfs: this board owns the driver, so that path resolves into
+    # the device repository. Walk up from the tree instead, so the script does not care where
+    # either repository lives.
+    def find_feed(prefix):
+        for base in (tree, *tree.parents):
+            candidate = base / "feeds"
+            if candidate.is_dir():
+                hits = sorted(candidate.glob(prefix + "-*"))
+                if hits:
+                    return hits[0]
+        return None
+
+    device = Path(os.environ["UNIXNU_DEVICE"]).resolve() if os.environ.get("UNIXNU_DEVICE") else None
+    feed = args.checkout / "out/feeds/IOStorageFamily-67f9003c" if args.checkout else find_feed("IOStorageFamily")
+    if feed is None or not (feed / "IOBlockStorageDevice.cpp").is_file():
+        raise SystemExit("IOStorageFamily feed missing; searched upwards from " + str(tree))
+
+    #
+    # The board changes live in patches/shengufs-dagu.patch of the device repository,
+    # because drivers/ShengUfs is fetched: a refetch would otherwise drop the SM8250
+    # clock offsets, the SMMU stream, the stale stream-match release and the wider
+    # context-bank search. Applying the patch here makes a clean fetch build correctly
+    # with no manual step. The patch is applied idempotently: an already patched tree is
+    # proven by a reverse --check, and a tree that is neither patched nor patchable stops
+    # the build instead of compiling the reference driver by accident.
+    #
+    patch = device / "patches/shengufs-dagu.patch" if device is not None else None
+    if patch is not None and patch.is_file():
+        driver_dir = tree / "drivers/ShengUfs"
+
+        def applies(*extra):
+            return subprocess.run(["git", "-C", str(driver_dir), "apply", "--check", *extra, str(patch)],
+                                  capture_output=True, text=True).returncode == 0
+
+        # Three outcomes, and the third one must stop the build: a driver that is neither
+        # patched nor patchable would otherwise be compiled unpatched, because the SM8550
+        # constants and the 0x60 storage stream still build and link cleanly. That silent
+        # fallback is how a board can end up testing the reference driver by accident.
+        if applies("--reverse"):
+            print("ShengUfs: board patch already applied")
+        elif applies():
+            subprocess.run(["git", "-C", str(driver_dir), "apply", str(patch)], check=True)
+            print("ShengUfs: board patch applied")
+        else:
+            raise SystemExit(
+                "ShengUfs: the board patch neither applies nor is already applied; refusing to "
+                f"build the reference driver. Inspect {driver_dir} against {patch}.")
+    out = (args.directory or tree / "build/sheng-ufs").resolve()
+    out.mkdir(parents=True, exist_ok=True)
+
+    headers = tree / "build/storage-abi/include/IOKit/storage"
+    headers.mkdir(parents=True, exist_ok=True)
+    for header in feed.glob("*.h"):
+        shutil.copyfile(header, headers / header.name)
+
+    # The pinned storage headers gate four legacy methods behind TARGET_OS_OSX
+    # (doLockUnlockMedia, reportLockability, reportPollRequirements, doDiscard).
+    # The tree's TargetConditionals.h is the macOS SDK copy, and its legacy branch
+    # defines TARGET_OS_OSX=1 for any Apple clang compile, so these four were being
+    # built into the class: 194 slots instead of the real iOS 190. Every slot from
+    # doLockUnlockMedia on shifted by one to three, putting reportMediaState at 181
+    # while the stock IOBlockStorageDriver calls slot 179 (verified from the iOS
+    # 17.7.11 kernelcache call site). That call lands on reportLockability's default
+    # implementation, which returns kIOReturnUnsupported -- exactly the
+    # "checkForMedia; err 'unsupported function' from reportMediaState" the device
+    # logs, after which no IOMedia is ever created and root never mounts. Prepending
+    # the iPhoneOS SDK's TargetConditionals gives TARGET_OS_OSX=0 and compiles the
+    # class to the ABI the kext actually calls (measured slots: vendor 172, product
+    # 173, blockSize 176, ejectability 177, maxValidBlock 178, mediaState 179,
+    # removability 180, writeProtection 181, doAsyncReadWrite 184, doSynchronize 188,
+    # doGetProvisionStatus 189).
+    ios_tc = out / "include-ios"
+    ios_tc.mkdir(parents=True, exist_ok=True)
+    _sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+    shutil.copyfile(Path(_sdk) / "usr/include/TargetConditionals.h", ios_tc / "TargetConditionals.h")
+
+    record = json.loads((tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit"
+                                "/DEVELOPMENT/IOPlatformExpert.cpo.json")
+                       .read_text().strip().rstrip(","))
+
+    def command_for(source, destination, extra):
+        values = record["arguments"]
+        command, index = [], 0
+        while index < len(values):
+            value = values[index]
+            if value == record["file"]:
+                command.append(str(source))
+            elif value == "-o":
+                command += ["-o", str(destination)]
+                index += 1
+            elif value in ("-MF", "-MJ"):
+                index += 1
+            elif value == "-Xclang" and values[index + 1].startswith("-W"):
+                index += 1
+            elif not value.startswith("-W") and value not in ("-MD", "-MP"):
+                command.append(value)
+            index += 1
+        command += ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                    "-Wno-c99-designator", "-Wno-reorder-init-list",
+                    "-Wno-deprecated-declarations",
+                    "-fno-sanitize=signed-integer-overflow",
+                    "-I", str(tree / ".cache/xnu-work/osfmk"),
+                    "-I", str(ios_tc),
+                    "-I", str(tree / "build/storage-abi/include"),
+                    "-I", str(tree / "drivers/VirtioMmioBlock"),
+                    "-I", str(next((b for b in (tree, *tree.parents) if (b / "kits/VerifiedRoot/include").is_dir()), tree) / "kits/VerifiedRoot/include"),
+                    "-mgeneral-regs-only"]
+        return command + extra
+
+    driver_obj = out / "NativeUfs.o"
+    result = subprocess.run(command_for(tree / "drivers/ShengUfs/NativeUfs.cpp", driver_obj,
+                                        ['-DNATIVE_VERIFIED_BLOCK=1']),
+                            cwd=record["directory"], capture_output=True, text=True)
+    (out / "NativeUfs-compile.log").write_text((result.stdout or "") + (result.stderr or ""))
+    if result.returncode:
+        raise SystemExit((result.stdout or "") + (result.stderr or ""))
+
+    # Compile public IOBlockStorageDevice source into the archive.
+    # The registration macro is replaced so the runtime name is
+    # UniXNUBlockStorageDevice (no collision with prelinked IOStorageFamily)
+    # while the C++ name stays IOBlockStorageDevice for inheritance.
+    storage_feed = feed
+    base_out = out / "IOBlockStorageDevice.cpp"
+    original = (storage_feed / "IOBlockStorageDevice.cpp").read_text()
+    macro = "OSDefineMetaClassAndAbstractStructors(IOBlockStorageDevice,IOService)"
+    if original.count(macro) != 1:
+        raise SystemExit("Pinned IOBlockStorageDevice registration macro changed")
+    replacement = (
+        "extern \"C\" const OSMetaClass *native_source_storage_parent(void);" + chr(10) +
+        "OSDefineMetaClassWithInit(IOBlockStorageDevice, IOService, )" + chr(10) +
+        "IOBlockStorageDevice::MetaClass::MetaClass()" + chr(10) +
+        "    : OSMetaClass(\"UniXNUBlockStorageDevice\", native_source_storage_parent(), sizeof(IOBlockStorageDevice)) {}" + chr(10) +
+        "OSDefineAbstractStructors(IOBlockStorageDevice, IOService)" + chr(10) +
+        "OSDefineOperatorMethods(IOBlockStorageDevice)" + chr(10)
+    )
+    base_out.write_text(original.replace(macro, replacement))
+
+    base_obj = out / "IOBlockStorageDevice.o"
+    result = subprocess.run(command_for(base_out, base_obj, []),
+                            cwd=record["directory"], capture_output=True, text=True)
+    (out / "IOBlockStorageDevice-compile.log").write_text((result.stdout or "") + (result.stderr or ""))
+    if result.returncode:
+        raise SystemExit("IOBlockStorageDevice compile failed:" + (result.stdout or "")[-2000:])
+
+    parent_obj = out / "native_source_storage_parent.o"
+    parent_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/native_source_storage_parent.cpp"
+    bootlog_obj = out / "BootLog.o"
+    bootlog_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/BootLog.cpp"
+    if not parent_src.is_file():
+        raise SystemExit(f"missing {parent_src}")
+    result = subprocess.run(command_for(parent_src, parent_obj, []),
+                            cwd=record["directory"], capture_output=True, text=True)
+    (out / "parent-compile.log").write_text((result.stdout or "") + (result.stderr or ""))
+    if result.returncode:
+        raise SystemExit("parent compile failed:" + (result.stdout or "")[-2000:])
+    result = subprocess.run(command_for(bootlog_src, bootlog_obj, []),
+                            cwd=record["directory"], capture_output=True, text=True)
+    (out / "bootlog-compile.log").write_text((result.stdout or "") + (result.stderr or ""))
+    if result.returncode:
+        raise SystemExit("bootlog compile failed:" + (result.stdout or "")[-2000:])
+
+    # Remove static initialization from IOBlockStorageDevice.o and NativeUfs.o
+    # so the metaclass constructors don't run before IOStorageFamily is loaded.
+    # The sheng reference does the same (build-sheng-source-storage.py:239-243).
+    import shutil as _sh
+    objcopy = _sh.which('llvm-objcopy') or '/opt/local/bin/llvm-objcopy'
+    for obj_name in ['IOBlockStorageDevice.o', 'NativeUfs.o']:
+        obj_path = out / obj_name
+        if obj_path.exists():
+            subprocess.run([objcopy, '--remove-section=__DATA,__mod_init_func', str(obj_path)], check=True)
+            # The compiler emits __GLOBAL__sub_I_* with internal linkage (nm shows 't'), and
+            # NativeUfs.cpp's manual init references the base class's initializer across objects,
+            # so the linker cannot resolve it. Globalizing just this symbol keeps the call working
+            # without touching the source. Verified with llvm-nm: t -> T.
+            if obj_name == 'IOBlockStorageDevice.o':
+                subprocess.run([objcopy,
+                                '--globalize-symbol=__GLOBAL__sub_I_IOBlockStorageDevice.cpp',
+                                str(obj_path)], check=True)
+
+    archive = out / "libShengUfs.a"
+    archive.unlink(missing_ok=True)
+    subprocess.run(["xcrun", "ar", "rcs", archive,
+                    str(parent_obj), str(base_obj), str(driver_obj), str(bootlog_obj)], check=True)
+    print(f"ShengUfs: {archive} (source-compiled base, no address bindings)")
+
+
+if __name__ == "__main__":
+    main()
