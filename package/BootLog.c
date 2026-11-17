@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// BootLog minimal: persistent kernel message log on UFS.
+// Writes msgbufp (the kernel message buffer dmesg reads) to the log window every 2 s;
+// the panic path flushes the buffer with the panic text appended. The format matches
+// sheng's read-sheng-log.py --decode (header v5, message area at blocks 1..32).
+// Only the writer and the message stream are kept; text slots, export and diagnostics
+// are not in this minimal version.
+#include <kern/startup.h>
+#include <kern/thread.h>
+#include <kern/clock.h>
+#include <string.h>
+#include <pexpert/pexpert.h>
+#include <kern/misc_protos.h>
+#include <IOKit/IOLib.h>
+
+// The UFS log window primitives (NativeUfs.cpp). Weak: the writer must link even
+// without them and refuse cleanly.
+extern "C" int native_ufs_log_open(uint64_t *, uint64_t *, const char **) __attribute__((weak_import));
+extern "C" int native_ufs_log_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+extern "C" int native_ufs_log_sync(void) __attribute__((weak_import));
+extern "C" int native_ufs_log_panic(void) __attribute__((weak_import));
+
+// The kernel message buffer (bsd/sys/msgbuf.h); only these leading fields are read.
+struct boot_log_msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};
+extern struct boot_log_msgbuf *msgbufp;
+
+enum {
+  LogBlock = 4096,
+  LogMsgFirst = 1,
+  LogMsgBlocks = 32,
+  LogPeriodMs = 2000,
+  LogMaxErrors = 3,
+};
+
+struct boot_log_header {
+  char magic[8];                 // "SHLOG001"
+  uint32_t version, header_bytes;
+  uint64_t boot_id;
+  uint64_t first_lba;
+  uint32_t window_blocks, msg_first, msg_blocks, msg_bytes, slot_first, slot_blocks, slot_count, slots_written;
+  uint32_t uptime_s, rounds, write_errors, gpt_open, gpt_last, state;
+  char tag[32];
+  uint32_t export_first, export_blocks, export_bytes, export_generation;
+  uint32_t export_below;
+  uint32_t diag_first, diag_bytes;
+  uint32_t msg_mode, msg_resyncs, msg_head_lo, msg_head_hi;
+};
+
+static int boot_log_started;
+static uint8_t *boot_log_buffer;
+static uint8_t *boot_log_panic_buffer;
+static struct boot_log_header *volatile boot_log_live;
+static volatile int boot_log_panicked;
+volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;
+const char *volatile boot_log_open_refusal;
+volatile uint64_t boot_log_first_lba;
+
+static uint64_t log_ticks(void) {
+  uint64_t t = 0;
+  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t));
+  return t;
+}
+
+// The message buffer, oldest byte first, NUL-padded to LogMsgBlocks blocks; returns bytes copied.
+static uint32_t copy_msgbuf(uint8_t *out) {
+  memset(out, 0, LogMsgBlocks * LogBlock);
+  struct boot_log_msgbuf *m = msgbufp;
+  if (!m || !m->msg_bufc || m->msg_size <= 0) return 0;
+  int size = m->msg_size, x = m->msg_bufx;
+  if (x < 0 || x >= size) x = 0;
+  uint32_t n = 0;
+  int i = size > (int)(LogMsgBlocks * LogBlock) ? size - (int)(LogMsgBlocks * LogBlock) : 0;
+  for (; i < size && n < LogMsgBlocks * LogBlock; ++i) {
+    char c = m->msg_bufc[(x + i) % size];
+    if (c) out[n++] = (uint8_t)c;
+  }
+  return n;
+}
+
+static void writer(void *arg, wait_result_t result) {
+  (void)arg; (void)result;
+  thread_set_thread_name(current_thread(), "boot_log");
+  uint64_t first = 0, blocks = 0;
+  const char *why = "";
+  boot_log_state = 1;
+  // The window exists once NativeUfs has read the root layout.
+  while (!native_ufs_log_open(&first, &blocks, &why)) {
+    if (strcmp(why, "no root layout")) {boot_log_open_refusal = why; boot_log_state = 3; return;}
+    IOSleep(1000);
+  }
+  boot_log_first_lba = first;
+  static struct boot_log_header h;
+  memset(&h, 0, sizeof h);
+  memcpy(h.magic, "SHLOG001", 8);
+  h.version = 5;
+  h.header_bytes = sizeof h;
+  h.boot_id = log_ticks();
+  h.first_lba = first;
+  h.window_blocks = (uint32_t)blocks;
+  h.msg_first = LogMsgFirst;
+  h.msg_blocks = LogMsgBlocks;
+  h.slot_first = 33;
+  h.slot_blocks = 16;
+  h.slot_count = 0;
+  h.msg_mode = 0;  // linear: the whole message area is written each round
+  boot_log_live = &h;
+  boot_log_state = 2;
+  uint32_t errors = 0;
+  uint64_t f = 0;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  if (!f) f = 19200000;
+  const uint64_t start = log_ticks();
+  for (;;) {
+    if (boot_log_panicked) return;
+    const uint64_t began = log_ticks();
+    h.uptime_s = (uint32_t)((began - start) / f);
+    h.rounds++;
+    int ok = 1;
+    // Message buffer: copy and write the blocks that carry bytes.
+    uint32_t n = copy_msgbuf(boot_log_buffer);
+    h.msg_bytes = n;
+    const uint32_t msgBlocks = n ? (n + LogBlock - 1) / LogBlock : 0;
+    for (uint32_t at = 0; ok && at < msgBlocks;) {
+      uint32_t chunk = msgBlocks - at;
+      if (chunk > LogMsgBlocks - at) chunk = LogMsgBlocks - at;
+      if (!native_ufs_log_write(LogMsgFirst + at, chunk, boot_log_buffer + (uint64_t)at * LogBlock)) ok = 0;
+      at += chunk;
+    }
+    // Header last so the reader never trusts an incomplete round.
+    h.state = ok ? 2 : 3;
+    h.write_errors = errors;
+    if (ok && !native_ufs_log_write(0, 1, &h)) ok = 0;
+    if (ok && !native_ufs_log_sync()) ok = 0;
+    if (!ok) {
+      if (++errors >= LogMaxErrors) {boot_log_errors = errors; boot_log_state = 3; return;}
+    } else {
+      errors = 0;
+    }
+    IOSleep(LogPeriodMs);
+  }
+}
+
+// Called by the panic screen: the message buffer with the panic text appended, then a
+// state-5 header. Only the first call writes; a panic before the writer opened its
+// window writes nothing.
+void boot_log_panic_flush(void) {
+  static volatile int done;
+  struct boot_log_header *live = boot_log_live;
+  if (done || !live || !boot_log_panic_buffer || !&native_ufs_log_panic || !native_ufs_log_panic()) return;
+  done = 1;
+  boot_log_panicked = 1;
+  uint32_t n = copy_msgbuf(boot_log_panic_buffer);
+  const uint32_t cap = LogMsgBlocks * LogBlock;
+  // Append the panic state line so the decoder shows when the writer died.
+  {
+    uint64_t f = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    if (!f) f = 19200000;
+    char line[200];
+    int len = snprintf(line, sizeof line, "\n[boot_log] panic flush: round %u, uptime %us\n",
+                       boot_log_rounds, live->uptime_s);
+    if (len > 0) {
+      uint32_t l = (uint32_t)len;
+      if (n > cap - l - 64) {uint32_t drop = n - (cap - l - 64); memmove(boot_log_panic_buffer, boot_log_panic_buffer + drop, n - drop); n -= drop;}
+      memcpy(boot_log_panic_buffer + n, line, l);
+      n += l;
+    }
+  }
+  // Write the message area and the state-5 header.
+  const uint32_t msgBlocks = n ? (n + LogBlock - 1) / LogBlock : 0;
+  for (uint32_t at = 0; at < msgBlocks;) {
+    uint32_t chunk = msgBlocks - at;
+    if (chunk > LogMsgBlocks - at) chunk = LogMsgBlocks - at;
+    native_ufs_log_write(LogMsgFirst + at, chunk, boot_log_panic_buffer + (uint64_t)at * LogBlock);
+    at += chunk;
+  }
+  live->msg_bytes = n;
+  live->state = 5;
+  live->rounds = boot_log_rounds;
+  native_ufs_log_write(0, 1, live);
+  native_ufs_log_sync();
+}
+
+// Called by the board page's monitor once a second; starts the writer when log=1.
+void boot_log_tick(unsigned now) {
+  (void)now;
+  if (boot_log_started) return;
+  boot_log_started = 1;
+  uint32_t mode = 0;
+  if (!PE_parse_boot_argn("log", &mode, sizeof mode) || mode != 1) return;
+  if (!&native_ufs_log_open || !&native_ufs_log_write || !&native_ufs_log_sync) return;
+  boot_log_buffer = (uint8_t *)IOMallocAligned(LogMsgBlocks * LogBlock, LogBlock);
+  if (!boot_log_buffer) return;
+  boot_log_panic_buffer = (uint8_t *)IOMallocAligned(LogMsgBlocks * LogBlock, LogBlock);
+  if (!boot_log_panic_buffer) return;
+  thread_t thread;
+  if (kernel_thread_start(writer, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
