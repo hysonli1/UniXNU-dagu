@@ -107,6 +107,60 @@ doGetProvisionStatus:    189 ✓
 
 ---
 
+## ABI 配置错误的影响
+
+**如果 TargetConditionals 用错（macOS SDK 而非 iOS SDK），影响是灾难性的**：
+
+### 直接症状
+
+| 阶段 | 错误表现 | 根因 |
+|---|---|---|
+| 驱动启动 | `NativeUfs: driver started` 正常 | 启动不受影响 |
+| IOMedia 创建 | **不创建 IOMedia** | `checkForMedia` 调用槽 179 落在错误方法 |
+| 报错 | `'unsupported function' from reportMediaState` | 槽 179 是 `reportLockability`（OSX-only） |
+| 根设备 | `Got boot device` 永远不出现 | 无 IOMedia → 无 BSD 设备 |
+| 根挂载 | **无限等待 → timeout → panic** | `IOFindBSDRoot` 找不到 root |
+| 结果 | **内核永远无法挂载根卷** | 194 槽 vs 190 槽的 ABI 不匹配 |
+
+### 错误的槽位映射（macOS SDK, 194 槽）
+
+
+
+### 正确的槽位映射（iOS SDK, 190 槽）
+
+
+
+### 影响链
+
+```
+TARGET_OS_OSX=1（macOS SDK）
+  → 4 个 OSX-only 方法编译进类
+  → vtable 从 190 变成 194
+  → reportMediaState 从 179 挤到 181
+  → 内核调用槽 179 → 落在 reportLockability
+  → 返回 kIOReturnUnsupported
+  → IOBlockStorageDriver::checkForMedia 失败
+  → 不创建 IOMedia
+  → 无 BSD 设备节点
+  → IOFindBSDRoot 找不到根设备
+  → 根挂载超时
+  → panic: rootvp not authenticated / IOFindBSDRoot timeout
+```
+
+### 修复
+
+编译驱动时 **prepend iPhoneOS SDK 的 TargetConditionals.h**：
+
+```python
+# build-sheng-ufs-dagu.py
+ios_tc = out / "include-ios"
+shutil.copyfile(Path(sdk) / "usr/include/TargetConditionals.h", ios_tc / "TargetConditionals.h")
+command.insert(0, '-I')  # 优先于 storage-abi/include
+command.insert(1, str(ios_tc))
+```
+
+---
+
 ## 为什么不需要虚拟机
 
 早期 `PROJECT-GUIDE.md` 记载需要 QEMU 运行时观测（`gdb-stop.json`）——那是动态观测路线。我们走的是**纯静态分析**：
