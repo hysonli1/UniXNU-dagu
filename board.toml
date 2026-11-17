@@ -31,6 +31,8 @@ archives = [
   # macros (alioth: build-arm-driver.py NativeVirtioBlock --verified-root --verified-root-bundle).
   "build-arm-driver.py NativeVirtioBlock --verified-root --verified-root-bundle",
   "component:ShengUfs",
+  # RamBlock: serves the packed scratch Data seed wired by XNU_OWNER_DATA_MOUNT.
+  "component:RamBlock",
   # The catalog build forces -DNATIVE_VERIFIED_BLOCK=1, which makes the driver
   # refuse to publish without a signed root; dagu has none. The script that
   # follows rebuilds the same archive without that flag and binds the 15

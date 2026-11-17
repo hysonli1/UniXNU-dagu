@@ -21,6 +21,7 @@ DEVICE_DIR="${DEVICE_DIR:-$OUT/dagu/ipados-17.7.11-21H461/dagu}"
 UNIQUE_CHIP_ID="${UNIQUE_CHIP_ID:-ac6ddcb54ddd360b}"
 UI_SCALE="${UI_SCALE:-4}"
 DTB="$UEFI/Resources/DTBs/dagu.dtb"
+DATA_SEED="${DATA_SEED:-$UNIXNU/.cache/firmware/data-21H461.dbr}"
 
 skip_payload=0
 skip_bootimg=0
@@ -50,8 +51,10 @@ if [ "$skip_payload" -eq 0 ]; then
         exit 1
     }
     echo "== payload (owner trust cache: $(basename "$BUNDLE")) =="
+    [ -f "$DATA_SEED" ] || { echo "missing Data seed: $DATA_SEED" >&2; exit 1; }
     python3 ./unixnu build payload -D "$ROOT" --out "$OUT" \
-        --unique-chip-id "$UNIQUE_CHIP_ID" --owner-trust-cache "$BUNDLE"
+        --unique-chip-id "$UNIQUE_CHIP_ID" --owner-trust-cache "$BUNDLE" \
+        --data-ramdisk "$DATA_SEED"
 fi
 
 echo "== [ui] scale = $UI_SCALE =="

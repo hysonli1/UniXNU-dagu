@@ -28,6 +28,12 @@ CONFIG_XNU_OWNER_CACHE_MOUNT=y
 CONFIG_XNU_OWNER_CACHE_STARTUP=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+# Owner Data: mount the packed scratch seed as /private/var through RamBlock. The
+# UUID is the APFS volume UUID inside UniXNU/.cache/firmware/data-21H461.dbr
+# (volume "Data"); rebuild the seed -> measure it again.
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="054CA4E3-EF41-4B15-B869-0E8113AA52E0"
 CONFIG_XNU_SOURCE_STORAGE=y
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-bundle/libVirtioMmioBlock.a"
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y

@@ -19,7 +19,7 @@
  
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8189,7 +8189,13 @@
+@@ -8189,13 +8189,24 @@
  	boot_progress_stage("SystemOS mount enter");
  	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
  	boot_progress_stage("SystemOS mount returned");
@@ -34,3 +34,15 @@
  #endif
  #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
  	boot_progress_stage("Data mount enter");
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+ 	boot_progress_stage("Data mount returned");
+-	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
++	if (data_error) {
++		kprintf("dagu: owner data failed err=%d stage=%d dev=%s seed=%llu path=%s\n",
++		    data_error, native_owner_data_stage, native_owner_data_device_path,
++		    (unsigned long long)native_owner_data_seed_size, "/private/var");
++		panic("offline scratch Data mount failed: %d", data_error);
++	}
+ #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
+ 	extern int sheng_boot_watchdog_policy(void *, uint64_t);
+ 	boot_progress_stage("temporary watchdog launch policy enter");
