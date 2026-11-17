@@ -140,14 +140,17 @@ python3 ./unixnu build firmware -D ../UniXNU-dagu --uefi ../uefi-dagu --target R
 ### ④ Payload payload.img
 
 ```bash
-python3 ./unixnu build payload -D ../UniXNU-dagu --unique-chip-id ac6ddcb54ddd360b
+python3 ./unixnu build payload -D ../UniXNU-dagu --out ../UniXNU-dagu/out \
+    --unique-chip-id ac6ddcb54ddd360b \
+    --owner-trust-cache ../UniXNU/build/ipsw-21H461-trust.bundle
 ```
 
 | 项 | 说明 |
 |---|---|
-| 前置条件 | 内核已构建、`--unique-chip-id` 必须 |
+| 前置条件 | 内核已构建、`--unique-chip-id` **必须**、`--out` 与既有产物目录一致（缺省会落到 `UniXNU/out`） |
+| owner trust cache | **必须**：dagu 的系统二进制是 adhoc 签名，不带外挂信任缓存时 AMFI 直接判 `unsuitable CT policy 0` 并杀掉 launchd/dyld（pid 1 退出）。bundle 的 sha256 会写进 `payload.json`（当前 `aaf8776b…`） |
 | 产物 | `<OUT>/payload/payload.img`（160 MB） |
-| 注意 | 含随机种子，两次构建不 bit-identical |
+| 注意 | 含随机种子，两次构建不 bit-identical；**payload 不写 `[ui]`**，菜单缩放见 ⑥ |
 
 ### ⑤ Userdata userdata-root.img
 
@@ -165,15 +168,23 @@ python3 ./unixnu build userdata -D ../UniXNU-dagu              # 实际构建
 ### ⑥ Boot 镜像 boot.img
 
 ```bash
-python3 ./unixnu bootimg -D ../UniXNU-dagu --uefi ../uefi-dagu \
+python3 ./unixnu bootimg -D ../UniXNU-dagu --out ../UniXNU-dagu/out --uefi ../uefi-dagu \
     --dtb ../uefi-dagu/Resources/DTBs/dagu.dtb --target RELEASE
 ```
 
 | 项 | 说明 |
 |---|---|
-| 前置条件 | 固件 FD + payload |
+| 前置条件 | 固件 FD + payload，**且 payload 已注入 `[ui]`** |
+| `[ui]` 注入 | 自动 `scale = 5` 时竖屏 `MaxRows = 3`，第 4 项 Tools 根本不画。payload 生成后必须跑：`scripts/inject-menu-ui.py --payload <OUT>/dagu/ipados-17.7.11-21H461/dagu/payload/payload.img --scale 4`（幂等，自带 FAT 回读校验；原理见 `docs/MENU-LAYOUT.md`） |
 | 产物 | `<OUT>/boot/boot.img`（162 MB） |
 | 验证 | 自动拆包逐段比对输入自校验 |
+
+**一条命令（推荐）**：`scripts/build-boot.sh` = payload（带 trust bundle）→ `[ui]` 注入 →
+bootimg → 打印 kernel/payload/boot 三方 sha256；`--skip-payload` 可只重打 boot。
+两个实测坑：① `PATH` 里的 `llvm-objcopy` 必须来自 LLVM 23（MachO `--globalize-symbol`，
+LLVM 15 会报 `option is not supported for MachO`），内核编译器仍用 `CLANG_BIN=~/env-llvm15/bin`；
+② `mtools` 在 `LC_CTYPE=UTF-8` 的 SSH 环境里会按大小写敏感查找、报 `File ... not found`，
+`inject-menu-ui.py` 已强制 `LC_ALL=C`。
 
 ---
 

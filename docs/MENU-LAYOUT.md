@@ -121,6 +121,9 @@ scale has two options:
    ~~~
 
    Do this after every payload rebuild; the FAT image is regenerated each time.
+   This is automated: `scripts/inject-menu-ui.py` (2026-11-18) performs the injection
+   with a FAT read-back check, and `scripts/build-boot.sh` runs it after every payload
+   build so a rebuild cannot silently drop the fourth card.
 
 2. Get `[ui]` support (or a smaller default pitch) upstream, or add a device-side
    post-processing step that performs the injection reproducibly.
