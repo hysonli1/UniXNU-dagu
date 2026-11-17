@@ -137,6 +137,9 @@ patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "device:pat
 # umi measured as platform_chip_id for this SM8250 platform.
 chip_id = "0x164"
 unique_chip_id = "required"
+# The Data seed built by scripts/make-data-seed.py is the packed (DBRDISK1) form, so
+# DarwinBoot must read it as such; see docs/reference/configuration.md [payload.adt].
+packed_data_ramdisk = true
 
 # The APFS root volume the kernel mounts, read from the OS window of the target image:
 # hdiutil attach 044-76040-038.dmg, then diskutil info on the (System) volume gives
