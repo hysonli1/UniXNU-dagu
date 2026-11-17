@@ -18,7 +18,7 @@
  		printf("debug_log_init: Error!! gPanicBase is still not initialized\n");
  		return;
  	}
-@@ -1128,7 +1139,50 @@
+@@ -1128,6 +1139,49 @@
  
  #pragma clang diagnostic push
  #pragma clang diagnostic ignored "-Wmissing-noreturn"
@@ -33,7 +33,7 @@
 +	}
 +}
 +
- void
++void
 +dagu_logf(const char *fmt, ...)
 +{
 +	va_list args;
@@ -65,22 +65,34 @@
 +	}
 +}
 +
-+void
+ void
  panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsigned int reason, void *ctx,
      uint64_t panic_options_mask, void *panic_data_ptr, unsigned long panic_caller)
- {
-@@ -1136,6 +1190,19 @@
+@@ -1136,6 +1190,32 @@
  	 * Weak import: no-op when BootLog is not linked. */
  	extern void boot_log_panic_flush(void) __attribute__((weak_import));
  	if (boot_log_panic_flush) boot_log_panic_flush();
-+	/* dagu: record what kind of debugger entry this is, who called it and what the
-+	 * stack looks like, before anything below can hang. */
++	/* dagu: record what kind of debugger entry this is, who called it, the fully
++	 * formatted panic message and the stack - all before anything below can hang. */
 +	{
 +		extern void boot_log_panic_flush_text(int) __attribute__((weak_import));
 +
-+		dagu_logf("\n[dagu] debugger entry op=%d reason=%u options=0x%llx caller=0x%lx str=%s\n",
++		dagu_logf("\n[dagu] debugger entry op=%d reason=%u options=0x%llx caller=0x%lx\n",
 +		    (int)debugger_current_op, reason, (unsigned long long)panic_options_mask,
-+		    panic_caller, panic_format_str ? panic_format_str : "-");
++		    panic_caller);
++		if (panic_format_str) {
++			if (panic_args) {
++				va_list copy;
++
++				va_copy(copy, *panic_args);
++				dagu_logf("[dagu] panic_msg=");
++				_doprnt(panic_format_str, &copy, dagu_putc, 0);
++				dagu_logf("\n");
++				va_end(copy);
++			} else {
++				dagu_logf("[dagu] panic_msg=%s\n", panic_format_str);
++			}
++		}
 +		dagu_backtrace();
 +		if (boot_log_panic_flush_text) {
 +			boot_log_panic_flush_text(2);
@@ -89,7 +101,7 @@
  #pragma clang diagnostic pop
  
  #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
-@@ -1366,6 +1433,14 @@
+@@ -1366,6 +1446,14 @@
  	if (debugger_current_op == DBOP_PANIC) {
  		paniclog_append_noflush("panic(cpu %u caller 0x%lx): ", (unsigned) cpu_number(), debugger_panic_caller);
  		if (debugger_panic_str) {
