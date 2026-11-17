@@ -152,18 +152,20 @@ python3 ./unixnu build payload -D ../UniXNU-dagu --out ../UniXNU-dagu/out \
 | 产物 | `<OUT>/payload/payload.img`（160 MB） |
 | 注意 | 含随机种子，两次构建不 bit-identical；**payload 不写 `[ui]`**，菜单缩放见 ⑥ |
 
-### ⑤ Userdata userdata-root.img
+### ⑤ Userdata userdata-root.img + 稀疏镜像
 
 ```bash
-python3 ./unixnu build userdata -D ../UniXNU-dagu --dry-run   # 先校验
-python3 ./unixnu build userdata -D ../UniXNU-dagu              # 实际构建
+bash scripts/build-userdata.sh --dry-run   # 先校验（尺寸/引脚，不写盘）
+bash scripts/build-userdata.sh             # 构建 userdata 并生成 sparse
 ```
 
 | 项 | 说明 |
 |---|---|
-| 前置条件 | IPSW 的 OS/SystemOS 磁盘镜像 |
-| 产物 | `<OUT>/userdata/userdata-root.img`（9.4 GB） |
-| 格式 | SHNGROOT manifest + 原始磁盘（见第四节） |
+| 前置条件 | 目标 IPSW（默认 `../inputs/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw`，可用 `IPSW=` 覆盖） |
+| 产物 | `<OUT>/userdata/userdata-root.img`（9.4 GB）+ `userdata-root.sparse.img`（fastboot 可直接流式刷入） |
+| 格式 | SHNGROOT manifest + 原始磁盘（见第四节）；sparse 由 `scripts/make-sparse.py` 生成（纯 Python，Android sparse v2，RAW/FILL/DONTCARE 分块，往返校验一致） |
+| 校验 | 脚本打印两张镜像的 sha256；构建日志里的 `OS ... sha256` 必须等于 OS 策略的 `image_sha256`，`SystemOS ... sha256` 必须等于 `b4908cde…` |
+| ⚠️ 这两个 DMG 绝不能可写挂载 | `044-76040-038.dmg` / `044-76034-038.dmg` **只能** `hdiutil attach -readonly`；Finder 双击或默认可写挂载会改写镜像内容，使 VerifiedRoot 签名表与镜像失配，整段启动会以 `UFS ROOT FAILURE: root window read failed`（`verify=VR_BLOCK`）panic。2026-11-18 就是这样踩了一次，必须从 IPSW 重新提取才能恢复 |
 
 ### ⑥ Boot 镜像 boot.img
 
