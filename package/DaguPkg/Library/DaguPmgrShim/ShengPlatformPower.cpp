@@ -11,6 +11,11 @@
 //
 #include <IOKit/IOService.h>
 
+// Weak definition: ArmCpu.cpp declares this as weak_import but assigns to it,
+// which requires a definition with storage. Without this the kernel link fails
+// with undefined symbol on fresh UniXNU/ checkouts.
+extern "C" void (*arm64_platform_sleep_hook)(int) __attribute__((weak)) = nullptr;
+
 class ApplePMGRNub : public IOService {
     OSDeclareDefaultStructors(ApplePMGRNub)
 public:
