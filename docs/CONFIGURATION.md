@@ -29,7 +29,7 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 
 ```toml
 kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1",
-               "msgbuf=1048576", "data-persist=2", "data-reset=1"]
+               "msgbuf=1048576", "data-persist=2"]
 ```
 
 `native-ufs-root=1` selects the root publication path. `native-ufs-diagnostics=1` makes the
@@ -44,10 +44,11 @@ driver not running at all.
 values move together.
 
 `data-persist=2` opens ShengUfs's persistent store window for writes
-(`native_ufs_store_mode`, `board.toml` note has the block reason). `data-reset=1` is temporary
-and only for the first boot: it lets RamBlock's overlay be created (`persist::Open::Fresh`);
-a blank window is otherwise kept untouched (`persist::Open::Kept`) and the Data volume stays
-read-only. The permanent form is the `[payload.install]` confirmation below.
+(`native_ufs_store_mode`, `board.toml` note has the block reason). The overlay itself was
+created once, by a boot that also carried `data-reset=1`: a blank window is otherwise kept
+untouched (`persist::Open::Kept`) and the Data volume stays read-only. Now every boot resumes
+it (`persist::Open::Resumed`), and the reset lives in the `[payload.install]` confirmation
+below, never in this list: `data-reset` here would drop the written pages on every boot.
 
 ### ADT
 
@@ -127,6 +128,20 @@ The store is a window at the end of the unixnu partition, sized `1 + bitmap + pa
 
 `native_ufs_store_open` refuses the window unless `partition - blocks - reserve >= imageBlocks +
 1024`, so the numbers above are checked by the driver at boot, not by hand.
+
+### Reading the Data volume offline
+
+`scripts/dump-data-store.py` computes the same geometry from `board.toml` and the seed, reads the
+store header and bitmap over adb (a rooted shell or TWRP recovery), and pulls only the pages the
+bitmap names into `store-pages.bin` plus `store-manifest.json` (runs, hashes, geometry).
+`scripts/rebuild-data-image.py` lays those pages over the seed into a sparse image that macOS
+attaches read-only, so the persisted `/private/var` (crash reports, containers) can be inspected
+without a second dump path inside the kernel.
+
+Verified end to end against a synthetic store (three pages, fake adb, page offsets checked after
+the rebuild, and a seed-only rebuild that attaches as `/Volumes/Data` on macOS 14.5). The dump
+itself has not been run against the tablet yet. The store moves if the seed's logical size or
+`log-reserve` changes, so both scripts derive it rather than hard-coding an LBA.
 
 ## Device tree — `dts/dagu.dts`
 

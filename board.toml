@@ -122,12 +122,11 @@ timeout = 30
 #                     has no volatile mode: RamBlock answers kIOReturnNotReady to every write
 #                     until the store is attached, and APFS then fails with "disk2: device is
 #                     not ready" in a loop.
-#   data-reset=1      TEMPORARY, for the first boot only: a blank window is otherwise kept as it
-#                     is (persist::Open::Kept) and Data stays read-only. This creates the overlay
-#                     once; remove it after the store exists, or every boot drops the written
-#                     pages. [payload.install] below is the permanent way to ask for it.
+# data-reset=1 is deliberately absent: the store now exists (created by the first
+# data-persist=2 boot with data-reset=1), so every boot resumes it. Ask for the reset through
+# [payload.install] below; adding it here would drop the written pages on every boot.
 kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1",
-               "msgbuf=1048576", "data-persist=2", "data-reset=1"]
+               "msgbuf=1048576", "data-persist=2"]
 
 # No serial console on this tablet: the entry probe paints stage bars on the
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is
