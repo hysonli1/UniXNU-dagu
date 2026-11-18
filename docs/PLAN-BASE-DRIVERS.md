@@ -8,8 +8,8 @@
 
 | # | 驱动 | 现状 | 关键依赖 | 参考实现 | 量级 | 风险 | 优先级 |
 |---|---|---|---|---|---|---|---|
-| ① | 显示 + 背光 | 只有固件 GOP 帧缓冲（`dagu-video-physical.patch`），无 IOKit 显示服务 | GopFramebuffer ABI 绑定、扫描内存、KTZ8866 I2C | sheng：`GopFramebuffer` + `AppleARMBacklight`（同款 KTZ8866） | S–M（天级） | 中：ABI 绑定/扫描内存保留 | **1** |
-| ② | 触控 | 无 | GENI I2C、Himax 协议、IOHIDDevice | `ShengHidInput`（Novatek，改成 Himax） | S（天级） | 中：Himax 固件/协议资料 | **2** |
+| ① | 显示 + 背光 | 只有固件 GOP 帧缓冲，无 IOKit 显示服务 | 190 槽 ABI、扫描内存、KTZ8866×2 @0x11 或 PM8150L WLED | sheng `build-gop-legacy-display.py` + `AppleARMBacklight`（同款芯片） | S–M（天级） | 中：bank0 扫描内存、背光主控二选一 | **1** |
+| ② | 触控 | 无 | GENI I2C（UniXNU 没有，需移植 sheng `GeniI2c.h`）、Himax 协议、IOHIDDevice | `ShengHidInput`（通用层可复用）+ Novatek 骨架 | S–M（天级） | 中：Himax 型号/地址/固件未知 | **2** |
 | ③ | GPU（A650） | 无（`CONFIG_XNU_NATIVE_ADRENO` 未开） | ZAP/SQE/GMU 固件、SMMU、bank0 映射 | `A650Gmu` kit（pipa 已写）+ `FFT-infra/Adreno650`（alioth 实机到桌面） | M–L（1–3 周） | **高**：ZAP 签名、bank0 不可映射 | **3** |
 | ④ | Metal | 无 | ③ + Turnip/插件/GPU addon | `AdrenoMetal`（`os_abi` 已含 21H461） | M（天级，依赖③） | 中 | 4 |
 | ⑤ | 音频 | 无 | CS35L41/WSA881x、GENI I2C/SoundWire、ADSP | 无现成组件 | ? | 高：iOS 音频栈与 Qualcomm 拓扑不匹配 | 5 |
@@ -84,26 +84,34 @@ Metal → `AdrenoMetal`(metal2vulkan) → Turnip(freedreno) → **Darwin KMD**�
 
 **进度**：`[ ] P0 [ ] P1 [ ] P2 [ ] P3 [ ] P4 [ ] P5 [ ] P6`
 
-## 3. 显示 + 背光（优先级 1）
+## 3. 显示 + 背光（优先级 1，调研完成）
 
 - **现状**：UEFI 已点亮面板（菜单可见），GOP 帧缓冲 `0x9C000000`、1600×2560、stride 6400 B；XNU 只用 `dagu-video-physical.patch` 映射它做 kprintf 控制台；无 IOKit 显示服务。
-- **iOS 需要**：`MobileFramebuffer`/`IOSurface` 服务（`GopFramebuffer` 的 `NativeLegacyDisplay.cpp`/`NativeGOPPresenter.cpp`/`NativeGOPWire.h`），`CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y` + `offline-legacy-*` 绑定参数；swap 与 vsync；背光服务（`AppleARMBacklight` metaclass 回答 + `IODisplayParameters.brightness`）。
-- **参考实现**：sheng（`scripts/build-gop-legacy-display.py`、`package/AppleARMBacklight.cpp`、`DisplayTimingProbe.cpp`）；dagu 背光控制器与 sheng **同款 KTZ8866** ✅（stock FDT）。
-- **要改什么**：新增 `scripts/build-gop-legacy-display-dagu.py`（照 sheng 改 ABI 绑定/候选内核）；`board.toml` 加 `GopFramebuffer` 组件 + `[kernel] archives` 的 late archive；defconfig 开 `CONFIG_XNU_NATIVE_LEGACY_DISPLAY`；`package/AppleARMBacklight.cpp` 改成 dagu 的 I2C 引擎/地址/亮度编码；kernel_args 加 `vsync=<Hz>`、`backlight=1`；DTS 暴露帧缓冲/背光节点。
-- **判据**：日志出现显示发布与 swap 完成计数；屏上能从固件菜单切到 XNU 呈现的一帧；背光 min/mid/max 可读回。
-- **风险**：扫描内存（splash 区）在 bank0；ABI 绑定要按候选内核 audit；没有 DPU 驱动时 vsync 只能先固定频率。
+- **iOS 侧 ✅**：`GopFramebuffer` 三件套 —— `NativeLegacyDisplay.cpp`（`IOMobileFramebufferLegacy`，190 槽 ABI，**必须槽位全占满**，缺一个就 `unclassifiedNNN()` panic）、`NativeGOPPresenter.cpp`（帧所有权 + `NGPPresent/NGPSwap/NGPComplete`，CPU `transfer()` 与 GPU `gpu_offer()` 两条路）、`NativeGOPWire.h`（唯一线上 ABI，格式 BGRX8888 / RGBA16F_LINEAR / RGBA16F_ENCODED，全有 static_assert 尺寸锁）。只接受真 IOSurface 且只 1 层（多层要走 IOSurfaceAccelerator，本机没有）。
+- **构建**：`components.toml` 里 `GopFramebuffer` 的 `build = []`（没有现成脚本），但 `UniXNU/scripts/` 已有整套校验器（`audit-mobile-graphics-legacy.py`、`check-native-legacy-display.py`、`check-offline-legacy-swap.py`、`check-gop-handoff-checkpoints.py` 等）。sheng 的 `build-gop-legacy-display.py` 做的是"对 prelinked candidate 做 ABI 资格校验 → 产出 late archive + 背光服务"，**需从 GitHub 取一份作参照（唯一外部依赖）**。
+- **dagu 要改**：
+  - 新增 `scripts/build-gop-legacy-display-dagu.py`：候选内核换成本仓 `kernel.macho`（每次内核重建都要重跑 audit），GOP 几何用 `0x9C000000`/1600×2560/stride 6400/BGRA8888，背光换成 KTZ8866 双控制器。
+  - `board.toml`：`[components] include += "GopFramebuffer"`；`[kernel] archives += "build-gop-legacy-display-dagu.py"`；`kernel_args += "vsync=60"`、`"backlight=1"`、调试期 `"log-display=1"`。
+  - `configs/dagu_defconfig`：`CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y`（`kernel.py:18` 会把 `CONFIG_XNU_*` 变成 `XNU_*` 环境变量；`build-xnu-4k-baseline.sh:377,382` 消费它并带 stamp 触发 `IOUserClient.cpo` 重编）。
+  - `dts/dagu.dts`：**先不加节点**，GOP 几何走驱动常量（同 UFS 的教训）。
+- **背光（✅ 硬件确认）**：**KTZ8866 ×2 @ I2C `0x11`**（`ktz8866@11`、`Pktz,ktz8866a/b`、`ktz8866,hwen-gpio`）+ **PM8150L SPMI WLED**（`qcom,pm8150l-spmi-wled`、`wled@d800`）。sheng 的 `AppleARMBacklight.cpp` 正是 KTZ8866 双控制器实现，寄存器序列可复用，要换的是 I2C SE、`hwen-gpio`、`kMaxLevel`/`kSeA/kSeB`。
+  - ⚠️ **第一优先要确认**：面板背光到底由 **KTZ8866** 还是 **PM8150L WLED** 驱动（两者都在 FDT 里），挂错就点不亮。
+- **三步判据**：① `IOMobileFramebuffer` 服务发布、backboardd 能建 surface（不再报 `Failed to create IOSurfaceAccelerator`）② CPU 拷贝一帧上屏（屏上可见、swap 计数增长）③ 背光 min/mid/max 可读回（`[UniXNU backlight] physical brightness control selected`、`L` 行 `st=4`）。
+- **风险**：splash 区 `0x9C000000` 在 **bank0**（我们不拥有 bank0，与 GPU 的 ZAP/cmd-db 是同一个未验证问题）；无 DPU/DSI 驱动时 vsync 只能定时器近似。
 
-**进度**：`[ ] 组件接入 [ ] CPU 拷贝上屏 [ ] vsync [ ] 背光`
+**进度**：☑ 调研 · ☐ 组件接入 · ☐ CPU 拷贝上屏 · ☐ vsync · ☐ 背光
 
-## 4. 触控（优先级 2）
+## 4. 触控（优先级 2，调研完成）
 
-- **硬件**：**Himax**（stock FDT：`xiaomi-touch`、`himax,touch-game-param-config*`、`touch_vddio_vreg`）✅；走 GENI I2C。
-- **参考实现**：`UniXNU/drivers/ShengHidInput`（`NativeHidInput.cpp`，把触摸事件变成 `IOHIDDevice` 上报）+ `ShengNovatekTouch`（I2C 触摸的骨架）；`QcomGeniSpi`/GENI I2C 组件。
-- **要改什么**：新增 `ShengHidInput` 的设备分支或 `DaguHimaxTouch`：GENI I2C 传输 + Himax 初始化/中断 + HID 上报；`board.toml` 组件/archives；defconfig；DTS 加 I2C 节点（pinctrl、中断、电源）。
-- **判据**：`IOHIDDevice` 出现、触点坐标事件可读、屏幕上的点击被 SpringBoard 识别（依赖显示与 UI 起来）。
-- **风险**：Himax 具体型号/固件、I2C 地址待确认；坐标矩阵/旋转。
+- **硬件 ✅**：`himax_ts@0`（`Phimax,hxcommon`），属性 `himax,irq-gpio`、`himax,rst-gpio`、`himax,panel-coords`、`himax,display-coords`、`himax,touch-game-param-config{1,2,3}`；电源 `touch_vddio_vreg`；Xiaomi 包装节点 `xiaomi-touch`。**Himax 走 I2C**。
+- **现成资产**：`ShengHidInput`（通用层：把坐标变成 `IOHIDDevice`，产出 `late.o`，**可原样复用**）+ `ShengNovatekTouch`（设备层：NT36532 over **GENI SPI**，Himax 要替换的就是这一层）+ `QcomGeniSpi`（SPI 原语）。
+- **⚠️ 传输层缺口**：UniXNU **没有 GENI I2C 组件**；但 sheng 的 `GeniI2c.h`（背光也用）是可移植的状态机 ⇒ dagu 需要一份 GENI I2C 原语，**背光与触摸共用**，放 `UniXNU-dagu/package/`。
+- **最小实现**（单点触控）：复位（`rst-gpio`）→ I2C 探测 ID → 写初始化表 + game-param → `irq-gpio` 中断 → 解析报告包 → `panel-coords`/`display-coords` 映射 → 交给 `ShengHidInput`。
+- **要改**：新增 `package/DaguHimaxTouch.cpp`、`package/GeniI2c.h`（移植）、`scripts/build-dagu-touch.py`；`board.toml` 加 `ShengHidInput` 组件 + 新脚本 archive + `touch=1`；`dagu_defconfig` 开关待定；DTS 暂不加节点。
+- **三步判据**：① `IOHIDDevice` 出现 ② 触摸有坐标输出 ③ SpringBoard 响应点击（依赖显示先起）。
+- **未知**：Himax 具体型号（决定初始化表）、I2C 从地址与所在 SE、`rst/irq` GPIO 号、是否要下固件、坐标矩阵/旋转。
 
-**进度**：`[ ] I2C 通道 [ ] Himax 初始化 [ ] HID 上报 [ ] 校准`
+**进度**：☑ 调研 · ☐ GENI I2C 原语 · ☐ Himax 初始化 · ☐ HID 上报 · ☐ 校准
 
 ## 5. 音频（优先级 5，调研完成）
 
@@ -141,8 +149,8 @@ Metal → `AdrenoMetal`(metal2vulkan) → Turnip(freedreno) → **Darwin KMD**�
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | 0 | 基线：无探针的干净镜像 | ☑ `boot-clean1-20261118.img`（kernel `3cf7598a`，boot `22c86b35`） |
-| 1 | 显示 CPU 拷贝上屏 + 背光 | ☐ |
-| 2 | 触控 HID 上报 | ☐ |
+| 1 | 显示 CPU 拷贝上屏 + 背光 | ☐ 调研完成，待开工 |
+| 2 | 触控 HID 上报 | ☐ 调研完成，待开工 |
 | 3 | GPU P0–P2（窗口/电源/GMU/HFI） | ☐ |
 | 4 | GPU P3–P4（CP/ring/fence） | ☐ |
 | 5 | Metal 设备 + 已知图 | ☐ |
@@ -157,4 +165,4 @@ Metal → `AdrenoMetal`(metal2vulkan) → Turnip(freedreno) → **Darwin KMD**�
 - 组件条目：`UniXNU/components.toml`（`Adreno740` / `AdrenoMetal` / `AdrenoFirmware`(A6xx/A7xx HFI) / `AdrenoPM4` / `ArmSmmu4K` / `GopFramebuffer` / `ShengHidInput` / `ShengNovatekTouch` / `QcomGeniSpi`）
 - 参考实现：`refs/UniXNU-sm8250-common/kits/Sm8250Platform/A650Gmu*`；`UniXNU/drivers/{Adreno740,AdrenoMetal,GopFramebuffer}`；设备记录 `UniXNU/docs/.vitepress/device-records/{alioth,sirius-huajifruit,pipa}*.toml`
 - dagu 硬件：`inputs/stock.fdt`（解析 `UniXNU-dagu/scripts/parse_fdt.py`）、内核日志 `initialize_screen`
-- 调研报告：`docs/research/gpu-a650.md`（363 行，逐条出处）
+- 调研报告：`docs/research/gpu-a650.md`（363 行）、`display.md`、`touch.md`、`media-audio-video-npu.md`（均逐条出处）
