@@ -43,3 +43,7 @@ dagu-panic-capture.patch
 # carry the same facts is data protected before the first unlock, which a boot that never
 # reaches the lock screen does not get.
 dagu-death-report.patch
+# dagu-trap-report.patch: print pid/comm/pc/lr/far/esr for a user-mode synchronous
+# exception. SpringBoard and mediaserverd die of SIGTRAP here, and the pc is the only
+# thing that names the library which trapped (their .ips is data protected).
+dagu-trap-report.patch

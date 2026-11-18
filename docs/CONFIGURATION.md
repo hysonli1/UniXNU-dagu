@@ -177,6 +177,7 @@ alone was chosen for bring-up.
 | `dagu-bootlog-panic-flush.patch` | first panic flush at the top of `panic_trap_to_debugger` |
 | `dagu-panic-capture.patch` | 64 KiB `debug_buf`, debugger entry line, backtrace, three flushes |
 | `dagu-death-report.patch` | `psignal` names a fatal signal; `exit1` prints a launcher child's wait status and exit reason |
+| `dagu-trap-report.patch` | `sleh_synchronous` prints pid/comm/pc/lr/far/esr for a user-mode synchronous exception |
 
 Measured: power alone applies; progress alone fails hunk 4 of `bsd/kern/bsd_init.c`; power then
 progress applies cleanly; both dagu patches apply on top.

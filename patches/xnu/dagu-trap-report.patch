@@ -1,0 +1,40 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index ae94c7e..f36b062 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -614,6 +614,10 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far, __unused
+ 	int                    preemption_level = sleh_get_preemption_level();
+ #endif
+ 	expected_fault_handler_t expected_fault_handler = NULL;
++	extern int printf(const char *format, ...) __printflike(1, 2);
++	extern void proc_name_kdp(struct proc *p, char *buf, int size);
++	char                    dagu_comm[17] = "?";
++	static int              dagu_trap_lines;
+ #ifdef CONFIG_XNUPOST
+ 	expected_fault_handler_t saved_expected_fault_handler = NULL;
+ 	uintptr_t saved_expected_fault_addr = 0;
+@@ -642,6 +646,24 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far, __unused
+ #endif
+ 	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
+ 
++	// dagu: name a user-mode synchronous exception. The processes on this board die of SIGTRAP
++	// (EXC_BREAKPOINT from an explicit brk), which is how libdispatch, libxpc and framework
++	// assertions kill a client, and their .ips crash report is data protected until the first
++	// unlock, a state this boot never reaches. pc names the library that trapped, far and esr name
++	// the fault. Rate limited: a boot prints at most a page of them.
++	if (is_user && dagu_trap_lines < 60 &&
++	    (class == ESR_EC_UNCATEGORIZED || class == ESR_EC_BRK_AARCH64 ||
++	    class == ESR_EC_PTRAUTH_INSTR_TRAP || class == ESR_EC_IABORT_EL0 ||
++	    class == ESR_EC_DABORT_EL0)) {
++		dagu_trap_lines++;
++		proc_name_kdp(current_proc(), dagu_comm, (int)sizeof dagu_comm);
++		printf("[dagu] trap pid=%d comm=%s class=%#x pc=%#llx lr=%#llx far=%#llx esr=%#x\n",
++		    task_pid(current_task()), dagu_comm, (unsigned int)class,
++		    (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)get_saved_state_lr(state),
++		    (unsigned long long)far, (unsigned int)esr);
++	}
++
+ #if CONFIG_SPTM
+ 	// Lockdown should only be initiated for kernel exceptions
+ 	assert(!(is_user && did_initiate_panic_lockdown));
