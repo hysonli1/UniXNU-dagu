@@ -130,6 +130,30 @@ Metal → `AdrenoMetal`(metal2vulkan) → Turnip(freedreno) → **Darwin KMD**�
 
 **进度**：☑ 调研 · ☐ 取 sheng 参照 · ☐ dagu 版脚本 · ☐ 服务发布 · ☐ 一帧上屏 · ☐ 背光
 
+### 3.1 v0.3 实测：sheng 的显示接线已拿到（`git clone https://github.com/UniXNU/UniXNU-sheng`，公开仓）
+
+对照 sheng 的 `board.toml` / `configs/sheng_defconfig`，dagu 的 P1 需要照抄这几项（差异只是没有 GPU）：
+
+| 位置 | sheng 的做法 | dagu 要做的 |
+|---|---|---|
+| `[components] include` | `"GopFramebuffer"` | 加同一项（`os_abi` 已含 21H461） |
+| `[kernel.embedded_components]` | `GopFramebuffer = "build-gop-legacy-display.py"`（因为 `build_stage=embedded` 且 `build=[]`，`component:` 方式会静默空转） | 同，且该命令在 `[kernel] archives` 里**恰好出现一次** |
+| `configs/dagu_defconfig` | `CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y`（`CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n`） | 同 |
+| `kernel_args`（CPU 呈现最小集） | `offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 vsync=120 backlight=1 fb-bgra=1`（`fb-gpu=1` 是 GPU 拷贝，先不要） | 先照抄，`vsync` 按 L81A 面板实测再调 |
+| 构建脚本 | `scripts/build-gop-legacy-display.py`（iOS 17 专用，arm64 断言；调用 `scripts/audit-mobile-graphics-legacy.py` 产出 `build/display-analysis/mobile-graphics-legacy-abi.json`；读 `build/xnu-prelink/` 里的 candidate 符号） | 从 sheng 复制并改 `kernel_target`（ARCH/IOS_VERSION/TRIPLE），放到 `UniXNU-dagu/scripts/` |
+| 背光 | `package/AppleARMBacklight.cpp` + `GeniI2c.h`（KTZ8866，GENI I2C） | 复制 + 改成 dagu 的两片 KTZ8866（i2c5=8866B、i2c6=8866A，max 2047） |
+
+**B1 重新评估（好消息）**：`scripts/unixnu/kernel.py:250-265` 在 `build/xnu-prelink` 缺 compile record / fakeroot 头时**会自动跑一次 bootstrap pass**（`XNU_BOOTSTRAP=1`、`XNU_BOOT_PROGRESS=0`）。所以 `dagu_bootstrap_defconfig` **不是必须**，真正要做的是把 bootstrap pass 产出的内核**放到 `tree/build/xnu-prelink/` 下**，让 `build-gop-legacy-display.py` 能取到符号（alioth 记录里的做法是"publish the pass's kernel under both candidate names"）。
+
+**P1 任务表**
+
+1. 复制 `build-gop-legacy-display.py` + `kernel_target.py` 到 `UniXNU-dagu/scripts/`（改 ARCH/IOS_VERSION）。
+2. `board.toml`：加 `GopFramebuffer` 组件、`[kernel.embedded_components]`、`archives` 一条、`kernel_args` 的 offline-legacy-* 子集（无 `fb-gpu`）。
+3. `configs/dagu_defconfig`：`CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y`。
+4. 跑一次冷构建（会自动 bootstrap），把 bootstrap 内核发布到 `tree/build/xnu-prelink/`，再完整构建。
+5. 启动验证：`offline-legacy-phase=4` 的日志行、`IOMobileFramebuffer`/`MobileFramebuffer` 是否发布、屏上是否出现 swap。
+6. 通过后接背光（`backlight=1` + KTZ8866 双片）。
+
 ## 4. 触控（优先级 2，调研完成）
 
 - **硬件（✅ FDT 实测，v1 的 "I2C" 结论已纠正）**：`/soc/spi@990000/himax_ts@0`、`compatible="himax,hxcommon"`、`reg=<0>`（CS0）、`spi-max-frequency=0x3d0900`（**4 MHz**）、带 `spi-cpha` ⇒ **QUPv3 SPI，不是 I2C**。
