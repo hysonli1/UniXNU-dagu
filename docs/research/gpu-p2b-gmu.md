@@ -63,13 +63,13 @@ kit 要求（`A650Gmu.c::validate`）：`icache.iova == 0x4000` 且 `bytes >= 0x
 
 | 区 | IOVA | 大小 | 物理 | 用途 |
 |---|---|---|---|---|
-| icache | `0x4000` | 64 KiB | `IOMallocContiguous` | 固件的 icache 块 + DTCM/ITCM 之外的段 |
+| icache | `0x4000` | **`0xFFC000`（16 MiB − 16 KiB）** | `IOMallocContiguous` | 固件的 icache 段；`a6xx_gmu_init` 就是这个大小 |
 | dummy | `0x60000000` | 4 KiB | 同上 | `a6xx_gmu_init` 的 dummy 页 |
 | log | `0x10000000` | **16 KiB**（`0x4000`，kit 硬性要求；大小进 `PWR_COL_CP_MSG`） | 同上 | PWR_COL 日志区 |
 | hfi | `0x10004000` | **16 KiB**（`0x4000`，kit 硬性要求） | 同上 | HFI 队列 |
 
 建表：**同一个 CB** 里映射 4 个 range（P2a 的建表器扩展成数组版，`input_bits=32`、`output_bits` 取 `ID2.PAS`、
-`leaf_budget=32`，池 16 页；叶页 = 16 + 4 + 4 + 1 = 25）。排序按 IOVA 升序：
+`leaf_budget=4200`，池 **128 KiB / 32 页**；叶页 = 4095（icache）+ 4 + 4 + 1 = 4104，表页 ≈ 10）。排序按 IOVA 升序：
 `0x4000 < 0x10000000 < 0x10004000 < 0x60000000`，log 与 hfi 是两段相邻的 `0x4000`，不重叠。
 建完 → `flush_dcache64` 清表 → 编码 → `ArmSmmu4KProgramDisabledContext` 装 CB → 自己的 `WalkOwnLeaf` 验证 icache 段。
 
@@ -142,6 +142,23 @@ c->dummy.iova == 0x60000000 && c->log.bytes == 0x4000 && c->hfi.bytes == 0x4000
 `4096 != 0x4000` ⇒ Argument。修复：两者都按 **16 KiB** 分配并映射（IOVA 仍是 `0x10000000` / `0x10004000`，
 两段相邻、不重叠），同时把 `leaf_budget` 提到 32（叶页 16+4+4+1=25）。
 
+**第二次上机（同日）**：`validate()` 过了，但返回 `cold start firmware phase=0 blocks=0`
+（`AdrenoFirmwarePlanGmu` 失败 ⇒ `A650GmuFirmware`，同样零副作用）。解析 `a650_gmu.bin` 发现有一条 payload 落在
+**`0x157000..0x157398`**，而当时 icache 只给了 64 KiB（`0x4000..0x14000`）⇒ `Unmapped`。
+修复：icache 改成 **`0xFFC000`**（16 MiB − 16 KiB），表池放大到 **128 KiB**、`leaf_budget` 提到 **4200**
+（4095 个 4 KiB 叶 + log/hfi/dummy；`ArmSmmu4KBuild` 只生成 4 KiB 叶，不支持 2 MiB block 描述符，
+所以只能按叶数放大）。同时在调用 kit 之前打印 `firmware plan` 与逐块 `addr/len/type/region`，
+以后 `unmapped` 能一眼指到具体块。
+
+现在日志里会有：
+
+```text
+dagu-gmu: firmware plan success blocks=16 regions itcm=0x0..0x4000 icache=0x4000..0x1000000 dtcm=0x10004000..0x10008000 dummy=0x60000000
+dagu-gmu:   block[0] addr=0x00000000 len=192 type=1 region=1
+...
+dagu-gmu:   block[15] addr=0x10007fdc len=24 type=... region=3
+```
+
 教训：**kit 的 `validate()` 是"全有或全无"的**，参数错只会得到 `Argument` 而不告诉你哪一项。
 所以现在调用前先打印自检行：
 
@@ -178,6 +195,7 @@ dagu-gmu: kit wants icache.iova=0x4000 bytes>=0x10000 dummy.iova=0x60000000
 | `dagu-gmu: program …` 之前 | CB 编程（写 SMMU） |
 | `dagu-gmu: cold start ` 之前中断（无结果行） | kit 内部：RSC / 固件 / boot 寄存器 / 复位释放 |
 | `cold start argument phase=0` | `A650GmuConfig` 有一项不满足 `validate()`：对照 `config self-check` 与 `kit wants` 两行（最常见：`log`/`hfi` 不是 `0x4000`、`icache` 不足 `0x10000`、`chip_id` 不对）。**没有副作用**，改完重跑即可 |
+| `cold start firmware phase=0 blocks=0` | `AdrenoFirmwarePlanGmu` 拒绝镜像：某块 payload 落在声明的四个区之外。对照 `firmware plan` 行与逐块 `addr/len/region`（最常见：icache 不是 `0xFFC000`，例如 `0x157000` 块越界）。**没有副作用** |
 | `cold start busy` | 相位 1 的只读检查未过（`CM3_SYSRESET!=1` 或 `RSCC_SEQ_BUSY!=0` 或 `HFI_CTRL_STATUS&1`），**没有副作用** |
 | 有 `cold start <status>` 但 `phase` < 8 | 按 phase 对照 §3 的表 |
 | `dagu-gmu: done` | 正常结束 |
@@ -190,17 +208,17 @@ dagu-gmu: kit wants icache.iova=0x4000 bytes>=0x10000 dummy.iova=0x60000000
 
 | 项 | 值 |
 |---|---|
-| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 18:03 CST 2026 ===` |
-| 内核（P2b 首版，Argument 失败即出在此版） | `7ea6d01ae2c8467737c648a2add8d8621b6d35769f0e456e034db36dbe5b0c5c` |
-| 内核（**本次，含 P2b**） | **`f48cc8b1845f48abb30843d74e76580f58b0a0317c04c0be16790ed5382aa97b`** |
-| `kernel.macho` | 127,582,208 B（比 P2a 基线 +69,632 B ≈ 固件 41,548 B + kit 代码），mtime `2026-11-18 18:03` |
-| payload | `7c7abad083f736383fb8eed9e5e17bbc26710ccbb8c615e35ff2def6deaa3818` |
-| boot image | `4c4c1bee9852840e3de289948e00ab02ebb7860cb2b9441b40bc58499486bba3` |
+| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 18:14 CST 2026 ===` |
+| 内核（Argument 版；firmware/Unmapped 版为 `f48cc8b1…`） | `7ea6d01ae2c8467737c648a2add8d8621b6d35769f0e456e034db36dbe5b0c5c` |
+| 内核（**本次，含 P2b**） | **`ea46eb672c9a44d2f95719cb1c448dabfbfd9be940858abdf15ecf4fd4b8a9b1`** |
+| `kernel.macho` | 127,586,304 B（比 P2a 基线 +73,728 B ≈ 固件 41,548 B + kit 代码），mtime `2026-11-18 18:14` |
+| payload | `a4fc5c8e6b860b0ffef83e5ef1a8a8e01440d23c24dd57f8f2b6840e6ec8c608` |
+| boot image | `ad3fa20d0cf99b1e0da5a506ec2d14a1666ffccdec852f8372a15a5f30ecc592` |
 | 编译日志 | `build/dagu-gmu-probe/*-compile.log` 与 `DaguGpuSmmuProbe-compile.log` **全部 0 字节**（`-Werror`） |
 
 ```text
 $ strings -a kernel/kernel.macho | grep -c "^dagu-gmu:"
-29
+31
 $ strings -a kernel/kernel.macho | grep "^dagu-gmu:" | head -5
 dagu-gmu: window map refused
 dagu-gmu: probe start level=%u preconditions pwr_on=%u ahb_on=%u cx_gmu_on=%u

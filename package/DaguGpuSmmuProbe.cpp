@@ -74,6 +74,7 @@
 #include <stdint.h>
 
 #include "A650Gmu.h"
+#include "AdrenoFirmware.h"
 #include "ArmSmmu4KAudit.h"
 
 /* The three kernel symbols this probe needs beyond IOKit.  Declared by hand for the same
@@ -993,13 +994,13 @@ extern "C" const unsigned long dagu_gmu_firmware_bytes;
  * least 64 KiB and at 0x4000, the dummy page at 0x60000000; log and HFI are "anywhere" so
  * they get two adjacent pages of our own choosing. */
 constexpr uint64_t kGmuIcacheIovaStart = 0x4000ull;
-constexpr uint64_t kGmuIcacheIovaBytes = 0x10000ull;
+constexpr uint64_t kGmuIcacheIovaBytes = 0xFFC000ull;   /* 16 MiB - 16 KiB, a6xx_gmu_init */
 constexpr uint64_t kGmuDummyIova = 0x60000000ull;
 constexpr uint64_t kGmuLogIova = 0x10000000ull;
 constexpr uint64_t kGmuHfiIova = 0x10004000ull;
 constexpr uint64_t kGmuLogBytes = 0x4000ull;   /* exactly 0x4000, A650Gmu validate */
 constexpr uint64_t kGmuHfiBytes = 0x4000ull;   /* exactly 0x4000, A650Gmu validate */
-constexpr vm_size_t kGmuTablePoolBytes = 16u * 4096u;
+constexpr vm_size_t kGmuTablePoolBytes = 128u * 4096u;
 
 /* Regions whose CPU alias must reach the point of coherency before the CM3 reads them.
  * XNU cannot map IOMallocContiguous write-combined, so the kit's barrier callback - the
@@ -1085,6 +1086,48 @@ void InitGmuIo(void)
 	g_gmuServices.cookie = nullptr;
 	g_gmuServices.now_us = GmuNowUs;
 	g_gmuServices.wait_us = GmuWaitUs;
+}
+
+const char *FirmwareStatusName(AdrenoFirmwareResult status)
+{
+	switch (status) {
+	case AdrenoFirmwareSuccess: return "success";
+	case AdrenoFirmwareInvalid: return "invalid";
+	case AdrenoFirmwareTruncated: return "truncated";
+	case AdrenoFirmwareUnmapped: return "unmapped";
+	case AdrenoFirmwareNoSpace: return "no-space";
+	default: return "?";
+	}
+}
+
+/* Print where the image's payload blocks land, using the same region table the kit
+ * builds internally.  An "unmapped" from the kit then names its block here instead of
+ * being a mystery: measured 2026-11-18, a 64 KiB icache rejected the block at
+ * 0x157000, and the fix was the real 0xFFC000 region. */
+void PrintFirmwarePlan(void)
+{
+	const AdrenoFirmwareRegion regions[4] = {
+		{ 0u, 0x4000u, 1 },                                    /* ITCM */
+		{ (uint32_t)kGmuIcacheIovaStart, (uint32_t)kGmuIcacheIovaBytes, 2 },  /* ICACHE */
+		{ 0x10004000u, 0x4000u, 3 },                           /* DTCM */
+		{ (uint32_t)kGmuDummyIova, 0x1000u, 4 },               /* DUMMY */
+	};
+	AdrenoFirmwareBlock blocks[48] = {};
+	size_t count = 0;
+	const AdrenoFirmwareResult plan = AdrenoFirmwarePlanGmu(dagu_gmu_firmware,
+	    (size_t)dagu_gmu_firmware_bytes, regions, 4, blocks, 48, &count);
+	kprintf("dagu-gmu: firmware plan %s blocks=%zu regions itcm=0x0..0x4000 "
+	        "icache=0x4000..0x%llx dtcm=0x10004000..0x10008000 dummy=0x60000000\n",
+	    FirmwareStatusName(plan), count,
+	    (unsigned long long)(kGmuIcacheIovaStart + kGmuIcacheIovaBytes));
+	for (size_t i = 0; i < count; ++i) {
+		if (i >= 8u && i + 1u != count) {
+			continue;
+		}
+		kprintf("dagu-gmu:   block[%zu] addr=0x%08x len=%u type=%u region=%u\n", i,
+		    blocks[i].address, blocks[i].bytes, blocks[i].type,
+		    blocks[i].region_identifier);
+	}
 }
 
 size_t device_bytes(unsigned window)
@@ -1262,7 +1305,7 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		kprintf("dagu-gmu: no free context bank; nothing written\n");
 		return;
 	}
-	if (!GmuInstallContext(g, id0, id2, bank, pool, ranges, 4, 32)) {
+	if (!GmuInstallContext(g, id0, id2, bank, pool, ranges, 4, 4200)) {
 		kprintf("dagu-gmu: the GMU context did not verify; not touching the GMU\n");
 		IOFreeContiguous(hfi.cpu, hfi.bytes);
 		IOFreeContiguous(log.cpu, log.bytes);
@@ -1295,6 +1338,8 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 
 	kprintf("dagu-gmu: firmware %lu bytes (embedded array, sha-pinned at build time)\n",
 	    (unsigned long)config.firmware_bytes);
+	PrintFirmwarePlan();
+
 	/* Self-check against A650Gmu.c::validate(), printed *before* the call: an
 	 * A650GmuArgument is then attributable to one row instead of being a mystery. */
 	kprintf("dagu-gmu: config self-check icache(iova=0x%llx,bytes=0x%lx) "
