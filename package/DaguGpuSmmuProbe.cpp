@@ -1526,6 +1526,17 @@ void PrintGmuState(const char *when)
 	    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo), Read32(kWinGmuWin, kGmuAoHostIntrStatus));
 	kprintf("dagu-gmu: %s rscc_status0=0x%08x rscc_seq_busy=0x%08x\n", when,
 	    Read32(kWinRsccWin, kRsccStatus0), Read32(kWinRsccWin, kRsccSeqBusy));
+	/* a6xx_gmu_start() reports a boot failure by reading the breadcrumb the firmware leaves at
+	 * DTCM byte 0x3fdc ("GMU doesn't boot: 0x%x").  DTCM starts 0x7000 bytes into this window
+	 * (vendor A6XX_GMU_CM3_DTCM_START = 0x1c400 words from 0x3d00000, ours 0x1c00 from
+	 * 0x3d6a000 - same absolute 0x3d71000), so the breadcrumb sits at 0xafdc.  ITCM starts at
+	 * 0x3000, and its first words say whether a firmware image is even there.  Read-only. */
+	kprintf("dagu-gmu: %s reading dtcm breadcrumb/version and itcm head (read-only)\n", when);
+	kprintf("dagu-gmu: %s breadcrumb(dtcm+0x3fdc)=0x%08x fw_version(dtcm+0x3fe0)=0x%08x "
+	        "itcm[0..3]=0x%08x 0x%08x 0x%08x 0x%08x\n", when,
+	    Read32(kWinGmuWin, 0xafdc), Read32(kWinGmuWin, 0xafe0),
+	    Read32(kWinGmuWin, 0x3000), Read32(kWinGmuWin, 0x3004),
+	    Read32(kWinGmuWin, 0x3008), Read32(kWinGmuWin, 0x300c));
 }
 
 bool GmuInstallContext(const SmmuGeometry &g, uint32_t id0, uint32_t id2, unsigned bank,
