@@ -1,6 +1,7 @@
 # dagu 基础驱动计划（living document）
 
-> 版本 v0.1 · 2026-11-18 · 本文档随进度修改；每节末尾的「进度」行是权威状态。
+> 版本 v0.2 · 2026-11-18 · 本文档随进度修改；每节末尾的「进度」行是权威状态。
+> v0.2 = 三个子任务的独立复核结果并入（原始差异报告：`docs/research/crosscheck-*.md`，摘要见 §10）。
 > 证据分级：✅ 已在本机代码/FDT/日志里核对；⚠️ 来自设备记录或二手资料，未亲手核对；❓未知。
 > 详细取证见 `docs/research/`（GPU 已有完整报告）。
 
@@ -13,8 +14,12 @@
 | ③ | GPU（A650） | 无（`CONFIG_XNU_NATIVE_ADRENO` 未开） | ZAP/SQE/GMU 固件、SMMU、bank0 映射 | `A650Gmu` kit（pipa 已写）+ `FFT-infra/Adreno650`（alioth 实机到桌面） | M–L（1–3 周） | **高**：ZAP 签名、bank0 不可映射 | **3** |
 | ④ | Metal | 无 | ③ + Turnip/插件/GPU addon | `AdrenoMetal`（`os_abi` 已含 21H461） | M（天级，依赖③） | 中 | 4 |
 | ⑤ | 音频 | 无 | CS35L41/WSA881x、GENI I2C/SoundWire、ADSP | 无现成组件 | ? | 高：iOS 音频栈与 Qualcomm 拓扑不匹配 | 5 |
-| ⑥ | 视频编解码 | 无 | Venus ≠ Apple H9；走软件解/打桩 | 无 | ? | 高：不可真正驱动 | 6 |
+| ⑥ | 视频编解码 | 无 | **半虚拟化 VideoToolbox**（guest 驱动 → 内核 VT host → 自写 VPU 驱动），sheng 已实现 | sheng `AppleVideoToolboxParavirtualizationDriver` 路线 | M–L | 中高：VPU 世代不同（Venus），设备侧重写 | 6 |
 | ⑦ | NPU | 本 OS 镜像无 ANE kext ⇒ 不阻塞 | — | — | — | 无（若将来要 CoreML 加速另立课题） | 不做 |
+
+> **v0.2 新增 P0（音频/视频/Metal 的共同前置）**：dagu 还没有 addon 交付链——`board.toml` 没有
+> `[payload.runtime]`，`kernel_args` 没有 `gpu-addon=1`，`make-gpu-addon.py` 从未接线。任何用户态
+> 插件（音频 HAL、GPU Metal 插件）都要先有这条链，见 `docs/research/crosscheck-media-npu.md`。
 
 ## 1. 依赖关系
 
@@ -80,13 +85,27 @@ Metal → `AdrenoMetal`(metal2vulkan) → Turnip(freedreno) → **Darwin KMD**�
 1. **ZAP**：拿不到或重排后 TZ 拒绝 → 永远出不了 secure 模式，0 帧且无软件兜底。
 2. **bank0 映射**：ZAP/cmd-db/splash 都在 bank0；需要一次最小探针回答"非 owned DRAM 能否映射"，否则要补 bank0 excluded-ranges 支持或改 ZAP 加载方式（BO+SCM 传 PA）。
 3. speed-bin：bin0 顶频 587 MHz。
-4. `a650_sqe.fw` 是否去掉首 dword（A740 注释是唯一线索）。
+4. `a650_sqe.fw` 是否去掉首 dword（A740 注释是唯一线索）。**v0.2 定论：不去**——`a6xx_ucode_check_version()`
+   对 a650 读 `buf[0]`（`(buf[0]&0xfff) >= 0x095`），装载侧整文件建 BO 且 `CP_SQE_INSTR_BASE` 指向文件起点，
+   应加版本门限做前置拒绝。
+5. **v0.2 降级**：kernel BO 起始 VA「必须上移到 0x120000 之上」是推论，不是上游事实；只要求 ≥0x120000
+   （`docs/research/crosscheck-gpu-a650.md` §1 给了三条闭环路径）。
+6. **v0.2 新增（最危险）**：A650 的 preemption record 布局与 A740 不同（A6xx 单 `struct a6xx_preempt_record`，
+   `CP_CONTEXT_SWITCH_SMMU_INFO` 直接写 0）。**单 ring 阶段可完全绕开**，不阻塞 P0–P4。
+7. **v0.2 新增**：`derive-a740-*.py` 的参数化被低估——`GPU[]` 清单混了 7 个 A7XX-only 寄存器，改成 A6XX 会
+   在 `resolve()` 早失败；需先拆三组。A650 还缺三个 catalog 字段：`.gbif_cx`、`.gmu_cgc_mode=0x00020202`、
+   `.prim_fifo_threshold=0x00300200`。
+8. **v0.2 新增**：dagu 的 `rscc` 在 GPU 节点、不在 GMU 节点 ⇒ `NativeAdrenoGmuPlatform` 的五窗口绑定会错位，
+   板级 glue 要按 dagu 的节点重排。
 
 **进度**：`[ ] P0 [ ] P1 [ ] P2 [ ] P3 [ ] P4 [ ] P5 [ ] P6`
 
 ## 3. 显示 + 背光（优先级 1，调研完成）
 
 - **现状**：UEFI 已点亮面板，GOP 帧缓冲 `0x9C000000`、1600×2560、stride 6400 B；XNU 只用 `dagu-video-physical.patch` 把它映射成 kprintf 控制台。
+- **v0.2 解险**：`0x9C000000` 在 bank0 并不可怕——`video_console.c:2885-2889` 每个 boot 都在对这块做 `ml_io_map_unmappable`，风险已被现状证伪；剩险只在 IOMemoryDescriptor 路径。
+- **v0.2 前置（B1，会挡第一次构建）**：archives 在 prelink 之前运行，而 `tree/build/xnu-prelink/` 为空 ⇒ 一开 `CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y` 首建就报 `No reference candidate available`。必须先照 alioth 加 `configs/dagu_bootstrap_defconfig` 跑一遍（`alioth-bangbang0822.toml:74`），再正常构建。
+- **v0.2 修正**：「190 槽缺一即 panic」过强——只有 9 个 pure 槽需要 guard（`[211,213,245,246,306,307,337,338,345]`），owned 方法被脚本限为 15 个；`dagu-video-physical.patch` 与 GopFramebuffer **不冲突也不替换**（`PE_current_console` 返回物理 `v_baseAddr`，见 `pe_init.c:544-549`）。
 - **iOS 侧**：`NativeLegacyDisplay.cpp`（`IOMobileFramebufferLegacy`，**190 槽 ABI，缺一即 `unclassifiedNNN()` panic**）；`NativeGOPPresenter.cpp`（帧所有权与交接，`transfer()` CPU 拷贝 / `native_gop_gpu_offer()` GPU 拷贝）；`NativeGOPWire.h`（唯一线上 ABI，格式 `NGP_BGRX8888`/`RGBA16F_*`，尺寸全 `static_assert` 锁死）。
 - **接入的两个机制坑（✅ 已核对源码）**：
   1. **`component:GopFramebuffer` 会静默空转**：`archive_plan()` 只把「`build` 非空且 `build_stage=="kernel"`」的组件展开成 recipe（`scripts/unixnu/kernel.py:117-119`），而 GopFramebuffer 是 `build=[]` + `build_stage="embedded"`（`components.toml:224-225`）⇒ 必须改用 **`[kernel.embedded_components]`** 把组件 ID 映射到归档命令，且同一命令在 `[kernel] archives` 中**恰好出现一次**（`kernel.py:122-129`；同 ID 再写 `component:` 会硬报错）。
@@ -133,12 +152,17 @@ Metal → `AdrenoMetal`(metal2vulkan) → Turnip(freedreno) → **Darwin KMD**�
 
 ## 6. 视频编解码（优先级 6，调研进行中）
 
-- **硬解不可行**：Apple 侧靠 `AppleAVE2.kext` + `ave2` 设备树节点 + `AppleAVE2FW_H9.im4p`，dagu 是 Qualcomm **Venus**，两者硬件与私有 ABI 完全不同。
+- **v0.2 修正：硬解路线存在，sheng 已跑通**——不是逆 Apple 编码器私有 ABI，而是走 Apple 的**半虚拟化**路径：
+  `AppleVideoToolboxParavirtualizationDriver`（guest）→ 内核 VT host → 自写 VPU 驱动
+  （`UniXNU/docs/.vitepress/device-records/sheng.toml`，`area.id="video"` `status="implemented"`，
+  H.264 与 HEVC 4K 10-bit 出画，根内核 +120 KiB 文本，无编码器）。dagu 与 sheng 的差别只在 VPU 世代
+  （Venus vs iris）：**host 侧可复用，设备侧重写**。原「`AppleAVE2.kext`+`ave2`+`H9.im4p`」只适用于
+  直接驱动 Apple 硬件编码器，不是本项目的路线。
 - **软解有落点（待核）**：VideoToolbox 的解码器是用户态 CMClass 注册表，本镜像 `/System/Library/VideoDecoders/` 里只有插件形态（如 `AV1SW.metallib`），存在"注册纯软件解码器"的路线。
 - **呈现依赖**：IOSurface 在 dagu 内核已可用（日志 `IOSurfaceRoot::installMemoryRegions()`），但出帧上屏要 ③GPU/④Metal 或 ①显示。
 - **SIGTRAP 归因未定**：SpringBoard/mediaserverd 的 `brk #0`（`pc=0x1b642f2ec`）在 dyld 缓存里穷举 4 KB slide 后剩 `Network.framework` / `MediaToolbox.framework` 两解，**MediaToolbox 与媒体管线强相关**；需要用暂存的 trap 探针（`patches/xnu/dagu-trap-*.patch`）拿真正一致的记录再定。
 
-**进度**：☐ 调研 · ☐ 打桩/软解方案 · ☐ 验证不崩
+**进度**：✅ 调研（v0.2 结论已修正） · ☐ host/设备侧拆分 · ☐ 验证不崩
 
 ## 7. NPU（优先级 7，基本可划掉）
 
@@ -169,3 +193,34 @@ Metal → `AdrenoMetal`(metal2vulkan) → Turnip(freedreno) → **Darwin KMD**�
 - 参考实现：`refs/UniXNU-sm8250-common/kits/Sm8250Platform/A650Gmu*`；`UniXNU/drivers/{Adreno740,AdrenoMetal,GopFramebuffer}`；设备记录 `UniXNU/docs/.vitepress/device-records/{alioth,sirius-huajifruit,pipa}*.toml`
 - dagu 硬件：`inputs/stock.fdt`（解析 `UniXNU-dagu/scripts/parse_fdt.py`）、内核日志 `initialize_screen`
 - 调研报告：`docs/research/gpu-a650.md`（363 行）、`display.md`、`touch.md`、`media-audio-video-npu.md`（均逐条出处）
+
+## 10. v0.2 交叉核对修正汇总（2026-11-18）
+
+三个独立子任务各自核对后再并回本文档；原始报告在 `docs/research/`：
+
+| 报告 | 覆盖 | 最重要的结论 |
+|---|---|---|
+| `crosscheck-display-touch.md` | 显示 + 触控 | B1 前置（bootstrap defconfig）；bank0 已解险；190 槽里只有 9 个 pure 槽必须 guard；`build-sheng-hid-input.py` 可直接复用（按 OS profile 的 IOHIDFamily 哈希判定，与 sheng 候选无关） |
+| `crosscheck-gpu-a650.md` | A650 内核后端 | 主路线成立；`a650_sqe.fw` 不去首 dword；A650 preemption 布局与 A740 不同（单 ring 可绕开）；A650 不是 legacy GMU（需 RSCC + icache）；Turnip 侧不是风险点（a650=gen3 一等公民） |
+| `crosscheck-media-npu.md` | 音频/视频/NPU | 视频改走**半虚拟化 VT**（sheng 已实现）；音频 HAL 插件挂载与 24 MHz→19.2 MHz、Thunderbolt 传输类型等细节；**addon 交付链是共同 P0**；NPU 可划掉（换 26/27 profile 时需重查） |
+
+### 10.1 优先级（v0.2 修订）
+
+```
+P0  addon 交付链（[payload.runtime] / gpu-addon=1 / make-gpu-addon.py 接线）
+P1  ①显示+背光（含 B1 bootstrap defconfig 前置）
+P2  ②触控（IOHIDDevice + QUPv3 SPI）
+P3  ③A650 GPU 内核后端（P0–P4 单 ring，先绕开 preemption）
+P4  ④Metal（Turnip ios target + 插件 + addon）
+P5  ⑤音频 / ⑥视频（半虚拟化 VT，设备侧重写 VPU）
+—   ⑦NPU 不做
+```
+
+### 10.2 仍在台账上的未知
+
+1. 面板是否仍由 DPU 自动刷新（决定要不要碰 MDP/DSI）——看 kprintf 文字是否真的在屏上滚动。
+2. DarwinBoot provider 的映射覆盖面与长度。
+3. 触摸控制器型号（Himax?）与其固件是否存在。
+4. A650 kernel BO 的起始 VA（只剩闭环验证，不是阻塞项）。
+5. GPU 固件三个文件的体积与 sha256（等用户从 Android vendor 侧取）。
+6. SpringBoard/mediaserverd 的 SIGTRAP 归因（两个暂存探针都不可用：一个在关中断路径打印、一个 copyin 分配；要重做需换成不分配的记录方式）。
