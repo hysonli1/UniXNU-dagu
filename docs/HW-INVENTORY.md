@@ -72,6 +72,76 @@
 
 # 原始节点清单（`scripts/fdt_inventory.py` 输出）
 
+## 8. 设备侧实测（2026-11-18，Android 侧 `su` 直读）
+
+平板 Android（HyperOS 2.0.10.0.ULZCNXM / Android 14）仍可启动，以下是在**运行中的系统**里读到的，
+补上了 §7 的大部分未知项。
+
+### 8.1 GPU 固件（真机版，已拉取）
+
+| 文件 | 大小 | sha256 | 与公开版比较 |
+|---|---|---|---|
+| `a650_gmu.bin` | 41548 B | `df79fa84…8175b01c` | **与 Debian 版完全相同** ⇒ GMU 固件通用 |
+| `a650_sqe.fw` | **31632 B** | `b4c27420…f4460487` | Debian 版 31964 B（另一版本）；**与预案 alioth 记录一致** |
+| `a650_zap.mdt` | 6860 B | `cd18c396…5c5a3650` | ELF 头（`7f 45 4c 46`），PIL 分段装载用 |
+| `a650_zap.b00` | 148 B | `ec9b9d5a…c95e0947` | 同上（ELF 片段） |
+| `a650_zap.b01` | 6712 B | `89462c91…603a4c2d` | 同上 |
+| `a650_zap.b02` | 1676 B | `a415e545…d5873113` | 同上 |
+| `a650_zap.elf` | **13964 B** | `8c914261…4afa4112` | 合并后的本机签名镜像；与 Debian `.mbn` **同尺寸不同哈希** |
+
+结论：SQE/ZAP 用真机版（设备签名），GMU 用哪个都一样。落点 `hw-dump/fw/`（本机），
+`UniXNU/.cache/firmware/gpu/device/`（构建用）。
+
+### 8.2 GPU 运行参数
+
+| 项 | 值 | 来源 |
+|---|---|---|
+| `gpu_model` | **`Adreno650v3`** | `/sys/class/kgsl/kgsl-3d0/gpu_model` |
+| 可用频率 | **670 / 587 / 525 / 490 / 441.6 / 400 / 305 MHz**（顶档 670 可用） | `devfreq/available_frequencies` |
+| 当前/上限 | `cur_freq 305 MHz`、`max_freq 670 MHz`，governor `msm-adreno-tz` | 同上 |
+| `gpu_speed_bin` | 空（sysfs 未暴露） | 需另查 dmesg 或 `/proc/device-tree` 的 `qcom,highest-bank-bit` 等 |
+| iomem | `03d00000-03d3ffff : kgsl-3d0`、`03da0000-03daffff : base`（SMMU） | `/proc/iomem` |
+
+- 注意：Android 实测能跑 **670 MHz**，说明 §2 里"bin0 顶频 587"只是 FDT 的 pwrlevels-0 表，
+  本机实际 speed-bin 不是 0。移植时应按 devfreq 的实际表（670 顶档）配 OPP。
+
+### 8.3 显示 / 背光
+
+| 项 | 值 |
+|---|---|
+| `/sys/class/backlight` | **`KTZ8866A`、`KTZ8866B`、`panel0-backlight`** |
+| `max_brightness` | 三者都是 **2047**（当前 8） |
+| i2c 绑定 | `5-0011` = `ktz8866b`、`6-0011` = `ktz8866a`（对应 FDT 的 `i2c@a84000`/`a8c000`） |
+| DSI 控制器 | `mdss_dsi_ctrl0@ae94000`、`ctrl1@ae96000`、`phy0@ae94400`、`phy1@ae96400`、`pll@ae94900`/`ae96900` |
+
+### 8.4 触控
+
+| 项 | 值 |
+|---|---|
+| 设备 | `spi0.0`，`modalias = spi:hxcommon` ⇒ **Himax（hxcommon 协议）** |
+| 坐标 | `himax,display-coords = <0 1600 0 2560>`、`himax,panel-coords` 同 |
+| GPIO | `himax,irq-gpio = <101 39 8200>`、`himax,rst-gpio = <101 100 0>`（待用 DTS 原文确认字段含义） |
+| 游戏参数 | `himax,touch-game-param-config1..3` 各 5 个 cell |
+
+### 8.5 运行中的设备树
+
+`/sys/firmware/fdt` 拉下来 **939166 B，与 `inputs/stock.fdt` 字节数完全一致** ⇒ §1–6 的 FDT 清单
+就是真机 DT，无需另找 DTS。
+
+### 8.6 小米开源内核仓（`dagu-s-oss`）有什么
+
+已稀疏 clone（`/tmp/dagu-oss`，17 MB）。`arch/arm64/boot/dts` 下**没有 dagu DTS**（只有通用
+`kona-mtp.dtsi`）；dagu 专属内容是 `arch/arm64/configs/vendor/dagu_user_defconfig`（vendor 内核配置）
+和 840 个 `*_dagu` 路径，主要是电源/USB：`bq27z561_fg_dagu.c`、`dual_fuel_gauge_class_dagu.c`、
+`qpnp-smb5-dagu.c`、`smb5-lib-dagu.c`、`step-chg-jeita-dagu.c`、`bq2597x_charger_dagu.c`、
+`cp_qc30_dagu.c`、`pd_policy_manager_dagu.c`、`drivers/usb_dagu/`。
+
+→ DTS 真来源是 `dtbo.img` 或运行 DT（已确认一致），不在这份开源仓里。
+
+### 8.7 仍然缺的一条
+
+dmesg 环已滚过（21905 行，无 kgsl/zap/gmu/smmu 早期行）。要 ZAP 是否被 TZ 接受、GMU 固件版本、
+SMMU 实际 stream 用法，需要**重启一次 Android 后立刻抓** `dmesg`。
 # dagu 硬件清单（来源 `inputs/stock.fdt`，4559 个节点）
 
 - `/`

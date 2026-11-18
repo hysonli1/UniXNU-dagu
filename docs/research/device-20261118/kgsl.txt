@@ -1,0 +1,16 @@
+--- gpu_model
+Adreno650v3
+--- gpu_speed_bin
+--- gpu_busy_percentage
+2 %
+--- devfreq/cur_freq
+305000000
+--- devfreq/available_frequencies
+670000000 587000000 525000000 490000000 441600000 400000000 305000000
+--- devfreq/governor
+msm-adreno-tz
+--- devfreq/min_freq
+305000000
+--- devfreq/max_freq
+670000000
+--- power_levels

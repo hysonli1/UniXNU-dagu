@@ -9,3 +9,10 @@
 gpu/a650_gmu.bin | firmware-qcom-soc_20261019-1_all.deb (Debian) | df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c | Adreno740 GMU
 gpu/a650_sqe.fw  | firmware-qcom-soc_20261019-1_all.deb (Debian) | c863ceac3a823af215205d7803776bfdc68098c2c2a5d2fd05b4aa77cd336b4b | Adreno740 CP/SQE
 gpu/a650_zap.mbn | firmware-qcom-soc_20261019-1_all.deb (Debian) | 0624d84e0ecc5e08dce55e33c4e0e34a4c1221bb8b9b2716c699a2cb79fe99de | ZAP (format reference)
+
+# Same files pulled from the tablet's running Android (/vendor/firmware, su), which is the
+# authoritative copy: the GMU image is byte-identical to the public one, the SQE is 31632 B
+# (the public 31964 B is another build), and the ZAP is the device-signed 13964 B .elf.
+gpu/device/a650_gmu.bin  | tablet /vendor/firmware (HyperOS 2.0.10.0) | df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c | Adreno740 GMU
+gpu/device/a650_sqe.fw   | tablet /vendor/firmware (HyperOS 2.0.10.0) | b4c27420fd6a5c6b511b254cc0fad8cdd40eea38ceb3418f895a1084f4460487 | Adreno740 CP/SQE
+gpu/device/a650_zap.elf  | tablet /vendor/firmware (HyperOS 2.0.10.0) | 8c914261b415a183cb0a22bb3892d1b2100aec101515a4e114b16a294afa4112 | ZAP (device signed)
