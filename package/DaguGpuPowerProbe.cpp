@@ -403,8 +403,78 @@ void P2Evidence(unsigned mode)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Down path: collapse GX and CX again                                       */
+/* Down path: undo the bring-up in reverse order                             */
 /* ------------------------------------------------------------------------- */
+
+/* The bring-up (A650GmuPower.c) ends up with: GPLL0 GPU votes held, gmu_clk_src root
+ * enabled, five branches on (gpu_cc_ahb / gpu_cc_cx_gmu / gpu_cc_cxo / gcc_ddrss_gpu_axi /
+ * gcc_gpu_memnoc_gfx), the two vote branches (gpu_cc_ahb is also a vote) and the CX GDSC
+ * powered.  Collapsing the GDSC alone leaves every one of those behind (measured: after a
+ * `down` the vote, gmu_clk_src, memnoc and axi still read as enabled), so the unwind below
+ * goes back through the same list in the opposite order, one announced step at a time.
+ *
+ * Two ordering details are not obvious and are why this is not simply "reverse the calls":
+ *
+ *  - gmu_clk_src must be rooted off BEFORE gpu_cc_cx_gmu_clk is branched off: the branch's
+ *    parent has to stop before the child, which is the order clk_rcg2/clk_branch use.
+ *  - gcc_gpu_cfg_ahb_clk is disabled LAST, after the GDSC collapse.  It is the branch that
+ *    gates the GPU CC config path (mode 2 enables it before mode 3 touches GPUCC at all),
+ *    so every GPUCC write above - including both GDSC writes - has to happen while it is
+ *    still on. */
+enum { kDownSteps = 11, kMaxCycles = 8 };
+
+/* A clk-branch CBCR: ENABLE is bit0, CLK_OFF is bit31.  Disabling clears ENABLE; CLK_OFF
+ * may read set on an enabled branch that is merely idle (hardware clock gating), so only
+ * the enable bit decides whether the branch is really off. */
+void BranchOff(unsigned win, uint32_t offset, const char *name)
+{
+	const uint32_t before = RawLoad(win, offset);
+	if (!(before & A650_CBCR_ENABLE)) {
+		kprintf("dagu-gpu-power: down %s already off (cbcr=0x%08x)\n", name, before);
+		return;
+	}
+	IoWrite32(nullptr, win, offset, before & ~A650_CBCR_ENABLE);
+	const uint32_t after = RawLoad(win, offset);
+	kprintf("dagu-gpu-power: down %s enable=%u clk_off=%u\n", name, Bit(after, 0),
+	    Bit(after, 31));
+}
+
+/* gmu_clk_src is a clk-rcg2: ROOT_EN is bit1 of the command register and CMD_UPDATE
+ * (bit0) publishes the change.  Clearing ROOT_EN is what clk_rcg2's disable path does;
+ * the bring-up's A650GpuRcgSet re-sets it, so a later cycle can power up again. */
+void RootOff(uint32_t offset, const char *name)
+{
+	const uint32_t before = RawLoad(A650GpuWinGpucc, offset);
+	if (!(before & A650_RCG_ROOT_EN)) {
+		kprintf("dagu-gpu-power: down %s root_en already 0 (cmd=0x%08x)\n", name, before);
+		return;
+	}
+	const uint32_t want = (before & ~A650_RCG_ROOT_EN) | A650_RCG_CMD_UPDATE;
+	IoWrite32(nullptr, A650GpuWinGpucc, offset, want);
+	const uint32_t after = RawLoad(A650GpuWinGpucc, offset);
+	kprintf("dagu-gpu-power: down %s root_en=%u root_off=%u (cmd=0x%08x)\n", name,
+	    Bit(after, 1), Bit(after, 31), after);
+}
+
+/* The GPLL0 GPU vote is a pair of vote bits in the GCC vote register: clearing a bit drops
+ * this client's vote.  Bits outside A650_GPLL0_VOTES belong to other clients and stay. */
+void VoteOff(uint32_t offset, const char *name)
+{
+	const uint32_t before = RawLoad(A650GpuWinGccVote, offset);
+	const uint32_t mine = before & A650_GPLL0_VOTES;
+	if (!mine) {
+		kprintf("dagu-gpu-power: down %s no vote held (vote=0x%08x)\n", name, before);
+		return;
+	}
+	IoWrite32(nullptr, A650GpuWinGccVote, offset, before & ~A650_GPLL0_VOTES);
+	const uint32_t after = RawLoad(A650GpuWinGccVote, offset);
+	kprintf("dagu-gpu-power: down %s vote=0x%08x cleared=0x%08x\n", name, after, mine);
+}
+
+void StepBanner(unsigned step, const char *what)
+{
+	kprintf("dagu-gpu-power: down step %u/%u %s\n", step, kDownSteps, what);
+}
 
 void CollapseGdsc(const char *name, uint32_t gdscr)
 {
@@ -431,13 +501,71 @@ void CollapseGdsc(const char *name, uint32_t gdscr)
 	    name, after, Bit(after, 31), polls);
 }
 
-void PowerDown(void)
+/* Key registers one cycle must reproduce.  Read while the GPU CC is still reachable: the
+ * unwind's last step closes that path, so PowerDown() snapshots before it and returns the
+ * snapshot rather than letting the caller read after the fact. */
+struct CycleKeys {
+	uint32_t cx_gdscr, gmu_cmd, gmu_cfg, cc_gmu, pll_vote, cm3_sysreset;
+};
+
+CycleKeys ReadKeys(void)
 {
-	kprintf("dagu-gpu-power: down: collapsing GX then CX (GDSC SW_COLLAPSE)\n");
-	/* GX first, as Linux powers the GPU down.  A GX that is already off is not
-	 * written: the GMU owns that GDSC, and there is nothing to collapse. */
+	CycleKeys k = {};
+	k.cx_gdscr = RawLoad(A650GpuWinGpucc, A650_CC_CX_GDSCR);
+	k.gmu_cmd = RawLoad(A650GpuWinGpucc, A650_CC_GMU_RCGR);
+	k.gmu_cfg = RawLoad(A650GpuWinGpucc, A650_CC_GMU_RCGR + 4);
+	k.cc_gmu = RawLoad(A650GpuWinGpucc, A650_CC_CX_GMU_CLK);
+	k.pll_vote = RawLoad(A650GpuWinGccVote, A650_GCC_PLL_VOTE);
+	if (g_win[A650GpuWinGmu].present) {
+		k.cm3_sysreset = RawLoad(A650GpuWinGmu, kGmuCm3Sysreset);
+	}
+	return k;
+}
+
+void PrintKeys(const char *phase, unsigned cycle, unsigned total, const CycleKeys &k)
+{
+	kprintf("dagu-gpu-power: cycle %u/%u %s cx_gdscr=0x%08x pwr_on=%u gmu_clk_src=0x%08x "
+	        "cfg=0x%08x cc_gmu=0x%08x pll_vote=0x%08x cm3_sysreset=%u\n",
+	    cycle, total, phase, k.cx_gdscr, Bit(k.cx_gdscr, 31), k.gmu_cmd, k.gmu_cfg,
+	    k.cc_gmu, k.pll_vote, k.cm3_sysreset & 1u);
+}
+
+/* Returns the key values observed after the unwind (before the final gcc_gpu_cfg_ahb
+ * step, see the ordering note above). */
+CycleKeys PowerDown(void)
+{
+	kprintf("dagu-gpu-power: down: unwinding the bring-up in reverse order\n"
+	        "dagu-gpu-power: order: gpll0_vote -> gmu_clk_src root -> cx_gmu -> "
+	        "memnoc -> axi -> cxo -> ahb -> smmu_vote -> gx_gdsc -> cx_gdsc -> "
+	        "gcc_gpu_cfg_ahb (last)\n");
+
+	StepBanner(1, "GPLL0 GPU votes (GCC vote page)");
+	VoteOff(A650_GCC_PLL_VOTE, "gpll0_gpu_vote");
+	StepBanner(2, "gmu_clk_src root_en=0 (clk-rcg2)");
+	RootOff(A650_CC_GMU_RCGR, "gmu_clk_src");
+	StepBanner(3, "gpu_cc_cx_gmu_clk branch");
+	BranchOff(A650GpuWinGpucc, A650_CC_CX_GMU_CLK, "gpu_cc_cx_gmu_clk");
+	StepBanner(4, "gcc_gpu_memnoc_gfx_clk branch");
+	BranchOff(A650GpuWinGccGpu, A650_GCC_GPU_MEMNOC_GFX, "gcc_gpu_memnoc_gfx");
+	StepBanner(5, "gcc_ddrss_gpu_axi_clk branch");
+	BranchOff(A650GpuWinGccGpu, A650_GCC_DDRSS_GPU_AXI, "gcc_ddrss_gpu_axi");
+	StepBanner(6, "gpu_cc_cxo_clk branch");
+	BranchOff(A650GpuWinGpucc, A650_CC_CXO_CLK, "gpu_cc_cxo_clk");
+	StepBanner(7, "gpu_cc_ahb_clk branch");
+	BranchOff(A650GpuWinGpucc, A650_CC_AHB_CLK, "gpu_cc_ahb_clk");
+	StepBanner(8, "gpu_cc_hlos1_vote_gpu_smmu_clk branch");
+	BranchOff(A650GpuWinGpucc, A650_CC_SMMU_VOTE_CLK, "gpu_cc_smmu_vote_clk");
+	StepBanner(9, "gx_gdsc collapse (GMU-owned; skipped when already off)");
 	CollapseGdsc("gx_gdsc", A650_CC_GX_GDSCR);
+	StepBanner(10, "cx_gdsc collapse");
 	CollapseGdsc("cx_gdsc", A650_CC_CX_GDSCR);
+
+	/* Snapshot before the path closes, so the caller can print the post-down values. */
+	const CycleKeys keys = ReadKeys();
+
+	StepBanner(11, "gcc_gpu_cfg_ahb_clk (last: closes the GPU CC config path)");
+	BranchOff(A650GpuWinGccGpu, A650_GCC_GPU_CFG_AHB, "gcc_gpu_cfg_ahb");
+	return keys;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -457,6 +585,61 @@ bool MatchDown(const char *p)
 		}
 	}
 	return p[4] == '\0' || p[4] == ' ' || p[4] == ',';
+}
+
+/* "6,down,cycles=3": return the next comma-separated token, lowercased and trimmed.
+ * The cursor starts right after the mode digits; false means the list ended. */
+bool NextToken(const char **cursor, char *out, unsigned bytes)
+{
+	const char *p = *cursor;
+	while (*p == ' ' || *p == '\t') {
+		++p;
+	}
+	if (*p != ',') {
+		*cursor = p;
+		return false;
+	}
+	++p;
+	while (*p == ' ' || *p == '\t') {
+		++p;
+	}
+	unsigned n = 0;
+	while (*p && *p != ',' && *p != ' ' && *p != '\t' && n + 1u < bytes) {
+		char c = *p++;
+		if (c >= 'A' && c <= 'Z') {
+			c = (char)(c - 'A' + 'a');
+		}
+		out[n++] = c;
+	}
+	out[n] = '\0';
+	*cursor = p;
+	return n != 0u;
+}
+
+bool StartsWith(const char *s, const char *prefix)
+{
+	while (*prefix) {
+		if (*s++ != *prefix++) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* "cycles=N" -> N, 0 when the token is not that shape.  The caller caps the result. */
+unsigned ParseCycleCount(const char *token)
+{
+	if (!StartsWith(token, "cycles=")) {
+		return 0;
+	}
+	const char *p = token + 7;
+	unsigned value = 0;
+	unsigned digits = 0;
+	while (*p >= '0' && *p <= '9' && digits < 2u) {
+		value = value * 10u + (unsigned)(*p++ - '0');
+		++digits;
+	}
+	return (*p == '\0') ? value : 0u;
 }
 
 const char *StageName(A650GpuStageState state)
@@ -482,6 +665,7 @@ extern "C" void dagu_gpu_power_probe_run(void)
 	char arg[64];
 	unsigned mode = 0;
 	bool down = false;
+	unsigned cycles = 1;
 
 	for (unsigned i = 0; i < sizeof(arg); ++i) {
 		arg[i] = '\0';
@@ -497,15 +681,16 @@ extern "C" void dagu_gpu_power_probe_run(void)
 			++p;
 			++digits;
 		}
-		while (*p == ' ' || *p == '\t') {
-			++p;
-		}
-		if (*p == ',') {
-			++p;
-			while (*p == ' ' || *p == '\t') {
-				++p;
+		char token[32];
+		while (NextToken(&p, token, sizeof(token))) {
+			if (MatchDown(token)) {
+				down = true;
+			} else if (const unsigned n = ParseCycleCount(token)) {
+				cycles = n;
+			} else {
+				kprintf("dagu-gpu-power: ignored argument '%s' (known: down, "
+				        "cycles=N)\n", token);
 			}
-			down = MatchDown(p);
 		}
 	}
 
@@ -517,11 +702,30 @@ extern "C" void dagu_gpu_power_probe_run(void)
 		    mode);
 		return;
 	}
+	if (cycles < 1u) {
+		cycles = 1u;
+	}
+	if (cycles > kMaxCycles) {
+		kprintf("dagu-gpu-power: cycles=%u capped to %u\n", cycles, kMaxCycles);
+		cycles = kMaxCycles;
+	}
+	if (cycles > 1u && !down) {
+		/* Every cycle after the first starts from a powered-down GPU, so a repeat
+		 * without the unwind would only exercise a GPU that is already on. */
+		down = true;
+		kprintf("dagu-gpu-power: cycles=%u implies down (each cycle powers off at the "
+		        "end)\n", cycles);
+	}
 
-	kprintf("dagu-gpu-power: probe start mode=%u down=%u (WRITE ENABLED)\n", mode,
-	    down ? 1u : 0u);
+	kprintf("dagu-gpu-power: probe start mode=%u down=%u cycles=%u (WRITE ENABLED)\n",
+	    mode, down ? 1u : 0u, cycles);
 	kprintf("dagu-gpu-power: sequence: m2 gcc_gpu_cfg_ahb; m3 gpu_cx_gdsc + "
 	        "gpu_cc_ahb/smmu_vote; m6 GPLL0 votes + gmu_clk_src 200MHz + cx_gmu\n");
+	if (down) {
+		kprintf("dagu-gpu-power: down order: gpll0_vote -> gmu_clk_src root -> cx_gmu -> "
+		        "memnoc -> axi -> cxo -> ahb -> smmu_vote -> gx_gdsc -> cx_gdsc -> "
+		        "gcc_gpu_cfg_ahb\n");
+	}
 
 	unsigned have = 0;
 	for (unsigned i = 0; i < A650GpuWindows; ++i) {
@@ -547,60 +751,87 @@ extern "C" void dagu_gpu_power_probe_run(void)
 	g_io.barrier = IoBarrier;
 	g_io.delay_us = IoDelay;
 
-	A650GpuResult result = {};
-	A650GpuBringup(&g_io, mode, have, &result);
-
-	bool clocks_ok = false;
-	A650GmuClocksResult clocks = {};
-	if (mode >= 6u) {
-		kprintf("dagu-gpu-power: mode 6: GMU clock bring-up (GPLL0 votes, "
-		        "gmu_clk_src 200MHz, cx_gmu)\n");
-		const int rc = A650GmuClocksEnable(&g_io, &result, &clocks);
-		clocks_ok = (rc == 0);
-		kprintf("dagu-gpu-power: clocks rc=%d step=%u failed=%u rcg_polls=%u "
-		        "branch_polls=%u\n", rc, clocks.step, clocks.failed,
-		    clocks.rcg_polls, clocks.branch_polls);
-		kprintf("dagu-gpu-power: clocks readback vote=0x%08x gmu_cmd=0x%08x "
-		        "gmu_cfg=0x%08x cx_gmu=0x%08x ahb=0x%08x cxo=0x%08x axi=0x%08x "
-		        "memnoc=0x%08x pll1=0x%08x\n",
-		    clocks.vote, clocks.gmu_cmd, clocks.gmu_cfg, clocks.cx_gmu,
-		    clocks.ahb, clocks.cxo, clocks.axi, clocks.memnoc, clocks.pll1_mode);
-	} else {
-		kprintf("dagu-gpu-power: GMU clocks not requested (mode %u < 6)\n", mode);
-	}
-
-	kprintf("dagu-gpu-power: summary mode=%u gcc=%s cc=%s smmu=%s gpu=%s "
-	        "enabled_ahb=%u powered_cx=%u powered_clocks=%u io_error=%u clocks_ok=%u\n",
-	    mode, StageName(result.gcc), StageName(result.cc), StageName(result.smmu),
-	    StageName(result.gpu), result.enabled_ahb, result.powered_cx,
-	    result.powered_clocks, result.io_error, clocks_ok ? 1u : 0u);
-	kprintf("dagu-gpu-power: values cfg_ahb=0x%08x cfg_ahb_after=0x%08x "
-	        "cx_gdscr=0x%08x gx_gdscr=0x%08x cc_ahb=0x%08x cc_smmu=0x%08x "
-	        "cc_gmu=0x%08x pll_vote=0x%08x\n",
-	    result.cfg_ahb, result.cfg_ahb_after, result.cx_gdscr, result.gx_gdscr,
-	    result.cc_ahb, result.cc_smmu, result.cc_gmu, result.pll_vote);
-	kprintf("dagu-gpu-power: values smmu scr0=0x%08x id0=0x%08x gfsr=0x%08x "
-	        "smr_valid=%u rbbm_status=0x%08x\n",
-	    result.scr0, result.id0, result.gfsr, result.smr_valid, result.rbbm_status);
-
-	/* The evidence needs CX powered; if the GDSC never came up, the GMU read
-	 * would be a guaranteed bus stall with nothing to learn from it. */
-	if (mode >= 3u) {
-		if (A650GpuGdscIsOn(result.cx_gdscr)) {
-			P2Evidence(mode);
-		} else {
-			kprintf("dagu-gpu-power: P2 evidence SKIPPED: gpu_cx_gdsc pwr_on=0\n");
+	CycleKeys first = {};
+	for (unsigned cycle = 1; cycle <= cycles; ++cycle) {
+		if (cycles > 1u) {
+			kprintf("dagu-gpu-power: cycle %u/%u begin\n", cycle, cycles);
 		}
-	} else {
-		kprintf("dagu-gpu-power: P2 evidence skipped (mode 2)\n");
-	}
 
-	if (down) {
-		PowerDown();
+		A650GpuResult result = {};
+		A650GpuBringup(&g_io, mode, have, &result);
+
+		bool clocks_ok = false;
+		A650GmuClocksResult clocks = {};
+		if (mode >= 6u) {
+			kprintf("dagu-gpu-power: mode 6: GMU clock bring-up (GPLL0 votes, "
+			        "gmu_clk_src 200MHz, cx_gmu)\n");
+			const int rc = A650GmuClocksEnable(&g_io, &result, &clocks);
+			clocks_ok = (rc == 0);
+			kprintf("dagu-gpu-power: clocks rc=%d step=%u failed=%u rcg_polls=%u "
+			        "branch_polls=%u\n", rc, clocks.step, clocks.failed,
+			    clocks.rcg_polls, clocks.branch_polls);
+			kprintf("dagu-gpu-power: clocks readback vote=0x%08x gmu_cmd=0x%08x "
+			        "gmu_cfg=0x%08x cx_gmu=0x%08x ahb=0x%08x cxo=0x%08x axi=0x%08x "
+			        "memnoc=0x%08x pll1=0x%08x\n",
+			    clocks.vote, clocks.gmu_cmd, clocks.gmu_cfg, clocks.cx_gmu,
+			    clocks.ahb, clocks.cxo, clocks.axi, clocks.memnoc, clocks.pll1_mode);
+		} else {
+			kprintf("dagu-gpu-power: GMU clocks not requested (mode %u < 6)\n", mode);
+		}
+
+		kprintf("dagu-gpu-power: summary mode=%u gcc=%s cc=%s smmu=%s gpu=%s "
+		        "enabled_ahb=%u powered_cx=%u powered_clocks=%u io_error=%u clocks_ok=%u\n",
+		    mode, StageName(result.gcc), StageName(result.cc), StageName(result.smmu),
+		    StageName(result.gpu), result.enabled_ahb, result.powered_cx,
+		    result.powered_clocks, result.io_error, clocks_ok ? 1u : 0u);
+		kprintf("dagu-gpu-power: values cfg_ahb=0x%08x cfg_ahb_after=0x%08x "
+		        "cx_gdscr=0x%08x gx_gdscr=0x%08x cc_ahb=0x%08x cc_smmu=0x%08x "
+		        "cc_gmu=0x%08x pll_vote=0x%08x\n",
+		    result.cfg_ahb, result.cfg_ahb_after, result.cx_gdscr, result.gx_gdscr,
+		    result.cc_ahb, result.cc_smmu, result.cc_gmu, result.pll_vote);
+		kprintf("dagu-gpu-power: values smmu scr0=0x%08x id0=0x%08x gfsr=0x%08x "
+		        "smr_valid=%u rbbm_status=0x%08x\n",
+		    result.scr0, result.id0, result.gfsr, result.smr_valid, result.rbbm_status);
+
+		/* The evidence needs CX powered; if the GDSC never came up, the GMU read
+		 * would be a guaranteed bus stall with nothing to learn from it. */
+		if (mode >= 3u) {
+			if (A650GpuGdscIsOn(result.cx_gdscr)) {
+				P2Evidence(mode);
+			} else {
+				kprintf("dagu-gpu-power: P2 evidence SKIPPED: gpu_cx_gdsc "
+				        "pwr_on=0\n");
+			}
+		} else {
+			kprintf("dagu-gpu-power: P2 evidence skipped (mode 2)\n");
+		}
+
+		const CycleKeys up = ReadKeys();
+		PrintKeys("up", cycle, cycles, up);
+		if (cycle == 1u) {
+			first = up;
+		} else {
+			/* A sticky vote counter, RCG election or GDSC handshake would show up
+			 * here as a value that differs from the first cycle. */
+			const bool same = up.cx_gdscr == first.cx_gdscr &&
+			    up.gmu_cmd == first.gmu_cmd && up.gmu_cfg == first.gmu_cfg &&
+			    up.cc_gmu == first.cc_gmu && up.pll_vote == first.pll_vote &&
+			    up.cm3_sysreset == first.cm3_sysreset;
+			kprintf("dagu-gpu-power: cycle %u/%u up vs cycle 1: sticky=%s\n",
+			    cycle, cycles, same ? "no" : "YES");
+		}
+
+		if (down) {
+			const CycleKeys off = PowerDown();
+			PrintKeys("down", cycle, cycles, off);
+			kprintf("dagu-gpu-power: cycle %u/%u off cx_pwr_on=%u\n", cycle, cycles,
+			    Bit(off.cx_gdscr, 31));
+		}
 	}
 
 	for (unsigned i = 0; i < A650GpuWindows; ++i) {
 		UnmapWindow(i);
 	}
-	kprintf("dagu-gpu-power: done (mode %u%s)\n", mode, down ? ", down" : "");
+	kprintf("dagu-gpu-power: done (mode %u%s cycles=%u)\n", mode,
+	    down ? ", down" : "", cycles);
 }

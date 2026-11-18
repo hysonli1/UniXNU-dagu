@@ -1,0 +1,832 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+/*
+ * DaguGpuSmmuProbe.cpp - GPU P2a: kgsl-SMMU context bank + a GMU-visible buffer.
+ *
+ * P0 answered "which windows read".  P1a (package/DaguGpuPowerProbe.cpp) powered CX and
+ * brought up the GMU clocks.  This probe is the next step toward P2b (GMU firmware):
+ *
+ *   level 1  read-only inventory of the kgsl-smmu: ID0/ID1/ID2, SCR0, GFSR, and every
+ *            context bank's CBAR/CBA2R/SCTLR/ACTLR/TCR/TCR2/TTBR0/TTBR1/MAIR0/MAIR1/FSR,
+ *            plus the SMR/S2CR stream table (which SID routes to which bank).
+ *
+ *   level 2  everything above, then the first WRITES of the GPU bring-up:
+ *            allocate a physically contiguous page-table pool and a 4-page buffer, build
+ *            an AArch64 stage-1 4 KiB table set for it with the ArmSmmu4K kit, install it
+ *            in a free context bank, enable the bank, and audit the installed tables by
+ *            walking them from the TTBR0 the hardware actually reports.
+ *
+ * The SMMU register formats, the context encoding and the table builder are NOT
+ * re-derived here: they are UniXNU/kits/ArmSmmu4K (MIT), compiled from the official
+ * checkout without modification, exactly as sheng's board does.  This file only supplies
+ *      - the MMIO callback set (ArmSmmu4KIo) over a mapped kgsl-smmu window,
+ *      - the physical-memory provider (IOMallocContiguous + a physical->CPU translation
+ *        for the descriptor reads the audit performs),
+ *      - the boot-argument gating, the bank selection policy and the printing.
+ *
+ * Prerequisites, checked in code and not assumed:
+ *      - `dagu-gpu-power=6` must have run in this boot.  The check is gpu_cx_gdsc
+ *        (GPUCC+0x106c) bit31 and the gpu_cc_ahb / gpu_cc_cx_gmu clocks; without them a
+ *        GMU/SMMU access stalls the AHB bus (mode 3 does exactly that on this board).
+ *      - The stream table is NOT touched.  The vendor layout is mask-matching
+ *        (gmu_kernel = <5 0x400>, i.e. SIDs 5 and 0x405 in ONE SMR), which the kit's
+ *        exact-match ArmSmmu4KAttachStreams cannot express without burning a second slot.
+ *        Level 1 prints the live table so P2b can decide; see plans/gpu-p2a-smmu.md.
+ *
+ * Honest limit of the self-check: nothing on this board can perform a *hardware* access
+ * through the new context yet - the GMU's CM3 is held in reset (CM3_SYSRESET reads 1) and
+ * GX is collapsed, so there is no master to translate.  What level 2 can prove is that the
+ * bank is enabled with exactly the encoded image, that no fault was logged, and that the
+ * tables the hardware points at decode IOVA -> our physical page (ArmSmmu4KAudit walks the
+ * real descriptors from the observed TTBR0).  The first real translation happens in P2b.
+ *
+ * Safety: off by default, failures print and return, no panic, no reset.  Every write is
+ * preceded by the old value and followed by a readback; the kit itself refuses an enabled
+ * bank, verifies the encoded image before setting SCTLR.M, and disables the bank again on
+ * any failure.  Tables stay allocated once a bank has been enabled (the kit sets
+ * must_retain_tables): freeing memory a live STBR walks would be worse than leaking two
+ * 16 KiB buffers for the life of the boot.
+ *
+ * Called from NativeUfs.cpp (patches/shengufs-dagu.patch) after boot_log_tick(0), through
+ * a weak import, exactly like the P0 and P1a probes.
+ */
+
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOTypes.h>
+#include <mach/vm_types.h>
+#include <pexpert/pexpert.h>
+#include <stdint.h>
+
+#include "ArmSmmu4KAudit.h"
+
+/* The three kernel symbols this probe needs beyond IOKit.  Declared by hand for the same
+ * reason package/DaguGpuProbe.cpp does it: including IOLib.h/caches_internal.h pulls
+ * libkern's C++ declarations in with internal linkage and the compile then disagrees with
+ * misc_protos.h.  flush_dcache64 is the arm64 implementation in osfmk/arm64/caches_asm.s
+ * that IOLib itself calls. */
+extern "C" void *IOMallocContiguous(vm_size_t size, vm_size_t alignment,
+    IOPhysicalAddress *physical_address);
+extern "C" void IOFreeContiguous(void *address, vm_size_t size);
+extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+
+namespace {
+
+/* ------------------------------------------------------------------------- */
+/* Boot arguments and constants                                              */
+/* ------------------------------------------------------------------------- */
+
+enum {
+	kMaxLevel = 2,
+	kPollBudget = 100000,
+	kMaxBanks = 8,          /* the kgsl-smmu window holds 8 x 4 KiB banks */
+	kMaxStreams = 8,
+	kTablePoolPages = 8,    /* 32 KiB: one 16 KiB mapping needs 3 pages */
+	kBufferPages = 4,       /* 16 KiB, the head of the A650 icache region */
+	kMagic = 0x50413261,    /* "PA2a" */
+};
+
+/* GPUCC (qcom,gpucc@3d90000): offsets from A650GmuPower.h, the same ones P1a uses. */
+constexpr uint64_t kGpuccBase = 0x03d90000ull;
+constexpr uint32_t kGpuccBytes = 0x9000;
+constexpr uint32_t kCxGdscr = 0x0106c;
+constexpr uint32_t kCcAhbClk = 0x01078;
+constexpr uint32_t kCcCxGmuClk = 0x01098;
+
+/* kgsl-smmu (qcom,kgsl-smmu@3da0000).  0x10000 is the DT range and the Android iomem
+ * entry (03da0000-03daffff), i.e. the global register space plus all eight context
+ * banks; the window is never accessed outside it. */
+constexpr uint64_t kSmmuBase = 0x03da0000ull;
+constexpr uint32_t kSmmuBytes = 0x10000;
+
+/* Global register space 0 (ArmSmmu4K/A650GmuPower.h). */
+constexpr uint32_t kSmmuScr0 = 0x000;
+constexpr uint32_t kSmmuId0 = 0x020;
+constexpr uint32_t kSmmuId1 = 0x024;
+constexpr uint32_t kSmmuId2 = 0x028;
+constexpr uint32_t kSmmuGfsr = 0x048;
+constexpr uint32_t kSmmuSmr(unsigned n) { return 0x800 + 4u * n; }
+constexpr uint32_t kSmmuS2cr(unsigned n) { return 0xc00 + 4u * n; }
+
+/* Context bank register offsets, as ArmSmmu4KProgram.c reads them.  SMMUv2 has no CFG
+ * register (that is SMMUv3); ACTLR is the role the request's "CFG" refers to, so both are
+ * printed. */
+constexpr uint32_t kCbSctlr = 0x00;
+constexpr uint32_t kCbActlr = 0x04;
+constexpr uint32_t kCbTcr2 = 0x10;
+constexpr uint32_t kCbTtbr0 = 0x20;
+constexpr uint32_t kCbTtbr1 = 0x28;
+constexpr uint32_t kCbTcr = 0x30;
+constexpr uint32_t kCbMair0 = 0x38;
+constexpr uint32_t kCbMair1 = 0x3c;
+constexpr uint32_t kCbFsr = 0x58;
+
+/* The A650 GMU memory plan (A650Gmu.c): icache at IOVA 0x4000 with at least 64 KiB, the
+ * dummy page at 0x60000000, log and HFI 4 KiB anywhere.  P2a maps the first 16 KiB of the
+ * icache region so P2b can grow it without moving anything. */
+constexpr uint64_t kGmuIcacheIova = 0x00004000ull;
+
+/* ------------------------------------------------------------------------- */
+/* Windows                                                                   */
+/* ------------------------------------------------------------------------- */
+
+enum WindowId { kWinGpucc, kWinSmmu, kWinCount };
+
+struct WindowDesc {
+	const char *tag;
+	uint64_t base;
+	uint32_t bytes;
+};
+
+const WindowDesc kWindows[kWinCount] = {
+	{ "gpucc", kGpuccBase, kGpuccBytes },
+	{ "smmu", kSmmuBase, kSmmuBytes },
+};
+
+struct Window {
+	IOMemoryMap *map;
+	volatile uint8_t *addr;
+	bool present;
+};
+
+Window g_win[kWinCount];
+
+bool MapWindow(unsigned index)
+{
+	Window &w = g_win[index];
+	w.map = nullptr;
+	w.addr = nullptr;
+	w.present = false;
+
+	IODeviceMemory *memory = IODeviceMemory::withRange(kWindows[index].base,
+	    kWindows[index].bytes);
+	if (!memory) {
+		return false;
+	}
+	/* Read-write: level 2 programs the bank.  A read-only map would silently turn those
+	 * writes into a fault; level 1 simply never stores through it. */
+	IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
+	memory->release();
+	if (!map) {
+		return false;
+	}
+	w.map = map;
+	w.addr = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+	w.present = (w.addr != nullptr);
+	return w.present;
+}
+
+void UnmapWindow(unsigned index)
+{
+	Window &w = g_win[index];
+	if (w.map) {
+		w.map->release();
+		w.map = nullptr;
+	}
+	w.addr = nullptr;
+	w.present = false;
+}
+
+uint32_t Read32(unsigned win, uint32_t offset)
+{
+	return *reinterpret_cast<const volatile uint32_t *>(g_win[win].addr + offset);
+}
+
+void Write32(unsigned win, uint32_t offset, uint32_t value)
+{
+	*reinterpret_cast<volatile uint32_t *>(g_win[win].addr + offset) = value;
+}
+
+uint64_t Read64(unsigned win, uint32_t offset)
+{
+	return *reinterpret_cast<const volatile uint64_t *>(g_win[win].addr + offset);
+}
+
+void Barrier(void)
+{
+	__asm__ __volatile__("dsb sy" ::: "memory");
+}
+
+/* ------------------------------------------------------------------------- */
+/* ArmSmmu4K I/O callbacks                                                   */
+/* ------------------------------------------------------------------------- */
+
+int IoRead32(void *, size_t offset, uint32_t *out)
+{
+	if (offset + 4u > kSmmuBytes) {
+		return 1;
+	}
+	*out = Read32(kWinSmmu, (uint32_t)offset);
+	return 0;
+}
+
+int IoRead64(void *, size_t offset, uint64_t *out)
+{
+	if (offset + 8u > kSmmuBytes) {
+		return 1;
+	}
+	*out = Read64(kWinSmmu, (uint32_t)offset);
+	return 0;
+}
+
+int IoWrite32(void *, size_t offset, uint32_t value)
+{
+	if (offset + 4u > kSmmuBytes) {
+		return 1;
+	}
+	Write32(kWinSmmu, (uint32_t)offset, value);
+	return 0;
+}
+
+int IoWrite64(void *, size_t offset, uint64_t value)
+{
+	if (offset + 8u > kSmmuBytes) {
+		return 1;
+	}
+	*reinterpret_cast<volatile uint64_t *>(g_win[kWinSmmu].addr + offset) = value;
+	return 0;
+}
+
+int IoBarrier(void *)
+{
+	Barrier();
+	return 0;
+}
+
+ArmSmmu4KIo g_io;
+
+void InitIo(void)
+{
+	g_io.cookie = nullptr;
+	g_io.register_bytes = kSmmuBytes;
+	g_io.read32 = IoRead32;
+	g_io.read64 = IoRead64;
+	g_io.write32 = IoWrite32;
+	g_io.write64 = IoWrite64;
+	g_io.barrier = IoBarrier;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Physical memory                                                           */
+/* ------------------------------------------------------------------------- */
+
+struct Allocation {
+	void *cpu;
+	IOPhysicalAddress physical;
+	vm_size_t bytes;
+	bool present;
+};
+
+/* One physically contiguous run each.  The page-table pool must be contiguous (the kit
+ * indexes tables by page) and both must be 4 KiB aligned. */
+void Allocate(Allocation *a, vm_size_t bytes)
+{
+	a->cpu = nullptr;
+	a->physical = 0;
+	a->bytes = 0;
+	a->present = false;
+	if (bytes == 0) {
+		return;
+	}
+	IOPhysicalAddress physical = 0;
+	void *cpu = IOMallocContiguous(bytes, 4096, &physical);
+	if (!cpu || !physical) {
+		if (cpu) {
+			IOFreeContiguous(cpu, bytes);
+		}
+		return;
+	}
+	a->cpu = cpu;
+	a->physical = physical;
+	a->bytes = bytes;
+	a->present = true;
+}
+
+/* Translation for ArmSmmu4KAudit's descriptor reads: the audit asks for a physical
+ * address inside the pool we allocated, and we hand back the CPU mapping of that address.
+ * Anything outside the pool is refused, so a table that points elsewhere is caught rather
+ * than read out of context. */
+uint64_t g_poolPhysical;
+uint64_t g_poolBytes;
+volatile const uint8_t *g_poolCpu;
+
+int ReadDescriptor(void *, uint64_t physical, uint64_t *out)
+{
+	if (physical < g_poolPhysical || physical + 8u > g_poolPhysical + g_poolBytes ||
+	    (physical & 7u)) {
+		return 1;
+	}
+	*out = *reinterpret_cast<const volatile uint64_t *>(
+	    g_poolCpu + (physical - g_poolPhysical));
+	return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Helpers                                                                   */
+/* ------------------------------------------------------------------------- */
+
+unsigned BootArg(const char *name, unsigned fallback, unsigned maximum)
+{
+	unsigned value = 0;
+	if (!PE_parse_boot_argn(name, &value, (int)sizeof(value))) {
+		return fallback;
+	}
+	if (value > maximum) {
+		kprintf("dagu-gpu-smmu: boot arg %s=%u capped to %u\n", name, value, maximum);
+		return maximum;
+	}
+	return value;
+}
+
+unsigned WidthBits(unsigned code)
+{
+	switch (code) {
+	case 0: return 32;
+	case 1: return 36;
+	case 2: return 40;
+	case 3: return 42;
+	case 4: return 44;
+	case 5: return 48;
+	default: return 0;
+	}
+}
+
+/* ID1 layout as ArmSmmu4KProgram.c decodes it (ARM SMMU-500 implementation-defined
+ * identification): [7:0] banks, [23:16] stage-2 banks, [30:28] log2(pages)-1,
+ * [31] 64 KiB stride. */
+struct SmmuGeometry {
+	unsigned banks;
+	unsigned stage2_banks;
+	unsigned pages;
+	unsigned stride;
+	unsigned num_smr;
+	uint64_t context_base;
+	bool valid;
+};
+
+SmmuGeometry DecodeId1(uint32_t id0, uint32_t id1)
+{
+	SmmuGeometry g = {};
+	g.banks = id1 & 0xffu;
+	g.stage2_banks = (id1 >> 16) & 0xffu;
+	g.pages = 1u << (((id1 >> 28) & 7u) + 1u);
+	g.stride = ((id1 >> 31) & 1u) ? 0x10000u : 0x1000u;
+	g.num_smr = id0 & 0xffu;
+	g.context_base = (uint64_t)g.pages * g.stride;
+	g.valid = (g.banks != 0u) && (g.banks <= g.pages) &&
+	    (g.stage2_banks <= g.banks) && (g.context_base * 2u <= kSmmuBytes);
+	return g;
+}
+
+const char *StatusName(ArmSmmu4KStatus status)
+{
+	switch (status) {
+	case ArmSmmu4KSuccess: return "success";
+	case ArmSmmu4KArgument: return "argument";
+	case ArmSmmu4KBadRange: return "bad-range";
+	case ArmSmmu4KOverlap: return "overlap";
+	case ArmSmmu4KCapacity: return "capacity";
+	case ArmSmmu4KBudget: return "budget";
+	case ArmSmmu4KUnsupported: return "unsupported";
+	case ArmSmmu4KStateMismatch: return "state-mismatch";
+	case ArmSmmu4KIoError: return "io-error";
+	case ArmSmmu4KTimeout: return "timeout";
+	case ArmSmmu4KBusy: return "busy";
+	case ArmSmmu4KFault: return "fault";
+	default: return "?";
+	}
+}
+
+/* Reads one context bank's owned registers through the kit's I/O set, so the values the
+ * probe prints are exactly the ones the kit's verification sees. */
+struct BankImage {
+	uint32_t cbar, cba2r, actlr, tcr, tcr2, mair0, mair1, sctlr, fsr;
+	uint64_t ttbr0, ttbr1;
+	bool valid;
+};
+
+BankImage ReadBank(unsigned bank, const SmmuGeometry &g)
+{
+	BankImage b = {};
+	const size_t gr1 = g.stride;
+	const size_t cb = (size_t)(g.context_base + (uint64_t)bank * g.stride);
+	if (g_io.read32(nullptr, gr1 + bank * 4u, &b.cbar) ||
+	    g_io.read32(nullptr, gr1 + 0x800u + bank * 4u, &b.cba2r) ||
+	    g_io.read32(nullptr, cb + kCbSctlr, &b.sctlr) ||
+	    g_io.read32(nullptr, cb + kCbActlr, &b.actlr) ||
+	    g_io.read32(nullptr, cb + kCbTcr2, &b.tcr2) ||
+	    g_io.read64(nullptr, cb + kCbTtbr0, &b.ttbr0) ||
+	    g_io.read64(nullptr, cb + kCbTtbr1, &b.ttbr1) ||
+	    g_io.read32(nullptr, cb + kCbTcr, &b.tcr) ||
+	    g_io.read32(nullptr, cb + kCbMair0, &b.mair0) ||
+	    g_io.read32(nullptr, cb + kCbMair1, &b.mair1) ||
+	    g_io.read32(nullptr, cb + kCbFsr, &b.fsr)) {
+		return b;
+	}
+	b.valid = true;
+	return b;
+}
+
+void PrintBank(unsigned bank, const BankImage &b)
+{
+	if (!b.valid) {
+		kprintf("dagu-gpu-smmu:   cb[%u] read FAILED\n", bank);
+		return;
+	}
+	kprintf("dagu-gpu-smmu:   cb[%u] cbar=0x%08x cba2r=0x%08x sctlr=0x%08x m=%u "
+	        "actlr=0x%08x tcr=0x%08x tcr2=0x%08x ttbr0=0x%016llx ttbr1=0x%016llx "
+	        "mair0=0x%08x mair1=0x%08x fsr=0x%08x\n",
+	    bank, b.cbar, b.cba2r, b.sctlr, b.sctlr & 1u, b.actlr, b.tcr, b.tcr2,
+	    (unsigned long long)b.ttbr0, (unsigned long long)b.ttbr1, b.mair0, b.mair1,
+	    b.fsr);
+}
+
+/* SMMUv2 SMR: bit31 VALID, [30:16] MASK, [15:0] ID.  S2CR: [1:0] TYPE
+ * (0 fault, 1 translate, 2 bypass), [15:8] CBNDX.  The qcom GPU SMMU is mask-matching
+ * (gmu_kernel = <5 0x400>), which is why six SMRs cover ten SIDs. */
+void PrintStreams(unsigned num_smr)
+{
+	const unsigned limit = (num_smr < kMaxStreams) ? num_smr : kMaxStreams;
+	kprintf("dagu-gpu-smmu: stream table: %u group(s), printing %u\n", num_smr, limit);
+	for (unsigned i = 0; i < limit; ++i) {
+		uint32_t smr = 0, s2cr = 0;
+		if (g_io.read32(nullptr, kSmmuSmr(i), &smr) ||
+		    g_io.read32(nullptr, kSmmuS2cr(i), &s2cr)) {
+			kprintf("dagu-gpu-smmu:   smr[%u] read FAILED\n", i);
+			return;
+		}
+		kprintf("dagu-gpu-smmu:   smr[%u]=0x%08x valid=%u id=0x%x mask=0x%x "
+		        "s2cr[%u]=0x%08x type=%u cbndx=%u\n",
+		    i, smr, (smr >> 31) & 1u, smr & 0xffffu, (smr >> 16) & 0x7fffu, i, s2cr,
+		    s2cr & 3u, (s2cr >> 8) & 0xffu);
+	}
+}
+
+/* True when some live route already sends a stream to this bank: enabling it would then
+ * change the translation of a SID that is not ours. */
+bool BankIsRouted(unsigned bank, unsigned num_smr)
+{
+	const unsigned limit = (num_smr < 128u) ? num_smr : 128u;
+	for (unsigned i = 0; i < limit; ++i) {
+		uint32_t smr = 0, s2cr = 0;
+		if (g_io.read32(nullptr, kSmmuSmr(i), &smr) ||
+		    g_io.read32(nullptr, kSmmuS2cr(i), &s2cr)) {
+			return true;   /* unknown: treat as taken */
+		}
+		if ((smr >> 31) & 1u) {
+			const unsigned type = s2cr & 3u;
+			const unsigned cbndx = (s2cr >> 8) & 0xffu;
+			if (type == 1u && cbndx == bank) {
+				kprintf("dagu-gpu-smmu:   bank %u is routed by smr[%u] "
+				        "(sid=0x%x mask=0x%x) - refusing it\n",
+				    bank, i, smr & 0xffffu, (smr >> 16) & 0x7fffu);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Level 1: read-only inventory                                              */
+/* ------------------------------------------------------------------------- */
+
+void Inventory(const SmmuGeometry &g, uint32_t id0, uint32_t id1, uint32_t id2)
+{
+	const uint32_t scr0 = Read32(kWinSmmu, kSmmuScr0);
+	const uint32_t gfsr = Read32(kWinSmmu, kSmmuGfsr);
+	kprintf("dagu-gpu-smmu: ids scr0=0x%08x id0=0x%08x id1=0x%08x id2=0x%08x gfsr=0x%08x\n",
+	    scr0, id0, id1, id2, gfsr);
+	kprintf("dagu-gpu-smmu: id0 num_smr=%u s1ts=%u cttw=%u  id1 banks=%u s2banks=%u "
+	        "pages=%u stride=0x%x  cb_base=0x%llx\n",
+	    id0 & 0xffu, (id0 >> 30) & 1u, (id0 >> 14) & 1u, g.banks, g.stage2_banks,
+	    g.pages, g.stride, (unsigned long long)g.context_base);
+	kprintf("dagu-gpu-smmu: id2 vax=%u pas=%u  (input<=%u, output<=%u)\n",
+	    (id2 >> 8) & 15u, (id2 >> 4) & 15u, WidthBits((id2 >> 8) & 15u),
+	    WidthBits((id2 >> 4) & 15u));
+
+	const unsigned banks = (g.banks < kMaxBanks) ? g.banks : kMaxBanks;
+	kprintf("dagu-gpu-smmu: context banks: %u of %u\n", banks, g.banks);
+	for (unsigned bank = 0; bank < banks; ++bank) {
+		PrintBank(bank, ReadBank(bank, g));
+	}
+	PrintStreams(g.num_smr);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Level 2: build, install, audit                                            */
+/* ------------------------------------------------------------------------- */
+
+unsigned ChooseBank(const SmmuGeometry &g, unsigned first, unsigned forced)
+{
+	const unsigned banks = (g.banks < kMaxBanks) ? g.banks : kMaxBanks;
+	if (forced != 0xffu) {
+		if (forced < g.stage2_banks || forced >= banks) {
+			kprintf("dagu-gpu-smmu: forced bank %u out of range [%u,%u)\n", forced,
+			    g.stage2_banks, banks);
+			return 0xffu;
+		}
+		return forced;
+	}
+	const unsigned from = (first > g.stage2_banks) ? first : g.stage2_banks;
+	for (unsigned bank = from; bank < banks; ++bank) {
+		const BankImage b = ReadBank(bank, g);
+		if (!b.valid) {
+			continue;
+		}
+		if (b.sctlr & 1u) {
+			kprintf("dagu-gpu-smmu:   bank %u busy (sctlr.m=1, ttbr0=0x%016llx)\n",
+			    bank, (unsigned long long)b.ttbr0);
+			continue;
+		}
+		if (BankIsRouted(bank, g.num_smr)) {
+			continue;
+		}
+		return bank;
+	}
+	return 0xffu;
+}
+
+/* Returns true when the bank is left enabled and the tables must be retained. */
+bool BuildAndInstall(const SmmuGeometry &g, uint32_t id0, uint32_t id2, unsigned bank,
+    const Allocation &pool, const Allocation &buffer)
+{
+	const unsigned output_bits = WidthBits((id2 >> 4) & 15u);
+	const unsigned input_bits = 32u;
+	if (output_bits == 0u) {
+		kprintf("dagu-gpu-smmu: id2 pas code %u is not a supported width; stopping\n",
+		    (id2 >> 4) & 15u);
+		return false;
+	}
+
+	ArmSmmu4KConfig config = {};
+	config.input_bits = input_bits;
+	config.output_bits = output_bits;
+	config.table_physical = pool.physical;
+	config.leaf_budget = kTablePoolPages;
+
+	ArmSmmu4KRange range = {};
+	range.iova = kGmuIcacheIova;
+	range.physical = buffer.physical;
+	range.bytes = buffer.bytes;
+	/* Read|Write and no Execute: what a GMU firmware buffer gets on the vendor kernel.
+	 * writeback=0 keeps the SMMU's view normal non-cacheable (MAIR index 0), so the GMU
+	 * sees DRAM and the CPU keeps one cacheable alias that it cleans explicitly. */
+	range.permissions = ArmSmmu4KRead | ArmSmmu4KWrite;
+	range.writeback = 0;
+	range.shareability = 3;
+
+	ArmSmmu4KResult built = {};
+	const ArmSmmu4KStatus build = ArmSmmu4KBuild(&config, &range, 1,
+	    reinterpret_cast<uint64_t *>(pool.cpu), kTablePoolPages, &built);
+	kprintf("dagu-gpu-smmu: build %s root=0x%llx mair=0x%llx table_pages=%zu "
+	        "leaf_pages=%zu start_level=%u\n",
+	    StatusName(build), (unsigned long long)built.root_physical,
+	    (unsigned long long)built.mair, built.table_pages, built.leaf_pages,
+	    built.start_level);
+	if (build != ArmSmmu4KSuccess) {
+		return false;
+	}
+	kprintf("dagu-gpu-smmu: range iova=0x%llx -> pa=0x%llx bytes=0x%llx "
+	        "permissions=rw writeback=0 shareability=inner\n",
+	    (unsigned long long)range.iova, (unsigned long long)range.physical,
+	    (unsigned long long)range.bytes);
+
+	/* The CPU writes a magic word into the buffer before the bank exists; the audit then
+	 * proves the installed table points at the page that holds it.  Clean to the point of
+	 * coherency so a later GMU read (P2b) cannot see a stale line. */
+	*reinterpret_cast<volatile uint32_t *>(buffer.cpu) = (uint32_t)kMagic;
+	*reinterpret_cast<volatile uint32_t *>(reinterpret_cast<volatile uint8_t *>(buffer.cpu)
+	    + 0x10) = (uint32_t)~kMagic;
+	flush_dcache64((addr64_t)(uintptr_t)buffer.cpu, (unsigned)buffer.bytes, 0);
+	flush_dcache64((addr64_t)(uintptr_t)pool.cpu, (unsigned)pool.bytes, 0);
+	Barrier();
+	kprintf("dagu-gpu-smmu: buffer magic=0x%08x at pa=0x%llx (+0x10 = 0x%08x), "
+	        "tables+buffer cleaned\n",
+	    kMagic, (unsigned long long)buffer.physical, (uint32_t)~kMagic);
+
+	ArmSmmu4KContextConfig ctx = {};
+	ctx.lower = &config;
+	ctx.lower_tables = &built;
+	ctx.upper = nullptr;
+	ctx.upper_tables = nullptr;
+	ctx.id0 = id0;
+	ctx.id2 = id2;
+	ctx.asid = 1;
+	ctx.coherent_walk = (id0 >> 14) & 1u;
+	ctx.stall_on_fault = 0;
+	/* qcom's Adreno SMMU sets SCTLR.HUPCF (continue after a fault) in
+	 * arm-smmu-qcom.c; sheng's prepare script pins that policy, so match it. */
+	ctx.continue_after_fault = 1;
+	ctx.ttbr0_switched = 0;
+
+	ArmSmmu4KContextImage expected = {};
+	const ArmSmmu4KStatus encode = ArmSmmu4KEncodeContext(&ctx, &expected);
+	kprintf("dagu-gpu-smmu: encode %s cbar=0x%08x cba2r=0x%08x sctlr=0x%08x tcr=0x%08x "
+	        "tcr2=0x%08x mair0=0x%08x ttbr0=0x%016llx\n",
+	    StatusName(encode), expected.cbar, expected.cba2r, expected.sctlr, expected.tcr,
+	    expected.tcr2, expected.mair0, (unsigned long long)expected.ttbr0);
+	if (encode != ArmSmmu4KSuccess) {
+		return false;
+	}
+
+	const BankImage before = ReadBank(bank, g);
+	kprintf("dagu-gpu-smmu: bank %u OLD values:\n", bank);
+	PrintBank(bank, before);
+	if (!before.valid) {
+		return false;
+	}
+	if (before.sctlr & 1u) {
+		kprintf("dagu-gpu-smmu: bank %u already enabled; refusing to touch it\n", bank);
+		return false;
+	}
+
+	ArmSmmu4KProgramResult program = {};
+	const ArmSmmu4KStatus status = ArmSmmu4KProgramDisabledContext(&g_io, bank, &ctx,
+	    kPollBudget, &program);
+	kprintf("dagu-gpu-smmu: program %s phase=%u writes=%u readback_valid=%u enabled=%u "
+	        "tlb_sync=%u fault=0x%08x must_retain_tables=%u\n",
+	    StatusName(status), program.phase, program.writes, program.readback_valid,
+	    program.enabled, program.tlb_synchronized, program.fault_status,
+	    program.must_retain_tables);
+	kprintf("dagu-gpu-smmu: bank %u NEW: sctlr=0x%08x (want 0x%08x) cbar=0x%08x "
+	        "(want 0x%08x) cba2r=0x%08x tcr=0x%08x (want 0x%08x) tcr2=0x%08x "
+	        "ttbr0=0x%016llx (want 0x%016llx) mair0=0x%08x (want 0x%08x) fsr=0x%08x\n",
+	    bank, program.readback.sctlr, expected.sctlr, program.readback.cbar,
+	    expected.cbar, program.readback.cba2r, program.readback.tcr, expected.tcr,
+	    program.readback.tcr2, (unsigned long long)program.readback.ttbr0,
+	    (unsigned long long)expected.ttbr0, program.readback.mair0, expected.mair0,
+	    program.fault_status);
+
+	const uint32_t gfsr = Read32(kWinSmmu, kSmmuGfsr);
+	kprintf("dagu-gpu-smmu: gfsr=0x%08x after program (%s)\n", gfsr,
+	    gfsr ? "not clean" : "clean");
+
+	if (status != ArmSmmu4KSuccess) {
+		/* The kit already disabled the bank again when it could.  Keep everything
+		 * when it says the tables may still be live. */
+		return program.must_retain_tables != 0;
+	}
+
+	/* Audit: walk the descriptors the enabled bank actually points at. */
+	unsigned char visited[kTablePoolPages] = {};
+	ArmSmmu4KAuditRegion region = {};
+	region.ranges = &range;
+	region.range_count = 1;
+	region.capacity_pages = kTablePoolPages;
+	region.read_budget = 4096;
+	region.visited = visited;
+	region.visited_bytes = sizeof(visited);
+
+	ArmSmmu4KTableIo table_io = {};
+	table_io.cookie = nullptr;
+	table_io.read_descriptor = ReadDescriptor;
+
+	ArmSmmu4KAuditConfig audit = {};
+	audit.io = table_io;
+	audit.lower = &region;
+	audit.upper = nullptr;
+
+	ArmSmmu4KAuditResult result = {};
+	const ArmSmmu4KStatus audited = ArmSmmu4KObserveAuditedContext(&g_io, bank, &ctx,
+	    &audit, &result);
+	kprintf("dagu-gpu-smmu: audit %s phase=%u complete=%u descriptor_reads=%zu "
+	        "table_pages=%zu leaf_pages=%zu iova=0x%llx descriptor=0x%016llx "
+	        "expected=0x%016llx\n",
+	    StatusName(audited), result.phase, result.complete,
+	    result.lower.descriptor_reads, result.lower.table_pages, result.lower.leaf_pages,
+	    (unsigned long long)result.lower.iova,
+	    (unsigned long long)result.lower.descriptor,
+	    (unsigned long long)result.lower.expected_descriptor);
+
+	/* Our own decode of the leaf: descriptor[47:12] is the page the SMMU would fetch. */
+	const uint64_t leaf_page = result.lower.descriptor & 0x0000fffffffff000ull;
+	const bool leaf_ok = (leaf_page == buffer.physical);
+	kprintf("dagu-gpu-smmu: leaf pa=0x%llx want=0x%llx -> %s\n",
+	    (unsigned long long)leaf_page, (unsigned long long)buffer.physical,
+	    leaf_ok ? "the installed table maps the GMU buffer" : "MISMATCH");
+
+	return true;
+}
+
+}  // namespace
+
+/* ------------------------------------------------------------------------- */
+/* Entry point                                                               */
+/* ------------------------------------------------------------------------- */
+
+extern "C" void dagu_gpu_smmu_probe_run(void)
+{
+	const unsigned level = BootArg("dagu-gpu-smmu", 0, kMaxLevel);
+	if (level == 0u) {
+		return;   /* default: off, and silent */
+	}
+
+	if (!MapWindow(kWinGpucc) || !MapWindow(kWinSmmu)) {
+		kprintf("dagu-gpu-smmu: window map refused (gpucc=%u smmu=%u)\n",
+		    g_win[kWinGpucc].present ? 1u : 0u, g_win[kWinSmmu].present ? 1u : 0u);
+		UnmapWindow(kWinGpucc);
+		UnmapWindow(kWinSmmu);
+		return;
+	}
+
+	/* The precondition P1a established: without CX powered and the GPU AHB/GMU clocks on,
+	 * an SMMU or GMU access stalls the bus.  Refuse instead of hanging. */
+	const uint32_t gdscr = Read32(kWinGpucc, kCxGdscr);
+	const uint32_t ahb = Read32(kWinGpucc, kCcAhbClk);
+	const uint32_t cxgmu = Read32(kWinGpucc, kCcCxGmuClk);
+	const bool cx_on = (gdscr >> 31) & 1u;
+	const bool ahb_on = ((ahb >> 31) & 1u) == 0u && (ahb & 1u);
+	const bool cxgmu_on = ((cxgmu >> 31) & 1u) == 0u && (cxgmu & 1u);
+	kprintf("dagu-gpu-smmu: probe start level=%u preconditions cx_gdscr=0x%08x "
+	        "pwr_on=%u gpu_cc_ahb=0x%08x on=%u gpu_cc_cx_gmu=0x%08x on=%u\n",
+	    level, gdscr, cx_on ? 1u : 0u, ahb, ahb_on ? 1u : 0u, cxgmu,
+	    cxgmu_on ? 1u : 0u);
+	if (!cx_on || !ahb_on) {
+		kprintf("dagu-gpu-smmu: SKIPPED: run `dagu-gpu-power=6` first (cx pwr_on=%u "
+		        "ahb_clk_on=%u). Nothing was read or written.\n",
+		    cx_on ? 1u : 0u, ahb_on ? 1u : 0u);
+		UnmapWindow(kWinGpucc);
+		UnmapWindow(kWinSmmu);
+		return;
+	}
+
+	InitIo();
+	const uint32_t id0 = Read32(kWinSmmu, kSmmuId0);
+	const uint32_t id1 = Read32(kWinSmmu, kSmmuId1);
+	const uint32_t id2 = Read32(kWinSmmu, kSmmuId2);
+	const SmmuGeometry geometry = DecodeId1(id0, id1);
+	Inventory(geometry, id0, id1, id2);
+	if (!geometry.valid) {
+		kprintf("dagu-gpu-smmu: geometry invalid for a %u-byte window; stopping before "
+		        "any write\n", kSmmuBytes);
+		UnmapWindow(kWinGpucc);
+		UnmapWindow(kWinSmmu);
+		return;
+	}
+
+	bool retained = false;
+	if (level >= 2u && ((id0 >> 30) & 1u) == 0u) {
+		/* ID0.S1TS = 0 means the bank cannot do stage-1 translation at all; the kit would
+		 * say "unsupported" only after the tables were built.  Say it first. */
+		kprintf("dagu-gpu-smmu: id0.s1ts=0: this SMMU reports no stage-1 translation; "
+		        "level 2 needs stage 1, nothing written\n");
+	} else if (level >= 2u) {
+		const unsigned forced = BootArg("dagu-gpu-smmu-bank", 0xff, 0xff);
+		/* qcom's Adreno policy: bank 0 belongs to the GPU, the GMU takes the first
+		 * free bank at or above the stage-2 bank count. */
+		const unsigned first = 1u;
+		const unsigned bank = ChooseBank(geometry, first, forced);
+		kprintf("dagu-gpu-smmu: selected bank %s%u (gmu_kernel sid=5, iova=0x%llx)\n",
+		    bank == 0xffu ? "none; wanted " : "",
+		    bank == 0xffu ? first : bank, (unsigned long long)kGmuIcacheIova);
+		if (bank == 0xffu) {
+			kprintf("dagu-gpu-smmu: no free context bank; nothing written\n");
+		} else {
+			Allocation pool = {};
+			Allocation buffer = {};
+			Allocate(&pool, kTablePoolPages * 4096u);
+			Allocate(&buffer, kBufferPages * 4096u);
+			kprintf("dagu-gpu-smmu: pool pa=0x%llx bytes=%lu present=%u  buffer "
+			        "pa=0x%llx bytes=%lu present=%u\n",
+			    (unsigned long long)pool.physical, (unsigned long)pool.bytes,
+			    pool.present ? 1u : 0u, (unsigned long long)buffer.physical,
+			    (unsigned long)buffer.bytes, buffer.present ? 1u : 0u);
+			if (!pool.present || !buffer.present) {
+				kprintf("dagu-gpu-smmu: contiguous allocation failed; nothing "
+				        "written\n");
+				if (pool.present) {
+					IOFreeContiguous(pool.cpu, pool.bytes);
+				}
+				if (buffer.present) {
+					IOFreeContiguous(buffer.cpu, buffer.bytes);
+				}
+			} else {
+				g_poolPhysical = pool.physical;
+				g_poolBytes = pool.bytes;
+				g_poolCpu = reinterpret_cast<volatile const uint8_t *>(pool.cpu);
+				retained = BuildAndInstall(geometry, id0, id2, bank, pool,
+				    buffer);
+				if (retained) {
+					kprintf("dagu-gpu-smmu: keeping pool+buffer allocated: an "
+					        "enabled bank walks them\n");
+				} else {
+					IOFreeContiguous(buffer.cpu, buffer.bytes);
+					IOFreeContiguous(pool.cpu, pool.bytes);
+					kprintf("dagu-gpu-smmu: freed pool+buffer (no active "
+					        "context)\n");
+				}
+			}
+		}
+	} else {
+		kprintf("dagu-gpu-smmu: level 1 is read-only; no bank programmed\n");
+	}
+
+	kprintf("dagu-gpu-smmu: summary level=%u cx_on=%u cxgmu_on=%u banks=%u pages=%u "
+	        "cb_base=0x%llx tables_retained=%u\n",
+	    level, cx_on ? 1u : 0u, cxgmu_on ? 1u : 0u, geometry.banks, geometry.pages,
+	    (unsigned long long)geometry.context_base, retained ? 1u : 0u);
+	kprintf("dagu-gpu-smmu: done (level %u)\n", level);
+
+	UnmapWindow(kWinGpucc);
+	UnmapWindow(kWinSmmu);
+}

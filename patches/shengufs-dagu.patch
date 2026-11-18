@@ -52,7 +52,7 @@ index 139be01..c690e33 100644
    const OSReturn registered = OSMetaClass::postModLoad (handle);
    if (registered != kOSReturnSuccess) panic ("NativeUfs: class registration failed %x", registered);
    IOLog ("NativeUfs: classes registered\n");
-@@ -3073,7 +3102,36 @@ extern "C" void native_source_storage_start (void)
+@@ -3073,7 +3102,40 @@ extern "C" void native_source_storage_start (void)
                       !driver->start (provider) ? "start" : nullptr;
    if (step) panic ("NativeUfs: driver %s failed (root step %u)", step, native_ufs_root_step);
    IOLog ("NativeUfs: driver started\n");
@@ -88,4 +88,8 @@ index 139be01..c690e33 100644
 +  // selects it. It writes GPUCC/GCC registers, so it stays a separate entry point.
 +  extern void dagu_gpu_power_probe_run (void) __attribute__((weak_import));
 +  if (&dagu_gpu_power_probe_run) dagu_gpu_power_probe_run ();
++  // dagu: GPU P2a kgsl-SMMU context probe (package/DaguGpuSmmuProbe.cpp). Same
++  // carrier archive; dagu-gpu-smmu=<0|1|2> selects it, after dagu-gpu-power=6.
++  extern void dagu_gpu_smmu_probe_run (void) __attribute__((weak_import));
++  if (&dagu_gpu_smmu_probe_run) dagu_gpu_smmu_probe_run ();
  }

@@ -44,6 +44,11 @@ EXTRA_FLAGS = [
 CXX_ONLY = [
     "-xc++", "--driver-mode=g++", "-std=gnu++2b",
     "-fsized-deallocation", "-fno-c++-static-destructors",
+    # C++-only too: clang accepts it for C with a warning ("ignoring -fapple-kext"),
+    # which polluted A650GmuPower-compile.log since the flag was first copied from the
+    # C++ record.  Stripping it keeps that log empty, so a non-empty log means a real
+    # problem again.
+    "-fapple-kext",
 ]
 
 
