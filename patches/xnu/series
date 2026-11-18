@@ -1,5 +1,9 @@
 # Device-specific XNU patch series for dagu.
 #
+# Diagnostic probes are stashed below (commented out, files kept in this directory): they
+# answer "how did this process die" and "what did the kernel see", and are not part of a
+# normal image. Re-enable one by removing the leading "# ".
+#
 # Order matters. The two platform patches come first because both are prerequisites for a
 # later boot stage and because zzz-boot-progress inserts into the #if XNU_SHENG_PMGR block
 # that sheng-platform-power adds; applied the other way round it fails hunk 4 of
@@ -47,21 +51,26 @@ dagu-panic-capture.patch
 # launcher child's wait status plus kernel exit reason (exit1). The .ips that would
 # carry the same facts is data protected before the first unlock, which a boot that never
 # reaches the lock screen does not get.
-dagu-death-report.patch
+# stashed 2026-11-18: diagnostic probe, keep the file for later.
+# dagu-death-report.patch
 # dagu-trap-report.patch: print pid/comm/pc/lr/far/esr for a user-mode synchronous
 # exception. SpringBoard and mediaserverd die of SIGTRAP here, and the pc is the only
 # thing that names the library which trapped (their .ips is data protected).
-dagu-trap-report.patch
+# stashed 2026-11-18: diagnostic probe, keep the file for later.
+# dagu-trap-report.patch
 # dagu-trap-record.patch: the trap path runs with interrupts disabled, where the serial
 # console panics on console I/O ("Console I/O from interrupt-disabled context"), so
 # sleh_synchronous keeps the last 64 traps and exit1 prints the newest one belonging to a
 # process that a signal killed (pc/lr/far/esr included).
-dagu-trap-record.patch
+# stashed 2026-11-18: diagnostic probe, keep the file for later.
+# dagu-trap-record.patch
 # dagu-trap-commit.patch: the record now commits with a sequence number stored last (the
 # pid-first version let exit1 print a half-written entry) and carries the instruction word
 # COPYIN- ed from pc, so the log says what trapped and not only where.
-dagu-trap-commit.patch
+# stashed 2026-11-18: diagnostic probe, keep the file for later.
+# dagu-trap-commit.patch
 # dagu-trap-nocopyin.patch: the COPYIN of the trapping instruction allocated from the
 # interrupt-disabled trap path (zalloc.c:6932 assertion); the instruction word is dropped
 # and only the sequence-number commit stays.
-dagu-trap-nocopyin.patch
+# stashed 2026-11-18: diagnostic probe, keep the file for later.
+# dagu-trap-nocopyin.patch
