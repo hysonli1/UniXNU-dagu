@@ -1,4 +1,23 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* dagu local change, registered 2026-11-18 (the only intentional edit to this vendored
+ * copy; upstream is refs/UniXNU-sm8250-common/kits/Sm8250Platform/A650Gmu.c):
+ *
+ *   why: the GMU cold start froze the tablet inside A650GmuLoadAndStartHfi after the
+ *        probe's own "cold start:" banner, with no result line and no clue which
+ *        register write or poll was the one that never returned.  A boot that dies in a
+ *        register write is only diagnosable if the write is logged *before* it happens.
+ *   what: A650GmuDevice gained an optional trace hook
+ *           void (*trace)(void *cookie, const char *what, unsigned window,
+ *                         size_t offset, uint32_t value);
+ *        and this file calls it (a) at the top of write32, before the store, with
+ *        what="w", window, byte offset and the value; (b) once at the first iteration of
+ *        poll(), with what="p", window, byte offset and the awaited mask; (c) right after
+ *        every r->phase = N assignment, with what="phase" and window=N.  No register
+ *        sequence, timing, poll budget or status value changes: with trace == NULL the
+ *        file behaves exactly as upstream.
+ *   upstream: this hook is dagu-local.  If the kit ever grows its own trace facility,
+ *        drop this and use that.
+ */
 /* pipa's Adreno 650 GMU cold start, after UniXNU-sheng's ShengGmu.c (Adreno 740), in the order of Linux v6.6 a6xx_gmu.c
  * for the a650 family: a6xx_gmu_rpmh_init (the GPU RSC and, with the PDC sequence held by the AOP, only the PDC start),
  * a6xx_rpmh_stop, then a6xx_gmu_resume's cold path (a6xx_gmu_fw_start: the FAL interfaces, register retention, the RSC
@@ -47,6 +66,8 @@ typedef struct {
     A650GmuIo io; A650GmuServices services; AdrenoHfi hfi;
     uint32_t poisoned, boot_attempted;
     AdrenoHfiStartup startup;
+    /* dagu local change: optional trace hook, see the file header. */
+    void (*trace)(void *cookie, const char *what, unsigned window, size_t offset, uint32_t value);
 } A650GmuDevice;
 typedef struct {
     uint32_t phase, write_attempts, read_attempts, poll_reads;

@@ -1,4 +1,23 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* dagu local change, registered 2026-11-18 (the only intentional edit to this vendored
+ * copy; upstream is refs/UniXNU-sm8250-common/kits/Sm8250Platform/A650Gmu.c):
+ *
+ *   why: the GMU cold start froze the tablet inside A650GmuLoadAndStartHfi after the
+ *        probe's own "cold start:" banner, with no result line and no clue which
+ *        register write or poll was the one that never returned.  A boot that dies in a
+ *        register write is only diagnosable if the write is logged *before* it happens.
+ *   what: A650GmuDevice gained an optional trace hook
+ *           void (*trace)(void *cookie, const char *what, unsigned window,
+ *                         size_t offset, uint32_t value);
+ *        and this file calls it (a) at the top of write32, before the store, with
+ *        what="w", window, byte offset and the value; (b) once at the first iteration of
+ *        poll(), with what="p", window, byte offset and the awaited mask; (c) right after
+ *        every r->phase = N assignment, with what="phase" and window=N.  No register
+ *        sequence, timing, poll budget or status value changes: with trace == NULL the
+ *        file behaves exactly as upstream.
+ *   upstream: this hook is dagu-local.  If the kit ever grows its own trace facility,
+ *        drop this and use that.
+ */
 #include "A650Gmu.h"
 #include "AdrenoFirmware.h"
 #include "AdrenoHfiVotes.h"
@@ -40,7 +59,8 @@ enum {
 static int read32(A650GmuDevice *d, unsigned w, uint32_t dword, uint32_t *v, A650GmuResult *r)
 {++r->read_attempts; return d->io.read32(d->io.cookie, w, (size_t)dword * 4, v);}
 static int write32(A650GmuDevice *d, unsigned w, uint32_t dword, uint32_t v, A650GmuResult *r)
-{++r->write_attempts; return d->io.write32(d->io.cookie, w, (size_t)dword * 4, v);}
+{++r->write_attempts; if (d->trace) d->trace(d->io.cookie, "w", w, (size_t)dword * 4, v);
+ return d->io.write32(d->io.cookie, w, (size_t)dword * 4, v);}
 static int core_read(A650GmuDevice *d, uint32_t dword, uint32_t *v, A650GmuResult *r) {return read32(d, A650GmuCore, dword, v, r);}
 static int core_write(A650GmuDevice *d, uint32_t dword, uint32_t v, A650GmuResult *r) {return write32(d, A650GmuCore, dword, v, r);}
 static uint32_t le32(const uint8_t *p)
@@ -65,6 +85,7 @@ static A650GmuStatus poll(A650GmuDevice *d, unsigned w, uint32_t dword, uint32_t
         if (d->services.now_us(d->services.cookie, &now) || now < last) return A650GmuClockError;
         if (now - start >= 10000) return A650GmuTimeout;
         last = now; ++r->poll_reads;
+        if (!i && d->trace) d->trace(d->io.cookie, "p", w, (size_t)dword * 4, mask);
         if (faults) {A650GmuStatus f = check_faults(d, r); if (f != A650GmuSuccess) return f;}
         if (read32(d, w, dword, observed, r)) return A650GmuIoError;
         if ((*observed & mask) == expected) return d->io.barrier(d->io.cookie) ? A650GmuIoError : A650GmuSuccess;
@@ -139,6 +160,7 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
     r->blocks = (uint32_t)count;
     /* Phase 1, read only: the GMU held in reset, the RSC sequencer idle, no stale HFI readiness. */
     r->phase = 1;
+    if (d->trace) d->trace(d->io.cookie, "phase", 1, 0, 0);
     uint32_t value;
     if (core_read(d, GMU_CM3_SYSRESET, &value, r)) return A650GmuIoError;
     if (value != 1) return A650GmuBusy;
@@ -150,6 +172,7 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
     /* Phase 2: a6xx_gmu_resume's interrupt clear and mask (GMU2HOST cleared too, so a stale bit cannot read as a CM3
      * fault), then a6xx_gmu_rpmh_init for the a650 and a6xx_rpmh_stop. */
     r->phase = 2;
+    if (d->trace) d->trace(d->io.cookie, "phase", 2, 0, 0);
     d->boot_attempted = 1;
     if (core_write(d, GMU_AO_HOST_INTERRUPT_CLR, ~0u, r) || core_write(d, GMU_AO_HOST_INTERRUPT_MASK, ~AO_FATAL, r) ||
         core_write(d, GMU_GMU2HOST_INTR_CLR, ~0u, r) || d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
@@ -184,6 +207,7 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
     if (core_write(d, GMU_RSCC_CONTROL_REQ, 0, r)) {status = A650GmuIoError; goto failed;}
     /* Phase 3, a6xx_gmu_fw_start (cold): the FAL interfaces, register retention, the RSC wake-up. */
     r->phase = 3;
+    if (d->trace) d->trace(d->io.cookie, "phase", 3, 0, 0);
     if (core_write(d, GMU_CX_FALNEXT_INTF, 1, r) || core_write(d, GMU_CX_FAL_INTF, 1, r) || core_write(d, GMU_GENERAL_7, 1, r) ||
         core_write(d, GMU_RSCC_CONTROL_REQ, 1u << 1, r) || d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
     status = poll(d, A650GmuCore, GMU_RSCC_CONTROL_ACK, 1u << 1, 1u << 1, c->poll_budget, 1, &r->rscc_ack, r);
@@ -194,6 +218,7 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
     /* Phase 4, a6xx_gmu_fw_load: zero the GMU's memory (the GMU is still in reset), set up the HFI queues, copy every block,
      * then read every word back before the GMU is released. */
     r->phase = 4;
+    if (d->trace) d->trace(d->io.cookie, "phase", 4, 0, 0);
     {
         const A650GmuMemory *zero[3] = {&c->icache, &c->dummy, &c->log};
         r->memory_changed = 1;
@@ -223,6 +248,7 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
     }
     /* Phase 5: the boot registers and a6xx_gmu_power_config (idle level ACTIVE: no IFPC, no SPTP collapse), each read back. */
     r->phase = 5;
+    if (d->trace) d->trace(d->io.cookie, "phase", 5, 0, 0);
     {
         /* The GMU's chip id: the upper 16 bits, then the minor and patch ids in four bits each. */
         const uint32_t chipid = (c->chip_id & 0xffff0000u) | ((c->chip_id << 4) & 0xf000u) | ((c->chip_id << 8) & 0x0f00u);
@@ -244,6 +270,7 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
     }
     /* Phase 6, a6xx_gmu_start: the firmware version in DTCM picks the ready value, then reset, the log index, release. */
     r->phase = 6;
+    if (d->trace) d->trace(d->io.cookie, "phase", 6, 0, 0);
     if (core_read(d, GMU_CM3_DTCM_START + 0xff8, &r->firmware_version, r)) {status = A650GmuIoError; goto failed;}
     {
         const uint32_t mask = r->firmware_version <= 0x20010004u ? 0xffffffffu : 0x1ffu;
@@ -259,6 +286,7 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
     }
     /* Phase 7, a6xx_gmu_hfi_start. */
     r->phase = 7;
+    if (d->trace) d->trace(d->io.cookie, "phase", 7, 0, 0);
     if (core_write(d, GMU_HFI_CTRL_INIT, 1, r) || d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
     status = poll(d, A650GmuCore, GMU_HFI_CTRL_STATUS, 1, 1, c->poll_budget, 1, &r->hfi_status, r);
     if (status != A650GmuSuccess) goto failed;

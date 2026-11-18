@@ -1130,6 +1130,27 @@ void PrintFirmwarePlan(void)
 	}
 }
 
+/* Trace sink for the vendored kit's hook (see the registration note at the top of
+ * package/A650Gmu.c).  Every register write is logged *before* it happens, so a hang
+ * leaves the offending store as the last persisted line; polls are logged once per poll
+ * loop, and each phase boundary is announced before its first action. */
+bool g_gmuTrace;
+
+void GmuTrace(void *, const char *what, unsigned window, size_t offset, uint32_t value)
+{
+	if (!g_gmuTrace) {
+		return;
+	}
+	static const char *const kWindowNames[3] = { "core", "rscc", "pdc" };
+	const char *name = (window < 3u) ? kWindowNames[window] : "?";
+	if (what[0] == 'p' && what[1] == 'h') {
+		kprintf("dagu-gmu: phase %u (%s) begins\n", window, name);
+		return;
+	}
+	kprintf("dagu-gmu: %s %s +0x%05lx = 0x%08x\n", what, name, (unsigned long)offset,
+	    value);
+}
+
 size_t device_bytes(unsigned window)
 {
 	return (window < A650GmuWindows) ? g_gmuIo.bytes[window] : 0u;
@@ -1338,6 +1359,15 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 
 	kprintf("dagu-gmu: firmware %lu bytes (embedded array, sha-pinned at build time)\n",
 	    (unsigned long)config.firmware_bytes);
+	/* The three windows the kit will drive, with their sizes: an A650GmuArgument or a
+	 * hang attributable to a window starts by confirming these against the FDT (the DT
+	 * also has a second PDC window, pdc_seq 0xb490000, which the kit does not use). */
+	kprintf("dagu-gmu: windows core=0x%llx/0x%x rscc=0x%llx/0x%x pdc=0x%llx/0x%x "
+	        "(kit bytes %u/%u/%u)\n",
+	    (unsigned long long)kGmuBase, kGmuBytes, (unsigned long long)kRsccBase,
+	    kRsccBytes, (unsigned long long)kPdcBase, kPdcBytes, A650_GMU_CORE_BYTES,
+	    A650_GMU_RSCC_BYTES, A650_GMU_PDC_BYTES);
+
 	PrintFirmwarePlan();
 
 	/* Self-check against A650Gmu.c::validate(), printed *before* the call: an
@@ -1360,6 +1390,10 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	A650GmuDevice device = {};
 	device.io = g_gmuIo;
 	device.services = g_gmuServices;
+	g_gmuTrace = BootArg("dagu-gmu-trace", 1, 1) != 0u;
+	device.trace = g_gmuTrace ? GmuTrace : nullptr;
+	kprintf("dagu-gmu: trace %s (dagu-gmu-trace=0 turns it off)\n",
+	    g_gmuTrace ? "on" : "off");
 
 	A650GmuResult result = {};
 	const A650GmuStatus status = A650GmuLoadAndStartHfi(&device, &config, &result);

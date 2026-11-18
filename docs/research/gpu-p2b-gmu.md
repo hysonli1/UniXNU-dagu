@@ -172,6 +172,73 @@ dagu-gmu: kit wants icache.iova=0x4000 bytes>=0x10000 dummy.iova=0x60000000
 
 两行并排看，任何一项不符都一眼可见（`io.bytes[]` 是 `A650GmuIo` 里三个窗口的字节数，kit 会逐个比对）。
 
+### 4.2 用 trace 定位"挂在哪条寄存器写"
+
+第三次上机的现象：探针自己的 `cold start: RSC -> firmware -> boot regs -> reset release -> HFI`
+打印之后**没有任何结果行**，整机复位进 Android。前置全部成功（16 MiB 分配、页表走表验证、
+`firmware plan success blocks=16`、自检两行一致），所以不是内存/映射/固件问题，而是
+`A650GmuLoadAndStartHfi` 内部的某一次**读/写/轮询**把总线挂住了。
+
+为此在 vendored `package/A650Gmu.c` 里加了一个**最小 trace 钩子**（登记见 §4.3）：
+
+```c
+void (*trace)(void *cookie, const char *what, unsigned window, size_t offset, uint32_t value);
+```
+
+调用点三处：
+
+| `what` | 位置 | 含义 |
+|---|---|---|
+| `"w"` | `write32()` 里、**真正写之前** | 这条写就是没返回的那条时，它就是最后一行 |
+| `"p"` | `poll()` 第一次迭代入口 | 正在轮询的窗口/偏移/掩码（每个 poll 只打一次） |
+| `"phase"` | 每个 `r->phase = N` 之后、相位动作之前 | 相位边界（window 字段放 N） |
+
+探针侧：
+
+- **level 2 默认打开**，`dagu-gmu-trace=0` 关闭；
+- 输出形如
+
+```text
+dagu-gmu: trace on (dagu-gmu-trace=0 turns it off)
+dagu-gmu: phase 1 (core) begins
+dagu-gmu: p core +0x14000 = 0x00000001
+dagu-gmu: phase 2 (core) begins
+dagu-gmu: w core +0x09304 = 0xffffffff
+dagu-gmu: w rscc +0x00010 = 0x01000000
+dagu-gmu: w pdc +0x01140 = 0x80000001        <-- 如果最后一行是这条，下一条怀疑点是 PDC 窗口选错
+```
+
+**判读规则**：
+
+| 最后一行 | 结论 |
+|---|---|
+| `w <win> +0x… = 0x…` | 就是这条写挂住（写之前打印，所以它没有返回）。按窗口/偏移对照 §3 的阶段表 |
+| `p <win> +0x… = 0x…` | 该轮询的**第一次读**挂住（poll 的第一条 trace 在读之前） |
+| `phase N (…) begins` | 挂在相位 N 的第一个动作之前；结合 §3 的 phase 表知道下一步该是什么 |
+| `cold start: …` 之后什么都没有 | trace 没开（`dagu-gmu-trace=0`）或 trace 被编译掉了——先确认 `trace on` 那行 |
+
+**已知的高危点**：PDC。DT 里有两个 PDC 窗口（`pdc_cfg 0xb290000`、`pdc_seq 0xb490000`），
+而 kit 只用 `0xb290000`（`A650Gmu.h` 的常量）。如果 trace 停在 `w pdc +0x01140` 或 `+0x01148`，
+下一个怀疑对象就是"该写 pdc_seq"或"这个 PDC 在当前电源状态下不可访问"。
+探针在 level 2 开头会把三个窗口的物理基址/字节数与 kit 的期望**并排打印**，先确认这一条：
+
+```text
+dagu-gmu: windows core=0x3d6a000/0x30000 rscc=0x3de0000/0x10000 pdc=0xb290000/0x10000 (kit bytes 196608/65536/65536)
+```
+
+### 4.3 vendored kit 的改动登记（唯一一处有意改动）
+
+| 文件 | 改动 | 上游对应 |
+|---|---|---|
+| `package/A650Gmu.h` | 文件头登记块；`A650GmuDevice` 末尾加 `trace` 函数指针（可为 NULL） | `refs/UniXNU-sm8250-common/kits/Sm8250Platform/A650Gmu.h` |
+| `package/A650Gmu.c` | 同样的登记块；`write32()` 写前调 `trace("w")`；`poll()` 首轮调 `trace("p")`；7 处 `r->phase = N` 后调 `trace("phase")` | 同目录 `A650Gmu.c` |
+
+- **行为不变**：`trace == NULL` 时与上游逐字节等价（没有改任何寄存器序列、轮询预算、状态码）；
+  `A650GmuPower.c` / `A650GmuRegions.c` **未改动**。
+- 构建脚本 `scripts/build-dagu-gmu-probe.py` 里 `VENDORED["A650Gmu.c"]` 的 pin 已更新为改动后的
+  sha256（`eb9db349…`），`A650GmuPower.c` 等其余文件仍按原 sha 校验——**谁再改这个副本，构建会当场失败**。
+- 若上游将来自带 trace，按登记块里的说明直接换成上游实现。
+
 ---
 
 ## 5. 风险与"最后一行"判读
@@ -208,17 +275,17 @@ dagu-gmu: kit wants icache.iova=0x4000 bytes>=0x10000 dummy.iova=0x60000000
 
 | 项 | 值 |
 |---|---|
-| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 18:14 CST 2026 ===` |
-| 内核（Argument 版；firmware/Unmapped 版为 `f48cc8b1…`） | `7ea6d01ae2c8467737c648a2add8d8621b6d35769f0e456e034db36dbe5b0c5c` |
-| 内核（**本次，含 P2b**） | **`ea46eb672c9a44d2f95719cb1c448dabfbfd9be940858abdf15ecf4fd4b8a9b1`** |
-| `kernel.macho` | 127,586,304 B（比 P2a 基线 +73,728 B ≈ 固件 41,548 B + kit 代码），mtime `2026-11-18 18:14` |
-| payload | `a4fc5c8e6b860b0ffef83e5ef1a8a8e01440d23c24dd57f8f2b6840e6ec8c608` |
-| boot image | `ad3fa20d0cf99b1e0da5a506ec2d14a1666ffccdec852f8372a15a5f30ecc592` |
-| 编译日志 | `build/dagu-gmu-probe/*-compile.log` 与 `DaguGpuSmmuProbe-compile.log` **全部 0 字节**（`-Werror`） |
+| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 18:25 CST 2026 ===` |
+| 内核（历史：Argument 版 / Unmapped 版 / 挂死版） | `7ea6d01a…` / `f48cc8b1…` / `ea46eb67…` |
+| 内核（**本次，含 P2b**） | **`e7e88efc1ddd051dc3d07065bdf12bcf078217547136405db2dff01634e0518b`** |
+| `kernel.macho` | 127,586,304 B（比 P2a 基线 +73,728 B ≈ 固件 41,548 B + kit 代码），mtime `2026-11-18 18:25` |
+| payload | `292a27c68d1b15251e7cbefd60ee2894ab1c8e93dddf7f3dc4961cacd59b242b` |
+| boot image | `ba0750cb35879af5fefed15ee013215849709fbb3df9b21679c43cd2d5009c98` |
+| 编译日志 | `build/dagu-gmu-probe/*-compile.log`（含改过的 `A650Gmu-compile.log`）与 `DaguGpuSmmuProbe-compile.log` **全部 0 字节**（`-Werror`） |
 
 ```text
 $ strings -a kernel/kernel.macho | grep -c "^dagu-gmu:"
-31
+35
 $ strings -a kernel/kernel.macho | grep "^dagu-gmu:" | head -5
 dagu-gmu: window map refused
 dagu-gmu: probe start level=%u preconditions pwr_on=%u ahb_on=%u cx_gmu_on=%u
