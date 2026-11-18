@@ -1736,6 +1736,45 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	    Read32(kWinGpucc, 0x1124), Read32(kWinGpucc, kCcCxGmuClk),
 	    (Read32(kWinGpucc, kCcCxGmuClk) >> 31) & 1u, Read32(kWinGpucc, kCcCxGmuClk) & 1u);
 
+	/* gmu_clk_src hold test.  Measured: 0x1120 read 0x00000002 right after P1a wrote it and
+	 * 0x00000000 one second later, while 0x1124 (cfg=0x602) and CC_CX_GMU_CLK (enable=1)
+	 * stayed good - i.e. the RCG's ROOT_EN is being cleared behind our back, which leaves
+	 * the CM3 without a clock (and explains FW_INIT_RESULT staying 0).  Re-arm it, then
+	 * sample 20 x 10 ms so the log shows whether it sticks. */
+	{
+		const uint32_t cmd0 = Read32(kWinGpucc, 0x1120);
+		if ((cmd0 & 0x2u) == 0u) {
+			const uint32_t want = (cmd0 | 0x2u) | 0x1u;   /* ROOT_EN | CMD_UPDATE */
+			kprintf("dagu-gmu: gmu_clk_src root_en=0 (0x1120=0x%08x) -> rewriting 0x%08x\n",
+			    cmd0, want);
+			Write32(kWinGpucc, 0x1120, want);
+			Barrier();
+			const uint32_t back = Read32(kWinGpucc, 0x1120);
+			kprintf("dagu-gmu: gmu_clk_src after write 0x%08x (root_en=%u root_off=%u)\n",
+			    back, (back >> 1) & 1u, (back >> 31) & 1u);
+		} else {
+			kprintf("dagu-gmu: gmu_clk_src root_en already 1 (0x1120=0x%08x)\n", cmd0);
+		}
+		kprintf("dagu-gmu: gmu_clk_src hold test (20 x 10 ms):");
+		unsigned lost = 0;
+		for (unsigned i = 0; i < 20u; ++i) {
+			const uint32_t v = Read32(kWinGpucc, 0x1120);
+			kprintf(" %u", (v >> 1) & 1u);
+			if (((v >> 1) & 1u) == 0u) {
+				++lost;
+			}
+			IODelay(10000);
+		}
+		const uint32_t cmd1 = Read32(kWinGpucc, 0x1120);
+		kprintf("\ndagu-gpu: gmu_clk_src hold test result: root_en=1 in %u of 20 samples, "
+		        "final=0x%08x %s\n", 20u - lost, cmd1,
+		    lost ? "-> DOES NOT HOLD" : "-> holds");
+		kprintf("dagu-gmu: gmu_clk_src cfg=0x%08x cc_cx_gmu=0x%08x clk_off=%u enable=%u\n",
+		    Read32(kWinGpucc, 0x1124), Read32(kWinGpucc, kCcCxGmuClk),
+		    (Read32(kWinGpucc, kCcCxGmuClk) >> 31) & 1u,
+		    Read32(kWinGpucc, kCcCxGmuClk) & 1u);
+	}
+
 	PrintGmuState("before");
 	kprintf("dagu-gmu: cold start: RSC -> firmware -> boot regs -> reset release -> HFI "
 	        "(A650GmuLoadAndStartHfi)\n");
@@ -1794,6 +1833,69 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		    (hfi >> 0) & 1u, (hfi >> 1) & 1u, (hfi >> 2) & 1u, (hfi >> 3) & 1u, g2h,
 		    (g2h >> 31) & 1u, fw, (fw >> 8) & 1u);
 	}
+	/* Firmware landing check.  The kit has put the CM3 back in reset by now, but phase 4's
+	 * writes are still there: compare ITCM (CM3_ITCM_START, dword 0x0c00), DTCM
+	 * (CM3_DTCM_START, dword 0x1c00 - the firmware version lives at +0xff8) and the icache
+	 * buffer head against the image.  "itcm verify 8/8" moves the suspicion from the write
+	 * path to CM3 execution (clock/BOOT_CONFIG/reset timing). */
+	{
+		const AdrenoFirmwareRegion regions[4] = {
+			{ 0u, 0x4000u, 1 },
+			{ (uint32_t)kGmuIcacheIovaStart, (uint32_t)kGmuIcacheIovaBytes, 2 },
+			{ 0x10004000u, 0x4000u, 3 },
+			{ (uint32_t)kGmuDummyIova, 0x1000u, 4 },
+		};
+		AdrenoFirmwareBlock blocks[48] = {};
+		size_t count = 0;
+		if (AdrenoFirmwarePlanGmu(dagu_gmu_firmware, (size_t)dagu_gmu_firmware_bytes,
+		    regions, 4, blocks, 48, &count) != AdrenoFirmwareSuccess) {
+			kprintf("dagu-gmu: verify: re-plan failed, skipped\n");
+		} else {
+			for (size_t i = 0; i < count; ++i) {
+				const AdrenoFirmwareBlock &b = blocks[i];
+				if (b.bytes < 32u) {
+					continue;
+				}
+				const bool itcm = (b.address == 0u);
+				const bool dtcm = (b.address == 0x10004000u);
+				const bool icache0 = (b.address == 0x4000u);
+				if (!itcm && !dtcm && !icache0) {
+					continue;
+				}
+				uint32_t read[8] = {};
+				uint32_t expect[8] = {};
+				for (unsigned w = 0; w < 8u; ++w) {
+					const uint8_t *at = dagu_gmu_firmware + b.payload_offset + w * 4u;
+					expect[w] = (uint32_t)at[0] | (uint32_t)at[1] << 8 |
+					    (uint32_t)at[2] << 16 | (uint32_t)at[3] << 24;
+					if (itcm) {
+						read[w] = Read32(kWinGmuWin, (0x0c00u + w) * 4u);
+					} else if (dtcm) {
+						read[w] = Read32(kWinGmuWin, (0x1c00u + w) * 4u);
+					} else {
+						read[w] = reinterpret_cast<volatile uint32_t *>(
+						    icache.cpu)[w];
+					}
+				}
+				unsigned same = 0;
+				while (same < 8u && read[same] == expect[same]) {
+					++same;
+				}
+				kprintf("dagu-gmu: %s verify %u/8 at addr=0x%08x\n",
+				    itcm ? "itcm" : (dtcm ? "dtcm" : "icache"), same, b.address);
+				if (same < 8u) {
+					for (unsigned w = same; w < same + 4u && w < 8u; ++w) {
+						kprintf("dagu-gmu:   MISMATCH at +0x%x read=0x%08x "
+						        "expect=0x%08x\n", w * 4u, read[w], expect[w]);
+					}
+				}
+			}
+			/* The firmware version is read from DTCM+0xff8 by the kit's own phase 6. */
+			kprintf("dagu-gmu: dtcm version word (0xff8) = 0x%08x\n",
+			    Read32(kWinGmuWin, (0x1c00u + 0xff8u / 4u) * 4u));
+		}
+	}
+
 	PrintGmuState("after");
 	kprintf("dagu-gmu: gfsr=0x%08x after cold start\n", Read32(kWinSmmu, kSmmuGfsr));
 }
