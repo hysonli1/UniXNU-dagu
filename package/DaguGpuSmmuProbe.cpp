@@ -1234,6 +1234,9 @@ uint32_t RouteSmr(uint16_t sid, uint16_t mask, unsigned exids)
 	return id | m | (exids ? 0u : (1u << 31));
 }
 
+/* Mask used for the single stream entry; zero means exact matching. */
+static uint16_t g_smrMask = 0;
+
 bool DirectRoute(const GmuStream &stream, unsigned bank, const unsigned *slots,
     unsigned count, const uint16_t *sids, unsigned exids)
 {
@@ -1242,9 +1245,9 @@ bool DirectRoute(const GmuStream &stream, unsigned bank, const unsigned *slots,
 	    count, bank);
 	for (unsigned i = 0; i < count; ++i) {
 		const uint32_t s2cr = RouteS2cr(bank, exids);
-		const uint32_t smr = RouteSmr(sids[i], 0u, exids);
-		kprintf("dagu-gmu:   w smr[%u] s2cr=0x%08x smr=0x%08x sid=%u mask=0\n",
-		    slots[i], s2cr, smr, sids[i]);
+		const uint32_t smr = RouteSmr(sids[i], g_smrMask, exids);
+		kprintf("dagu-gmu:   w smr[%u] s2cr=0x%08x smr=0x%08x sid=%u mask=0x%x\n",
+		    slots[i], s2cr, smr, sids[i], (unsigned)g_smrMask);
 		Write32(kWinSmmu, kSmmuS2cr(slots[i]), s2cr);
 		Barrier();
 		Write32(kWinSmmu, kSmmuSmr(slots[i]), smr);
@@ -1286,14 +1289,15 @@ bool RouteGmuStream(const GmuStream &stream, unsigned bank,
 		char rbuf[16] = {};
 		const bool loose = PE_parse_boot_arg_str("dagu-gmu-route", rbuf,
 		    (int)sizeof(rbuf)) && rbuf[0] == 'l';
-		if (loose) {
-			want = 1;
-		}
-		kprintf("dagu-gmu: route slots=%u (%s)\n", want, loose ? "loose" : "strict");
-	}
-	if (stream.mask != 0u && (stream.sid | stream.mask) != stream.sid) {
-		sids[1] = (uint16_t)(stream.sid | stream.mask);
-		want = 2;
+		/* One entry either way.  The vendor device tree describes the GMU stream as a
+		 * single mask-matching SMR (<&kgsl_smmu 5 0x400>), and an exact expansion into
+		 * two entries can alias onto each other when the SID field is narrow - which is
+		 * precisely the multi-match a configuration fault reports.  loose drops the mask
+		 * so the two forms can be compared with one variable changed. */
+		g_smrMask = loose ? 0u : (uint16_t)stream.mask;
+		kprintf("dagu-gmu: route slots=1 (%s) sid=%u mask=0x%x\n",
+		    loose ? "loose: exact" : "strict: mask", (unsigned)stream.sid,
+		    (unsigned)g_smrMask);
 	}
 	kprintf("dagu-gmu: route: %u SMR slot(s) to consider (ID0.NUMSMR=%u), want %u, "
 	        "EXIDS=%u (ID0=0x%08x bit8=%u)\n", slot_limit, num_smr, want, exids, ctx.id0,
