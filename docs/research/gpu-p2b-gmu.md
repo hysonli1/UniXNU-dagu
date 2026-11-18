@@ -1,0 +1,227 @@
+# dagu GPU P2b：A650 GMU 冷启动
+
+- 目标板：小米平板 5 Pro 12.4（dagu，SM8250-AC，Adreno 650）。
+- 前置（均已在真机通过）：
+  - **P1a**：`dagu-gpu-power=6` 上电 CX、`gpu_cc_ahb`/`smmu_vote`/`cx_gmu` 时钟、GPLL0 vote、`gmu_clk_src=200 MHz`；
+    `dagu-gpu-power=6,down,cycles=2` 干净下电、`sticky=no`。
+  - **P2a**：`dagu-gpu-smmu=2` 在 kgsl-smmu 上装好 stage-1 上下文，`leaf walk … -> the installed table maps the
+    GMU buffer`、`gfsr=0`。
+- 本阶段：把 **真机版 `a650_gmu.bin` 嵌进内核**，为 GMU 建好它需要的 4 个 IOVA 区间（走 P2a 的同一个 context bank），
+  然后调用 Sm8250Platform kit 的 `A650GmuLoadAndStartHfi()` 走完
+  **RSC 配置 → 固件装载 → boot 寄存器 → 释放 CM3 → HFI ready**。
+
+> **范围说明**：`A650GmuLoadAndStartHfi` 是"装载 + 启动到 HFI 队列就绪"（kit 的 phase 8）。
+> 再往上的 `A650GmuColdStart` 还要 `AdrenoHfiStartupConfig`（perf/bw 表），而那张表由
+> `A650GmuBuildStartup()` 从 **AOP command-db（0x80860000，bank0）** 的 ARC 列表构造 —— dagu 目前只拥有 bank1，
+> cmd-db 读不到。所以 P2b 只做到 HFI ready，HFI startup 协议（perf/bw/ACD/core-start）留作 P2c，等 bank0/cmd-db 方案定下来。
+
+---
+
+## 0. 交付物
+
+| 文件（`UniXNU-dagu/` 下） | 类型 | 作用 |
+|---|---|---|
+| `package/DaguGpuSmmuProbe.cpp` | 改动 | 新增 `dagu_gmu_probe_run()` 入口（与 P2a 同 TU，共用 SMMU 窗口/CB 选择/建表器）+ GMU I/O 回调、固件区映射、冷启动调用 |
+| `package/A650Gmu.{c,h}`、`package/A650GmuRegions.{c,h}` | 新增（vendored） | 从 `refs/UniXNU-sm8250-common/kits/Sm8250Platform/` **逐字节复制**（sha256 在构建脚本里校验），与 P1a 的 `A650GmuPower.c` 同一做法 |
+| `scripts/build-dagu-gmu-probe.py` | 新增 | 编译 vendored kit + 官方 `UniXNU/kits/AdrenoFirmware`（只编译不复制）+ **生成并编译固件数组**，产 `libDaguGmuProbe.a` 并搭进 `libShengUfs.a` |
+| `scripts/build-dagu-gpu-smmu-probe.py` | 改动 | 给 C++ 探针加 `-I <unixnu>/kits/AdrenoFirmware`（`A650Gmu.h` 需要 `AdrenoHfiStartup.h`） |
+| `board.toml` `[kernel] archives` | 改动 | 追加 `"build-dagu-gmu-probe.py"`（紧跟 P2a 条目） |
+| `configs/dagu_defconfig` | 改动 | 追加 `CONFIG_XNU_DAGU_GMU_PROBE_ARCHIVE="{tree}/build/dagu-gmu-probe/libDaguGmuProbe.a"`（构建期断言） |
+| `patches/shengufs-dagu.patch` | 改动 | 第四处 weak import：`dagu_gmu_probe_run()` |
+
+**`UniXNU/` 零修改**、kit 本体只编译不改、`board.toml` 的 `kernel_args` 不留探针参数（镜像里加）。
+
+---
+
+## 1. 开关与依赖
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `dagu-gmu=0` | **默认** | 不做事（连窗口都不映射） |
+| `dagu-gmu=1` | | **只读**：打印 GMU/RSC 现状（CM3/HFI/RSC 寄存器），不写 |
+| `dagu-gmu=2` | | 分配 4 个区 + 建表 + 装 CB（复用 P2a 机制）→ **调用 `A650GmuLoadAndStartHfi`** 跑到 HFI ready |
+| `dagu-gmu-bank=<n>` | 自动 | 强制 CB（调试） |
+
+**前置检查（代码里强制）**：`GPUCC` 的 `gpu_cx_gdsc.pwr_on`、`gpu_cc_ahb_clk`、`gpu_cc_cx_gmu_clk`
+三者必须都 on，否则打印
+`dagu-gmu: SKIPPED: needs \`dagu-gpu-power=6\` in this boot (...)` 并返回——**连 GMU 窗口都不读**
+（mode 3 挂总线的教训）。
+
+推荐引导参数（`board.toml [payload] kernel_args`，镜像里加）：
+
+```toml
+"dagu-gpu-power=6", "dagu-gmu=1"        # 第一步：只读
+"dagu-gpu-power=6", "dagu-gmu=2"        # 第二步：冷启动
+```
+
+---
+
+## 2. GMU 内存布局与建表
+
+kit 要求（`A650Gmu.c::validate`）：`icache.iova == 0x4000` 且 `bytes >= 0x10000`、`dummy.iova == 0x60000000`、
+`log.bytes == 0x4000`、`hfi.bytes == 0x4000`，四块 CPU 缓冲与 IOVA 两两不重叠，全部 4 KiB 对齐。
+
+| 区 | IOVA | 大小 | 物理 | 用途 |
+|---|---|---|---|---|
+| icache | `0x4000` | 64 KiB | `IOMallocContiguous` | 固件的 icache 块 + DTCM/ITCM 之外的段 |
+| dummy | `0x60000000` | 4 KiB | 同上 | `a6xx_gmu_init` 的 dummy 页 |
+| log | `0x10000000` | 4 KiB | 同上 | PWR_COL 日志区 |
+| hfi | `0x10004000` | 4 KiB | 同上 | HFI 队列（16 KiB 在 kit 里按 4 KiB 队列用） |
+
+建表：**同一个 CB** 里映射 4 个 range（P2a 的建表器扩展成数组版，`input_bits=32`、`output_bits` 取 `ID2.PAS`、
+`leaf_budget=24`，池 16 页）。排序按 IOVA 升序：`0x4000 < 0x10000000 < 0x10004000 < 0x60000000`。
+建完 → `flush_dcache64` 清表 → 编码 → `ArmSmmu4KProgramDisabledContext` 装 CB → 自己的 `WalkOwnLeaf` 验证 icache 段。
+
+**cache 一致性**：`IOMallocContiguous` 返回可缓存内存，而 GMU 通过 SMMU 读 DRAM。kit 在**释放 CM3 之前**会调用一次
+`io.barrier`，所以探针的 `barrier` 回调里对四个区做 `flush_dcache64` —— 这是 XNU 上替代 Linux write-combine 映射的做法
+（`GmuFlush()`）。这一步不能省：否则 CM3 可能读到未回写的固件。
+
+---
+
+## 3. 冷启动阶段（kit 内部 phase）
+
+| phase | 动作 | 判据 |
+|---|---|---|
+| 1 | 只读检查：`CM3_SYSRESET==1`、`RSCC_SEQ_BUSY==0`、`HFI_CTRL_STATUS&1==0` | 否则 `busy`/`state-mismatch`，**不写任何寄存器** |
+| 2 | 清/掩 AO 与 CM3 中断、RSC 隐藏 TCS、PDC 启动（写 `0xb290000+0x1140/0x1148`）、`a6xx_rpmh_stop` | `rsc_stop_status`（超时不致命，Linux 同样） |
+| 3 | FAL 接口、`RSCC_CONTROL_REQ` 唤醒、等 ACK、等 `SEQ_BUSY==0` | `rscc_ack` |
+| 4 | 清零 icache/dummy/log、`AdrenoHfiInitializeStopped`、**按块装载固件**（ITCM/DTCM 走寄存器，icache/dummy 走内存）、**逐字回读** | `blocks`、回读必须全等 |
+| 5 | boot 寄存器（`CM3_BOOT_CONFIG`、`HFI_QTBL*`、`AHB_FENCE_RANGE`、`CM3_CFG=0x4052`、`HFI_SFR_ADDR=chipid`、`PWR_COL_CP_MSG`、cache/bus 配置）+ `RPMH_CTRL` vote，**逐项回读** | 回读全等 |
+| 6 | 读 DTCM `0xff8` 得固件版本 → 选 ready 值（`0xbabeface` 或 `0x100`）→ 复位 → `PWR_COL_CP_RESP` → **释放 CM3** → 轮询 `CM3_FW_INIT_RESULT` | `reset_verified`、`firmware_ready_observed`、`firmware_version` |
+| 7 | `HFI_CTRL_INIT` → 轮询 `HFI_CTRL_STATUS&1` → 检查 AO/CM3 fault | `hfi_ready_observed`、`hfi_status` |
+| 8 | 返回成功（HFI 队列就绪） | `phase==8` |
+
+失败处理（kit 内建）：任何写入之后失败 → `reset_after_failure()` 把 CM3 按回复位、把设备点亮 `poisoned`，
+**下一次调用直接拒绝**（`A650GmuPoisoned`），不会半途重试。
+
+---
+
+## 4. 判据（本次要看的日志）
+
+```text
+dagu-gmu: probe start level=2 preconditions pwr_on=1 ahb_on=1 cx_gmu_on=1
+dagu-gmu: firmware image embedded: 41548 bytes
+dagu-gmu: before cm3_sysreset=0x1 ... cm3_cfg=0x4052 hfi_ctrl_status=0x0 ...
+dagu-gmu: smmu id0=0x4c017e06 ... banks=5 cb_base=0x8000 valid=1
+dagu-gmu: alloc icache=0x.../65536 dummy=0x... log=0x... hfi=0x... pool=0x.../65536
+dagu-gmu: build success ranges=4 root=0x... table_pages=6 leaf_pages=19 start_level=1
+dagu-gmu:   range[0] iova=0x4000 -> pa=0x... bytes=0x10000
+...
+dagu-gmu: program success phase=5 writes=... enabled=1 tlb_sync=1 fault=0x0 ...
+dagu-gmu: leaf walk iova=0x4000 levels=3 pa=0x... want=0x... -> mapped
+dagu-gmu: cold start success phase=8 blocks=N reset_verified=1 fw_version=0x... fw_init_result=0x... hfi_status=0x1 ready(fw=1 hfi=1) ao_fault=0x0 cm3_fault=0x0 ...
+dagu-gmu: after cm3_sysreset=0x0 ... cm3_fw_init_result=0x... hfi_ctrl_status=0x1 ...
+dagu-gmu: gfsr=0x0 after cold start
+```
+
+| 判据 | 期望 |
+|---|---|
+| `CM3_FW_INIT_RESULT` | 变成非 0 的 ready 值（`0xbabeface` 或 `0x100`，取决于固件版本） |
+| `HFI_SFR_ADDR` 里的 chip_id | 解码后等于 `0x06050002`（A650） |
+| `HFI_CTRL_STATUS` bit0 | 1（HFI ready） |
+| `GFSR` | 0 |
+| `phase` | 8 |
+| `ao_fault` / `cm3_fault` | 0（kit 会读 `AO_HOST_INTR_STATUS`、`GMU2HOST_INTR_INFO` 的 fatal 位） |
+
+---
+
+## 5. 风险与"最后一行"判读
+
+| # | 风险 | 后果 | 处理 |
+|---|---|---|---|
+| 1 | GMU 启动失败把 GPU 子系统带挂 | 整机可能冻住（不 panic 也不恢复） | 每步**先打印再动作**；kit 失败会自动把 CM3 按回复位并 poison |
+| 2 | 固件没清 cache 就释放 CM3 | GMU 执行到残缺代码，行为不可预测 | `barrier` 回调里 `GmuFlush()`（§2） |
+| 3 | IOVA 区间重叠/错位 | kit `validate` 拒绝（argument），不写 GMU | 四块 IOVA 常量固定并在日志里逐条打印 |
+| 4 | CB 没装好就动 GMU | GMU 取指 fault（`GFSR`） | `GmuInstallContext` 返回 false 就直接返回，**不碰 GMU** |
+| 5 | PDC 窗口（`0xb290000`）不可访问 | 读挂 = 冻住 | level 1 也会读它？**不会**：level 1 只读 GMU/RSC，PDC 只在 level 2 的 phase 2 写；若担心可先只跑 level 1 |
+| 6 | 反复跑 | kit 的 `poisoned`/`boot_attempted` 拒绝第二次 | 每次 `fastboot boot` 只跑一次，符合现状 |
+
+**挂死后看最后一行**：
+
+| 最后一行 | 卡在 |
+|---|---|
+| `dagu-gmu: probe start …` 后无 `before` 行 | 读 GMU/RSC 窗口（时钟/电源前提不满足） |
+| `dagu-gmu: before …` 之后、`alloc` 之前 | SMMU `ID0/ID1/ID2` 读（同上） |
+| `dagu-gmu: program …` 之前 | CB 编程（写 SMMU） |
+| `dagu-gmu: cold start ` 之前中断（无结果行） | kit 内部：RSC / 固件 / boot 寄存器 / 复位释放 |
+| 有 `cold start <status>` 但 `phase` < 8 | 按 phase 对照 §3 的表 |
+| `dagu-gmu: done` | 正常结束 |
+
+---
+
+## 6. 构建与证据
+
+命令：`bash /tmp/dagu-owner-build.sh`（defconfig + kernel + payload + bootimg）。
+
+| 项 | 值 |
+|---|---|
+| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 17:49 CST 2026 ===` |
+| 内核（P2a 修正版 = 基线） | `cc13fdd5a1422f498c9b6520a5345d30547f0061a90d87d746508d65e3238acc` |
+| 内核（**本次，含 P2b**） | **`7ea6d01ae2c8467737c648a2add8d8621b6d35769f0e456e034db36dbe5b0c5c`** |
+| `kernel.macho` | 127,582,208 B（比基线 +69,632 B ≈ 固件 41,548 B + kit 代码），mtime `2026-11-18 17:49` |
+| payload | `ac155365af888eeb47786223660cd8f6fe032fd848643f92638ed4900483f31a` |
+| boot image | `3541487581b5438ed633c578e41e69c6fd439df6a3b43a349f5b777dd297233b` |
+| 编译日志 | `build/dagu-gmu-probe/*-compile.log` 与 `DaguGpuSmmuProbe-compile.log` **全部 0 字节**（`-Werror`） |
+
+```text
+$ strings -a kernel/kernel.macho | grep -c "^dagu-gmu:"
+27
+$ strings -a kernel/kernel.macho | grep "^dagu-gmu:" | head -5
+dagu-gmu: window map refused
+dagu-gmu: probe start level=%u preconditions pwr_on=%u ahb_on=%u cx_gmu_on=%u
+dagu-gmu: SKIPPED: needs `dagu-gpu-power=6` in this boot (pwr_on=%u ahb_on=%u cx_gmu_on=%u). Nothing read.
+dagu-gmu: firmware image embedded: %lu bytes
+dagu-gmu: smmu id0=0x%08x id1=0x%08x id2=0x%08x banks=%u cb_base=0x%llx valid=%u
+
+$ xcrun nm -g kernel/kernel.macho | grep -E "dagu_gmu|A650GmuLoadAndStartHfi"
+fffffff00bfb6100 S _A650GmuLoadAndStartHfi
+fffffff0070488c0 S _dagu_gmu_firmware
+fffffff007052b10 S _dagu_gmu_firmware_bytes
+fffffff00bfb46f0 S _dagu_gmu_probe_run
+
+$ xcrun ar t <tree>/build/sheng-ufs/libShengUfs.a | tail -8
+DaguGpuSmmuProbe.o
+A650Gmu.o                 <- vendored kit
+A650GmuRegions.o          <- vendored kit
+DaguGmuFirmware.o         <- 生成的内嵌固件
+AdrenoFirmware.o          <- 官方 kit（只编译，不复制）
+AdrenoHfi.o
+AdrenoHfiStartup.o
+AdrenoHfiVotes.o
+```
+
+固件嵌入方式：`scripts/build-dagu-gmu-probe.py` 读
+`UniXNU/.cache/firmware/gpu/device/a650_gmu.bin`，先校验 **41548 B + sha256
+`df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c`**，再生成
+`build/dagu-gmu-probe/DaguGmuFirmware.c`（`dagu_gmu_firmware[]` + `dagu_gmu_firmware_bytes`）。
+专有字节不进仓库，运行时也不读文件。vendored 的 `A650Gmu.{c,h}`/`A650GmuRegions.{c,h}`
+的 sha256 同样在脚本里校验（与 `refs/` 原件逐字节相同）。
+
+
+---
+
+## 7. 未决 / 下一步
+
+- **P2c（HFI startup）** 需要 `AdrenoHfiStartupConfig`：perf 表可用 `A650Gmu.c` 里的硬编码 8 档
+  （305/400/441.6/490/525/587/670 MHz ↔ RPMh 64/128/144/192/224/256/320），但 **bandwidth 表的 BCM 地址与
+  ARC 列表来自 AOP command-db（bank0，0x80860000）**，dagu 目前不拥有 bank0。两条路：
+  ① 先解决 bank0 映射/excluded-ranges；② 用 pipa 的常量（kit 注释说 MC0/SH0/ACV 与 Linux 常量一致，CN0 不同）。
+- 流表（SMR/S2CR）仍未写：GMU 的 SID 5 目前无人路由，等 `dagu-gpu-smmu=2` 的 CB 与 P2b 稳定后再决定复用还是改写。
+- `A650GmuPowerGx`（GX 上电）依赖 HFI 命令通道，属于 P2c 之后。
+
+---
+
+## 8. 复核清单
+
+```bash
+git -C UniXNU status --short          # 只应有改动前就存在的未跟踪子模块目录
+git -C UniXNU-dagu status --short
+git -C UniXNU-dagu/drivers/ShengUfs apply --check --reverse $PWD/UniXNU-dagu/patches/shengufs-dagu.patch
+strings <out>/dagu/ipados-17.7.11-21H461/dagu/kernel/kernel.macho | grep -c "^dagu-gmu:"
+xcrun ar t <out>/.../tree/build/sheng-ufs/libShengUfs.a | grep -E "A650Gmu|DaguGmuFirmware|AdrenoHfi"
+```
+
+**回滚**：删 `board.toml` 的 `"build-dagu-gmu-probe.py"`、删 defconfig 的 `CONFIG_XNU_DAGU_GMU_PROBE_ARCHIVE`、
+`rm -rf out/dagu` 后重建。探针入口是 weak import，缺对象时 no-op。
+注意：跑过 `dagu-gmu=2` 的那次 boot 里 CM3 已经被释放；回滚后重建的内核不会再碰它，但 SMMU CB 与 GMU 状态
+保持到下次复位。

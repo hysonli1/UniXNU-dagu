@@ -149,7 +149,13 @@ def main():
         objects.append(obj)
 
     probe = out / "DaguGpuSmmuProbe.o"
+    # The probe also carries the P2b GMU entry, whose A650Gmu.h (vendored in package/)
+    # includes the official AdrenoFirmware kit headers.  They are read from the official
+    # checkout, never copied.
+    adreno_kit = unixnu_root(device) / "kits/AdrenoFirmware"
     extra = ["-fno-exceptions", "-fno-rtti", "-I", str(kit)]
+    if adreno_kit.is_dir():
+        extra += ["-I", str(adreno_kit)]
     result = run(command_for(cxx_record, Path(source), probe, extra),
                  cwd=cxx_record["directory"], log_path=out / "DaguGpuSmmuProbe-compile.log")
     if result.returncode:

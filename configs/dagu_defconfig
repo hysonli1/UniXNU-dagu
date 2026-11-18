@@ -54,3 +54,8 @@ CONFIG_XNU_DAGU_GPU_PROBE_ARCHIVE="{tree}/build/dagu-gpu-probe/libDaguGpuProbe.a
 # missing, so the two cannot drift apart. The probe stays off unless
 # `dagu-gpu-smmu=<level>` is on the boot command line.
 CONFIG_XNU_DAGU_GPU_SMMU_PROBE_ARCHIVE="{tree}/build/dagu-gpu-smmu-probe/libDaguGpuSmmuProbe.a"
+
+# GPU P2b GMU cold-start objects (scripts/build-dagu-gmu-probe.py).
+# Listing the archive here makes the kernel build fail when the archives entry
+# is missing. The probe stays off unless `dagu-gmu=<level>` is on the command line.
+CONFIG_XNU_DAGU_GMU_PROBE_ARCHIVE="{tree}/build/dagu-gmu-probe/libDaguGmuProbe.a"
