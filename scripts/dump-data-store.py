@@ -81,8 +81,10 @@ def adb_read(adb, device, skip, count, out, dry_run):
     if count == 0:
         out.write_bytes(b'')
         return
+    # No iflag=fullblock: the read is block aligned on a block device, and toybox (Android/TWRP)
+    # does not take every GNU dd flag.
     command = [adb, 'exec-out', 'dd', f'if={device}', f'bs={BLOCK}', f'skip={skip}', f'count={count}',
-               'iflag=fullblock', '2>/dev/null']
+               '2>/dev/null']
     if dry_run:
         print(f'dry-run: dd skip={skip} count={count} -> {out.name} ({count * BLOCK} bytes)')
         out.write_bytes(b'\0' * (count * BLOCK))
