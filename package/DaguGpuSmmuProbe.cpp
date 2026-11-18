@@ -1526,10 +1526,11 @@ void PrintBreadcrumb(const char *when)
 	kprintf("dagu-gmu: %s reading breadcrumb(dtcm+0x3fdc), fw_version(dtcm+0x3fe0) and itcm "
 	        "head (read-only, CM3 has been released)\n", when);
 	kprintf("dagu-gmu: %s breadcrumb=0x%08x fw_version=0x%08x "
-	        "itcm[0..3]=0x%08x 0x%08x 0x%08x 0x%08x\n", when,
+	        "itcm[0..3]=0x%08x 0x%08x 0x%08x 0x%08x dtcm[0..1]=0x%08x 0x%08x\n", when,
 	    Read32(kWinGmuWin, 0xafdc), Read32(kWinGmuWin, 0xafe0),
 	    Read32(kWinGmuWin, 0x3000), Read32(kWinGmuWin, 0x3004),
-	    Read32(kWinGmuWin, 0x3008), Read32(kWinGmuWin, 0x300c));
+	    Read32(kWinGmuWin, 0x3008), Read32(kWinGmuWin, 0x300c),
+	    Read32(kWinGmuWin, 0x7000), Read32(kWinGmuWin, 0x7004));
 }
 
 void PrintGmuState(const char *when)

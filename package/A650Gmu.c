@@ -55,7 +55,10 @@ enum {
 #define CM3_FATAL 0x00800000u
 /* a6xx_gmu_power_config: GMU_RPMH_CTRL's interface, LLC, DDR, MX, CX and GFX vote enables. */
 #define RPMH_CTRL_VOTES 0x00000f11u
-#define FENCE_RANGE ((1u << 31) | (0xau << 18) | 0xa0u)
+/* a6xx_gmu.c:1024 GMU_FENCE_RANGE_MASK = (1<<31) | ((0xA<<2)<<18) | 0x8A0 = 0x80A008A0.
+ * This local definition used to shift 0xA by 18 and keep only 0xA0 in the low field, which
+ * produced 0x802800A0 - two bits short in the range field and missing the 0x800 bits. */
+#define FENCE_RANGE ((1u << 31) | ((0xau << 2) << 18) | 0x8a0u)
 #define ITCM_BASE 0x00000000u
 #define DTCM_BASE 0x10004000u     /* a6xx_gmu_fw_load: the a650 family's DTCM */
 #define TCM_BYTES 0x4000u
