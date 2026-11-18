@@ -1,2 +1,11 @@
 # Required firmware inputs: relative path | source | SHA-256 | consumer
 # Fill each entry from this board's firmware package.
+
+# Adreno 650 GPU firmware. Public reference copies extracted from Debian
+# firmware-qcom-soc_20261019-1_all.deb (lib/firmware/qcom/...), kept in
+# UniXNU/.cache/firmware/gpu; with the file arguments below they are only inputs, never committed.
+# The board's own signed ZAP still has to come from the tablet's vendor partition
+# (/vendor/firmware_mnt/image/a650_zap.*) and replaces a650_zap.mbn when it differs.
+gpu/a650_gmu.bin | firmware-qcom-soc_20261019-1_all.deb (Debian) | df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c | Adreno740 GMU
+gpu/a650_sqe.fw  | firmware-qcom-soc_20261019-1_all.deb (Debian) | c863ceac3a823af215205d7803776bfdc68098c2c2a5d2fd05b4aa77cd336b4b | Adreno740 CP/SQE
+gpu/a650_zap.mbn | firmware-qcom-soc_20261019-1_all.deb (Debian) | 0624d84e0ecc5e08dce55e33c4e0e34a4c1221bb8b9b2716c699a2cb79fe99de | ZAP (format reference)
