@@ -214,6 +214,16 @@ def main():
                                 '--globalize-symbol=__GLOBAL__sub_I_IOBlockStorageDevice.cpp',
                                 str(obj_path)], check=True)
 
+    # NativeRamBlock rides in this archive too. Its class initializer is a local symbol,
+    # so globalize it the same way and drop the module-init entry that the manual start
+    # path replaces (native_source_storage_start calls it directly).
+    ram_object = out.parent / "ram-block" / "NativeRamBlock.o"
+    if os.environ.get("XNU_NATIVE_RAM_BLOCK") == "1" and ram_object.is_file():
+        subprocess.run([objcopy, '--remove-section=__DATA,__mod_init_func', str(ram_object)], check=True)
+        subprocess.run([objcopy,
+                        '--globalize-symbol=__GLOBAL__sub_I_NativeRamBlock.cpp',
+                        str(ram_object)], check=True)
+
     archive = out / "libShengUfs.a"
     archive.unlink(missing_ok=True)
     members = [str(parent_obj), str(base_obj), str(driver_obj), str(bootlog_obj)]
