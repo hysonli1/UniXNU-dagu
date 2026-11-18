@@ -61,3 +61,7 @@ dagu-trap-record.patch
 # pid-first version let exit1 print a half-written entry) and carries the instruction word
 # COPYIN- ed from pc, so the log says what trapped and not only where.
 dagu-trap-commit.patch
+# dagu-trap-nocopyin.patch: the COPYIN of the trapping instruction allocated from the
+# interrupt-disabled trap path (zalloc.c:6932 assertion); the instruction word is dropped
+# and only the sequence-number commit stays.
+dagu-trap-nocopyin.patch
