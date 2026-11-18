@@ -13,8 +13,8 @@
 | ③ | GPU（A650） | 无（`CONFIG_XNU_NATIVE_ADRENO` 未开） | ZAP/SQE/GMU 固件、SMMU、bank0 映射 | `A650Gmu` kit（pipa 已写）+ `FFT-infra/Adreno650`（alioth 实机到桌面） | M–L（1–3 周） | **高**：ZAP 签名、bank0 不可映射 | **3** |
 | ④ | Metal | 无 | ③ + Turnip/插件/GPU addon | `AdrenoMetal`（`os_abi` 已含 21H461） | M（天级，依赖③） | 中 | 4 |
 | ⑤ | 音频 | 无 | CS35L41/WSA881x、GENI I2C/SoundWire、ADSP | 无现成组件 | ? | 高：iOS 音频栈与 Qualcomm 拓扑不匹配 | 5 |
-| ⑥ | 视频编解码 | 无（SpringBoard/mediaserverd 疑似因此 SIGTRAP） | Venus ≠ Apple H9；只能打桩或软件回退 | 无 | ? | 高：不可真正驱动 | 6 |
-| ⑦ | NPU | 无 | ANE ≠ Hexagon | 无 | — | 极高：短期不可行 | 7 |
+| ⑥ | 视频编解码 | 无 | Venus ≠ Apple H9；走软件解/打桩 | 无 | ? | 高：不可真正驱动 | 6 |
+| ⑦ | NPU | 本 OS 镜像无 ANE kext ⇒ 不阻塞 | — | — | — | 无（若将来要 CoreML 加速另立课题） | 不做 |
 
 ## 1. 依赖关系
 
@@ -105,28 +105,36 @@ Metal → `AdrenoMetal`(metal2vulkan) → Turnip(freedreno) → **Darwin KMD**�
 
 **进度**：`[ ] I2C 通道 [ ] Himax 初始化 [ ] HID 上报 [ ] 校准`
 
-## 5. 音频（优先级 5，调研中）
+## 5. 音频（优先级 5，调研完成）
 
-- **硬件**：CS35L41 智能功放（14 处节点）+ WSA881x（8 处）✅；是否有 WCD938x codec / SoundWire / ADSP 待确认。
-- **难点**：iOS 音频栈（AppleEmbeddedAudio/AppleHDA 一系）与 Qualcomm 的拓扑完全不同；需要判断"最小可用路由"与"只能打桩"的边界。
-- **状态**：调研智能体正在补（`plans/research/media-audio-video-npu.md`）。
+- **iOS 侧（✅ 从 IPSW kernelcache 抽出 237 个 kext 核对）**：iOS 17 用 **IOAudio2 家族**——`IOAudio2Family` + `AppleEmbeddedAudio`（PlugIns：`AppleCS42L83Audio`/`AppleCS46L10Audio`/`AppleHawkingAudio`/`AppleMAX98723Amp`）；**没有 AppleHDA，也不存在 IOAudioFamily(v1)**。匹配键全是 Apple 自有节点名（`audio-control,cs42l83` 等）⇒ CS35L41/WSA881x/WCD938x **没有任何现成 Apple 驱动可吃**。
+- **用户态**：内建音频是 **AudioServerPlugIn**（`BuiltinAudioPlugin.driver`，`kAudioServerPlugInTypeUUID`），其 `AudioServerPlugIn_IOKitUserClients` 列出 **`IOAudio2DeviceUserClient`**、二进制含 `ASDTIOA2Device` ⇒ 内核只需发布 IOAudio2 设备 nub + user client，用户态可自写 HAL 插件（sheng 有 `ShengAudioPlugIn.c` 形态）。风险：插件安装路径在 sealed root 上，**待验证**。
+- **dagu 硬件（✅ stock FDT）**：WCD938x（`bolero-cdc` + `rx/tx/wsa macro`）、**3 个 SoundWire master**、WSA881x ×4、CS35L41 ×4（I2C `0x41`，中断 `cs35l41_int_speaker/_rcv`）、ADSP/audioreach（`qcom,glink/adsp`、`smp2p-adsp`、`pil_adsp_region@8bb00000`、大量 `msm-dai-q6*`）。
+- **判定**：
+  - 让 Apple 驱动直接工作：**不可行**（personality 不匹配，且我们的 from-source 内核里没有这些 kext）。
+  - **最小出声（推荐先行）**：LPASS I2S/TDM → CS35L41 **直通模式**（不下 Cirrus DSP 固件）+ GENI I2C 配置；dagu 有 `QcomGeniSpi`，GENI I2C 可从 sheng `GeniI2c.h` 移植。
+  - 完整（麦克风/通话）：ADSP + GPR/audioreach + WCD938x/WSA881x，**1–3 月级**；sheng 的 `AdspProbe/ShengGpr/ShengAudioReach/AudioProbe` 是模板（`UniXNU/docs/porting/power.md` §2/§3）。
+  - 纯打桩可行但收益低，优先级取决于 §6 的 SIGTRAP 归因。
+- **文件级落点**：新增 `UniXNU-dagu/drivers/DaguAudio/`（`DaguAudioService.cpp`、`DaguCs35l41.c`、`GeniI2c.*`、`LpassI2s.c`、`hal/DaguAudioPlugIn.c`）、`scripts/build-dagu-audio.py`；`board.toml [kernel] archives += "build-dagu-audio.py"`、`kernel_args += dagu-audio=1`；defconfig 新开关（可能需要上游 PR，待定）；DTS 默认不加节点（沿用"驱动内常量"做法，避免 UFS 节点那类冻死问题）。
+- **需要用户提供**：`/vendor/etc/audio/*`（`audio_policy_configuration`、`mixer_paths`、`acdbdata`）、`/vendor/firmware/{cs35l41*,wsa881x*,adsp*}`、Android `dmesg`（I2C 总线/中断/复位 GPIO、SoundWire 枚举、LPASS 时钟与电源域）。
 
-**进度**：`[ ] 调研 [ ] 方案定稿 [ ] 实施`
+**进度**：☑ 调研 · ☐ 方案定稿 · ☐ 实施
 
-## 6. 视频编解码（优先级 6，调研中）
+## 6. 视频编解码（优先级 6，调研进行中）
 
-- **事实**：iOS 的硬件 codec 是 Apple 的（H9 等），dagu 是 Qualcomm Venus —— **无法直接驱动**。
-- **短期目标**：让 VideoToolbox 优雅降级而不是 `brk`（SpringBoard/mediaserverd 的 SIGTRAP 疑似源于此，需用暂存的 trap 探针进一步确认 pc）。
-- **状态**：调研中。
+- **硬解不可行**：Apple 侧靠 `AppleAVE2.kext` + `ave2` 设备树节点 + `AppleAVE2FW_H9.im4p`，dagu 是 Qualcomm **Venus**，两者硬件与私有 ABI 完全不同。
+- **软解有落点（待核）**：VideoToolbox 的解码器是用户态 CMClass 注册表，本镜像 `/System/Library/VideoDecoders/` 里只有插件形态（如 `AV1SW.metallib`），存在"注册纯软件解码器"的路线。
+- **呈现依赖**：IOSurface 在 dagu 内核已可用（日志 `IOSurfaceRoot::installMemoryRegions()`），但出帧上屏要 ③GPU/④Metal 或 ①显示。
+- **SIGTRAP 归因未定**：SpringBoard/mediaserverd 的 `brk #0`（`pc=0x1b642f2ec`）在 dyld 缓存里穷举 4 KB slide 后剩 `Network.framework` / `MediaToolbox.framework` 两解，**MediaToolbox 与媒体管线强相关**；需要用暂存的 trap 探针（`patches/xnu/dagu-trap-*.patch`）拿真正一致的记录再定。
 
-**进度**：`[ ] 调研 [ ] 打桩方案 [ ] 验证不崩`
+**进度**：☐ 调研 · ☐ 打桩/软解方案 · ☐ 验证不崩
 
-## 7. NPU（优先级 7，调研中）
+## 7. NPU（优先级 7，基本可划掉）
 
-- **事实**：iOS 用 ANE（`AppleNeuralEngine`/H11ANE 系），dagu 是 Hexagon（fastrpc/CDSP）—— 没有可行的短路径。
-- **状态**：调研中；预期结论为"长期不可行/需自研桥接"。
+- **关键发现（⚠️ 二手待核）**：本 IPSW 的 kernelcache（`kernelcache.release.ipad7`）解出的 237 个 kext 里**没有 ANE kext**；即这套 OS 镜像本身不依赖 ANE，CoreML 在没有 ANE 设备时按官方行为回落 CPU/GPU。
+- **结论**：**NPU 不阻塞本移植**；dagu 的 Hexagon 暂不需要驱动。若要跑 CoreML 加速，才需要另立"ANE 桥接 / Hexagon fastrpc"课题（长期、不推荐现在做）。
 
-**进度**：`[ ] 调研 [ ] 结论`
+**进度**：☑ 结论（不做） · ☐ 若将来需要再评估
 
 ## 8. 总体进度
 
