@@ -1080,6 +1080,13 @@ UFS controller      physical, already proven working
 | --- | --- | --- |
 | RamBlock | needs a seed or a store | `native_ram_block_volume_seed` present |
 | ShengUfs store | `storeMode() != 0` | **`data-persist=1` or `=2`** |
+
+> 2026-11-18: `data-persist=2` is now in `board.toml` `kernel_args`. The gates below were
+> written before the root boot worked; today `gHost.ready` and `gStoreGeometry` are set on
+> every boot (the diagnostic log window opens at the partition end), so the store opens with
+> the sweep above satisfied. The remaining requirement is a first boot with `data-reset=1`:
+> a blank window is kept as it is (`persist::Open::Kept`) and the Data volume stays read-only
+> until the overlay exists. See `CONFIGURATION.md`, "Data volume and its persistent store".
 | ShengUfs store | `gHost.ready` | `hostBringUp()`, reached from the probe modes |
 | ShengUfs store | `gStoreGeometry.valid` | root layout discovery |
 | ShengUfs driver | instance must exist at all | `native-ufs-probe=N` **and** an `IOPlatformExpertDevice` provider |

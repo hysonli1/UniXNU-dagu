@@ -40,8 +40,9 @@ extern struct boot_log_msgbuf *msgbufp;
 enum {
   LogBlock = 4096,
   LogMsgFirst = 1,
-  LogMsgBlocks = 32,
-  LogPeriodMs = 50,
+  LogMsgBlocks = 256,   // 1 MiB: the kernel msgbuf cap, set with msgbuf=1048576 in board.toml
+  LogPeriodMs = 400,    // 1 MiB every round at 50 ms would be 20 MB/s of forced-unit writes;
+                        // 400 ms keeps the media traffic the 32-block version had.
   LogMaxErrors = 3,
 };
 
@@ -112,7 +113,7 @@ static void writer(void *arg, wait_result_t result) {
   h.window_blocks = (uint32_t)blocks;
   h.msg_first = LogMsgFirst;
   h.msg_blocks = LogMsgBlocks;
-  h.slot_first = 33;
+  h.slot_first = LogMsgFirst + LogMsgBlocks;
   h.slot_blocks = 16;
   h.slot_count = 0;
   h.msg_mode = 0;  // linear: the whole message area is written each round
@@ -123,18 +124,29 @@ static void writer(void *arg, wait_result_t result) {
   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
   if (!f) f = 19200000;
   const uint64_t start = log_ticks();
+  int lastBufx = -1, lastSize = -1;
   for (;;) {
     if (boot_log_panicked) return;
     const uint64_t began = log_ticks();
     h.uptime_s = (uint32_t)((began - start) / f);
     h.rounds++;
+    // Nothing was added to the ring since the last round, so the linear copy would be byte for byte
+    // the same: skip the writes and the cache flush (the whole transcript shifts whenever a byte is
+    // appended, so a changed buffer is always rewritten in full).
+    const int bufx = msgbufp ? msgbufp->msg_bufx : -1;
+    const int msize = msgbufp ? msgbufp->msg_size : -1;
+    if (bufx == lastBufx && msize == lastSize) {IOSleep(LogPeriodMs); continue;}
+    lastBufx = bufx;
+    lastSize = msize;
     int ok = 1;
-    // Message buffer: copy and write the blocks that carry bytes.
+    // Message buffer: copy and write the blocks that carry bytes. 32 blocks (128 KiB) per call keeps
+    // one transfer at the size the store has always handled; the round ends with one cache flush.
     uint32_t n = copy_msgbuf(boot_log_buffer);
     h.msg_bytes = n;
     const uint32_t msgBlocks = n ? (n + LogBlock - 1) / LogBlock : 0;
     for (uint32_t at = 0; ok && at < msgBlocks;) {
       uint32_t chunk = msgBlocks - at;
+      if (chunk > 32) chunk = 32;
       if (chunk > LogMsgBlocks - at) chunk = LogMsgBlocks - at;
       if (!native_ufs_log_write(LogMsgFirst + at, chunk, boot_log_buffer + (uint64_t)at * LogBlock)) ok = 0;
       at += chunk;

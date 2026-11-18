@@ -1,4 +1,4 @@
-# Current configuration snapshot (2026-11-17)
+# Current configuration snapshot (2026-11-18)
 
 Everything on this page was read from the files it names, not from memory. When a document
 elsewhere disagrees with this page, check the file first; older documents describe earlier
@@ -16,23 +16,38 @@ states and several of them are deliberately kept as history.
 | `[payload] dram_size` | `0x1c0000000` (7 GiB) |
 | `[payload] size_mib` | 160 |
 | `[payload] title` | `UniXNU - iPadOS 17.7.11` |
+| `[payload] timeout` | 30 (menu stays readable during bring-up) |
+| `[payload.install]` | second entry `Install and boot`, confirm args `["", "data-reset=1"]` |
 
 ### Components
 
 ```toml
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "VerifiedRoot"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "VerifiedRoot"]
 ```
 
 ### Kernel arguments
 
 ```toml
-kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "native-ufs-probe=12", "log=1"]
+kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1",
+               "msgbuf=1048576", "data-persist=2", "data-reset=1"]
 ```
 
 `native-ufs-root=1` selects the root publication path. `native-ufs-diagnostics=1` makes the
 driver panic with its own stage name and register dump instead of returning silently; keep it
 while the ABI binding is incomplete, because a silent failure is indistinguishable from the
 driver not running at all.
+
+`msgbuf=1048576` raises the kernel message buffer from `CONFIG_MSG_BSIZE` (128 KiB) to the
+`MAX_MSG_BSIZE` cap (1 MiB, `bsd/kern/subr_log.c` `log_setsize`, applied from
+`oslog_init_msgbuf` when memory management is up). `package/BootLog.cpp` follows with
+`LogMsgBlocks = 256`: the log window's linear message area is one kernel buffer, so the two
+values move together.
+
+`data-persist=2` opens ShengUfs's persistent store window for writes
+(`native_ufs_store_mode`, `board.toml` note has the block reason). `data-reset=1` is temporary
+and only for the first boot: it lets RamBlock's overlay be created (`persist::Open::Fresh`);
+a blank window is otherwise kept untouched (`persist::Open::Kept`) and the Data volume stays
+read-only. The permanent form is the `[payload.install]` confirmation below.
 
 ### ADT
 
@@ -85,6 +100,33 @@ lba_bytes = 4096
 LBA 2686976..18067199 (58.67 GiB) for Android and created unixnu at
 LBA 18067200..30650111 (48 GiB) for UniXNU. `[userdata]` in this file describes the
 partition the root image goes into, and after the split that is unixnu.
+
+### Data volume and its persistent store
+
+The writable `/private/var` comes from the packed Data seed
+(`UniXNU/.cache/firmware/data-21H461.dbr`: `DBRDISK1`, version 1, 4096-byte pages,
+34,359,738,368 logical bytes = 32 GiB, 6 extents, 1,056,896 bytes of packed nonzero pages) that
+DarwinBoot hands over as `PackedRAMDisk`, so RamBlock publishes it as `disk2` and
+`kern_exec.c`'s `native_owner_data_prepare` mounts `disk2s1` at `/private/var`.
+
+A disk above 2 GiB has no volatile mode in `drivers/RamBlock/NativeRamBlock.cpp`: reads are
+served from the seed, and every write returns `kIOReturnNotReady` until the persistent store is
+attached (that is the `disk2: device is not ready` loop in `bootlog/boot-data3-20261118`).
+The store is a window at the end of the unixnu partition, sized `1 + bitmap + pages`:
+
+| Quantity | Value |
+| --- | --- |
+| partition | 12,582,912 × 4096 = 48 GiB (`0x113AF00..0x1D3AEFF`) |
+| pages for the 32 GiB seed | 8,388,608 |
+| bitmap blocks | 256 |
+| store window | 8,388,865 blocks = 32 GiB + 1 MiB |
+| `log-reserve` default | 262,144 blocks (1 GiB) at the partition end |
+| flashed root image | 9,382,658,048 bytes = 2,290,688 blocks |
+| store first LBA (relative) | 3,931,903 = 15.0 GiB, clear of the image |
+| slack after image and reserve | 1,640,191 blocks ≈ 6.25 GiB |
+
+`native_ufs_store_open` refuses the window unless `partition - blocks - reserve >= imageBlocks +
+1024`, so the numbers above are checked by the driver at boot, not by hand.
 
 ## Device tree — `dts/dagu.dts`
 

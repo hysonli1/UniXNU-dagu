@@ -112,12 +112,35 @@ loader = "firmware"
 title = "UniXNU - iPadOS 17.7.11"
 # Keep the menu on screen long enough to read and photograph during bring-up.
 timeout = 30
-kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1"]
+# Boot arguments handed to XNU with the entry.
+#   msgbuf=1048576    the kernel message buffer grows from CONFIG_MSG_BSIZE (128 KiB) to the
+#                     MAX_MSG_BSIZE cap (1 MiB); the boot log writes that whole area every round,
+#                     so the persistent window keeps eight times the history (package/BootLog.cpp
+#                     LogMsgBlocks follows).
+#   data-persist=2    opens the persistent Data store in the userdata partition for writes
+#                     (ShengUfs native_ufs_store_mode). The Data volume is a 32 GiB seed, which
+#                     has no volatile mode: RamBlock answers kIOReturnNotReady to every write
+#                     until the store is attached, and APFS then fails with "disk2: device is
+#                     not ready" in a loop.
+#   data-reset=1      TEMPORARY, for the first boot only: a blank window is otherwise kept as it
+#                     is (persist::Open::Kept) and Data stays read-only. This creates the overlay
+#                     once; remove it after the store exists, or every boot drops the written
+#                     pages. [payload.install] below is the permanent way to ask for it.
+kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1",
+               "msgbuf=1048576", "data-persist=2", "data-reset=1"]
+
 # No serial console on this tablet: the entry probe paints stage bars on the
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is
 # off because its padding cave is occupied in this kernel build.
 # Stage 4: reset six seconds after PE_create_console() returns, so one boot answers
 # whether the kernel got past the video console setup.
+# The second menu entry: the same kernel and seed behind a confirmation whose reset choice adds
+# data-reset=1 to that boot only (scripts/unixnu/payload.py builds id = "install").
+[payload.install]
+title = "Install and boot"
+confirm = "Start the Data store over?"
+confirm_titles = ["Keep Data", "Start over (data-reset)"]
+confirm_args = ["", "data-reset=1"]
 
 [package]
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
