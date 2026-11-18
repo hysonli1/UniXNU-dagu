@@ -1,5 +1,5 @@
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index 139be01..3d11f15 100644
+index 139be01..1e89129 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
 @@ -2485,6 +2485,29 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
@@ -32,3 +32,23 @@ index 139be01..3d11f15 100644
          __atomic_fetch_add (&native_ufs_integrity_failures, 1, __ATOMIC_RELAXED);
          return kIOReturnNotPrivileged;
        }
+@@ -3037,6 +3060,11 @@ bool NativeUfs::start (IOService *provider)
+ // block-scope declarations.
+ extern "C" void native_storage_base_init (void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
+ extern "C" void native_storage_ufs_init (void) __asm__("__GLOBAL__sub_I_NativeUfs.cpp");
++// dagu: the combined source-storage archive also carries NativeRamBlock.o, but its
++// class initializer never runs in that path, so the IOResources personality cannot
++// allocate it and the Data seed lookup returns ENOENT. Call it next to the others.
++extern "C" void native_storage_ram_init (void) __attribute__((weak_import))
++    __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
+ 
+ // The source-storage runtime entry, called from bsd/kern/bsd_init.c right after vfsinit()
+ // (dagu-source-storage-runtime.patch, the sheng source-storage-runtime.patch pattern). The
+@@ -3060,6 +3088,7 @@ extern "C" void native_source_storage_start (void)
+   if (!handle) panic ("NativeUfs: cannot begin class registration");
+   native_storage_base_init ();
+   native_storage_ufs_init ();
++  if (&native_storage_ram_init) native_storage_ram_init ();
+   const OSReturn registered = OSMetaClass::postModLoad (handle);
+   if (registered != kOSReturnSuccess) panic ("NativeUfs: class registration failed %x", registered);
+   IOLog ("NativeUfs: classes registered\n");
