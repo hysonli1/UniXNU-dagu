@@ -52,7 +52,7 @@ index 139be01..c690e33 100644
    const OSReturn registered = OSMetaClass::postModLoad (handle);
    if (registered != kOSReturnSuccess) panic ("NativeUfs: class registration failed %x", registered);
    IOLog ("NativeUfs: classes registered\n");
-@@ -3073,7 +3102,31 @@ extern "C" void native_source_storage_start (void)
+@@ -3073,7 +3102,36 @@ extern "C" void native_source_storage_start (void)
                       !driver->start (provider) ? "start" : nullptr;
    if (step) panic ("NativeUfs: driver %s failed (root step %u)", step, native_ufs_root_step);
    IOLog ("NativeUfs: driver started\n");
@@ -83,4 +83,9 @@ index 139be01..c690e33 100644
 +  // loads registers. Started after the log writer so a bus hang still has a trail.
 +  extern void dagu_gpu_probe_run (void) __attribute__((weak_import));
 +  if (&dagu_gpu_probe_run) dagu_gpu_probe_run ();
++  // dagu: GPU P1a staged power-on probe (package/DaguGpuPowerProbe.cpp). Same
++  // carrier archive as the read-only probe above; dagu-gpu-power=<mode>[,down]
++  // selects it. It writes GPUCC/GCC registers, so it stays a separate entry point.
++  extern void dagu_gpu_power_probe_run (void) __attribute__((weak_import));
++  if (&dagu_gpu_power_probe_run) dagu_gpu_power_probe_run ();
  }
