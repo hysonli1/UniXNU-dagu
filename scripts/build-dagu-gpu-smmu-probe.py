@@ -51,7 +51,8 @@ CXX_ONLY = [
 
 # The kit sources this probe needs (ArmSmmu4KLive/Streams/Mmio/TableMemory are not used:
 # no live arena, no stream programming, no MMIO helpers beyond our own callbacks).
-KIT_SOURCES = ["ArmSmmu4K.c", "ArmSmmu4KContext.c", "ArmSmmu4KProgram.c", "ArmSmmu4KAudit.c"]
+KIT_SOURCES = ["ArmSmmu4K.c", "ArmSmmu4KContext.c", "ArmSmmu4KProgram.c",
+               "ArmSmmu4KAudit.c", "ArmSmmu4KStreams.c"]
 
 
 def command_for(record, source, destination, extra):
@@ -141,7 +142,13 @@ def main():
     objects = []
     for name in KIT_SOURCES:
         obj = out / (Path(name).stem + ".o")
-        result = run(command_for(c_record, kit / name, obj, ["-I", str(kit)]),
+        # ArmSmmu4KStreams.c carries one -Wsign-conversion warning in the official kit
+        # (it is not modified here); silence that single diagnostic for this file only so
+        # a non-empty compile log keeps meaning "something new".
+        extra = ["-I", str(kit)]
+        if name == "ArmSmmu4KStreams.c":
+            extra.append("-Wno-sign-conversion")
+        result = run(command_for(c_record, kit / name, obj, extra),
                      cwd=c_record["directory"], log_path=out / (Path(name).stem + "-compile.log"))
         if result.returncode:
             raise SystemExit(f"{name} compile failed:" + (result.stdout or "")[-4000:]
@@ -192,7 +199,8 @@ def main():
     print(f"DaguGpuSmmuProbe: {archive} (kit: {kit})")
 
     for symbol in ("dagu_gpu_smmu_probe_run", "ArmSmmu4KBuild",
-                   "ArmSmmu4KProgramDisabledContext", "ArmSmmu4KObserveAuditedContext"):
+                   "ArmSmmu4KProgramDisabledContext", "ArmSmmu4KObserveAuditedContext",
+                   "ArmSmmu4KAttachStreams", "ArmSmmu4KObserveStreams"):
         if symbol not in symbols(archive):
             raise SystemExit(f"DaguGpuSmmuProbe: {symbol} missing from {archive}")
 

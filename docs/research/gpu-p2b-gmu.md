@@ -172,6 +172,87 @@ dagu-gmu: kit wants icache.iova=0x4000 bytes>=0x10000 dummy.iova=0x60000000
 
 两行并排看，任何一项不符都一眼可见（`io.bytes[]` 是 `A650GmuIo` 里三个窗口的字节数，kit 会逐个比对）。
 
+### 4.1b trace 的结论：缺的是 SMMU 使能 + GMU 流路由
+
+trace 把挂死点钉在 **phase 6 的第一条写**：
+
+```text
+dagu-gmu: phase 5 (?) begins
+dagu-gmu: w core +0x14608 = 0x06050200     HFI_SFR_ADDR：chip_id 已写入
+dagu-gmu: w core +0x14300 = 0x09c40400
+dagu-gmu: w core +0x143a0 = 0x00000f11
+dagu-gmu: phase 6 (?) begins
+dagu-gmu: w core +0x14404 = 0x00000000
+dagu-gmu: w core +0x14000 = 0x00000000     CM3_SYSRESET=0 —— 写完就死
+```
+
+phase 1–5 全部走完（固件块、boot 寄存器、HFI 地址/队列都写了），死在**释放 CM3 的瞬间**：
+CM3 真的开始执行，然后整机复位。原因不是 GMU 逻辑，而是**它取指要走的 SMMU 根本没用起来**：
+
+| 缺口 | 实测 | 后果 |
+|---|---|---|
+| 全局没使能 | `SCR0=0x00260406`：`SMMUEN=0`、`CLIENTPD=1` | 所有 client 事务 bypass ⇒ CM3 按物理地址取 `0x4000` |
+| 没有路由 | 6 组 `SMR[i]` 全 `valid=0` | 即使 `SMMUEN=1`，GMU 的 SID 也没有指向我们的 CB ⇒ fault |
+
+**修复（P2b 的第三步，在 `A650GmuLoadAndStartHfi` 之前）**：
+
+1. **从设备树解 SID**（不写死）：`SecureDTFindEntry("compatible", "qcom,smmu-gmu-kernel-cb")`
+   → 读 `iommus`（三个 cell：phandle, SID, MASK）。FDT cell 是 big-endian，iBoot 的 ADT 可能是
+   主机序，所以**两种解释都解出来并打印**，取合理的那一组（stock FDT：`iommus = <phandle 5 0x400>`）。
+2. **写路由：用 kit 的 `ArmSmmu4KAttachStreams()`，不手拼寄存器。**
+   上一版手写成 `S2CR = TYPE | CBNDX<<8` 是**错的**：SMMUv2（SMMU-500）的 S2CR 布局是
+   **`CBNDX=[7:0]`、`TYPE=[17:16]`（0=translate、1=bypass、2=fault）**，`MEMATTR=[22:20]`、
+   `PRIVCFG=[25:24]`。选中 bank 1 时 `0x101` 恰好被硬件解成 `CBNDX=1 + TYPE=0`，属于**侥幸正确**；
+   换成 bank 3 就会写成 CBNDX=1，直接路由错。现在改为：
+   - `ArmSmmu4KStream streams[] = {{slot, sid}, …}`（SID 与 SID|MASK 各一条精确 slot，
+     因为 vendor 的 mask 匹配一条 SMR 覆盖两个 SID，而 kit 只表达精确匹配）；
+   - kit 要求目标 S2CR **先处于 fault**，所以选槽后若 `TYPE != 2` 就先广播一行并写 fault；
+   - `ArmSmmu4KAttachStreams(&g_io, &state, streams, want, bank, &ctx, &result)`
+     （内部：先写 S2CR、再发布 SMR、逐项回读校验）；
+   - 再用 `ArmSmmu4KObserveStreams()` 回读校验，打印全部用 kit 的结构体字段
+     （`streams_verified`/`streams_faulted`/`scr0`/`global_fault`），不再用 `[1:0]` 那套解码。
+   - 构建脚本相应地把 `ArmSmmu4KStreams.c` 也编进 `libDaguGpuSmmuProbe.a`（原先只编了 4 个 .c），
+     并断言 `ArmSmmu4KAttachStreams` / `ArmSmmu4KObserveStreams` 两个符号存在。
+3. **开 SMMU**：`SCR0 = (old & ~0x3) | 0x1`（`SMMUEN=1`、`CLIENTPD=0`，其余位保留），
+   然后 **全局 TLBIALL(0x618) + TLBSYNC(0x7f0) + 轮询 TLBSTATUS(0x7f4) ≤100 次×10 µs**，
+   回读 `SCR0` 与 `GFSR`。
+4. 任何一步失败 → **不释放 CM3**，直接返回（失败只打印）。
+
+对应日志（新增）：
+
+```text
+dagu-gmu: dt gmu_kernel iommus cells=3 raw=0000019f 00000005 00000400 | be: phandle=0x19f sid=5 mask=0x400 | le: ...
+dagu-gmu: dt decode big-endian: sid=5 mask=0x400
+dagu-gmu: routing gmu sid=5 mask=0x400 (dt) to bank 1, then enabling the SMMU
+dagu-gmu: route slot 0 pre-state s2cr=0x14b24bff type=2 -> already fault
+dagu-gmu: attach success phase=… attached=1 verified=2 faulted=0 writes=… reads=… id0=0x4c017e06 scr0=0x00260406 global_fault=0x0
+dagu-gmu:   stream slot=0 sid=5 -> bank 1
+dagu-gmu:   stream slot=1 sid=1029 -> bank 1
+dagu-gmu: streams observed success verified=2 faulted=0 scr0=0x00260407 global_fault=0x0
+dagu-gmu: smmu scr0=0x00260406 (smmuen=0 clientpd=1) -> writing 0x00260407 (smmuen=1 clientpd=0)
+dagu-gmu: smmu scr0=0x00260407 after (smmuen=1 clientpd=0) enabled
+dagu-gmu: smmu tlb sync status=0x00000000 polls=N done
+dagu-gmu: smmu gfsr=0x00000000 after enable
+```
+
+**第五次上机（路由写不进去的教训，同日）**：`route slot 8 … MISMATCH`（读回全 0）。
+根因是**槽位越界**：这块 SMMU 只有 **6 个 SMR**（`ID0[7:0]=6`，level 1 早就打印过 `num_smr=6`），
+slot 8 是未实现寄存器，写被丢弃、读回 0——不是写路径坏了（同一轮 13 次 CB 写都成功）。
+修复：
+
+- 扫槽/选槽一律 `i < ID0.NUMSMR`（本机 6），`ArmSmmu4KAttachStreams` 的 `slot` 同样受限；
+  日志会先打印 `route: N SMR slot(s) to consider (ID0.NUMSMR=u)`。
+- `SecureDTFindEntry` 在 ADT 上返回 -1（没有 vendor 的 `compatible` 字符串），现在按
+  `compatible="qcom,smmu-gmu-kernel-cb"` → `name="gmu_kernel"` → `name="qcom,gmu"` **依次尝试**，
+  每次都打印 `dt lookup <prop>="<value>" rc=… hit/miss`，全部失败才回退 `sid=5 mask=0x400`（并说明依据）。
+- 如果某个 slot 连 **FAULT 预置**都写不进（`TYPE != 2`），不再直接失败，而是回退到**直写**路径
+  （`S2CR = CBNDX[7:0] | TYPE[17:16]=0`、`SMR = VALID|SID`，先 S2CR 后 SMR，逐条回读），
+  `ArmSmmu4KAttachStreams` 失败时也走同一条回退；两条路径各自打印结果。
+
+判据追加：`attach success … verified=2`、`streams observed success`、`smmu scr0 … enabled`、
+`tlb sync … done`、`gfsr=0`，然后才是
+`cold start success phase=8 … ready(fw=1 hfi=1)`。
+
 ### 4.2 用 trace 定位"挂在哪条寄存器写"
 
 第三次上机的现象：探针自己的 `cold start: RSC -> firmware -> boot regs -> reset release -> HFI`
@@ -275,17 +356,17 @@ dagu-gmu: windows core=0x3d6a000/0x30000 rscc=0x3de0000/0x10000 pdc=0xb290000/0x
 
 | 项 | 值 |
 |---|---|
-| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 18:25 CST 2026 ===` |
+| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 18:46 CST 2026 ===` |
 | 内核（历史：Argument 版 / Unmapped 版 / 挂死版） | `7ea6d01a…` / `f48cc8b1…` / `ea46eb67…` |
-| 内核（**本次，含 P2b**） | **`e7e88efc1ddd051dc3d07065bdf12bcf078217547136405db2dff01634e0518b`** |
-| `kernel.macho` | 127,586,304 B（比 P2a 基线 +73,728 B ≈ 固件 41,548 B + kit 代码），mtime `2026-11-18 18:25` |
-| payload | `292a27c68d1b15251e7cbefd60ee2894ab1c8e93dddf7f3dc4961cacd59b242b` |
-| boot image | `ba0750cb35879af5fefed15ee013215849709fbb3df9b21679c43cd2d5009c98` |
+| 内核（**本次，含 P2b**） | **`038dd8e781ce5951e840ba5818b5ddf77119a035d566c33179475215e6f89af5`** |
+| `kernel.macho` | 127,602,688 B（比 P2a 基线 +90,112 B ≈ 固件 41,548 B + SMMU 流/使能代码 + kit streams），mtime `2026-11-18 18:46` |
+| payload | `e77f21076c815215c6b6c8c155faf16d91429ee97b140d5dfa3ca49d6f89b38b` |
+| boot image | `892343d2a257c467a7358510923d2c5b2b247f3cd0f1bbf85973c9b5a871f3cb` |
 | 编译日志 | `build/dagu-gmu-probe/*-compile.log`（含改过的 `A650Gmu-compile.log`）与 `DaguGpuSmmuProbe-compile.log` **全部 0 字节**（`-Werror`） |
 
 ```text
 $ strings -a kernel/kernel.macho | grep -c "^dagu-gmu:"
-35
+61
 $ strings -a kernel/kernel.macho | grep "^dagu-gmu:" | head -5
 dagu-gmu: window map refused
 dagu-gmu: probe start level=%u preconditions pwr_on=%u ahb_on=%u cx_gmu_on=%u

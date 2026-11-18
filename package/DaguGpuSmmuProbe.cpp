@@ -70,12 +70,14 @@
 #include <IOKit/IOTypes.h>
 #include <mach/mach_time.h>
 #include <mach/vm_types.h>
+#include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 
 #include "A650Gmu.h"
 #include "AdrenoFirmware.h"
 #include "ArmSmmu4KAudit.h"
+#include "ArmSmmu4KStreams.h"
 
 /* The three kernel symbols this probe needs beyond IOKit.  Declared by hand for the same
  * reason package/DaguGpuProbe.cpp does it: including IOLib.h/caches_internal.h pulls
@@ -1088,6 +1090,276 @@ void InitGmuIo(void)
 	g_gmuServices.wait_us = GmuWaitUs;
 }
 
+/* --- GMU stream route + global SMMU enable (P2b) -------------------------- */
+/*
+ * Measured 2026-11-18: with the context bank programmed and the CM3 released, the tablet
+ * reset immediately after `w core +0x14000 = 0` (CM3_SYSRESET).  The reason was that the
+ * SMMU was never switched on for the GMU: SCR0 read 0x00260406 (SMMUEN=0, CLIENTPD=1 -
+ * "everything bypasses") and every SMR had VALID=0, so the CM3's first instruction fetch
+ * through IOVA 0x4000 either bypassed to physical 0x4000 or faulted.
+ *
+ * So before the cold start: route the GMU's stream to our bank with exact-match SMR/S2CR
+ * entries, then enable the SMMU, then invalidate.
+ */
+
+constexpr uint32_t kSmmuTlbAll = 0x618;      /* global space 0: sTLBIALL */
+constexpr uint32_t kSmmuTlbSync = 0x7f0;     /* sTLBSYNC (write to start) */
+constexpr uint32_t kSmmuTlbStatus = 0x7f4;   /* sTLBSTATUS, bit0 = busy */
+
+struct GmuStream {
+	uint32_t sid;
+	uint32_t mask;
+	bool from_dt;
+	bool decoded;
+};
+
+uint32_t CellBig(const uint8_t *raw, unsigned index)
+{
+	const uint8_t *at = raw + index * 4u;
+	return ((uint32_t)at[0] << 24) | ((uint32_t)at[1] << 16) | ((uint32_t)at[2] << 8) |
+	    at[3];
+}
+
+uint32_t CellLittle(const uint8_t *raw, unsigned index)
+{
+	const uint8_t *at = raw + index * 4u;
+	return ((uint32_t)at[3] << 24) | ((uint32_t)at[2] << 16) | ((uint32_t)at[1] << 8) |
+	    at[0];
+}
+
+/* The GMU's IOVA stream comes from the device tree: the gmu_kernel node's
+ * iommus = <&kgsl_smmu SID MASK> (qcom two-cell form, so three cells in the raw blob).
+ * Read it instead of hard-coding: the stock FDT has SID 5 / mask 0x400, and a wrong SID
+ * would simply leave the CM3 unfetched again.  FDT cells are big-endian; an iBoot-built
+ * ADT keeps host order, so both readings are decoded, sanity-checked and printed. */
+GmuStream DecodeGmuStream(void)
+{
+	GmuStream out = {};
+	out.sid = 5;          /* the stock FDT's value, used only if the tree cannot be read */
+	out.mask = 0x400;
+	out.from_dt = false;
+	out.decoded = false;
+
+	DTEntry entry = nullptr;
+	/* The ADT this board boots from may not carry the vendor 'compatible' string, so try
+	 * the node name as well and print every attempt: a silent fallback is how a wrong SID
+	 * survives to the hardware. */
+	static const struct {
+		const char *property;
+		const char *value;
+	} kLookups[] = {
+		{ "compatible", "qcom,smmu-gmu-kernel-cb" },
+		{ "name", "gmu_kernel" },
+		{ "name", "qcom,gmu" },
+	};
+	int found = -1;
+	for (unsigned i = 0; i < sizeof(kLookups) / sizeof(kLookups[0]); ++i) {
+		entry = nullptr;
+		found = SecureDTFindEntry(kLookups[i].property, kLookups[i].value, &entry);
+		kprintf("dagu-gmu: dt lookup %s=\"%s\" rc=%d %s\n", kLookups[i].property,
+		    kLookups[i].value, found,
+		    (found == 0 && entry) ? "hit" : "miss");
+		if (found == 0 && entry) {
+			break;
+		}
+	}
+	if (found != 0 || !entry) {
+		kprintf("dagu-gmu: dt: gmu_kernel node not found by any key; falling back to "
+		        "sid=5 mask=0x400 from the stock FDT (iommus = <phandle 5 0x400>)\n");
+		return out;
+	}
+	const void *value = nullptr;
+	uint32_t length = 0;   /* SecureDTGetProperty takes an unsigned int length */
+	if (SecureDTGetProperty(entry, "iommus", &value, &length) != 0 || !value ||
+	    length < 12u) {
+		kprintf("dagu-gmu: dt: gmu_kernel iommus unreadable (len=%lu); falling back\n",
+		    (unsigned long)length);
+		return out;
+	}
+	const uint8_t *raw = reinterpret_cast<const uint8_t *>(value);
+	const unsigned cells = (unsigned)(length / 4u);
+	const uint32_t be0 = CellBig(raw, 0), be1 = CellBig(raw, 1), be2 = CellBig(raw, 2);
+	const uint32_t le0 = CellLittle(raw, 0), le1 = CellLittle(raw, 1),
+	    le2 = CellLittle(raw, 2);
+	kprintf("dagu-gmu: dt gmu_kernel iommus cells=%u raw=%08x %08x %08x | be: phandle=0x%x "
+	        "sid=%u mask=0x%x | le: phandle=0x%x sid=%u mask=0x%x\n",
+	    cells, be0, be1, be2, be0, be1, be2, le0, le1, le2);
+
+	const bool be_ok = be0 != 0u && be0 <= 0xffffu && be1 < 0x8000u && be2 < 0x100000u;
+	const bool le_ok = le0 != 0u && le0 <= 0xffffu && le1 < 0x8000u && le2 < 0x100000u;
+	if (be_ok || !le_ok) {
+		out.sid = be1;
+		out.mask = be2;
+		out.decoded = be_ok;
+		kprintf("dagu-gmu: dt decode %s: sid=%u mask=0x%x\n", be_ok ? "big-endian" :
+		    "big-endian (no plausible reading)", out.sid, out.mask);
+	} else {
+		out.sid = le1;
+		out.mask = le2;
+		out.decoded = true;
+		kprintf("dagu-gmu: dt decode little-endian: sid=%u mask=0x%x\n", out.sid,
+		    out.mask);
+	}
+	out.from_dt = true;
+	if (!out.decoded) {
+		out.sid = 5;
+		out.mask = 0x400;
+		kprintf("dagu-gmu: dt decode implausible; falling back to sid=5 mask=0x400\n");
+	}
+	return out;
+}
+
+/* Last-resort routing when ArmSmmu4KAttachStreams cannot run (a slot that will not take
+ * the FAULT pre-state).  Writes the same fields the kit writes, with the correct SMMUv2
+ * layout: S2CR = CBNDX[7:0] | TYPE[17:16]<<16 with TYPE 0 = translate; SMR = VALID |
+ * exact SID.  S2CR first, then SMR; both read back. */
+bool DirectRoute(const GmuStream &stream, unsigned bank, const unsigned *slots,
+    unsigned count, const uint16_t *sids)
+{
+	kprintf("dagu-gmu: direct route fallback for %u slot(s) -> bank %u\n", count, bank);
+	for (unsigned i = 0; i < count; ++i) {
+		const uint32_t s2cr = (bank & 0xffu) | (0u << 16);   /* CBNDX, TYPE=translate */
+		const uint32_t smr = (1u << 31) | sids[i];           /* VALID, MASK=0 exact */
+		kprintf("dagu-gmu:   w smr[%u] s2cr=0x%08x (bank %u translate) smr=0x%08x "
+		        "sid=%u\n", slots[i], s2cr, bank, smr, sids[i]);
+		Write32(kWinSmmu, kSmmuS2cr(slots[i]), s2cr);
+		Barrier();
+		Write32(kWinSmmu, kSmmuSmr(slots[i]), smr);
+		Barrier();
+		const uint32_t s2cr_back = Read32(kWinSmmu, kSmmuS2cr(slots[i]));
+		const uint32_t smr_back = Read32(kWinSmmu, kSmmuSmr(slots[i]));
+		kprintf("dagu-gmu:   ^ smr[%u] s2cr=0x%08x (want 0x%08x) smr=0x%08x "
+		        "(want 0x%08x) %s\n", slots[i], s2cr_back, s2cr, smr_back, smr,
+		    (s2cr_back == s2cr && smr_back == smr) ? "ok" : "MISMATCH");
+		if (s2cr_back != s2cr || smr_back != smr) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Route the GMU's streams with the kit's own stream API instead of hand-built S2CR/SMR
+ * words.  This matters: on SMMUv2 the S2CR layout is CBNDX=[7:0], TYPE=[17:16]
+ * (0=translate, 1=bypass, 2=fault), NOT the [1:0]+<<8 shape - hand-writing it only worked
+ * for bank 1 by coincidence, and would silently route to the wrong bank for any other.
+ *
+ * ArmSmmu4KAttachStreams requires every target S2CR to already be FAULT and every valid
+ * target SMR to be an exact match, so free slots are prepared (S2CR = fault) first.
+ * Exact-match entries are used for the SID and, when the DT carries a mask, for SID|MASK:
+ * the vendor entry is mask-matching, and two exact slots cover the same two SIDs. */
+bool RouteGmuStream(const GmuStream &stream, unsigned bank,
+    const ArmSmmu4KContextConfig &ctx, unsigned num_smr)
+{
+	/* Only ID0.NUMSMR slots exist (6 on this board): writing slot 8 is an unimplemented
+	 * register, which silently reads back 0 and looked like a broken write path. */
+	const unsigned slot_limit = (num_smr < 128u) ? num_smr : 128u;
+	uint16_t sids[2] = { (uint16_t)stream.sid, (uint16_t)stream.sid };
+	unsigned want = 1;
+	if (stream.mask != 0u && (stream.sid | stream.mask) != stream.sid) {
+		sids[1] = (uint16_t)(stream.sid | stream.mask);
+		want = 2;
+	}
+	if (want > 2u) {
+		return false;
+	}
+
+	unsigned slots[2] = { 0xffu, 0xffu };
+	unsigned have = 0;
+	kprintf("dagu-gmu: route: %u SMR slot(s) to consider (ID0.NUMSMR=%u)\n", slot_limit,
+	    num_smr);
+	for (unsigned i = 0; i < slot_limit && have < want; ++i) {
+		uint32_t smr = 0, s2cr = 0;
+		if (g_io.read32(nullptr, kSmmuSmr(i), &smr) ||
+		    g_io.read32(nullptr, kSmmuS2cr(i), &s2cr)) {
+			kprintf("dagu-gmu: route: reading smr[%u]/s2cr[%u] failed\n", i, i);
+			return false;
+		}
+		if ((smr >> 31) & 1u) {
+			continue;   /* slot already owns a stream */
+		}
+		slots[have++] = i;   /* claim it before priming, so a fallback covers it too */
+		/* S2CR: [7:0] CBNDX, [17:16] TYPE (0 translate, 1 bypass, 2 fault). */
+		const unsigned type = (s2cr >> 16) & 3u;
+		if (type != 2u) {
+			const uint32_t fault = 2u << 16;   /* CBNDX 0, TYPE=fault */
+			kprintf("dagu-gmu: route slot %u pre-state s2cr=0x%08x type=%u -> writing "
+			        "0x%08x (fault), the kit's precondition\n", i, s2cr, type, fault);
+			Write32(kWinSmmu, kSmmuS2cr(i), fault);
+			Barrier();
+			const uint32_t back = Read32(kWinSmmu, kSmmuS2cr(i));
+			if (((back >> 16) & 3u) != 2u) {
+				kprintf("dagu-gmu: route slot %u did not take the fault state "
+				        "(0x%08x); the kit path is unavailable for it\n", i, back);
+				return DirectRoute(stream, bank, slots, have, sids);
+			}
+		}
+	}
+	if (have < want) {
+		kprintf("dagu-gmu: route: only %u free stream slot(s), need %u\n", have, want);
+		return false;
+	}
+
+	ArmSmmu4KStream streams[2] = { { slots[0], sids[0] }, { slots[1], sids[1] } };
+	ArmSmmu4KStreamState state = {};
+	ArmSmmu4KStreamResult attach = {};
+	const ArmSmmu4KStatus attached = ArmSmmu4KAttachStreams(&g_io, &state, streams, want,
+	    bank, &ctx, &attach);
+	kprintf("dagu-gmu: attach %s phase=%u attached=%u verified=%u faulted=%u writes=%u "
+	        "reads=%u id0=0x%08x scr0=0x%08x global_fault=0x%08x\n",
+	    StatusName(attached), attach.phase, attach.streams_verified, state.attached,
+	    attach.streams_faulted, attach.writes, attach.reads, attach.id0, attach.scr0,
+	    attach.global_fault);
+	for (unsigned i = 0; i < state.count && i < 2u; ++i) {
+		kprintf("dagu-gmu:   stream slot=%u sid=%u -> bank %u\n", state.streams[i].slot,
+		    state.streams[i].sid, state.bank);
+	}
+	if (attached != ArmSmmu4KSuccess) {
+		kprintf("dagu-gmu: attach failed (%s); trying the direct route\n",
+		    StatusName(attached));
+		return DirectRoute(stream, bank, slots, have, sids);
+	}
+
+	ArmSmmu4KStreamResult observe = {};
+	const ArmSmmu4KStatus observed = ArmSmmu4KObserveStreams(&g_io, &state, &ctx,
+	    &observe);
+	kprintf("dagu-gmu: streams observed %s verified=%u faulted=%u scr0=0x%08x "
+	        "global_fault=0x%08x\n",
+	    StatusName(observed), observe.streams_verified, observe.streams_faulted,
+	    observe.scr0, observe.global_fault);
+	return observed == ArmSmmu4KSuccess;
+}
+
+/* SMMUEN=1 with the client port enabled, then a global TLBIALL and a bounded TLBSYNC. */
+bool EnableSmmu(void)
+{
+	const uint32_t scr0 = Read32(kWinSmmu, kSmmuScr0);
+	const uint32_t want = (scr0 & ~0x3u) | 0x1u;   /* SMMUEN=1, CLIENTPD=0 */
+	kprintf("dagu-gmu: smmu scr0=0x%08x (smmuen=%u clientpd=%u) -> writing 0x%08x "
+	        "(smmuen=1 clientpd=0)\n", scr0, scr0 & 1u, (scr0 >> 1) & 1u, want);
+	Write32(kWinSmmu, kSmmuScr0, want);
+	Barrier();
+	const uint32_t after = Read32(kWinSmmu, kSmmuScr0);
+	kprintf("dagu-gmu: smmu scr0=0x%08x after (smmuen=%u clientpd=%u) %s\n", after,
+	    after & 1u, (after >> 1) & 1u, (after & 1u) ? "enabled" : "NOT ENABLED");
+
+	Write32(kWinSmmu, kSmmuTlbAll, 0u);
+	Write32(kWinSmmu, kSmmuTlbSync, 0xffffffffu);
+	Barrier();
+	uint32_t status = 0xffffffffu;
+	unsigned polls = 0;
+	for (; polls < 100u; ++polls) {
+		status = Read32(kWinSmmu, kSmmuTlbStatus);
+		if ((status & 1u) == 0u) {
+			break;
+		}
+		IODelay(10);
+	}
+	kprintf("dagu-gmu: smmu tlb sync status=0x%08x polls=%u %s\n", status, polls,
+	    (status & 1u) ? "TIMEOUT" : "done");
+	kprintf("dagu-gmu: smmu gfsr=0x%08x after enable\n", Read32(kWinSmmu, kSmmuGfsr));
+	return (after & 1u) != 0u;
+}
+
 const char *FirmwareStatusName(AdrenoFirmwareResult status)
 {
 	switch (status) {
@@ -1191,7 +1463,7 @@ void PrintGmuState(const char *when)
 
 bool GmuInstallContext(const SmmuGeometry &g, uint32_t id0, uint32_t id2, unsigned bank,
     const Allocation &pool, const ArmSmmu4KRange *ranges, unsigned count,
-    unsigned leaf_budget)
+    unsigned leaf_budget, ArmSmmu4KContextConfig *ctx_out)
 {
 	const unsigned output_bits = WidthBits((id2 >> 4) & 15u);
 	if (output_bits == 0u) {
@@ -1247,6 +1519,8 @@ bool GmuInstallContext(const SmmuGeometry &g, uint32_t id0, uint32_t id2, unsign
 		    id2);
 		return false;
 	}
+
+	*ctx_out = ctx;   /* the stream attachment needs the same encoded context */
 
 	ArmSmmu4KProgramResult program = {};
 	const ArmSmmu4KStatus status = ArmSmmu4KProgramDisabledContext(&g_io, bank, &ctx,
@@ -1326,7 +1600,8 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		kprintf("dagu-gmu: no free context bank; nothing written\n");
 		return;
 	}
-	if (!GmuInstallContext(g, id0, id2, bank, pool, ranges, 4, 4200)) {
+	ArmSmmu4KContextConfig ctx = {};
+	if (!GmuInstallContext(g, id0, id2, bank, pool, ranges, 4, 4200, &ctx)) {
 		kprintf("dagu-gmu: the GMU context did not verify; not touching the GMU\n");
 		IOFreeContiguous(hfi.cpu, hfi.bytes);
 		IOFreeContiguous(log.cpu, log.bytes);
@@ -1367,6 +1642,21 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	    (unsigned long long)kGmuBase, kGmuBytes, (unsigned long long)kRsccBase,
 	    kRsccBytes, (unsigned long long)kPdcBase, kPdcBytes, A650_GMU_CORE_BYTES,
 	    A650_GMU_RSCC_BYTES, A650_GMU_PDC_BYTES);
+
+	/* Route the GMU's stream to this bank and switch the SMMU on *before* the CM3 is
+	 * released: an un-routed or disabled SMMU is exactly what killed the previous run at
+	 * the CM3_SYSRESET write. */
+	const GmuStream stream = DecodeGmuStream();
+	kprintf("dagu-gmu: routing gmu sid=%u mask=0x%x (%s) to bank %u, then enabling the "
+	        "SMMU\n", stream.sid, stream.mask, stream.from_dt ? "dt" : "fallback", bank);
+	if (!RouteGmuStream(stream, bank, ctx, g.num_smr)) {
+		kprintf("dagu-gmu: stream routing failed; not releasing the CM3\n");
+		return;
+	}
+	if (!EnableSmmu()) {
+		kprintf("dagu-gmu: the SMMU did not enable; not releasing the CM3\n");
+		return;
+	}
 
 	PrintFirmwarePlan();
 
