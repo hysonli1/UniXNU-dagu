@@ -57,3 +57,7 @@ dagu-trap-report.patch
 # sleh_synchronous keeps the last 64 traps and exit1 prints the newest one belonging to a
 # process that a signal killed (pc/lr/far/esr included).
 dagu-trap-record.patch
+# dagu-trap-commit.patch: the record now commits with a sequence number stored last (the
+# pid-first version let exit1 print a half-written entry) and carries the instruction word
+# COPYIN- ed from pc, so the log says what trapped and not only where.
+dagu-trap-commit.patch
