@@ -1,0 +1,122 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 39fa79e..f56a836 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1613,13 +1613,40 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	// namespace/code, so the boot log says how a process died when userland cannot write a report.
+ 	{
+ 		static int dagu_exit_lines;
++		// dagu: the trap ring sleh_synchronous fills (osfmk/arm64/sleh.c).
++		extern struct {
++			int pid;
++			uint32_t class, esr;
++			uint64_t pc, lr, far;
++		} dagu_traps[64];
++		extern volatile uint32_t dagu_trap_seq;
+ 		if (p->p_ppid == 1 && dagu_exit_lines < 200) {
+ 			dagu_exit_lines++;
+-			printf("[dagu] exit pid=%d comm=%s status=%#x sig=%d code=%d reason=%d:%#x\n",
+-			    p->p_pid, p->p_comm, rv,
+-			    WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WIFEXITED(rv) ? WEXITSTATUS(rv) : 0,
+-			    exit_reason != OS_REASON_NULL ? exit_reason->osr_namespace : 0,
+-			    exit_reason != OS_REASON_NULL ? exit_reason->osr_code : 0);
++			uint32_t dagu_seq = __atomic_load_n(&dagu_trap_seq, __ATOMIC_ACQUIRE);
++			uint32_t dagu_seen = 0;
++			for (; dagu_seen < dagu_seq && dagu_seen < 64; dagu_seen++) {
++				uint32_t slot = (dagu_seq - 1 - dagu_seen) % 64;
++				if (dagu_traps[slot].pid == p->p_pid) break;
++			}
++			if (WIFSIGNALED(rv) && dagu_seen < dagu_seq && dagu_seen < 64) {
++				// The newest trapping instruction of this process: its pc names the library.
++				uint32_t slot = (dagu_seq - 1 - dagu_seen) % 64;
++				printf("[dagu] exit pid=%d comm=%s status=%#x sig=%d code=%d reason=%d:%#x "
++				    "trap=%#x pc=%#llx lr=%#llx far=%#llx esr=%#x\n",
++				    p->p_pid, p->p_comm, rv,
++				    WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WIFEXITED(rv) ? WEXITSTATUS(rv) : 0,
++				    exit_reason != OS_REASON_NULL ? exit_reason->osr_namespace : 0,
++				    exit_reason != OS_REASON_NULL ? exit_reason->osr_code : 0,
++				    (unsigned int)dagu_traps[slot].class, (unsigned long long)dagu_traps[slot].pc,
++				    (unsigned long long)dagu_traps[slot].lr, (unsigned long long)dagu_traps[slot].far,
++				    (unsigned int)dagu_traps[slot].esr);
++			} else {
++				printf("[dagu] exit pid=%d comm=%s status=%#x sig=%d code=%d reason=%d:%#x\n",
++				    p->p_pid, p->p_comm, rv,
++				    WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WIFEXITED(rv) ? WEXITSTATUS(rv) : 0,
++				    exit_reason != OS_REASON_NULL ? exit_reason->osr_namespace : 0,
++				    exit_reason != OS_REASON_NULL ? exit_reason->osr_code : 0);
++			}
+ 		}
+ 	}
+ 	p->p_lflag |= jetsam_flags;
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index f36b062..3898674 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -604,6 +604,18 @@ is_platform_error(uint32_t esr)
+ 	return fault_code == FSC_SYNC_PARITY;
+ }
+ 
++// dagu: user-mode synchronous exceptions, for exit1() (bsd/kern/kern_exit.c) to report. Written
++// from the exception path, which may not print; read once a process's death is known. The same
++// struct is declared in kern_exit.c.
++#define DAGU_TRAP_SLOTS 64
++struct dagu_trap {
++	int pid;
++	uint32_t class, esr;
++	uint64_t pc, lr, far;
++};
++struct dagu_trap dagu_traps[DAGU_TRAP_SLOTS];
++volatile uint32_t dagu_trap_seq;
++
+ void
+ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
+ {
+@@ -614,10 +626,6 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far, __unused
+ 	int                    preemption_level = sleh_get_preemption_level();
+ #endif
+ 	expected_fault_handler_t expected_fault_handler = NULL;
+-	extern int printf(const char *format, ...) __printflike(1, 2);
+-	extern void proc_name_kdp(struct proc *p, char *buf, int size);
+-	char                    dagu_comm[17] = "?";
+-	static int              dagu_trap_lines;
+ #ifdef CONFIG_XNUPOST
+ 	expected_fault_handler_t saved_expected_fault_handler = NULL;
+ 	uintptr_t saved_expected_fault_addr = 0;
+@@ -646,22 +654,23 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far, __unused
+ #endif
+ 	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
+ 
+-	// dagu: name a user-mode synchronous exception. The processes on this board die of SIGTRAP
+-	// (EXC_BREAKPOINT from an explicit brk), which is how libdispatch, libxpc and framework
+-	// assertions kill a client, and their .ips crash report is data protected until the first
+-	// unlock, a state this boot never reaches. pc names the library that trapped, far and esr name
+-	// the fault. Rate limited: a boot prints at most a page of them.
+-	if (is_user && dagu_trap_lines < 60 &&
+-	    (class == ESR_EC_UNCATEGORIZED || class == ESR_EC_BRK_AARCH64 ||
++	// dagu: record a user-mode synchronous exception for exit1() to print. Nothing is printed
++	// here: this path runs with interrupts disabled and the serial console panics on console I/O
++	// from that context ("Console I/O from interrupt-disabled context @serial_console.c:175"),
++	// which is what the first version of this probe did to the board. The ring matters because
++	// every demand-paging abort passes through here, so the record the process dies next to is not
++	// necessarily the last one taken.
++	if (is_user && (class == ESR_EC_UNCATEGORIZED || class == ESR_EC_BRK_AARCH64 ||
+ 	    class == ESR_EC_PTRAUTH_INSTR_TRAP || class == ESR_EC_IABORT_EL0 ||
+ 	    class == ESR_EC_DABORT_EL0)) {
+-		dagu_trap_lines++;
+-		proc_name_kdp(current_proc(), dagu_comm, (int)sizeof dagu_comm);
+-		printf("[dagu] trap pid=%d comm=%s class=%#x pc=%#llx lr=%#llx far=%#llx esr=%#x\n",
+-		    task_pid(current_task()), dagu_comm, (unsigned int)class,
+-		    (unsigned long long)get_saved_state_pc(state),
+-		    (unsigned long long)get_saved_state_lr(state),
+-		    (unsigned long long)far, (unsigned int)esr);
++		uint32_t slot = __atomic_fetch_add(&dagu_trap_seq, 1, __ATOMIC_RELAXED) % DAGU_TRAP_SLOTS;
++		dagu_traps[slot].pid = task_pid(current_task());
++		dagu_traps[slot].class = (uint32_t)class;
++		dagu_traps[slot].esr = esr;
++		dagu_traps[slot].pc = get_saved_state_pc(state);
++		dagu_traps[slot].lr = get_saved_state_lr(state);
++		dagu_traps[slot].far = far;
++		__atomic_thread_fence(__ATOMIC_RELEASE);
+ 	}
+ 
+ #if CONFIG_SPTM

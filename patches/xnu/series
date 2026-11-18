@@ -9,6 +9,11 @@
 # OS-level XnuPrelink patches. The board no longer reads the official
 # os:patches/xnu/series: its zzz-boot-progress entry duplicates ours and would
 # apply before sheng-platform-power (fails hunk 4 of bsd/kern/bsd_init.c).
+# dagu-driverkit-headers.patch: creates the DriverKit and TrustCache headers that newer xnu
+# omits, which scripts/prepare-xnu-source.py otherwise restores from
+# raw.githubusercontent.com - unreachable from this host. The restore skips existing files,
+# so the patch keeps every kernel build offline and reproducible.
+dagu-driverkit-headers.patch
 component:XnuPrelink/patches/xnu-10063.141.1-security-init.patch
 component:XnuPrelink/patches/xnu-10063.141.1-sparse-index.patch
 # sheng-platform-power.patch: calls sheng_pmgr_run() from bsd_init. Without PMGR the boot
@@ -47,3 +52,8 @@ dagu-death-report.patch
 # exception. SpringBoard and mediaserverd die of SIGTRAP here, and the pc is the only
 # thing that names the library which trapped (their .ips is data protected).
 dagu-trap-report.patch
+# dagu-trap-record.patch: the trap path runs with interrupts disabled, where the serial
+# console panics on console I/O ("Console I/O from interrupt-disabled context"), so
+# sleh_synchronous keeps the last 64 traps and exit1 prints the newest one belonging to a
+# process that a signal killed (pc/lr/far/esr included).
+dagu-trap-record.patch

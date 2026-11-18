@@ -168,6 +168,7 @@ alone was chosen for bring-up.
 
 | Patch | Purpose |
 | --- | --- |
+| `dagu-driverkit-headers.patch` | creates the DriverKit/TrustCache headers newer xnu omits, so the build needs no raw.githubusercontent.com |
 | `arch:patches/xnu/sheng-platform-power.patch` | adds the `XNU_SHENG_PMGR` block to `bsd_init` |
 | `arch:patches/xnu/zzz-boot-progress.patch` | boot progress hooks; needs the block above |
 | `dagu-video-physical.patch` | map the frame buffer the firmware hands over |
@@ -178,6 +179,7 @@ alone was chosen for bring-up.
 | `dagu-panic-capture.patch` | 64 KiB `debug_buf`, debugger entry line, backtrace, three flushes |
 | `dagu-death-report.patch` | `psignal` names a fatal signal; `exit1` prints a launcher child's wait status and exit reason |
 | `dagu-trap-report.patch` | `sleh_synchronous` prints pid/comm/pc/lr/far/esr for a user-mode synchronous exception |
+| `dagu-trap-record.patch` | traps are recorded (interrupts are off there) and `exit1` prints the newest one for a signal death |
 
 Measured: power alone applies; progress alone fails hunk 4 of `bsd/kern/bsd_init.c`; power then
 progress applies cleanly; both dagu patches apply on top.
