@@ -65,11 +65,12 @@ kit 要求（`A650Gmu.c::validate`）：`icache.iova == 0x4000` 且 `bytes >= 0x
 |---|---|---|---|---|
 | icache | `0x4000` | 64 KiB | `IOMallocContiguous` | 固件的 icache 块 + DTCM/ITCM 之外的段 |
 | dummy | `0x60000000` | 4 KiB | 同上 | `a6xx_gmu_init` 的 dummy 页 |
-| log | `0x10000000` | 4 KiB | 同上 | PWR_COL 日志区 |
-| hfi | `0x10004000` | 4 KiB | 同上 | HFI 队列（16 KiB 在 kit 里按 4 KiB 队列用） |
+| log | `0x10000000` | **16 KiB**（`0x4000`，kit 硬性要求；大小进 `PWR_COL_CP_MSG`） | 同上 | PWR_COL 日志区 |
+| hfi | `0x10004000` | **16 KiB**（`0x4000`，kit 硬性要求） | 同上 | HFI 队列 |
 
 建表：**同一个 CB** 里映射 4 个 range（P2a 的建表器扩展成数组版，`input_bits=32`、`output_bits` 取 `ID2.PAS`、
-`leaf_budget=24`，池 16 页）。排序按 IOVA 升序：`0x4000 < 0x10000000 < 0x10004000 < 0x60000000`。
+`leaf_budget=32`，池 16 页；叶页 = 16 + 4 + 4 + 1 = 25）。排序按 IOVA 升序：
+`0x4000 < 0x10000000 < 0x10004000 < 0x60000000`，log 与 hfi 是两段相邻的 `0x4000`，不重叠。
 建完 → `flush_dcache64` 清表 → 编码 → `ArmSmmu4KProgramDisabledContext` 装 CB → 自己的 `WalkOwnLeaf` 验证 icache 段。
 
 **cache 一致性**：`IOMallocContiguous` 返回可缓存内存，而 GMU 通过 SMMU 读 DRAM。kit 在**释放 CM3 之前**会调用一次
@@ -109,6 +110,8 @@ dagu-gmu:   range[0] iova=0x4000 -> pa=0x... bytes=0x10000
 ...
 dagu-gmu: program success phase=5 writes=... enabled=1 tlb_sync=1 fault=0x0 ...
 dagu-gmu: leaf walk iova=0x4000 levels=3 pa=0x... want=0x... -> mapped
+dagu-gmu: config self-check icache(iova=0x4000,bytes=0x10000) dummy(iova=0x60000000,bytes=0x1000) log(iova=0x10000000,bytes=0x4000) hfi(iova=0x10004000,bytes=0x4000) chip_id=0x06050002 poll_budget=100 io.bytes=[0x30000,0x10000,0x10000]
+dagu-gmu: kit wants icache.iova=0x4000 bytes>=0x10000 dummy.iova=0x60000000 log.bytes=0x4000 hfi.bytes=0x4000 chip_id=0x06050002
 dagu-gmu: cold start success phase=8 blocks=N reset_verified=1 fw_version=0x... fw_init_result=0x... hfi_status=0x1 ready(fw=1 hfi=1) ao_fault=0x0 cm3_fault=0x0 ...
 dagu-gmu: after cm3_sysreset=0x0 ... cm3_fw_init_result=0x... hfi_ctrl_status=0x1 ...
 dagu-gmu: gfsr=0x0 after cold start
@@ -123,6 +126,35 @@ dagu-gmu: gfsr=0x0 after cold start
 | `phase` | 8 |
 | `ao_fault` / `cm3_fault` | 0（kit 会读 `AO_HOST_INTR_STATUS`、`GMU2HOST_INTR_INFO` 的 fatal 位） |
 
+### 4.1 一次真实的 `A650GmuArgument`（2026-11-18 真机）
+
+第一次上机返回 `cold start argument phase=0 blocks=0 reset_verified=0`，`before`/`after` 完全一致
+（`cm3_sysreset=1`、`hfi_ctrl_status=0`、`rscc` 全 0）——**没有副作用**，因为 `validate()` 在任何写之前就拒绝了。
+
+原因：`A650Gmu.c::validate()` 要求
+
+```c
+c->icache.iova == 0x4000 && c->icache.bytes >= 0x10000 &&
+c->dummy.iova == 0x60000000 && c->log.bytes == 0x4000 && c->hfi.bytes == 0x4000
+```
+
+而当时 `log` / `hfi` 各只分配了 **4 KiB**（日志里 `log=0xd28f7000 hfi=0xd28f8000`，相距 0x1000）。
+`4096 != 0x4000` ⇒ Argument。修复：两者都按 **16 KiB** 分配并映射（IOVA 仍是 `0x10000000` / `0x10004000`，
+两段相邻、不重叠），同时把 `leaf_budget` 提到 32（叶页 16+4+4+1=25）。
+
+教训：**kit 的 `validate()` 是"全有或全无"的**，参数错只会得到 `Argument` 而不告诉你哪一项。
+所以现在调用前先打印自检行：
+
+```text
+dagu-gmu: config self-check icache(iova=0x4000,bytes=0x10000) dummy(iova=0x60000000,bytes=0x1000)
+          log(iova=0x10000000,bytes=0x4000) hfi(iova=0x10004000,bytes=0x4000)
+          chip_id=0x06050002 poll_budget=100 io.bytes=[0x30000,0x10000,0x10000]
+dagu-gmu: kit wants icache.iova=0x4000 bytes>=0x10000 dummy.iova=0x60000000
+          log.bytes=0x4000 hfi.bytes=0x4000 chip_id=0x06050002
+```
+
+两行并排看，任何一项不符都一眼可见（`io.bytes[]` 是 `A650GmuIo` 里三个窗口的字节数，kit 会逐个比对）。
+
 ---
 
 ## 5. 风险与"最后一行"判读
@@ -135,6 +167,7 @@ dagu-gmu: gfsr=0x0 after cold start
 | 4 | CB 没装好就动 GMU | GMU 取指 fault（`GFSR`） | `GmuInstallContext` 返回 false 就直接返回，**不碰 GMU** |
 | 5 | PDC 窗口（`0xb290000`）不可访问 | 读挂 = 冻住 | level 1 也会读它？**不会**：level 1 只读 GMU/RSC，PDC 只在 level 2 的 phase 2 写；若担心可先只跑 level 1 |
 | 6 | 反复跑 | kit 的 `poisoned`/`boot_attempted` 拒绝第二次 | 每次 `fastboot boot` 只跑一次，符合现状 |
+| 7 | **配置尺寸与 kit 的硬性要求不符**（真机踩过：`log`/`hfi` 各给了 4 KiB） | `A650GmuArgument`，`phase=0`，**一个寄存器都没写**（无副作用） | 调用前先打 `config self-check` 行 + `kit wants …` 行；对照下表逐项核 |
 
 **挂死后看最后一行**：
 
@@ -144,6 +177,8 @@ dagu-gmu: gfsr=0x0 after cold start
 | `dagu-gmu: before …` 之后、`alloc` 之前 | SMMU `ID0/ID1/ID2` 读（同上） |
 | `dagu-gmu: program …` 之前 | CB 编程（写 SMMU） |
 | `dagu-gmu: cold start ` 之前中断（无结果行） | kit 内部：RSC / 固件 / boot 寄存器 / 复位释放 |
+| `cold start argument phase=0` | `A650GmuConfig` 有一项不满足 `validate()`：对照 `config self-check` 与 `kit wants` 两行（最常见：`log`/`hfi` 不是 `0x4000`、`icache` 不足 `0x10000`、`chip_id` 不对）。**没有副作用**，改完重跑即可 |
+| `cold start busy` | 相位 1 的只读检查未过（`CM3_SYSRESET!=1` 或 `RSCC_SEQ_BUSY!=0` 或 `HFI_CTRL_STATUS&1`），**没有副作用** |
 | 有 `cold start <status>` 但 `phase` < 8 | 按 phase 对照 §3 的表 |
 | `dagu-gmu: done` | 正常结束 |
 
@@ -155,17 +190,17 @@ dagu-gmu: gfsr=0x0 after cold start
 
 | 项 | 值 |
 |---|---|
-| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 17:49 CST 2026 ===` |
-| 内核（P2a 修正版 = 基线） | `cc13fdd5a1422f498c9b6520a5345d30547f0061a90d87d746508d65e3238acc` |
-| 内核（**本次，含 P2b**） | **`7ea6d01ae2c8467737c648a2add8d8621b6d35769f0e456e034db36dbe5b0c5c`** |
-| `kernel.macho` | 127,582,208 B（比基线 +69,632 B ≈ 固件 41,548 B + kit 代码），mtime `2026-11-18 17:49` |
-| payload | `ac155365af888eeb47786223660cd8f6fe032fd848643f92638ed4900483f31a` |
-| boot image | `3541487581b5438ed633c578e41e69c6fd439df6a3b43a349f5b777dd297233b` |
+| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 18:03 CST 2026 ===` |
+| 内核（P2b 首版，Argument 失败即出在此版） | `7ea6d01ae2c8467737c648a2add8d8621b6d35769f0e456e034db36dbe5b0c5c` |
+| 内核（**本次，含 P2b**） | **`f48cc8b1845f48abb30843d74e76580f58b0a0317c04c0be16790ed5382aa97b`** |
+| `kernel.macho` | 127,582,208 B（比 P2a 基线 +69,632 B ≈ 固件 41,548 B + kit 代码），mtime `2026-11-18 18:03` |
+| payload | `7c7abad083f736383fb8eed9e5e17bbc26710ccbb8c615e35ff2def6deaa3818` |
+| boot image | `4c4c1bee9852840e3de289948e00ab02ebb7860cb2b9441b40bc58499486bba3` |
 | 编译日志 | `build/dagu-gmu-probe/*-compile.log` 与 `DaguGpuSmmuProbe-compile.log` **全部 0 字节**（`-Werror`） |
 
 ```text
 $ strings -a kernel/kernel.macho | grep -c "^dagu-gmu:"
-27
+29
 $ strings -a kernel/kernel.macho | grep "^dagu-gmu:" | head -5
 dagu-gmu: window map refused
 dagu-gmu: probe start level=%u preconditions pwr_on=%u ahb_on=%u cx_gmu_on=%u

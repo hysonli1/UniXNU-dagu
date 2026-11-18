@@ -997,6 +997,8 @@ constexpr uint64_t kGmuIcacheIovaBytes = 0x10000ull;
 constexpr uint64_t kGmuDummyIova = 0x60000000ull;
 constexpr uint64_t kGmuLogIova = 0x10000000ull;
 constexpr uint64_t kGmuHfiIova = 0x10004000ull;
+constexpr uint64_t kGmuLogBytes = 0x4000ull;   /* exactly 0x4000, A650Gmu validate */
+constexpr uint64_t kGmuHfiBytes = 0x4000ull;   /* exactly 0x4000, A650Gmu validate */
 constexpr vm_size_t kGmuTablePoolBytes = 16u * 4096u;
 
 /* Regions whose CPU alias must reach the point of coherency before the CM3 reads them.
@@ -1083,6 +1085,11 @@ void InitGmuIo(void)
 	g_gmuServices.cookie = nullptr;
 	g_gmuServices.now_us = GmuNowUs;
 	g_gmuServices.wait_us = GmuWaitUs;
+}
+
+size_t device_bytes(unsigned window)
+{
+	return (window < A650GmuWindows) ? g_gmuIo.bytes[window] : 0u;
 }
 
 const char *GmuStatusName(A650GmuStatus status)
@@ -1208,10 +1215,14 @@ bool GmuInstallContext(const SmmuGeometry &g, uint32_t id0, uint32_t id2, unsign
 void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 {
 	Allocation icache = {}, dummy = {}, log = {}, hfi = {}, pool = {};
+	/* Sizes are dictated by A650Gmu.c::validate: icache >= 0x10000, log and hfi exactly
+	 * 0x4000 (16 KiB - the log's size goes into PWR_COL_CP_MSG and the HFI queues need a
+	 * full 16 KiB), dummy 4 KiB.  A 4 KiB log made the first real attempt return
+	 * A650GmuArgument before any register was written; hence the self-check below. */
 	Allocate(&icache, (vm_size_t)kGmuIcacheIovaBytes);
 	Allocate(&dummy, 4096);
-	Allocate(&log, 4096);
-	Allocate(&hfi, 4096);
+	Allocate(&log, (vm_size_t)kGmuLogBytes);
+	Allocate(&hfi, (vm_size_t)kGmuHfiBytes);
 	Allocate(&pool, kGmuTablePoolBytes);
 	kprintf("dagu-gmu: alloc icache=0x%llx/%lu dummy=0x%llx log=0x%llx hfi=0x%llx "
 	        "pool=0x%llx/%lu\n",
@@ -1251,7 +1262,7 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		kprintf("dagu-gmu: no free context bank; nothing written\n");
 		return;
 	}
-	if (!GmuInstallContext(g, id0, id2, bank, pool, ranges, 4, 24)) {
+	if (!GmuInstallContext(g, id0, id2, bank, pool, ranges, 4, 32)) {
 		kprintf("dagu-gmu: the GMU context did not verify; not touching the GMU\n");
 		IOFreeContiguous(hfi.cpu, hfi.bytes);
 		IOFreeContiguous(log.cpu, log.bytes);
@@ -1284,10 +1295,22 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 
 	kprintf("dagu-gmu: firmware %lu bytes (embedded array, sha-pinned at build time)\n",
 	    (unsigned long)config.firmware_bytes);
+	/* Self-check against A650Gmu.c::validate(), printed *before* the call: an
+	 * A650GmuArgument is then attributable to one row instead of being a mystery. */
+	kprintf("dagu-gmu: config self-check icache(iova=0x%llx,bytes=0x%lx) "
+	        "dummy(iova=0x%llx,bytes=0x%lx) log(iova=0x%llx,bytes=0x%lx) "
+	        "hfi(iova=0x%llx,bytes=0x%lx) chip_id=0x%08x poll_budget=%u "
+	        "io.bytes=[0x%lx,0x%lx,0x%lx]\n",
+	    (unsigned long long)config.icache.iova, (unsigned long)config.icache.bytes,
+	    (unsigned long long)config.dummy.iova, (unsigned long)config.dummy.bytes,
+	    (unsigned long long)config.log.iova, (unsigned long)config.log.bytes,
+	    (unsigned long long)config.hfi.iova, (unsigned long)config.hfi.bytes, config.chip_id,
+	    config.poll_budget, (unsigned long)device_bytes(0),
+	    (unsigned long)device_bytes(1), (unsigned long)device_bytes(2));
+	kprintf("dagu-gmu: kit wants icache.iova=0x4000 bytes>=0x10000 dummy.iova=0x60000000 "
+	        "log.bytes=0x4000 hfi.bytes=0x4000 chip_id=0x06050002\n");
 	kprintf("dagu-gmu: cold start: RSC -> firmware -> boot regs -> reset release -> HFI "
-	        "(A650GmuLoadAndStartHfi); ice=0x%llx dummy=0x%llx log=0x%llx hfi=0x%llx\n",
-	    (unsigned long long)kGmuIcacheIovaStart, (unsigned long long)kGmuDummyIova,
-	    (unsigned long long)kGmuLogIova, (unsigned long long)kGmuHfiIova);
+	        "(A650GmuLoadAndStartHfi)\n");
 
 	A650GmuDevice device = {};
 	device.io = g_gmuIo;
