@@ -74,3 +74,8 @@ dagu-panic-capture.patch
 # and only the sequence-number commit stays.
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
 # dagu-trap-nocopyin.patch
+#
+# The process-death diagnostics (dagu-death-report, dagu-trap-*) are parked in
+# patches/xnu/experimental: the trap path may neither print (console I/O panics with
+# interrupts disabled) nor copyin (allocates), and the last version stopped reporting a pc.
+# They are not in this series; add them back here when the reporting is reworked.
