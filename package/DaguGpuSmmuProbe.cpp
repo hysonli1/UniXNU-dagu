@@ -1670,6 +1670,15 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	}
 	/* The CM3 fetches from icache; XN must be clear there. */
 	ranges[0].permissions |= ArmSmmu4KExecute;
+	/* dagu-gmu-wb=1 maps the icache window write-back cacheable (MAIR index 1 = 0xff, normal
+	 * inner/outer write-back) instead of the non-cacheable index 0.  The data windows keep the
+	 * non-cacheable mapping.  A permission fault on a leaf that is valid, AF set and executable
+	 * is otherwise unexplained, and instruction fetch from a non-cacheable mapping is a known
+	 * candidate on this SMMU. */
+	const unsigned wb = BootArg("dagu-gmu-wb", 0, 1);
+	if (wb) {
+		ranges[0].writeback = 1;
+	}
 
 	const unsigned forced = BootArg("dagu-gmu-bank", 0xff, 0xff);
 	const unsigned bank = ChooseBank(g, 1u, forced);
