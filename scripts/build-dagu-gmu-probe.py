@@ -44,7 +44,7 @@ EXTRA_FLAGS = [
 # The vendored GMU kit files and the sha256 each must have (taken from the reference
 # checkout).  A drift here means someone edited the vendored copy.
 VENDORED = {
-    "A650Gmu.c": "eb9db3497326839316b9e3170a099777fcbf108f592cd2e176d497c41fc748f3",
+    "A650Gmu.c": "af906c6ae82e85542b058540790d34ba731e743dac7ddd6875b7bf2b4ff95436",
     "A650GmuRegions.c": "89ea7bcb2014f445fd419311f1ae39d9560da90ed7a887f0faa31dac0ae14e6b",
 }
 

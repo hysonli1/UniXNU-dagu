@@ -1634,6 +1634,8 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		ranges[i].writeback = 0;
 		ranges[i].shareability = 3;
 	}
+	/* The CM3 fetches from icache; XN must be clear there. */
+	ranges[0].permissions |= ArmSmmu4KExecute;
 
 	const unsigned forced = BootArg("dagu-gmu-bank", 0xff, 0xff);
 	const unsigned bank = ChooseBank(g, 1u, forced);
@@ -1941,9 +1943,7 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		kprintf("dagu-gmu: cb[%u] fault fsr=0x%08x far=0x%08x fsynr0=0x%08x fsynr1=0x%08x "
 		        "sctlr=0x%08x\\n", bank, fsr, far, syn0, syn1, sctlr);
 		if (fsr != 0u) {
-			kprintf("dagu-gmu:   fsr decode multi=%u ss=%u aff=%u tf=%u pf=%u asf=%u "
-			        "uut=%u\\n", (fsr >> 31) & 1u, (fsr >> 30) & 1u, (fsr >> 7) & 1u,
-			    (fsr >> 6) & 1u, (fsr >> 5) & 1u, (fsr >> 8) & 1u, (fsr >> 9) & 1u);
+			kprintf("dagu-gmu:   fsr=0x%08x fs=0x%02x multi=%u ss=%u tlbmcfg=%u asf=%u uut=%u ef=%u pf=%u aff=%u tf=%u\n", fsr, fsr & 0xffu, (fsr >> 31) & 1u, (fsr >> 30) & 1u, (fsr >> 10) & 1u, (fsr >> 9) & 1u, (fsr >> 8) & 1u, (fsr >> 4) & 1u, (fsr >> 3) & 1u, (fsr >> 2) & 1u, (fsr >> 1) & 1u);
 			const char *where = "other";
 			if (far >= 0x4000u && far < 0x1000000u) {
 				where = "icache (0x4000..0x1000000)";
