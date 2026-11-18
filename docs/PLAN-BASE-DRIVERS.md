@@ -97,6 +97,15 @@ Metal → `AdrenoMetal`(metal2vulkan) → Turnip(freedreno) → **Darwin KMD**�
    `.prim_fifo_threshold=0x00300200`。
 8. **v0.2 新增**：dagu 的 `rscc` 在 GPU 节点、不在 GMU 节点 ⇒ `NativeAdrenoGmuPlatform` 的五窗口绑定会错位，
    板级 glue 要按 dagu 的节点重排。
+9. **v0.3 实测**：ZAP 不是普通固件——vendor 内核用 **`subsys-pil-tz soc:qcom,kgsl-hyp`** 装载
+   `a650_zap.mdt`+`.b02`，并映射到 **`0xea300000`**（TZ/SCM 认证）；SQE/GMU 才是 kgsl 自己
+   `request_firmware` 装的。⇒ 我们的内核只有三条路：①实现等价 SCM PIL；②BO + SCM 传物理地址
+   （`unixnu-adreno6xx` 的做法）；③复用 Android 已装载的映射（不可靠）。**这条必须在 P1 之前定方案。**
+10. **v0.3 实测**：`kgsl-smmu` 是 **6 个 SMR register groups** 的 stream-matching（不是线性 SMR），
+   CTTW 被 FW 覆盖成 non-coherent；IOMMU 上下文：gmu_user=32、gmu_kernel=33、gfx3d_user=34、
+   gfx3d_secure=35。板级 glue 的 SMMU 编程要按 6 组来。
+11. **v0.3 实测**：面板确定为 **`qcom,mdss_dsi_l81a_42_04_0a_dual_dphy_video`**（dual-DPHY、video 模式），
+   DSI PLL 是 7nm 版本；背光 i2c5=KTZ8866B、i2c6=KTZ8866A（max 2047）。
 
 **进度**：`[ ] P0 [ ] P1 [ ] P2 [ ] P3 [ ] P4 [ ] P5 [ ] P6`
 

@@ -142,6 +142,63 @@
 
 dmesg 环已滚过（21905 行，无 kgsl/zap/gmu/smmu 早期行）。要 ZAP 是否被 TZ 接受、GMU 固件版本、
 SMMU 实际 stream 用法，需要**重启一次 Android 后立刻抓** `dmesg`。
+### 8.8 开机 dmesg（重启后立即抓，`hw-dump/dmesg-boot.txt`，11838 行）
+
+**GPU 固件的装载路径（关键）**
+
+| 组件 | 谁装载 | 证据 |
+|---|---|---|
+| ZAP (`a650_zap.mdt` + `.b02`) | **`subsys-pil-tz soc:qcom,kgsl-hyp`**（TZ 介导的 PIL），ueventd 提供固件 | `a650_zap: loading from 0x00000000ea300000 to 0x00000000ea301000` |
+| SQE (`a650_sqe.fw`) | **kgsl 自己**（`request_firmware`，走 sysfs fallback） | `kgsl kgsl-3d0: Falling back to syfs fallback for: a650_sqe.fw` |
+| GMU (`a650_gmu.bin`) | 同上 | 同上行 + `ueventd: loading ... a650_gmu.bin` |
+
+> ⇒ **ZAP 不是我们随便塞进 BO 就能用的**：vendor 内核通过 `subsys-pil-tz`（SCM/TZ）把它认证并映射到 `0xea300000`。
+> 我们的 XNU 侧只有三条路：①实现等价的 SCM PIL 调用；②改用 BO + SCM 传物理地址（`unixnu-adreno6xx` 的做法）；
+> ③先假设 TZ 已在上游（Android）装载过、我们复用其映射（不可靠）。这条要在 P0/P1 之前定方案。
+
+**SMMU / IOMMU**
+
+| 项 | 值 |
+|---|---|
+| GPU SMMU | `arm-smmu 3da0000.kgsl-smmu`：non-coherent table walk、`IDR0.CTTW overridden by FW`、**stream matching with 6 register groups** |
+| GMU 上下文 | `gmu_user` → group 32，`gmu_kernel` → group 33（都挂在 `3da0000.kgsl-smmu`） |
+| GFX 上下文 | `gfx3d_user` → group 34，`gfx3d_secure` → group 35 |
+| 应用侧 SMMU | `15000000.apps-smmu`，87 register groups（与 GPU 无关，但同 SoC） |
+
+**电源 / 时钟**
+
+| 项 | 值 |
+|---|---|
+| GPUCC | `gpu_cc-kona 3d90000.qcom,gpucc: Registered GPU CC clocks` |
+| GDSC | `gpu_cx_gdsc` 寄存器 **`0x3d9106c`**，供电 `pm8150_s3`；`gpu_gx_gdsc` 寄存器 **`0x3d9100c`**，供电 `pm8150a_s1` |
+| kgsl 供电 | `kgsl-3d0` 消费 regulator.62 / .63（对应上面两路） |
+| PIL 预留区 | `reserved-memory/pil_gpu_region@8681a000`（`removed-dma-pool`，即 no-map） |
+
+**面板（终于确定型号）**
+
+```
+[drm:dsi_display_bind] [msm-dsi-info]: Successfully bind display panel
+    'qcom,mdss_dsi_l81a_42_04_0a_dual_dphy_video'
+```
+
+- 面板 = **L81A，dual-DPHY、video 模式**（`qcom,mdss_dsi_l81a_42_04_0a_dual_dphy_video`）
+- DSI PLL = 7nm 版本（`dsi_pll_clock_register_7nm`，`ssc disable due to qcom,dsi-pll-ssc-disable`）
+- 显示 RSC：`sde_rsc af20000.qcom,sde_rscc`（RSC init OK）
+
+**背光**
+
+```
+ktz8866 5-0011: KTZ8866B ...     ktz8866 6-0011: KTZ8866A ...
+```
+
+- i2c **5** = KTZ8866B，i2c **6** = KTZ8866A（对应 FDT 的 `i2c@a84000` / `i2c@a8c000`），两者都注册成 backlight 设备，max_brightness 2047。
+
+**其它**
+
+- `virt zone: sensor[gpuss-1-usr] read error:-22`（虚拟传感器缺项，无害）
+- `minidump-id not found for a650_zap`（minidump 未配置，不影响 R/W）
+- 早期 dmesg 里没有 kgsl 的 GMU/HFI 成功日志（MIUI 收敛了打印），所以"GMU 启动到哪一步"仍需我们在 XNU 侧自己打点。
+
 # dagu 硬件清单（来源 `inputs/stock.fdt`，4559 个节点）
 
 - `/`
