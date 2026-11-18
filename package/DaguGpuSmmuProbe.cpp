@@ -1961,6 +1961,18 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 			kprintf("dagu-gmu:   fsr is clean: the CM3's fetches translated (or it "
 			        "never fetched)\\n");
 		}
+		{
+			const uint64_t ttbr0 = Read64(kWinSmmu, cb + 0x20);
+			const LeafWalk lf = WalkOwnLeaf(pool.physical,
+			    reinterpret_cast<const uint8_t *>(pool.cpu), pool.bytes, ttbr0,
+			    0x6020u, 32u);
+			const uint64_t d = lf.descriptor;
+			kprintf("dagu-gmu: leaf@0x6020 desc=0x%016llx found=%u xn=%u pxn=%u af=%u "
+			        "ap=%u idx=%u valid=%u\n", (unsigned long long)d, lf.found ? 1u : 0u,
+			    (unsigned)((d >> 54) & 1u), (unsigned)((d >> 53) & 1u),
+			    (unsigned)((d >> 10) & 1u), (unsigned)((d >> 6) & 3u),
+			    (unsigned)((d >> 2) & 7u), (unsigned)(d & 1u));
+		}
 		kprintf("dagu-gmu: smmu gfsr=0x%08x scr0=0x%08x\\n", Read32(kWinSmmu, kSmmuGfsr),
 		    Read32(kWinSmmu, kSmmuScr0));
 		kprintf("dagu-gmu: routes now smr[0]=0x%08x s2cr[0]=0x%08x smr[1]=0x%08x "
