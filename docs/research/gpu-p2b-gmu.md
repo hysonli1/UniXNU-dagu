@@ -235,6 +235,23 @@ dagu-gmu: smmu tlb sync status=0x00000000 polls=N done
 dagu-gmu: smmu gfsr=0x00000000 after enable
 ```
 
+**第六次上机（SCR0 极性搞反，同日）**：日志 `smmu scr0=0x00260406 … -> writing 0x00260405`
+读回 `0x00260404 … NOT ENABLED`。对照 kit 自己的判据
+（`ArmSmmu4KStreams.c::global()`：`(scr0 & 0x407) == 0x406`）可知 **bit0 = CLIENTPD（0=使能）、
+bit1 = SMMUEN（1=使能）、bit2 必须为 1**，也就是说板上原本的 `0x00260406` **本来就是使能状态**，
+我们把它关掉了。现在的做法：
+
+- 先读并用 `(scr0 & 0x407) == 0x406` 判"已使能"，满足就**完全不写**（日志：`smmu was already enabled; scr0 left untouched`）；
+- 不满足才写 `(scr0 & ~0x1) | 0x2`（CLIENTPD=0、SMMUEN=1，其余位保留），回读再验 `& 0x407 == 0x406`；
+- 附带打印 `scr0.EXIDS(bit3)` 与 `ID0.EXIDS` 是否一致（kit 的同一个检查也用它）。
+
+同一轮的 `ArmSmmu4KAttachStreams` 返回 `argument`（`reads=3 writes=0`：只过了全局读，没走到任何写），
+而**直写路径成功**（`w smr[0] … ok`）。因此现在：
+
+- **直写是主路径**：`S2CR = CBNDX[7:0] | TYPE[17:16]=0(translate)`、`SMR = VALID|SID`，先 S2CR 后 SMR，逐条回读；
+- kit 的 `ArmSmmu4KAttachStreams` 只在 `ArmSmmu4KCheckFaultedStreams()` 通过时使用（它要求 S2CR 先 FAULT）；
+- 附带打印 `attach preflight ctx(…) cb(…)` 两边的关键字段，避免再次出现"只给一个 argument"。
+
 **第五次上机（路由写不进去的教训，同日）**：`route slot 8 … MISMATCH`（读回全 0）。
 根因是**槽位越界**：这块 SMMU 只有 **6 个 SMR**（`ID0[7:0]=6`，level 1 早就打印过 `num_smr=6`），
 slot 8 是未实现寄存器，写被丢弃、读回 0——不是写路径坏了（同一轮 13 次 CB 写都成功）。
@@ -356,17 +373,17 @@ dagu-gmu: windows core=0x3d6a000/0x30000 rscc=0x3de0000/0x10000 pdc=0xb290000/0x
 
 | 项 | 值 |
 |---|---|
-| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 18:46 CST 2026 ===` |
+| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 18:56 CST 2026 ===` |
 | 内核（历史：Argument 版 / Unmapped 版 / 挂死版） | `7ea6d01a…` / `f48cc8b1…` / `ea46eb67…` |
-| 内核（**本次，含 P2b**） | **`038dd8e781ce5951e840ba5818b5ddf77119a035d566c33179475215e6f89af5`** |
-| `kernel.macho` | 127,602,688 B（比 P2a 基线 +90,112 B ≈ 固件 41,548 B + SMMU 流/使能代码 + kit streams），mtime `2026-11-18 18:46` |
-| payload | `e77f21076c815215c6b6c8c155faf16d91429ee97b140d5dfa3ca49d6f89b38b` |
-| boot image | `892343d2a257c467a7358510923d2c5b2b247f3cd0f1bbf85973c9b5a871f3cb` |
+| 内核（**本次，含 P2b**） | **`000c4b37b782321f1c5e9bda04428a4616075950821e1eedd7641cfdba9f8230`** |
+| `kernel.macho` | 127,602,688 B（比 P2a 基线 +90,112 B ≈ 固件 41,548 B + SMMU 流/使能代码 + kit streams），mtime `2026-11-18 18:56` |
+| payload | `52077413f5f0756b5fa66aff27667185b0d283c3f5ceddf098ed24630207cbe2` |
+| boot image | `64381f64a5d1c6e254e13bf2b3a858be221f28bfbe933a1677282aa4c5cc90f6` |
 | 编译日志 | `build/dagu-gmu-probe/*-compile.log`（含改过的 `A650Gmu-compile.log`）与 `DaguGpuSmmuProbe-compile.log` **全部 0 字节**（`-Werror`） |
 
 ```text
 $ strings -a kernel/kernel.macho | grep -c "^dagu-gmu:"
-61
+65
 $ strings -a kernel/kernel.macho | grep "^dagu-gmu:" | head -5
 dagu-gmu: window map refused
 dagu-gmu: probe start level=%u preconditions pwr_on=%u ahb_on=%u cx_gmu_on=%u
