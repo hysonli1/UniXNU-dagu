@@ -1671,9 +1671,36 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		kprintf("dagu-gmu: stream routing failed; not releasing the CM3\n");
 		return;
 	}
+	/* TLBMCFG's classic cause is more than one SMR matching the same stream. */
+	for (unsigned i = 0; i < g.num_smr && i < 128u; ++i) {
+		if (i == 0u || i == 1u) {
+			continue;
+		}
+		const uint32_t was = Read32(kWinSmmu, kSmmuSmr(i));
+		Write32(kWinSmmu, kSmmuSmr(i), 0u);
+		Barrier();
+		const uint32_t now = Read32(kWinSmmu, kSmmuSmr(i));
+		if (was != 0u || now != 0u) {
+			kprintf("dagu-gmu: smr[%u] cleared 0x%08x -> 0x%08x %s\n", i, was, now,
+			    now == 0u ? "ok" : "MISMATCH");
+		}
+	}
+
 	if (!EnsureSmmuEnabled(id0)) {
 		kprintf("dagu-gmu: the SMMU is not in the enabled state; not releasing the CM3\n");
 		return;
+	}
+
+	/* The CB FSR is sticky: pf=1 may be left over from an earlier attempt.  Write-1-to-clear
+	 * it (and read FAR before clearing) so the post-run FSR only reflects this run. */
+	{
+		const uint32_t cb = (uint32_t)(g.context_base + (uint64_t)bank * g.stride);
+		const uint32_t fsr_before = Read32(kWinSmmu, cb + 0x58);
+		const uint32_t far_before = Read32(kWinSmmu, cb + 0x60);
+		Write32(kWinSmmu, cb + 0x58, 1u);   /* W1C */
+		Barrier();
+		kprintf("dagu-gmu: cb[%u] fsr cleared before release: was 0x%08x far 0x%08x now "
+		        "0x%08x\n", bank, fsr_before, far_before, Read32(kWinSmmu, cb + 0x58));
 	}
 
 	kprintf("dagu-gmu: windows core=0x%llx/0x%x rscc=0x%llx/0x%x pdc=0x%llx/0x%x "
