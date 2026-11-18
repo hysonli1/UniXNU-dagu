@@ -7,9 +7,12 @@
 - 本阶段（P2a）目标：**把 GMU 需要的内存区域真正建起来**——分配物理连续页、用 ArmSmmu4K
   建 AArch64 stage-1 页表、装进 kgsl-smmu 的一个空闲 context bank 并使能，然后审计
   "硬件实际指向的页表是否把我们那页映射到目标 IOVA"。
-- 结论先说：**能证明的都证明了（CB 使能 + 寄存器逐位回读 + 用硬件 TTBR0 走表 + GFSR/FSR 干净）；
-  唯一不能证明的是"GMU 真的通过 SMMU 读到了数据"，因为此刻没有任何 master 在跑**（CM3 在复位、
-  GX collapse）。这一条明确留到 P2b，见 §7。
+- 结论先说：**能证明的都证明了（CB 使能 + 寄存器逐位回读 + 邻居 bank 不别名 + 用硬件 TTBR0 走表 +
+  GFSR/FSR 干净）；唯一不能证明的是"GMU 真的通过 SMMU 读到了数据"，因为此刻没有任何 master 在跑**
+  （CM3 在复位、GX collapse）。这一条明确留到 P2b，见 §7。
+- **2026-11-18 真机反馈后的修正**：两次 boot 读同一 CB 得到不同值，曾疑似"CB 区是噪声"。经过
+  §1.2b 的三条证据判定，那是**未编程 context bank 的上电态**（ARM 不定义其复位值），不是窗口/基址
+  问题；同时修掉了探针对 kit 审计结果字段的误用。新增只读的 **level 3 窗口扫描**作为判据实验。
 
 ---
 
@@ -40,6 +43,7 @@ weak import 调用 `dagu_gpu_smmu_probe_run()`（缺 archive 时 no-op，可整�
 | `dagu-gpu-smmu=0` | **默认** | 不做事，连窗口都不映射 |
 | `dagu-gpu-smmu=1` | | **只读盘点**：ID0/ID1/ID2/SCR0/GFSR、每个 CB 的全部寄存器、SMR/S2CR 流表 |
 | `dagu-gpu-smmu=2` | | 在 1 的基础上：分配页表池 + 4 页缓冲、建表、装 CB、使能、审计 |
+| `dagu-gpu-smmu=3` | | **只读扫描**（判据实验）：16 页 × 13 偏移每个读两遍 + CB 页 64 位读，不写任何寄存器 |
 | `dagu-gpu-smmu-bank=<n>` | 自动 | 强制指定 CB（调试/重试用；自动策略见 §1.3） |
 
 **依赖（写进代码，不靠自觉）**：入口先读 GPUCC：
@@ -74,6 +78,91 @@ gpu_cc_ahb_clk (GPUCC+0x1078) bit31=0,bit0=1 必须成立  (GPU AHB 时钟)
 > **"CFG" 的说明**：请求里写的 `SCTLR/CFG/TTBR0/MAIR/CBAR/...` 中的 **CFG 是 SMMUv3 的寄存器**，
 > SMMU-500（SMMUv2）没有它；与之位置对应、且对 stage-1 行为有影响的是 **`CBAR`（stage 配置）**
 > 与 **`ACTLR`**。两者都在盘点里打印，CFG 不存在的理由写进日志注释，避免以后有人去找。
+
+### 1.2b CB 为什么是"噪声"（真机实测后的结论）
+
+第一次上机（2026-11-18）level 1/level 2 两次 boot 读同一 CB 得到不同值：
+
+```text
+cb[0] ttbr0=0xecb9a1ee7fe396f3   (boot A)
+cb[0] ttbr0=0xec7ba1ee7fe396f2   (boot B)   # 只差几个 bit
+cb[1] sctlr=0x164fe104 / 0x364fe104        # 差 bit29
+```
+
+而同一窗口的 GR0 寄存器两次都稳定、且与 vendor dmesg 一致（`id0=0x4c017e06` → `num_smr=6`）。
+**结论：这不是窗口/映射/基址问题，是 SMMUv2 context-bank 寄存器在上电时没有定义值。**
+
+三条独立证据：
+
+1. **写后回读是精确匹配的。** `ArmSmmu4KProgramDisabledContext` 写完 CBAR/CBA2R/TCR/TCR2/
+   TTBR0/TTBR1/MAIR0/MAIR1 后逐项回读，`ArmSmmu4KValidateContextReadback` 通过（只容忍 kit
+   文档化的 TCR2.TBI / SCTLR.ASIDPNE / EPD1 三种位）。若 CB 基址（`0x8000 + bank*0x1000`）算错，
+   写会落到未解码空间、回读仍是上电噪声，校验必然失败。
+2. **审计用硬件 TTBR0 当根。** `ArmSmmu4KAudit.c::validate()` 里有
+   `if (root != c->table_physical) return ArmSmmu4KStateMismatch`，而
+   `ArmSmmu4KObserveAuditedContext` 是拿**读回来的 TTBR0** 当 root 的。审计返回 success ⇒
+   从 CB 读回的 TTBR0 恰好等于我们写入的 `asid<<48 | pool_pa`。
+3. **全局寄存器与 vendor dmesg 一致**，说明窗口映射与 `IoRead32/64` 本身没问题。
+
+⇒ ID1 解出的 `pages=8 / stride=0x1000 / cb_base=0x8000`、以及 CB 内偏移（SCTLR 0x00、
+ACTLR 0x04、TCR2 0x10、TTBR0 0x20、TTBR1 0x28、TCR 0x30、MAIR0 0x38、MAIR1 0x3c、FSR 0x58）
+都是对的。ARM 对 SMMUv2 CB 寄存器不规定复位值（UNKNOWN until written），本机就是一片没有复位
+逻辑的触发器阵列，上电读到什么由硅片决定；Linux 也从不读未编程的 bank（`arm_smmu_device_probe`
+只读 GR0 的 ID 寄存器），所以 Android 上没人见过这个现象。两轮只差几个 bit 也符合"上电态"
+而不是"总线噪声"（总线噪声通常成片 0x0 / 0xFFFFFFFF）。
+
+三个假设的判定：
+
+| 假设 | 判定 | 依据 |
+|---|---|---|
+| ① CB base/stride 算错 | **排除** | 写后回读精确匹配；审计要求硬件 TTBR0 的 base == 池基址 |
+| ② CB 区还需额外时钟或 QSMMU 全局寄存器（SACR/SID）才响应 | **排除（对读而言）** | 写入立刻生效并可回读；`gpu_cc_smmu_vote_clk` + `gcc_gpu_cfg_ahb` 已足够；未写任何全局寄存器 |
+| ③ 偏移是 SMMUv3 的 | **偏移没写错，但"CFG"是 v3 概念**：`CBAR/CBA2R` 只存在于 v3 且位于 **GR1**（`stride + bank*4` / `stride + 0x800 + bank*4`）；CB 内是 SCTLR/ACTLR/TTBR0/TTBR1/TCR/TCR2/MAIR0/MAIR1/FSR —— 正是本探针用的布局（与 `ArmSmmu4KProgram.c` 一致）；v2 里对应"CFG"的是 CBAR+ACTLR，两者都打印 | 代码 + kit |
+
+**因此 level 1 不再"解码"未编程的 CB**：日志里每个 bank 后面跟 `stable=`（同一寄存器连读两次是否
+一致），并打印一句 note 说明上电态。只有 level 2 写并校验过的 bank 才有意义。
+
+#### 判据实验：`dagu-gpu-smmu=3`（只读，不写任何寄存器）
+
+- 16 个 4 KiB 页 × 13 个偏移（0x00/0x04/0x08/0x0c/0x10/0x20/0x28/0x30/0x38/0x3c/0x58/0x800/0x804），
+  **每个偏移读两遍**，每页打印 `reads / stable / distinct / first / last`；
+- CB 页（`>= cb_base`，日志标 `(cb)`）再按 64 位读 TTBR0/TTBR1 两遍。
+
+| 观察 | 含义 |
+|---|---|
+| 每页 `stable == reads` | 读路径确定性（不是总线噪声） |
+| `distinct > 0` | 页内不同偏移给出不同值 ⇒ 真实寄存器阵列 |
+| 某页 `distinct == 0` 且全 0 | 未解码/未实现的空洞页（正常） |
+| 出现 `stable < reads` | 该偏移读不稳定 ⇒ 真的可疑（时钟/仲裁），记下页与偏移 |
+| 0x8000 起 8 页的 `distinct` 与 0x0000 页量级相近 | CB 区结构与 GR0 一致，佐证基址 |
+
+#### TTBR0 的读数
+
+`0x00010000d29b2000` **不是** "bit16 被置"。SMMUv2 TTBR0 = `{ASID[63:48], BADDR[47:1]}`：
+
+- `[63:48] = 0x0001` → ASID = 1
+- `[47:12] = 0xd29b2000` → 表基址 = 页表池物理地址
+
+即 `asid(1) << 48 | 0xd29b2000`。日志现在会解码打印
+`ttbr0 decode asid=0x0001 baddr=0xd29b2000`，避免再被十六进制形状误导。
+
+#### SCTLR bit12
+
+写入 `0x1167`、读回 `0x167`：差的是 bit12 = **ASIDPNE**。kit 自己写明本 SMMU 不实现这一位
+（`ArmSmmu4KContext.c:74-77`，注释标 int-009，sheng 的同款硬件相同），`ArmSmmu4KValidateContextReadback`
+**只**接受这一位 1→0。现在日志会多打一行说明，不算错误。
+
+#### 审计字段的误用（探针 bug，已修）
+
+原日志 `audit success … iova=0x7fc0000000 descriptor=0x0 expected=0x0` 后跟
+`leaf pa=0x0 want=0xd29ba000 -> MISMATCH`：`ArmSmmu4KTableAuditResult` 的
+`iova/descriptor/expected_descriptor` 是**最后访问的那个槽位**（走表结束通常是最后一个表的最后一个
+空槽，值为 0），不是我们的叶子；kit 的 `audit success` 才是结论。现在：
+
+- 审计只报 `status/phase/complete/table_pages/leaf_pages`，并把 `(last visited …)` 明确标为诊断；
+- 另外做一条**自己的走表**：从硬件回读的 TTBR0 出发走 `L1 → L2 → L3`，取我们那个 IOVA 的叶子
+  描述符，比较其物理地址与缓冲物理地址，打印
+  `leaf walk iova=0x4000 levels=3 descriptor=0x… pa=0x… want=0x… -> the installed table maps the GMU buffer`。
 
 ### 1.3 bank 选择策略
 
@@ -227,23 +316,23 @@ bash /tmp/dagu-owner-build.sh      # defconfig + kernel + payload + bootimg
 
 | 项 | 值 |
 |---|---|
-| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 15:58 CST 2026 ===` |
-| 内核（改动前基线） | `06b71361aa116a7c0881f9c6335086c8eefacf309686eb7962706dfd99d6009b` |
-| 内核（**本次，含 P2a**） | **`c29234d843a0b9cbf7d8cbab4d3d9db26d15ad20a442ec79110796c752bd6f62`** |
-| `kernel.macho` | 127,512,576 B，mtime `2026-11-18 15:58` |
-| payload | `080b5ddb30b29f4ad42003b5e1eb53de1373517585e201f2451d60def1f95dfa` |
-| boot image | `cb9208bd10cb60ef27920733ad845c6cb9a8b520b977e5e78c13fd6ac17e60c3` |
+| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 17:28 CST 2026 ===` |
+| 内核（P2a 首版，CB 噪声问题即在此版发现） | `c29234d843a0b9cbf7d8cbab4d3d9db26d15ad20a442ec79110796c752bd6f62` |
+| 内核（**本次，含 P2a**） | **`cc13fdd5a1422f498c9b6520a5345d30547f0061a90d87d746508d65e3238acc`** |
+| `kernel.macho` | 127,512,576 B，mtime `2026-11-18 17:28` |
+| payload | `499e7cdc7dc4f05f2627b88f9aea8c34340b026ee0f8aea0bf2892236a007019` |
+| boot image | `625fdaac5ab6eacf5007ad8e1fb057d468ccae0d2799b7c914d7d332ac5edbba` |
 | 探针/kit 编译日志 | 5 个 `*-compile.log` **全部 0 字节**（`-Wall -Wextra -Werror` 通过） |
-| 新增文件 | `package/DaguGpuSmmuProbe.cpp`（832 行）、`scripts/build-dagu-gpu-smmu-probe.py`（212 行） |
+| 新增文件 | `package/DaguGpuSmmuProbe.cpp`（1053 行）、`scripts/build-dagu-gpu-smmu-probe.py`（212 行） |
 
-> 这个内核同时带着 P1a 的 down/cycles 更新（`plans/gpu-p1a-power.md` §5.3/§5.4），所以哈希与
-> "P2a 单独落地"的中间产物（`95879cb5…`）不同；本文件描述的 P2a 代码在两者中逐字节相同。
+> 本版是**修掉 CB 噪声误读/审计字段误用之后**的产物（§1.2b）；同一内核里还带着 P1a 的
+> down/cycles 更新（`plans/gpu-p1a-power.md` §5.3/§5.4）。
 
 **"字符串里能看到探针打印"**：
 
 ```text
 $ strings -a kernel/kernel.macho | grep -c "^dagu-gpu-smmu:"
-39
+48
 $ strings -a kernel/kernel.macho | grep "^dagu-gpu-smmu:" | head -6
 dagu-gpu-smmu: window map refused (gpucc=%u smmu=%u)
 dagu-gpu-smmu: probe start level=%u preconditions cx_gdscr=0x%08x pwr_on=%u gpu_cc_ahb=0x%08x on=%u gpu_cc_cx_gmu=0x%08x on=%u
@@ -338,8 +427,11 @@ dagu-gpu-smmu: build success root=0x… mair=0xff44 table_pages=3 leaf_pages=4 s
 dagu-gpu-smmu: range iova=0x4000 -> pa=0x… bytes=0x4000 permissions=rw writeback=0 shareability=inner
 dagu-gpu-smmu: buffer magic=0x50413261 at pa=0x… (+0x10 = 0xafbecd9e), tables+buffer cleaned
 dagu-gpu-smmu: encode success cbar=0x1f300 cba2r=0x1 sctlr=0x1167 tcr=0x… tcr2=0x… mair0=0xff44 ttbr0=0x… 
+dagu-gpu-smmu: note: an unprogrammed bank (m=0) holds power-on state, not a reset value; ...
+dagu-gpu-smmu: context banks stable=8/8
+dagu-gpu-smmu:   cb[1] cbar=0x0 cba2r=0x0 sctlr=0x... m=0 ... stable=1
 dagu-gpu-smmu: bank 1 OLD values:
-dagu-gpu-smmu:   cb[1] cbar=0x... sctlr=0x0 m=0 ttbr0=0x0 ...
+dagu-gpu-smmu:   cb[1] ... m=0 ... stable=-1
 dagu-gpu-smmu: program success phase=5 writes=… readback_valid=1 enabled=1 tlb_sync=1 fault=0x0 must_retain_tables=1
 dagu-gpu-smmu: bank 1 NEW: sctlr=0x1167 (want 0x1167) cbar=0x1f300 (want 0x1f300) ... fsr=0x0
 dagu-gpu-smmu: gfsr=0x0 after program (clean)
@@ -389,6 +481,8 @@ dagu-gpu-smmu: done (level 2)
 | 5 | CB 使能后释放页表 | SMMU 走已释放内存 | 使能后**永不释放**（kit 的 `must_retain_tables`），日志明说 |
 | 6 | 编程错触发 fault | 该 bank fault | 只打印 `FSR/GFSR` 并停，kit 会自动 disable 回滚 |
 | 7 | 物理连续分配失败 | level 2 无法进行 | 打印 `present=0` 并退出，不重试、不 panic |
+| 8 | 把**未编程** bank 的寄存器当成真实值解读 | 结论错（两次 boot 不一样） | level 1 只报原始值 + `stable`，并打印"unprogrammed bank 是上电态"的 note；只有 level 2 写并校验过的 bank 才判读（§1.2b） |
+| 9 | 把 kit 审计的"最后访问槽位"当成我们的叶子 | 误报 MISMATCH | 审计字段改为诊断输出；叶子由探针自己的 `WalkOwnLeaf` 从硬件 TTBR0 走表验证 |
 
 **挂死后看最后一行**（日志每步都先打印再动作）：
 

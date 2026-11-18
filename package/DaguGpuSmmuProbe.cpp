@@ -12,8 +12,14 @@
  *   level 2  everything above, then the first WRITES of the GPU bring-up:
  *            allocate a physically contiguous page-table pool and a 4-page buffer, build
  *            an AArch64 stage-1 4 KiB table set for it with the ArmSmmu4K kit, install it
- *            in a free context bank, enable the bank, and audit the installed tables by
- *            walking them from the TTBR0 the hardware actually reports.
+ *            in a free context bank, enable the bank, and verify it three ways: the kit's
+ *            register readback, a neighbour-bank discriminator, and our own walk of the
+ *            leaf from the TTBR0 the hardware reports.
+ *
+ *   level 3  read-only window scan (the discriminating experiment): every probed offset
+ *            twice, page by page across the 64 KiB window, plus a 64-bit pass over the
+ *            context banks.  Writes nothing, so it is safe on a board that has never been
+ *            programmed.  This is what tells "real register file" from "noise".
  *
  * The SMMU register formats, the context encoding and the table builder are NOT
  * re-derived here: they are UniXNU/kits/ArmSmmu4K (MIT), compiled from the official
@@ -25,25 +31,34 @@
  *
  * Prerequisites, checked in code and not assumed:
  *      - `dagu-gpu-power=6` must have run in this boot.  The check is gpu_cx_gdsc
- *        (GPUCC+0x106c) bit31 and the gpu_cc_ahb / gpu_cc_cx_gmu clocks; without them a
- *        GMU/SMMU access stalls the AHB bus (mode 3 does exactly that on this board).
+ *        (GPUCC+0x106c) bit31 and the gpu_cc_ahb clock; without them a GMU/SMMU access
+ *        stalls the AHB bus (mode 3 does exactly that on this board).
  *      - The stream table is NOT touched.  The vendor layout is mask-matching
  *        (gmu_kernel = <5 0x400>, i.e. SIDs 5 and 0x405 in ONE SMR), which the kit's
  *        exact-match ArmSmmu4KAttachStreams cannot express without burning a second slot.
  *        Level 1 prints the live table so P2b can decide; see plans/gpu-p2a-smmu.md.
  *
+ * What an unprogrammed context bank means (measured on this board, 2026-11-18): the CB
+ * words differ between boots while the global registers (SCR0/ID0/ID1/ID2/GFSR) are
+ * identical and match the vendor dmesg.  That is not a window problem: ARM defines no
+ * reset value for the SMMUv2 context-bank registers, they are UNKNOWN until software
+ * writes them, and Linux never reads an unprogrammed bank either.  So level 1 reports them
+ * as-is with a stability flag and does not decode them; only a bank that level 2 wrote and
+ * verified carries meaning.  See plans/gpu-p2a-smmu.md for the evidence chain.
+ *
  * Honest limit of the self-check: nothing on this board can perform a *hardware* access
  * through the new context yet - the GMU's CM3 is held in reset (CM3_SYSRESET reads 1) and
  * GX is collapsed, so there is no master to translate.  What level 2 can prove is that the
- * bank is enabled with exactly the encoded image, that no fault was logged, and that the
- * tables the hardware points at decode IOVA -> our physical page (ArmSmmu4KAudit walks the
- * real descriptors from the observed TTBR0).  The first real translation happens in P2b.
+ * bank is enabled with exactly the encoded image (hardware readback), that no neighbour
+ * bank aliases it, that no fault was logged, and that the tables the hardware points at
+ * decode IOVA -> our physical page (own leaf walk + the kit's full-graph audit).  The first
+ * real translation happens in P2b.
  *
  * Safety: off by default, failures print and return, no panic, no reset.  Every write is
  * preceded by the old value and followed by a readback; the kit itself refuses an enabled
  * bank, verifies the encoded image before setting SCTLR.M, and disables the bank again on
  * any failure.  Tables stay allocated once a bank has been enabled (the kit sets
- * must_retain_tables): freeing memory a live STBR walks would be worse than leaking two
+ * must_retain_tables): freeing memory a live TTBR walks would be worse than leaking two
  * 16 KiB buffers for the life of the boot.
  *
  * Called from NativeUfs.cpp (patches/shengufs-dagu.patch) after boot_log_tick(0), through
@@ -62,7 +77,7 @@
 /* The three kernel symbols this probe needs beyond IOKit.  Declared by hand for the same
  * reason package/DaguGpuProbe.cpp does it: including IOLib.h/caches_internal.h pulls
  * libkern's C++ declarations in with internal linkage and the compile then disagrees with
- * misc_protos.h.  flush_dcache64 is the arm64 implementation in osfmk/arm64/caches_asm.s
+ * misc_protos.h.  flush_dcache64 is the arm64 implementation in osfwm/arm64/caches_asm.s
  * that IOLib itself calls. */
 extern "C" void *IOMallocContiguous(vm_size_t size, vm_size_t alignment,
     IOPhysicalAddress *physical_address);
@@ -76,7 +91,7 @@ namespace {
 /* ------------------------------------------------------------------------- */
 
 enum {
-	kMaxLevel = 2,
+	kMaxLevel = 3,          /* 3 = read-only window scan, writes nothing */
 	kPollBudget = 100000,
 	kMaxBanks = 8,          /* the kgsl-smmu window holds 8 x 4 KiB banks */
 	kMaxStreams = 8,
@@ -97,6 +112,7 @@ constexpr uint32_t kCcCxGmuClk = 0x01098;
  * banks; the window is never accessed outside it. */
 constexpr uint64_t kSmmuBase = 0x03da0000ull;
 constexpr uint32_t kSmmuBytes = 0x10000;
+constexpr uint32_t kSmmuPage = 0x1000;
 
 /* Global register space 0 (ArmSmmu4K/A650GmuPower.h). */
 constexpr uint32_t kSmmuScr0 = 0x000;
@@ -124,6 +140,14 @@ constexpr uint32_t kCbFsr = 0x58;
  * dummy page at 0x60000000, log and HFI 4 KiB anywhere.  P2a maps the first 16 KiB of the
  * icache region so P2b can grow it without moving anything. */
 constexpr uint64_t kGmuIcacheIova = 0x00004000ull;
+
+/* Every leaf/table address in this file uses the 4 KiB LPAE layout: [47:12] is the page. */
+constexpr uint64_t kDescriptorAddressMask = 0x0000fffffffff000ull;
+
+uint64_t DescriptorAddress(uint64_t descriptor)
+{
+	return descriptor & kDescriptorAddressMask;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Windows                                                                   */
@@ -163,7 +187,7 @@ bool MapWindow(unsigned index)
 		return false;
 	}
 	/* Read-write: level 2 programs the bank.  A read-only map would silently turn those
-	 * writes into a fault; level 1 simply never stores through it. */
+	 * writes into a fault; levels 1 and 3 simply never store through it. */
 	IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
 	memory->release();
 	if (!map) {
@@ -426,7 +450,19 @@ BankImage ReadBank(unsigned bank, const SmmuGeometry &g)
 	return b;
 }
 
-void PrintBank(unsigned bank, const BankImage &b)
+bool SameBank(const BankImage &a, const BankImage &b)
+{
+	return a.cbar == b.cbar && a.cba2r == b.cba2r && a.actlr == b.actlr &&
+	    a.tcr == b.tcr && a.tcr2 == b.tcr2 && a.mair0 == b.mair0 &&
+	    a.mair1 == b.mair1 && a.sctlr == b.sctlr && a.fsr == b.fsr &&
+	    a.ttbr0 == b.ttbr0 && a.ttbr1 == b.ttbr1;
+}
+
+/* stable: -1 when not measured, else whether two immediate reads returned the same bytes.
+ * The flag matters for the *unprogrammed* banks: their contents are power-on state (see
+ * the note in Inventory), so "stable" is what separates a real register file from a read
+ * path that is returning noise. */
+void PrintBank(unsigned bank, const BankImage &b, int stable = -1)
 {
 	if (!b.valid) {
 		kprintf("dagu-gpu-smmu:   cb[%u] read FAILED\n", bank);
@@ -434,10 +470,14 @@ void PrintBank(unsigned bank, const BankImage &b)
 	}
 	kprintf("dagu-gpu-smmu:   cb[%u] cbar=0x%08x cba2r=0x%08x sctlr=0x%08x m=%u "
 	        "actlr=0x%08x tcr=0x%08x tcr2=0x%08x ttbr0=0x%016llx ttbr1=0x%016llx "
-	        "mair0=0x%08x mair1=0x%08x fsr=0x%08x\n",
+	        "mair0=0x%08x mair1=0x%08x fsr=0x%08x",
 	    bank, b.cbar, b.cba2r, b.sctlr, b.sctlr & 1u, b.actlr, b.tcr, b.tcr2,
 	    (unsigned long long)b.ttbr0, (unsigned long long)b.ttbr1, b.mair0, b.mair1,
 	    b.fsr);
+	if (stable >= 0) {
+		kprintf(" stable=%d", stable);
+	}
+	kprintf("\n");
 }
 
 /* SMMUv2 SMR: bit31 VALID, [30:16] MASK, [15:0] ID.  S2CR: [1:0] TYPE
@@ -506,10 +546,99 @@ void Inventory(const SmmuGeometry &g, uint32_t id0, uint32_t id1, uint32_t id2)
 
 	const unsigned banks = (g.banks < kMaxBanks) ? g.banks : kMaxBanks;
 	kprintf("dagu-gpu-smmu: context banks: %u of %u\n", banks, g.banks);
+	/* Measured on THIS board (2026-11-18): the CB words differ between boots while the
+	 * global registers (SCR0/ID0/ID1/ID2/GFSR) are identical and match the vendor dmesg.
+	 * That is expected, not a window problem.  ARM defines no reset value for the SMMUv2
+	 * context-bank registers - they are UNKNOWN until software writes them - and Linux
+	 * never reads an unprogrammed bank either.  What is printed below for a bank with
+	 * m=0 is therefore power-on state: arbitrary, boot-dependent, and not to be decoded.
+	 * A bank becomes meaningful only after ArmSmmu4KProgramDisabledContext wrote it and
+	 * the hardware readback matched (level 2 prints that).  "stable" is two immediate
+	 * reads of every field: 1 means the read path itself is deterministic. */
+	kprintf("dagu-gpu-smmu: note: an unprogrammed bank (m=0) holds power-on state, not a "
+	        "reset value; only a programmed bank means anything.  stable = two immediate "
+	        "reads agree\n");
+	unsigned stable_banks = 0;
 	for (unsigned bank = 0; bank < banks; ++bank) {
-		PrintBank(bank, ReadBank(bank, g));
+		const BankImage a = ReadBank(bank, g);
+		const BankImage b = ReadBank(bank, g);
+		const bool stable = a.valid && b.valid && SameBank(a, b);
+		if (stable) {
+			++stable_banks;
+		}
+		PrintBank(bank, a, stable ? 1 : 0);
 	}
+	kprintf("dagu-gpu-smmu: context banks stable=%u/%u\n", stable_banks, banks);
 	PrintStreams(g.num_smr);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Level 3: read-only window scan (the discriminating experiment)            */
+/* ------------------------------------------------------------------------- */
+
+/* Reads every probed offset twice.  "stable" counts the offsets whose two reads agreed;
+ * "distinct" counts how often the value changed from the previous offset.  A page whose
+ * offsets are individually stable but mutually different is a real register file; a page
+ * that returns one value everywhere (or unstable reads) is not. */
+struct ScanStats {
+	unsigned reads, stable, distinct;
+	uint32_t first, last;
+};
+
+void ScanWord(uint32_t offset, ScanStats *s)
+{
+	const uint32_t a = Read32(kWinSmmu, offset);
+	const uint32_t b = Read32(kWinSmmu, offset);
+	++s->reads;
+	if (a == b) {
+		++s->stable;
+	}
+	if (s->reads == 1u) {
+		s->first = a;
+		s->last = a;
+	} else if (a != s->last) {
+		++s->distinct;
+		s->last = a;
+	}
+}
+
+void ScanWindow(const SmmuGeometry &g)
+{
+	static const uint32_t kOffsets[] = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x20, 0x28,
+		0x30, 0x38, 0x3c, 0x58, 0x800, 0x804 };
+	const unsigned count = sizeof(kOffsets) / sizeof(kOffsets[0]);
+	const unsigned pages = kSmmuBytes / kSmmuPage;
+	kprintf("dagu-gpu-smmu: scan: %u pages x %u offsets, every read twice (read-only)\n",
+	    pages, count);
+	for (uint32_t page = 0; page < kSmmuBytes; page += kSmmuPage) {
+		ScanStats s = {};
+		for (unsigned i = 0; i < count; ++i) {
+			const uint32_t at = page + kOffsets[i];
+			if (at + 4u > kSmmuBytes) {
+				continue;
+			}
+			ScanWord(at, &s);
+		}
+		kprintf("dagu-gpu-smmu: scan page 0x%04x%s reads=%u stable=%u distinct=%u "
+		        "first=0x%08x last=0x%08x\n",
+		    page, (page >= g.context_base) ? " (cb)" : "", s.reads, s.stable,
+		    s.distinct, s.first, s.last);
+	}
+	/* 64-bit pass over the context banks: TTBR0/TTBR1 are the only 64-bit registers, so
+	 * a 64-bit read has to see both halves the 32-bit scan saw. */
+	for (unsigned bank = 0; bank < g.banks && bank < kMaxBanks; ++bank) {
+		const uint32_t cb = (uint32_t)(g.context_base + (uint64_t)bank * g.stride);
+		if (cb + 0x30u > kSmmuBytes) {
+			continue;
+		}
+		const uint64_t ttbr0 = Read64(kWinSmmu, cb + kCbTtbr0);
+		const uint64_t again = Read64(kWinSmmu, cb + kCbTtbr0);
+		const uint64_t ttbr1 = Read64(kWinSmmu, cb + kCbTtbr1);
+		kprintf("dagu-gpu-smmu: scan cb[%u] 64-bit ttbr0=0x%016llx stable=%u "
+		        "ttbr1=0x%016llx\n",
+		    bank, (unsigned long long)ttbr0, ttbr0 == again ? 1u : 0u,
+		    (unsigned long long)ttbr1);
+	}
 }
 
 /* ------------------------------------------------------------------------- */
@@ -544,6 +673,53 @@ unsigned ChooseBank(const SmmuGeometry &g, unsigned first, unsigned forced)
 		return bank;
 	}
 	return 0xffu;
+}
+
+/* Our own walk of the single leaf that matters, from the TTBR0 the hardware reports.
+ * The kit's audit result exposes the *last descriptor visited*, which on a completed walk
+ * is the last slot of the last table (usually an unused zero entry) - fine as a diagnostic,
+ * but not "our leaf".  This walks TTBR0 -> ... -> leaf for one IOVA and returns it. */
+struct LeafWalk {
+	bool found;
+	unsigned levels;
+	uint64_t descriptor;
+	uint64_t physical;
+};
+
+LeafWalk WalkOwnLeaf(uint64_t pool_physical, const uint8_t *pool_cpu,
+    vm_size_t pool_bytes, uint64_t ttbr0, uint64_t iova, unsigned input_bits)
+{
+	LeafWalk out = {};
+	const unsigned start = 4u - (input_bits - 12u + 8u) / 9u;
+	uint64_t table = DescriptorAddress(ttbr0);
+
+	for (unsigned level = start; level < 3u; ++level) {
+		if (table < pool_physical || table + 512u * 8u > pool_physical + pool_bytes) {
+			return out;
+		}
+		const uint64_t *entries = reinterpret_cast<const uint64_t *>(
+		    pool_cpu + (table - pool_physical));
+		const unsigned shift = 39u - 9u * level;
+		const unsigned width = (level == start) ? (input_bits - shift) : 9u;
+		const uint64_t index = (iova >> shift) & ((1ull << width) - 1ull);
+		const uint64_t descriptor = entries[index];
+		++out.levels;
+		if ((descriptor & 3ull) != 3ull) {
+			return out;
+		}
+		table = DescriptorAddress(descriptor);
+	}
+
+	if (table < pool_physical || table + 512u * 8u > pool_physical + pool_bytes) {
+		return out;
+	}
+	const uint64_t *leaf = reinterpret_cast<const uint64_t *>(pool_cpu +
+	    (table - pool_physical));
+	out.descriptor = leaf[(iova >> 12) & 511u];
+	++out.levels;
+	out.physical = DescriptorAddress(out.descriptor);
+	out.found = (out.descriptor & 3ull) == 3ull;
+	return out;
 }
 
 /* Returns true when the bank is left enabled and the tables must be retained. */
@@ -661,11 +837,42 @@ bool BuildAndInstall(const SmmuGeometry &g, uint32_t id0, uint32_t id2, unsigned
 	kprintf("dagu-gpu-smmu: gfsr=0x%08x after program (%s)\n", gfsr,
 	    gfsr ? "not clean" : "clean");
 
+	/* SMMUv2 TTBR0 is {ASID[63:48], BADDR[47:1]}.  0x0001_0000_d29b_2000 is therefore
+	 * ASID 1 with a table base of 0xd29b2000 - not a base with bit 16 set.  Decode it so
+	 * the log cannot be misread. */
+	kprintf("dagu-gpu-smmu: ttbr0 decode asid=0x%04x baddr=0x%llx "
+	        "(bits[63:48]=ASID, [47:12]=BADDR)\n",
+	    (unsigned)(program.readback.ttbr0 >> 48),
+	    (unsigned long long)DescriptorAddress(program.readback.ttbr0));
+	if ((expected.sctlr & 0x1000u) && !(program.readback.sctlr & 0x1000u)) {
+		kprintf("dagu-gpu-smmu: note: sctlr bit12 (ASIDPNE) is written 1 and reads 0: "
+		        "this SMMU does not implement it (ArmSmmu4KContext.c:74-77, int-009) "
+		        "and the kit's validator accepts exactly this 1->0 case.\n");
+	}
+
 	if (status != ArmSmmu4KSuccess) {
 		/* The kit already disabled the bank again when it could.  Keep everything
 		 * when it says the tables may still be live. */
 		return program.must_retain_tables != 0;
 	}
+
+	/* Neighbour discriminator: our bank must now read the image while the other banks
+	 * still read their power-on state.  A neighbour that matched our image would mean the
+	 * bank offset aliases, and then the readback above would prove nothing. */
+	const unsigned banks = (g.banks < kMaxBanks) ? g.banks : kMaxBanks;
+	unsigned aliases = 0;
+	for (unsigned other = 0; other < banks; ++other) {
+		if (other == bank) {
+			continue;
+		}
+		const BankImage n = ReadBank(other, g);
+		if (n.valid && (n.sctlr & 1u) && n.sctlr == program.readback.sctlr) {
+			++aliases;
+		}
+	}
+	kprintf("dagu-gpu-smmu: neighbour check: %u of %u other bank(s) read the same "
+	        "enabled sctlr -> %s\n", aliases, banks ? banks - 1u : 0u,
+	    aliases ? "ALIAS SUSPECTED" : "distinct offsets");
 
 	/* Audit: walk the descriptors the enabled bank actually points at. */
 	unsigned char visited[kTablePoolPages] = {};
@@ -689,21 +896,29 @@ bool BuildAndInstall(const SmmuGeometry &g, uint32_t id0, uint32_t id2, unsigned
 	ArmSmmu4KAuditResult result = {};
 	const ArmSmmu4KStatus audited = ArmSmmu4KObserveAuditedContext(&g_io, bank, &ctx,
 	    &audit, &result);
+	/* The status is the verdict.  A success here means the context read from hardware
+	 * matched the encoded image - including TTBR0, whose base the audit requires to be
+	 * this pool - and every descriptor in the walked graph matched the declared mapping.
+	 * The iova/descriptor fields are the *last* slot the walk touched (usually an unused
+	 * zero entry), so they are reported as a diagnostic and are not "our leaf". */
 	kprintf("dagu-gpu-smmu: audit %s phase=%u complete=%u descriptor_reads=%zu "
-	        "table_pages=%zu leaf_pages=%zu iova=0x%llx descriptor=0x%016llx "
-	        "expected=0x%016llx\n",
+	        "table_pages=%zu leaf_pages=%zu (last visited level=%u iova=0x%llx "
+	        "descriptor=0x%016llx)\n",
 	    StatusName(audited), result.phase, result.complete,
 	    result.lower.descriptor_reads, result.lower.table_pages, result.lower.leaf_pages,
-	    (unsigned long long)result.lower.iova,
-	    (unsigned long long)result.lower.descriptor,
-	    (unsigned long long)result.lower.expected_descriptor);
+	    result.lower.level, (unsigned long long)result.lower.iova,
+	    (unsigned long long)result.lower.descriptor);
 
-	/* Our own decode of the leaf: descriptor[47:12] is the page the SMMU would fetch. */
-	const uint64_t leaf_page = result.lower.descriptor & 0x0000fffffffff000ull;
-	const bool leaf_ok = (leaf_page == buffer.physical);
-	kprintf("dagu-gpu-smmu: leaf pa=0x%llx want=0x%llx -> %s\n",
-	    (unsigned long long)leaf_page, (unsigned long long)buffer.physical,
-	    leaf_ok ? "the installed table maps the GMU buffer" : "MISMATCH");
+	/* Our own walk of the one leaf that matters, from the TTBR0 the hardware reports. */
+	const LeafWalk leaf = WalkOwnLeaf(pool.physical,
+	    reinterpret_cast<const uint8_t *>(pool.cpu), pool.bytes,
+	    program.readback.ttbr0, range.iova, input_bits);
+	kprintf("dagu-gpu-smmu: leaf walk iova=0x%llx levels=%u descriptor=0x%016llx "
+	        "pa=0x%llx want=0x%llx -> %s\n",
+	    (unsigned long long)range.iova, leaf.levels, (unsigned long long)leaf.descriptor,
+	    (unsigned long long)leaf.physical, (unsigned long long)buffer.physical,
+	    (leaf.found && leaf.physical == buffer.physical) ?
+	        "the installed table maps the GMU buffer" : "MISMATCH");
 
 	return true;
 }
@@ -765,7 +980,12 @@ extern "C" void dagu_gpu_smmu_probe_run(void)
 	}
 
 	bool retained = false;
-	if (level >= 2u && ((id0 >> 30) & 1u) == 0u) {
+	if (level >= 3u) {
+		/* The discriminating experiment: read-only, nothing is written, so it is safe on
+		 * a board that has never had a bank programmed. */
+		ScanWindow(geometry);
+		kprintf("dagu-gpu-smmu: level 3 scans only; no bank programmed\n");
+	} else if (level >= 2u && ((id0 >> 30) & 1u) == 0u) {
 		/* ID0.S1TS = 0 means the bank cannot do stage-1 translation at all; the kit would
 		 * say "unsupported" only after the tables were built.  Say it first. */
 		kprintf("dagu-gpu-smmu: id0.s1ts=0: this SMMU reports no stage-1 translation; "
@@ -818,7 +1038,8 @@ extern "C" void dagu_gpu_smmu_probe_run(void)
 			}
 		}
 	} else {
-		kprintf("dagu-gpu-smmu: level 1 is read-only; no bank programmed\n");
+		kprintf("dagu-gpu-smmu: level 1 is read-only; no bank programmed "
+		        "(level 3 scans the window instead)\n");
 	}
 
 	kprintf("dagu-gpu-smmu: summary level=%u cx_on=%u cxgmu_on=%u banks=%u pages=%u "
