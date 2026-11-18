@@ -125,11 +125,24 @@ static void writer(void *arg, wait_result_t result) {
   if (!f) f = 19200000;
   const uint64_t start = log_ticks();
   int lastBufx = -1, lastSize = -1;
+  // dagu-watch=1: a heartbeat every five seconds. The writer only flushes when the ring changed,
+  // so without one a boot that stops printing leaves the window frozen at its last line and there
+  // is no way to tell a quiet kernel from a hung one.
+  uint32_t watch = 0;
+  (void)PE_parse_boot_argn("dagu-watch", &watch, sizeof watch);
+  uint64_t nextBeat = 0;
   for (;;) {
     if (boot_log_panicked) return;
     const uint64_t began = log_ticks();
     h.uptime_s = (uint32_t)((began - start) / f);
     h.rounds++;
+    if (watch) {
+      const uint64_t seconds = (began - start) / f;
+      if (seconds >= nextBeat) {
+        nextBeat = seconds + 5;
+        IOLog("[dagu] beat t=%llu rounds=%u\n", (unsigned long long)seconds, h.rounds);
+      }
+    }
     // Nothing was added to the ring since the last round, so the linear copy would be byte for byte
     // the same: skip the writes and the cache flush (the whole transcript shifts whenever a byte is
     // appended, so a changed buffer is always rewritten in full).
