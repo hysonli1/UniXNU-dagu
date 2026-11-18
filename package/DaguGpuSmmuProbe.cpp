@@ -1284,7 +1284,12 @@ bool RouteGmuStream(const GmuStream &stream, unsigned bank,
 		want = 2;
 	}
 	kprintf("dagu-gmu: route: %u SMR slot(s) to consider (ID0.NUMSMR=%u), want %u, "
-	        "EXIDS=%u\n", slot_limit, num_smr, want, exids);
+	        "EXIDS=%u (ID0=0x%08x bit8=%u)\n", slot_limit, num_smr, want, exids, ctx.id0,
+	    (ctx.id0 >> 8) & 1u);
+	kprintf("dagu-gmu: route encoding: expect SMR=0x%08x S2CR=0x%08x %s\n",
+	    RouteSmr(sids[0], 0u, exids), RouteS2cr(bank, exids),
+	    exids ? "(EXIDS: SMR bit31 RES0, S2CR bit10 EXIDVALID)" :
+	        "(legacy: SMR bit31 VALID)");
 
 	unsigned slots[2] = { 0xffu, 0xffu };
 	unsigned have = 0;
@@ -1369,7 +1374,10 @@ bool RouteGmuStream(const GmuStream &stream, unsigned bank,
 bool EnsureSmmuEnabled(uint32_t id0)
 {
 	const uint32_t scr0 = Read32(kWinSmmu, kSmmuScr0);
-	const bool want_exids = ((id0 >> 16) & 1u) != 0u;
+	/* EXIDS is decided by ID0.EXIDS (bit8) - the same bit the kit's exids() uses.  scr0
+	 * bit3 is a firmware configuration bit and must NOT drive any branch here; an earlier
+	 * version of this print read bit16 by mistake and made the board look like EXIDS=1. */
+	const bool want_exids = ((id0 >> 8) & 1u) != 0u;
 	kprintf("dagu-gmu: smmu scr0=0x%08x clientpd(bit0)=%u smmuen(bit1)=%u mask407=0x%03x "
 	        "(want 0x406) exids(bit3)=%u id0.exids=%u\n", scr0, scr0 & 1u,
 	    (scr0 >> 1) & 1u, scr0 & 0x407u, (scr0 >> 3) & 1u, want_exids ? 1u : 0u);
@@ -1708,6 +1716,12 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	device.io = g_gmuIo;
 	device.services = g_gmuServices;
 	g_gmuTrace = BootArg("dagu-gmu-trace", 1, 1) != 0u;
+	/* The CM3 reports ready-bit | error-flags in CM3_FW_INIT_RESULT; the kit's strict check
+	 * ((value & 0x1ff) == 0x100) never matches when any flag is set.  Lenient (default)
+	 * polls the ready bit alone and keeps going to HFI; strict reproduces the old stop. */
+	device.lenient_ready = BootArg("dagu-gmu-lenient", 1, 1);
+	kprintf("dagu-gmu: ready check %s (dagu-gmu-lenient=0 for the strict kit check)\n",
+	    device.lenient_ready ? "lenient: bit8 only" : "strict: (value & 0x1ff) == 0x100");
 	device.trace = g_gmuTrace ? GmuTrace : nullptr;
 	kprintf("dagu-gmu: trace %s (dagu-gmu-trace=0 turns it off)\n",
 	    g_gmuTrace ? "on" : "off");
@@ -1726,14 +1740,38 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	    result.firmware_ready_observed, result.hfi_ready_observed, result.ao_fault_status,
 	    result.cm3_fault_status, result.read_attempts, result.write_attempts,
 	    result.poll_reads, result.resources_must_retain);
+	{
+		const uint32_t fw = Read32(kWinGmuWin, kGmuCm3FwInitResult);
+		const unsigned ready = (fw >> 8) & 1u;
+		const unsigned flags = fw & 0xffu;
+		kprintf("dagu-gmu: cm3 state: fw_init_result=0x%08x ready(bit8)=%u init_flags=0x%02x "
+		        "%s\n", fw, ready, flags,
+		    (ready && flags) ? "(strict kit check would stop here)" : "");
+		if (ready && flags) {
+			kprintf("dagu-gmu: note: the low 8 init flags have no documented meaning in "
+			        "refs/A650Gmu*, UniXNU/kits/AdrenoFirmware or UniXNU-sheng; recorded "
+			        "per bit\n");
+		}
+	}
 	if (result.firmware_ready_observed == 0u) {
-		/* The kit polls FW_INIT_RESULT with mask 0x1ff and expects 0x100 for this
-		 * firmware version; anything else is the CM3 telling us it did not get there. */
-		const uint32_t v = result.firmware_init_result;
+		/* The kit does not copy the last polled value into firmware_init_result when it
+		 * times out, so read the register once more now and decompose *that*. */
+		const uint32_t v = Read32(kWinGmuWin, kGmuCm3FwInitResult);
+		kprintf("dagu-gmu: fw_init_result re-read=0x%08x (kit reported 0x%08x)\n", v,
+		    result.firmware_init_result);
 		kprintf("dagu-gmu: fw_init_result=0x%08x (want 0x100 of mask 0x1ff) bits: "
 		        "b0=%u b1=%u b2=%u b3=%u b4=%u b5=%u b6=%u b7=%u b8=%u [8]=ready\n", v,
 		    (v >> 0) & 1u, (v >> 1) & 1u, (v >> 2) & 1u, (v >> 3) & 1u, (v >> 4) & 1u,
 		    (v >> 5) & 1u, (v >> 6) & 1u, (v >> 7) & 1u, (v >> 8) & 1u);
+	}
+	if (result.hfi_ready_observed == 0u) {
+		const uint32_t hfi = Read32(kWinGmuWin, kGmuHfiCtrlStatus);
+		const uint32_t g2h = Read32(kWinGmuWin, kGmuGmu2HostIntrInfo);
+		const uint32_t fw = Read32(kWinGmuWin, kGmuCm3FwInitResult);
+		kprintf("dagu-gmu: hfi not ready: hfi_ctrl_status=0x%08x bits b0=%u b1=%u b2=%u "
+		        "b3=%u | gmu2host=0x%08x b31=%u | fw_init_result=0x%08x b8=%u\n", hfi,
+		    (hfi >> 0) & 1u, (hfi >> 1) & 1u, (hfi >> 2) & 1u, (hfi >> 3) & 1u, g2h,
+		    (g2h >> 31) & 1u, fw, (fw >> 8) & 1u);
 	}
 	PrintGmuState("after");
 	kprintf("dagu-gmu: gfsr=0x%08x after cold start\n", Read32(kWinSmmu, kSmmuGfsr));

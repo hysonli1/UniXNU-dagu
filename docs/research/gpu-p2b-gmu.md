@@ -235,6 +235,26 @@ dagu-gmu: smmu tlb sync status=0x00000000 polls=N done
 dagu-gmu: smmu gfsr=0x00000000 after enable
 ```
 
+**第七次上机（`FW_INIT_RESULT=0x1ff`，同日的更正）**：日志 `id0.exids=1` 是**探针自己的打印 bug**
+（读的是 `ID0` bit16，不是 bit8），而 kit 的 `exids()` 用 **bit8**。实测 `ID0=0x4c017e06`：
+
+| 位 | 值 | 含义 |
+|---|---|---|
+| bit8 | **0** | **EXIDS=0（legacy 模式）**——本机不是 EXIDS |
+| bit16 | 1 | 被旧打印误当成 EXIDS 的那一位 |
+| bit14 | 1 | CTTW（一致表走） |
+| bit27 | 1 | SMS（stream matching） |
+| bit30 | 1 | S1TS |
+
+所以写 `SMR=0x80000005`（VALID）+ `S2CR=0x1`（TYPE=translate）**在 legacy 模式下是正确的**；
+EXIDS 那套（SMR bit31 RES0 + S2CR bit10）不适用于本机。代码里 EXIDS 判定已严格改成
+`(ID0 >> 8) & 1`，并在 route 前打印 `expect SMR=… S2CR=…`，两种模式的期望值都能一眼对照。
+
+**真正的新线索是 `0x1ff` 本身**：`0x1ff = bits[0..8]`，其中 **bit8 = ready 已置位**，低 8 位是 CM3 的
+固件初始化**错误位**。也就是说固件跑到 ready 了，但报了 8 个错误；kit 的判据是
+`(value & 0x1ff) == 0x100`，所以即使 ready 已置位也会一直轮询到超时。kit 超时时没有把最后轮询值
+拷进 `firmware_init_result`（日志里是 0），现在探针在超时后**自己再读一次**该寄存器并做位分解。
+
 **第七次上机（EXIDS 缺失，同日——CM3 首次真正跑起来）**：不再挂死，`FW_INIT_RESULT=0x1ff`
 （kit 期望 `mask 0x1ff` 下的 `0x100`），`fw_version=0x20010008`。根因是这块 SMMU 工作在
 **EXIDS 模式**（`ID0.EXIDS=1`，bit8）：
@@ -347,7 +367,31 @@ dagu-gmu: w pdc +0x01140 = 0x80000001        <-- 如果最后一行是这条，�
 dagu-gmu: windows core=0x3d6a000/0x30000 rscc=0x3de0000/0x10000 pdc=0xb290000/0x10000 (kit bytes 196608/65536/65536)
 ```
 
-### 4.3 vendored kit 的改动登记（唯一一处有意改动）
+### 4.2b lenient ready：把"ready 置位"与"零错误"分开
+
+`CM3_FW_INIT_RESULT` 在这颗硅上是 **`ready(bit8) | init_flags[7:0]`**。kit 的严格判据
+`(value & 0x1ff) == 0x100` 在任何一个 flag 置位时永远不成立，于是即使 CM3 已经起来也会轮询到超时
+（上轮的 `w core +0x14000 = 1` 超时回收就是这个原因）。
+
+第二处（也是最后一处）对 vendored kit 的登记改动：
+
+| 文件 | 改动 |
+|---|---|
+| `package/A650Gmu.h` | `A650GmuDevice` 增加 `unsigned lenient_ready;`（并在文件头登记块里补记） |
+| `package/A650Gmu.c` | phase 6 里若 `d->lenient_ready`，把 `mask/ready` 换成 `0x100/0x100`（只等 ready 位）；其余不变 |
+
+探针侧：`dagu-gmu-lenient=1`（**默认开**）/`=0`（复现严格行为），并打印
+
+```text
+dagu-gmu: ready check lenient: bit8 only (dagu-gmu-lenient=0 for the strict kit check)
+dagu-gmu: cm3 state: fw_init_result=0x000000.. ready(bit8)=1 init_flags=0x.. (strict kit check would stop here)
+```
+
+`init_flags` 的位含义在 `refs/A650Gmu*`、`UniXNU/kits/AdrenoFirmware`、`UniXNU-sheng` 里**都没有文档**，
+所以按位记录、不猜。若 HFI 一直不 ready，再打印 `HFI_CTRL_STATUS`、`GMU2HOST_INTR_INFO`、
+`CM3_FW_INIT_RESULT` 的位分解。
+
+### 4.3 vendored kit 的改动登记（两处，均有登记块）
 
 | 文件 | 改动 | 上游对应 |
 |---|---|---|
@@ -396,17 +440,17 @@ dagu-gmu: windows core=0x3d6a000/0x30000 rscc=0x3de0000/0x10000 pdc=0xb290000/0x
 
 | 项 | 值 |
 |---|---|
-| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 19:08 CST 2026 ===` |
+| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 19:16 CST 2026 ===` |
 | 内核（历史：Argument 版 / Unmapped 版 / 挂死版） | `7ea6d01a…` / `f48cc8b1…` / `ea46eb67…` |
-| 内核（**本次，含 P2b**） | **`b60138254f8f3cab3f43e6335c4fcd67abf520ac9ecd65d6ed4ccd7fabb7b322`** |
-| `kernel.macho` | 127,602,688 B（比 P2a 基线 +90,112 B ≈ 固件 41,548 B + SMMU 流/使能代码 + kit streams），mtime `2026-11-18 19:08` |
-| payload | `30980e3cbd58b640315673139e8e31026ced89470a22996b4134813468fd4834` |
-| boot image | `5b88e0642426d1c2055c8ff7db1b2fd80268498f240b7fde45be0b5b5464e816` |
+| 内核（**本次，含 P2b**） | **`ae752c17dca7b2eabb4a3903811460b2a268da8e048857a13e7e27f3e8154505`** |
+| `kernel.macho` | 127,602,688 B（比 P2a 基线 +90,112 B ≈ 固件 41,548 B + SMMU 流/使能代码 + kit streams），mtime `2026-11-18 19:16` |
+| payload | `a3c7c29225c421b2b9b613613704f30a9cf57b7cecd892a90f1a4aded796f227` |
+| boot image | `7f2520c592ba57c290897cd4c9db2b8fe7753a2eaf5f944b6f8532f01aa05e4e` |
 | 编译日志 | `build/dagu-gmu-probe/*-compile.log`（含改过的 `A650Gmu-compile.log`）与 `DaguGpuSmmuProbe-compile.log` **全部 0 字节**（`-Werror`） |
 
 ```text
 $ strings -a kernel/kernel.macho | grep -c "^dagu-gmu:"
-68
+70
 $ strings -a kernel/kernel.macho | grep "^dagu-gmu:" | head -5
 dagu-gmu: window map refused
 dagu-gmu: probe start level=%u preconditions pwr_on=%u ahb_on=%u cx_gmu_on=%u

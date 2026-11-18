@@ -15,6 +15,12 @@
  *        every r->phase = N assignment, with what="phase" and window=N.  No register
  *        sequence, timing, poll budget or status value changes: with trace == NULL the
  *        file behaves exactly as upstream.
+ *   second dagu change, registered with the P2b "lenient ready" experiment: the A650 GMU
+ *        reports CM3_FW_INIT_RESULT = ready-bit | error-flags, and the kit's strict check
+ *        ((value & 0x1ff) == 0x100) then never passes even though bit8 says the CM3 is up.
+ *        A650GmuDevice gained `unsigned lenient_ready;`; when set, phase 6 polls with
+ *        mask = ready = 0x100, i.e. only the ready bit.  Nothing else changes: with
+ *        lenient_ready == 0 the kit behaves exactly as upstream.
  *   upstream: this hook is dagu-local.  If the kit ever grows its own trace facility,
  *        drop this and use that.
  */
@@ -273,8 +279,11 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
     if (d->trace) d->trace(d->io.cookie, "phase", 6, 0, 0);
     if (core_read(d, GMU_CM3_DTCM_START + 0xff8, &r->firmware_version, r)) {status = A650GmuIoError; goto failed;}
     {
-        const uint32_t mask = r->firmware_version <= 0x20010004u ? 0xffffffffu : 0x1ffu;
-        const uint32_t ready = mask == 0xffffffffu ? 0xbabefaceu : 0x100u;
+        uint32_t mask = r->firmware_version <= 0x20010004u ? 0xffffffffu : 0x1ffu;
+        uint32_t ready = mask == 0xffffffffu ? 0xbabefaceu : 0x100u;
+        /* dagu local change: the low bits are error flags on this silicon, so a strict
+         * (value & 0x1ff) == 0x100 never matches even when bit8 reports ready. */
+        if (d->lenient_ready) { mask = 0x100u; ready = 0x100u; }
         if (core_write(d, GMU_CM3_SYSRESET, 1, r) || core_write(d, GMU_PWR_COL_CP_RESP, 0, r) || d->io.barrier(d->io.cookie)) {
             status = A650GmuIoError; goto failed;
         }

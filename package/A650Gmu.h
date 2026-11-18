@@ -15,6 +15,12 @@
  *        every r->phase = N assignment, with what="phase" and window=N.  No register
  *        sequence, timing, poll budget or status value changes: with trace == NULL the
  *        file behaves exactly as upstream.
+ *   second dagu change, registered with the P2b "lenient ready" experiment: the A650 GMU
+ *        reports CM3_FW_INIT_RESULT = ready-bit | error-flags, and the kit's strict check
+ *        ((value & 0x1ff) == 0x100) then never passes even though bit8 says the CM3 is up.
+ *        A650GmuDevice gained `unsigned lenient_ready;`; when set, phase 6 polls with
+ *        mask = ready = 0x100, i.e. only the ready bit.  Nothing else changes: with
+ *        lenient_ready == 0 the kit behaves exactly as upstream.
  *   upstream: this hook is dagu-local.  If the kit ever grows its own trace facility,
  *        drop this and use that.
  */
@@ -68,6 +74,8 @@ typedef struct {
     AdrenoHfiStartup startup;
     /* dagu local change: optional trace hook, see the file header. */
     void (*trace)(void *cookie, const char *what, unsigned window, size_t offset, uint32_t value);
+    /* dagu local change: poll phase 6 on the ready bit alone (see the file header). */
+    unsigned lenient_ready;
 } A650GmuDevice;
 typedef struct {
     uint32_t phase, write_attempts, read_attempts, poll_reads;
