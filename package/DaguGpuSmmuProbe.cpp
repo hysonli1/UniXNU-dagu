@@ -1218,6 +1218,9 @@ constexpr uint32_t kS2crTypeTranslate = 0u << 16;
 constexpr uint32_t kS2crTypeFault = 2u << 16;
 constexpr uint32_t kS2crExidValid = 1u << 10;
 
+/* dagu-gmu-route=loose: route the SID alone (diagnostic). */
+bool g_routeLoose;
+
 uint32_t RouteS2cr(unsigned bank, unsigned exids)
 {
 	return (bank & 0xffu) | kS2crTypeTranslate | (exids ? kS2crExidValid : 0u);
@@ -1279,6 +1282,7 @@ bool RouteGmuStream(const GmuStream &stream, unsigned bank,
 	const unsigned slot_limit = (num_smr < 128u) ? num_smr : 128u;
 	uint16_t sids[2] = { (uint16_t)stream.sid, (uint16_t)stream.sid };
 	unsigned want = 1;
+	if (g_routeLoose) { want = 1; }   /* loose: SID only, no SID|MASK */
 	if (stream.mask != 0u && (stream.sid | stream.mask) != stream.sid) {
 		sids[1] = (uint16_t)(stream.sid | stream.mask);
 		want = 2;
@@ -1664,6 +1668,13 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 
 	/* Route the GMU's stream, then make sure the SMMU is really enabled (bit0 = CLIENTPD,
 	 * bit1 = SMMUEN on SMMUv2 - the board's 0x00260406 is already the enabled state). */
+	{
+		char route[16] = {};
+		g_routeLoose = PE_parse_boot_arg_str("dagu-gmu-route", route,
+		    (int)sizeof(route)) && route[0] == 'l';
+		kprintf("dagu-gmu: route mode %s (dagu-gmu-route=loose routes the SID alone)\n",
+		    g_routeLoose ? "loose" : "strict");
+	}
 	const GmuStream stream = DecodeGmuStream();
 	kprintf("dagu-gmu: routing gmu sid=%u mask=0x%x (%s) to bank %u\n", stream.sid,
 	    stream.mask, stream.from_dt ? "dt" : "fallback", bank);
@@ -1697,10 +1708,14 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		const uint32_t cb = (uint32_t)(g.context_base + (uint64_t)bank * g.stride);
 		const uint32_t fsr_before = Read32(kWinSmmu, cb + 0x58);
 		const uint32_t far_before = Read32(kWinSmmu, cb + 0x60);
-		Write32(kWinSmmu, cb + 0x58, 1u);   /* W1C */
+		Write32(kWinSmmu, cb + 0x58, 0xffffffffu);   /* W1C, standard value */
 		Barrier();
-		kprintf("dagu-gmu: cb[%u] fsr cleared before release: was 0x%08x far 0x%08x now "
-		        "0x%08x\n", bank, fsr_before, far_before, Read32(kWinSmmu, cb + 0x58));
+		const uint32_t r1 = Read32(kWinSmmu, cb + 0x58);
+		Barrier();
+		const uint32_t r2 = Read32(kWinSmmu, cb + 0x58);
+		kprintf("dagu-gmu: cb[%u] fsr before=0x%08x far=0x%08x after W1C=0x%08x/0x%08x %s\n",
+		    bank, fsr_before, far_before, r1, r2,
+		    (r2 == 0u) ? "cleared" : "FSR appears not W1C at CB+0x58 on this SMMU");
 	}
 
 	kprintf("dagu-gmu: windows core=0x%llx/0x%x rscc=0x%llx/0x%x pdc=0x%llx/0x%x "
@@ -2002,6 +2017,17 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		}
 		kprintf("dagu-gmu: smmu gfsr=0x%08x scr0=0x%08x\\n", Read32(kWinSmmu, kSmmuGfsr),
 		    Read32(kWinSmmu, kSmmuScr0));
+		{
+			const uint32_t s2cr = Read32(kWinSmmu, kSmmuS2cr(0));
+			kprintf("dagu-gmu: s2cr[0]=0x%08x cbndx=%u type=%u memattr=0x%x privcfg=%u "
+			        "exidvalid=%u mtcfg=%u s1byp=%u\n", s2cr, s2cr & 0xffu,
+			    (s2cr >> 16) & 3u, (s2cr >> 20) & 0xfu, (s2cr >> 24) & 3u,
+			    (s2cr >> 10) & 1u, (s2cr >> 11) & 1u, (s2cr >> 12) & 1u);
+			kprintf("dagu-gmu: sctlr=0x%08x m=%u tre=%u afe=%u cfcfg=%u hupcf=%u "
+			        "shcfg=0x%x asidpne=%u\n", sctlr, sctlr & 1u, (sctlr >> 1) & 1u,
+			    (sctlr >> 2) & 1u, (sctlr >> 4) & 3u, (sctlr >> 8) & 1u,
+			    (sctlr >> 12) & 3u, (sctlr >> 12) & 1u);
+		}
 		kprintf("dagu-gmu: routes now smr[0]=0x%08x s2cr[0]=0x%08x smr[1]=0x%08x "
 		        "s2cr[1]=0x%08x\\n", Read32(kWinSmmu, kSmmuSmr(0)),
 		    Read32(kWinSmmu, kSmmuS2cr(0)), Read32(kWinSmmu, kSmmuSmr(1)),
