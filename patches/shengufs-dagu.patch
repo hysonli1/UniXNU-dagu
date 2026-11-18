@@ -1,5 +1,5 @@
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index 139be01..1e89129 100644
+index 139be01..c690e33 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
 @@ -2485,6 +2485,29 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
@@ -52,3 +52,29 @@ index 139be01..1e89129 100644
    const OSReturn registered = OSMetaClass::postModLoad (handle);
    if (registered != kOSReturnSuccess) panic ("NativeUfs: class registration failed %x", registered);
    IOLog ("NativeUfs: classes registered\n");
+@@ -3073,6 +3102,25 @@ extern "C" void native_source_storage_start (void)
+                      !driver->start (provider) ? "start" : nullptr;
+   if (step) panic ("NativeUfs: driver %s failed (root step %u)", step, native_ufs_root_step);
+   IOLog ("NativeUfs: driver started\n");
++  // dagu: build-xnu-4k-baseline.sh only adds -DXNU_NATIVE_RAM_BLOCK=1 to the personality
++  // table when source storage is off, because a source-storage board owns starting the RAM
++  // disk itself. Without this the Data seed is never published and the owner Data mount
++  // fails with ENOENT (err=2, stage=0).
++  {
++    IOService *resources = IOService::getResourceService ();
++    IOService *ram = OSDynamicCast (IOService, OSMetaClass::allocClassWithName ("NativeRamBlock"));
++    if (!ram || !resources) {
++      IOLog ("NativeRamBlock: unavailable (class %p, IOResources %p)\n", ram, resources);
++    } else {
++      const char *ramStep = !ram->init () ? "init" : !ram->attach (resources) ? "attach" :
++                            !ram->start (resources) ? "start" : nullptr;
++      if (ramStep) {
++        IOLog ("NativeRamBlock: driver %s failed\n", ramStep);
++      } else {
++        IOLog ("NativeRamBlock: driver started\n");
++      }
++    }
++  }
+   // Start the persistent log writer (log=1). The window is available after the driver starts.
+   extern void boot_log_tick(unsigned);
+   boot_log_tick(0);
