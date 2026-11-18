@@ -1694,7 +1694,7 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	    kGmuLogIova };
 	config.hfi = { reinterpret_cast<volatile uint32_t *>(hfi.cpu), hfi.bytes,
 	    kGmuHfiIova };
-	config.poll_budget = 100u;
+	config.poll_budget = 1000u;   /* 1000 x 100us polls, each capped at 10ms */
 
 	const uint32_t gdscr = Read32(kWinGpucc, kCxGdscr);
 	kprintf("dagu-gmu: firmware %lu bytes embedded; cx pwr_on=%u\n",
@@ -1726,6 +1726,16 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	kprintf("dagu-gmu: trace %s (dagu-gmu-trace=0 turns it off)\n",
 	    g_gmuTrace ? "on" : "off");
 
+	/* Clock evidence: the CM3 executes only if gmu_clk_src is rooted and its branch is on.
+	 * This is the first suspect when the firmware never writes FW_INIT_RESULT. */
+	kprintf("dagu-gmu: clocks before release gmu_clk_src=0x%08x (root_en=%u src_sel=%u "
+	        "root_off=%u) cfg=0x%08x cc_cx_gmu=0x%08x (clk_off=%u enable=%u) "
+	        "gpll0_vote=not mapped here (see dagu-gpu-power clockreadback)\n",
+	    Read32(kWinGpucc, 0x1120), (Read32(kWinGpucc, 0x1120) >> 1) & 1u,
+	    (Read32(kWinGpucc, 0x1124) >> 8) & 7u, (Read32(kWinGpucc, 0x1120) >> 31) & 1u,
+	    Read32(kWinGpucc, 0x1124), Read32(kWinGpucc, kCcCxGmuClk),
+	    (Read32(kWinGpucc, kCcCxGmuClk) >> 31) & 1u, Read32(kWinGpucc, kCcCxGmuClk) & 1u);
+
 	PrintGmuState("before");
 	kprintf("dagu-gmu: cold start: RSC -> firmware -> boot regs -> reset release -> HFI "
 	        "(A650GmuLoadAndStartHfi)\n");
@@ -1741,7 +1751,18 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	    result.cm3_fault_status, result.read_attempts, result.write_attempts,
 	    result.poll_reads, result.resources_must_retain);
 	{
-		const uint32_t fw = Read32(kWinGmuWin, kGmuCm3FwInitResult);
+		/* "too slow" vs "never ran": sample the result register again after 10 ms and
+		 * 100 ms, so a CM3 that needs longer than the poll budget still shows up. */
+		const uint32_t fw0 = Read32(kWinGmuWin, kGmuCm3FwInitResult);
+		IODelay(10000);
+		const uint32_t fw1 = Read32(kWinGmuWin, kGmuCm3FwInitResult);
+		IODelay(90000);
+		const uint32_t fw2 = Read32(kWinGmuWin, kGmuCm3FwInitResult);
+		kprintf("dagu-gmu: fw_init_result now=0x%08x +10ms=0x%08x +100ms=0x%08x "
+		        "(sysreset=0x%08x cm3_cfg=0x%08x boot_config=0x%08x)\n", fw0, fw1, fw2,
+		    Read32(kWinGmuWin, kGmuCm3Sysreset), Read32(kWinGmuWin, kGmuCm3Cfg),
+		    Read32(kWinGmuWin, kGmuCm3BootConfig));
+		const uint32_t fw = fw2;
 		const unsigned ready = (fw >> 8) & 1u;
 		const unsigned flags = fw & 0xffu;
 		kprintf("dagu-gmu: cm3 state: fw_init_result=0x%08x ready(bit8)=%u init_flags=0x%02x "

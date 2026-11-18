@@ -91,9 +91,13 @@ static A650GmuStatus poll(A650GmuDevice *d, unsigned w, uint32_t dword, uint32_t
         if (d->services.now_us(d->services.cookie, &now) || now < last) return A650GmuClockError;
         if (now - start >= 10000) return A650GmuTimeout;
         last = now; ++r->poll_reads;
-        if (!i && d->trace) d->trace(d->io.cookie, "p", w, (size_t)dword * 4, mask);
         if (faults) {A650GmuStatus f = check_faults(d, r); if (f != A650GmuSuccess) return f;}
         if (read32(d, w, dword, observed, r)) return A650GmuIoError;
+        /* dagu local change: the polled VALUE, and the mask/want in later args?  The hook
+         * carries one word, so the probe prints the value and the phase line carries the
+         * rest.  First and last iteration only. */
+        if ((i == 0 || i + 1 == budget) && d->trace)
+            d->trace(d->io.cookie, "p", w, (size_t)dword * 4, *observed);
         if ((*observed & mask) == expected) return d->io.barrier(d->io.cookie) ? A650GmuIoError : A650GmuSuccess;
         if (i + 1 < budget && d->services.wait_us(d->services.cookie, 100)) return A650GmuClockError;
     }
