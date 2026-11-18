@@ -26,3 +26,11 @@ extern "C" void boot_progress_poll(void) { }
 // but assigns to it. Fresh UniXNU/ checkouts lack a definition. This provides
 // storage so the kernel link succeeds.
 extern "C" void (*arm64_platform_sleep_hook)(int) __attribute__((weak)) = nullptr;
+
+// Weak stub: drivers/RamBlock/NativeRamBlock.cpp declares ml_static_mfree_prepare as
+// weak_import because XNU only provides it with payload-addon-release.patch (the macOS
+// 26.5 profile applies that patch; the iOS 17.7.11 series does not). Without a
+// definition the kernel link fails on NativeRamBlock::start. Returning false simply
+// keeps the boot-payload-release path off, which is what this board uses.
+extern "C" bool ml_static_mfree_prepare(unsigned long, unsigned long) __attribute__((weak));
+extern "C" bool ml_static_mfree_prepare(unsigned long, unsigned long) { return false; }
