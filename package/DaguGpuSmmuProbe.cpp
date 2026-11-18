@@ -1802,6 +1802,34 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		    Read32(kWinGmuWin, kGmuCm3Sysreset), Read32(kWinGmuWin, kGmuCm3Cfg),
 		    Read32(kWinGmuWin, kGmuCm3BootConfig));
 		const uint32_t fw = fw2;
+		/* The CM3 writes its own runtime log into the log region (its IOVA went into
+		 * GMU_PWR_COL_CP_MSG); text there names the failing step directly. */
+		{
+			const volatile uint8_t *lp = reinterpret_cast<const volatile uint8_t *>(
+			    log.cpu);
+			kprintf("dagu-gmu: fwlog (log region, 1 KiB, non-printable as '?'):\n");
+			char line[65];
+			for (unsigned base = 0; base < 1024u; base += 64u) {
+				for (unsigned i = 0; i < 64u; ++i) {
+					const unsigned char c = lp[base + i];
+					line[i] = (c >= 32u && c < 127u) ? (char)c : (c ? '?' : ' ');
+				}
+				line[64] = '\0';
+				kprintf("dagu-gmu: fwlog: %s\n", line);
+			}
+			kprintf("dagu-gmu: log[0..31] =");
+			for (unsigned i = 0; i < 32u; ++i) {
+				kprintf(" 0x%08x", reinterpret_cast<volatile uint32_t *>(
+				    log.cpu)[i]);
+			}
+			kprintf("\n");
+			kprintf("dagu-gmu: hfi[0..31] =");
+			for (unsigned i = 0; i < 32u; ++i) {
+				kprintf(" 0x%08x", reinterpret_cast<volatile uint32_t *>(
+				    hfi.cpu)[i]);
+			}
+			kprintf("\n");
+		}
 		const unsigned ready = (fw >> 8) & 1u;
 		const unsigned flags = fw & 0xffu;
 		kprintf("dagu-gmu: cm3 state: fw_init_result=0x%08x ready(bit8)=%u init_flags=0x%02x "
@@ -1884,9 +1912,14 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 				kprintf("dagu-gmu: %s verify %u/8 at addr=0x%08x\n",
 				    itcm ? "itcm" : (dtcm ? "dtcm" : "icache"), same, b.address);
 				if (same < 8u) {
-					for (unsigned w = same; w < same + 4u && w < 8u; ++w) {
+					unsigned shown = 0;
+					for (unsigned w = same; w < 8u && shown < 4u; ++w) {
+						if (read[w] == expect[w]) {
+							continue;   /* only report words that differ */
+						}
 						kprintf("dagu-gmu:   MISMATCH at +0x%x read=0x%08x "
 						        "expect=0x%08x\n", w * 4u, read[w], expect[w]);
+						++shown;
 					}
 				}
 			}
