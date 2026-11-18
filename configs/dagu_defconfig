@@ -40,3 +40,10 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
 # Bisect 2026-11-18: off again until the owner-cache round is understood; the
 # PMGR shim (ApplePMGRNub) had never actually been compiled into this board.
 CONFIG_XNU_SHENG_PMGR=n
+
+# GPU P0 probe (package/DaguGpuProbe.cpp, built by scripts/build-dagu-gpu-probe.py).
+# The archive is built by the [kernel] archives entry; naming it here makes
+# scripts/unixnu/kernel.py fail the build when the entry is missing, so the two
+# cannot drift apart. The probe itself is off unless `dagu-gpu-probe=<level>` is on
+# the boot command line; this switch only decides whether it is linked.
+CONFIG_XNU_DAGU_GPU_PROBE_ARCHIVE="{tree}/build/dagu-gpu-probe/libDaguGpuProbe.a"
