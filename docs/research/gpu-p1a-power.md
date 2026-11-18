@@ -33,6 +33,14 @@
 
 ---
 
+### 0.1 2026-11-18 补充（干净 down + cycles）
+
+真机跑 `dagu-gpu-power=6,down` 后发现旧 `down` **只 collapse 了 GDSC**，我们把
+`gpll0_gpu_vote` / `gmu_clk_src`(root_en=1) / `gpu_cc_cx_gmu_clk` / `gcc_gpu_memnoc_gfx` /
+`gcc_ddrss_gpu_axi` / `gpu_cc_ahb_clk` / `gpu_cc_hlos1_vote_gpu_smmu_clk` 全都留在了开着的状态。
+本次改成按上电顺序**反向逐步撤除**（11 步，§5.3），并加了 `cycles=N` 重复上电检查粘滞（§5.4）。
+所有步骤仍然满足"写前播报 + `dsb` + 回读判读 + 失败只打印不 panic"。
+
 ## 1. 交付物与落点
 
 | 文件（`UniXNU-dagu/` 下） | 类型 | 作用 |
@@ -194,7 +202,7 @@ python3 ./unixnu build payload -D ../UniXNU-dagu --out ../UniXNU-dagu/out
 # bootimg 由 scripts/build-boot.sh 出；/tmp/dagu-owner-build.sh 会一起做
 ```
 
-`dagu-gpu-power` 的语法：`<mode>[,down]`
+`dagu-gpu-power` 的语法：`<mode>[,down][,cycles=N]`
 
 | 值 | 行为 |
 |---|---|
@@ -202,7 +210,11 @@ python3 ./unixnu build payload -D ../UniXNU-dagu --out ../UniXNU-dagu/out
 | `2` | 只开 `gcc_gpu_cfg_ahb`（本机大概率 no-op） |
 | `3` | 再开 `gpu_cx_gdsc` + `gpu_cc_ahb`/`smmu_vote` |
 | `6` | 再投票 GPLL0、`gmu_clk_src=200 MHz`、`cx_gmu` 等 5 个分支 |
-| `2,down` / `3,down` / `6,down` | 序列（及 mode 3/6 的证据）跑完后 collapse GX、CX |
+| `,down` | 序列（及 mode 3/6 的证据）跑完后按 §5.3 的顺序**完整反向撤除**（时钟/vote/分支/GDSC） |
+| `,cycles=N` | 跑 N 轮「上电→关键回读→down→回读」，N 默认 1、上限 8；`N>1` 自动蕴含 `down` |
+
+例：`dagu-gpu-power=6,down`（单轮上电后干净下电）、
+`dagu-gpu-power=6,down,cycles=3`（重复上电 3 次，检查 sticky 状态）。
 
 ### 5.2 取日志
 
@@ -216,14 +228,66 @@ Select-String -Path bootlog\* -Pattern "dagu-gpu-power:"
 
 建议顺序：`dagu-gpu-power=2` → `3` → `6`，每级看最后一行再升级。
 
-### 5.3 down
+### 5.3 down：按上电的反向顺序完整撤除
 
-- `dagu-gpu-power=3,down` 或 `6,down`：先抓完 P2 证据，再
-  `GX_GDSCR |= SW_COLLAPSE`（仅当 `pwr_on=1`）→ 轮询 `PWR_ON` 清 0（≤2 ms）→ 同样处理 CX。
-- GX 若本来就是 `pwr_on=0`，**不写**（GMU 所有的 GDSC，没上电就不碰）。
-- 探针每次启动只跑一次；`down` 的意义是把硬件留在 P1a 之前的状态，避免无主的 GMU 时钟/
-  CX 域一直开着。下一次试验重新 `fastboot boot` 即可。
-- 若 P2 证据读挂死，`down` 不会执行（没有机会）；这是文档里明确的取舍：证据优先于 down。
+早先的 `down` 只 `SW_COLLAPSE` 了两个 GDSC，实测（2026-11-18 真机）留下了一个**不干净**的状态：
+`gpll0_gpu_vote`、`gmu_clk_src`(root_en=1)、`gpu_cc_cx_gmu_clk`、`gcc_gpu_memnoc_gfx`、
+`gcc_ddrss_gpu_axi`、`gpu_cc_ahb_clk`、`gpu_cc_hlos1_vote_gpu_smmu_clk` 全都还开着。
+现在按 `A650GmuPower.c` 的上电顺序**反过来**逐步撤除，每步都是「先播报 → 写 → `dsb` → 回读判读」：
+
+| 步 | 动作 | 窗口/偏移 | 判据（回读） |
+|---|---|---|---|
+| 1 | 清 GPLL0 GPU vote（bit15/16） | `gcc_vote +0x000` | `vote` 里 `0x18000` 已清零，其它 client 的位不动 |
+| 2 | `gmu_clk_src` root_en=0 | `gpucc +0x1120`（`cmd_rcgr`） | `root_en=0`、`root_off=1` |
+| 3 | `gpu_cc_cx_gmu_clk` 分支关 | `gpucc +0x1098` | `enable=0` |
+| 4 | `gcc_gpu_memnoc_gfx_clk` 关 | `gcc_gpu +0x00c` | `enable=0` |
+| 5 | `gcc_ddrss_gpu_axi_clk` 关 | `gcc_gpu +0x154` | `enable=0` |
+| 6 | `gpu_cc_cxo_clk` 关 | `gpucc +0x109c` | `enable=0` |
+| 7 | `gpu_cc_ahb_clk` 关 | `gpucc +0x1078` | `enable=0` |
+| 8 | `gpu_cc_hlos1_vote_gpu_smmu_clk` 关 | `gpucc +0x5000` | `enable=0` |
+| 9 | GX GDSC collapse（仅当 `pwr_on=1`） | `gpucc +0x100c` | `pwr_on=0`（≤2 ms 轮询） |
+| 10 | CX GDSC collapse | `gpucc +0x106c` | `pwr_on=0`（≤2 ms 轮询） |
+| 11 | `gcc_gpu_cfg_ahb_clk` 关（**最后**） | `gcc_gpu +0x004` | `enable=0` |
+
+两个**不显然但必须**的顺序约束（写进代码注释了）：
+
+- **`gmu_clk_src` 要先于它的子分支 `gpu_cc_cx_gmu_clk` 关**：父时钟停在前，子分支才能停
+  （`clk_rcg2` / `clk_branch` 的语义）。
+- **`gcc_gpu_cfg_ahb_clk` 必须最后关**：它是 GPU CC 配置通路的门（mode 2 先开它、mode 3 才敢写 GPUCC），
+  所以上面每一步 GPUCC 写（包括两个 GDSC 的 collapse）都必须在它还开着的时候完成。
+
+其它约定：
+
+- 每一步都是**幂等**的：已经处于目标状态就只打印 `already off / no vote held`，不写。
+- `gpu_cx_gdscr` 等"down 后关键值"是在第 11 步**之前**取的快照：再往后配置通路就关了，
+  不能为了打印再去读（`PowerDown()` 直接把快照返回给调用方）。
+- 若 P2 证据读挂死，`down` 不会执行（没有机会）；这是明确的取舍：证据优先于 down。
+
+### 5.4 cycles：重复上电检查 sticky 状态
+
+```text
+dagu-gpu-power=6,down,cycles=3
+```
+
+每轮完整做「上电 → 抓关键回读 → down → 回读」并打印：
+
+```text
+dagu-gpu-power: cycle 1/3 begin
+...（mode 6 的全部日志）...
+dagu-gpu-power: cycle 1/3 up cx_gdscr=0xf8222000 pwr_on=1 gmu_clk_src=0x… cfg=0x00000602 cc_gmu=0x00004ff1 pll_vote=0x0121ed7f cm3_sysreset=1
+dagu-gpu-power: down step 1/11 GPLL0 GPU votes (GCC vote page)
+dagu-gpu-power: W gcc_vote +0x00000 old=0x0121ed7f new=0x01206d7f
+dagu-gpu-power:   ^ gcc_vote +0x00000 = 0x01206d7f gpll0_gpu_vote bit15=0 bit16=0
+...
+dagu-gpu-power: cycle 1/3 down cx_gdscr=0x00222001 pwr_on=0 gmu_clk_src=0x… cfg=0x… cc_gmu=0x… pll_vote=0x01206d7f cm3_sysreset=1
+dagu-gpu-power: cycle 1/3 off cx_pwr_on=0
+dagu-gpu-power: cycle 2/3 begin
+...
+dagu-gpu-power: cycle 2/3 up vs cycle 1: sticky=no
+```
+
+`sticky=YES` 说明第二轮上电后的关键值与第一轮不同（vote 计数、RCG 选举、GDSC 握手或
+`CM3_SYSRESET` 有粘滞），此时不要继续加码 P2，先把两轮的 `up` 行对比出来。
 
 ---
 
@@ -256,7 +320,12 @@ Select-String -Path bootlog\* -Pattern "dagu-gpu-power:"
 | `W gcc_vote +0x00000 …` 后无 `^` | GPLL0 vote 写挂住 | 检查 GCC 窗口；mode 6 不应在 CX 关时跑 |
 | `r gmu +0x14000 = `（半行） | **mode 3 GMU 证据读挂住**（cx_gmu 未开） | 改用 `dagu-gpu-power=6`，或接受 mode 3 不取证据 |
 | `r gpu +0x00840 = `（半行） | **RBBM_STATUS 挂住**（GX 未上电） | 已知风险；P2 需要 GX 上电后再读 |
-| `dagu-gpu-power: down …` 中某行 | down 写/轮询 | 说明 CX/GX collapse 路径有问题，记录 `pwr_on` 值 |
+| `dagu-gpu-power: down step k/11 …` 之后没有任何 `W …` 行 | 卡在第 k 步的**读**（回读旧值） | 该步寄存器所在窗口/时钟有问题，见下表 |
+| `W gcc_vote +0x00000 …` 后无 `^` | 第 1 步：清 GPLL0 vote 挂住 | 确认 GCC 窗口可写 |
+| `W gpucc +0x01120 …` 后无 `^` | 第 2 步：`gmu_clk_src` root 关闭挂住 | 先确认 CX 仍上电 |
+| `W gcc_gpu +0x00004 …` 后无 `^` | 第 11 步：关 `gcc_gpu_cfg_ahb` 挂住（最后一步，之后通常也不会再有访问） | 可接受；说明 down 已走到最后 |
+| `dagu-gpu-power: down …` 中其它行 | down 写/轮询 | 说明 CX/GX collapse 路径有问题，记录 `pwr_on` 值 |
+| `cycle N/M up vs cycle 1: sticky=YES` | 重复上电出现粘滞状态 | 对比两轮 `up` 行的 `cx_gdscr/gmu_clk_src/cfg/cc_gmu/pll_vote/cm3_sysreset` |
 | `dagu-gpu-power: done` | 完整跑完 | 按 §3/§4 判读 |
 
 > 持久化边界：BootLog 写线程每 400 ms 落盘一次（`package/BootLog.cpp`），真挂死时最多丢
@@ -304,25 +373,25 @@ component:ShengUfs → build-sheng-ufs-dagu.py → build-dagu-gpu-probe.py
 
 | 项 | 值 |
 |---|---|
-| 结果 | `KERNEL_RC_TRY1=0`，`RC=0`，`=== done Wed Nov 18 15:17:19 CST 2026 ===`，无 `BOOTCHAIN_FAILED` |
-| 内核（改动前 = P0 基线） | `d15434866cda23cfc2d08a3bc32a99514da1fcea11bfb7da1d2b484cc52dbb1f` |
-| 内核（**本次，含 P1a**） | **`06b71361aa116a7c0881f9c6335086c8eefacf309686eb7962706dfd99d6009b`** |
-| `kernel.macho` | 127,488,000 B，mtime `2026-11-18 15:17` |
-| payload | `44f6ed73f6f3dde0316eb09cb096bd0fe9d3fbcc8d3b9dd0572e0d16aaf8f20e` |
-| boot image | `05b64105869da2d67ef00968fc42514538cb4d32ed1d38dd918f3452af694733` |
-| archive 构建日志 | `logs/archive-14-build-dagu-gpu-power-probe.log`，**无 warning/error** |
-| C 编译日志 | `build/dagu-gpu-power-probe/A650GmuPower-compile.log` 只有 clang 的
-  `ignoring -fapple-kext which is valid for C++ and Objective-C++ only`（把 C++ 记录的 flag 用于 C 的预期提示，不是错误） |
+| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 15:58 CST 2026 ===`，无 `BOOTCHAIN_FAILED` |
+| 内核（P0 基线） | `d15434866cda23cfc2d08a3bc32a99514da1fcea11bfb7da1d2b484cc52dbb1f` |
+| 内核（P1a 首次落地） | `06b71361aa116a7c0881f9c6335086c8eefacf309686eb7962706dfd99d6009b` |
+| 内核（**本次：干净 down + cycles，与 P2a 同一镜像**） | **`c29234d843a0b9cbf7d8cbab4d3d9db26d15ad20a442ec79110796c752bd6f62`** |
+| `kernel.macho` | 127,512,576 B，mtime `2026-11-18 15:58` |
+| payload | `080b5ddb30b29f4ad42003b5e1eb53de1373517585e201f2451d60def1f95dfa` |
+| boot image | `cb9208bd10cb60ef27920733ad845c6cb9a8b520b977e5e78c13fd6ac17e60c3` |
+| C 编译日志 | `build/dagu-gpu-power-probe/A650GmuPower-compile.log` **0 字节**（本次把 `-fapple-kext` 也列入 `CXX_ONLY`，clang 的 `ignoring -fapple-kext` 提示不再出现） |
 | C++ 编译日志 | `build/dagu-gpu-power-probe/DaguGpuPowerProbe-compile.log` **0 字节**（`-Wall -Wextra -Werror` 通过） |
+| 可复现性 | 只改构建脚本（去掉 C 编译的 C++-only flag）后重建，`kernel.macho` **哈希与上一次完全相同**（`c29234d8…`），`ZERO_AR_DATE=1` 下产物是确定性的 |
 
 **"字符串里能看到探针打印"**（编进内核的最直接证据）：
 
 ```text
 $ strings -a kernel/kernel.macho | grep -c "dagu-gpu-power:"
-27
+43
 $ strings -a kernel/kernel.macho | grep "dagu-gpu-power:" | head -6
 dagu-gpu-power: unsupported mode=%u; expected 2, 3 or 6. Not running
-dagu-gpu-power: probe start mode=%u down=%u (WRITE ENABLED)
+dagu-gpu-power: probe start mode=%u down=%u cycles=%u (WRITE ENABLED)
 dagu-gpu-power: sequence: m2 gcc_gpu_cfg_ahb; m3 gpu_cx_gdsc + gpu_cc_ahb/smmu_vote; m6 GPLL0 votes + gmu_clk_src 200MHz + cx_gmu
 dagu-gpu-power: map %-8s @0x%llx bytes=0x%05x ok (rw, cache-inhibited)
 dagu-gpu-power: map %-8s @0x%llx bytes=0x%05x REFUSED
@@ -332,9 +401,8 @@ dagu-gpu-power: mode 6: GMU clock bring-up (GPLL0 votes, gmu_clk_src 200MHz, cx_
 **符号**（内核里能找到入口和参考序列的函数）：
 
 ```text
-$ xcrun nm -g kernel/kernel.macho | grep -E "dagu_gpu_power_probe_run|_A650GpuBringup"
-fffffff00bfa1d78 S _A650GpuBringup
-fffffff00bfa2d1c S _dagu_gpu_power_probe_run
+$ xcrun nm -g kernel/kernel.macho | grep -E "dagu_gpu_power_probe_run"
+fffffff00bfa2d2c S _dagu_gpu_power_probe_run
 ```
 
 **载体档链路**（两个对象确实进的是内核 `-force_load` 的那个库）：
