@@ -1929,6 +1929,46 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		}
 	}
 
+	/* Did the CM3's instruction fetch translate at all?  The context bank answers this
+	 * directly; an FSR/FAR pair here is worth more than any amount of guessing. */
+	{
+		const uint32_t cb = (uint32_t)(g.context_base + (uint64_t)bank * g.stride);
+		const uint32_t fsr = Read32(kWinSmmu, cb + 0x58);
+		const uint32_t far = Read32(kWinSmmu, cb + 0x60);
+		const uint32_t syn0 = Read32(kWinSmmu, cb + 0x68);
+		const uint32_t syn1 = Read32(kWinSmmu, cb + 0x6c);
+		const uint32_t sctlr = Read32(kWinSmmu, cb + 0x00);
+		kprintf("dagu-gmu: cb[%u] fault fsr=0x%08x far=0x%08x fsynr0=0x%08x fsynr1=0x%08x "
+		        "sctlr=0x%08x\\n", bank, fsr, far, syn0, syn1, sctlr);
+		if (fsr != 0u) {
+			kprintf("dagu-gmu:   fsr decode multi=%u ss=%u aff=%u tf=%u pf=%u asf=%u "
+			        "uut=%u\\n", (fsr >> 31) & 1u, (fsr >> 30) & 1u, (fsr >> 7) & 1u,
+			    (fsr >> 6) & 1u, (fsr >> 5) & 1u, (fsr >> 8) & 1u, (fsr >> 9) & 1u);
+			const char *where = "other";
+			if (far >= 0x4000u && far < 0x1000000u) {
+				where = "icache (0x4000..0x1000000)";
+			} else if (far >= 0x10000000u && far < 0x10004000u) {
+				where = "log (0x10000000)";
+			} else if (far >= 0x10004000u && far < 0x10008000u) {
+				where = "hfi (0x10004000)";
+			} else if (far >= 0x60000000u && far < 0x60001000u) {
+				where = "dummy (0x60000000)";
+			} else if (far >= 0x1000000u && far < 0x60000000u) {
+				where = "between icache and dummy (not mapped)";
+			}
+			kprintf("dagu-gmu:   far=0x%08x lies in: %s\\n", far, where);
+		} else {
+			kprintf("dagu-gmu:   fsr is clean: the CM3's fetches translated (or it "
+			        "never fetched)\\n");
+		}
+		kprintf("dagu-gmu: smmu gfsr=0x%08x scr0=0x%08x\\n", Read32(kWinSmmu, kSmmuGfsr),
+		    Read32(kWinSmmu, kSmmuScr0));
+		kprintf("dagu-gmu: routes now smr[0]=0x%08x s2cr[0]=0x%08x smr[1]=0x%08x "
+		        "s2cr[1]=0x%08x\\n", Read32(kWinSmmu, kSmmuSmr(0)),
+		    Read32(kWinSmmu, kSmmuS2cr(0)), Read32(kWinSmmu, kSmmuSmr(1)),
+		    Read32(kWinSmmu, kSmmuS2cr(1)));
+	}
+
 	PrintGmuState("after");
 	kprintf("dagu-gmu: gfsr=0x%08x after cold start\n", Read32(kWinSmmu, kSmmuGfsr));
 }
