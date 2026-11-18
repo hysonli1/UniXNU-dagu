@@ -1282,7 +1282,15 @@ bool RouteGmuStream(const GmuStream &stream, unsigned bank,
 	const unsigned slot_limit = (num_smr < 128u) ? num_smr : 128u;
 	uint16_t sids[2] = { (uint16_t)stream.sid, (uint16_t)stream.sid };
 	unsigned want = 1;
-	if (g_routeLoose) { want = 1; }   /* loose: SID only, no SID|MASK */
+	{
+		char rbuf[16] = {};
+		const bool loose = PE_parse_boot_arg_str("dagu-gmu-route", rbuf,
+		    (int)sizeof(rbuf)) && rbuf[0] == 'l';
+		if (loose) {
+			want = 1;
+		}
+		kprintf("dagu-gmu: route slots=%u (%s)\n", want, loose ? "loose" : "strict");
+	}
 	if (stream.mask != 0u && (stream.sid | stream.mask) != stream.sid) {
 		sids[1] = (uint16_t)(stream.sid | stream.mask);
 		want = 2;
@@ -2005,6 +2013,38 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		}
 		{
 			const uint64_t ttbr0 = Read64(kWinSmmu, cb + 0x20);
+			{
+				/* Every level, not just the leaf: a block descriptor on the way in
+				 * can carry XN while the leaf we print looks clean. */
+				uint64_t table = ttbr0 & 0x0000fffffffff000ull;
+				const unsigned start = 4u - (32u - 12u + 8u) / 9u;
+				for (unsigned level = start; level <= 3u; ++level) {
+					if (table < pool.physical ||
+					    table + 4096u > pool.physical + pool.bytes) {
+						kprintf("dagu-gmu: walk L%u table=0x%llx out of "
+						        "pool\n", level,
+						    (unsigned long long)table);
+						break;
+					}
+					const uint64_t *e = reinterpret_cast<const uint64_t *>(
+					    reinterpret_cast<const uint8_t *>(pool.cpu) +
+					    (table - pool.physical));
+					const unsigned shift = 39u - 9u * level;
+					const uint64_t idx = (0x6020ull >> shift) & 511ull;
+					const uint64_t d = e[idx];
+					kprintf("dagu-gmu: walk L%u[%llu]=0x%016llx type=%llu xn=%llu "
+					        "pxn=%llu af=%llu valid=%llu -> next=0x%llx\n", level,
+					    (unsigned long long)idx, (unsigned long long)d,
+					    (unsigned long long)(d & 3ull), (unsigned long long)((d >> 54) & 1ull),
+					    (unsigned long long)((d >> 53) & 1ull), (unsigned long long)((d >> 10) & 1ull),
+					    (unsigned long long)(d & 1ull),
+					    (unsigned long long)(d & 0x0000fffffffff000ull));
+					if (level == 3u) {
+						break;
+					}
+					table = d & 0x0000fffffffff000ull;
+				}
+			}
 			const LeafWalk lf = WalkOwnLeaf(pool.physical,
 			    reinterpret_cast<const uint8_t *>(pool.cpu), pool.bytes, ttbr0,
 			    0x6020u, 32u);
