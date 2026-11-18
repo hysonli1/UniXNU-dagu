@@ -235,6 +235,29 @@ dagu-gmu: smmu tlb sync status=0x00000000 polls=N done
 dagu-gmu: smmu gfsr=0x00000000 after enable
 ```
 
+**第七次上机（EXIDS 缺失，同日——CM3 首次真正跑起来）**：不再挂死，`FW_INIT_RESULT=0x1ff`
+（kit 期望 `mask 0x1ff` 下的 `0x100`），`fw_version=0x20010008`。根因是这块 SMMU 工作在
+**EXIDS 模式**（`ID0.EXIDS=1`，bit8）：
+
+| 项 | legacy（EXIDS=0） | **EXIDS=1（本机）** |
+|---|---|---|
+| SMR 有效位 | bit31 `VALID` | **bit31 是 RES0**，不写 |
+| S2CR 有效位 | — | **bit10 `EXIDVALID`** |
+| SID/MASK 宽度 | 16 位 | 16 位（SMR[15:0]=SID、[30:16]=MASK） |
+
+kit 的 `ArmSmmu4KStreams.c::valid_smr()/valid_s2cr()` 就是这么写的。我们之前写
+`SMR=0x80000005 + S2CR=0x00000001`，在硬件眼里**这条流根本无效** ⇒ CM3 取指未匹配任何 route
+⇒ 固件只报错误位。修复（`DirectRoute`）：
+
+- `SMR = (SID & 0xffff) | (MASK << 16)`，EXIDS 时**不置 bit31**；
+- `S2CR = (CBNDX & 0xff) | (0 << 16) | (EXIDS ? 1<<10 : 0)`；
+- 回读时 EXIDS 额外校验 `S2CR & 0x400`（"写进去"和"真的有效"是两件事）；
+- 槽位判定改为 `S2CR.TYPE == 2(FAULT)`，并把选中的槽位**规范化**为精确的 `0x00020000`
+  （不再用"含 FAULT 位"的宽松判断，`0x14b24aff` 这类 bootloader 残留会被覆盖）；
+- `scr0.EXIDS=0` 与 `ID0.EXIDS=1` 的不一致**不修**（scr0 bit3 是硬件配置位，EXIDS 行为由 ID0 决定），
+  只在日志里明确打印，继续走直写路径；
+- 释放 CM3 后若 `FW_INIT_RESULT` 不是 `0x100`，打印该值的**位分解**（b0..b8，`[8]=ready`）。
+
 **第六次上机（SCR0 极性搞反，同日）**：日志 `smmu scr0=0x00260406 … -> writing 0x00260405`
 读回 `0x00260404 … NOT ENABLED`。对照 kit 自己的判据
 （`ArmSmmu4KStreams.c::global()`：`(scr0 & 0x407) == 0x406`）可知 **bit0 = CLIENTPD（0=使能）、
@@ -373,17 +396,17 @@ dagu-gmu: windows core=0x3d6a000/0x30000 rscc=0x3de0000/0x10000 pdc=0xb290000/0x
 
 | 项 | 值 |
 |---|---|
-| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 18:56 CST 2026 ===` |
+| 结果 | `KERNEL_RC_TRY1=0`，`=== done Wed Nov 18 19:08 CST 2026 ===` |
 | 内核（历史：Argument 版 / Unmapped 版 / 挂死版） | `7ea6d01a…` / `f48cc8b1…` / `ea46eb67…` |
-| 内核（**本次，含 P2b**） | **`000c4b37b782321f1c5e9bda04428a4616075950821e1eedd7641cfdba9f8230`** |
-| `kernel.macho` | 127,602,688 B（比 P2a 基线 +90,112 B ≈ 固件 41,548 B + SMMU 流/使能代码 + kit streams），mtime `2026-11-18 18:56` |
-| payload | `52077413f5f0756b5fa66aff27667185b0d283c3f5ceddf098ed24630207cbe2` |
-| boot image | `64381f64a5d1c6e254e13bf2b3a858be221f28bfbe933a1677282aa4c5cc90f6` |
+| 内核（**本次，含 P2b**） | **`b60138254f8f3cab3f43e6335c4fcd67abf520ac9ecd65d6ed4ccd7fabb7b322`** |
+| `kernel.macho` | 127,602,688 B（比 P2a 基线 +90,112 B ≈ 固件 41,548 B + SMMU 流/使能代码 + kit streams），mtime `2026-11-18 19:08` |
+| payload | `30980e3cbd58b640315673139e8e31026ced89470a22996b4134813468fd4834` |
+| boot image | `5b88e0642426d1c2055c8ff7db1b2fd80268498f240b7fde45be0b5b5464e816` |
 | 编译日志 | `build/dagu-gmu-probe/*-compile.log`（含改过的 `A650Gmu-compile.log`）与 `DaguGpuSmmuProbe-compile.log` **全部 0 字节**（`-Werror`） |
 
 ```text
 $ strings -a kernel/kernel.macho | grep -c "^dagu-gmu:"
-65
+68
 $ strings -a kernel/kernel.macho | grep "^dagu-gmu:" | head -5
 dagu-gmu: window map refused
 dagu-gmu: probe start level=%u preconditions pwr_on=%u ahb_on=%u cx_gmu_on=%u

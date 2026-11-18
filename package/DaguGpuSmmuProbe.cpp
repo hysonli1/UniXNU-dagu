@@ -1209,47 +1209,72 @@ GmuStream DecodeGmuStream(void)
 	return out;
 }
 
-/* Last-resort routing when ArmSmmu4KAttachStreams cannot run (a slot that will not take
- * the FAULT pre-state).  Writes the same fields the kit writes, with the correct SMMUv2
- * layout: S2CR = CBNDX[7:0] | TYPE[17:16]<<16 with TYPE 0 = translate; SMR = VALID |
- * exact SID.  S2CR first, then SMR; both read back. */
-bool DirectRoute(const GmuStream &stream, unsigned bank, const unsigned *slots,
-    unsigned count, const uint16_t *sids)
+/* EXIDS mode (ID0.EXIDS = 1 on this SMMU): SMR bit31 is RES0 and the entry is made valid
+ * by S2CR bit10 (EXIDVALID).  Writing SMR=VALID|SID + S2CR=translate without bit10 leaves
+ * the stream INVALID in hardware - which is exactly what happened: the CM3's fetches did
+ * not match any route, the firmware reported only an error bit (FW_INIT_RESULT=0x1ff
+ * instead of 0x100) and the kit timed out.  SID and MASK are 16 bits wide in this mode. */
+constexpr uint32_t kS2crTypeTranslate = 0u << 16;
+constexpr uint32_t kS2crTypeFault = 2u << 16;
+constexpr uint32_t kS2crExidValid = 1u << 10;
+
+uint32_t RouteS2cr(unsigned bank, unsigned exids)
 {
-	kprintf("dagu-gmu: direct route fallback for %u slot(s) -> bank %u\n", count, bank);
+	return (bank & 0xffu) | kS2crTypeTranslate | (exids ? kS2crExidValid : 0u);
+}
+
+uint32_t RouteSmr(uint16_t sid, uint16_t mask, unsigned exids)
+{
+	const uint32_t id = (uint32_t)sid & 0xffffu;
+	const uint32_t m = ((uint32_t)mask & 0x7fffu) << 16;
+	/* EXIDS: no VALID bit (RES0); legacy: VALID in bit31. */
+	return id | m | (exids ? 0u : (1u << 31));
+}
+
+bool DirectRoute(const GmuStream &stream, unsigned bank, const unsigned *slots,
+    unsigned count, const uint16_t *sids, unsigned exids)
+{
+	kprintf("dagu-gmu: direct route (%s) for %u slot(s) -> bank %u\n",
+	    exids ? "EXIDS: S2CR bit10 valid, SMR bit31 RES0" : "legacy: SMR bit31 valid",
+	    count, bank);
 	for (unsigned i = 0; i < count; ++i) {
-		const uint32_t s2cr = (bank & 0xffu) | (0u << 16);   /* CBNDX, TYPE=translate */
-		const uint32_t smr = (1u << 31) | sids[i];           /* VALID, MASK=0 exact */
-		kprintf("dagu-gmu:   w smr[%u] s2cr=0x%08x (bank %u translate) smr=0x%08x "
-		        "sid=%u\n", slots[i], s2cr, bank, smr, sids[i]);
+		const uint32_t s2cr = RouteS2cr(bank, exids);
+		const uint32_t smr = RouteSmr(sids[i], 0u, exids);
+		kprintf("dagu-gmu:   w smr[%u] s2cr=0x%08x smr=0x%08x sid=%u mask=0\n",
+		    slots[i], s2cr, smr, sids[i]);
 		Write32(kWinSmmu, kSmmuS2cr(slots[i]), s2cr);
 		Barrier();
 		Write32(kWinSmmu, kSmmuSmr(slots[i]), smr);
 		Barrier();
 		const uint32_t s2cr_back = Read32(kWinSmmu, kSmmuS2cr(slots[i]));
 		const uint32_t smr_back = Read32(kWinSmmu, kSmmuSmr(slots[i]));
-		kprintf("dagu-gmu:   ^ smr[%u] s2cr=0x%08x (want 0x%08x) smr=0x%08x "
-		        "(want 0x%08x) %s\n", slots[i], s2cr_back, s2cr, smr_back, smr,
-		    (s2cr_back == s2cr && smr_back == smr) ? "ok" : "MISMATCH");
-		if (s2cr_back != s2cr || smr_back != smr) {
+		bool ok = (s2cr_back == s2cr) && (smr_back == smr);
+		/* In EXIDS mode also prove the entry is actually valid (bit10), which is the
+		 * difference between "written" and "translated". */
+		if (ok && exids) {
+			ok = (s2cr_back & kS2crExidValid) != 0u;
+		}
+		kprintf("dagu-gmu:   ^ smr[%u] s2cr=0x%08x (want 0x%08x) smr=0x%08x (want 0x%08x) "
+		        "exidvalid=%u %s\n", slots[i], s2cr_back, s2cr, smr_back, smr,
+		    (s2cr_back >> 10) & 1u, ok ? "ok" : "MISMATCH");
+		if (!ok) {
 			return false;
 		}
 	}
 	return true;
 }
 
-/* Route the GMU's streams.  The DIRECT write is the primary path; the kit's
- * ArmSmmu4KAttachStreams is only used when ArmSmmu4KCheckFaultedStreams accepts the slots
- * (it requires every target S2CR to already be FAULT and refuses to write otherwise -
- * measured: rc=argument, reads=3, writes=0).
- *
- * SMMUv2 S2CR layout (the one the kit itself enforces): CBNDX = [7:0],
- * TYPE = [17:16] with 0 = translate, 1 = bypass, 2 = fault.  MASK = 0 (exact match).
- * Slot indices must stay below ID0.NUMSMR: this SMMU has 6, and slot 8 is an unimplemented
- * register that silently reads back 0. */
+/* Route the GMU's streams.  The DIRECT write is the primary path (it is the only one that
+ * can express EXIDS validity); the kit's ArmSmmu4KAttachStreams is used when
+ * ArmSmmu4KCheckFaultedStreams accepts the slots.  Scan/pre-state rules:
+ *   - a slot is usable when its S2CR TYPE field is FAULT (2); it routes nothing then;
+ *   - the pre-state handed to the kit is the exact value 0x00020000 (TYPE=fault,
+ *     CBNDX=0), not "whatever had the fault bits set";
+ *   - slot indices stay below ID0.NUMSMR (6 here; slot 8 is an unimplemented register). */
 bool RouteGmuStream(const GmuStream &stream, unsigned bank,
     const ArmSmmu4KContextConfig &ctx, const SmmuGeometry &geom)
 {
+	const unsigned exids = (ctx.id0 >> 8) & 1u;
 	const unsigned num_smr = geom.num_smr;
 	const unsigned slot_limit = (num_smr < 128u) ? num_smr : 128u;
 	uint16_t sids[2] = { (uint16_t)stream.sid, (uint16_t)stream.sid };
@@ -1258,8 +1283,8 @@ bool RouteGmuStream(const GmuStream &stream, unsigned bank,
 		sids[1] = (uint16_t)(stream.sid | stream.mask);
 		want = 2;
 	}
-	kprintf("dagu-gmu: route: %u SMR slot(s) to consider (ID0.NUMSMR=%u), want %u\n",
-	    slot_limit, num_smr, want);
+	kprintf("dagu-gmu: route: %u SMR slot(s) to consider (ID0.NUMSMR=%u), want %u, "
+	        "EXIDS=%u\n", slot_limit, num_smr, want, exids);
 
 	unsigned slots[2] = { 0xffu, 0xffu };
 	unsigned have = 0;
@@ -1270,21 +1295,31 @@ bool RouteGmuStream(const GmuStream &stream, unsigned bank,
 			kprintf("dagu-gmu: route: reading smr[%u]/s2cr[%u] failed\n", i, i);
 			return false;
 		}
-		if ((smr >> 31) & 1u) {
-			continue;   /* slot already owns a stream */
+		const unsigned type = (s2cr >> 16) & 3u;
+		if (type != 2u) {
+			kprintf("dagu-gmu: route slot %u busy: s2cr=0x%08x type=%u cbndx=%u\n", i,
+			    s2cr, type, s2cr & 0xffu);
+			continue;
+		}
+		/* Canonical FAULT pre-state, so both the kit check and our own writes start from
+		 * a known value instead of the bootloader's leftovers. */
+		if (s2cr != kS2crTypeFault) {
+			Write32(kWinSmmu, kSmmuS2cr(i), kS2crTypeFault);
+			Barrier();
+			const uint32_t back = Read32(kWinSmmu, kSmmuS2cr(i));
+			kprintf("dagu-gmu: route slot %u canonicalised s2cr 0x%08x -> 0x%08x "
+			        "(want 0x00020000)\n", i, s2cr, back);
 		}
 		slots[have++] = i;
-		kprintf("dagu-gmu: route slot %u free: smr=0x%08x s2cr=0x%08x (type=%u cbndx=%u)\n",
-		    i, smr, s2cr, (s2cr >> 16) & 3u, s2cr & 0xffu);
+		kprintf("dagu-gmu: route slot %u usable: smr=0x%08x s2cr=0x%08x\n", i,
+		    Read32(kWinSmmu, kSmmuSmr(i)), Read32(kWinSmmu, kSmmuS2cr(i)));
 	}
 	if (have < want) {
-		kprintf("dagu-gmu: route: only %u free slot(s) below NUMSMR=%u, need %u\n", have,
+		kprintf("dagu-gmu: route: only %u usable slot(s) below NUMSMR=%u, need %u\n", have,
 		    num_smr, want);
 		return false;
 	}
 
-	/* The context the attachment will be validated against: print both sides so a
-	 * mismatch is visible instead of showing up as a bare "argument". */
 	const BankImage cb = ReadBank(bank, geom);
 	kprintf("dagu-gmu: attach preflight ctx(table_physical=0x%llx asid=%u id0=0x%08x "
 	        "id2=0x%08x) cb(sctlr=0x%08x ttbr0=0x%016llx tcr=0x%08x cbar=0x%08x)\n",
@@ -1319,11 +1354,10 @@ bool RouteGmuStream(const GmuStream &stream, unsigned bank,
 		}
 		kprintf("dagu-gmu: the kit path did not verify; using the direct route\n");
 	} else {
-		kprintf("dagu-gmu: slots are not in the kit's FAULT pre-state; using the direct "
-		        "route\n");
+		kprintf("dagu-gmu: slots did not match the kit's FAULT pre-state; using the "
+		        "direct route\n");
 	}
-
-	return DirectRoute(stream, bank, slots, have, sids);
+	return DirectRoute(stream, bank, slots, have, sids, exids);
 }
 
 /* Global SMMU enable.  The bits are NOT the intuitive way round: on SMMUv2/sCR0
@@ -1692,6 +1726,15 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	    result.firmware_ready_observed, result.hfi_ready_observed, result.ao_fault_status,
 	    result.cm3_fault_status, result.read_attempts, result.write_attempts,
 	    result.poll_reads, result.resources_must_retain);
+	if (result.firmware_ready_observed == 0u) {
+		/* The kit polls FW_INIT_RESULT with mask 0x1ff and expects 0x100 for this
+		 * firmware version; anything else is the CM3 telling us it did not get there. */
+		const uint32_t v = result.firmware_init_result;
+		kprintf("dagu-gmu: fw_init_result=0x%08x (want 0x100 of mask 0x1ff) bits: "
+		        "b0=%u b1=%u b2=%u b3=%u b4=%u b5=%u b6=%u b7=%u b8=%u [8]=ready\n", v,
+		    (v >> 0) & 1u, (v >> 1) & 1u, (v >> 2) & 1u, (v >> 3) & 1u, (v >> 4) & 1u,
+		    (v >> 5) & 1u, (v >> 6) & 1u, (v >> 7) & 1u, (v >> 8) & 1u);
+	}
 	PrintGmuState("after");
 	kprintf("dagu-gmu: gfsr=0x%08x after cold start\n", Read32(kWinSmmu, kSmmuGfsr));
 }
