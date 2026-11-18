@@ -172,9 +172,20 @@ alone was chosen for bring-up.
 | `arch:patches/xnu/zzz-boot-progress.patch` | boot progress hooks; needs the block above |
 | `dagu-video-physical.patch` | map the frame buffer the firmware hands over |
 | `dagu-kprintf-release.patch` | kprintf and panic output in RELEASE |
+| `dagu-source-storage-runtime.patch` | call `native_source_storage_start()` after `vfsinit` |
+| `dagu-owner-cache-report.patch` | print the root/cache decision before the hard panic |
+| `dagu-bootlog-panic-flush.patch` | first panic flush at the top of `panic_trap_to_debugger` |
+| `dagu-panic-capture.patch` | 64 KiB `debug_buf`, debugger entry line, backtrace, three flushes |
+| `dagu-death-report.patch` | `psignal` names a fatal signal; `exit1` prints a launcher child's wait status and exit reason |
 
 Measured: power alone applies; progress alone fails hunk 4 of `bsd/kern/bsd_init.c`; power then
 progress applies cleanly; both dagu patches apply on top.
+
+`dagu-death-report.patch` exists because the crash report that would name SpringBoard's death is
+an `.ips` under `/private/var/mobile/Library/Logs/CrashReporter`, which is data protected on a
+boot that never reaches the lock screen: a dump of the Data volume after the first
+`data-persist=2` boot held no report at all. The patch prints the same first facts into the kernel
+log, which the boot log already captures.
 
 ## ShengUfs board patch
 

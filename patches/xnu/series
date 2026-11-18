@@ -38,3 +38,8 @@ dagu-bootlog-panic-flush.patch
 # (64 KiB debug_buf), record the debugger entry, print a frame-pointer backtrace and
 # persist all of it through BootLog.
 dagu-panic-capture.patch
+# dagu-death-report.patch: print the fatal signal a process dies from (psignal) and a
+# launcher child's wait status plus kernel exit reason (exit1). The .ips that would
+# carry the same facts is data protected before the first unlock, which a boot that never
+# reaches the lock screen does not get.
+dagu-death-report.patch
