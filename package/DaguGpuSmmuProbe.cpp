@@ -1984,6 +1984,23 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		}
 	}
 
+	/* Read-only stream table dump: kgsl-3d0 has no iommus property, so the GPU's stream ID
+	 * has to come from the SMMU itself.  IDR0[7:0] is NUMSMRG, SMR carries the SID and mask,
+	 * S2CR the valid bit, the type and the context bank.  The GMU is the one we route by hand
+	 * (SID 5, mask 0x400), so anything else enabled here belongs to the GPU. */
+	{
+		const uint32_t idr0 = Read32(kWinSmmu, 0x0000u);
+		const unsigned streams = (unsigned)(idr0 & 0xffu);
+		kprintf("dagu-smmu: stream table idr0=0x%08x streams=%u\n", idr0, streams);
+		for (unsigned i = 0; i < streams; ++i) {
+			const uint32_t smr = Read32(kWinSmmu, kSmmuSmr(i));
+			const uint32_t s2cr = Read32(kWinSmmu, kSmmuS2cr(i));
+			kprintf("dagu-smmu:   smr[%u] sid=0x%02x mask=0x%02x s2cr=0x%08x valid=%u type=%u cb=%u\n",
+			    i, (smr >> 24) & 0xffu, (smr >> 16) & 0xffu, s2cr,
+			    (s2cr >> 31) & 1u, (s2cr >> 16) & 3u, s2cr & 0xfu);
+		}
+	}
+
 	PrintGmuState("before");
 	kprintf("dagu-gmu: cold start: RSC -> firmware -> boot regs -> reset release -> HFI "
 	        "(A650GmuLoadAndStartHfi)\n");
