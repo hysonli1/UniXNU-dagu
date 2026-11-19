@@ -96,6 +96,7 @@ extern "C" void IODelay(unsigned microseconds);
  * scope on purpose: inside the anonymous namespace it would get internal linkage and clash
  * with the external definition. */
 void GmuHfiStartup(A650GmuDevice *device);
+void GmuHfiRawTest(A650GmuDevice *device, volatile uint32_t *shared, uint32_t iova);
 
 namespace {
 
@@ -1026,6 +1027,7 @@ constexpr uint32_t kGmuCm3BootConfig = 0x5001 * 4u;     /* 0x14004 */
 constexpr uint32_t kGmuCm3FwInitResult = 0x501c * 4u;   /* 0x14070 */
 constexpr uint32_t kGmuCm3Cfg = 0x502d * 4u;            /* 0x140b4 */
 constexpr uint32_t kGmuHfiCtrlStatus = 0x5180 * 4u;     /* 0x14600 */
+constexpr uint32_t kGmuHfiCtrlInit = 0x1f980 * 4u;      /* 0x7e600 */
 constexpr uint32_t kGmuHfiSfrAddr = 0x5182 * 4u;        /* 0x14608 */
 constexpr uint32_t kGmuGmu2HostIntrInfo = 0x5192 * 4u;  /* 0x14648 */
 constexpr uint32_t kGmuAoHostIntrStatus = 0x9305 * 4u;  /* 0x24c14 */
@@ -1992,6 +1994,10 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	    result.firmware_ready_observed, result.hfi_ready_observed, result.ao_fault_status,
 	    result.cm3_fault_status, result.read_attempts, result.write_attempts,
 	    result.poll_reads, result.resources_must_retain);
+	if (BootArg("dagu-gmu-hfiraw", 0, 1) != 0u) {
+		kprintf("dagu-hfiraw: rewriting the queue table to the kgsl layout\n");
+		GmuHfiRawTest(&device, config.hfi.cpu, (uint32_t)config.hfi.iova);
+	}
 	if (BootArg("dagu-gmu-hfi", 0, 1) != 0u) {
 		kprintf("dagu-hfi: GMU is %s; sending the minimal HFI startup\n",
 		    result.firmware_ready_observed && result.hfi_ready_observed ? "ready" :
@@ -2677,6 +2683,142 @@ void GmuHfiStartup(A650GmuDevice *device)
 	kprintf("dagu-hfi: done; fw_init_result=0x%08x hfi_status=0x%08x ao=0x%08x\n",
 	    Read32(kWinGmuWin, kGmuCm3FwInitResult), Read32(kWinGmuWin, kGmuHfiCtrlStatus),
 	    Read32(kWinGmuWin, kGmuAoHostIntrStatus));
+}
+
+
+/* ---- HFI with the queue table the firmware actually expects -------------------------------
+ * kgsl_hfi.c hfi_init() and the working nabu driver agree: table header {version 0,
+ * size 54, qhdr0_offset 6, qhdr_size 12, num_q 4, num_active_q 4}, four queues with the
+ * dispatch queue disabled, data starting at ALIGN(6*4 + 12*4*4 = 216, 16) = 0xE0, and the
+ * queue type encoding the priority in bits 15:8.  The kit writes a different table, which is
+ * why the firmware never answered: nothing ever arrived on its command queue. */
+constexpr uint32_t kHfiTableWords = 54u;      /* 6 + 12 * 4 */
+constexpr uint32_t kHfiQueueOffset = 0xe0u;   /* ALIGN(216, 16) */
+constexpr uint32_t kHfiQueueWords = 1024u;
+
+void HfiTableDump(volatile uint32_t *m, const char *when)
+{
+	kprintf("dagu-hfiraw: %s table=%08x %08x %08x %08x %08x %08x\n", when, m[0], m[1], m[2], m[3],
+	    m[4], m[5]);
+	for (unsigned q = 0; q < 4u; ++q) {
+		volatile uint32_t *h = m + 6u + q * 12u;
+		kprintf("dagu-hfiraw:   q%u status=%u start=0x%08x type=0x%08x size=%u read=%u write=%u\n",
+		    q, h[0], h[1], h[2], h[3], h[10], h[11]);
+	}
+}
+
+void HfiTableRewrite(volatile uint32_t *m, uint32_t iova)
+{
+	m[0] = 0u;
+	m[1] = kHfiTableWords;
+	m[2] = 6u;
+	m[3] = 12u;
+	m[4] = 4u;
+	m[5] = 4u;
+	const uint32_t priority[4] = { 10u, 10u, 40u, 20u };
+	for (unsigned q = 0; q < 4u; ++q) {
+		volatile uint32_t *h = m + 6u + q * 12u;
+		h[0] = (q == 3u) ? 0u : 1u;      /* dispatch queue disabled, as kgsl sets it */
+		h[1] = iova + kHfiQueueOffset + q * kHfiQueueWords * 4u;
+		h[2] = q | (priority[q] << 8);
+		h[3] = kHfiQueueWords;
+		for (unsigned w = 4; w < 12u; ++w) {
+			h[w] = 0u;
+		}
+	}
+	__asm__ volatile("dsb oshst" ::: "memory");
+}
+
+uint32_t *HfiQueueData(volatile uint32_t *m, unsigned q)
+{
+	return reinterpret_cast<uint32_t *>(const_cast<uint32_t *>(m)) + (kHfiQueueOffset / 4u) +
+	    q * kHfiQueueWords;
+}
+
+bool HfiRawSend(volatile uint32_t *m, uint32_t *sequence, unsigned id, const uint32_t *payload,
+    unsigned words)
+{
+	volatile uint32_t *h = m + 6u;                 /* host -> firmware queue */
+	uint32_t *data = HfiQueueData(m, 0u);
+	const unsigned write = h[11];
+	if (write + 1u + words > kHfiQueueWords) {
+		kprintf("dagu-hfiraw: queue full (write=%u words=%u)\n", write, words);
+		return false;
+	}
+	const uint32_t seq = ++(*sequence) & 0xfffu;
+	const uint32_t header = (seq << 20) | (((words + 1u) & 0xffu) << 8) | (id & 0xffu);
+	data[write] = header;
+	for (unsigned i = 0; i < words; ++i) {
+		data[write + 1u + i] = payload[i];
+	}
+	__asm__ volatile("dsb oshst" ::: "memory");
+	h[11] = write + 1u + words;
+	__asm__ volatile("dsb oshst" ::: "memory");
+	kprintf("dagu-hfiraw: sent id=%u seq=%u header=0x%08x words=%u write %u->%u\n", id, seq,
+	    header, words, write, h[11]);
+	Write32(kWinGmuWin, 0x5194u * 4u, 1u);          /* HOST2GMU_INTR_SET */
+	return true;
+}
+
+bool HfiRawPoll(volatile uint32_t *m, unsigned budget)
+{
+	volatile uint32_t *h = m + 6u + 12u;            /* firmware -> host queue */
+	uint32_t *data = HfiQueueData(m, 1u);
+	for (unsigned poll = 0; poll < budget; ++poll) {
+		__asm__ volatile("dmb oshld" ::: "memory");
+		const unsigned read = h[10];
+		const unsigned write = h[11];
+		if (read != write) {
+			const uint32_t header = data[read];
+			const unsigned count = (header >> 8) & 0xffu;
+			kprintf("dagu-hfiraw: reply at %u header=0x%08x id=%u count=%u seq=%u "
+			        "read=%u write=%u\n", read, header, header & 0xffu, count, header >> 20,
+			    read, write);
+			for (unsigned i = 0; i + 1u < count && i < 8u; ++i) {
+				kprintf("dagu-hfiraw:   ack[%u]=0x%08x\n", i, data[read + 1u + i]);
+			}
+			h[10] = read + count;
+			__asm__ volatile("dsb oshst" ::: "memory");
+			return true;
+		}
+		IODelay(200);
+	}
+	return false;
+}
+
+void GmuHfiRawTest(A650GmuDevice *device, volatile uint32_t *shared, uint32_t iova)
+{
+	(void)device;
+	if (!shared || (iova & 4095u)) {
+		kprintf("dagu-hfiraw: no HFI buffer\n");
+		return;
+	}
+	HfiTableDump(shared, "before");
+	HfiTableRewrite(shared, iova);
+	HfiTableDump(shared, "after");
+	Write32(kWinGmuWin, kGmuHfiCtrlInit, 1u);
+	Barrier();
+	uint32_t status = 0;
+	unsigned polls = 0;
+	for (; polls < 100u; ++polls) {
+		status = Read32(kWinGmuWin, kGmuHfiCtrlStatus);
+		if ((status & 1u) != 0u) {
+			break;
+		}
+		IODelay(100);
+	}
+	kprintf("dagu-hfiraw: hfi_ctrl_status=0x%08x after %u polls\n", status, polls);
+	uint32_t sequence = 0;
+	const uint32_t fwVersion[1] = { 2u << 28 };
+	if (!HfiRawSend(shared, &sequence, 1u, fwVersion, 1u)) {
+		return;
+	}
+	if (!HfiRawPoll(shared, 2000u)) {
+		kprintf("dagu-hfiraw: no reply to fw_ver; queue0 read=%u write=%u queue1 read=%u "
+		        "write=%u gmu2host=0x%08x\n", *(shared + 6u + 10u), *(shared + 6u + 11u),
+		    *(shared + 6u + 12u + 10u), *(shared + 6u + 12u + 11u),
+		    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo));
+	}
 }
 
 extern "C" void dagu_gpu_smmu_probe_run(void)
