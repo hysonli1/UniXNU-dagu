@@ -77,4 +77,10 @@ meta = json.load(open(sys.argv[1]))
 print('payload.json trust_cache_sha256 =', meta.get('trust_cache_sha256'))
 print('payload.json kernel_args        =', meta.get('kernel_args'))
 PY
+printf '%s\n' "== verify =="
+if [ "$skip_bootimg" -eq 1 ]; then
+    python3 "$ROOT/scripts/verify-boot-artifacts.py" --device-dir "$DEVICE_DIR" --scale "$UI_SCALE" --skip-boot
+else
+    python3 "$ROOT/scripts/verify-boot-artifacts.py" --device-dir "$DEVICE_DIR" --scale "$UI_SCALE"
+fi
 echo "== next: flash $DEVICE_DIR/boot/boot.img =="

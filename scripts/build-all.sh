@@ -68,19 +68,29 @@ build_userdata() {
     echo "== userdata: $OUT/userdata/userdata-root.img =="
 }
 
+# payload 与 bootimg 不能分开做。`unixnu build payload` 只写 version/[boot]/[kits]，
+# 不写 [ui]（菜单退回 scale 5，第四张卡画不出来），也只有在给了
+# --owner-trust-cache 时才把 kernel.macho.trustcache 打进去（缺了 AMFI 会杀掉 pid 1）。
+# 所以这两步一律交给 build-boot.sh：它补 [ui]、带上 owner trust cache 与 Data seed，
+# 并在最后跑 verify-boot-artifacts.py（缺任何一项就让构建失败。
+# 2026-11-20 就是因为跨过了它，payload 里没有信任缓存（trust_cache_sha256=null），
+# 真机每次都卡在 "unsuitable CT policy 0"。
 build_payload() {
-    echo "== ⑤ payload =="
-    cd "$UX_ROOT"
-    python3 ./unixnu build payload -D ../UniXNU-dagu --unique-chip-id "$CHIP_ID"
+    echo "== ⑤ payload (+ [ui]) =="
+    UNIQUE_CHIP_ID="$CHIP_ID" bash "$SCRIPT_DIR/build-boot.sh" --skip-bootimg
     echo "== payload: $OUT/payload/payload.img =="
 }
 
 build_bootimg() {
     echo "== ⑥ bootimg =="
-    cd "$UX_ROOT"
-    python3 ./unixnu bootimg -D ../UniXNU-dagu --uefi ../uefi-dagu \
-        --dtb "$DTB" --target "$TARGET"
+    UNIQUE_CHIP_ID="$CHIP_ID" bash "$SCRIPT_DIR/build-boot.sh" --skip-payload
     echo "== bootimg: $OUT/boot/boot.img =="
+}
+
+# all/full 用这个：payload + [ui] + bootimg 一次做完，不会漏步。
+build_boot_once() {
+    echo "== ⑤⑥ payload + [ui] + bootimg =="
+    UNIQUE_CHIP_ID="$CHIP_ID" bash "$SCRIPT_DIR/build-boot.sh"
 }
 
 # === 哈希校验 ===
@@ -95,6 +105,9 @@ verify() {
     echo ""
     echo "== 产物清单 =="
     ls -lh "$OUT/kernel/kernel.macho" "$OUT/payload/payload.img" "$OUT/boot/boot.img" 2>/dev/null
+    echo ""
+    echo "== 产物校验（缺 [ui] / 缺信任缓存就失败）=="
+    python3 "$SCRIPT_DIR/verify-boot-artifacts.py" --device-dir "$OUT"
 }
 
 # === 主流程 ===
@@ -112,8 +125,7 @@ case "${1:-all}" in
         build_kernel
         build_package
         build_firmware
-        build_payload
-        build_bootimg
+        build_boot_once
         verify
         ;;
     full)
@@ -121,8 +133,7 @@ case "${1:-all}" in
         build_package
         build_firmware
         build_userdata
-        build_payload
-        build_bootimg
+        build_boot_once
         verify
         ;;
     *)
