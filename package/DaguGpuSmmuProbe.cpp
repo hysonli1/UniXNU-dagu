@@ -2676,24 +2676,39 @@ bool GmuOobGpuSet(void)
 	 * dropped on the floor; the raw info register read 0 even immediately after the write.
 	 * Enable exactly that bit, not the whole register (setting all four to all ones earlier
 	 * drove FW_INIT_RESULT to 0x900, so the firmware does see these). */
-	const uint32_t en0 = Read32(kWinGmuWin, 0x5197u * 4u);
-	Write32(kWinGmuWin, 0x5197u * 4u, en0 | (1u << 30));
-	Barrier();
-	kprintf("dagu-hfi: intr_en_0 0x%08x -> 0x%08x\n", en0, Read32(kWinGmuWin, 0x5197u * 4u));
-	Write32(kWinGmuWin, 0x5194u * 4u, 1u << 30);
-	Barrier();
-	for (unsigned poll = 0; poll < 2000u; ++poll) {
-		const uint32_t info = Read32(kWinGmuWin, kGmuGmu2HostIntrInfo);
-		if ((info & (1u << 31)) != 0u) {
-			kprintf("dagu-hfi: oob_gpu acked after %u polls (gmu2host=0x%08x)\\n", poll, info);
-			Write32(kWinGmuWin, 0x5191u * 4u, 1u << 31);   /* GMU2HOST_INTR_CLR */
-			Barrier();
-			return true;
+	/* Two encodings exist for the OOB doors.  Upstream (drivers/gpu/drm/msm/adreno/
+	 * a6xx_gmu.h:151) uses request bit 16 and ack bit 24 for GPU_SET, and the vendor's
+	 * A630/A615 branch uses that same req+16 / req+24 pair.  The vendor's other branch uses
+	 * 30 - req*2 and 31 - req, which is what we tried and what never answered, so try 16/24
+	 * first and fall back to 30/31 so one boot reports both. */
+	const unsigned requestBits[2] = { 16u, 30u };
+	const unsigned ackBits[2] = { 24u, 31u };
+	for (unsigned attempt = 0; attempt < 2u; ++attempt) {
+		const unsigned req = requestBits[attempt];
+		const unsigned ack = ackBits[attempt];
+		const uint32_t en = Read32(kWinGmuWin, 0x5197u * 4u);
+		Write32(kWinGmuWin, 0x5197u * 4u, en | (1u << req));
+		Barrier();
+		kprintf("dagu-hfi: oob attempt %u req=BIT(%u) ack=BIT(%u) intr_en_0 0x%08x -> 0x%08x\n",
+		    attempt, req, ack, en, Read32(kWinGmuWin, 0x5197u * 4u));
+		Write32(kWinGmuWin, 0x5194u * 4u, 1u << req);
+		Barrier();
+		for (unsigned poll = 0; poll < 2000u; ++poll) {
+			const uint32_t info = Read32(kWinGmuWin, kGmuGmu2HostIntrInfo);
+			if ((info & (1u << ack)) != 0u) {
+				kprintf("dagu-hfi: oob acked after %u polls (gmu2host=0x%08x)\n", poll,
+				    info);
+				Write32(kWinGmuWin, 0x5191u * 4u, 1u << ack);   /* GMU2HOST_INTR_CLR */
+				Barrier();
+				return true;
+			}
+			IODelay(100);
 		}
-		IODelay(100);
+		kprintf("dagu-hfi: oob attempt %u TIMEOUT (gmu2host=0x%08x)\n", attempt,
+		    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo));
+		Write32(kWinGmuWin, 0x5191u * 4u, 1u << ack);   /* drop what we set */
+		Barrier();
 	}
-	kprintf("dagu-hfi: oob_gpu TIMEOUT (gmu2host=0x%08x)\\n",
-	    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo));
 	return false;
 }
 
