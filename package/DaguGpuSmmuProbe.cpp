@@ -2949,6 +2949,26 @@ void GmuHfiStartup(A650GmuDevice *device)
 		        "ao=0x%08x\n", gx, (gx >> 31) & 1u, sptprac,
 		    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo), Read32(kWinGmuWin, kGmuAoHostIntrStatus));
 	}
+	/* The GPU register block hangs the bus when the CX AHB clock is gated, which is what a read
+	 * of RBBM did.  kgsl keeps gpu_cc_ahb_clk and gpu_cc_cx_gmu_clk running around every GPU
+	 * access; the GMU firmware is free to gate them again after boot, so look at them and bring
+	 * them back.  CBCR bit0 is the branch enable and bit31 reports the halt.  This touches GPUCC
+	 * only - no GPU registers - so it is safe even if the block is unresponsive. */
+	{
+		const uint32_t ahb = Read32(kWinGpucc, kCcAhbClk);
+		const uint32_t cxgmu = Read32(kWinGpucc, kCcCxGmuClk);
+		kprintf("dagu-cp: clocks before ahb=0x%08x off=%u en=%u cxgmu=0x%08x off=%u en=%u "
+		        "0x1120=0x%08x 0x1124=0x%08x\n",
+		    ahb, (ahb >> 31) & 1u, ahb & 1u, cxgmu, (cxgmu >> 31) & 1u, cxgmu & 1u,
+		    Read32(kWinGpucc, 0x1120u), Read32(kWinGpucc, 0x1124u));
+		Write32(kWinGpucc, kCcAhbClk, (ahb & ~(1u << 31)) | 1u);
+		Write32(kWinGpucc, kCcCxGmuClk, (cxgmu & ~(1u << 31)) | 1u);
+		Barrier();
+		const uint32_t ahb2 = Read32(kWinGpucc, kCcAhbClk);
+		const uint32_t cxgmu2 = Read32(kWinGpucc, kCcCxGmuClk);
+		kprintf("dagu-cp: clocks after  ahb=0x%08x off=%u en=%u cxgmu=0x%08x off=%u en=%u\n",
+		    ahb2, (ahb2 >> 31) & 1u, ahb2 & 1u, cxgmu2, (cxgmu2 >> 31) & 1u, cxgmu2 & 1u);
+	}
 	kprintf("dagu-hfi: done; fw_init_result=0x%08x hfi_status=0x%08x ao=0x%08x\n",
 	    Read32(kWinGmuWin, kGmuCm3FwInitResult), Read32(kWinGmuWin, kGmuHfiCtrlStatus),
 	    Read32(kWinGmuWin, kGmuAoHostIntrStatus));
