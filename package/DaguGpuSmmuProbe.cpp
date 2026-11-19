@@ -1045,8 +1045,12 @@ extern "C" const unsigned long dagu_gmu_firmware_bytes;
 constexpr uint64_t kGmuIcacheIovaStart = 0x4000ull;
 constexpr uint64_t kGmuIcacheIovaBytes = 0xFFC000ull;   /* 16 MiB - 16 KiB, a6xx_gmu_init */
 constexpr uint64_t kGmuDummyIova = 0x60000000ull;
-constexpr uint64_t kGmuLogIova = 0x10000000ull;
-constexpr uint64_t kGmuHfiIova = 0x10004000ull;
+/* kgsl allocates both of these out of GMU_NONCACHED_KERNEL (0x60000000..0x80000000):
+ * gmu->gmu_log and gmu->hfi_mem come from allocate_gmu_kmem(gmu, GMU_NONCACHED_KERNEL, ...).
+ * They were at 0x10000000/0x10004000, which is where the DTCM window would sit; the firmware
+ * reads this memory as non-cached, so place it where the vendor does. */
+constexpr uint64_t kGmuLogIova = 0x60010000ull;
+constexpr uint64_t kGmuHfiIova = 0x60020000ull;
 constexpr uint64_t kGmuLogBytes = 0x4000ull;   /* exactly 0x4000, A650Gmu validate */
 constexpr uint64_t kGmuHfiBytes = 0x4000ull;   /* exactly 0x4000, A650Gmu validate */
 constexpr vm_size_t kGmuTablePoolBytes = 128u * 4096u;
