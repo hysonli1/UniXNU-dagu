@@ -55,29 +55,32 @@ dagu-init-watch.patch
 # carry the same facts is data protected before the first unlock, which a boot that never
 # reaches the lock screen does not get.
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
-# dagu-death-report.patch
+experimental/dagu-death-report.patch
 # dagu-trap-report.patch: print pid/comm/pc/lr/far/esr for a user-mode synchronous
 # exception. SpringBoard and mediaserverd die of SIGTRAP here, and the pc is the only
 # thing that names the library which trapped (their .ips is data protected).
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
-# dagu-trap-report.patch
+experimental/dagu-trap-report.patch
 # dagu-trap-record.patch: the trap path runs with interrupts disabled, where the serial
 # console panics on console I/O ("Console I/O from interrupt-disabled context"), so
 # sleh_synchronous keeps the last 64 traps and exit1 prints the newest one belonging to a
 # process that a signal killed (pc/lr/far/esr included).
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
-# dagu-trap-record.patch
+experimental/dagu-trap-record.patch
 # dagu-trap-commit.patch: the record now commits with a sequence number stored last (the
 # pid-first version let exit1 print a half-written entry) and carries the instruction word
 # COPYIN- ed from pc, so the log says what trapped and not only where.
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
-# dagu-trap-commit.patch
+experimental/dagu-trap-commit.patch
 # dagu-trap-nocopyin.patch: the COPYIN of the trapping instruction allocated from the
 # interrupt-disabled trap path (zalloc.c:6932 assertion); the instruction word is dropped
 # and only the sequence-number commit stays.
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
-# dagu-trap-nocopyin.patch
+experimental/dagu-trap-nocopyin.patch
 #
+# 2026-11-20: 这五条是一条链，必须按序全开——trap-record 是**替换** trap-report 的 printf 版本
+# （把 printf/comm/rate-limit 删掉换成环形记录），只开 record 会在 sleh.c 上打不上。
+# 最终状态 slew 路径里没有任何 printf，所以不会踩“关中断 console panic”。
 # The process-death diagnostics (dagu-death-report, dagu-trap-*) are parked in
 # patches/xnu/experimental: the trap path may neither print (console I/O panics with
 # interrupts disabled) nor copyin (allocates), and the last version stopped reporting a pc.
