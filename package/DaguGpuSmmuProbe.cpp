@@ -2678,6 +2678,13 @@ void GmuHfiStartup(A650GmuDevice *device)
 			 * write_index in word 11 of each (kgsl_hfi.h struct hfi_queue_header). */
 			kprintf("dagu-hfi:   q0(h2f) read=%u write=%u  q1(f2h) read=%u write=%u\n",
 			    q[16], q[17], q[28], q[29]);
+			/* Ring the doorbell once more by hand and read the raw state immediately.  The
+			 * earlier read happened after the 600 ms poll, which cannot tell "the GMU consumed
+			 * the door" from "the write never landed". */
+			Write32(kWinGmuWin, 0x5194u * 4u, 1u);
+			Barrier();
+			kprintf("dagu-hfi:   doorbell by hand, raw immediately=0x%08x\n",
+			    Read32(kWinGmuWin, 0x5196u * 4u));
 			/* a6xx_reg.h: HOST2GMU_INTR_RAW_INFO is 0x1F996 (the doors still pending, bit0 =
 			 * HFI), AO_HOST_INTERRUPT_STATUS is 0x23B05 (CM3 faults surface there).  Reading
 			 * the set register showed 0, which proves nothing: it is a write-1-to-set door. */
