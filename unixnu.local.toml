@@ -29,11 +29,9 @@ data_ramdisk = "../UniXNU/.cache/firmware/data-21H461.dbr"
 owner_trust_cache = "../UniXNU/build/ipsw-21H461-trust.bundle"
 
 # 探针选择器放这里，重建 payload 时不会像 board.toml 那样被“还原”而静默丢失。
-kernel_args = [
-  "dagu-gpu-power=6",
-  "dagu-gmu=2",
-  "dagu-gmu-hfi=1",
-]
+# 2026-11-20 起 GPU 探针全部关闭（真机在 TSB 读处锁死总线，见 board.toml 的注释）；
+# 先把 AMFI / 用户态这条线走通，再回 GPU。需要重开时取消下面注释：
+# kernel_args = ["dagu-gpu-power=6", "dagu-gmu=2", "dagu-gmu-hfi=1"]
 
 # unique_chip_id 故意不写在这里：payload.py 明确要求“平台种子不存进任何仓库”，
 # 由调用方给（scripts/*.sh 的 CHIP_ID / UNIQUE_CHIP_ID，或环境变量 UNIXNU_UNIQUE_CHIP_ID）。
