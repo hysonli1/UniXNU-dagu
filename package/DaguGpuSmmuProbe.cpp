@@ -2805,6 +2805,7 @@ void GmuHfiStartup(A650GmuDevice *device)
 	const uint32_t busOn[3] = { 4u, 1u, 0u };
 	const uint32_t railOn[3] = { 5u, 1u, 0u };
 	const HfiStep steps[11] = {
+		{ 0xffffu, "oob_gpu_set", nullptr, 0u },
 		{ 1u, "fw_ver", fwVersion, 1u },
 		{ 4u, "performance", perf, 58u },
 		{ 3u, "bandwidth", bwTable, 159u },
@@ -2813,7 +2814,6 @@ void GmuHfiStartup(A650GmuDevice *device)
 		{ 11u, "feature_bus_on", busOn, 3u },
 		{ 11u, "feature_rail_on", railOn, 3u },
 		{ 14u, "core_start", coreStart, 1u },
-		{ 0xffffu, "oob_gpu_set", nullptr, 0u },
 		{ 10u, "start", nullptr, 0u },
 		{ 30u, "gx_bw_perf_vote", gxVote, 3u },
 	};
