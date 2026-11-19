@@ -166,8 +166,11 @@ def main():
     print(f"DaguGmuProbe: embedded {FIRMWARE} ({len(image)} bytes) -> {generated}")
 
     sources = [package / "A650Gmu.c", package / "A650GmuRegions.c", generated]
-    sources += [adreno_kit / name for name in ADRENO_KIT_SOURCES]
-    includes = ["-I", str(package), "-I", str(adreno_kit)]
+    # The HFI transport is a device copy (package/hfi) with the queue table kgsl_hfi.c
+    # and the working nabu driver agree on; the kit writes a table the firmware ignores.
+    adreno_hfi = package / "hfi"
+    sources += [adreno_hfi / name for name in ADRENO_KIT_SOURCES]
+    includes = ["-I", str(package), "-I", str(adreno_hfi), "-I", str(adreno_kit)]
 
     objects = []
     for source in sources:
