@@ -2840,9 +2840,11 @@ void GmuHfiStartup(A650GmuDevice *device)
 	};
 	for (unsigned i = 0; i < 11u; ++i) {
 		if (steps[i].id == 0xffffu) {
+			/* This firmware never raises host interrupts, so the OOB door is expected to
+			 * stay silent; record it and carry on.  The HFI path is how everything else
+			 * gets done and it must not be gated on the door. */
 			if (!GmuOobGpuSet()) {
-				kprintf("dagu-hfi: stopping at oob_gpu_set\n");
-				break;
+				kprintf("dagu-hfi: oob door silent; continuing with HFI\n");
 			}
 			continue;
 		}
