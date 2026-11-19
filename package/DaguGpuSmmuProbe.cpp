@@ -1992,6 +1992,18 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		const uint32_t idr0 = Read32(kWinSmmu, 0x0000u);
 		const unsigned streams = (unsigned)(idr0 & 0xffu);
 		kprintf("dagu-smmu: stream table idr0=0x%08x streams=%u\n", idr0, streams);
+		kprintf("dagu-smmu: gr0 0x00=0x%08x 0x04=0x%08x 0x08=0x%08x 0x0c=0x%08x\n",
+		    Read32(kWinSmmu, 0x00u), Read32(kWinSmmu, 0x04u), Read32(kWinSmmu, 0x08u),
+		    Read32(kWinSmmu, 0x0cu));
+		/* Every context bank: SCTLR (0x30), TTBR0 (0x20), FSR (0x58), FAR (0x60).  A bank that
+		 * already describes the GPU would let us reuse it instead of building a new one. */
+		for (unsigned b = 0; b < 5u; ++b) {
+			const uint32_t base = 0x8000u + 0x1000u * b;
+			kprintf("dagu-smmu:   cb[%u] sctlr=0x%08x m=%u ttbr0=0x%016llx fsr=0x%08x far=0x%08x\n",
+			    b, Read32(kWinSmmu, base + 0x30u), (Read32(kWinSmmu, base + 0x30u)) & 1u,
+			    (unsigned long long)Read64(kWinSmmu, base + 0x20u),
+			    Read32(kWinSmmu, base + 0x58u), Read32(kWinSmmu, base + 0x60u));
+		}
 		for (unsigned i = 0; i < streams; ++i) {
 			const uint32_t smr = Read32(kWinSmmu, kSmmuSmr(i));
 			const uint32_t s2cr = Read32(kWinSmmu, kSmmuS2cr(i));
