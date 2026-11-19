@@ -175,8 +175,6 @@ constexpr uint64_t kGmuBase = 0x03d6a000ull;
 constexpr uint32_t kGmuBytes = 0x30000;
 constexpr uint64_t kRsccBase = 0x03de0000ull;
 constexpr uint32_t kRsccBytes = 0x10000;
-constexpr uint64_t kGpuBase = 0x03d00000ull;   /* GPU register block: RBBM, CP, RB */
-constexpr uint32_t kGpuBytes = 0x30000;
 constexpr uint64_t kPdcBase = 0x0b290000ull;   /* A650Gmu.h: PDC 0xb290000 (pdc_cfg) */
 constexpr uint32_t kPdcBytes = 0x10000;
 /* The AOP command database lives in a no-map reservation; stock.dts:
@@ -186,7 +184,7 @@ constexpr uint32_t kPdcBytes = 0x10000;
 constexpr uint64_t kAopDbBase = 0x80860000ull;
 constexpr uint32_t kAopDbBytes = 0x20000;
 
-enum WindowId { kWinGpucc, kWinSmmu, kWinGmuWin, kWinRsccWin, kWinPdcWin, kWinGpu, kWinAopDb,
+enum WindowId { kWinGpucc, kWinSmmu, kWinGmuWin, kWinRsccWin, kWinPdcWin, kWinAopDb,
     kWinCount };
 
 struct WindowDesc {
@@ -201,7 +199,6 @@ const WindowDesc kWindows[kWinCount] = {
 	{ "gmu", kGmuBase, kGmuBytes },
 	{ "rscc", kRsccBase, kRsccBytes },
 	{ "pdc", kPdcBase, kPdcBytes },
-	{ "gpu", kGpuBase, kGpuBytes },
 	{ "aopdb", kAopDbBase, kAopDbBytes },
 };
 
@@ -2951,24 +2948,6 @@ void GmuHfiStartup(A650GmuDevice *device)
 		kprintf("dagu-hfi: gx_gdscr=0x%08x (pwr_on=%u) sptprac_pwr_clk=0x%08x gmu2host=0x%08x "
 		        "ao=0x%08x\n", gx, (gx >> 31) & 1u, sptprac,
 		    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo), Read32(kWinGmuWin, kGmuAoHostIntrStatus));
-	}
-	/* Reading the GPU register block while the GX clock is gated raises an external abort, so
-	 * only touch it when the kgsl predicate says GX is powered: BIT(6) is GX_GDSC_POWER_OFF and
-	 * BIT(7) is GX_CLK_OFF, and GX is on when neither is set. */
-	{
-		const uint32_t pwr = Read32(kWinGmuWin, 0x14340u);
-		const bool gxOn = ((pwr & ((1u << 6) | (1u << 7))) == 0u);
-		const bool mapped = (kWinGpu < kWinCount) && g_win[kWinGpu].present;
-		if (!mapped && !MapWindow(kWinGpu)) {
-			kprintf("dagu-cp: gpu window not mapped; cannot touch RBBM\n");
-		} else if (!gxOn) {
-			kprintf("dagu-cp: GX not powered (pwr=0x%08x); skipping RBBM\n", pwr);
-		} else {
-			const uint32_t status = Read32(kWinGpu, 0x210u * 4u);
-			const uint32_t idle = Read32(kWinGpu, 0x212u * 4u);
-			kprintf("dagu-cp: gx on (pwr=0x%08x); rbbm_status=0x%08x gpu_idle=0x%08x\n",
-			    pwr, status, idle);
-		}
 	}
 	kprintf("dagu-hfi: done; fw_init_result=0x%08x hfi_status=0x%08x ao=0x%08x\n",
 	    Read32(kWinGmuWin, kGmuCm3FwInitResult), Read32(kWinGmuWin, kGmuHfiCtrlStatus),
