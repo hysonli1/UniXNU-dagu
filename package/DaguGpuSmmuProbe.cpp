@@ -2709,9 +2709,14 @@ bool GmuOobGpuSet(void)
 	 * A630/A615 branch uses that same req+16 / req+24 pair.  The vendor's other branch uses
 	 * 30 - req*2 and 31 - req, which is what we tried and what never answered, so try 16/24
 	 * first and fall back to 30/31 so one boot reports both. */
-	const unsigned requestBits[2] = { 16u, 30u };
-	const unsigned ackBits[2] = { 24u, 31u };
-	for (unsigned attempt = 0; attempt < 2u; ++attempt) {
+	/* drivers/gpu/drm/msm/adreno/a6xx_gmu.h:136-138: the door that actually powers GX is
+	 * GMU_OOB_BOOT_SLUMBER, request bit 22 and ack bit 30, and upstream calls it from
+	 * a6xx_gmu_fw_start unconditionally (a6xx_gmu.c:538) right after BOOT_SLUMBER_OPTION and
+	 * the two vote indices.  Everything we tried before used the oob_gpu door (16/24 or 30/31),
+	 * which is not the same request.  Try 22/30 first, then the two older doors. */
+	const unsigned requestBits[3] = { 22u, 16u, 30u };
+	const unsigned ackBits[3] = { 30u, 24u, 31u };
+	for (unsigned attempt = 0; attempt < 3u; ++attempt) {
 		const unsigned req = requestBits[attempt];
 		const unsigned ack = ackBits[attempt];
 		const uint32_t en = Read32(kWinGmuWin, 0x5197u * 4u);
