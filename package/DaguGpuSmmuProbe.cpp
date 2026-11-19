@@ -2678,9 +2678,17 @@ void GmuHfiStartup(A650GmuDevice *device)
 			 * write_index in word 11 of each (kgsl_hfi.h struct hfi_queue_header). */
 			kprintf("dagu-hfi:   q0(h2f) read=%u write=%u  q1(f2h) read=%u write=%u\n",
 			    q[16], q[17], q[28], q[29]);
-			kprintf("dagu-hfi:   host2gmu_set=0x%08x host2gmu_raw=0x%08x gmu2host=0x%08x\n",
-			    Read32(kWinGmuWin, 0x5194u * 4u), Read32(kWinGmuWin, 0x5195u * 4u),
-			    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo));
+			/* a6xx_reg.h: HOST2GMU_INTR_RAW_INFO is 0x1F996 (the doors still pending, bit0 =
+			 * HFI), AO_HOST_INTERRUPT_STATUS is 0x23B05 (CM3 faults surface there).  Reading
+			 * the set register showed 0, which proves nothing: it is a write-1-to-set door. */
+			const uint32_t raw0 = Read32(kWinGmuWin, 0x5196u * 4u);
+			const uint32_t ao0 = Read32(kWinGmuWin, 0x9305u * 4u);
+			kprintf("dagu-hfi:   doorbell raw=0x%08x ao_intr_status=0x%08x hfi_ctrl=0x%08x\n",
+			    raw0, ao0, Read32(kWinGmuWin, kGmuHfiCtrlStatus));
+			IODelay(10000);
+			kprintf("dagu-hfi:   +10ms raw=0x%08x ao=0x%08x gmu2host=0x%08x q0 read=%u write=%u\n",
+			    Read32(kWinGmuWin, 0x5196u * 4u), Read32(kWinGmuWin, 0x9305u * 4u),
+			    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo), q[16], q[17]);
 			kprintf("dagu-hfi:   queue head:");
 			for (unsigned w = 0; w < 8u; ++w) {
 				kprintf(" %08x", q ? q[w] : 0u);
