@@ -33,7 +33,7 @@ CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 # (volume "Data"); rebuild the seed -> measure it again.
 # Off while the GPU probes run: the payload then carries no Data seed, so a regenerated
 # seed can never panic the boot at mount time.  Turn it back on for userland work.
-CONFIG_XNU_OWNER_DATA_MOUNT=n
+CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_NATIVE_RAM_BLOCK=y
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="054CA4E3-EF41-4B15-B869-0E8113AA52E0"
 CONFIG_XNU_SOURCE_STORAGE=y
