@@ -2671,6 +2671,15 @@ bool GmuOobGpuSet(void)
 	Barrier();
 	kprintf("dagu-hfi: boot_slumber=0x%08x gx_vote_idx=0x%08x mx_vote_idx=0x%08x\n",
 	    Read32(kWinGmuWin, 0x8fe0u), Read32(kWinGmuWin, 0x8fe4u), Read32(kWinGmuWin, 0x8fe8u));
+	/* HOST2GMU_INTR_SET bits are gated by HOST2GMU_INTR_EN_0..3 (0x1F997..0x1F99A).  The
+	 * firmware leaves EN_0 at 0x00000001 - the HFI door only - so the OOB request bit 30 was
+	 * dropped on the floor; the raw info register read 0 even immediately after the write.
+	 * Enable exactly that bit, not the whole register (setting all four to all ones earlier
+	 * drove FW_INIT_RESULT to 0x900, so the firmware does see these). */
+	const uint32_t en0 = Read32(kWinGmuWin, 0x5197u * 4u);
+	Write32(kWinGmuWin, 0x5197u * 4u, en0 | (1u << 30));
+	Barrier();
+	kprintf("dagu-hfi: intr_en_0 0x%08x -> 0x%08x\n", en0, Read32(kWinGmuWin, 0x5197u * 4u));
 	Write32(kWinGmuWin, 0x5194u * 4u, 1u << 30);
 	Barrier();
 	for (unsigned poll = 0; poll < 2000u; ++poll) {
