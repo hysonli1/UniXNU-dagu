@@ -2414,6 +2414,12 @@ void GmuTablesProbe(void)
 			if (e + 24u > kAopDbBytes) {
 				break;
 			}
+			if (i < 12u) {
+				kprintf("dagu-tables:   rsc%u[%u] bytes=%02x %02x %02x %02x %02x %02x %02x %02x "
+				        "addr=0x%05x len=%u off=0x%x\n", rsc, i, b[e], b[e + 1u], b[e + 2u],
+				    b[e + 3u], b[e + 4u], b[e + 5u], b[e + 6u], b[e + 7u], AopDb32(b + e + 16u),
+				    AopDb16(b + e + 20u), AopDb16(b + e + 22u));
+			}
 			for (unsigned n = 0; n < kAopNames; ++n) {
 				if (!AopDbNameMatches(b + e, kAopName[n])) {
 					continue;
