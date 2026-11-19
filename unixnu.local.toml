@@ -1,20 +1,40 @@
-# UniXNU 本地构建配置
+# unixnu 的本地构建输入。**放在设备仓库里**，官方仓库 UniXNU/ 一个文件都不碰。
 #
-# 用法: 复制到 UniXNU/unixnu.local.toml（gitignored）
-#   cp UniXNU-dagu/unixnu.local.toml UniXNU/unixnu.local.toml
+# 用法（在 UniXNU/ 目录下）：
+#   python3 ./unixnu <子命令> -D ../UniXNU-dagu --config ../UniXNU-dagu/unixnu.local.toml
+# 设备仓库的两个脚本（scripts/build-all.sh、scripts/build-boot.sh）已经自动带上该参数。
 #
-# 或使用环境变量（build-all.sh 自动设置）:
-#   export UNIXNU_OUT="$(pwd)/out"
-#
-# 注意: 此文件是本机配置，不同机器路径不同。
-# 私有仓库存模板，实际配置在 UniXNU/ 目录（gitignored）。
-
+# 依据（官方 scripts/unixnu/config.py）：
+#   :19  --config FILE 是一等参数：'local build inputs (default: unixnu.local.toml in the UniXNU checkout)'
+#   :32-34 合法键 = BUILD_PATHS + {ipsw, unique_chip_id, jobs, target, kernel_args}
+#          BUILD_PATHS = {clang_bin, kernel_sdk, kernel_tools, device, out, uefi, edk2,
+#                        kernelcache, kernel, trust_cache, owner_trust_cache, data_ramdisk,
+#                        gpu_addon, dtb, fd, ramdisk, output}
+#   :41-79 语义：显式参数 / 环境变量优先，这里只补“没给的”
+#   :76    路径值按**本文件所在目录**解析，所以下面全部相对 UniXNU-dagu/ 写
+#   :63-68 kernel_args 按 name 去重后追加到 board.toml 的 kernel_args 之后
 [build]
-# 构建产物输出目录（相对于 UniXNU/ 目录）
-out = "../UniXNU-dagu/out"
+target = "RELEASE"
+out = "out"
+uefi = "../uefi-dagu"
+dtb = "../uefi-dagu/Resources/DTBs/dagu.dtb"
 
-# 可选: 其他构建输入（按需填写）
-# kernelcache = "/path/to/kernelcache"
-# trust_cache = "/path/to/trustcache.bundle"
-# dtb = "../uefi-dagu/Resources/DTBs/dagu.dtb"
-# unique_chip_id = "ac6ddcb54ddd360b"
+# Data seed：不带它会在启动极早期 panic（offline scratch Data mount failed: 2 @kern_exec.c）。
+data_ramdisk = "../UniXNU/.cache/firmware/data-21H461.dbr"
+
+# owner trust cache：**不带它 payload 里就没有 kernel.macho.trustcache**（payload.py:211-212 只在
+# trust 非空时复制），真机上 AMFI 对 adhoc 签名的 launchd/dyld 判 "unsuitable CT policy 0" 并杀掉
+# pid 1，启动直接 panic。2026-11-20 就是这样丢的：给了 data_ramdisk 没给 owner_trust_cache，
+# 构建日志看不出来（payload.json 的 trust_cache_sha256 会写成 null —— 那就是铁证）。
+owner_trust_cache = "../UniXNU/build/ipsw-21H461-trust.bundle"
+
+# 探针选择器放这里，重建 payload 时不会像 board.toml 那样被“还原”而静默丢失。
+kernel_args = [
+  "dagu-gpu-power=6",
+  "dagu-gmu=2",
+  "dagu-gmu-hfi=1",
+]
+
+# unique_chip_id 故意不写在这里：payload.py 明确要求“平台种子不存进任何仓库”，
+# 由调用方给（scripts/*.sh 的 CHIP_ID / UNIQUE_CHIP_ID，或环境变量 UNIXNU_UNIQUE_CHIP_ID）。
+# 少了它会当场报错 'the platform seed is not stored in any repository'，不会静默出错。

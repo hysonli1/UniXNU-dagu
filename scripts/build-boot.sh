@@ -52,7 +52,7 @@ if [ "$skip_payload" -eq 0 ]; then
     }
     echo "== payload (owner trust cache: $(basename "$BUNDLE")) =="
     [ -f "$DATA_SEED" ] || { echo "missing Data seed: $DATA_SEED" >&2; exit 1; }
-    python3 ./unixnu build payload -D "$ROOT" --out "$OUT" \
+    python3 ./unixnu build payload -D "$ROOT" --config "$ROOT/unixnu.local.toml" --out "$OUT" \
         --unique-chip-id "$UNIQUE_CHIP_ID" --owner-trust-cache "$BUNDLE" \
         --data-ramdisk "$DATA_SEED"
 fi
@@ -63,7 +63,7 @@ python3 "$ROOT/scripts/inject-menu-ui.py" \
 
 if [ "$skip_bootimg" -eq 0 ]; then
     echo "== boot image =="
-    python3 ./unixnu bootimg -D "$ROOT" --out "$OUT" --uefi "$UEFI" \
+    python3 ./unixnu bootimg -D "$ROOT" --config "$ROOT/unixnu.local.toml" --out "$OUT" --uefi "$UEFI" \
         --dtb "$DTB" --target RELEASE
 fi
 

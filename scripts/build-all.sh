@@ -44,27 +44,27 @@ check_deps() {
 build_kernel() {
     echo "== ① kernel =="
     cd "$UX_ROOT"
-    python3 ./unixnu build kernel -D ../UniXNU-dagu
+    python3 ./unixnu build kernel -D ../UniXNU-dagu --config "$DEV_ROOT/unixnu.local.toml"
     echo "== kernel: $OUT/kernel/kernel.macho =="
 }
 
 build_package() {
     echo "== ② package =="
     cd "$UX_ROOT"
-    python3 ./unixnu build package -D ../UniXNU-dagu
+    python3 ./unixnu build package -D ../UniXNU-dagu --config "$DEV_ROOT/unixnu.local.toml"
 }
 
 build_firmware() {
     echo "== ③ firmware =="
     cd "$UX_ROOT"
-    python3 ./unixnu build firmware -D ../UniXNU-dagu --uefi ../uefi-dagu --target "$TARGET"
+    python3 ./unixnu build firmware -D ../UniXNU-dagu --config "$DEV_ROOT/unixnu.local.toml" --uefi ../uefi-dagu --target "$TARGET"
     echo "== firmware: $UEFI_ROOT/Build/daguPkg/${TARGET}_CLANGPDB/FV/SILICIUM_UEFI.fd =="
 }
 
 build_userdata() {
     echo "== ④ userdata =="
     cd "$UX_ROOT"
-    python3 ./unixnu build userdata -D ../UniXNU-dagu
+    python3 ./unixnu build userdata -D ../UniXNU-dagu --config "$DEV_ROOT/unixnu.local.toml"
     echo "== userdata: $OUT/userdata/userdata-root.img =="
 }
 
