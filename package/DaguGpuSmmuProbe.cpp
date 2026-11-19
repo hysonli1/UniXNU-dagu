@@ -98,6 +98,7 @@ extern "C" void IODelay(unsigned microseconds);
 void GmuHfiStartup(A650GmuDevice *device);
 void GmuHfiRawTest(A650GmuDevice *device, volatile uint32_t *shared, uint32_t iova);
 bool GmuOobGpuSet(void);
+bool GmuSptpracEnable(void);
 
 namespace {
 
@@ -2032,6 +2033,9 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		GmuHfiRawTest(&device, config.hfi.cpu, (uint32_t)config.hfi.iova);
 	}
 	if (BootArg("dagu-gmu-hfi", 0, 1) != 0u) {
+	if (BootArg("dagu-gmu-sptprac", 1, 1) != 0u) {
+		GmuSptpracEnable();
+	}
 		kprintf("dagu-hfi: GMU is %s; sending the minimal HFI startup\n",
 		    result.firmware_ready_observed && result.hfi_ready_observed ? "ready" :
 		    "not ready");
@@ -2659,6 +2663,30 @@ int HfiWaitOnce(void *cookie)
 /* adreno.c:2147: adreno_start asks the GMU to power GX with gmu_core_dev_oob_set(oob_gpu)
  * *before* it sends H2F_MSG_START.  a6xx_gmu_oob_set(oob_gpu) is HOST2GMU_INTR_SET = BIT(30),
  * poll GMU2HOST_INTR_INFO for BIT(31), then clear it through GMU2HOST_INTR_CLR. */
+
+/* adreno_a6xx_gmu.c:766 a6xx_gmu_sptprac_enable: write SPTPRAC_POWERON_CTRL_MASK (0x00778000)
+ * to A6XX_GMU_GX_SPTPRAC_POWER_CONTROL (0x1A881 words from the GMU base, so 0x204 here), then
+ * poll A6XX_GMU_SPTPRAC_PWR_CLK_STATUS (0x1F8D0 words, 0x14340 here) for BIT(3) within 10 ms.
+ * The vendor runs it before a6xx_gmu_hfi_start and our status never showed bit 3, so SPTPRAC,
+ * a GX subdomain, was never powered. */
+bool GmuSptpracEnable(void)
+{
+	Write32(kWinGmuWin, 0x204u, 0x00778000u);
+	Barrier();
+	for (unsigned poll = 0; poll < 200u; ++poll) {
+		const uint32_t status = Read32(kWinGmuWin, 0x14340u);
+		if ((status & (1u << 3)) != 0u) {
+			kprintf("dagu-gmu: sptprac powered on after %u polls (status=0x%08x)\n", poll,
+			    status);
+			return true;
+		}
+		IODelay(100);
+	}
+	kprintf("dagu-gmu: sptprac power-on TIMEOUT (status=0x%08x ctrl=0x%08x)\n",
+	    Read32(kWinGmuWin, 0x14340u), Read32(kWinGmuWin, 0x204u));
+	return false;
+}
+
 bool GmuOobGpuSet(void)
 {
 	/* a6xx_gmu_gfx_rail_on writes these three before it asks for power: the option selects
