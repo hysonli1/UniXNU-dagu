@@ -67,8 +67,14 @@ AdrenoHfiStatus AdrenoHfiSend(AdrenoHfi *h,unsigned id,const uint32_t *payload,
     data[write]=header;
     for(unsigned i=0;i<words;++i)data[(write+1+i)&(WORDS-1)]=payload[i];
     for(unsigned i=count;i<padded;++i)data[(write+i)&(WORDS-1)]=UINT32_C(0xfafafafa);
-    publish();v[11]=(write+padded)&(WORDS-1);publish();
-    flush_dcache64((uint64_t)(uintptr_t)&data[write],(unsigned)((1u+words)*4u),0);
+    /* kgsl_hfi.c hfi_queue_write: the packet is in memory before the write index moves, and the
+     * index itself is in memory before the interrupt.  Flushing the index matters as much as the
+     * data: it sits on its own line, and a firmware that reads write_index 0 never looks at the
+     * packet at all. */
+    flush_dcache64((uint64_t)(uintptr_t)&data[write],(unsigned)(padded*4u),0);
+    publish();v[11]=(write+padded)&(WORDS-1);
+    flush_dcache64((uint64_t)(uintptr_t)&v[11],4u,0);
+    publish();
     h->pending_header=header;h->sequence=sequence;*wire_header=header;
     if(h->notify(h->cookie))return poison(h,AdrenoHfiNotifyError);
     return AdrenoHfiSuccess;

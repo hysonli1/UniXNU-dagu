@@ -2758,8 +2758,10 @@ bool HfiRawSend(volatile uint32_t *m, uint32_t *sequence, unsigned id, const uin
 	for (unsigned i = 0; i < words; ++i) {
 		data[write + 1u + i] = payload[i];
 	}
+	flush_dcache64((addr64_t)(uintptr_t)&data[write], (unsigned)((1u + words) * 4u), 0);
 	__asm__ volatile("dsb oshst" ::: "memory");
 	h[11] = write + 1u + words;
+	flush_dcache64((addr64_t)(uintptr_t)&h[11], 4u, 0);
 	__asm__ volatile("dsb oshst" ::: "memory");
 	kprintf("dagu-hfiraw: sent id=%u seq=%u header=0x%08x words=%u write %u->%u\n", id, seq,
 	    header, words, write, h[11]);
