@@ -1102,9 +1102,15 @@ void InitGmuIo(void)
  * entries, then enable the SMMU, then invalidate.
  */
 
-constexpr uint32_t kSmmuTlbAll = 0x618;      /* global space 0: sTLBIALL */
-constexpr uint32_t kSmmuTlbSync = 0x7f0;     /* sTLBSYNC (write to start) */
-constexpr uint32_t kSmmuTlbStatus = 0x7f4;   /* sTLBSTATUS, bit0 = busy */
+/* arm-smmu-regs.h: the global registers live at GR0+0x68 (TLBIALLNSNH) and GR0+0x74
+ * (sTLBGSTATUS, bit0 = GSACTIVE). 0x618/0x7f0/0x7f4 are CONTEXT-BANK relative (CB_S1_TLBIALL,
+ * CB_TLBSYNC, CB_TLBSTATUS); writing them into GR0 hits the reserved hole between 0x74 and
+ * 0x800 and invalidates nothing, which is what this probe used to do. */
+constexpr uint32_t kSmmuTlbAllGlobal = 0x68;   /* sTLBIALLNSNH */
+constexpr uint32_t kSmmuTlbStatusGlobal = 0x74; /* sTLBGSTATUS, bit0 = busy */
+constexpr uint32_t kSmmuCbS1TlbAll = 0x618;    /* CB + 0x618 */
+constexpr uint32_t kSmmuCbTlbSync = 0x7f0;     /* CB + 0x7f0 */
+constexpr uint32_t kSmmuCbTlbStatus = 0x7f4;   /* CB + 0x7f4 */
 
 struct GmuStream {
 	uint32_t sid;
@@ -1387,7 +1393,7 @@ bool RouteGmuStream(const GmuStream &stream, unsigned bank,
  *     (scr0 & 0x407) == 0x406
  * so the board's original 0x00260406 was already enabled - the previous version wrote
  * 0x...05 and switched the SMMU off.  Read first; only write when the mask disagrees. */
-bool EnsureSmmuEnabled(uint32_t id0)
+bool EnsureSmmuEnabled(uint32_t id0, unsigned bank, uint64_t cbBase, uint32_t cbStride)
 {
 	const uint32_t scr0 = Read32(kWinSmmu, kSmmuScr0);
 	/* EXIDS is decided by ID0.EXIDS (bit8) - the same bit the kit's exids() uses.  scr0
@@ -1417,20 +1423,39 @@ bool EnsureSmmuEnabled(uint32_t id0)
 		    want_exids ? 1u : 0u);
 	}
 
-	Write32(kWinSmmu, kSmmuTlbAll, 0u);
-	Write32(kWinSmmu, kSmmuTlbSync, 0xffffffffu);
+	/* Global non-secure invalidation, with the status poll the specification asks for. */
+	Write32(kWinSmmu, kSmmuTlbAllGlobal, 0u);
 	Barrier();
 	uint32_t status = 0xffffffffu;
 	unsigned polls = 0;
 	for (; polls < 100u; ++polls) {
-		status = Read32(kWinSmmu, kSmmuTlbStatus);
+		status = Read32(kWinSmmu, kSmmuTlbStatusGlobal);
 		if ((status & 1u) == 0u) {
 			break;
 		}
 		IODelay(10);
 	}
-	kprintf("dagu-gmu: smmu tlb sync status=0x%08x polls=%u %s\n", status, polls,
+	kprintf("dagu-gmu: smmu tlb global status=0x%08x polls=%u %s\n", status, polls,
 	    (status & 1u) ? "TIMEOUT" : "done");
+	/* And the per-context S1 invalidation, at the context-bank offsets. */
+	if (bank < 64u) {
+		const uint32_t cb = (uint32_t)cbBase + bank * cbStride;
+		Write32(kWinSmmu, cb + kSmmuCbS1TlbAll, 0u);
+		Barrier();
+		Write32(kWinSmmu, cb + kSmmuCbTlbSync, 0u);
+		Barrier();
+		uint32_t cbStatus = 0xffffffffu;
+		unsigned cbPolls = 0;
+		for (; cbPolls < 100u; ++cbPolls) {
+			cbStatus = Read32(kWinSmmu, cb + kSmmuCbTlbStatus);
+			if ((cbStatus & 1u) == 0u) {
+				break;
+			}
+			IODelay(10);
+		}
+		kprintf("dagu-gmu: smmu tlb cb%u status=0x%08x polls=%u %s\n", bank, cbStatus,
+		    cbPolls, (cbStatus & 1u) ? "TIMEOUT" : "done");
+	}
 	kprintf("dagu-gmu: smmu gfsr=0x%08x after enable\n", Read32(kWinSmmu, kSmmuGfsr));
 	return (after & 0x407u) == 0x406u;
 }
@@ -1736,7 +1761,7 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		}
 	}
 
-	if (!EnsureSmmuEnabled(id0)) {
+	if (!EnsureSmmuEnabled(id0, bank, g.context_base, g.stride)) {
 		kprintf("dagu-gmu: the SMMU is not in the enabled state; not releasing the CM3\n");
 		return;
 	}
