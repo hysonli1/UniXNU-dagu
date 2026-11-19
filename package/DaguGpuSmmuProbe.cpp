@@ -97,6 +97,7 @@ extern "C" void IODelay(unsigned microseconds);
  * with the external definition. */
 void GmuHfiStartup(A650GmuDevice *device);
 void GmuHfiRawTest(A650GmuDevice *device, volatile uint32_t *shared, uint32_t iova);
+bool GmuOobGpuSet(void);
 
 namespace {
 
@@ -2654,6 +2655,29 @@ int HfiWaitOnce(void *cookie)
 
 /* Minimal startup: FW_VER, the performance table, then CORE_START.  The bandwidth table and the
  * ECP/IFPC steps are deliberately left out: this run answers whether the firmware needs them. */
+
+/* adreno.c:2147: adreno_start asks the GMU to power GX with gmu_core_dev_oob_set(oob_gpu)
+ * *before* it sends H2F_MSG_START.  a6xx_gmu_oob_set(oob_gpu) is HOST2GMU_INTR_SET = BIT(30),
+ * poll GMU2HOST_INTR_INFO for BIT(31), then clear it through GMU2HOST_INTR_CLR. */
+bool GmuOobGpuSet(void)
+{
+	Write32(kWinGmuWin, 0x5194u * 4u, 1u << 30);
+	Barrier();
+	for (unsigned poll = 0; poll < 2000u; ++poll) {
+		const uint32_t info = Read32(kWinGmuWin, kGmuGmu2HostIntrInfo);
+		if ((info & (1u << 31)) != 0u) {
+			kprintf("dagu-hfi: oob_gpu acked after %u polls (gmu2host=0x%08x)\\n", poll, info);
+			Write32(kWinGmuWin, 0x5191u * 4u, 1u << 31);   /* GMU2HOST_INTR_CLR */
+			Barrier();
+			return true;
+		}
+		IODelay(100);
+	}
+	kprintf("dagu-hfi: oob_gpu TIMEOUT (gmu2host=0x%08x)\\n",
+	    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo));
+	return false;
+}
+
 void GmuHfiStartup(A650GmuDevice *device)
 {
 	uint32_t perf[58] = {};
@@ -2676,17 +2700,27 @@ void GmuHfiStartup(A650GmuDevice *device)
 	/* kgsl_hfi.h: H2F_MSG_START is 10 and its command struct is the header alone, so the
 	 * payload is empty; kgsl sends it right after the CM3 reports ready, before the tables. */
 	/* kgsl_hfi.h: H2F_MSG_GX_BW_PERF_VOTE is 30 and its payload is {ack_type, freq, bw};
-	 * the firmware powers GX when it accepts the vote.  freq 1 is the 305 MHz level in the
-	 * performance table we just sent, bw 1 the only bandwidth level (off is 0). */
+	 * freq 1 is the 305 MHz level in the performance table we just sent, bw 1 the only
+	 * bandwidth level.  The OOB GPU request sits between core_start and START because that is
+	 * the order adreno_start uses: power GX first, then tell the firmware to start.  0xffff is
+	 * the marker for that register handshake. */
 	const uint32_t gxVote[3] = { 1u, 1u, 1u };
-	const HfiStep steps[5] = {
-		{ 10u, "start", nullptr, 0u },
+	const HfiStep steps[6] = {
 		{ 1u, "fw_ver", fwVersion, 1u },
 		{ 4u, "performance", perf, 58u },
 		{ 14u, "core_start", coreStart, 1u },
+		{ 0xffffu, "oob_gpu_set", nullptr, 0u },
+		{ 10u, "start", nullptr, 0u },
 		{ 30u, "gx_bw_perf_vote", gxVote, 3u },
 	};
-	for (unsigned i = 0; i < 5u; ++i) {
+	for (unsigned i = 0; i < 6u; ++i) {
+		if (steps[i].id == 0xffffu) {
+			if (!GmuOobGpuSet()) {
+				kprintf("dagu-hfi: stopping at oob_gpu_set\n");
+				break;
+			}
+			continue;
+		}
 		uint32_t ack[16] = {};
 		size_t ackWords = 0;
 		uint32_t firmwareError = 0;
