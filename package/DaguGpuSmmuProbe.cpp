@@ -1947,6 +1947,30 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		    Read32(kWinGpucc, kCcCxGmuClk) & 1u);
 	}
 
+	{
+		/* Every range gets its leaf checked, not just the icache one: if the HFI buffer's
+		 * translation points elsewhere the firmware polls a queue nothing writes to. */
+		const uint64_t ttbr0 = Read64(kWinSmmu, 0x8000u + 0x1000u + kCbTtbr0);
+		const unsigned inputBits = (unsigned)WidthBits((id2 >> 4) & 15u);
+		struct LeafCheck { const char *name; uint64_t iova; uint64_t want; } checks[4] = {
+			{ "icache", (uint64_t)kGmuIcacheIovaStart, icache.physical },
+			{ "log", (uint64_t)kGmuLogIova, log.physical },
+			{ "hfi", (uint64_t)kGmuHfiIova, hfi.physical },
+			{ "dummy", (uint64_t)kGmuDummyIova, dummy.physical },
+		};
+		kprintf("dagu-smmu: leaf audit ttbr0=0x%016llx input_bits=%u\n",
+		    (unsigned long long)ttbr0, inputBits);
+		for (unsigned i = 0; i < 4u; ++i) {
+			const LeafWalk w = WalkOwnLeaf(pool.physical,
+			    reinterpret_cast<const uint8_t *>(pool.cpu), pool.bytes, ttbr0,
+			    checks[i].iova, inputBits);
+			kprintf("dagu-smmu:   %-6s iova=0x%llx found=%u pa=0x%llx want=0x%llx %s\n",
+			    checks[i].name, (unsigned long long)checks[i].iova, w.found ? 1u : 0u,
+			    (unsigned long long)w.physical, (unsigned long long)checks[i].want,
+			    (w.found && w.physical == checks[i].want) ? "ok" : "MISMATCH");
+		}
+	}
+
 	PrintGmuState("before");
 	kprintf("dagu-gmu: cold start: RSC -> firmware -> boot regs -> reset release -> HFI "
 	        "(A650GmuLoadAndStartHfi)\n");
@@ -2681,19 +2705,9 @@ void GmuHfiStartup(A650GmuDevice *device)
 			/* Ring the doorbell once more by hand and read the raw state immediately.  The
 			 * earlier read happened after the 600 ms poll, which cannot tell "the GMU consumed
 			 * the door" from "the write never landed". */
-			/* a6xx_reg.h: HOST2GMU_INTR_EN_0..3 sit at 0x1F997..0x1F99A.  If they are clear the
-			 * HFI door bit is dropped the moment it is set, which is exactly what a raw read of
-			 * 0 immediately after the write looks like.  Print them, enable all four, retry. */
-			kprintf("dagu-hfi:   intr_en before=%08x %08x %08x %08x\n",
-			    Read32(kWinGmuWin, 0x5197u * 4u), Read32(kWinGmuWin, 0x5198u * 4u),
-			    Read32(kWinGmuWin, 0x5199u * 4u), Read32(kWinGmuWin, 0x519au * 4u));
-			for (unsigned e = 0; e < 4u; ++e) {
-				Write32(kWinGmuWin, (0x5197u + e) * 4u, 0xffffffffu);
-			}
-			Barrier();
-			kprintf("dagu-hfi:   intr_en after =%08x %08x %08x %08x\n",
-			    Read32(kWinGmuWin, 0x5197u * 4u), Read32(kWinGmuWin, 0x5198u * 4u),
-			    Read32(kWinGmuWin, 0x5199u * 4u), Read32(kWinGmuWin, 0x519au * 4u));
+			/* The interrupt enables were already configured by the firmware
+			 * (00000001 0000fffe fff00000 00020000, bit0 = HFI) and clobbering them drove
+			 * FW_INIT_RESULT to 0x900, so gating is not the problem.  Just ring once more. */
 			Write32(kWinGmuWin, 0x5194u * 4u, 1u);
 			Barrier();
 			kprintf("dagu-hfi:   doorbell by hand, raw immediately=0x%08x\n",
