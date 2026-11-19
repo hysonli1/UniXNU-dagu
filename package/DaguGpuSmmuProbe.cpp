@@ -2334,9 +2334,18 @@ uint32_t AopDb32(const volatile uint8_t *p)
 
 bool AopDbNameMatches(const volatile uint8_t *id, const char *name)
 {
-	for (unsigned i = 0; i < 8u; ++i) {
-		const unsigned want = (name[i] != 0) ? (unsigned)(uint8_t)name[i] : 0u;
-		if ((unsigned)id[i] != want) {
+	/* Stop at the name's own terminator before looking at the id padding.  The previous version
+	 * read name[7] on six character names, which is past the end of the literal, took whatever
+	 * byte sits there as the expected padding and therefore only matched the seven character
+	 * "gfx.lvl".  cmd_db_read_addr builds the query with strncpy, so the padding really is zero. */
+	unsigned i = 0;
+	for (; i < 8u && name[i] != 0; ++i) {
+		if ((unsigned)id[i] != (unsigned)(uint8_t)name[i]) {
+			return false;
+		}
+	}
+	for (; i < 8u; ++i) {
+		if (id[i] != 0u) {
 			return false;
 		}
 	}
