@@ -3356,6 +3356,13 @@ extern "C" void dagu_gmu_probe_run(void)
 	for (unsigned i = 0; i < 3; ++i) {
 		mapped = MapWindow(wanted[i]) && mapped;
 	}
+	/* The GPU register block is optional: it is only touched once the GX predicate says the
+	 * core is powered, and a refused mapping must not take the GMU bring-up down with it. */
+	{
+		const bool gpuMapped = MapWindow(kWinGpu);
+		kprintf("dagu-gmu: gpu window map=%u (base=0x%llx bytes=0x%x)\n", gpuMapped ? 1u : 0u,
+		    (unsigned long long)kGpuBase, kGpuBytes);
+	}
 	if (!mapped) {
 		kprintf("dagu-gmu: window map refused\n");
 		for (unsigned i = 0; i < kWinCount; ++i) {
