@@ -2269,7 +2269,11 @@ void AopDbProbe(void)
 		}
 		kprintf("dagu-aopdb: rsc[%u] slv=%u hdr_off=0x%x data_off=0x%x cnt=%u ver=%u\n", rsc, slv,
 		    hdrOff, dataOff, cnt, ver);
-		const unsigned entries = base + hdrOff;   /* header_offset is relative to the rsc_hdr */
+		/* cmd-db.c: rsc_to_entry_header() returns cmd_db_header->data + header_offset, and
+		 * data[] begins after version(4) + magic(4) + rsc_hdr[8]*16 + checksum(4) +
+		 * reserved(4) = 0x90.  Relative to the rsc_hdr (as the first attempt assumed) it
+		 * lands in the header bytes and every field decodes as noise. */
+		const unsigned entries = 0x90u + hdrOff;
 		const unsigned limit = cnt > 64u ? 64u : cnt;
 		for (unsigned i = 0; i < limit; ++i) {
 			const unsigned e = entries + i * 24u;   /* entry_header is 8+8+4+2+2 = 24 bytes */
