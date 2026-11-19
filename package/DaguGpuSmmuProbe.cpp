@@ -111,6 +111,8 @@ void *g_daguRingCpu = nullptr;
 uint64_t g_daguRingIova = 0;
 uint64_t g_daguScratchIova = 0;
 uint64_t g_daguSqeIova = 0;
+unsigned g_daguGpuBank = 0xffu;
+uint64_t g_daguGpuCtxReady = 0;
 bool GmuSptpracEnable(void);
 
 namespace {
@@ -1871,6 +1873,44 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		return;
 	}
 
+	/* Second context, for the GPU stream only: ring, scratch and the SQE microcode.  Its ttbr0
+	 * is read back from the bank - ArmSmmu4KContextConfig has no such field. */
+	{
+		Allocation gpuPool = {};
+		Allocate(&gpuPool, kGmuTablePoolBytes);
+		ArmSmmu4KRange gpuRanges[3] = {};
+		gpuRanges[0].iova = kRingIova;
+		gpuRanges[0].physical = ring.physical;
+		gpuRanges[0].bytes = ring.bytes;
+		gpuRanges[1].iova = kScratchIova;
+		gpuRanges[1].physical = scratch.physical;
+		gpuRanges[1].bytes = scratch.bytes;
+		gpuRanges[2].iova = kSqeIova;
+		gpuRanges[2].physical = sqe.physical;
+		gpuRanges[2].bytes = sqe.bytes;
+		for (unsigned i = 0; i < 3u; ++i) {
+			gpuRanges[i].permissions = ArmSmmu4KRead | ArmSmmu4KWrite | ArmSmmu4KPrivileged;
+			gpuRanges[i].writeback = 0;
+			gpuRanges[i].shareability = 3;
+		}
+		if (!gpuPool.present) {
+			kprintf("dagu-cp: gpu pool allocation failed\n");
+		} else {
+			const unsigned gpuBank = ChooseBank(g, 2u, 0xffu);
+			ArmSmmu4KContextConfig gpuCtx = {};
+			if (gpuBank != 0xffu &&
+			    GmuInstallContext(g, id0, id2, gpuBank, gpuPool, gpuRanges, 3, 4200, &gpuCtx)) {
+				g_daguGpuBank = gpuBank;
+				g_daguGpuCtxReady = 1;
+				kprintf("dagu-cp: gpu context bank %u ready ttbr0=0x%016llx\n", gpuBank,
+				    (unsigned long long)Read64(kWinSmmu,
+				        0x8000u + 0x1000u * gpuBank + kCbTtbr0));
+			} else {
+				kprintf("dagu-cp: gpu context build failed (bank=%u)\n", gpuBank);
+			}
+		}
+	}
+
 	g_flush[0] = { icache.cpu, icache.bytes };
 	g_flush[1] = { log.cpu, log.bytes };
 	g_flush[2] = { hfi.cpu, hfi.bytes };
@@ -3086,43 +3126,50 @@ void GmuHfiStartup(A650GmuDevice *device)
 			 * CB1 (valid=0); CB1 is the context we just built.  Enabling it before SQE_HALT was the
 			 * missing half of the last attempt: with the stream off the CP's first fetch stalls the
 			 * bus and the next register read hangs the machine. */
-			{
-				const uint32_t smr = Read32(kWinSmmu, kSmmuSmr(0));
-				const uint32_t s2cr = Read32(kWinSmmu, kSmmuS2cr(0));
-				kprintf("dagu-cp: stream[0] before smr=0x%08x s2cr=0x%08x\n", smr, s2cr);
-				const uint32_t wantSmr = (0x84u << 24) | (0x00u << 16);
-				const uint32_t wantS2cr = (1u << 31) | kS2crTypeTranslate | 1u;
-				Write32(kWinSmmu, kSmmuSmr(0), wantSmr);
+			/* Attach the GPU stream to its own context bank.  SMR[0] already describes SID 4 with
+			 * VALID set; what the bootloader left invalid is the S2CR.  CB1 cannot take it (the GMU
+			 * stream owns that bank and the write did not stick), so the GPU context lives on its
+			 * own bank and the CP only starts once the S2CR readback matches. */
+			bool streamOk = false;
+			if (g_daguGpuCtxReady == 0ull) {
+				kprintf("dagu-cp: no gpu context bank; not starting the CP\n");
+			} else {
+				const uint32_t wantS2cr = (1u << 31) | kS2crTypeTranslate | g_daguGpuBank;
 				Write32(kWinSmmu, kSmmuS2cr(0), wantS2cr);
 				Barrier();
-				kprintf("dagu-cp: stream[0] after  smr=0x%08x s2cr=0x%08x (want 0x%08x/0x%08x)\n",
-				    Read32(kWinSmmu, kSmmuSmr(0)), Read32(kWinSmmu, kSmmuS2cr(0)), wantSmr,
-				    wantS2cr);
+				const uint32_t got = Read32(kWinSmmu, kSmmuS2cr(0));
+				streamOk = (got == wantS2cr);
+				kprintf("dagu-cp: stream[0] s2cr=0x%08x want=0x%08x bank=%u %s\n", got, wantS2cr,
+				    g_daguGpuBank, streamOk ? "ok" : "REJECTED");
 			}
-			Write32(kWinGpu, 0x808u * 4u, 1u);          /* CP_SQE_CNTL: clear SQE_HALT */
-			Barrier();
-			{
-				uint32_t *const rb = reinterpret_cast<uint32_t *>(g_daguRingCpu);
-				static const uint32_t kMeInit[9] = {
-					0x70480008u,          /* type7, opcode CP_ME_INIT (0x48), 8 dwords */
-					0x0000002fu, 0x00000003u, 0x20000000u, 0u, 0u, 0u, 0u, 0u,
-				};
-				for (unsigned i = 0; i < 9u; ++i) {
-					rb[i] = kMeInit[i];
-				}
-				flush_dcache64((addr64_t)(uintptr_t)g_daguRingCpu, 64u, 0);
-				Write32(kWinGpu, 0x807u * 4u, 9u);      /* CP_RB_WPTR */
+			if (!streamOk) {
+				kprintf("dagu-cp: CP start skipped; the stream did not take\n");
+			} else {
+				Write32(kWinGpu, 0x808u * 4u, 1u);      /* CP_SQE_CNTL: clear SQE_HALT */
 				Barrier();
-				unsigned rptr = 0;
-				for (unsigned poll = 0; poll < 100u; ++poll) {
-					rptr = Read32(kWinGpu, 0x806u * 4u);
-					if (rptr >= 9u) {
-						break;
+				{
+					uint32_t *const rb = reinterpret_cast<uint32_t *>(g_daguRingCpu);
+					static const uint32_t kMeInit[9] = {
+						0x70480008u,        /* type7, opcode CP_ME_INIT (0x48), 8 dwords */
+						0x0000002fu, 0x00000003u, 0x20000000u, 0u, 0u, 0u, 0u, 0u,
+					};
+					for (unsigned i = 0; i < 9u; ++i) {
+						rb[i] = kMeInit[i];
 					}
-					IODelay(100);
+					flush_dcache64((addr64_t)(uintptr_t)g_daguRingCpu, 64u, 0);
+					Write32(kWinGpu, 0x807u * 4u, 9u);  /* CP_RB_WPTR */
+					Barrier();
+					unsigned rptr = 0;
+					for (unsigned poll = 0; poll < 100u; ++poll) {
+						rptr = Read32(kWinGpu, 0x806u * 4u);
+						if (rptr >= 9u) {
+							break;
+						}
+						IODelay(100);
+					}
+					kprintf("dagu-cp: cp_me_init rptr=%u rbbm=0x%08x after %s\n", rptr,
+					    Read32(kWinGpu, 0x210u * 4u), rptr >= 9u ? "done" : "timeout");
 				}
-				kprintf("dagu-cp: cp_me_init rptr=%u rbbm=0x%08x after %s\n", rptr,
-				    Read32(kWinGpu, 0x210u * 4u), rptr >= 9u ? "done" : "timeout");
 			}
 		}
 	}
