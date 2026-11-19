@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* HFI wire facts from the source pinned by the umbrella. No Linux runtime. */
 #include "AdrenoHfi.h"
+/* XNU symbol: write dirty lines back so the GMU sees what the CPU wrote.  A dsb is only
+ * a barrier; without this the firmware read a table that was still in our cache. */
+extern void flush_dcache64(uint64_t addr, unsigned count, int phys);
 #if !defined(__aarch64__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error Modern GMU HFI transport requires little-endian AArch64
 #endif
@@ -44,6 +47,7 @@ AdrenoHfiStatus AdrenoHfiInitializeStopped(AdrenoHfi *h,volatile uint32_t *share
         v[0]=(q==3)?0:1;v[1]=(uint32_t)iova+0xe0+q*4096;v[2]=q|(priority[q]<<8);v[3]=WORDS;
         v[4]=0;v[5]=0;v[6]=1;v[7]=1;v[8]=1;v[9]=0;v[10]=0;v[11]=0;
     }
+    flush_dcache64((uint64_t)(uintptr_t)shared, (unsigned)bytes, 0);
     publish();
     *h=(AdrenoHfi){shared,(uint32_t)iova,0,0,0,cookie,notify,0,0,0,0};
     return AdrenoHfiSuccess;
@@ -64,6 +68,7 @@ AdrenoHfiStatus AdrenoHfiSend(AdrenoHfi *h,unsigned id,const uint32_t *payload,
     for(unsigned i=0;i<words;++i)data[(write+1+i)&(WORDS-1)]=payload[i];
     for(unsigned i=count;i<padded;++i)data[(write+i)&(WORDS-1)]=UINT32_C(0xfafafafa);
     publish();v[11]=(write+padded)&(WORDS-1);publish();
+    flush_dcache64((uint64_t)(uintptr_t)&data[write],(unsigned)((1u+words)*4u),0);
     h->pending_header=header;h->sequence=sequence;*wire_header=header;
     if(h->notify(h->cookie))return poison(h,AdrenoHfiNotifyError);
     return AdrenoHfiSuccess;

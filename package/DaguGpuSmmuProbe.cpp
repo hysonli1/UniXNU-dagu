@@ -1703,7 +1703,7 @@ bool GmuInstallContext(const SmmuGeometry &g, uint32_t id0, uint32_t id2, unsign
 
 void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 {
-	Allocation icache = {}, dummy = {}, log = {}, hfi = {}, dcache = {}, pool = {};
+	Allocation icache = {}, dummy = {}, log = {}, hfi = {}, pool = {};
 	/* Sizes are dictated by A650Gmu.c::validate: icache 0xFFC000 (16 MiB - 16 KiB, the
 	 * a6xx_gmu_init value; a smaller region rejects the block at 0x157000), log and hfi
 	 * exactly 0x4000, dummy 4 KiB. */
@@ -1712,24 +1712,19 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	Allocate(&log, (vm_size_t)kGmuLogBytes);
 	Allocate(&hfi, (vm_size_t)kGmuHfiBytes);
 	Allocate(&pool, kGmuTablePoolBytes);
-	/* kgsl_gmu.c gmu_vma and the working nabu driver both map a dcache window at 0x44000,
-	 * up to 256 KiB - 16 KiB, privileged like icache/dummy/log.  Without it the firmware
-	 * takes a translation fault on its first dcache access and stops polling HFI. */
-	Allocate(&dcache, 0x40000u);
 	kprintf("dagu-gmu: alloc icache=0x%llx/%lu dummy=0x%llx log=0x%llx hfi=0x%llx "
-	        "dcache=0x%llx/%lu pool=0x%llx/%lu\n",
+	        "pool=0x%llx/%lu\n",
 	    (unsigned long long)icache.physical, (unsigned long)icache.bytes,
 	    (unsigned long long)dummy.physical, (unsigned long long)log.physical,
-	    (unsigned long long)hfi.physical, (unsigned long long)dcache.physical,
-	    (unsigned long)dcache.bytes, (unsigned long long)pool.physical,
+	    (unsigned long long)hfi.physical, (unsigned long long)pool.physical,
 	    (unsigned long)pool.bytes);
 	if (!icache.present || !dummy.present || !log.present || !hfi.present ||
-	    !dcache.present || !pool.present) {
+	    !pool.present) {
 		kprintf("dagu-gmu: contiguous allocation failed; nothing written\n");
 		return;
 	}
 
-	ArmSmmu4KRange ranges[5] = {};
+	ArmSmmu4KRange ranges[4] = {};
 	ranges[0].iova = kGmuIcacheIovaStart;
 	ranges[0].physical = icache.physical;
 	ranges[0].bytes = icache.bytes;
@@ -1742,11 +1737,7 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	ranges[3].iova = kGmuDummyIova;
 	ranges[3].physical = dummy.physical;
 	ranges[3].bytes = dummy.bytes;
-	/* dcache sits at 0x44000, right after the icache window's first page. */
-	ranges[4].iova = 0x44000ull;
-	ranges[4].physical = dcache.physical;
-	ranges[4].bytes = dcache.bytes;
-	for (unsigned i = 0; i < 5; ++i) {
+	for (unsigned i = 0; i < 4; ++i) {
 		ranges[i].permissions = ArmSmmu4KRead | ArmSmmu4KWrite;
 		ranges[i].writeback = 0;
 		ranges[i].shareability = 3;
@@ -1761,7 +1752,7 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	                                                                    * fetch on an AP=01 leaf
 	                                                                    * permission faults here */
 	if (privileged) {
-		for (unsigned i = 0; i < 5; ++i) {
+		for (unsigned i = 0; i < 4; ++i) {
 			if (i != 2u) {   /* 2 is the HFI window, unprivileged in kgsl as well */
 				ranges[i].permissions |= ArmSmmu4KPrivileged;
 			}
@@ -1787,7 +1778,7 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	}
 
 	ArmSmmu4KContextConfig ctx = {};
-	if (!GmuInstallContext(g, id0, id2, bank, pool, ranges, 5, 4200, &ctx)) {
+	if (!GmuInstallContext(g, id0, id2, bank, pool, ranges, 4, 4200, &ctx)) {
 		kprintf("dagu-gmu: the GMU context did not verify; not touching the GMU\n");
 		IOFreeContiguous(hfi.cpu, hfi.bytes);
 		IOFreeContiguous(log.cpu, log.bytes);
@@ -2638,6 +2629,10 @@ void GmuHfiStartup(A650GmuDevice *device)
 		kprintf("dagu-hfi: no performance table; not sending anything\n");
 		return;
 	}
+	/* The HFI buffer is cacheable CPU memory and a barrier does not write it back: flush it so
+	 * the GMU sees the queue table and every packet we publish. */
+	flush_dcache64((addr64_t)(uintptr_t)device->hfi.shared, 16384u, 0);
+	kprintf("dagu-hfi: flushed the 16 KiB HFI buffer before the chain\n");
 	const uint32_t fwVersion[1] = { 2u << 28 };
 	const uint32_t coreStart[1] = { 0u };
 	struct HfiStep {
@@ -2646,12 +2641,15 @@ void GmuHfiStartup(A650GmuDevice *device)
 		const uint32_t *payload;
 		size_t words;
 	};
-	const HfiStep steps[3] = {
+	/* kgsl_hfi.h: H2F_MSG_START is 10 and its command struct is the header alone, so the
+	 * payload is empty; kgsl sends it right after the CM3 reports ready, before the tables. */
+	const HfiStep steps[4] = {
+		{ 10u, "start", nullptr, 0u },
 		{ 1u, "fw_ver", fwVersion, 1u },
 		{ 4u, "performance", perf, 58u },
 		{ 14u, "core_start", coreStart, 1u },
 	};
-	for (unsigned i = 0; i < 3u; ++i) {
+	for (unsigned i = 0; i < 4u; ++i) {
 		uint32_t ack[16] = {};
 		size_t ackWords = 0;
 		uint32_t firmwareError = 0;
