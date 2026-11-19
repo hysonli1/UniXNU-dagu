@@ -769,6 +769,38 @@ LeafWalk WalkOwnLeaf(uint64_t pool_physical, const uint8_t *pool_cpu,
 	return out;
 }
 
+/* Clear the level-3 descriptor that translates @iova, leaving everything else alone: a trap for the
+ * question "is the hardware actually walking this table?".  Returns true when the entry was zeroed. */
+bool PoisonLeaf(uint64_t pool_physical, uint8_t *pool_cpu, vm_size_t pool_bytes, uint64_t ttbr0,
+    uint64_t iova, unsigned input_bits)
+{
+	const unsigned start = 4u - (input_bits - 12u + 8u) / 9u;
+	uint64_t table = DescriptorAddress(ttbr0);
+	for (unsigned level = start; level < 3u; ++level) {
+		if (table < pool_physical || table + 512u * 8u > pool_physical + pool_bytes) {
+			return false;
+		}
+		uint64_t *entries = reinterpret_cast<uint64_t *>(pool_cpu + (table - pool_physical));
+		const unsigned shift = 39u - 9u * level;
+		const unsigned width = (level == start) ? (input_bits - shift) : 9u;
+		const uint64_t index = (iova >> shift) & ((1ull << width) - 1ull);
+		if ((entries[index] & 3ull) != 3ull) {
+			return false;
+		}
+		table = DescriptorAddress(entries[index]);
+	}
+	if (table < pool_physical || table + 512u * 8u > pool_physical + pool_bytes) {
+		return false;
+	}
+	uint64_t *leaf = reinterpret_cast<uint64_t *>(pool_cpu + (table - pool_physical));
+	const unsigned index = (unsigned)((iova >> 12) & 511u);
+	kprintf("dagu-gmu: poisoning l3[%u] descriptor=0x%016llx (iova=0x%llx)\n", index,
+	    (unsigned long long)leaf[index], (unsigned long long)iova);
+	leaf[index] = 0;
+	flush_dcache64((addr64_t)(uintptr_t)&leaf[index], 8, 0);
+	return true;
+}
+
 /* Returns true when the bank is left enabled and the tables must be retained. */
 bool BuildAndInstall(const SmmuGeometry &g, uint32_t id0, uint32_t id2, unsigned bank,
     const Allocation &pool, const Allocation &buffer)
@@ -1550,6 +1582,8 @@ void PrintBreadcrumb(const char *when)
 {
 	kprintf("dagu-gmu: %s reading breadcrumb(dtcm+0x3fdc), fw_version(dtcm+0x3fe0) and itcm "
 	        "head (read-only, CM3 has been released)\n", when);
+	kprintf("dagu-gmu: %s cbfrsynra(cb%u+0x404)=0x%08x (faulting stream id, low 16 bits)\n", when,
+	    1u, Read32(kWinSmmu, 0x8000u + 0x1000u + 0x404u));   /* cb_base 0x8000, bank 1, +0x404 */
 	kprintf("dagu-gmu: %s breadcrumb=0x%08x fw_version=0x%08x "
 	        "itcm[0..3]=0x%08x 0x%08x 0x%08x 0x%08x dtcm[0..1]=0x%08x 0x%08x\n", when,
 	    Read32(kWinGmuWin, 0xafdc), Read32(kWinGmuWin, 0xafe0),
@@ -1888,6 +1922,16 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	        "(A650GmuLoadAndStartHfi)\n");
 
 	A650GmuResult result = {};
+	if (BootArg("dagu-gmu-poison", 0, 1) != 0u) {
+		if (PoisonLeaf(pool.physical, reinterpret_cast<uint8_t *>(pool.cpu), pool.bytes,
+		        Read64(kWinSmmu, 0x8000u + 0x1000u + kCbTtbr0), 0x6020ull,
+		        (unsigned)WidthBits((id2 >> 4) & 15u))) {
+			kprintf("dagu-gmu: leaf for 0x6020 is now invalid; the fault should become a "
+			        "translation fault if this table is the one in use\n");
+		} else {
+			kprintf("dagu-gmu: could not reach the leaf for 0x6020; poison skipped\n");
+		}
+	}
 	const A650GmuStatus status = A650GmuLoadAndStartHfi(&device, &config, &result);
 	PrintBreadcrumb("after cold start");
 	kprintf("dagu-gmu: cold start %s phase=%u blocks=%u reset_verified=%u "
