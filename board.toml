@@ -151,7 +151,7 @@ timeout = 30
 # dagu-gpu-probe=1 runs the read-only GPU/GMU/SMMU/GPUCC inventory once (level 1: GPUCC and
 # kgsl-smmu only; 2 adds apps_smmu/GMU/RSCC, 3 adds the GPU window). Remove it once P0 is answered:
 # an ungated window read can stall the bus, so the levels are raised one at a time.
-kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1", "msgbuf=1048576", "data-persist=2"]
+kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1", "msgbuf=1048576", "data-persist=2", "dagu-gpu-power=6", "dagu-gmu=2", "dagu-gmu-hfi=1"]
 
 # No serial console on this tablet: the entry probe paints stage bars on the
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is
