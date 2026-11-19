@@ -2674,6 +2674,13 @@ void GmuHfiStartup(A650GmuDevice *device)
 			    device->hfi.skipped, device->hfi.skipped_header, device->hfi.skipped_ret,
 			    device->hfi.skipped_code);
 			const volatile uint32_t *q = device->hfi.shared;
+			/* The queue headers: h2f at 6, f2h at 18, with read_index in word 10 and
+			 * write_index in word 11 of each (kgsl_hfi.h struct hfi_queue_header). */
+			kprintf("dagu-hfi:   q0(h2f) read=%u write=%u  q1(f2h) read=%u write=%u\n",
+			    q[16], q[17], q[28], q[29]);
+			kprintf("dagu-hfi:   host2gmu_set=0x%08x host2gmu_raw=0x%08x gmu2host=0x%08x\n",
+			    Read32(kWinGmuWin, 0x5194u * 4u), Read32(kWinGmuWin, 0x5195u * 4u),
+			    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo));
 			kprintf("dagu-hfi:   queue head:");
 			for (unsigned w = 0; w < 8u; ++w) {
 				kprintf(" %08x", q ? q[w] : 0u);
