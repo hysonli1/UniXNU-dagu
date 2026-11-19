@@ -3138,8 +3138,13 @@ void GmuHfiStartup(A650GmuDevice *device)
 				}
 			}
 			if (g_daguGpuCtxReady != 0ull) {
-				const uint32_t wantS2cr = (1u << 31) | kS2crTypeTranslate | g_daguGpuBank;
+				/* This SMMU is in EXIDS mode (ID0.EXIDS = 1): SMR bit31 is RES0 and a stream is
+				 * valid only when S2CR bit10 (EXIDVALID) is set; SID and MASK are 16 bits.  Writing
+				 * the legacy 0x80000000 form is exactly why the readback dropped the bit. */
+				const uint32_t wantSmr = RouteSmr(4u, 0u, 1u);
+				const uint32_t wantS2cr = RouteS2cr(g_daguGpuBank, 1u);
 				Write32(kWinSmmu, kSmmuS2cr(0), wantS2cr);
+				Write32(kWinSmmu, kSmmuSmr(0), wantSmr);
 				Barrier();
 				const uint32_t got = Read32(kWinSmmu, kSmmuS2cr(0));
 				streamOk = (got == wantS2cr);
