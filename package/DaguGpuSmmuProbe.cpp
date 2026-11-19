@@ -1729,18 +1729,22 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	}
 
 	ArmSmmu4KRange ranges[4] = {};
+	/* Ascending IOVA order: the builder walks the array and rejects a range that would have
+	 * to be merged with a previous one, so an out-of-order entry reads as an overlap even when
+	 * the spans are disjoint.  0x4000, then the non-cached window 0x60000000, 0x60010000,
+	 * 0x60020000. */
 	ranges[0].iova = kGmuIcacheIovaStart;
 	ranges[0].physical = icache.physical;
 	ranges[0].bytes = icache.bytes;
-	ranges[1].iova = kGmuLogIova;
-	ranges[1].physical = log.physical;
-	ranges[1].bytes = log.bytes;
-	ranges[2].iova = kGmuHfiIova;
-	ranges[2].physical = hfi.physical;
-	ranges[2].bytes = hfi.bytes;
-	ranges[3].iova = kGmuDummyIova;
-	ranges[3].physical = dummy.physical;
-	ranges[3].bytes = dummy.bytes;
+	ranges[1].iova = kGmuDummyIova;
+	ranges[1].physical = dummy.physical;
+	ranges[1].bytes = dummy.bytes;
+	ranges[2].iova = kGmuLogIova;
+	ranges[2].physical = log.physical;
+	ranges[2].bytes = log.bytes;
+	ranges[3].iova = kGmuHfiIova;
+	ranges[3].physical = hfi.physical;
+	ranges[3].bytes = hfi.bytes;
 	for (unsigned i = 0; i < 4; ++i) {
 		ranges[i].permissions = ArmSmmu4KRead | ArmSmmu4KWrite;
 		ranges[i].writeback = 0;
@@ -1757,7 +1761,7 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	                                                                    * permission faults here */
 	if (privileged) {
 		for (unsigned i = 0; i < 4; ++i) {
-			if (i != 2u) {   /* 2 is the HFI window, unprivileged in kgsl as well */
+			if (i != 3u) {   /* 3 is the HFI window now, unprivileged in kgsl as well */
 				ranges[i].permissions |= ArmSmmu4KPrivileged;
 			}
 		}
