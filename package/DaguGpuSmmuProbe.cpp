@@ -2652,6 +2652,24 @@ void GmuHfiStartup(A650GmuDevice *device)
 		}
 		kprintf("\n");
 		if (status != AdrenoHfiSuccess) {
+			/* A timeout means "no reply that matched our sequence".  The transport counts the
+			 * replies it skipped (firmware error messages, or replies to another sequence) and
+			 * keeps the first one's header/return/code, so print those instead of guessing. */
+			kprintf("dagu-hfi:   transport sequence=%u pending_header=0x%08x poisoned=%u "
+			        "skipped=%u skipped_header=0x%08x skipped_ret=0x%08x skipped_code=0x%08x\n",
+			    device->hfi.sequence, device->hfi.pending_header, device->hfi.poisoned,
+			    device->hfi.skipped, device->hfi.skipped_header, device->hfi.skipped_ret,
+			    device->hfi.skipped_code);
+			const volatile uint32_t *q = device->hfi.shared;
+			kprintf("dagu-hfi:   queue head:");
+			for (unsigned w = 0; w < 8u; ++w) {
+				kprintf(" %08x", q ? q[w] : 0u);
+			}
+			kprintf("\n");
+			kprintf("dagu-hfi:   gmu2host_info=0x%08x ao_status=0x%08x hfi_ctrl=0x%08x\n",
+			    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo),
+			    Read32(kWinGmuWin, kGmuAoHostIntrStatus),
+			    Read32(kWinGmuWin, kGmuHfiCtrlStatus));
 			kprintf("dagu-hfi: stopping at id=%u\n", steps[i].id);
 			break;
 		}
