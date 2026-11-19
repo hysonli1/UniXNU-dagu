@@ -2751,17 +2751,26 @@ void GmuHfiStartup(A650GmuDevice *device)
 	 * reach its on state and the OOB request has a chance; the real table follows later. */
 	uint32_t bwTable[159] = {};
 	bwTable[0] = 1u;
-	const HfiStep steps[8] = {
+	/* kgsl_hfi.h feature ids: CLOCKS_ON = 3, BUS_ON = 4, RAIL_ON = 5.  The GMU owns the GX
+	 * power domain (A650GmuPower.h: "gpu_gx_gdsc: owned by GMU"), and its OOB door does not
+	 * answer us, so ask it to bring clocks, bus and rails up through the HFI features. */
+	const uint32_t clocksOn[3] = { 3u, 1u, 0u };
+	const uint32_t busOn[3] = { 4u, 1u, 0u };
+	const uint32_t railOn[3] = { 5u, 1u, 0u };
+	const HfiStep steps[11] = {
 		{ 1u, "fw_ver", fwVersion, 1u },
 		{ 4u, "performance", perf, 58u },
 		{ 3u, "bandwidth", bwTable, 159u },
 		{ 11u, "feature_ecp", ecpFeature, 3u },
+		{ 11u, "feature_clocks_on", clocksOn, 3u },
+		{ 11u, "feature_bus_on", busOn, 3u },
+		{ 11u, "feature_rail_on", railOn, 3u },
 		{ 14u, "core_start", coreStart, 1u },
 		{ 0xffffu, "oob_gpu_set", nullptr, 0u },
 		{ 10u, "start", nullptr, 0u },
 		{ 30u, "gx_bw_perf_vote", gxVote, 3u },
 	};
-	for (unsigned i = 0; i < 8u; ++i) {
+	for (unsigned i = 0; i < 11u; ++i) {
 		if (steps[i].id == 0xffffu) {
 			if (!GmuOobGpuSet()) {
 				kprintf("dagu-hfi: stopping at oob_gpu_set\n");
