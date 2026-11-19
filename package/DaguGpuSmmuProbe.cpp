@@ -2618,13 +2618,31 @@ bool ComputePerformance(uint32_t perf[58])
 	    !AopDbArcVote(res[2], res[1], 48u, &gmuVote, "gmu cx<-mx 48")) {
 		return false;
 	}
-	perf[0] = 2u;
-	perf[1] = 2u;
-	perf[3] = 0xffffffffu;
-	perf[5] = gpuVote;
-	perf[6] = 0xffffffffu;
-	perf[7] = 305000u;
-	perf[52] = gmuVote;
+	/* kgsl_hfi.h struct hfi_dcvstable_cmd: payload is {gpu_level_num, gmu_level_num,
+	 * gx_votes[16]{vote, acd, freq}, cx_votes[4]{vote, freq}}.  The device has eight GPU power
+	 * levels - 670 MHz down to 305 MHz plus the off level - and kgsl indexes the HFI table from
+	 * the slow end, so level 0 is off and level 7 is the top clock.  Our earlier table declared
+	 * only two levels with a single vote, which leaves the firmware unable to compute a legal
+	 * gfx.lvl vote; that is the last structural difference from the vendor. */
+	static const uint32_t kGpuFreqs[7] = { 305000u, 413000u, 490000u, 540000u,
+	                                       578000u, 610000u, 670000u };
+	perf[0] = 8u;                       /* gpu_level_num */
+	perf[1] = 2u;                       /* gmu_level_num */
+	for (unsigned i = 0; i < 8u; ++i) {
+		uint32_t *v = &perf[2u + 3u * i];
+		if (i == 0u) {
+			v[0] = 0xffffffffu;     /* off */
+			v[1] = 0xffffffffu;
+			v[2] = 0u;
+		} else {
+			v[0] = gpuVote;
+			v[1] = 0xffffffffu;
+			v[2] = kGpuFreqs[i - 1u];
+		}
+	}
+	perf[50] = 0xffffffffu;             /* cx level 0: off */
+	perf[51] = 0u;
+	perf[52] = gmuVote;                 /* cx level 1: the active vote */
 	perf[53] = 200000u;
 	kprintf("dagu-hfi: performance[] gpu=%08x gmu=%08x gfx=%u mx=%u cx=%u\n", gpuVote, gmuVote,
 	    gpuVote & 0xffu, (gpuVote >> 8) & 0xffu, gmuVote & 0xffu);
@@ -2785,7 +2803,10 @@ void GmuHfiStartup(A650GmuDevice *device)
 	 * bandwidth level.  The OOB GPU request sits between core_start and START because that is
 	 * the order adreno_start uses: power GX first, then tell the firmware to start.  0xffff is
 	 * the marker for that register handshake. */
-	const uint32_t gxVote[3] = { 1u, 1u, 1u };
+	/* kgsl_gmu.c computes the vote as num_gpupwrlevels - pwrlevel - 1, which is 7 for the top
+	 * clock on an eight level device, and it leaves bw at INVALID_DCVS_IDX unless the level is
+	 * in range and non-zero (our bandwidth table declares a single level, so it stays invalid). */
+	const uint32_t gxVote[3] = { 1u, 7u, 0xffffffffu };
 	/* kgsl_hfi.c hfi_start, HFI >= 2: version, dcvstbl, bwtbl, then the feature controls
 	 * (ECP, ACD, LM) and only then core_fw_start.  kgsl_hfi.h: H2F_MSG_FEATURE_CTRL is 11 and
 	 * its payload is {feature, enable, data}; HFI_FEATURE_ECP is 1 and kgsl enables it. */
