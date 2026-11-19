@@ -2325,7 +2325,10 @@ struct AopDbResource {
 	bool found;
 	uint32_t address;
 	unsigned length;
-	const volatile uint8_t *aux;
+	/* A copy, not a pointer into the mapped window: the lookup unmaps the window before it
+	 * returns, and the earlier version dereferenced these pointers afterwards and took a data
+	 * abort (far pointed into 0x80860000, esr 0x96000007 = translation fault level 3). */
+	uint8_t aux[32];
 };
 
 constexpr unsigned kAopNames = 9;
@@ -2454,7 +2457,9 @@ void GmuTablesProbe(void)
 				res[n].found = true;
 				res[n].address = AopDb32(b + e + 16u);
 				res[n].length = len;
-				res[n].aux = b + dataAt;
+				for (unsigned k = 0; k < len && k < 32u; ++k) {
+					res[n].aux[k] = b[dataAt + k];
+				}
 			}
 		}
 	}
@@ -2539,7 +2544,9 @@ bool AopDbLookup(AopDbResource res[kAopNames])
 				res[n].found = true;
 				res[n].address = AopDb32(b + e + 16u);
 				res[n].length = len;
-				res[n].aux = b + dataAt;
+				for (unsigned k = 0; k < len && k < 32u; ++k) {
+					res[n].aux[k] = b[dataAt + k];
+				}
 			}
 		}
 	}
