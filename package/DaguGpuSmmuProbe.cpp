@@ -3065,14 +3065,18 @@ void GmuHfiStartup(A650GmuDevice *device)
 		kprintf("dagu-cp: gx_on=%u pwr=0x%08x gpu_window=%u\n", gxOn ? 1u : 0u, pwr,
 		    mapped ? 1u : 0u);
 		if (gxOn && mapped) {
-			kprintf("dagu-cp: gbif_halt <- 0 (0x3c45)\n");
-			Write32(kWinGpu, 0x3c45u * 4u, 0u);
-			Barrier();
+			/* The vendor only clears A6XX_GBIF_HALT while GX is *off* (adreno.c:2130, and
+			 * adreno_a6xx_gmu.c:377 before the GMU leaves reset); doing it with GX up lets the GPU
+			 * drive transactions into an SMMU that is not programmed yet, which faults silently and
+			 * resets the machine.  Keep it out of this path: read the status registers only. */
+			const uint32_t pwrBefore = Read32(kWinGmuWin, 0x14340u);
+			kprintf("dagu-cp: sptprac before=0x%08x\n", pwrBefore);
 			kprintf("dagu-cp: tsb %08x %08x %08x %08x\n",
 			    Read32(kWinGpu, 0xf803u * 4u), Read32(kWinGpu, 0xf800u * 4u),
 			    Read32(kWinGpu, 0xf801u * 4u), Read32(kWinGpu, 0xf802u * 4u));
-			kprintf("dagu-cp: rbbm_status=0x%08x gpu_idle=0x%08x\n",
-			    Read32(kWinGpu, 0x210u * 4u), Read32(kWinGpu, 0x212u * 4u));
+			const uint32_t rbbm = Read32(kWinGpu, 0x210u * 4u);
+			kprintf("dagu-cp: rbbm_status=0x%08x\n", rbbm);
+			kprintf("dagu-cp: sptprac after=0x%08x\n", Read32(kWinGmuWin, 0x14340u));
 			/* P3-4: start the CP.  a6xx_rb_start programs the ring, the read pointer page and the
 			 * SQE microcode base, then clears SQE_HALT through CP_SQE_CNTL; a6xx_cp_init sends
 			 * CP_ME_INIT through the ring.  Offsets are a6xx_reg.h, the packet header is
