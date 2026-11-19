@@ -363,8 +363,9 @@ kernel 与 root 共用同一套 owner 密钥，所以 `boot.img` 与 `userdata-r
    - 缺 `--owner-trust-cache`（负载没有外部 trust cache，AMFI 拒签名）；
    - 缺 `--data-ramdisk`（Data seed）；
    - 不调 `inject-menu-ui.py`（菜单 scale 回到 5，第四张卡不画）。
-   修法：`all` 分支里的 `build_payload` + `build_bootimg` 改成直接调
-   `scripts/build-boot.sh`，或废掉这两个函数。
+   **已修**（2026-11-20）：`build_payload` / `build_bootimg` 现在都直接调 `scripts/build-boot.sh`，
+   `all`/`full` 用 `build_boot_once` 一次做完 payload + [ui] + bootimg；且两条路线末尾都会跑
+   `scripts/verify-boot-artifacts.py`，缺 `[ui]` 或缺 `kernel.macho.trustcache` 直接让构建失败。
 2. `unixnu build` 不带子命令会选 `all` 并被 argparse 拒掉，所以任何文档/脚本都必须
    显式写步骤名。
 3. `unixnu` 子命令建议始终带 `--out ../UniXNU-dagu/out`，否则会写到

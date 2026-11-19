@@ -149,6 +149,7 @@ python3 ./unixnu build payload -D ../UniXNU-dagu --out ../UniXNU-dagu/out \
 |---|---|
 | 前置条件 | 内核已构建、`--unique-chip-id` **必须**、`--out` 与既有产物目录一致（缺省会落到 `UniXNU/out`） |
 | owner trust cache | **必须**：dagu 的系统二进制是 adhoc 签名，不带外挂信任缓存时 AMFI 直接判 `unsuitable CT policy 0` 并杀掉 launchd/dyld（pid 1 退出）。bundle 的 sha256 会写进 `payload.json`（当前 `aaf8776b…`） |
+| 防漏 | `scripts/build-boot.sh` 与 `build-all.sh` 的末尾都会跑 `scripts/verify-boot-artifacts.py`：`payload.json` 的 `trust_cache_sha256` 为 `null`、FAT 里没有 `kernel.macho.trustcache`、或 `[ui] scale` 不是 4，**构建直接失败**并告诉你该跑哪条命令。不要直接 `unixnu build payload` |
 | 产物 | `<OUT>/payload/payload.img`（160 MB） |
 | 注意 | 含随机种子，两次构建不 bit-identical；**payload 不写 `[ui]`**，菜单缩放见 ⑥ |
 
