@@ -175,6 +175,8 @@ constexpr uint64_t kGmuBase = 0x03d6a000ull;
 constexpr uint32_t kGmuBytes = 0x30000;
 constexpr uint64_t kRsccBase = 0x03de0000ull;
 constexpr uint32_t kRsccBytes = 0x10000;
+constexpr uint64_t kGpuBase = 0x03d00000ull;   /* the GPU register block, RBBM lives here */
+constexpr uint32_t kGpuBytes = 0x30000;
 constexpr uint64_t kPdcBase = 0x0b290000ull;   /* A650Gmu.h: PDC 0xb290000 (pdc_cfg) */
 constexpr uint32_t kPdcBytes = 0x10000;
 /* The AOP command database lives in a no-map reservation; stock.dts:
@@ -184,7 +186,7 @@ constexpr uint32_t kPdcBytes = 0x10000;
 constexpr uint64_t kAopDbBase = 0x80860000ull;
 constexpr uint32_t kAopDbBytes = 0x20000;
 
-enum WindowId { kWinGpucc, kWinSmmu, kWinGmuWin, kWinRsccWin, kWinPdcWin, kWinAopDb,
+enum WindowId { kWinGpucc, kWinSmmu, kWinGmuWin, kWinRsccWin, kWinPdcWin, kWinGpu, kWinAopDb,
     kWinCount };
 
 struct WindowDesc {
@@ -199,6 +201,7 @@ const WindowDesc kWindows[kWinCount] = {
 	{ "gmu", kGmuBase, kGmuBytes },
 	{ "rscc", kRsccBase, kRsccBytes },
 	{ "pdc", kPdcBase, kPdcBytes },
+	{ "gpu", kGpuBase, kGpuBytes },
 	{ "aopdb", kAopDbBase, kAopDbBytes },
 };
 
@@ -2893,6 +2896,19 @@ void GmuHfiStartup(A650GmuDevice *device)
 	{
 		const uint32_t gx = Read32(kWinGpucc, 0x100cu);
 		const uint32_t sptprac = Read32(kWinGmuWin, 0x14340u);
+		/* A6XX_SPTPRAC_PWR_CLK_STATUS: BIT(6) is GX_GDSC_POWER_OFF and BIT(7) is GX_CLK_OFF,
+		 * and kgsl decides GX is on when neither is set.  Our gx_gdscr read is not the authority
+		 * here because the GMU owns that GDSC.  RBBM sits in the GX-gated space, so a sane
+		 * RBBM_STATUS is the real proof that the core is alive. */
+		{
+			const uint32_t pwr = Read32(kWinGmuWin, 0x14340u);
+			const uint32_t rbbm = Read32(kWinGpu, 0x210u * 4u);
+			const uint32_t idle = Read32(kWinGpu, 0x212u * 4u);
+			kprintf("dagu-hfi: gx_state gdsc_off=%u clk_off=%u -> gx_is_on=%u; "
+			        "rbbm_status=0x%08x gpu_idle=0x%08x\n",
+			    (pwr >> 6) & 1u, (pwr >> 7) & 1u,
+			    (((pwr >> 6) | (pwr >> 7)) & 1u) == 0u ? 1u : 0u, rbbm, idle);
+		}
 		kprintf("dagu-hfi: gx_gdscr=0x%08x (pwr_on=%u) sptprac_pwr_clk=0x%08x gmu2host=0x%08x "
 		        "ao=0x%08x\n", gx, (gx >> 31) & 1u, sptprac,
 		    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo), Read32(kWinGmuWin, kGmuAoHostIntrStatus));
