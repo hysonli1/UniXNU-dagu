@@ -92,6 +92,11 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
  * 10 ms poll cap both go through it. */
 extern "C" void IODelay(unsigned microseconds);
 
+/* Defined below with the command-db helpers; the cold-start path calls it.  Declared at file
+ * scope on purpose: inside the anonymous namespace it would get internal linkage and clash
+ * with the external definition. */
+void GmuHfiStartup(A650GmuDevice *device);
+
 namespace {
 
 /* ------------------------------------------------------------------------- */
@@ -1987,6 +1992,12 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	    result.firmware_ready_observed, result.hfi_ready_observed, result.ao_fault_status,
 	    result.cm3_fault_status, result.read_attempts, result.write_attempts,
 	    result.poll_reads, result.resources_must_retain);
+	if (BootArg("dagu-gmu-hfi", 0, 1) != 0u) {
+		kprintf("dagu-hfi: GMU is %s; sending the minimal HFI startup\n",
+		    result.firmware_ready_observed && result.hfi_ready_observed ? "ready" :
+		    "not ready");
+		GmuHfiStartup(&device);
+	}
 	{
 		/* "too slow" vs "never ran": sample the result register again after 10 ms and
 		 * 100 ms, so a CM3 that needs longer than the poll budget still shows up. */
@@ -2484,6 +2495,163 @@ void GmuTablesProbe(void)
 	kprintf("dagu-tables: bandwidth[] needs SH0/MC0/ACV (DDR) and SH2/SN3 (CNOC); missing "
 	        "resources are listed above\n");
 	UnmapWindow(kWinAopDb);
+}
+
+
+/* Same lookups as GmuTablesProbe, factored so the HFI path can reuse them. */
+bool AopDbLookup(AopDbResource res[kAopNames])
+{
+	if (!MapWindow(kWinAopDb)) {
+		kprintf("dagu-hfi: command-db map refused\n");
+		return false;
+	}
+	const volatile uint8_t *b = g_win[kWinAopDb].addr;
+	if (!(b[4] == 0xdbu && b[5] == 0x30u && b[6] == 0x03u && b[7] == 0x0cu)) {
+		kprintf("dagu-hfi: command-db magic mismatch\n");
+		UnmapWindow(kWinAopDb);
+		return false;
+	}
+	for (unsigned rsc = 0; rsc < 8u; ++rsc) {
+		const uint32_t base = 0x08u + rsc * 16u;
+		const unsigned slv = AopDb16(b + base);
+		const unsigned hdrOff = AopDb16(b + base + 2u);
+		const unsigned dataOff = AopDb16(b + base + 4u);
+		const unsigned cnt = AopDb16(b + base + 6u);
+		if (slv == 0u) {
+			break;
+		}
+		const unsigned entries = 0x90u + hdrOff;
+		for (unsigned i = 0; i < cnt && i < 256u; ++i) {
+			const unsigned e = entries + i * 24u;
+			if (e + 24u > kAopDbBytes) {
+				break;
+			}
+			for (unsigned n = 0; n < kAopNames; ++n) {
+				if (!AopDbNameMatches(b + e, kAopName[n])) {
+					continue;
+				}
+				const unsigned len = AopDb16(b + e + 20u);
+				const unsigned entOff = AopDb16(b + e + 22u);
+				const unsigned dataAt = 0x90u + dataOff + entOff;
+				if (dataAt + len > kAopDbBytes) {
+					continue;
+				}
+				res[n].found = true;
+				res[n].address = AopDb32(b + e + 16u);
+				res[n].length = len;
+				res[n].aux = b + dataAt;
+			}
+		}
+	}
+	UnmapWindow(kWinAopDb);
+	return true;
+}
+
+/* The performance table kgsl_hfi.c sends before core_start.  The two ARC votes are computed
+ * exactly as setup_volt_dependency_tbl does; the fixed slots and their order come from
+ * hfi_dcvstable_cmd, with this board's lowest GPU OPP (305 MHz) and the 200 MHz GMU clock. */
+bool ComputePerformance(uint32_t perf[58])
+{
+	AopDbResource res[kAopNames] = {};
+	if (!AopDbLookup(res)) {
+		return false;
+	}
+	for (unsigned n = 0; n < kAopNames; ++n) {
+		if (!res[n].found) {
+			kprintf("dagu-hfi: resource %s missing, no performance table\n", kAopName[n]);
+			return false;
+		}
+	}
+	uint32_t gpuVote = 0;
+	uint32_t gmuVote = 0;
+	if (!AopDbArcVote(res[0], res[1], 64u, &gpuVote, "gpu gfx<-mx 64") ||
+	    !AopDbArcVote(res[2], res[1], 48u, &gmuVote, "gmu cx<-mx 48")) {
+		return false;
+	}
+	perf[0] = 2u;
+	perf[1] = 2u;
+	perf[3] = 0xffffffffu;
+	perf[5] = gpuVote;
+	perf[6] = 0xffffffffu;
+	perf[7] = 305000u;
+	perf[52] = gmuVote;
+	perf[53] = 200000u;
+	kprintf("dagu-hfi: performance[] gpu=%08x gmu=%08x gfx=%u mx=%u cx=%u\n", gpuVote, gmuVote,
+	    gpuVote & 0xffu, (gpuVote >> 8) & 0xffu, gmuVote & 0xffu);
+	return true;
+}
+
+const char *HfiStatusName(AdrenoHfiStatus status)
+{
+	switch (status) {
+	case AdrenoHfiSuccess: return "success";
+	case AdrenoHfiInvalid: return "invalid";
+	case AdrenoHfiBusy: return "busy";
+	case AdrenoHfiNoSpace: return "no-space";
+	case AdrenoHfiEmpty: return "empty";
+	case AdrenoHfiCorrupt: return "corrupt";
+	case AdrenoHfiUnexpected: return "unexpected";
+	case AdrenoHfiFirmwareError: return "firmware-error";
+	case AdrenoHfiNotifyError: return "notify-error";
+	case AdrenoHfiWaitError: return "wait-error";
+	case AdrenoHfiTimeout: return "timeout";
+	case AdrenoHfiPoisoned: return "poisoned";
+	default: return "?";
+	}
+}
+
+int HfiWaitOnce(void *cookie)
+{
+	(void)cookie;
+	IODelay(200);
+	return 0;
+}
+
+/* Minimal startup: FW_VER, the performance table, then CORE_START.  The bandwidth table and the
+ * ECP/IFPC steps are deliberately left out: this run answers whether the firmware needs them. */
+void GmuHfiStartup(A650GmuDevice *device)
+{
+	uint32_t perf[58] = {};
+	if (!ComputePerformance(perf)) {
+		kprintf("dagu-hfi: no performance table; not sending anything\n");
+		return;
+	}
+	const uint32_t fwVersion[1] = { 2u << 28 };
+	const uint32_t coreStart[1] = { 0u };
+	struct HfiStep {
+		unsigned id;
+		const char *name;
+		const uint32_t *payload;
+		size_t words;
+	};
+	const HfiStep steps[3] = {
+		{ 1u, "fw_ver", fwVersion, 1u },
+		{ 4u, "performance", perf, 58u },
+		{ 14u, "core_start", coreStart, 1u },
+	};
+	for (unsigned i = 0; i < 3u; ++i) {
+		uint32_t ack[16] = {};
+		size_t ackWords = 0;
+		uint32_t firmwareError = 0;
+		kprintf("dagu-hfi: sending id=%u (%s) words=%u\n", steps[i].id, steps[i].name,
+		    (unsigned)steps[i].words);
+		const AdrenoHfiStatus status = AdrenoHfiExchange(&device->hfi, steps[i].id,
+		    steps[i].payload, steps[i].words, 3000u, HfiWaitOnce, ack, 16u, &ackWords,
+		    &firmwareError);
+		kprintf("dagu-hfi:   id=%u (%s) -> %s ack_words=%u firmware_error=0x%08x", steps[i].id,
+		    steps[i].name, HfiStatusName(status), (unsigned)ackWords, firmwareError);
+		for (unsigned w = 0; w < ackWords && w < 4u; ++w) {
+			kprintf(" ack[%u]=0x%08x", w, ack[w]);
+		}
+		kprintf("\n");
+		if (status != AdrenoHfiSuccess) {
+			kprintf("dagu-hfi: stopping at id=%u\n", steps[i].id);
+			break;
+		}
+	}
+	kprintf("dagu-hfi: done; fw_init_result=0x%08x hfi_status=0x%08x ao=0x%08x\n",
+	    Read32(kWinGmuWin, kGmuCm3FwInitResult), Read32(kWinGmuWin, kGmuHfiCtrlStatus),
+	    Read32(kWinGmuWin, kGmuAoHostIntrStatus));
 }
 
 extern "C" void dagu_gpu_smmu_probe_run(void)
