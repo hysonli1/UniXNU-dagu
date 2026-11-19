@@ -1729,6 +1729,18 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	}
 	/* The CM3 fetches from icache; XN must be clear there. */
 	ranges[0].permissions |= ArmSmmu4KExecute;
+	/* The working nabu driver (drivers/NabuAdreno/NativeAdrenoGmuMemory.cpp) marks every GMU
+	 * region except HFI privileged-only, which clears AP[2] in the leaf; ours have always been
+	 * AP=01 (read/write at both privilege levels).  dagu-gmu-priv=1 reproduces nabu's model for
+	 * the icache and data windows. */
+	const unsigned privileged = BootArg("dagu-gmu-priv", 0, 1);
+	if (privileged) {
+		for (unsigned i = 0; i < 4; ++i) {
+			if (i != 2u) {   /* 2 is the HFI window, unprivileged in kgsl as well */
+				ranges[i].permissions |= ArmSmmu4KPrivileged;
+			}
+		}
+	}
 	/* dagu-gmu-wb=1 maps the icache window write-back cacheable (MAIR index 1 = 0xff, normal
 	 * inner/outer write-back) instead of the non-cacheable index 0.  The data windows keep the
 	 * non-cacheable mapping.  A permission fault on a leaf that is valid, AF set and executable
