@@ -2760,7 +2760,7 @@ bool HfiRawSend(volatile uint32_t *m, uint32_t *sequence, unsigned id, const uin
 	return true;
 }
 
-bool HfiRawPoll(volatile uint32_t *m, unsigned budget)
+bool HfiRawPoll(volatile uint32_t *m, uint32_t sequence, unsigned budget)
 {
 	volatile uint32_t *h = m + 6u + 12u;            /* firmware -> host queue */
 	uint32_t *data = HfiQueueData(m, 1u);
@@ -2771,15 +2771,20 @@ bool HfiRawPoll(volatile uint32_t *m, unsigned budget)
 		if (read != write) {
 			const uint32_t header = data[read];
 			const unsigned count = (header >> 8) & 0xffu;
+			const uint32_t request = (count >= 2u) ? data[read + 1u] : 0u;
 			kprintf("dagu-hfiraw: reply at %u header=0x%08x id=%u count=%u seq=%u "
-			        "read=%u write=%u\n", read, header, header & 0xffu, count, header >> 20,
-			    read, write);
-			for (unsigned i = 0; i + 1u < count && i < 8u; ++i) {
+			        "request=0x%08x request_seq=%u\n", read, header, header & 0xffu, count,
+			    header >> 20, request, request >> 20);
+			for (unsigned i = 0; i + 1u < count && i < 6u; ++i) {
 				kprintf("dagu-hfiraw:   ack[%u]=0x%08x\n", i, data[read + 1u + i]);
 			}
 			h[10] = read + count;
 			__asm__ volatile("dsb oshst" ::: "memory");
-			return true;
+			if ((request >> 20) == (sequence & 0xfffu)) {
+				return true;
+			}
+			kprintf("dagu-hfiraw:   that reply is for another sequence; continuing\n");
+			continue;
 		}
 		IODelay(200);
 	}
@@ -2813,11 +2818,76 @@ void GmuHfiRawTest(A650GmuDevice *device, volatile uint32_t *shared, uint32_t io
 	if (!HfiRawSend(shared, &sequence, 1u, fwVersion, 1u)) {
 		return;
 	}
-	if (!HfiRawPoll(shared, 2000u)) {
+	if (!HfiRawPoll(shared, sequence, 2000u)) {
 		kprintf("dagu-hfiraw: no reply to fw_ver; queue0 read=%u write=%u queue1 read=%u "
 		        "write=%u gmu2host=0x%08x\n", *(shared + 6u + 10u), *(shared + 6u + 11u),
 		    *(shared + 6u + 12u + 10u), *(shared + 6u + 12u + 11u),
 		    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo));
+
+		/* The firmware reads the queue table while it boots, so changing it afterwards is too
+		 * late.  Reset the CM3, leave our table in place, re-assert the GMU clock the power
+		 * sequence dropped, and release it again: same registers, the table it should have
+		 * seen the first time. */
+		kprintf("dagu-hfiraw: holding CM3 in reset and re-releasing it with this table\n");
+		Write32(kWinGmuWin, kGmuCm3Sysreset, 1u);
+		Barrier();
+		IODelay(1000);
+		HfiTableRewrite(shared, iova);
+		Write32(kWinGmuWin, kGmuCm3FwInitResult, 0u);
+		Barrier();
+		const uint32_t src = Read32(kWinGpucc, 0x1120u);
+		Write32(kWinGpucc, 0x1120u, (src | 0x2u) | 0x1u);   /* ROOT_EN | CMD_UPDATE */
+		Barrier();
+		kprintf("dagu-hfiraw: gmu_clk_src 0x%08x -> 0x%08x\n", src,
+		    Read32(kWinGpucc, 0x1120u));
+		Write32(kWinGmuWin, kGmuCm3Sysreset, 0u);
+		Barrier();
+		uint32_t fw = 0;
+		unsigned fwPolls = 0;
+		for (; fwPolls < 3000u; ++fwPolls) {
+			fw = Read32(kWinGmuWin, kGmuCm3FwInitResult);
+			if ((fw & 0x1ffu) == 0x100u) {
+				break;
+			}
+			IODelay(100);
+		}
+		kprintf("dagu-hfiraw: after re-release fw_init_result=0x%08x polls=%u %s\n", fw,
+		    fwPolls, ((fw & 0x1ffu) == 0x100u) ? "ready" : "NOT READY");
+		if ((fw & 0x1ffu) != 0x100u) {
+			return;
+		}
+		sequence = 0;
+		uint32_t perf[58] = {};
+		if (!ComputePerformance(perf)) {
+			kprintf("dagu-hfiraw: performance table unavailable\n");
+			return;
+		}
+		const uint32_t core[1] = { 0u };
+		struct RawStep {
+			unsigned id;
+			const char *name;
+			const uint32_t *payload;
+			size_t words;
+			unsigned budget;
+		};
+		const RawStep steps[3] = {
+			{ 1u, "fw_ver", fwVersion, 1u, 2000u },
+			{ 4u, "performance", perf, 58u, 2000u },
+			{ 14u, "core_start", core, 1u, 2000u },
+		};
+		for (unsigned i = 0; i < 3u; ++i) {
+			if (!HfiRawSend(shared, &sequence, steps[i].id, steps[i].payload, steps[i].words)) {
+				return;
+			}
+			if (!HfiRawPoll(shared, sequence, steps[i].budget)) {
+				kprintf("dagu-hfiraw: no reply to %s; stopping\n", steps[i].name);
+				return;
+			}
+			kprintf("dagu-hfiraw: %s acknowledged\n", steps[i].name);
+		}
+		kprintf("dagu-hfiraw: startup chain acknowledged; fw_init_result=0x%08x "
+		        "hfi_status=0x%08x gmu2host=0x%08x\n", Read32(kWinGmuWin, kGmuCm3FwInitResult),
+		    Read32(kWinGmuWin, kGmuHfiCtrlStatus), Read32(kWinGmuWin, kGmuGmu2HostIntrInfo));
 	}
 }
 
