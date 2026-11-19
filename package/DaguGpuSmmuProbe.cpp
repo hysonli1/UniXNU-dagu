@@ -169,8 +169,15 @@ constexpr uint64_t kRsccBase = 0x03de0000ull;
 constexpr uint32_t kRsccBytes = 0x10000;
 constexpr uint64_t kPdcBase = 0x0b290000ull;   /* A650Gmu.h: PDC 0xb290000 (pdc_cfg) */
 constexpr uint32_t kPdcBytes = 0x10000;
+/* The AOP command database lives in a no-map reservation; stock.dts:
+ * /reserved-memory/reserved-memory@80860000 { compatible = "qcom,cmd-db"; no-map; }
+ * and /chosen/cmd_db points at it.  Read-only: the resources it names (ARC indices,
+ * BCM addresses) are what the GMU startup tables are built from. */
+constexpr uint64_t kAopDbBase = 0x80860000ull;
+constexpr uint32_t kAopDbBytes = 0x20000;
 
-enum WindowId { kWinGpucc, kWinSmmu, kWinGmuWin, kWinRsccWin, kWinPdcWin, kWinCount };
+enum WindowId { kWinGpucc, kWinSmmu, kWinGmuWin, kWinRsccWin, kWinPdcWin, kWinAopDb,
+    kWinCount };
 
 struct WindowDesc {
 	const char *tag;
@@ -184,6 +191,7 @@ const WindowDesc kWindows[kWinCount] = {
 	{ "gmu", kGmuBase, kGmuBytes },
 	{ "rscc", kRsccBase, kRsccBytes },
 	{ "pdc", kPdcBase, kPdcBytes },
+	{ "aopdb", kAopDbBase, kAopDbBytes },
 };
 
 struct Window {
@@ -2222,8 +2230,79 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 /* P2a entry point                                                           */
 /* ------------------------------------------------------------------------- */
 
+
+/* The command database as drivers/soc/qcom/cmd-db.c lays it out:
+ *   0x00 u32 version | 0x04 u8 magic[4] = {0xdb,0x30,0x03,0x0c} | 0x08 rsc_hdr[8] (16 bytes each)
+ *   0x88 u32 checksum | 0x8c u32 reserved | 0x90 data[]
+ *   rsc_hdr   = { u16 slv_id, u16 header_offset, u16 data_offset, u16 cnt, u16 version, u16 rsv[3] }
+ *   entry_hdr = { u8 id[8], u32 priority[2], u32 addr, u16 len, u16 offset }
+ * The entries of one rsc_hdr start at (that rsc_hdr + header_offset).  Everything is little
+ * endian.  Only reads: no register and no memory is written. */
+void AopDbProbe(void)
+{
+	if (!MapWindow(kWinAopDb)) {
+		kprintf("dagu-aopdb: mapping 0x%llx refused\n", (unsigned long long)kAopDbBase);
+		return;
+	}
+	const volatile uint8_t *b = g_win[kWinAopDb].addr;
+	kprintf("dagu-aopdb: mapped 0x%llx/0x%x; first bytes %02x %02x %02x %02x %02x %02x %02x %02x\n",
+	    (unsigned long long)kAopDbBase, kAopDbBytes, b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+	    b[7]);
+	const uint32_t version = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) |
+	    ((uint32_t)b[3] << 24);
+	kprintf("dagu-aopdb: version=%u magic=%02x %02x %02x %02x\n", version, b[4], b[5], b[6], b[7]);
+	if (!(b[4] == 0xdbu && b[5] == 0x30u && b[6] == 0x03u && b[7] == 0x0cu)) {
+		kprintf("dagu-aopdb: magic mismatch; not a command db, nothing parsed\n");
+		UnmapWindow(kWinAopDb);
+		return;
+	}
+	unsigned printed = 0;
+	for (unsigned rsc = 0; rsc < 8u; ++rsc) {
+		const uint32_t base = 0x08u + rsc * 16u;
+		const unsigned slv = (unsigned)b[base] | ((unsigned)b[base + 1u] << 8);
+		const unsigned hdrOff = (unsigned)b[base + 2u] | ((unsigned)b[base + 3u] << 8);
+		const unsigned dataOff = (unsigned)b[base + 4u] | ((unsigned)b[base + 5u] << 8);
+		const unsigned cnt = (unsigned)b[base + 6u] | ((unsigned)b[base + 7u] << 8);
+		const unsigned ver = (unsigned)b[base + 8u] | ((unsigned)b[base + 9u] << 8);
+		if (slv == 0u) {
+			break;
+		}
+		kprintf("dagu-aopdb: rsc[%u] slv=%u hdr_off=0x%x data_off=0x%x cnt=%u ver=%u\n", rsc, slv,
+		    hdrOff, dataOff, cnt, ver);
+		const unsigned entries = base + hdrOff;   /* header_offset is relative to the rsc_hdr */
+		const unsigned limit = cnt > 64u ? 64u : cnt;
+		for (unsigned i = 0; i < limit; ++i) {
+			const unsigned e = entries + i * 24u;   /* entry_header is 8+8+4+2+2 = 24 bytes */
+			if (e + 24u > kAopDbBytes) {
+				break;
+			}
+			char id[9] = {};
+			for (unsigned c = 0; c < 8u; ++c) {
+				const uint8_t ch = b[e + c];
+				id[c] = (ch >= 0x20u && ch < 0x7fu) ? (char)ch : '?';
+			}
+			const uint32_t addr = (uint32_t)b[e + 16u] | ((uint32_t)b[e + 17u] << 8) |
+			    ((uint32_t)b[e + 18u] << 16) | ((uint32_t)b[e + 19u] << 24);
+			const unsigned len = (unsigned)b[e + 20u] | ((unsigned)b[e + 21u] << 8);
+			const unsigned off = (unsigned)b[e + 22u] | ((unsigned)b[e + 23u] << 8);
+			kprintf("dagu-aopdb:   [%u.%u] id=%s addr=0x%08x len=%u off=0x%x\n", rsc, i, id, addr,
+			    len, off);
+			++printed;
+		}
+		if (cnt > limit) {
+			kprintf("dagu-aopdb:   (rsc[%u] has %u entries, printed %u)\n", rsc, cnt, limit);
+		}
+	}
+	kprintf("dagu-aopdb: parsed %u entries (read-only)\n", printed);
+	UnmapWindow(kWinAopDb);
+}
+
 extern "C" void dagu_gpu_smmu_probe_run(void)
 {
+	if (BootArg("dagu-aopdb", 0, 1) != 0u) {
+		AopDbProbe();
+		return;
+	}
 	const unsigned level = BootArg("dagu-gpu-smmu", 0, kMaxLevel);
 	if (level == 0u) {
 		return;   /* default: off, and silent */
