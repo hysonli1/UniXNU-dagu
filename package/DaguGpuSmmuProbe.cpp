@@ -175,6 +175,8 @@ constexpr uint64_t kGmuBase = 0x03d6a000ull;
 constexpr uint32_t kGmuBytes = 0x30000;
 constexpr uint64_t kRsccBase = 0x03de0000ull;
 constexpr uint32_t kRsccBytes = 0x10000;
+constexpr uint64_t kGpuBase = 0x03d00000ull;   /* kgsl_3d0_reg_memory, 256 KiB */
+constexpr uint32_t kGpuBytes = 0x40000;
 constexpr uint64_t kPdcBase = 0x0b290000ull;   /* A650Gmu.h: PDC 0xb290000 (pdc_cfg) */
 constexpr uint32_t kPdcBytes = 0x10000;
 /* The AOP command database lives in a no-map reservation; stock.dts:
@@ -184,7 +186,7 @@ constexpr uint32_t kPdcBytes = 0x10000;
 constexpr uint64_t kAopDbBase = 0x80860000ull;
 constexpr uint32_t kAopDbBytes = 0x20000;
 
-enum WindowId { kWinGpucc, kWinSmmu, kWinGmuWin, kWinRsccWin, kWinPdcWin, kWinAopDb,
+enum WindowId { kWinGpucc, kWinSmmu, kWinGmuWin, kWinRsccWin, kWinPdcWin, kWinGpu, kWinAopDb,
     kWinCount };
 
 struct WindowDesc {
@@ -199,6 +201,7 @@ const WindowDesc kWindows[kWinCount] = {
 	{ "gmu", kGmuBase, kGmuBytes },
 	{ "rscc", kRsccBase, kRsccBytes },
 	{ "pdc", kPdcBase, kPdcBytes },
+	{ "gpu", kGpuBase, kGpuBytes },
 	{ "aopdb", kAopDbBase, kAopDbBytes },
 };
 
@@ -2968,6 +2971,28 @@ void GmuHfiStartup(A650GmuDevice *device)
 		const uint32_t cxgmu2 = Read32(kWinGpucc, kCcCxGmuClk);
 		kprintf("dagu-cp: clocks after  ahb=0x%08x off=%u en=%u cxgmu=0x%08x off=%u en=%u\n",
 		    ahb2, (ahb2 >> 31) & 1u, ahb2 & 1u, cxgmu2, (cxgmu2 >> 31) & 1u, cxgmu2 & 1u);
+	}
+	/* adreno.c:2130 _adreno_start calls adreno_deassert_gbif_halt() before it touches any
+	 * GPU register, and adreno.h:1840 shows that for a GPMU enabled GPU this is a single write
+	 * of A6XX_GBIF_HALT (0x3c45) = 0.  GBIF is the GPU's bridge to memory: while the halt is
+	 * asserted GPU transactions stall instead of faulting, which is exactly what a read of
+	 * RBBM did.  Clear it, then touch the four TSB registers nabu reads first. */
+	{
+		const uint32_t pwr = Read32(kWinGmuWin, 0x14340u);
+		const bool gxOn = ((pwr & ((1u << 6) | (1u << 7))) == 0u);
+		const bool mapped = (g_win[kWinGpu].present);
+		kprintf("dagu-cp: gx_on=%u pwr=0x%08x gpu_window=%u\n", gxOn ? 1u : 0u, pwr,
+		    mapped ? 1u : 0u);
+		if (gxOn && mapped) {
+			kprintf("dagu-cp: gbif_halt <- 0 (0x3c45)\n");
+			Write32(kWinGpu, 0x3c45u * 4u, 0u);
+			Barrier();
+			kprintf("dagu-cp: tsb %08x %08x %08x %08x\n",
+			    Read32(kWinGpu, 0xf803u * 4u), Read32(kWinGpu, 0xf800u * 4u),
+			    Read32(kWinGpu, 0xf801u * 4u), Read32(kWinGpu, 0xf802u * 4u));
+			kprintf("dagu-cp: rbbm_status=0x%08x gpu_idle=0x%08x\n",
+			    Read32(kWinGpu, 0x210u * 4u), Read32(kWinGpu, 0x212u * 4u));
+		}
 	}
 	kprintf("dagu-hfi: done; fw_init_result=0x%08x hfi_status=0x%08x ao=0x%08x\n",
 	    Read32(kWinGmuWin, kGmuCm3FwInitResult), Read32(kWinGmuWin, kGmuHfiCtrlStatus),
