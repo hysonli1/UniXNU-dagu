@@ -1922,6 +1922,28 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	        "(A650GmuLoadAndStartHfi)\n");
 
 	A650GmuResult result = {};
+	/* The device tree carries qcom,actlr entries of the form <sid mask value>; the plan for this
+	 * stream (sid 5, mask 0x400) is 0x32b, and the bank currently reads back whatever the bootloader
+	 * left.  dagu-gmu-actlr and dagu-gmu-tcr override them for an A/B run. */
+	{
+		const uint32_t cbWindow = 0x8000u + 0x1000u;   /* context bank 1 */
+		const unsigned actlr = BootArg("dagu-gmu-actlr", 0, 0xffffffffu);
+		if (actlr != 0u) {
+			kprintf("dagu-gmu: cb1 actlr was 0x%08x -> writing 0x%08x\n",
+			    Read32(kWinSmmu, cbWindow + 0x04u), actlr);
+			Write32(kWinSmmu, cbWindow + 0x04u, actlr);
+			Barrier();
+			kprintf("dagu-gmu: cb1 actlr now 0x%08x\n", Read32(kWinSmmu, cbWindow + 0x04u));
+		}
+		const unsigned tcr = BootArg("dagu-gmu-tcr", 0, 0xffffffffu);
+		if (tcr != 0u) {
+			kprintf("dagu-gmu: cb1 tcr was 0x%08x -> writing 0x%08x\n",
+			    Read32(kWinSmmu, cbWindow + 0x30u), tcr);
+			Write32(kWinSmmu, cbWindow + 0x30u, tcr);
+			Barrier();
+			kprintf("dagu-gmu: cb1 tcr now 0x%08x\n", Read32(kWinSmmu, cbWindow + 0x30u));
+		}
+	}
 	if (BootArg("dagu-gmu-poison", 0, 1) != 0u) {
 		if (PoisonLeaf(pool.physical, reinterpret_cast<uint8_t *>(pool.cpu), pool.bytes,
 		        Read64(kWinSmmu, 0x8000u + 0x1000u + kCbTtbr0), 0x6020ull,
