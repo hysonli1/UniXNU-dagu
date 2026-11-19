@@ -2283,6 +2283,9 @@ void AopDbProbe(void)
 			char id[9] = {};
 			for (unsigned c = 0; c < 8u; ++c) {
 				const uint8_t ch = b[e + c];
+				if (ch == 0u) {
+					break;   /* names are NUL padded, stop at the terminator */
+				}
 				id[c] = (ch >= 0x20u && ch < 0x7fu) ? (char)ch : '?';
 			}
 			const uint32_t addr = (uint32_t)b[e + 16u] | ((uint32_t)b[e + 17u] << 8) |
@@ -2301,8 +2304,179 @@ void AopDbProbe(void)
 	UnmapWindow(kWinAopDb);
 }
 
+
+/* ---- AOP command-db lookups for the GMU startup tables -------------------------------
+ * Ported from the working nabu driver (drivers/NabuAdreno/NativeAdrenoA6xxPower.cpp,
+ * buildTables()): names are 8 bytes NUL padded, each resource carries an address plus an
+ * auxiliary byte blob ("levels" for ARC, "VCD/width/unit" for BCMs), and the HFI tables are
+ * derived from those blobs.  This mode only reads and prints. */
+struct AopDbResource {
+	bool found;
+	uint32_t address;
+	unsigned length;
+	const volatile uint8_t *aux;
+};
+
+constexpr unsigned kAopNames = 9;
+const char *const kAopName[kAopNames] = {
+	"gfx.lvl", "mx.lvl", "cx.lvl", "SH0", "MC0", "ACV", "SH2", "xo.lvl", "SN3"
+};
+
+unsigned AopDb16(const volatile uint8_t *p)
+{
+	return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+uint32_t AopDb32(const volatile uint8_t *p)
+{
+	return (uint32_t)AopDb16(p) | ((uint32_t)AopDb16(p + 2) << 16);
+}
+
+bool AopDbNameMatches(const volatile uint8_t *id, const char *name)
+{
+	for (unsigned i = 0; i < 8u; ++i) {
+		const unsigned want = (name[i] != 0) ? (unsigned)(uint8_t)name[i] : 0u;
+		if ((unsigned)id[i] != want) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* kgsl_gmu.c setup_volt_dependency_tbl: first primary level at or above the requested one,
+ * then the first secondary level at or above that voltage; the vote packs
+ * voltage << 16 | secondary index << 8 | primary index. */
+bool AopDbArcVote(const AopDbResource &primary, const AopDbResource &secondary, unsigned level,
+    uint32_t *vote, const char *who)
+{
+	if (!primary.found || !secondary.found || primary.length < 2u || (primary.length & 1u) ||
+	    secondary.length < 2u || (secondary.length & 1u)) {
+		kprintf("dagu-tables: arc %s: missing or malformed level tables (prim len=%u sec len=%u)\n",
+		    who, primary.length, secondary.length);
+		return false;
+	}
+	unsigned index = 0;
+	const unsigned count = primary.length / 2u;
+	for (; index < count; ++index) {
+		if (AopDb16(primary.aux + 2u * index) >= level) {
+			break;
+		}
+	}
+	if (index >= count) {
+		kprintf("dagu-tables: arc %s: no level >= %u (levels=%u)\n", who, level, count);
+		return false;
+	}
+	const unsigned voltage = AopDb16(primary.aux + 2u * index);
+	unsigned secondaryCount = 1;
+	while (secondaryCount < secondary.length / 2u) {
+		if (AopDb16(secondary.aux + 2u * (secondaryCount - 1u)) != 0u &&
+		    AopDb16(secondary.aux + 2u * secondaryCount) == 0u) {
+			break;
+		}
+		++secondaryCount;
+	}
+	unsigned secondaryIndex = 0;
+	while (secondaryIndex + 1u < secondaryCount &&
+	    AopDb16(secondary.aux + 2u * secondaryIndex) < voltage) {
+		++secondaryIndex;
+	}
+	*vote = (uint32_t)((voltage << 16) | ((secondaryIndex & 0xffu) << 8) | (index & 0xffu));
+	kprintf("dagu-tables: arc %s level=%u -> primary=%u voltage=%u secondary=%u vote=0x%08x\n", who,
+	    level, index, voltage, secondaryIndex, *vote);
+	return true;
+}
+
+void GmuTablesProbe(void)
+{
+	if (!MapWindow(kWinAopDb)) {
+		kprintf("dagu-tables: mapping 0x%llx refused\n", (unsigned long long)kAopDbBase);
+		return;
+	}
+	const volatile uint8_t *b = g_win[kWinAopDb].addr;
+	if (!(b[4] == 0xdbu && b[5] == 0x30u && b[6] == 0x03u && b[7] == 0x0cu)) {
+		kprintf("dagu-tables: magic mismatch, nothing parsed\n");
+		UnmapWindow(kWinAopDb);
+		return;
+	}
+	AopDbResource res[kAopNames] = {};
+	for (unsigned rsc = 0; rsc < 8u; ++rsc) {
+		const uint32_t base = 0x08u + rsc * 16u;
+		const unsigned slv = AopDb16(b + base);
+		const unsigned hdrOff = AopDb16(b + base + 2u);
+		const unsigned dataOff = AopDb16(b + base + 4u);
+		const unsigned cnt = AopDb16(b + base + 6u);
+		if (slv == 0u) {
+			break;
+		}
+		const unsigned entries = 0x90u + hdrOff;
+		for (unsigned i = 0; i < cnt && i < 256u; ++i) {
+			const unsigned e = entries + i * 24u;
+			if (e + 24u > kAopDbBytes) {
+				break;
+			}
+			for (unsigned n = 0; n < kAopNames; ++n) {
+				if (!AopDbNameMatches(b + e, kAopName[n])) {
+					continue;
+				}
+				const unsigned len = AopDb16(b + e + 20u);
+				const unsigned entOff = AopDb16(b + e + 22u);
+				const unsigned dataAt = 0x90u + dataOff + entOff;
+				if (dataAt + len > kAopDbBytes) {
+					kprintf("dagu-tables: %s extent out of range\n", kAopName[n]);
+					continue;
+				}
+				res[n].found = true;
+				res[n].address = AopDb32(b + e + 16u);
+				res[n].length = len;
+				res[n].aux = b + dataAt;
+			}
+		}
+	}
+	for (unsigned n = 0; n < kAopNames; ++n) {
+		if (!res[n].found) {
+			kprintf("dagu-tables: resource %s MISSING\n", kAopName[n]);
+			continue;
+		}
+		kprintf("dagu-tables: resource %-7s addr=0x%05x len=%u aux=", kAopName[n], res[n].address,
+		    res[n].length);
+		for (unsigned i = 0; i < res[n].length && i < 16u; ++i) {
+			kprintf("%02x ", res[n].aux[i]);
+		}
+		kprintf("\n");
+	}
+	uint32_t gpuVote = 0;
+	uint32_t gmuVote = 0;
+	const bool gpuOk = AopDbArcVote(res[0], res[1], 64u, &gpuVote, "gpu gfx<-mx level 64");
+	const bool gmuOk = AopDbArcVote(res[2], res[1], 48u, &gmuVote, "gmu cx<-mx level 48");
+	if (gpuOk && gmuOk) {
+		uint32_t perf[58] = {};
+		perf[0] = 2u;
+		perf[1] = 2u;
+		perf[3] = 0xffffffffu;
+		perf[5] = gpuVote;
+		perf[6] = 0xffffffffu;
+		perf[7] = 305000u;   /* this board's lowest GPU OPP in kHz (nabu used 257000) */
+		perf[52] = gmuVote;
+		perf[53] = 200000u;  /* gmu_clk_src at VDD_MIN */
+		kprintf("dagu-tables: performance[] would be flash[0]=%u hfi_version=%u acd=%08x "
+		        "gpu_vote=%08x %u kHz gmu_vote=%08x %u kHz\n", perf[0], perf[1], perf[3], perf[5],
+		    perf[7], perf[52], perf[53]);
+		kprintf("dagu-tables: ARC indexes gfx=%u mx=%u cx=%u\n", gpuVote & 0xffu,
+		    (gpuVote >> 8) & 0xffu, gmuVote & 0xffu);
+	} else {
+		kprintf("dagu-tables: ARC votes unavailable; performance[] not computed\n");
+	}
+	kprintf("dagu-tables: bandwidth[] needs SH0/MC0/ACV (DDR) and SH2/SN3 (CNOC); missing "
+	        "resources are listed above\n");
+	UnmapWindow(kWinAopDb);
+}
+
 extern "C" void dagu_gpu_smmu_probe_run(void)
 {
+	if (BootArg("dagu-gmu-tables", 0, 1) != 0u) {
+		GmuTablesProbe();
+		return;
+	}
 	if (BootArg("dagu-aopdb", 0, 1) != 0u) {
 		AopDbProbe();
 		return;
