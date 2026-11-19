@@ -2675,13 +2675,18 @@ void GmuHfiStartup(A650GmuDevice *device)
 	};
 	/* kgsl_hfi.h: H2F_MSG_START is 10 and its command struct is the header alone, so the
 	 * payload is empty; kgsl sends it right after the CM3 reports ready, before the tables. */
-	const HfiStep steps[4] = {
+	/* kgsl_hfi.h: H2F_MSG_GX_BW_PERF_VOTE is 30 and its payload is {ack_type, freq, bw};
+	 * the firmware powers GX when it accepts the vote.  freq 1 is the 305 MHz level in the
+	 * performance table we just sent, bw 1 the only bandwidth level (off is 0). */
+	const uint32_t gxVote[3] = { 1u, 1u, 1u };
+	const HfiStep steps[5] = {
 		{ 10u, "start", nullptr, 0u },
 		{ 1u, "fw_ver", fwVersion, 1u },
 		{ 4u, "performance", perf, 58u },
 		{ 14u, "core_start", coreStart, 1u },
+		{ 30u, "gx_bw_perf_vote", gxVote, 3u },
 	};
-	for (unsigned i = 0; i < 4u; ++i) {
+	for (unsigned i = 0; i < 5u; ++i) {
 		uint32_t ack[16] = {};
 		size_t ackWords = 0;
 		uint32_t firmwareError = 0;
@@ -2743,6 +2748,16 @@ void GmuHfiStartup(A650GmuDevice *device)
 			kprintf("dagu-hfi: stopping at id=%u\n", steps[i].id);
 			break;
 		}
+	}
+	/* GX state after the vote: A6XX_GPU_CC_GX_GDSCR is 0x24403 words from the GPU base, i.e.
+	 * GPUCC + 0x100c, and A6XX_GMU_SPTPRAC_PWR_CLK_STATUS is 0x1F8D0 words from the GMU base,
+	 * which lands at this window's 0x14340. */
+	{
+		const uint32_t gx = Read32(kWinGpucc, 0x100cu);
+		const uint32_t sptprac = Read32(kWinGmuWin, 0x14340u);
+		kprintf("dagu-hfi: gx_gdscr=0x%08x (pwr_on=%u) sptprac_pwr_clk=0x%08x gmu2host=0x%08x "
+		        "ao=0x%08x\n", gx, (gx >> 31) & 1u, sptprac,
+		    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo), Read32(kWinGmuWin, kGmuAoHostIntrStatus));
 	}
 	kprintf("dagu-hfi: done; fw_init_result=0x%08x hfi_status=0x%08x ao=0x%08x\n",
 	    Read32(kWinGmuWin, kGmuCm3FwInitResult), Read32(kWinGmuWin, kGmuHfiCtrlStatus),
