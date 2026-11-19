@@ -45,7 +45,10 @@ AdrenoHfiStatus AdrenoHfiInitializeStopped(AdrenoHfi *h,volatile uint32_t *share
     for(unsigned q=0;q<4;++q) {
         volatile uint32_t *v=shared+6+12*q;
         v[0]=(q==3)?0:1;v[1]=(uint32_t)iova+0xe0+q*4096;v[2]=q|(priority[q]<<8);v[3]=WORDS;
-        v[4]=0;v[5]=0;v[6]=1;v[7]=1;v[8]=1;v[9]=0;v[10]=0;v[11]=0;
+        /* kgsl_hfi.c hfi_init() memsets every queue header and then fills only status,
+         * start_addr, type and queue_size: msg_size, the four reserved words and the two
+         * indices all stay zero.  The transport only ever moves read/write itself. */
+        for(unsigned w=4;w<12;++w)v[w]=0;
     }
     flush_dcache64((uint64_t)(uintptr_t)shared, (unsigned)bytes, 0);
     publish();
