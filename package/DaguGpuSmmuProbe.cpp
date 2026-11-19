@@ -2661,6 +2661,16 @@ int HfiWaitOnce(void *cookie)
  * poll GMU2HOST_INTR_INFO for BIT(31), then clear it through GMU2HOST_INTR_CLR. */
 bool GmuOobGpuSet(void)
 {
+	/* a6xx_gmu_gfx_rail_on writes these three before it asks for power: the option selects
+	 * OOB boot/slumber and the two indices are the ARC vote the firmware should use.
+	 * A6XX_GMU_BOOT_SLUMBER_OPTION = 0x1CBF8, GX_VOTE_IDX = 0x1CBF9, MX_VOTE_IDX = 0x1CBFA
+	 * (words from the GMU base 0x3d00000), so they land at 0x8FE0/0x8FE4/0x8FE8 here. */
+	Write32(kWinGmuWin, 0x8fe0u, 0u);          /* OOB_BOOT_OPTION */
+	Write32(kWinGmuWin, 0x8fe4u, 2u);          /* ARC_VOTE_GET_PRI(0x00400202) */
+	Write32(kWinGmuWin, 0x8fe8u, 2u);          /* ARC_VOTE_GET_SEC(0x00400202) */
+	Barrier();
+	kprintf("dagu-hfi: boot_slumber=0x%08x gx_vote_idx=0x%08x mx_vote_idx=0x%08x\n",
+	    Read32(kWinGmuWin, 0x8fe0u), Read32(kWinGmuWin, 0x8fe4u), Read32(kWinGmuWin, 0x8fe8u));
 	Write32(kWinGmuWin, 0x5194u * 4u, 1u << 30);
 	Barrier();
 	for (unsigned poll = 0; poll < 2000u; ++poll) {
