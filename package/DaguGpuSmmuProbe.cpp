@@ -3081,6 +3081,24 @@ void GmuHfiStartup(A650GmuDevice *device)
 			kprintf("dagu-cp: rb_base=0x%08x rb_cntl=0x%08x sqe_base=0x%08x apriv=0x%08x\n",
 			    Read32(kWinGpu, 0x800u * 4u), Read32(kWinGpu, 0x802u * 4u),
 			    Read32(kWinGpu, 0x830u * 4u), Read32(kWinGpu, 0x844u * 4u));
+			/* The CP fetches the SQE microcode and the ring through the SMMU, so the GPU's stream
+			 * has to be live first.  The stream table shows SMR[0] = SID 0x84 / mask 0 pointing at
+			 * CB1 (valid=0); CB1 is the context we just built.  Enabling it before SQE_HALT was the
+			 * missing half of the last attempt: with the stream off the CP's first fetch stalls the
+			 * bus and the next register read hangs the machine. */
+			{
+				const uint32_t smr = Read32(kWinSmmu, kSmmuSmr(0));
+				const uint32_t s2cr = Read32(kWinSmmu, kSmmuS2cr(0));
+				kprintf("dagu-cp: stream[0] before smr=0x%08x s2cr=0x%08x\n", smr, s2cr);
+				const uint32_t wantSmr = (0x84u << 24) | (0x00u << 16);
+				const uint32_t wantS2cr = (1u << 31) | kS2crTypeTranslate | 1u;
+				Write32(kWinSmmu, kSmmuSmr(0), wantSmr);
+				Write32(kWinSmmu, kSmmuS2cr(0), wantS2cr);
+				Barrier();
+				kprintf("dagu-cp: stream[0] after  smr=0x%08x s2cr=0x%08x (want 0x%08x/0x%08x)\n",
+				    Read32(kWinSmmu, kSmmuSmr(0)), Read32(kWinSmmu, kSmmuS2cr(0)), wantSmr,
+				    wantS2cr);
+			}
 			Write32(kWinGpu, 0x808u * 4u, 1u);          /* CP_SQE_CNTL: clear SQE_HALT */
 			Barrier();
 			{
