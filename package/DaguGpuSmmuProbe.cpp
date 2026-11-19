@@ -2728,16 +2728,25 @@ void GmuHfiStartup(A650GmuDevice *device)
 	 * (ECP, ACD, LM) and only then core_fw_start.  kgsl_hfi.h: H2F_MSG_FEATURE_CTRL is 11 and
 	 * its payload is {feature, enable, data}; HFI_FEATURE_ECP is 1 and kgsl enables it. */
 	const uint32_t ecpFeature[3] = { 1u, 1u, 0u };
-	const HfiStep steps[7] = {
+	/* kgsl_hfi.c sends the bandwidth table (3) between the performance table and the feature
+	 * controls.  Its payload is the 159 word struct hfi_bwtable_cmd: bw_level_num, the two
+	 * command counts, the two wait bitmasks, then 6 CNOC addresses, 2x6 CNOC data, 8 DDR
+	 * addresses and 16x8 DDR data.  We do not have the RPMH TCS command addresses yet, so this
+	 * is the minimal table: one level and no commands.  If the firmware accepts it, HFI can
+	 * reach its on state and the OOB request has a chance; the real table follows later. */
+	uint32_t bwTable[159] = {};
+	bwTable[0] = 1u;
+	const HfiStep steps[8] = {
 		{ 1u, "fw_ver", fwVersion, 1u },
 		{ 4u, "performance", perf, 58u },
+		{ 3u, "bandwidth", bwTable, 159u },
 		{ 11u, "feature_ecp", ecpFeature, 3u },
 		{ 14u, "core_start", coreStart, 1u },
 		{ 0xffffu, "oob_gpu_set", nullptr, 0u },
 		{ 10u, "start", nullptr, 0u },
 		{ 30u, "gx_bw_perf_vote", gxVote, 3u },
 	};
-	for (unsigned i = 0; i < 7u; ++i) {
+	for (unsigned i = 0; i < 8u; ++i) {
 		if (steps[i].id == 0xffffu) {
 			if (!GmuOobGpuSet()) {
 				kprintf("dagu-hfi: stopping at oob_gpu_set\n");
