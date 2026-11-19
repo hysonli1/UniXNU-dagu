@@ -2724,15 +2724,20 @@ void GmuHfiStartup(A650GmuDevice *device)
 	 * the order adreno_start uses: power GX first, then tell the firmware to start.  0xffff is
 	 * the marker for that register handshake. */
 	const uint32_t gxVote[3] = { 1u, 1u, 1u };
-	const HfiStep steps[6] = {
+	/* kgsl_hfi.c hfi_start, HFI >= 2: version, dcvstbl, bwtbl, then the feature controls
+	 * (ECP, ACD, LM) and only then core_fw_start.  kgsl_hfi.h: H2F_MSG_FEATURE_CTRL is 11 and
+	 * its payload is {feature, enable, data}; HFI_FEATURE_ECP is 1 and kgsl enables it. */
+	const uint32_t ecpFeature[3] = { 1u, 1u, 0u };
+	const HfiStep steps[7] = {
 		{ 1u, "fw_ver", fwVersion, 1u },
 		{ 4u, "performance", perf, 58u },
+		{ 11u, "feature_ecp", ecpFeature, 3u },
 		{ 14u, "core_start", coreStart, 1u },
 		{ 0xffffu, "oob_gpu_set", nullptr, 0u },
 		{ 10u, "start", nullptr, 0u },
 		{ 30u, "gx_bw_perf_vote", gxVote, 3u },
 	};
-	for (unsigned i = 0; i < 6u; ++i) {
+	for (unsigned i = 0; i < 7u; ++i) {
 		if (steps[i].id == 0xffffu) {
 			if (!GmuOobGpuSet()) {
 				kprintf("dagu-hfi: stopping at oob_gpu_set\n");
