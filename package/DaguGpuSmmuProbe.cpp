@@ -2681,6 +2681,19 @@ void GmuHfiStartup(A650GmuDevice *device)
 			/* Ring the doorbell once more by hand and read the raw state immediately.  The
 			 * earlier read happened after the 600 ms poll, which cannot tell "the GMU consumed
 			 * the door" from "the write never landed". */
+			/* a6xx_reg.h: HOST2GMU_INTR_EN_0..3 sit at 0x1F997..0x1F99A.  If they are clear the
+			 * HFI door bit is dropped the moment it is set, which is exactly what a raw read of
+			 * 0 immediately after the write looks like.  Print them, enable all four, retry. */
+			kprintf("dagu-hfi:   intr_en before=%08x %08x %08x %08x\n",
+			    Read32(kWinGmuWin, 0x5197u * 4u), Read32(kWinGmuWin, 0x5198u * 4u),
+			    Read32(kWinGmuWin, 0x5199u * 4u), Read32(kWinGmuWin, 0x519au * 4u));
+			for (unsigned e = 0; e < 4u; ++e) {
+				Write32(kWinGmuWin, (0x5197u + e) * 4u, 0xffffffffu);
+			}
+			Barrier();
+			kprintf("dagu-hfi:   intr_en after =%08x %08x %08x %08x\n",
+			    Read32(kWinGmuWin, 0x5197u * 4u), Read32(kWinGmuWin, 0x5198u * 4u),
+			    Read32(kWinGmuWin, 0x5199u * 4u), Read32(kWinGmuWin, 0x519au * 4u));
 			Write32(kWinGmuWin, 0x5194u * 4u, 1u);
 			Barrier();
 			kprintf("dagu-hfi:   doorbell by hand, raw immediately=0x%08x\n",
