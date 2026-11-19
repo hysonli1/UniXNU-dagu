@@ -2033,7 +2033,7 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 		GmuHfiRawTest(&device, config.hfi.cpu, (uint32_t)config.hfi.iova);
 	}
 	if (BootArg("dagu-gmu-hfi", 0, 1) != 0u) {
-	if (BootArg("dagu-gmu-sptprac", 1, 1) != 0u) {
+	if (BootArg("dagu-gmu-sptprac", 0, 1) != 0u) {
 		GmuSptpracEnable();
 	}
 		kprintf("dagu-hfi: GMU is %s; sending the minimal HFI startup\n",
@@ -2736,6 +2736,20 @@ bool GmuOobGpuSet(void)
 		    Read32(kWinGmuWin, kGmuGmu2HostIntrInfo));
 		Write32(kWinGmuWin, 0x5191u * 4u, 1u << ack);   /* drop what we set */
 		Barrier();
+	}
+	/* adreno_a6xx_gmu.c snapshot path: "Set fence to ALLOW mode so registers can be read"
+	 * (A6XX_GMU_AO_AHB_FENCE_CTRL = 0x23B10 words, so 0x24C40 here).  Every GX register read we
+	 * have made so far may have been behind a closed fence, which would make gx_gdscr look
+	 * collapsed even if the GMU powered GX. */
+	Write32(kWinGmuWin, 0x24c40u, 0u);
+	Barrier();
+	{
+		const uint32_t gx = Read32(kWinGpucc, 0x100cu);
+		const uint32_t fence = Read32(kWinGmuWin, 0x24c40u);
+		const uint32_t fenceStatus = Read32(kWinGmuWin, 0x24c4cu);
+		kprintf("dagu-hfi: fence allow: ctrl=0x%08x status=0x%08x gx_gdscr=0x%08x pwr_on=%u\n",
+		    fence, fenceStatus, gx, (gx >> 31) & 1u);
+		kprintf("dagu-hfi: (A6XX_GMU_AHB_FENCE_STATUS = 0x23B13 words, 0x24C4C here)\n");
 	}
 	return false;
 }
