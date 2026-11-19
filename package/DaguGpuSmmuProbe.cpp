@@ -3069,6 +3069,12 @@ void GmuHfiStartup(A650GmuDevice *device)
 			 * adreno_a6xx_gmu.c:377 before the GMU leaves reset); doing it with GX up lets the GPU
 			 * drive transactions into an SMMU that is not programmed yet, which faults silently and
 			 * resets the machine.  Keep it out of this path: read the status registers only. */
+			/* adreno_a6xx.c:1010 a6xx_gpu_keepalive() writes A6XX_GMU_GMU_PWR_COL_KEEPALIVE
+			 * (0x1F8C3 words, 0x1430C here) to ask the GMU to hold GX on.  Without it the GX
+			 * power state is only a snapshot and the first CSR read stalls the bus. */
+			Write32(kWinGmuWin, 0x1430cu, 1u);
+			Barrier();
+			kprintf("dagu-cp: keepalive=1 -> 0x%08x\n", Read32(kWinGmuWin, 0x1430cu));
 			const uint32_t pwrBefore = Read32(kWinGmuWin, 0x14340u);
 			kprintf("dagu-cp: sptprac before=0x%08x\n", pwrBefore);
 			kprintf("dagu-cp: tsb %08x %08x %08x %08x\n",
