@@ -1733,7 +1733,9 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 	 * region except HFI privileged-only, which clears AP[2] in the leaf; ours have always been
 	 * AP=01 (read/write at both privilege levels).  dagu-gmu-priv=1 reproduces nabu's model for
 	 * the icache and data windows. */
-	const unsigned privileged = BootArg("dagu-gmu-priv", 0, 1);
+	const unsigned privileged = BootArg("dagu-gmu-priv", 1, 1);   /* default on: a privileged
+	                                                                    * fetch on an AP=01 leaf
+	                                                                    * permission faults here */
 	if (privileged) {
 		for (unsigned i = 0; i < 4; ++i) {
 			if (i != 2u) {   /* 2 is the HFI window, unprivileged in kgsl as well */
@@ -1753,7 +1755,8 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 
 	const unsigned forced = BootArg("dagu-gmu-bank", 0xff, 0xff);
 	const unsigned bank = ChooseBank(g, 1u, forced);
-	kprintf("dagu-gmu: selected bank %u\n", bank);
+	kprintf("dagu-gmu: selected bank %u gmu memory %s\n", bank,
+	    privileged ? "privileged-only (AP=00)" : "read/write at both levels (AP=01)");
 	if (bank == 0xffu) {
 		kprintf("dagu-gmu: no free context bank; nothing written\n");
 		return;
