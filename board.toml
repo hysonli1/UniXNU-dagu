@@ -178,7 +178,7 @@ kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1"
                # CPU presentation: the display copies the client's surface into the
                # scanout it mapped (NativeLegacyDisplay.cpp:603/795/796).
                "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
-               "offline-legacy-retire=1",
+               "offline-legacy-retire=1", "offline-legacy-validate=1",
                # Userland visibility of the Data volume (APFS kext reads it). The other
                # sheng switches (disable-watchdogd/lite/appsync/staged-apps/no-lc/
                # boot-ui-focus4/offline-apfs-load) are consumed by sheng-side probe code
@@ -260,6 +260,12 @@ lba_bytes = 4096
 # （modeCount 保持 0）然后返回 false —— 这就是显示卡在 start 的根因。
 [adt.chosen.u32]
 "debug-enabled" = 1
+# /chosen/display-scale：FrontBoard 的 FBSDisplayMode 从 MobileGestalt 的
+# main-screen-scale 取 preferredScale，而 MobileGestalt 从 /chosen/display-scale 读
+# （nx769j、dby-w09、e5 三块板都是这个结论）。缺它时 preferredScale 保持 0，点尺寸算成
+# inf，SpringBoard 在 -[FBSDisplayMode _initWithWidth:height:preferredScale:] 断言。
+# 面板 1600x2560 像素，scale 2 → iPad 的 800x1280 点画布。
+"display-scale" = 2
 
 [adt.defaults.u32]
 "vmm-present" = 1

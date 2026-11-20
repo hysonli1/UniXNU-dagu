@@ -38,6 +38,7 @@
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSMetaClass.h>
@@ -114,19 +115,118 @@ void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, 
 	gFrameCalls++;
 }
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
+static uint32_t gBootWidth, gBootHeight, gBootStride;
+static IOService *gBootProvider;
+static IOPhysicalAddress gBootPhysical;
+static IOPhysicalLength gBootLength;
+static void *gBootVirtual;
+
+/* Qualified original request fields, same offsets as
+ * build/native-legacy-display/OriginalLegacyFramebufferABI.h (kRequestRect0/Rect1/Masks/
+ * Options/Dims/Surfaces). Read with memcpy: the record is packed.
+ */
+#define DAGU_REQ_RECT0     17u
+#define DAGU_REQ_RECT1     81u
+#define DAGU_REQ_MASKS     792u
+#define DAGU_REQ_OPTIONS   804u
+#define DAGU_REQ_DIMS      816u
+#define DAGU_REQ_SURFACES  2624u
+
+static uint32_t dagu_req_word(const void *request, unsigned offset)
+{
+	uint32_t value = 0;
+	if (request) {
+		memcpy(&value, (const unsigned char *)request + offset, sizeof(value));
+	}
+	return value;
+}
+
+/* DAGU-SWAP: why a swap was or was not accepted. The reason code is the validator's
+ * (1 request unknown, 2 no display/mapping, 3 bad slab, 4 surface checks, 5 blank,
+ * 0 accepted), and the request fields are what the compositor actually submitted, so
+ * a rejection can be read against the boot framebuffer geometry without guessing.
+ */
 static unsigned gValidationCalls;
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request,
                                             const void *surface)
 {
-	if (gValidationCalls < 8) {
-		kprintf("DAGU-DISPLAY P5: validate=%u accepted=%u reason=%u request=%p surface=%p\n",
-		        gValidationCalls + 1, accepted, reason, request, surface);
+	if (gValidationCalls < 6) {
+		OSObject *slots[4] = {};
+		if (request) {
+			memcpy(slots, (const unsigned char *)request + DAGU_REQ_SURFACES, sizeof(slots));
+		}
+		kprintf("DAGU-SWAP: validate=%u accepted=%u reason=%u request=%p surface=%p display=%ux%u\n",
+		        gValidationCalls + 1, accepted, reason, request, surface,
+		        (unsigned)gBootWidth, (unsigned)gBootHeight);
+		kprintf("DAGU-SWAP: reqdims=%ux%u rect0=%u,%u,%u,%u rect1=%u,%u,%u,%u\n",
+		        (unsigned)dagu_req_word(request, DAGU_REQ_DIMS),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_DIMS + 4),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_RECT0),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 4),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 8),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 12),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_RECT1),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 4),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 8),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 12));
+		kprintf("DAGU-SWAP: opts=0x%x,0x%x,0x%x masks=0x%x,0x%x,0x%x slots=%p,%p,%p,%p\n",
+		        (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 4),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 8),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_MASKS),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 4),
+		        (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 8),
+		        slots[0], slots[1], slots[2], slots[3]);
 	}
 	gValidationCalls++;
 }
-void native_legacy_surface_rejected(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t) {}
+
+/* DAGU-SWAP: the surface the request named, exactly as the validator measured it
+ * (the accessors are still zero stubs, so these stay 0 until they are implemented).
+ */
+static unsigned gSurfaceRejected;
+void native_legacy_surface_rejected(uint64_t width, uint64_t height, uint32_t format,
+                                    uint32_t planes, uint64_t stride, uint64_t allocation,
+                                    uint64_t memoryLength)
+{
+	if (gSurfaceRejected < 6) {
+		kprintf("DAGU-SWAP: surface_rejected w=%llu h=%llu fmt=0x%x planes=%u stride=%llu "
+		        "alloc=%llu memlen=%llu display=%ux%u\n",
+		        (unsigned long long)width, (unsigned long long)height, (unsigned)format,
+		        (unsigned)planes, (unsigned long long)stride, (unsigned long long)allocation,
+		        (unsigned long long)memoryLength, (unsigned)gBootWidth, (unsigned)gBootHeight);
+	}
+	gSurfaceRejected++;
+}
 // P5: one line per swap that reaches the scanout copy, plus its timing and the
 // retirement that follows it. Bounded so a failing loop cannot flood the log.
+/* DAGU-PAINT: a known pattern written straight into the scanout mapping, once. The
+ * boot log then answers whether the write path reaches the panel at all, independently
+ * of the surface source. The pixel format is 'ARGB' little-endian, i.e. bytes B,G,R,A,
+ * so 0xAARRGGBB is the value the compositor's BGRA surfaces would carry.
+ */
+static bool gPainted;
+static void dagu_paint(void)
+{
+	volatile unsigned char *base = (volatile unsigned char *)gBootVirtual;
+	unsigned stride = gBootStride ? gBootStride : gBootWidth * 4;
+	unsigned height = gBootHeight;
+	unsigned band = height / 4;
+
+	for (unsigned y = 0; y < height; y++) {
+		uint32_t value = (y < band) ? 0x00FF0000u :
+		    (y < band * 2) ? 0x0000FF00u :
+		    (y < band * 3) ? 0x000000FFu : 0x00FFFFFFu;
+		volatile uint32_t *row = (volatile uint32_t *)(base + (uint64_t)y * stride);
+		for (unsigned x = 0; x < gBootWidth; x++) {
+			row[x] = value;
+		}
+	}
+	kprintf("DAGU-PAINT: wrote 4 bands base=%p stride=%u %ux%u len=%llu\n",
+	        gBootVirtual, stride, (unsigned)gBootWidth, (unsigned)height,
+	        (unsigned long long)gBootLength);
+}
+
 static unsigned gTransferCalls, gCopyCalls, gRetireCalls;
 void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes)
 {
@@ -135,6 +235,10 @@ void native_legacy_transfer_observed(IOReturn status, const void *request, uint6
 		        gTransferCalls + 1, (unsigned)status, (unsigned long long)bytes, request);
 	}
 	gTransferCalls++;
+	if (!gPainted && gBootVirtual && gBootWidth && gBootHeight) {
+		gPainted = true;
+		dagu_paint();
+	}
 }
 void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes)
 {
@@ -160,15 +264,35 @@ void native_legacy_registration_observed(IOService *service)
 void native_legacy_gpu_fallback_observed(int) {}
 void native_legacy_vsync_observed(unsigned, unsigned) {}
 
-#pragma mark surfaces (nothing is described, so no swap validates)
+#pragma mark surfaces
 
-IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *) { return nullptr; }
-uint64_t native_legacy_surface_width(OSObject *) { return 0; }
-uint64_t native_legacy_surface_height(OSObject *) { return 0; }
-uint64_t native_legacy_surface_stride(OSObject *) { return 0; }
-uint64_t native_legacy_surface_allocation(OSObject *) { return 0; }
-uint32_t native_legacy_surface_format(OSObject *) { return 0; }
+/* DAGU-SURFACE: the legacy contract describes the surface a swap names. This board has
+ * no IOSurface introspection (the prelinked kext exports no IOSurface method), so the
+ * description is the buffer the display actually scans out: the GOP framebuffer,
+ * 1600x2560 BGRA with the stride the boot mapping implies, backed by the provider's
+ * first device-memory range. NativeLegacyDisplay's transfer path copies into exactly
+ * this buffer, so the validator's bounds check is meaningful rather than nominal.
+ */
+static IOMemoryDescriptor *gBootDescriptor;
+
+IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *)
+{
+	/* getDeviceMemoryWithIndex(0) answered an object of length 0 (memlen=0 in the
+	 * swap report), so the descriptor is built from the mapping physical range:
+	 * its length is exactly stride * height, the bound the validator checks.
+	 */
+	if (!gBootDescriptor && gBootPhysical && gBootLength) {
+		gBootDescriptor = IODeviceMemory::withRange(gBootPhysical, gBootLength);
+	}
+	return gBootDescriptor;
+}
+uint64_t native_legacy_surface_width(OSObject *) { return gBootWidth; }
+uint64_t native_legacy_surface_height(OSObject *) { return gBootHeight; }
+uint64_t native_legacy_surface_stride(OSObject *) { return gBootStride; }
+/* 'ARGB' little-endian is the BGRA byte order nativeBgra() takes: one plane, 32bpp. */
+uint32_t native_legacy_surface_format(OSObject *) { return 0x42475241u; }
 uint32_t native_legacy_surface_planes(OSObject *) { return 0; }
+uint64_t native_legacy_surface_allocation(OSObject *) { return (uint64_t)gBootStride * gBootHeight; }
 
 #pragma mark gates (all off)
 
@@ -196,6 +320,13 @@ bool native_legacy_gop_mapping_observed(IOService *provider, IOMemoryMap *mappin
                                         uint32_t width, uint32_t height)
 {
 	gObsGop++;
+	gBootWidth = width;
+	gBootHeight = height;
+	gBootProvider = provider;
+	gBootStride = (height && mapping) ? (uint32_t)(mapping->getLength() / height) : 0;
+	gBootPhysical = mapping ? mapping->getPhysicalAddress() : 0;
+	gBootLength = mapping ? mapping->getLength() : 0;
+	gBootVirtual = mapping ? (void *)(uintptr_t)mapping->getVirtualAddress() : nullptr;
 	if (gObsGop <= 3) {
 		kprintf("DAGU-DISPLAY OBS: gop_mapping_observed(provider=%p map=%p) "
 		        "phys=0x%llx len=0x%llx %ux%u call=%u\n",

@@ -296,3 +296,63 @@ kernel/kernel.macho  c01eb1e98995b6f85d92e457b953ee1b6b602e253a5d6d714f7a0acfdcc
 boot/boot.img        3f37d91a72c43fc17ae154dcc196f3718e7f04951f2400c57fa607bbfbb469f1
 strings kernel.macho | grep -c DAGU-IPS = 7
 ```
+## 9. 2026-11-20 结案：根因是设备树缺 `display-scale`
+
+**结论**：SpringBoard 与 mediaserverd 的 `sig=5` 全部来自一件事——
+`FBSDisplayMode.preferredScale` 来自 MobileGestalt 的 main-screen-scale，
+而 MobileGestalt 读 **`/chosen/display-scale`**。我们从没写过这个属性，
+于是 scale=0，点尺寸算成 `inf`，FBS 判定模式非法并断言。
+
+**修法只有一个属变**：
+
+```toml
+[adt.chosen.u32]
+"display-scale" = 2        # 1600×2560 像素 → 800×1280 点
+```
+
+**真机结果**（同一张镜像）：
+
+| 指标 | 修之前 | 修之后 |
+|---|---|---|
+| SpringBoard 崩溃 | 14 次 | **0** |
+| mediaserverd 崩溃 | 8 次 | **0** |
+| `DAGU-BRK` / `DAGU-STK` | 6 / 1 | **0 / 0** |
+| 进程数 | 99~107 | **133** |
+
+旁证：同项目的 **nx769j / dby-w09 / e5** 三块板是同一结论，说明这是这类移植的通用坑。
+
+### 断言原文怎么拿到的
+
+靠 `DAGU-STK`（在 `exit_with_reason` 里 `copyin` 用户栈、只打印 ≥8 字符的可打印串）：
+
+```
+DAGU-STK: 0x141d33891+0  FBSDisplayMode cannot be configured as requested :
+        <FBSDisplayMode: 0x141d2d5f0; infxinf@0x (1600x2560/0) 60Hz sRGB SDR>
+```
+
+`infxinf@0x (1600x2560/0)` 直接指出 scale=0。**没有这一步，只会知道"FBS 里某处 brk"。**
+
+### 后续：swap 通了，但屏幕仍是文字控制台
+
+| 阶段 | 结果 |
+|---|---|
+| `verify_swap failed` | 506 次 → **0** |
+| `DAGU-SWAP` | `validate=N accepted=1 reason=0` |
+| surface 7 个访问器 | w=1600 h=2560 fmt=`0x42475241`(BGRA) stride=6400 alloc=16384000 |
+| `_descriptor` | 从 0 修成 `IODeviceMemory::withRange(phys,16384000)`，才让 `memlen` 非 0 |
+| **屏幕** | ❌ **仍是内核文字控制台** |
+
+原因：surface 描述的是**扫描输出缓冲本身**，所以 transfer 是 framebuffer→framebuffer
+（自己传给自己）。官方文档的正解是 **`IOSurfaceRoot` 工厂创建默认 surface**，
+并校验其 backing memory 与 geometry。
+
+**21H461 的硬约束**：kernelcache 里 C++ 修饰名全为 0
+（`__ZN25IOMobileFramebufferLegacy`、`__ZN9IOSurface`、`__ZNK9IOSurface`、`__ZN13IOSurfaceRoot` 计数皆 0），
+参考板靠 24A446 集合的 per-kext symtab 取地址，我们没有这份表 ⇒ **IOSurface 方法只能靠内容定位重建**
+（和 `IOMobileFramebufferLegacy` 的 180 方法同一套办法）。
+
+**下一步顺序**（官方 `porting/display.md` Step 2.3 要求）：
+
+1. **先做"已知帧到屏"**：往 `bootMapping` 写一个已知图案，屏幕变了 ⇒ 写通路正常，只差源；
+   没变 ⇒ 写通路本身有问题，优先查它（比 IOSurface 内省便宜一个数量级）。
+2. 再做 IOSurface 内省（定位 getters + 工厂），让 7 个访问器描述**合成器的真实 surface**。

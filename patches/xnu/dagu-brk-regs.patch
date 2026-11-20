@@ -1,0 +1,157 @@
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index 1adb7fd..270aa9c 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -115,7 +115,8 @@ ux_exception(int                        exception,
+  */
+ extern struct arm_saved_state *get_user_regs(thread_t);
+ extern void dagu_brk_note(int pid, const char *comm, uint64_t exception, uint64_t code,
+-    uint64_t subcode, uint64_t pc, uint64_t lr, uint64_t sr_start);
++    uint64_t subcode, uint64_t pc, uint64_t lr, uint64_t sr_start,
++    const uint64_t regs[11]);
+ kern_return_t
+ handle_ux_exception(thread_t                    thread,
+     int                         exception,
+@@ -195,11 +196,22 @@ handle_ux_exception(thread_t                    thread,
+ 				}
+ 				vm_shared_region_deallocate(dagu_sr);
+ 			}
++			/* dagu-brk-regs: x0-x8, sp and fp as they were at the BRK, so the
++			 * exit path can read the user stack the assertion message sits on. */
++			uint64_t dagu_regs[11] = { 0 };
++			if (dagu_state) {
++				for (unsigned dagu_index = 0; dagu_index < 9; dagu_index++) {
++					dagu_regs[dagu_index] =
++					    (uint64_t)get_saved_state_reg(dagu_state, dagu_index);
++				}
++				dagu_regs[9] = (uint64_t)get_saved_state_sp(dagu_state);
++				dagu_regs[10] = (uint64_t)get_saved_state_fp(dagu_state);
++			}
+ 			dagu_brk_note(proc_getpid(p), p->p_comm, (uint64_t)exception, (uint64_t)code,
+ 			    (uint64_t)subcode,
+ 			    dagu_state ? (uint64_t)get_saved_state_pc(dagu_state) : 0,
+ 			    dagu_state ? (uint64_t)get_saved_state_lr(dagu_state) : 0,
+-			    dagu_srbase);
++			    dagu_srbase, dagu_regs);
+ 		}
+ 		threadsignal(thread, ux_signal, code, TRUE);
+ 	}
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 71b9352..01cc036 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -893,6 +893,9 @@ struct dagu_brk_record {
+ 	uint64_t pc;
+ 	uint64_t lr;
+ 	uint64_t sr_start;
++	uint64_t regs[9];
++	uint64_t sp;
++	uint64_t fp;
+ 	char     comm[17];
+ };
+ 
+@@ -901,7 +904,7 @@ static uint32_t dagu_brk_seq;
+ 
+ void
+ dagu_brk_note(int pid, const char *comm, uint64_t exception, uint64_t code, uint64_t subcode,
+-    uint64_t pc, uint64_t lr, uint64_t sr_start)
++    uint64_t pc, uint64_t lr, uint64_t sr_start, const uint64_t regs[11])
+ {
+ 	struct dagu_brk_record *record = &dagu_brk_ring[dagu_brk_seq % DAGU_BRK_RING];
+ 
+@@ -912,6 +915,11 @@ dagu_brk_note(int pid, const char *comm, uint64_t exception, uint64_t code, uint
+ 	record->pc = pc;
+ 	record->lr = lr;
+ 	record->sr_start = sr_start;
++	for (unsigned index = 0; index < 9; index++) {
++		record->regs[index] = regs[index];
++	}
++	record->sp = regs[9];
++	record->fp = regs[10];
+ 	memset(record->comm, 0, sizeof(record->comm));
+ 	if (comm) {
+ 		strlcpy(record->comm, comm, sizeof(record->comm));
+@@ -919,6 +927,58 @@ dagu_brk_note(int pid, const char *comm, uint64_t exception, uint64_t code, uint
+ 	record->seq = ++dagu_brk_seq;
+ }
+ 
++static char dagu_brk_window[1024];
++static char dagu_brk_text[256];
++
++/* The exception handler thread has another address space, so the user window is read
++ * from exit_with_reason(), i.e. from the dying process itself.
++ */
++static void
++dagu_brk_strings(uint64_t address, size_t length)
++{
++	size_t start = 0;
++	int in_run = 0;
++	int shown = 0;
++	int error;
++
++	if (length > sizeof(dagu_brk_window)) {
++		length = sizeof(dagu_brk_window);
++	}
++	error = copyin((user_addr_t)address, dagu_brk_window, length);
++	if (error != 0) {
++		printf("DAGU-STK: copyin 0x%llx len=%zu errno=%d\n",
++		    (unsigned long long)address, length, error);
++		return;
++	}
++	for (size_t index = 0; index <= length; index++) {
++		int printable = index < length && dagu_brk_window[index] >= 0x20 &&
++		    dagu_brk_window[index] < 0x7f;
++
++		if (printable) {
++			if (!in_run) {
++				start = index;
++				in_run = 1;
++			}
++		} else if (in_run) {
++			size_t run = index - start;
++			in_run = 0;
++			if (run >= 8 && shown < 16) {
++				size_t take = run > sizeof(dagu_brk_text) - 1 ?
++				    sizeof(dagu_brk_text) - 1 : run;
++
++				memcpy(dagu_brk_text, dagu_brk_window + start, take);
++				dagu_brk_text[take] = 0;
++				printf("DAGU-STK: 0x%llx+%zu %s\n",
++				    (unsigned long long)address, start, dagu_brk_text);
++				shown++;
++			}
++		}
++	}
++}
++
++#define DAGU_USER_MIN 0x100000000ULL
++#define DAGU_USER_MAX 0x200000000ULL
++
+ void
+ dagu_brk_dump(int pid, const char *comm)
+ {
+@@ -934,6 +994,24 @@ dagu_brk_dump(int pid, const char *comm)
+ 		printf("DAGU-BRK: pid=%d comm=%s exc=0x%llx code0=0x%llx pc=0x%llx lr=0x%llx srbase=0x%llx seq=%u\n",
+ 		    record->pid, comm ? comm : record->comm, record->exception, record->code,
+ 		    record->pc, record->lr, record->sr_start, record->seq);
++		printf("DAGU-BRK: x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
++		    record->regs[0], record->regs[1], record->regs[2], record->regs[3]);
++		printf("DAGU-BRK: x4=0x%llx x5=0x%llx x6=0x%llx x7=0x%llx x8=0x%llx\n",
++		    record->regs[4], record->regs[5], record->regs[6], record->regs[7],
++		    record->regs[8]);
++		printf("DAGU-BRK: sp=0x%llx fp=0x%llx\n", record->sp, record->fp);
++		if (record->sp >= DAGU_USER_MIN && record->sp < DAGU_USER_MAX) {
++			dagu_brk_strings(record->sp, 1024);
++		}
++		if (record->fp >= DAGU_USER_MIN && record->fp < DAGU_USER_MAX) {
++			dagu_brk_strings(record->fp, 256);
++		}
++		for (unsigned reg = 0; reg < 2; reg++) {
++			if (record->regs[reg] >= DAGU_USER_MIN &&
++			    record->regs[reg] < DAGU_USER_MAX) {
++				dagu_brk_strings(record->regs[reg], 256);
++			}
++		}
+ 		shown++;
+ 	}
+ }
