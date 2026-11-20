@@ -58,7 +58,11 @@ static const unsigned kExpectedLegacySize = 0x18a0;
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void dagu_legacy_display_static_init(void)
     __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
+extern "C" void dagu_gop_presenter_static_init(void)
+    __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
+extern "C" IOService *native_gop_presenter_create(void);
+extern "C" void native_gop_presenter_set_source(IOService *presenter, IOService *source);
 
 static IOService *daguPendingDisplay;
 
@@ -98,13 +102,55 @@ void native_legacy_pm_observed(unsigned step, IOReturn status, unsigned long ord
 	obsReport("pm_observed(step status ordinal)", &gObsPm, step, (unsigned)status,
 	          (unsigned long long)ordinal);
 }
-void native_legacy_frame_observed(unsigned, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {}
+static unsigned gFrameCalls;
+void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, uint64_t miny,
+                                  uint64_t maxx, uint64_t maxy)
+{
+	if (gFrameCalls < 8) {
+		kprintf("DAGU-DISPLAY P5: frame=%u kind=%u lit=%llu box=%llu,%llu-%llu,%llu\n",
+		        gFrameCalls + 1, kind, (unsigned long long)count, (unsigned long long)minx,
+		        (unsigned long long)miny, (unsigned long long)maxx, (unsigned long long)maxy);
+	}
+	gFrameCalls++;
+}
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
-void native_legacy_swap_validation_observed(bool, unsigned, const void *, const void *) {}
+static unsigned gValidationCalls;
+void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request,
+                                            const void *surface)
+{
+	if (gValidationCalls < 8) {
+		kprintf("DAGU-DISPLAY P5: validate=%u accepted=%u reason=%u request=%p surface=%p\n",
+		        gValidationCalls + 1, accepted, reason, request, surface);
+	}
+	gValidationCalls++;
+}
 void native_legacy_surface_rejected(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t) {}
-void native_legacy_transfer_observed(IOReturn, const void *, uint64_t) {}
-void native_legacy_copy_timing_observed(uint64_t, uint64_t) {}
-void native_legacy_retirement_observed(IOService *) {}
+// P5: one line per swap that reaches the scanout copy, plus its timing and the
+// retirement that follows it. Bounded so a failing loop cannot flood the log.
+static unsigned gTransferCalls, gCopyCalls, gRetireCalls;
+void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes)
+{
+	if (gTransferCalls < 8) {
+		kprintf("DAGU-DISPLAY P5: transfer=%u status=0x%x bytes=%llu request=%p\n",
+		        gTransferCalls + 1, (unsigned)status, (unsigned long long)bytes, request);
+	}
+	gTransferCalls++;
+}
+void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes)
+{
+	if (gCopyCalls < 8) {
+		kprintf("DAGU-DISPLAY P5: copy=%u ticks=%llu bytes=%llu\n", gCopyCalls + 1,
+		        (unsigned long long)ticks, (unsigned long long)bytes);
+	}
+	gCopyCalls++;
+}
+void native_legacy_retirement_observed(IOService *)
+{
+	if (gRetireCalls < 8) {
+		kprintf("DAGU-DISPLAY P5: retire=%u\n", gRetireCalls + 1);
+	}
+	gRetireCalls++;
+}
 void native_legacy_registration_observed(IOService *service)
 {
 	obsReport("registration_observed(registryID)", &gObsReg,
@@ -126,7 +172,18 @@ uint32_t native_legacy_surface_planes(OSObject *) { return 0; }
 
 #pragma mark gates (all off)
 
-bool native_legacy_prepare_scanout(void) { return false; }
+// P5: the CPU presentation path asks this before every frame copy. dagu has no
+// boot-progress scanout owner, so the copy may always take the surface (the
+// reference answers true when boot_progress_prepare_scanout is absent).
+static unsigned gPrepareCalls;
+bool native_legacy_prepare_scanout(void)
+{
+	if (gPrepareCalls < 3) {
+		kprintf("DAGU-DISPLAY P5: prepare_scanout call=%u -> true\n", gPrepareCalls + 1);
+	}
+	gPrepareCalls++;
+	return true;
+}
 bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) { return false; }
 bool native_legacy_set_refresh_properties(void *) { return false; }
 bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
@@ -189,6 +246,7 @@ void native_legacy_display_probe(void)
 	kprintf("DAGU-DISPLAY P3: preModLoad handle=%p kext=%s\n", handle, g_kernel_kmod_info.name);
 	if (!handle) return;
 	dagu_legacy_display_static_init();
+	dagu_gop_presenter_static_init();
 	const bool loaded = OSMetaClass::postModLoad(handle);
 	kprintf("DAGU-DISPLAY P3: own initializer run, postModLoad failed=%u\n", loaded);
 	if (loaded) return;
@@ -361,7 +419,24 @@ void native_legacy_display_late_probe(void)
 		        progressBefore, progressAfter, progressAfter != progressBefore, ordinal);
 		kprintf("DAGU-DISPLAY P4: not published: stage=%u meta=0 init=1 surface=%u probe=%u start=%u dt=%u\n",
 		        started ? 10u : 5u, surfaceFound, probeMatch, started, dtAttached);
-		if (!started) {
+		if (started) {
+			// The frame path the OS drives: the presenter the transport service hands
+			// frames to. It lives beside the display on the resource service, not under
+			// the display node (the original display code enumerates that node's children).
+			IOService *home = IOService::getResourceService();
+			IOService *presenter = native_gop_presenter_create();
+			bool presenterAttached = false;
+			if (presenter) native_gop_presenter_set_source(presenter, nub);
+			const bool presenterStarted = presenter && home && presenter->init() &&
+			                              (presenterAttached = presenter->attach(home)) &&
+			                              presenter->start(home);
+			kprintf("DAGU-DISPLAY P5: presenter=%p attached=%u started=%u\n",
+			        presenter, presenterAttached, presenterStarted);
+			if (!presenterStarted) {
+				if (presenterAttached) presenter->detach(home);
+				OSSafeReleaseNULL(presenter);
+			}
+		} else {
 			kprintf("DAGU-DISPLAY P3: start refused; detaching so the node stays clean\n");
 			display->detach(nub);
 		}

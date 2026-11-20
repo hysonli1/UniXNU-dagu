@@ -1034,3 +1034,61 @@ KERNEL_RC=0  BOOT_RC=0  （Undefined symbols / duplicate symbol 均为 0）
 kernel/kernel.macho  adb9aca87cdd38aee28f82e6941d486e10013619746b1aa5dfeecb396adb2dfa
 boot/boot.img        2c34ccc03a461e21fb9aaeab29f7c4def2650b8a41c6fb349926fd93cbba6450
 ```
+
+---
+
+## 19. P5：CPU 呈现链（本轮）
+
+### 19.1 改动
+
+1. **presenter 进 archive + 初始化**（差异表第④项）
+   - `board.toml` 的 archives 条目改为 `"build-gop-display-dagu.py --with-presenter"`，
+     `[kernel.embedded_components] GopFramebuffer` 同步改成同一字符串——`kernel.py:125` 要求
+     "该命令在 archives 里恰好出现一次"，两处必须逐字相同，否则硬报错；
+   - glue 里加 `__asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp")` 别名，并在 probe 中与显示类的
+     initializer 一起调用（对齐 `LegacyDisplayProbe.cpp:501`）；
+   - start 成功后：`native_gop_presenter_create()` → `native_gop_presenter_set_source(presenter, nub)`
+     → `attach(IOresourceService)` → `start(home)`，打印
+     `DAGU-DISPLAY P5: presenter=%p attached=%u started=%u`。
+2. **CPU 呈现开关**：`offline-legacy-transfer=1`、`offline-legacy-cpu-present=1`、`offline-legacy-retire=1`。
+3. **P5 观测**（每条最多 8 行）：
+   - `native_legacy_prepare_scanout` 由 `false` 改成 **`true`**。这是硬阻塞：组件在
+     `NativeLegacyDisplay.cpp:628/662/719/737` 用它作前置，返回 false 时直接
+     `native_legacy_transfer_observed(kIOReturnNotReady,…)` 并放弃这一帧。参考实现里
+     `boot_progress_prepare_scanout` 不存在时也返回 true（`LegacyDisplayProbe.cpp:103`）。
+   - `transfer` / `copy` / `retire` / `frame` / `validate` 五个 observer 各打一行，带参数。
+
+### 19.2 判据与已知的下一个阻塞
+
+- 若出现 `P5: validate=1 accepted=1` → 帧开始进校验；随后应看到
+  `P5: prepare_scanout`、`P5: copy`、`P5: frame`、`P5: retire`，屏幕应变画面。
+- 若出现 `P5: validate … accepted=0 reason=<n>` → **面描述符是空的**：我们的
+  `native_legacy_surface_width/height/stride/allocation/format/planes` 全部返回 0、
+  `native_legacy_surface_descriptor` 返回 nullptr，校验器必然拒绝。
+  参考板把这 7 个函数用 `.set` 绑到原始 IOSurface getter 上
+  （`build-gop-legacy-display.py:145-155`，地址 `0xfffffff004b9ea…`/`0xfffffff004b9eb…`，是本板内核里的 IOSurface 代码）；
+  **dagu 必须在自己的 IOSurface extent 里按内容找出这 7 条 getter**（形如 `ldr w0,[x0,#128]` 的 4 指令叶子），
+  这是下一轮的首要任务。
+- 若连 `P5: validate` 都没有 → 说明用户态客户端没有发起 swap（SpringBoard `sig=5` 仍在崩，
+  没有内容可显示）；那时要报告的是"谁该触发 swap"，而不是继续改内核。
+
+### 19.3 本轮新增/保留的日志一览
+
+```
+DAGU-DISPLAY P5: presenter=… attached=… started=…
+DAGU-DISPLAY P5: prepare_scanout call=1 -> true
+DAGU-DISPLAY P5: validate=1 accepted=? reason=… request=… surface=…
+DAGU-DISPLAY P5: transfer=1 status=0x… bytes=… request=…
+DAGU-DISPLAY P5: copy=1 ticks=… bytes=…
+DAGU-DISPLAY P5: frame=1 kind=… lit=… box=…
+DAGU-DISPLAY P5: retire=1
+```
+
+### 19.4 构建结果
+
+```
+KERNEL_RC=0  BOOT_RC=0  （Undefined symbols / duplicate symbol 均为 0）
+kernel_args 含 offline-legacy-gop/transfer/cpu-present/retire
+kernel/kernel.macho  8a87ab51add2bc2134a0aa5b15515aaa5517bc6f489ce5dcfefb1f099de20b2f
+boot/boot.img        719c1af19ddc8c39b40c096f74a7b76caf0dc21522d6c35acebd9868b10ddd56
+```

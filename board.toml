@@ -73,7 +73,7 @@ archives = [
   # 显示：GopFramebuffer 是 build_stage=embedded + build=[]，写 component:GopFramebuffer 会静默空转。
   # 板级脚本必须产出 build/native-legacy-display/libNativeLegacyDisplay.late.a 与 build-report.json，
   # 因为 build-xnu-4k-baseline.sh:682 会校验 archive_sha256 和每个 source_sha256。
-  "build-gop-display-dagu.py",
+  "build-gop-display-dagu.py --with-presenter",
 ]
 
 
@@ -84,7 +84,7 @@ patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches
 # 组件 ID -> 它的 archive 命令。kernel.py:119-128 要求该命令在 archives 里恰好出现一次，
 # 且同名组件不得再有 component: 条目（否则报错或静默空转）。
 [kernel.embedded_components]
-GopFramebuffer = "build-gop-display-dagu.py"
+GopFramebuffer = "build-gop-display-dagu.py --with-presenter"
 
 [device_tree]
 source = "device:dts/dagu.dts"
@@ -174,7 +174,11 @@ kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1"
                # startHardware() 第一句就是 if(offline-legacy-gop != 1) return false
                # (NativeLegacyDisplay.cpp:993)，且它排在 mapDeviceMemoryWithIndex 之前，
                # 关着就永远验证不了映射。
-               "offline-legacy-gop=1"]
+               "offline-legacy-gop=1",
+               # CPU presentation: the display copies the client's surface into the
+               # scanout it mapped (NativeLegacyDisplay.cpp:603/795/796).
+               "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
+               "offline-legacy-retire=1"]
 
 # No serial console on this tablet: the entry probe paints stage bars on the
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is
