@@ -479,3 +479,100 @@ CX 未上电（实测 `cx_on=1`）、`tsb` 读本身（现在 `rbbm_status` 能�
 `kernel_args` **19 条**，所有 GPU 探针由 boot-arg 门控
 （`dagu-cmddb=1` + `dagu-gpu-power=6` + `dagu-gmu=2` + `dagu-gmu-hfi=1`），
 **默认启动完全不碰 GPU**，机器可用。
+## GPU 当前状态（2026-11-21 07:10 快照，commit `7236500`）
+
+> 这一节描述**当前磁盘上的真实状态**。中间的反复改动（删了又恢复）不写在这里，
+> 只写结论；git 历史里能查到每一步。
+
+### 一、当前状态：移植完成的 base 版本，GPU 不运行
+
+```
+package/A650/                          移植的 A650 驱动（来自 UniXNU-sm8250-common）
+├── A650Gmu.c / .h                     GMU 冷启动（RSC/PDC、固件、boot 寄存器、HFI）
+├── A650GmuPower.c / .h                CX 上电、GPU 时钟、AOP cmd-db 解析
+├── A650GmuRegions.c / .h              a650_gmu.bin 区域表
+├── DaguA650GmuEntry.c                 入口：dagu-a650=<level>
+├── DaguA650Platform.cpp               平台胶水：窗口映射、内存、延时、回调实现
+├── firmware/                          7 个固件 + FIRMWARE.md（用户授权入库）
+└── tests/                             参考项目的主机测试 + run-host-tests.sh
+
+board.toml archives:  build-dagu-a650-gmu.py   ← kit 真的在编译、链接进内核
+kernel_args:          dagu-a650=2              ← 只打印，不碰任何寄存器
+```
+
+**真机构建与运行验证**（`4f3b7f0b…` / kernel `f2cf3477…`）：
+
+```
+进程 95   panic 0   SpringBoard 崩 0   accepted=4   运行 173 秒
+dagu-a650: kit linked chip_id=0x06050002 windows=3 core=0x30000 rscc=0x10000 pdc=0x10000
+dagu-a650: cold_start=0x… load_and_start_hfi=0x… build_startup=0x…
+```
+
+**四个档位的实际行为**：
+
+| 档位 | 行为 | 安全性 |
+|---|---|---|
+`dagu-a650=0`（默认） | 立即返回 | 安全 |
+`dagu-a650=1` | 打印 kit 形状 | 安全 |
+**`dagu-a650=2`** | **打印形状 + 三个入口地址** | **安全（当前状态，真机验证过）** |
+`dagu-a650=3` | 调 `A650GmuBringup(3)` → `A650GmuClocksEnable(6)` → `A650GmuLoadAndStartHfi` | ❌ **整机死机** |
+
+### 二、已经验证的事实
+
+| 项 | 结论 | 依据 |
+|---|---|---|
+移植来源 | `UniXNU-sm8250-common` @ `a67a9bf` | 比 `feeds.toml` 钉的 `166235ec` 新，含 `52bab45`（`A650GmuSetFreq`，HFI vote 与 OOB 解耦） |
+移植忠实度 | ✅ 主机测试 PASS | `A650GmuRegionsTests`，含**真实固件**：`planner success, 16 blocks, 41292 payload bytes of 41548` |
+芯片识别 | ✅ `chip_id=0x06050002` | SM8250-AC，与 `alioth` 同颗 |
+窗口映射 | ✅ `core=0x3d6a000/0x30000` 三窗口 | 与 kit 要求一致 |
+固件加载 | ✅ `fw=41548` | sha `df79fa84…` |
+首次硬件读 | ⚠️ `win=0 off=0x14000 value=0` | 这是 `GMU_CM3_SYSRESET`，kit 要求读到 1 |
+
+### 三、失败点与根因判断
+
+**只做 `LoadAndStartHfi` 时**（不带上电/时钟）：
+
+```
+LoadAndStartHfi -> Busy
+  phase=1  write_attempts=0  read_attempts=1  poll_reads=0
+  r32 win=0 off=0x14000 value=0x00000000 ret=0
+```
+
+kit 源码判据（`A650Gmu.c:143-144`）：读 `GMU_CM3_SYSRESET`，**值必须为 1**（GMU 处于复位保持），否则返回 `Busy`。
+
+⇒ **我们的 GMU 不在复位保持状态。** 最可能的原因：**没有先上电和供时钟**——参考 README 明确要求先跑 `A650GpuBringup`（modes 1–3：GCC、`gpu_cx_gdsc` 上电、两个 SMMU 时钟）和 `A650GmuClocksEnable`（mode 6：GPLL0 votes、`gpu_cc_gmu_clk_src` 200 MHz、五个 GMU 分支）。
+
+**补上这两步后**：**整机死机，且没有任何日志**（`bootlog/` 下连目录都没有）。
+
+⇒ 挂点在 `A650GpuBringup` 或 `A650GmuClocksEnable` 里面，而那两步**要写 GCC / GDSC / 时钟寄存器**——写操作比读操作危险得多（读挂是总线 stall，写挂是直接锁死）。
+
+### 四、下一步（下次接手从这里开始）
+
+**不要再一次性跑完整的 bringup。** 拆成单步，一次只做一个操作：
+
+```
+dagu-a650=10   →  只做 A650GpuBringup 的只读部分（mode 1，README 说 never writes）
+dagu-a650=11   →  只做 gcc_gpu_cfg_ahb_clk 使能
+dagu-a650=12   →  只做 gpu_cx_gdsc 上电
+dagu-a650=13   →  只做两个 SMMU 时钟
+dagu-a650=14   →  只做 A650GmuClocksEnable
+dagu-a650=3    →  全部串起来（当前会死机的那个）
+```
+
+**第一步用 mode 1（从不写）**，先验证窗口映射和 GCC 读是否正常——那一步绝对安全，能确定问题在"读"还是"写"。
+
+### 五、参考资料与恢复路径
+
+| 资源 | 位置 |
+|---|---|
+参考实现 | `mirror/refs/UniXNU-sm8250-common/kits/Sm8250Platform/` |
+寄存器地图 / 上电时序 | `plans/GPU/GPU-KERNEL-NOTES.md`（§6 上电时序、§7 读 CSR 条件、§11 排除清单） |
+参考项目逐项对照 | `plans/GPU/SM8250-COMMON-ANALYSIS.md`（845 行） |
+旧手搓探针（含 SMMU 映射实现） | git tag `gpu-probe-v1-20261121` |
+移植/固件/测试的中间提交 | `abf3fa3`（固件入库）、`022f627`（kit 首次编入）、`cc13087`（入口修正） |
+
+### 六、已知缺口（记录在案，不是猜测）
+
+1. **`iova == pa`**：四块 GMU 内存区（icache/dummy/log/hfi）没有真实的 SMMU 上下文映射，GMU 通过自己的 SMMU 访问时可能失败。
+2. **GPU 主体窗口 `0x3d00000` 故意不映射**：mode 3/6 都不读它；历史上读这个块三次都挂总线。
+3. **`A650GmuClocksEnable` 依赖的 OPP/频率表**：cmd-db 里没有，参考实现也是硬编码自 DTS opp，我们用的是 kit 的默认表。
