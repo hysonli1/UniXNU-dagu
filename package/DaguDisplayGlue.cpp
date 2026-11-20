@@ -33,9 +33,6 @@
 //   native_adreno_fences*  false; native_gpu_trace_*  0 / empty;
 //   native_legacy_backend_guard  panic: an unclassified original backend slot must
 //                          never return.
-//   native_legacy_backend_fallback  the enumeration build's counterpart: it reports the
-//                          slot and returns, so one start lists them all. The component's
-//                          LEAF macro decides which of the two a slot calls.
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOKitKeys.h>
@@ -695,6 +692,30 @@ void native_legacy_display_probe(void)
 	kprintf("DAGU-DISPLAY P1: parent=%s parentSize=0x%x\n",
 	        parent ? parent->getClassName() : "(none)", parent ? parent->getClassSize() : 0);
 
+	// LegacyDisplayProbe.cpp:510 checks the three-name chain on the instance
+	// (metaCast("IOMobileFramebufferLegacy") && metaCast("IOMobileFramebuffer") && metaCast("IOService")).
+	// At P1 only the metaclasses exist, so the same three names are walked as a superclass chain.
+	{
+		const OSSymbol *fbName = OSSymbol::withCString("IOMobileFramebuffer");
+		const OSSymbol *svName = OSSymbol::withCString("IOService");
+		const OSMetaClass *fbMeta = fbName ? OSMetaClass::getMetaClassWithName(fbName) : nullptr;
+		const OSMetaClass *svMeta = svName ? OSMetaClass::getMetaClassWithName(svName) : nullptr;
+		if (fbName) fbName->release();
+		if (svName) svName->release();
+		bool sawFramebuffer = false, sawService = false;
+		for (const OSMetaClass *walk = meta; walk; walk = walk->getSuperClass()) {
+			if (walk == fbMeta) sawFramebuffer = true;
+			if (walk == svMeta) sawService = true;
+		}
+		const bool chain = sawFramebuffer && sawService;
+		kprintf("DAGU-DISPLAY P1: parent chain legacy->IOMobileFramebuffer->IOService match=%u\n",
+		        (unsigned)chain);
+		if (!chain) {
+			kprintf("DAGU-DISPLAY P1: parent chain rejected; display bring-up stops here\n");
+			return;
+		}
+	}
+
 	// --- P3: register the owned class and create the display -------------------
 	void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
 	kprintf("DAGU-DISPLAY P3: preModLoad handle=%p kext=%s\n", handle, g_kernel_kmod_info.name);
@@ -911,29 +932,6 @@ __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *
 	panic("NativeLegacyDisplay: unclassified backend slot %u (display %p, caller %p)",
 	      slot, display, caller);
 	__builtin_unreachable();
-}
-
-// Enumeration build: the component's LEAF macro routes every unclassified backend slot
-// here and then returns kIOReturnSuccess. Three reports per slot and 60 lines in total
-// keep a polled slot from flooding the log while the order of first appearance stays
-// readable. compile-time sized: eight distinct slots is more than the roster has leaves.
-static unsigned gFallbackLines;
-static struct { unsigned slot, reported; } gFallbackSlots[8];
-static unsigned gFallbackSlotCount;
-void native_legacy_backend_fallback(unsigned slot, void *display, void *caller)
-{
-	unsigned *reported = nullptr;
-	for (unsigned index = 0; index < gFallbackSlotCount; index++) {
-		if (gFallbackSlots[index].slot == slot) reported = &gFallbackSlots[index].reported;
-	}
-	if (!reported && gFallbackSlotCount < sizeof(gFallbackSlots) / sizeof(gFallbackSlots[0])) {
-		gFallbackSlots[gFallbackSlotCount].slot = slot;
-		reported = &gFallbackSlots[gFallbackSlotCount++].reported;
-	}
-	if (!reported || *reported >= 3 || gFallbackLines >= 60) return;
-	(*reported)++;
-	gFallbackLines++;
-	kprintf("DAGU-SLOT: %u arg=%p caller=%p -> Success (fallback)\n", slot, display, caller);
 }
 
 }  // extern "C"

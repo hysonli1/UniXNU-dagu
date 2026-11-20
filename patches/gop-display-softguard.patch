@@ -1,0 +1,40 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -901,6 +901,37 @@
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+     bool consoleReleased=false;
+ #endif
++    // Soft-guards for the two slots the 21H461 record says the walk reaches and answers,
++    // once each:
++    //   e5.toml:592 "... shows slot 306 then slot 211 selector 3 reached, both soft-guarded;
++    //                 ... no panic or crash lines"
++    //   e5.toml:596 "slots 211 and 306 answered success once each (D=1:1) and the walk
++    //                 completed - B=0.0.0.0, zero remaining soft-guard hits."
++    // The backend guard stays the last resort for the other leaves.
++    //
++    // The signatures come from this board's prelinked image, not from a guess:
++    //   slot 211  ldr x8,[x8,#0x698] ; args (this, uint32_t, void *, uint32_t) ; the caller
++    //             ignores the answer and is itself void, so this returns nothing.
++    //   slot 306  ldr x8,[x8,#0x990] ; args (this, void *, bool true) ; the caller branches
++    //             straight to its epilogue after the indirect call, so the answer is unused.
++    // 0x698/8 = 211 and 0x990/8 = 306; the same jump table loads 0x910/8 = 290, which the
++    // roster already names kickSwapQueue, so offset/8 == slot index is confirmed.
++    //
++    // Neither body fills the structure it is handed and neither manufactures a surface: they
++    // exist only so the walk passes, which is all the record claims.
++    void opaque211(uint32_t request,void *buffer,uint32_t length) override {
++        static unsigned calls;
++        if(calls<4)IOLog("DAGU-SLOT: 211 request=%u buffer=%p length=%u -> Success (soft-guard)\n",
++                         request,buffer,length);
++        calls++;
++    }
++    IOReturn opaque306(void *argument,bool enable) override {
++        static unsigned calls;
++        if(calls<4)IOLog("DAGU-SLOT: 306 arg=%p enable=%u -> Success (soft-guard)\n",
++                         argument,(unsigned)enable);
++        calls++;
++        return kIOReturnSuccess;
++    }
+     bool validateSwap(const OriginalLegacySwapRequest *request) override {
+         // Qualified original request fields are packed; use memcpy for each
+         // access. Accept only one full-frame, untransformed, nonplanar BGRA

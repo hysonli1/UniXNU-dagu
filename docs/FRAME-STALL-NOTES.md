@@ -736,6 +736,424 @@ slot 84 前置检查使用。**回退本 patch 即恢复 tripwire**（找 306 �
 - **收尾必做**：拿到全表后回退 `gop-display-enumerate.patch`（保留 frameinfo / slot306 两个），
   恢复 tripwire 作为回归探针。
 
+---
+
+## 9. 第五轮：slot 211 的真实签名（返回 void，靠副作用）
+
+### 9.1 枚举轮的真机结论
+
+```
+进程 149  panic 0  SB 崩 0  accepted=4        ← swap 从 1 涨到 4
+DAGU-SLOT: 306 … -> Success (unverified)
+DAGU-SLOT: 211 arg=0x… caller=0xfffffff0057a0b1c -> Success (fallback)
+245 / 246 / 307 / 338 / 345 一次都没被调用
+```
+
+→ 合成器**不需要**那四个；**只有 211 是必经之路**。
+（注意：日志里的 `arg=` 是 `this`（LEAF 宏传的是 display），**不是**调用方的 x1/x2，
+标注有误导，本轮已改成真实签名并直接打 `buffer`。）
+
+### 9.2 定位：211 的调用点与真实签名
+
+`caller=0xfffffff0057a0b1c` 符号化：镜像符号表内该区间**没有任何符号**
+（`opaqueN` 这些名字是**我们编译时**按 roster 生成的，苹果家族文本本身无符号），
+所以只能结构反推。按 §7.2 的手法反汇编（`__PLK_TEXT_EXEC` → 抽字节 → 转 ELF → `--adjust-vma`）：
+
+```
+fffffff0057a0b00: ldr x0, [sp,#0x18]      ; this
+fffffff0057a0b04: ldr w1, [sp,#0x14]      ; uint32_t
+fffffff0057a0b08: ldr x2, [sp,#0x8]       ; 指针
+fffffff0057a0b0c: ldr w3, [sp,#0x4]       ; uint32_t
+fffffff0057a0b10: ldr x8, [x0]            ; vptr
+fffffff0057a0b14: ldr x8, [x8,#0x698]     ; 0x698/8 = 211  ✅
+fffffff0057a0b18: blr x8
+fffffff0057a0b1c: ldp x29,x30,[sp,#0x50]  ; ← 记录的返回地址
+fffffff0057a0b20: add sp,sp,#0x60
+fffffff0057a0b24: ret                     ; **返回值被丢弃，外层函数是 void**
+```
+
+**结论：211 的真实签名是 `void (uint32_t, void *, uint32_t)`，返回 void，靠副作用。**
+上一轮给它 `IOReturn` 是错的形状——它卡住不是因为没有返回值，而是因为**我们什么都没写**。
+
+### 9.3 语义链（三方证据指向同一处）
+
+| 来源 | 内容 |
+|---|---|
+| `docs/porting/display.md:65-68` | "The family's **`create_default_fb_surface()`** slot **returns void**; its **residual return register is not an object pointer**." —— 与上面的 void 调用完全一致，且直接警告别去读返回值 |
+| `docs/.vitepress/device-records/e5.toml:592` | "…**slot 211 selector 3** reached, both soft-guarded" —— 另一块板走过同一趟 walk（306 → 211），并把 211 记成 **selector 3** |
+| `e5.toml:443`（R279） | "original **selector 3** fails with **No Default FB Surface found**" —— selector 3 的失败特征就是"没有默认 FB surface" |
+| `refs/UniXNU-sheng/scripts/gen-board-abi.py:355` | 家族实例偏移：**`'surface_root': 0x2100`、`'default_surface': 0x2118`** |
+
+→ 211 的职责 = **把默认 FB surface 装进家族实例 `+0x2118`**（用 `+0x2100` 的 IOSurfaceRoot 造）。
+sheng 不实现它（roster 里是 `=0` / LEAVES），因为 sheng 保留了**苹果原始实现**。
+
+### 9.4 本轮实现（真实签名 + 探测，尚未写入 surface）
+
+`sdk` 侧的 `installDefaultSurface` 在驱动里**只有调用点没有定义**
+（`NativeLegacyDisplay.cpp:1011-1013`，`NATIVE_LEGACY_DEFAULT_SURFACE` 未开启），
+所以本板**没有任何默认 surface 机制**。
+
+`patches/gop-display-slot211.patch`：
+
+- 签名改成 `void opaque211(uint32_t request, void *buffer, uint32_t length)`。
+- 从 `this+0x2100` / `this+0x2118` 各读一个指针并打印 →
+  **一次刷机就能回答"家族到底有没有默认 surface / 有没有 root"**。
+- 把调用方传入的 `buffer` 前 8 字节 dump 出来 →
+  回答"它到底想要什么数据"。
+- **不写入 `+0x2118`**：不是我们造的 surface，家族稍后 release 会泄漏/崩溃。
+
+### 9.5 反汇编验证
+
+| 检查 | 结果 |
+|---|---|
+| `NATIVE_LEGACY_LEAVES` | `LEAF(245) LEAF(246) LEAF(307) LEAF(338) LEAF(345)`（211 已移出） |
+| roster 声明 | `virtual void opaque211(uint32_t,void *,uint32_t);`（void，不是 IOReturn） |
+| `_native_legacy_backend_fallback` 重定位 | **5**（剩 5 个 leaf） |
+| `_IOLog` 重定位 | 4（frameinfo 1 + 306 1 + **211 2**） |
+| `opaque211` 反汇编 | `cmp w8,#0x3`（4 次上限）、**`ldr x8,[x0,#0x2118]`**、**`ldr x9,[x0,#0x2100]`**、`stp x9,x8,[sp,#0x18]` |
+
+### 9.6 产物（`verify-boot-artifacts: OK`）
+
+| 产物 | sha256 |
+|---|---|
+| `kernel/kernel.macho` | `5bea6024043804393a95bc78bf6cfff1ddb3cd7d403bfa713d3248343e41583b` |
+| `payload/payload.img` | `ffc6444c72809c1df6f6526e00463ebb14dcf64c3d4099ce21dbbca0e926bd03` |
+| **`boot/boot.img`（可刷）** | **`ec247afe931f16fad7766a5d0296edbd3edd5fb6f33ace40dcf09e048a69ef7d`** |
+
+### 9.7 下一轮判据
+
+读这三行：
+
+```
+DAGU-SLOT: 211 request=A buffer=P length=L surface_root=R default_surface=S
+DAGU-SLOT: 211 buffer=xx xx xx xx xx xx xx xx
+```
+
+- `S = 0x0` → 家族**没有**默认 surface，与我们"没有 installDefaultSurface"一致 ⇒
+  下一轮必须真正造一个（用 `R` 这个 IOSurfaceRoot，或走 original IOSurfaceRoot factory），
+  写进 `+0x2118`。这就是 `create_default_fb_surface` 的正解。
+- `S != 0` → 家族已经有 surface，那 211 要的不是"造"而是"换/更新"，语义另议。
+- `request` / `length` 的值决定这块 buffer 的结构（候选：`{类型, 尺寸}` 或一个 out 结构）。
+- `buffer=` 那 8 字节若是全 0 ⇒ 调用方给的是**输出缓冲区**，我们应当往里写。
+
+---
+
+## 10. 第六轮：211 的 data abort —— 是我读越界，不是用户指针
+
+### 10.1 归因（精确到指令）
+
+真机：`Kernel data abort. at pc 0xfffffff00bfcfa84, lr 0xfffffff0057a0b1c`
+
+用 `llvm-nm kernel.macho` 找包含 pc 的符号：
+
+```
+pc - symbol = 0x2c
+符号 = __ZN19NativeLegacyDisplay9opaque211EjPvj
+```
+
+上一版 `opaque211` 的 `+0x2c` 正是 **`ldr x8,[x0,#0x2118]`**。
+
+**根因**：`static_assert(sizeof(IOMobileFramebufferLegacy)==0x18a0)`（roster:247）。
+`0x2100`/`0x2118` 出自 `gen-board-abi.py:355`，那是**另一个类版本**的偏移；
+在本板上分别越界 **0x860 / 0x878** 字节 → 直接踩进未映射页。
+
+**教训（要长期记住）**：跨版本搬实例偏移前，先和本板自己的 instance extent 对一遍——
+那个数字一直印在 roster 里（`0x18a0`），我不是没有它，是没用它。
+
+### 10.2 本轮修法：只读"绝对安全"的东西
+
+- 删掉调用方 `buffer` 的 dump（该调用点不区分用户/内核地址；
+  内核直接解引用用户指针是**另一条** data abort 路径）。
+- 删掉 `+0x2100`/`+0x2118` 两个越界读。
+- 只读 `this+0` 取 vptr —— **在 0x18a0 之内**，而且调用方刚刚用 `ldr x8,[x0]` 证明它已映射。
+- 打印 `request` / `buffer` / `length` / `display` / `vptr` 五个**寄存器值**，不可能 abort。
+
+`DAGU-SLOT: 211 request=%u buffer=%p length=%u display=%p vptr=%p void-side-effect`
+
+### 10.3 反汇编验证
+
+```
+13e4: cmp  w8,#0x3        ; 4 次上限
+13ec: ldr  x8,[x0]        ; ★ 唯一的内存读，且在对象内
+13f0: stp  x0,x8,[sp,#0x18]
+13f4: stp  x2,x3,[sp,#0x8]
+13f8: str  x1,[sp]
+1404: bl   …              ; _IOLog
+```
+**没有**任何 `ldr x?,[x0,#0x21xx]`。patch 里也确认没有 `this+0x…` 形式的指针运算
+（`grep -c` = 0，两个偏移只出现在注释里解释为何删除）。
+
+### 10.4 产物（`verify-boot-artifacts: OK`）
+
+| 产物 | sha256 |
+|---|---|
+| `kernel/kernel.macho` | `bf7ed534c03a1486ced6fcd66c29a499d6d7528d4512145bb57b92a24d079211` |
+| `payload/payload.img` | `5095338a2c827f14f9356a41eadec55ba6029474ab9b461983c7585d1dae51bd` |
+| **`boot/boot.img`（可刷）** | **`d2f140fcbf53280ceb58b3bd4cb5831b638829c8267cc09d55c8f80df987963a`** |
+
+### 10.5 仍未解决
+
+211 的真实语义仍然未知，且**不能**再用"猜偏移"的方式去找：
+本类实例只有 0x18a0，家族把默认 surface 存在哪里，要么从
+`IOMobileFramebufferLegacy` 的 **accessor 方法**（已绑定 180 个）里找，要么靠
+`request`/`length` 的实参值反推。**下一次刷机先拿那 5 个寄存器值**，再决定。
+
+---
+
+## 11. 第七轮：dump 211 拿到的结构
+
+### 11.1 真机数据（本轮输入）
+
+```
+DAGU-SLOT: 211 request=3 buffer=0xfffffff58a3d7ba8 length=0
+           display=0xfffffff58a05e000 vptr=0xfffffff007229978 void-side-effect
+DAGU-SWAP: validate=1/2/3 accepted=1, transfer=1/2 status=0x0 bytes=16384000
+进程 149, panic 0, accepted=4
+```
+
+判读：
+- **`request=3`** 与 `e5.toml:592` 的 "slot 211 **selector 3**" 对上 ⇒ 语义身份确认。
+- **`buffer=0xfffffff58a3d7ba8` 是内核指针**（与 `display=0xfffffff58a05e000` 同一 slide、同一
+  内核半区），**不是用户指针** ⇒ dump 它是内核读，安全等级与上一轮那次越界读不同。
+- **`length=0`** ⇒ 这个指针**不是字节缓冲**，而是一个**待填充的结构体**。
+  这正是官方文档描述的适配器契约：家族把结构交给你，你把 surface 填进去。
+- `transfer` 已在反复执行（每次 16384000 = 整屏），说明**呈现链路本身是通的**，
+  缺的是"默认 surface 这层所有权交接"。
+
+### 11.2 本轮改动：带两道闸的 dump（只观测，不写）
+
+`patches/gop-display-slot211.patch` 重写为：
+
+```cpp
+const uintptr_t address=(uintptr_t)buffer;
+if(calls==0 && address>=0xfffffff000000000ULL && (address&7)==0) {
+    for(unsigned index=0;index<16;index++) {
+        uint64_t word=0;
+        memcpy(&word,(const unsigned char *)buffer+index*8,sizeof(word));
+        IOLog("DAGU-211: +0x%03x=0x%llx\n",index*8,(unsigned long long)word);
+    }
+}
+```
+
+三道闸的作用：
+1. `address>=0xfffffff000000000ULL` —— 只走**内核半区**，用户指针一律跳过；
+2. `(address&7)==0` —— 只走 8 字节对齐地址；
+3. `calls==0` —— **只 dump 第一次**，万一仍然 abort 也只崩一次在一处，不会刷屏。
+
+**不写任何东西进 buffer**：还没看布局，写错比不写更贵。
+
+### 11.3 反汇编验证（三道闸都在）
+
+```
+13e8: cmp  w8,#0x3                 ; 调用上限
+1414: tst  x19,#0x7                ; ★ 对齐闸
+1418: b.ne <skip>
+141c: mov  x9,#-0x1000000000       ; 0xfffffff000000000
+1420: cmp  x19,x9
+1424: b.lo <skip>                  ; ★ 内核半区闸
+1428: cbnz w8,<skip>               ; ★ 仅首次
+142c: ldr  x8,[x19]                ; 真正的结构读
+1430: stp  xzr,x8,[sp]             ; index*8 = 0
+1440: bl   …                       ; _IOLog (DAGU-211: +0x000=)
+```
+
+### 11.4 产物（`verify-boot-artifacts: OK`）
+
+| 产物 | sha256 |
+|---|---|
+| `kernel/kernel.macho` | `dce33a548c5e595c80cb0671908e949713f969e8b5215029f68c2334bcdc8832` |
+| `payload/payload.img` | `efe57590b9843f481b7ec9bbe533f2c5dc9f1ddcafcce15270b05723664992df` |
+| **`boot/boot.img`（可刷）** | **`e001f7582fa9f2d9b913bbdd7055bdbf4df7e87865115dab9b10770f86493a16`** |
+
+### 11.5 拿到 dump 后怎么读
+
+- **全 0 的 8 字节槽** = 最可能的"等待写入的 surface 指针"位置。
+- 若 `+0x000`/`+0x008` 是 `IOSurface*` 形态（指向我们已知 metaclass `0xfffffff006aea9f8` 的
+  对象）且为 0 ⇒ 这就是要填的字段。
+- 若某槽像指针但指向内核半区且非 0 ⇒ 家族已有部分状态，先别覆盖。
+- `request=3` 可能表示"第 3 种查询"，结构里可能还有 `request`/`length` 的镜像字段，
+  交叉比对有助于确认布局。
+
+### 11.6 下一轮（③ 造 surface）的候选路线
+
+1. `OSMetaClass::getMetaClassWithName("IOSurface")` + `alloc`（P1 对
+   `IOMobileFramebufferLegacy` 用过 `allocClassWithName`，路子通）——先只验证**能否造出对象**，
+   不写进 buffer。
+2. 若能造出，再填 `+0x58/+0x60/+0x68/+0x80/+0x90` 与我们扫描输出一致的几何/格式。
+3. **最后**才把指针写进 dump 找到的那个槽。
+
+---
+
+## 12. 第八轮：把合成器自己的 surface 写进 `+0x00`
+
+### 12.1 真机 dump（本轮输入）
+
+```
+DAGU-211: +0x000=0x0                 ← 唯一的空首字
+          +0x008=0xfffffff464b045b8  +0x010=0xfffffff54aed5880
+          +0x018 … +0x068 = 0（11 个空槽）
+          +0x070=0x100000000 (=1,0)  +0x078=0
+swap 请求里 surface=0xfffffff3bee12428（+0x30 = IOBufferMemoryDescriptor，
++0x58/0x60/0x68/0x80 = 1600/2560/6400/BGRA）——**一个现成且完全合格的默认 surface**。
+```
+
+→ **不需要造 surface**。合成器每次 swap 交过来的那个就是对的。
+
+### 12.2 改动（两处，都不新增分配）
+
+1. `package/DaguDisplayGlue.cpp`：`native_legacy_swap_validation_observed()` 本来就收得到
+   `surface`，顺手缓存到 `gLastSwapSurface`；新增 `native_legacy_default_surface_candidate()`
+   把它交出去。**组件侧不需要任何改动**就能拿到这个值。
+2. `patches/gop-display-slot211.patch`：三道 dump 闸之后，
+   - `+0x00` 已经是非 0 → 只在日志里说 `already …`，**不覆盖**；
+   - 缓存为空（211 比第一次 swap 更早）→ `no surface yet`，**不写**；
+   - 否则把 candidate 写进 `+0x00`，打 `DAGU-211: wrote surface=… -> +0x00`。
+
+写入范围刻意最小：**一个字、仅首次调用、只写设备显示为空的那个槽**，别的字段一概不碰。
+
+### 12.3 反汇编验证（写入路径）
+
+```
+1570: bl   …                                  ; native_legacy_default_surface_candidate
+1574: cbz  x0, 0x1590                         ; 空 → "no surface yet"
+1578: ldr  x8, [x19]                          ; first = *(u64*)buffer
+157c: cbz  x8, 0x159c                         ; first==0 → 写入分支
+1580: str  x8, [sp] / b …                     ; 非 0 → "already …"
+159c: str  x0, [x19]                          ; ★ 写入 buffer+0x00
+15a0: str  x0, [sp]
+15ac: bl   …                                  ; "wrote surface=… -> +0x00"
+```
+
+### 12.4 产物（`verify-boot-artifacts: OK`）
+
+| 产物 | sha256 |
+|---|---|
+| `kernel/kernel.macho` | `11597ff25dd0863bbe214f3a96b938ca6c152c8bc9cba05298939e35b1129d97` |
+| `payload/payload.img` | `8cd81c5ac8365bc83e300814a6b29cc2a78e11399076e6f19c3774e94a5c962f` |
+| **`boot/boot.img`（可刷）** | **`e5bbc48db0c5d3b8258f1f412f2189f7a7f35f302b3aed13624e3b4927aa0266`** |
+
+### 12.5 结果怎么读
+
+- `DAGU-211: wrote surface=0x… -> +0x00` 出现 + **出桌面 / accepted 大涨** ⇒ `+0x00` 是对的槽，收工。
+- 出现但**行为变化很小** ⇒ 位置不对；按 `+0x018`、`+0x020`、`+0x078` 依次单点试验（结构体内、当前全 0）。
+- `no surface yet` ⇒ 211 比第一次 swap 更早，需要在 swap 之后再触发一次（或缓存跨调用保留）。
+- **崩** ⇒ 说明家族对 `+0x00` 的语义不是"surface 指针"（例如它其实是个 tag/尺寸），
+  那就先只保留 dump、把写入撤掉。
+
+---
+
+## 13. 第九轮：能不能从内核侧 alloc 出 IOSurface（只验证）
+
+### 13.1 顺序问题定案
+
+真机：`DAGU-211: no surface yet (no accepted swap has arrived)`
+
+⇒ **211 在第一次 swap 之前就被调用**，默认 surface 是"初始画面"，
+**必须先于任何 swap 存在**。借合成器的 surface 这条路彻底作废，必须自己造。
+与 `porting/display.md:65-68`（"适配器通过 IOSurfaceRoot 工厂**提供**默认 surface"）一致。
+
+### 13.2 本轮只回答一个问题：class 机制给不给 IOSurface
+
+`package/DaguDisplayGlue.cpp` 新增 `daguSurfaceFactoryProbe()`，**一次性**，
+挂在 `native_legacy_gop_mapping_observed()` 里 —— 选这个点是因为启动日志显示它在
+`P4: iosurface ... found=1 root=0xfffffff825018800` **之后**执行，IOSurface 已加载。
+
+```c
+OSObject *surface = OSMetaClass::allocClassWithName("IOSurface");
+```
+- 成功 → 打 `DAGU-IOSURF: alloc=%p name=… classSize=0x… (not init, leaked)`，
+  再 dump `+0x30` 起 16 个字（fresh IOKit 对象是清零的，这就是 **pre-init 形状**）。
+- 失败 → 打 `DAGU-IOSURF: allocClassWithName(IOSurface) -> nullptr`。
+
+**故意不 release**：`init` 没跑过的对象上调用 `free()` 不安全；每次启动泄漏一个对象是探针的代价。
+**没有接进 211**。
+
+### 13.3 反汇编/符号验证
+
+| 检查 | 结果 |
+|---|---|
+| 归档内导入 | `__ZN11OSMetaClass18allocClassWithNameEPKc`（undefined，证明有调用） |
+| 重定位 | `ARM64_RELOC_BRANCH26 __ZN11OSMetaClass18allocClassWithNameEPKc` |
+| 内核内实符号 | `fffffff00be698bc S __ZN11OSMetaClass18allocClassWithNameEPKc` |
+
+注：`allocClassWithName` 有三个重载（`OSString`/`OSSymbol`/`char const*`），
+我们用的 `char const*` 那个**在内核里确实存在**（已按精确符号名核对），不是被误解析到别的重载。
+
+### 13.4 产物（`verify-boot-artifacts: OK`）
+
+| 产物 | sha256 |
+|---|---|
+| `kernel/kernel.macho` | `5cc1d9b5b3152af17eb0d9f4e04604a38cf2a3404cccd17047db2f10600704ad` |
+| `payload/payload.img` | `6bd1f1a054eb4d76285aec10c5b99fb8f8c34a4d5ff7502459a002c18d721efe` |
+| **`boot/boot.img`（可刷）** | **`34bc57c9697ab4164252ab37a375edd374bce28b88816b492e1a81a8b12615fb`** |
+
+### 13.5 下一步分支
+
+- `alloc=0x…` 非空 ⇒ 能造。接着找 `initWith…` / `IOSurfaceRoot` 的创建入口，
+  按 dump 出来的 pre-init 形状反推要填哪些字段。
+- `-> nullptr` ⇒ 内核侧无法直接 alloc（类未注册或不许这样造），
+  改走 `IOSurfaceRoot` 服务的内核侧创建方法，或让用户态造好再交给我们。
+
+---
+
+## 14. 第十轮：211 的调用次数 + IOSurface 能不能自己 init（②的否定结论）
+
+### 14.1 ① 去掉 once 门限，把"借 surface"这条路走完
+
+`patches/gop-display-slot211.patch` 重写：
+
+- **不再只打第一次**：`call=1..N`，上限 20 行，每行带 `cache=%p` ——
+  直接回答"这次调用时到底有没有真实 surface"。
+- **写入条件从 `calls==0` 改成 `writes==0`**：只要某次调用时 cache 非空、且 `+0x00` 仍为 0，
+  就写一次。这样"第一次 swap 之后的那次调用"会自动命中，**完全绕开 init**。
+- 若 211 只被调用一次（且那次在任何 swap 之前）⇒ 什么都不会写，本构建退化为纯测量。
+
+反汇编：`1438: cmp w8,#0x13`（=19，即 20 行上限，不再是 1）、写入 `1490: str x20,[x19]`
+由 `writes` 保护而不是 `calls`。
+
+### 14.2 ② 的否定结论：IOSurface **没有自定义 `init`**
+
+用真 surface 的 vtable（`0xfffffff005d3a808`）取前 24 槽，并把落在内核 libkern 的槽符号化：
+
+| 槽 | 目标 | 含义 |
+|---|---|---|
+| 6 | `OSObject::serialize(OSSerialize*) const` | 继承 |
+| 8 | `OSMetaClassBase::isEqualTo(...) const` | 继承 |
+| 12 | `OSObject::Dispatch(IORPC)` | 继承 |
+| **13** | **`OSObject::init()`** | **继承的 libkern 版 —— IOSurface 没有覆盖它** |
+| 21/22/23 | `OSMetaClass::release/getRetainCount/retain` | 继承 |
+
+槽 0-5、7、9-11、14、15 指向 kext 自己的代码（`0xfffffff004b9xxxx`，dtor/free/taggedRetain 等）。
+
+⇒ **`allocClassWithName("IOSurface")` 之后再调 `init()` 只会跑到 `OSObject::init`，
+不会把对象变成可用的 surface。** 内核侧要造可用 surface，只能走 `IOSurfaceRoot` 的工厂
+（`IOSurface::init` 这条路不存在，不必再试）。
+附带一条：内核镜像里**没有任何 `IOSurface`/`IOSurfaceRoot` 符号**（与家族同），
+所以工厂入口也只能按结构/内容锚点找，不能按符号名。
+
+**若 ① 就能出桌面，② 作废。**
+
+### 14.3 产物（`verify-boot-artifacts: OK`）
+
+| 产物 | sha256 |
+|---|---|
+| `kernel/kernel.macho` | `03359dd5303a68ce0afc8fb834c5db9d3bd35220adc2a2ccb8766009a8841d8c` |
+| `payload/payload.img` | `de0e47f9bb77c36f6d53afd95b01e19652967ce6ec4541f553e8b868f8a856e4` |
+| **`boot/boot.img`（可刷）** | **`3e457ccdbb92298c9fab15a3fef5dfef70eae88ab64f25018cf140b36f3d67d1`** |
+
+### 14.4 读法
+
+- `call=1 cache=0x0` 之后**没有** `call=2` ⇒ 211 只在 swap 前调一次，借 surface 不可能，
+  必须自己做工厂（回到 ②/IOSurfaceRoot）。
+- 出现 `call=2`/`call=3` 且其中某行 `cache=0x…` 非空 ⇒ 写入应该发生，
+  看 `DAGU-211: wrote surface=… -> +0x00 on call N`。
+
+
+
+
+
+
+
 
 
 

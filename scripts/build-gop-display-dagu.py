@@ -67,8 +67,7 @@ SERVICE_DTOR = 0xfffffff00577b55c
 # This board's patches against the GopFramebuffer sources, applied to a copy of the
 # component before it is compiled (apply_board_patches). Keep them in the device
 # repository: the official checkout is never edited.
-BOARD_PATCHES = ['gop-display-frameinfo.patch', 'gop-display-slot306.patch',
-                 'gop-display-enumerate.patch']
+BOARD_PATCHES = ['gop-display-frameinfo.patch', 'gop-display-softguard.patch']
 
 FIXED_BINDINGS = {
     '__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass': LEGACY_CTOR,
@@ -215,6 +214,7 @@ def roster_header(abstract):
         290: 'virtual void kickSwapQueue();',
         295: 'virtual void completeCurrentSwap();',
         296: 'virtual bool validateSwap(const OriginalLegacySwapRequest *);',
+        211: 'virtual void opaque211(uint32_t,void *,uint32_t);',
         306: 'virtual IOReturn opaque306(void *,bool);',
         301: 'virtual bool getRefreshAttributes(uint64_t *,bool);',
         337: 'virtual IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0;',
@@ -287,7 +287,7 @@ def roster_header(abstract):
         if index in named:
             text.append(' ' + named[index])
         elif index in abstract:
-            text.append(f' virtual IOReturn opaque{index}();')
+            text.append(f' virtual __attribute__((noreturn)) void opaque{index}()=0;')
         else:
             text.append(f' virtual __attribute__((deprecated("Unclassified ABI: never call from'
                         f' source"))) void opaque{index}();')
