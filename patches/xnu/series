@@ -77,6 +77,7 @@ experimental/dagu-trap-commit.patch
 # and only the sequence-number commit stays.
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
 experimental/dagu-trap-nocopyin.patch
+experimental/dagu-trap-traponly.patch
 #
 # 2026-11-20: 这五条是一条链，必须按序全开——trap-record 是**替换** trap-report 的 printf 版本
 # （把 printf/comm/rate-limit 删掉换成环形记录），只开 record 会在 sleh.c 上打不上。
