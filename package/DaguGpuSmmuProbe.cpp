@@ -3084,12 +3084,22 @@ void GmuHfiStartup(A650GmuDevice *device)
 		/* adreno_a6xx_gmu.c:841-850 reads the CX GDSCR bit 31, :380-381 the GBIF halt; both
 		 * are preconditions of this section and neither was observable in the log. */
 		const uint32_t cx = Read32(kWinGpucc, kCxGdscr);
+		/* dagu local change (2026-11-21): A650GmuPower.c:291-293 gates every read of the
+		 * GX-gated space on BOTH gdsc bits (`!GdscIsOn(cx_gdscr) || !GdscIsOn(gx_gdscr)`
+		 * -> A650GpuSkippedPrereq); this door had only checked GX.  With CX collapsed the
+		 * bus hangs on the TSB read, so name the precondition that failed and leave the
+		 * GPU window alone. */
+		const bool cxOn = ((cx >> 31) & 1u) != 0u;
 		const uint32_t halt = mapped ? Read32(kWinGpu, kGbifHalt) : 0xffffffffu;
 		const uint32_t haltAck = mapped ? Read32(kWinGpu, kGbifHaltAck) : 0xffffffffu;
 		kprintf("dagu-cp: gx_on=%u pwr=0x%08x gpu_window=%u cx_gdscr=0x%08x(cx_on=%u) "
 		        "gbif_halt=0x%08x ack=0x%08x\n", gxOn ? 1u : 0u, pwr, mapped ? 1u : 0u,
 		    cx, (cx >> 31) & 1u, halt, haltAck);
-		if (gxOn && mapped) {
+		if (!cxOn) {
+			kprintf("dagu-cp: tsb read skipped, cx_on=0 gx_on=%u gpu_window=%u "
+			        "pwr=0x%08x\n", gxOn ? 1u : 0u, mapped ? 1u : 0u, pwr);
+		}
+		if (cxOn && gxOn && mapped) {
 			/* The vendor only clears A6XX_GBIF_HALT while GX is *off* (adreno.c:2130, and
 			 * adreno_a6xx_gmu.c:377 before the GMU leaves reset); doing it with GX up lets the GPU
 			 * drive transactions into an SMMU that is not programmed yet, which faults silently and
@@ -3110,9 +3120,17 @@ void GmuHfiStartup(A650GmuDevice *device)
 			Barrier();
 			kprintf("dagu-cp: fence allow: ctrl=0x%08x status=0x%08x\n",
 			    Read32(kWinGmuWin, 0x24c40u), Read32(kWinGmuWin, 0x24c4cu));
-			kprintf("dagu-cp: tsb %08x %08x %08x %08x\n",
-			    Read32(kWinGpu, 0xf803u * 4u), Read32(kWinGpu, 0xf800u * 4u),
-			    Read32(kWinGpu, 0xf801u * 4u), Read32(kWinGpu, 0xf802u * 4u));
+			/* The four TSB reads that used to sit here are gone (2026-11-21).  They came
+			 * from 6dcf57a, whose comment cited "the four TSB registers nabu reads first" -
+			 * and drivers/NabuAdreno/ has never existed here: not on the Mac workspace, not
+			 * on the Windows mirror, not in refs/.  No in-tree reference reads them.  The
+			 * whole Sm8250Platform kit touches the GPU block exactly once, RBBM_STATUS at
+			 * 0x210*4 (A650GmuPower.c:295, gated on CX && GX), and A650GmuPowerGx reads no
+			 * GPU CSR at all - its terminus is gx_on (A650Gmu.c:376).  So this probe's
+			 * accepted terminus is the GX power confirmation already made above, not a
+			 * register value.  If GPU-space reachability ever needs testing again, the only
+			 * read with a reference behind it is RBBM_STATUS (0x210*4); P5 owns that, and
+			 * the RBBM read below is deliberately left where the earlier probe put it. */
 			const uint32_t rbbm = Read32(kWinGpu, 0x210u * 4u);
 			kprintf("dagu-cp: rbbm_status=0x%08x\n", rbbm);
 			kprintf("dagu-cp: sptprac after=0x%08x\n", Read32(kWinGmuWin, 0x14340u));

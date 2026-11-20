@@ -667,4 +667,217 @@ else if (r->cc != A650GpuDone || !A650GpuGdscIsOn(r->cx_gdscr) ||
    and fills both structs"）。
 3. **未接线**：`configs/sm8250.config:2-3` 说 GPU 路径"not provided by any catalog component yet"。
 
+---
+
+# 附录 A：与我们实现的逐项对照（2026-11-21 第二轮）
+
+对照对象：`UniXNU-dagu/package/DaguGpuSmmuProbe.cpp`（3654 行，Mac 侧，本轮已拉到
+`scratch/refcoll/` 只读比对）vs `kits/Sm8250Platform/`。
+
+## A.1 先说一个决定对照性质的事实
+
+`UniXNU-dagu/package/` 下**已经有 kit 的本地副本**，与 ref 逐字节比对结果：
+
+| 文件 | ref 行数 | 我们行数 | 实质差异行 | 结论 |
+|---|---|---|---|---|
+| `A650GmuPower.c` | 441 | 441 | **0** | **完全一致**，原样 vendor |
+| `A650GmuPower.h` | 213 | 213 | **0** | 完全一致 |
+| `A650Gmu.c` | 416 | 440 | 36 | 有 3 处本地改动 |
+| `A650Gmu.h` | 99 | 126 | ~13 | 对应改动 |
+
+并且 `DaguGpuSmmuProbe.cpp:2153` **直接调用**
+`A650GmuLoadAndStartHfi(&device, &config, &result)` ——
+**7 phase 序列我们就是跑他们的代码**（本地副本）。所以"7 phase 是否一致"的答案是
+**构造上一致**，真正的偏差全在 phase 之外（之前/之后的电源、HFI 协议、tsb 前门禁）。
+
+我们对 `A650Gmu.c` 的 3 处本地改动（`A650Gmu.c:2-24` 的文件头自述）：
+
+1. **trace hook**（`trace` 回调，写前记录 → 死机可定位；`:68-70` 的 `write32`、
+   `:96-101` 的 `poll`、每个 `r->phase = N` 后各一次）
+2. **`lenient_ready`**：phase 6 放弃严格 `(v & 0x1ff) == 0x100`，只等 bit8
+   （理由：a650 GMU 报 `ready | error-flags`，严格比较永不过）
+3. **`FENCE_RANGE` 修正 —— ref 这里是错的**：
+
+   | | 值 |
+   |---|---|
+   | ref `A650Gmu.c:33` | `((1u<<31) \| (0xau<<18) \| 0xa0u)` = **`0x802800A0`** |
+   | 我们 | `((1u<<31) \| ((0xau<<2)<<18) \| 0x8a0u)` = **`0x80A008A0`** |
+
+   我们注释（`scratch/refcoll/A650Gmu.c` 对应行）：
+   > "a6xx_gmu.c:1024 `GMU_FENCE_RANGE_MASK` = `(1<<31) | ((0xA<<2)<<18) | 0x8A0` = `0x80A008A0`.
+   > This local definition used to shift 0xA by 18 and keep only 0xA0 in the low field, which
+   > produced `0x802800A0` - two bits short in the range field and missing the 0x800 bits."
+
+   **这是我们领先 ref 的一处**（ref 的 `FENCE_RANGE` 少了 range 字段两位和 `0x800`）。
+
+另：我们的副本**没有** `A650GmuSetFreq`（ref `A650Gmu.c:339-352`，commit `52bab45` 加的），
+也没有调用 `A650GmuColdStart`（只调 `A650GmuLoadAndStartHfi`）——
+HFI 协议部分我们自己写，不走 `AdrenoHfiStartupRun`。
+
+## A.2 逐项对照表
+
+| # | 阶段 | 它的做法（ref 行号） | 我们的做法（`DaguGpuSmmuProbe.cpp` 行号） | 是否一致 |
+|---|---|---|---|---|
+| 1 | 7 phase 主体 | `A650Gmu.c:128-272` `A650GmuLoadAndStartHfi` | **直接调用同一函数**：`:2153` | ✅ 同一份代码 |
+| 2 | Phase 1 只读前置 | `A650Gmu.c:140-149` 三条件（`SYSRESET==1`、`RSCC_SEQ_BUSY==0`、`HFI_CTRL_STATUS&1==0`）不满足即返回 | 同（走 kit） | ✅ |
+| 3 | Phase 2 中断+RSC/PDC | `A650Gmu.c:154-184`；a650 微码 5 字 `:168-170`；PDC 只 `:172` | 同 | ✅ |
+| 4 | Phase 3 FAL/RSCC | `A650Gmu.c:185-193` | 同 | ✅ |
+| 5 | Phase 4 固件加载 | `A650Gmu.c:194-223` 逐字回读 | 同 | ✅ |
+| 6 | Phase 5 boot 寄存器 | `A650Gmu.c:229-243`，含 `FENCE_RANGE` `:33` | 同，**但 `FENCE_RANGE` 已修正** | ⚠️ 我们改了 |
+| 7 | Phase 6 release | `A650Gmu.c:249-257` 严格 `(v&0x1ff)==0x100` | 同 + `lenient_ready`（只等 bit8） | ⚠️ 我们放宽 |
+| 8 | Phase 7 HFI ctrl | `A650Gmu.c:262-263` | 同 | ✅ |
+| 9 | **HFI 启动协议** | `A650Gmu.c:290-320` `A650GmuColdStart` → `AdrenoHfiStartupRun`（perf 8 档 + bw 表 + core_start + start，`A650GmuBuildStartup:381-416`） | **自写** `GmuHfiStartup` `:2912-3241`，11 步链 `:2960-2972`：fw_ver 1 → perf 4 → bw 3 → **feature_ctrl 11 ×4** (ECP/CLOCKS_ON/BUS_ON/RAIL_ON) → core_start 14 → start 10 → **vote 30 → oob** | ❌ 差异大 |
+| 10 | **AOP cmd-db** | `A650GmuPower.c:59-144` 完整解析 `gfx.lvl/mx.lvl/cx.lvl/gmxc.lvl/SH0/MC0/ACV/CN0`，喂带宽表 | **未包含** —— 自述 "We do not have the RPMH TCS command addresses yet"（`:2949-2950`），`bwTable` 仅 1 level / 0 命令（`:2952-2953`） | ❌ 缺 |
+| 11 | **GX 上电判据** | `A650Gmu.c:323` `GMU_SPTPRAC_PWR_CLK_STATUS = 0x50d0`（dword）；`:324` `GX_OFF_BITS 0xc0`；`:376` `gx_on = !(gx_after & 0xc0)` | `:3081-3082` 同一 `0x14340`、同一 `0xc0` 全零判断 | ✅ **一致** |
+| 12 | **GX 上电触发** | OOB door **30/31**（`A650Gmu.c:325-326,367-371`）+ HFI msg 30（`A650GmuPowerGx:354-379`） | `GmuOobGpuSet :2840-2909` 依次试 **22/30 → 16/24 → 30/31**（`:2867-2868`）；另有 `GmuSptpracEnable` 等 bit3 `:2822-2838` | ❌ 我们更全 |
+| 13 | GX GDSCR 谁写 | **不写**：`A650GmuPower.h:63` "owned by GMU"、`A650GmuPower.c:196` "GX is never touched" | **也不写**：全文件无任何 GDSCR `Write32`，只有 `Read32`（`:2902,3049`） | ✅ 一致 |
+| 14 | **读 tsb 前门禁** | `A650GmuPower.c:291-293` 要 **CX 与 GX 两个 GDSCR 都 on**，否则 `A650GpuSkippedPrereq` 不读 | `:3092` `if (gxOn && mapped)` —— **只判 GX**；`cx` 在 `:3086` 读了却只用于 `:3089` 打印 | ❌ **实质偏差** |
+| 15 | **第一个 CSR 读** | `A650GmuPower.c:295` 读 `RBBM_STATUS`（byte `0x210*4 = 0x840`） | `:3113-3115` **先读四个 TSB**（`0xf800/0xf801/0xf802/0xf803`），`:3116` 才读 RBBM（`0x210*4`） | ⚠️ 顺序相反 |
+| 16 | 寄存器表常量 | `A650GmuPower.h:26-39` 七窗口 | 自有常量；`kCxGdscr 0x0106c`、`kCcAhbClk 0x01078`（`:140-141`）与 ref `:62,:65` **数值一致** | ✅ |
+
+## A.3 三处重点的确认结果
+
+### ① GX 上电判据 —— **我们已经一致，不需要改**
+
+ref 原文三行（`A650Gmu.c`）：
+
+```c
+323 | enum {GMU_SPTPRAC_PWR_CLK_STATUS = 0x50d0};
+324 | #define GX_OFF_BITS 0xc0u         /* GX_HM_GDSC_POWER_OFF | GX_HM_CLK_OFF */
+376 |     r->gx_on = status == A650GmuSuccess && !(r->gx_after & GX_OFF_BITS);
+```
+
+**`0x3d7e340` 怎么来的**：`0x50d0` 是 **dword** 偏移（`A650Gmu.c:6` "GMU block (dword offsets)"），
+窗口基址 `0x3d6a000`（`dts/sm8250.dtsi:82`），故字节偏移 `0x50d0 × 4 = 0x14340`，
+绝对地址 `0x3d6a000 + 0x14340 = 0x3d7e340`。ref 内部**只用窗口相对偏移** `0x14340`
+（`A650Gmu.h:8` 说明"relative to the GMU block 0x3d6a000"）。
+
+我们 `:3081-3082`：
+
+```cpp
+const uint32_t pwr = Read32(kWinGmuWin, 0x14340u);
+const bool gxOn = ((pwr & ((1u << 6) | (1u << 7))) == 0u);
+```
+
+**同一地址、同一位、同一判法。** 另我们 `:2828` 额外等 **bit3**（SPTPRAC 子域上电，
+来自 `adreno_a6xx_gmu.c:766`）—— 这是 ref **没有**的，属于我们的增益，不是偏差。
+
+### ② GX 上电由谁做 —— **我们没有手写 GDSCR，这条担心不成立**
+
+ref 原文与上下文：
+
+- `A650GmuPower.h:63`：`#define A650_CC_GX_GDSCR 0x100c /* gpu_gx_gdscr: owned by GMU */`
+- `A650GmuPower.c:193-196`：
+  > "Mode 3: gdsc_enable for `gpu_cx_gdsc`. It is VOTABLE with `gds_hw_ctrl`, so the sequence is
+  > `gdsc_toggle_logic`'s: clear SW_COLLAPSE, wait 1 us, then poll `gds_hw_ctrl` for PWR_ON up to
+  > STATUS_POLL_TIMEOUT_US. **GX is never touched: the GMU owns it.**"
+
+**"GX 归 GMU"的准确含义**：HLOS **不写** GX GDSCR 的 `SW_COLLAPSE`，而是**发请求让 GMU 固件去写**。
+触发路径（`A650Gmu.c:354-379` `A650GmuPowerGx`）：
+
+1. 前置：`d->startup.completed`（完整 cold start 成功，`:360`）+ CX 已上电 + GMU 时钟在跑
+2. 读 `SPTPRAC_PWR_CLK_STATUS` 记 `gx_before`（`:362`）
+3. **HFI msg 30** `GX_BW_PERF_VOTE`，payload `{1, perf_index, ddr_vote}`，ack_type 1 阻塞（`:363-365`）
+4. 写 `HOST2GMU_INTR_SET = 1 << 30`（`:367`）
+5. 轮询 `GMU2HOST_INTR_INFO` **bit 31**，100 × 100 µs（`:369-373`）
+6. 清 `GMU2HOST_INTR_CLR = 1 << 31`（`:374`），复读 `SPTPRAC` 判 `gx_on`（`:375-377`）
+
+**我们的实际做法**：`grep` 全文件**没有任何** `Write32` 到 `0x100c`(GX) 或 `0x106c`(CX) GDSCR ——
+只有 `Read32`（`:2902`、`:3049`）。所以"我们手动写 GDSCR"这个假设**不成立**。
+我们走的同样是 door 请求（`GmuOobGpuSet :2840-2909`），差别只在 **door 编号**：
+我们优先 **22/30**（upstream `GMU_OOB_BOOT_SLUMBER`，`a6xx_gmu.h:136-138`，注释见 `:2862-2866`），
+ref 用 **30/31**（`oob_gpu`）。我们注释明说 30/31 "never answered"（`:2860`）。
+
+另一处我们读了 ref 的话并据此行动：`:2954-2956`
+> "The GMU owns the GX power domain (`A650GmuPower.h`: "gpu_gx_gdsc: owned by GMU"), and its
+> OOB door does not answer us, so ask it to bring clocks, bus and rails up through the HFI features."
+
+即 OOB 不应答时我们退到 HFI `FEATURE_CTRL`（CLOCKS_ON=3 / BUS_ON=4 / RAIL_ON=5，`:2957-2959`）。
+
+### ③ 第一个 CSR 读 —— **ref 并不用 RBBM 判可达性，它用的是 GDSCR 门禁**
+
+`A650GmuPower.c:288-297`：
+
+```c
+/* RBBM_STATUS is in the GX-gated space, so it needs both domains on. */
+if (!(have_windows & (1u << A650GpuWinGpu)))                r->gpu = A650GpuNoMap;
+else if (r->cc != A650GpuDone || !A650GmuGdscIsOn(r->cx_gdscr) ||
+         !A650GmuGdscIsOn(r->gx_gdscr))                     r->gpu = A650GpuSkippedPrereq;
+else { A650GpuRead(io, r, A650GpuWinGpu, A650_RBBM_STATUS_BYTES, &r->rbbm_status);
+       r->gpu = A650GpuDone; }
+```
+
+**要点**：RBBM_STATUS 是**被读对象**，不是判据。真正的判据是前面那句
+"needs **both** domains on"，即 **CX 与 GX 两个 GDSCR 的 bit31**。
+
+**所以"先读 RBBM 是否比读 tsb 安全"—— ref 无法证明更安全。**
+ref 明说 RBBM_STATUS 本身就在 GX-gated 空间（`:288`）。若 `tsb` 同在 gated/secured 空间，
+两者**风险同级**。ref 唯一可迁移的是**门禁条件**，不是读取顺序。
+
+不过"先 RBBM 后 tsb"仍有**诊断**价值（可辩，但非安全保证）：
+RBBM_STATUS 是 kgsl/Linux 第一个读的 GPU 寄存器，语义上最可能落在非 secured 子空间。
+**若 RBBM 能读而 tsb 挂，就直接证明 tsb 处在更严格的保护域** —— 这正是我们当前假设需要的那条二分证据。
+当前我们顺序相反（`:3113-3115` tsb 先、`:3116` rbbm 后），拿不到这个二分。
+
+## A.4 结论：差在哪几处，最该先改哪一处
+
+**差异共 4 处**（第 9/10/14/15 行）：HFI 协议自写、AOP cmd-db 缺失、tsb 前门禁缺 CX、CSR 读序相反。
+另 2 处是我们**优于** ref（`FENCE_RANGE` 修正、OOB door 22/30 + SPTPRAC bit3），1 处持平（GX 判据）。
+
+### 最该先改：`DaguGpuSmmuProbe.cpp:3092` 的读入门禁补上 `cx_on`
+
+| 项 | 内容 |
+|---|---|
+| **依据** | ref `A650GmuPower.c:291-293` 的门禁是 `!GdscIsOn(cx_gdscr) \|\| !GdscIsOn(gx_gdscr)` —— **双条件**；我们 `:3092` 只有 `if (gxOn && mapped)`，`cx` 在 `:3086` 读了却只喂给 `:3089` 的 `kprintf` |
+| **理由 1** | 这是两侧**唯一一处"它设了门禁而我们没设"**的差异，其余差异要么是能力缺失（cmd-db）、要么是顺序/风格 |
+| **理由 2** | 它**正好落在 `:3113` 读 tsb 之前**，是唯一能直接改变 tsb 读入条件的点 |
+| **理由 3** | 改动量 = 一个 `&&`，零风险，且不改变任何成功路径的行为 |
+| **理由 4** | 若日志 `:3089` 打出 `cx_on=0`，**tsb 死机根因当场坐实**（CX 没上电就读 GX 空间）；若 `cx_on=1`，则这条被排除，转而怀疑 secured 域 —— 无论哪种都推进判断 |
+
+**次优先（中期）**：把 ref 的 AOP command-db 解析（`A650GmuPower.c:59-144`）搬到我们的
+`GmuHfiStartup`，替掉空的 `bwTable`（`:2952-2953`）。这不是 tsb 的直接解，但能让带宽表从
+"1 level / 0 命令"变成真实 BCM 投票，是 GPU 真正跑起来的前提。
+
+**不建议改**：GX 上电判据（已一致）、GX GDSCR（我们本来就没写）、OOB door 回退到 30/31
+（我们 22/30 的依据更硬，且 ref 那条正是 `52bab45` 之前会卡死的写法）。
+
+## A.5 实施记录（2026-11-21）
+
+`DaguGpuSmmuProbe.cpp` 的 `cxOn` 门禁已落地（对照 `A650GmuPower.c:291-293`）：
+
+- 新增 `const bool cxOn = ((cx >> 31) & 1u) != 0u;`
+- 门禁 `if (gxOn && mapped)` → `if (cxOn && gxOn && mapped)`
+- `cxOn == 0` 时打印 `dagu-cp: tsb read skipped, cx_on=0 gx_on=%u gpu_window=%u pwr=0x%08x`，
+  且不进入 tsb 读块
+- `:3089` 原有的 cx 只读打印保留
+
+反汇编确认（`DaguGpuSmmuProbe.o`，`GmuHfiStartup` @0x1678）：
+
+```
+1d60: ldr  w19,[x8,#0x106c]   ; cx = GPUCC+0x106c (CX GDSCR)
+1d64: lsr  w8,w19,#31         ; cxOn
+1dbc: tbnz w19,#0x1f,0x1dd4   ; CX bit31==0 → 1dc0 打印 skip 消息 → 跳过
+1dd4: cbnz w22,0x2238         ; gxOn(0xc0) 必须成立
+1dd8: cbz  w20,0x2238         ; mapped 必须成立
+1ddc: … 块入口第一条 0x1430c keepalive
+```
+
+`kernel.macho` sha256 = `a44501d2f465b4f35f59aa66b30c38f5e9cc2aba9cd61e13d19fbe509b23d9b0`，
+`strings` 命中 `tsb read skipped, cx_on=0` 1 次。
+
+**构建环境注意（本次踩到，非代码问题）**：`unixnu build kernel` 直接跑
+`tree/scripts/build-xnu-4k-baseline.sh`，而该脚本第 771 行取
+`${XNU_VERIFIED_ROOT_ARCHIVE:-$ROOT/build/verified-root-xnu/...}`。
+我们的 `archives` 用 `build-verified-root-probe.py --component os --include-systemos`，
+产出的是 `verified-root-os-xnu-bundle/`，默认名对不上，必须显式
+`export XNU_VERIFIED_ROOT_ARCHIVE=<out>/…/tree/build/verified-root-os-xnu-bundle/libVerifiedRootProbe.a`，
+否则构建在第 772 行 `test -f` 失败。`kernel.py` 不设该变量。
+
+**未完成项**：三个 boot-arg 已写入 `board.toml` `kernel_args`，但 `boot.img` **未重建** ——
+`unixnu build payload` 报 `CONFIG_XNU_OWNER_DATA_MOUNT requires --data-ramdisk FILE`，
+而 Data seed 需由 `make-data-seed.py` 从挂载的 OS 卷生成（`inputs/` 里没有现成 seed）。
+要真正带上这三个参数刷机，须先补齐 seed 再跑 payload。
+
+
+
 

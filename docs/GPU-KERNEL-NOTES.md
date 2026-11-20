@@ -825,3 +825,65 @@ dagu-cp: sptprac before=0x00000000
 - 三个 boot-arg（`dagu-gpu-power=6`、`dagu-gmu=2`、`dagu-gmu-hfi=1`）已从 `board.toml` 撤掉，`kernel_args` 回到 **19 条**；镜像恢复为不碰 GPU 的安全配置。
 - **代码保留**（`DaguGpuSmmuProbe.cpp` 的 A/B/C 改动仍在仓库里，全部由 boot-arg 门控，默认不执行）——它们是下次调查的现成工具，删掉只会重写一遍。
 - GPU 线回到"暂停"。下次开机**只做 §11.4-1 这一个实验**，不要再叠加变量。
+
+---
+
+## 12. 2026-11-21 收尾：`tsb` 四读已删除（来源查明：野引用，非移植依据）
+
+§11.4 把「`tsb` 读本身」列为首嫌，并给了下次上机的实验。**这一节推翻那个实验的前提**：`tsb` 那四读根本不该存在。
+
+### 12.1 来源：`6dcf57a`，引用了一个从不存在的目录
+
+- 提交 `6dcf57a`（2026-11-20 00:29:44 +0800，`feat(gpu): clear GBIF halt before touching GPU registers, as _adreno_start does`，单文件 +26 行）加入了这四读。
+- 代码注释原文（删除前 `DaguGpuSmmuProbe.cpp:3079`）：
+  > "Clear it, then touch the four TSB registers **nabu** reads first."
+- **`drivers/NabuAdreno/` 我们从来没有过。** 三处都查过，均不存在：
+  | 位置 | 结果 |
+  |---|---|
+  | Mac 工作区 `UniXNU-dagu/drivers/` | 无 `NabuAdreno*`；`find -name 'NativeAdrenoA6xxPower*'` 无结果 |
+  | Windows 镜像 `mirror/refs/` | 无 |
+  | Mac `refs/`（只有 `UniXNU-sm8250-common`） | 无；`grep -rl NabuAdreno refs/` 无结果 |
+
+  所以那是一条**野引用**：既不是移植来源，也无法核对。写注释时引用一个不在树里的文件，等于把"我猜的"伪装成"有出处"。
+
+### 12.2 参考 kit 里 GPU 块到底怎么访问
+
+对 `refs/UniXNU-sm8250-common/kits/` 全量枚举窗口使用（`grep -rn A650GpuWinGpu`）：
+
+- **GPU 块（`A650GpuWinGpu`，基址 `0x3d00000`）全仓库只有一处读**：
+  `A650GmuPower.c:295` —`RBBM_STATUS`，偏移 `0x210*4 = 0x840`（`A650GmuPower.h:102`）。
+  前置门禁（`A650GmuPower.c:291-293`）：`CX GDSCR bit31` **且** `GX GDSCR bit31`，缺一即 `A650GpuSkippedPrereq`，**根本不读**。
+- 其余全部访问都是 `A650GpuWinGpucc`（基址 `0x3d90000`，时钟控制器），**不是 GPU 主体**。
+- **`tsb` / `RBBM_SECVID` / `TSBR` 命中 0。**
+
+### 12.3 GX 路径本身不读任何 GPU CSR
+
+`A650GmuPowerGx`（`A650Gmu.c:354-379`）全程只碰 GMU 窗口：
+
+| 步骤 | 寄存器 | 窗口 |
+|---|---|---|
+| 读 | `SPTPRAC_PWR_CLK_STATUS`(0x50d0→0x14340) | GMU |
+| HFI msg 30 | `GX_BW_PERF_VOTE` | HFI 队列 |
+| 写 | `HOST2GMU_INTR_SET` bit30 | GMU |
+| 轮询 | `GMU2HOST_INTR_INFO` bit31 | GMU |
+| 终判 | `SPTPRAC_PWR_CLK_STATUS` 的 bit6/bit7 | GMU |
+
+**终点就是 `gx_on`**（`A650Gmu.c:376`：`r->gx_on = status == Success && !(gx_after & GX_OFF_BITS)`）。
+参考实现认为"GX 上电成功"本身就是可交付的终点，不需要再用 GPU 寄存器证明。
+
+### 12.4 结论与已执行动作
+
+**结论：GX 上电之后读任意 GPU 主体 CSR，都是我们自己加的探险，没有任何参考依据。**
+
+- §11.4 的"C1：下次上机把第一条 CSR 读换成 `RBBM_STATUS`"实验**不要再按原样做** ——
+  它是建立在"我们有一个有依据的 CSR 读序列"这个错误前提上的。若将来确需验证 GPU 空间可达性，
+  **唯一有据的读是 `RBBM_STATUS`(0x210*4)**（`A650GmuPower.c:295`，门禁 CX∧GX），且归 P5 处理。
+- **`accepted` 不变**（第三次实测同样是"前置条件全过、读 CSR 即挂"，不改变任何已接受的判定）。
+- **机器安全优先**：`kernel_args` 保持 **19 条**，三个 `dagu-` 开关不再默认开启，探针默认不执行。
+
+**已执行（仅删除，未新增）**：
+- `DaguGpuSmmuProbe.cpp` 中四次 `tsb` 读（`Read32(kWinGpu, 0xf800u..0xf803u)`）整段删除，原位留注释说明来源与依据缺失。
+- 探针的接受终点改为上面那次 GX 上电确认（`gx_on`），不再以任何 GPU 寄存器值作为成功判据。
+- `board.toml` 与 HEAD 一致，无 diff。
+
+**GPU 线到此为止。** 下一步是 **CP/ring（P5）**，不是继续在读寄存器这条路上试。
