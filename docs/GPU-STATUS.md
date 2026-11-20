@@ -372,3 +372,110 @@ kernel 与 root 共用同一套 owner 密钥，所以 `boot.img` 与 `userdata-r
    `UniXNU/out`（官方仓库），也就是说会在零修改的地方产生产物。
    现在 `UniXNU/unixnu.local.toml`（已 gitignore）里固定了 `out`、`uefi`、
    `dtb`、`data_ramdisk`、`unique_chip_id`、`target` 和探针开关，命令可以省参数。
+## GPU 进度（2026-11-21 04:40 收工快照）
+
+### 一、阶段状态
+
+| 阶段 | 内容 | 状态 | 依据 |
+|---|---|---|---|
+P0 | 只读探针 | ✅ | — |
+P1a | GMU 冷启动（7 phase） | ✅ | 与参考 kit `A650GmuPower.c` **零差异**（同一份代码） |
+P1b | HFI 握手（10 条命令） | ✅ | 全 success，`firmware_error=0` |
+P2 | GX 上电 | ✅ | `gx_gdscr=0xf8222800 pwr_on=1`，终点与参考 `A650Gmu.c:376` 一致 |
+P2b | AOP cmd-db 解析 | ✅ **本次完成** | `0x80860000` 解析成功，16 档 × 3 域 |
+P2c | GPU 地址空间 / SMMU | ✅ **本次完成** | 3 段映射、页表建好、`fault=0 gfsr=0`、context bank 2 ready |
+P3 | **CP 启动（微码 / ring kick）** | ❌ **当前卡点** | 挂在 context bank ready 之后 |
+P4 | 命令提交 / PM4 | ⬜ | — |
+P5 | Metal 前端 | ⬜ | 官方只支持 A740 |
+
+### 二、本次突破（2026-11-21 凌晨）
+
+**① AOP command database 解析成功**
+
+原厂 `inputs/stock.fdt` 里有确切位置：`/reserved-memory/reserved-memory@80860000`，
+`compatible="qcom,cmd-db"`，`reg=0x80860000/0x20000`。周围是 `no-map` 空洞
+（`hyp@0x80000000`、`uefi log@0x80880000`、`smem@0x80900000`），所以扫描范围取
+`0x80600000/0x280000`（覆盖 `xbl_aop_region` + cmd-db 节点，全在声明过的 carve-out 内）。
+
+```
+candidate at 0x80860000 magic=ok parse=Success
+gfx=16 levels  mx=16  cx=16  gmxc=0（可选，缺失符合参考预期）
+SH0=0x00050004  MC0=0x00050000  ACV=0x0005007c  CN0=0x00050074
+```
+
+解析器**原样移植**自 `kits/Sm8250Platform/A650GmuPower.c:59-121`（含 `A650DbIdIs`/`A650DbInBounds`
+与常量 `MAGIC=0x0c0330db`、`DATA_OFFSET=144`），只改符号前缀避免与 `A650GmuPower.c` 撞符号。
+
+**② HFI 消息改用真实投票**
+
+| | 之前 | 现在 |
+|---|---|---|
+`performance` | 8 档共用一个 flat vote | **逐档真实 corner** |
+`bandwidth` | 1 档、0 条命令 | **3 条 DDR + 1 条 CNOC** |
+
+投票编码：`corner<<16 | secondary_idx<<8 | primary_idx`（`AdrenoHfiVotes.c:17-38`）
+- `performance`：gfx(主)+mx(副) → GPU 八档；cx(主)+mx(副) → GMU 两档（`A650Gmu.c:392-398`）
+- `bandwidth`：159 words 布局见 `AdrenoHfiStartup.c:71-76`，按 `A650Gmu.c:399-412` 填
+
+**参考未包含、我们没动**：频率表（参考自己也硬编码自 DTS opp）、DDR 第二档带宽。
+
+**③ GPU 地址空间建好**
+
+```
+rb_base=0x60030000  rb_cntl=0x0000002c  sqe_base=0x60050000
+build success ranges=3  root=0xd3af9000  table_pages=3  leaf_pages=17  start_level=1
+  range[0] lova=0x60030000 -> pa=0xd3ae9000 bytes=0x8000
+  range[1] lova=0x60040000 -> pa=0xd29f7000 bytes=0x1000
+  range[2] lova=0x60050000 -> pa=0xd3af1000 bytes=0x1000
+program success phase=5 writes=13 enabled=1 tlb_sync=1 fault=0x00000000 sctlr=0x00000167
+gfsr=0x00000000 after program
+leaf walk lova=0x60030000 levels=3 pa=0xd3ae9000 -> mapped
+gpu context bank 2 ready  ttbr0=0x00010000d3af9000
+→ 然后死机
+```
+
+`fault=0` 且 `gfsr=0` ⇒ **SMMU 映射本身是对的**。
+
+### 三、死机点演进（这条线最重要的指标）
+
+| 时间 | 死在哪 |
+|---|---|
+之前（PARKED 时） | 读第一个 GPU CSR 就锁死总线 |
+2026-11-21 前几轮 | 读 `tsb` 挂（前置条件逐个验证：fence / GBIF / CX） |
+**2026-11-21 本轮** | **`gpu context bank 2 ready` 之后** |
+
+**累计排除五个假设**：OOB 门不可用（前三次 TIMEOUT）、fence ALLOW 缺失、GBIF 未清、
+CX 未上电（实测 `cx_on=1`）、`tsb` 读本身（现在 `rbbm_status` 能读）。
+
+### 四、两个新观察（未定论）
+
+1. **OOB 这次 acked**：`oob acked after 1 polls`（以前三次全 TIMEOUT）。
+   本轮只改了两条 HFI 消息（`id=3 bandwidth`、`id=4 performance`），
+   最可能是**完整的带宽表让 GMU 武装了 ack**。
+   **判定实验**：只回退 bandwidth，看 OOB 是否退回 TIMEOUT。
+   ⚠️ 日志里 `acked` 那行没带 door 位号，需要补 `req=BIT(%u) ack=BIT(%u)` 才能定论是哪个门通的。
+2. **`sm8250-common` 的判断**：kit 只到 GX 上电，**没有 CP**。所以 P3 必须从厂商 Linux kernel
+   `drivers/gpu/msm` 的 `a6xx_cp_init` / `a6xx_start` 那一套推。
+
+### 五、下一步（P3：CP 启动）
+
+1. 从厂商 kernel 读 CP 启动序列（`adreno_a6xx_gpu.c` 的 cp_init / start）
+2. **先只读观测**：`CP_SQE_CNTL` / `CP_STATUS` / `CP_ME_CNTL` + ring 的 `rptr`/`wptr`
+3. **拿到这些之前不要做 ring kick** —— 这是它自己的注释也写明的
+4. 每步一条判据，一次一个变量
+
+### 六、参考与文档
+
+| 资源 | 用途 |
+|---|---|
+`plans/GPU/GPU-KERNEL-NOTES.md` | 寄存器地图、上电时序、读 CSR 条件、§11 排除清单、§12 引用链更正、§13 死机点 |
+`plans/GPU/SM8250-COMMON-ANALYSIS.md` | 与参考 kit 的逐项对照（845 行） |
+`mirror/refs/UniXNU-sm8250-common/kits/Sm8250Platform/` | A650 GMU 参考实现（与我们的 7 phase 零差异） |
+`mirror/Xiaomi_Kernel_OpenSource/drivers/gpu/msm/` | CP 启动的唯一依据 |
+`inputs/stock.fdt` | cmd-db 等保留区位置的权威来源 |
+
+### 七、默认镜像状态
+
+`kernel_args` **19 条**，所有 GPU 探针由 boot-arg 门控
+（`dagu-cmddb=1` + `dagu-gpu-power=6` + `dagu-gmu=2` + `dagu-gmu-hfi=1`），
+**默认启动完全不碰 GPU**，机器可用。
