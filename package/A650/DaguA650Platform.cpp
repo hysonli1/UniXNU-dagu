@@ -32,6 +32,7 @@
 
 extern "C" {
 #include "A650Gmu.h"
+#include "A650GmuPower.h"
 }
 
 extern "C" void IODelay(unsigned microseconds);
@@ -93,13 +94,35 @@ bool MapWindow(unsigned index)
 	return w.addr != nullptr;
 }
 
+/* A650Gmu.h:29-31/26-32 fixes the convention this file must honour: the peer returns an
+ * int, and the kit reads it as "0 means the access happened".  A650Gmu.c:143 does
+ * `if (core_read(...)) return A650GmuIoError;` and every other caller is the same shape
+ * (`if (read32(...)) return A650GmuIoError;` in poll() at :69), while read_attempts is
+ * bumped before the call at :41.  So -1 here means "not performed" and 0 means "the word
+ * was moved"; the kit's own A650GmuBusy at :144 is a *value* mismatch, not an I/O error.
+ *
+ * The first accesses are traced because a single read decides phase 1: SYSRESET must read
+ * 1 (the GMU held in reset) or the kit stops with Busy and writes nothing. */
+unsigned g_readTraceLeft = 16u;
+unsigned g_writeTraceLeft = 8u;
+
 int PeerRead32(void *, unsigned window, size_t offset, uint32_t *out)
 {
 	if (window >= kWinCount || !out || !g_win[window].addr ||
 	    offset + 4u > kWindows[window].bytes) {
+		if (g_readTraceLeft) {
+			--g_readTraceLeft;
+			kprintf("dagu-a650: r32 win=%u off=0x%x refused ret=-1\n", window,
+			    (unsigned)offset);
+		}
 		return -1;
 	}
 	*out = *reinterpret_cast<const volatile uint32_t *>(g_win[window].addr + offset);
+	if (g_readTraceLeft) {
+		--g_readTraceLeft;
+		kprintf("dagu-a650: r32 win=%u off=0x%x value=0x%08x ret=0\n", window,
+		    (unsigned)offset, *out);
+	}
 	return 0;
 }
 
@@ -107,9 +130,19 @@ int PeerWrite32(void *, unsigned window, size_t offset, uint32_t value)
 {
 	if (window >= kWinCount || !g_win[window].addr ||
 	    offset + 4u > kWindows[window].bytes) {
+		if (g_writeTraceLeft) {
+			--g_writeTraceLeft;
+			kprintf("dagu-a650: w32 win=%u off=0x%x val=0x%08x refused ret=-1\n", window,
+			    (unsigned)offset, value);
+		}
 		return -1;
 	}
 	*reinterpret_cast<volatile uint32_t *>(g_win[window].addr + offset) = value;
+	if (g_writeTraceLeft) {
+		--g_writeTraceLeft;
+		kprintf("dagu-a650: w32 win=%u off=0x%x val=0x%08x ret=0\n", window,
+		    (unsigned)offset, value);
+	}
 	return 0;
 }
 
@@ -176,6 +209,115 @@ bool AllocRegion(Region *r, vm_size_t bytes)
 	return true;
 }
 
+/* ---- the power stage's own window set ------------------------------------------------
+ * A650GmuPower.h:38-39 numbers seven windows for A650GpuIo, which is a DIFFERENT numbering
+ * from A650GmuIo's three (A650Gmu.h:17).  README says one board driver fills both structs;
+ * that is what the two tables below are - one callback shape, two index spaces.
+ * The GPU block (A650GpuWinGpu, 0x3d00000) is deliberately NOT mapped: nothing in modes 3
+ * and 6 reads it, and an unmapped window makes A650GpuBringup report A650GpuNoMap instead
+ * of touching a block whose reads have hung this board before. */
+constexpr unsigned kGpuWinCount = 7u;
+
+struct GpuWindowDesc {
+	uint64_t base;
+	uint32_t bytes;
+};
+
+const GpuWindowDesc kGpuWindows[kGpuWinCount] = {
+	{ 0x00171000ull, 0x1000u },   /* A650GpuWinGccGpu  ！ GCC 0x100000 + 0x71000 */
+	{ 0x00152000ull, 0x1000u },   /* A650GpuWinGccVote ！ GCC 0x100000 + 0x52000 */
+	{ 0x03d90000ull, 0x9000u },   /* A650GpuWinGpucc */
+	{ 0x03da0000ull, 0x10000u },  /* A650GpuWinSmmu  ！ global space only, read-only */
+	{ 0x03d00000ull, 0x40000u },  /* A650GpuWinGpu   ！ mapped? no: see above */
+	{ 0x03d6a000ull, 0x30000u },  /* A650GpuWinGmu */
+	{ 0x03de0000ull, 0x10000u },  /* A650GpuWinRscc */
+};
+
+Window g_gpuWin[kGpuWinCount];
+
+bool MapGpuWindow(unsigned index)
+{
+	Window &w = g_gpuWin[index];
+	if (w.addr) {
+		return true;
+	}
+	IODeviceMemory *memory = IODeviceMemory::withRange(kGpuWindows[index].base,
+	    kGpuWindows[index].bytes);
+	if (!memory) {
+		return false;
+	}
+	IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
+	memory->release();
+	if (!map) {
+		return false;
+	}
+	w.map = map;
+	w.addr = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+	return w.addr != nullptr;
+}
+
+unsigned g_gpuReadTraceLeft = 24u;
+unsigned g_gpuWriteTraceLeft = 16u;
+
+int PeerGpuRead32(void *, unsigned window, size_t offset, uint32_t *out)
+{
+	if (window >= kGpuWinCount || !out || !g_gpuWin[window].addr ||
+	    offset + 4u > kGpuWindows[window].bytes) {
+		if (g_gpuReadTraceLeft) {
+			--g_gpuReadTraceLeft;
+			kprintf("dagu-a650: pwr r32 win=%u off=0x%x refused ret=-1\n", window,
+			    (unsigned)offset);
+		}
+		return -1;
+	}
+	*out = *reinterpret_cast<const volatile uint32_t *>(g_gpuWin[window].addr + offset);
+	if (g_gpuReadTraceLeft) {
+		--g_gpuReadTraceLeft;
+		kprintf("dagu-a650: pwr r32 win=%u off=0x%x value=0x%08x ret=0\n", window,
+		    (unsigned)offset, *out);
+	}
+	return 0;
+}
+
+int PeerGpuWrite32(void *, unsigned window, size_t offset, uint32_t value)
+{
+	if (window >= kGpuWinCount || !g_gpuWin[window].addr ||
+	    offset + 4u > kGpuWindows[window].bytes) {
+		if (g_gpuWriteTraceLeft) {
+			--g_gpuWriteTraceLeft;
+			kprintf("dagu-a650: pwr w32 win=%u off=0x%x val=0x%08x refused ret=-1\n",
+			    window, (unsigned)offset, value);
+		}
+		return -1;
+	}
+	*reinterpret_cast<volatile uint32_t *>(g_gpuWin[window].addr + offset) = value;
+	if (g_gpuWriteTraceLeft) {
+		--g_gpuWriteTraceLeft;
+		kprintf("dagu-a650: pwr w32 win=%u off=0x%x val=0x%08x ret=0\n", window,
+		    (unsigned)offset, value);
+	}
+	return 0;
+}
+
+/* A650GpuIo.delay_us returns void (A650GmuPower.h:182); A650GmuServices.wait_us returns
+ * int.  One function cannot satisfy both, so the delay has its own wrapper. */
+void PeerDelayUs(void *, unsigned microseconds)
+{
+	IODelay(microseconds);
+}
+
+const char *StageName(A650GpuStageState state)
+{
+	switch (state) {
+	case A650GpuDone: return "Done";
+	case A650GpuSkippedPrereq: return "SkippedPrereq";
+	case A650GpuSkippedMode: return "SkippedMode";
+	case A650GpuNoMap: return "NoMap";
+	case A650GpuNotRun: break;
+	}
+	return "NotRun";
+}
+
 const char *StatusName(A650GmuStatus status)
 {
 	switch (status) {
@@ -207,7 +349,71 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 			return (int)A650GmuIoError;
 		}
 	}
-	kprintf("dagu-a650: windows mapped core=0x3d6a000 rscc=0x3de0000 pdc=0xb290000\n");
+	kprintf("dagu-a650: windows mapped core=0x3d6a000/0x%x rscc=0x3de0000/0x%x "
+	        "pdc=0xb290000/0x%x (kit wants 0x%x/0x%x/0x%x)\n",
+	    kWindows[kWinCore].bytes, kWindows[kWinRscc].bytes, kWindows[kWinPdc].bytes,
+	    (unsigned)A650_GMU_CORE_BYTES, (unsigned)A650_GMU_RSCC_BYTES,
+	    (unsigned)A650_GMU_PDC_BYTES);
+
+	/* README's order: A650GpuBringup (mode 3) -> A650GmuClocksEnable (mode 6) -> the GMU
+	 * cold start.  The kit does not power itself; without CX and the GMU clocks
+	 * CM3_SYSRESET reads 0 and phase 1 stops with Busy, which is exactly what the first
+	 * run showed.  Each step prints and any failure returns here. */
+	const unsigned haveGpuWindows = (1u << A650GpuWinGccGpu) | (1u << A650GpuWinGccVote) |
+	    (1u << A650GpuWinGpucc) | (1u << A650GpuWinSmmu) | (1u << A650GpuWinGmu) |
+	    (1u << A650GpuWinRscc);
+	for (unsigned i = 0; i < kGpuWinCount; ++i) {
+		if (!(haveGpuWindows & (1u << i))) {
+			continue;
+		}
+		if (!MapGpuWindow(i)) {
+			kprintf("dagu-a650: power window %u (0x%llx) refused; nothing started\n", i,
+			    (unsigned long long)kGpuWindows[i].base);
+			return (int)A650GmuIoError;
+		}
+	}
+	kprintf("dagu-a650: power windows mapped (GPU block deliberately left unmapped)\n");
+
+	A650GpuIo gpuIo = {};
+	gpuIo.cookie = nullptr;
+	gpuIo.read32 = PeerGpuRead32;
+	gpuIo.write32 = PeerGpuWrite32;
+	gpuIo.barrier = PeerBarrier;
+	gpuIo.delay_us = PeerDelayUs;
+
+	A650GpuResult gpu = {};
+	A650GpuBringup(&gpuIo, 3u, haveGpuWindows, &gpu);
+	kprintf("dagu-a650: Bringup mode=3 gcc=%s cc=%s smmu=%s gpu=%s io_error=%d\n",
+	    StageName(gpu.gcc), StageName(gpu.cc), StageName(gpu.smmu), StageName(gpu.gpu),
+	    gpu.io_error);
+	kprintf("dagu-a650:   cfg_ahb=0x%08x enabled_ahb=%u cx_gdscr=0x%08x(cx_on=%u) "
+	        "gx_gdscr=0x%08x cc_ahb=0x%08x cc_smmu=0x%08x\n",
+	    gpu.cfg_ahb, gpu.enabled_ahb, gpu.cx_gdscr, (gpu.cx_gdscr >> 31) & 1u, gpu.gx_gdscr,
+	    gpu.cc_ahb, gpu.cc_smmu);
+	kprintf("dagu-a650:   scr0=0x%08x id0=0x%08x gfsr=0x%08x powered_cx=%u powered_clocks=%u\n",
+	    gpu.scr0, gpu.id0, gpu.gfsr, gpu.powered_cx, gpu.powered_clocks);
+
+	if (gpu.io_error) {
+		kprintf("dagu-a650: bringup hit an I/O error; stopping before the clocks\n");
+		return (int)A650GmuIoError;
+	}
+	if (!gpu.powered_cx || ((gpu.cx_gdscr >> 31) & 1u) == 0u) {
+		kprintf("dagu-a650: CX did not come up (cx_on=0); stopping before the clocks\n");
+		return (int)A650GmuClockError;
+	}
+
+	A650GmuClocksResult clocks = {};
+	const int clockRc = A650GmuClocksEnable(&gpuIo, &gpu, &clocks);
+	kprintf("dagu-a650: ClocksEnable rc=%d step=%u failed=%d rcg_polls=%u branch_polls=%u\n",
+	    clockRc, clocks.step, clocks.failed, clocks.rcg_polls, clocks.branch_polls);
+	kprintf("dagu-a650:   vote=0x%08x gmu_cmd=0x%08x gmu_cfg=0x%08x cx_gmu=0x%08x "
+	        "ahb=0x%08x cxo=0x%08x axi=0x%08x memnoc=0x%08x pll1_mode=0x%08x\n",
+	    clocks.vote, clocks.gmu_cmd, clocks.gmu_cfg, clocks.cx_gmu, clocks.ahb, clocks.cxo,
+	    clocks.axi, clocks.memnoc, clocks.pll1_mode);
+	if (clockRc != 0) {
+		kprintf("dagu-a650: GMU clocks did not come up; stopping before the cold start\n");
+		return (int)A650GmuClockError;
+	}
 
 	if (dagu_a650_gmu_firmware_bytes != dagu_a650_gmu_firmware_expected_bytes) {
 		kprintf("dagu-a650: firmware is %lu bytes, expected %lu (%s); not starting\n",
