@@ -396,8 +396,10 @@ poll SPTPRAC_PWR_CLK_STATUS & BIT(3) == BIT(3)  // 超时 10 ms        (:759, :7
 |---|---|---|---|
 | `0x0100C` | `0x24403` | `GPU_CC_GX_GDSCR` | **bit31 = GX 电源状态**（我们在探针里读 `0x100C`，`DaguGpuSmmuProbe.cpp:2883`）；另有 `RETAIN_FF_ENABLE = BIT(11)`（`:760`，掉电前要置） |
 | `0x0106C` | `0x2441B` | `GPU_CC_CX_GDSCR` | **bit31 = CX 电源状态**（`:848-849`） |
-| `0x01120` | — | `gpu_cc_ahb_clk` CBCR | **bit31=halt，bit0=enable**；实测 `0x1` |
-| `0x01124` | — | `gpu_cc_cx_gmu_clk` CBCR | 同上；实测 `0x4ff1` |
+| `0x01078` | — | `gpu_cc_ahb_clk` CBCR | **bit31=halt，bit0=enable**；实测 `ahb=0x1`（常量见 `DaguGpuSmmuProbe.cpp:141`） |
+| `0x01098` | — | `gpu_cc_cx_gmu_clk` CBCR | 同上；实测 `cxgmu=0x4ff1`（`:142`） |
+| `0x01120` | — | `gmu_clk_src` CMD_RCGR | **bit0=CMD_UPDATE、bit1=ROOT_EN**（探针用 `ROOT_EN\|CMD_UPDATE` 重开 GMU 时钟源，`:3353`） |
+| `0x01124` | — | `gmu_clk_src` CFG_RCGR | 实测 `0x602`，源选择位在 `[10:8]`（`:2002-2003` 注释） |
 | —（GCC） | — | `gcc_gpu_memnoc_gfx_clk` | **不能当 GPU 是否在跑的判据**：GPU 在跑时它读 `CLK_OFF`（`nx769j-xwsjjctz.toml:332`） |
 
 ### 5.4 RSCC（`0x03de0000`，或 GMU 窗口 + `0x23000` 的旧 SoC 回退）
@@ -587,7 +589,7 @@ dagu-cp: sptprac before=0x00000000               ← Step 6 之前的状态读�
 | 2 | **GX 在** | `:829-835`（`a6xx_gmu_gx_is_on`） | `SPTPRAC_PWR_CLK_STATUS` 的 bit6/bit7 都为 0 | ✅ 日志 `pwr=0x00000000` |
 | 3 | **CX 在** | `:841-850` | `GPU_CC_CX_GDSCR.bit31 = 1`（或 CX regulator enabled） | ✅ `boot-clocks` 轮已验证 |
 | 4 | **SPTPRAC 状态允许** | `:858-868` | bit2/bit4 都为 0 才算 on | ✅ `sptprac before=0x00000000` |
-| 5 | **时钟未门控** | CBCR：bit31=halt / bit0=en | `gpu_cc_ahb_clk=0x1`、`gpu_cc_cx_gmu_clk=0x4ff1` | ✅ 但我们只在读 CSR 前**一次**确认（`:3042-3055`），固件之后可能重新门控 |
+| 5 | **时钟未门控** | CBCR：bit31=halt / bit0=en；`gpu_cc_ahb_clk` = GPUCC+`0x1078`、`gpu_cc_cx_gmu_clk` = GPUCC+`0x1098` | `ahb=0x1`、`cxgmu=0x4ff1` | ✅ 但我们只在读 CSR 前**一次**确认（`:3042-3055`），固件之后可能重新门控 |
 | 6 | **GBIF 未被 halt** | `adreno_a6xx_gmu.c:380-381`（GMU 出复位**前**清）、`adreno.c:2130` | 写 `A6XX_GBIF_HALT(0x3c45) <- 0`；halt 断言时 **事务 stall 而不是 fault** | ❌/⚠️ 见 §7.3：成功那次清了，失败那次没清 |
 | 7 | **keepalive 已置** | `msm/adreno_a6xx.c:1010-1018`（`GMU_PWR_COL_KEEPALIVE`） | 写 1；注释（`:824-828`）明说"GX 状态检查只有在 keepalive 置位或能保证电源不变时才可信" | ✅ `keepalive=1 -> 0x1` |
 | 8 | **读的偏移在窗口内** | `kgsl_gmu_core.c:190-197` | `gmu_core_is_register_offset()` 否则 WARN 并 **静默返回不读** | ✅ 我们的 `Read32` 直接访问映射，无此保护 ⇒ **越界不会报错，只会读别人的寄存器** |
@@ -752,3 +754,74 @@ Barrier();
 - 源码依据全部来自 **Windows 只读快照** `mirror/Xiaomi_Kernel_OpenSource/drivers/gpu/msm/`（厂商 SM8250 kernel）；**Mac `/tmp/dagu-oss` 本次不存在**（§9.1-U1 的实际影响：无法交叉核对行号是否与另一份 sparse clone 一致）。
 - 实测依据来自 **dagu 真机 msgbuf**（`plans/GPU/GPU-STATUS.md` §2–§4）与 **device-records**（nx769j / alioth 同族板）。
 - **本文没有新增任何真机实验**；所有"待验证"项都是下一次上机要做的动作，已按顺序标好。
+
+---
+
+## 11. 2026-11-21 实测：前置条件全满足仍死机（GBIF / fence 双双被否）
+
+> 本节是 §7.3 的判决书：C1（fence）与 C2（GBIF）**都被干净否掉**。以下为一次真机启动的唯一记录（屏幕日志，机器随后死机，无 panic 落盘）。
+> 镜像：`boot.img` sha256 `60ea96a3…`，kernel `f8cfd0d0…`，boot-args `dagu-gpu-power=6 dagu-gmu=2 dagu-gmu-hfi=1`。
+
+### 11.1 原始日志（按屏幕记录整理，逐条对应 §7.3 的候选编号）
+
+```
+dagu-hfi: id=1  (fw_ver)             -> success ack[0]=0x20010008
+dagu-hfi: id=4  (performance)        -> success
+dagu-hfi: id=3  (bandwidth)          -> success
+dagu-hfi: id=11 (feature_ecp)        -> success
+dagu-hfi: id=11 (feature_clocks_on)  -> success
+dagu-hfi: id=11 (feature_bus_on)     -> success
+dagu-hfi: id=11 (feature_rail_on)    -> success
+dagu-hfi: id=14 (core_start)         -> success
+dagu-hfi: id=10 (start)              -> success
+dagu-hfi: id=30 (gx_bw_perf_vote)    -> success
+dagu-hfi: oob attempt 0 req=BIT(22) ack=BIT(30) TIMEOUT
+dagu-hfi: oob attempt 1 req=BIT(16) ack=BIT(24) TIMEOUT
+dagu-hfi: oob attempt 2 req=BIT(30) ack=BIT(31) TIMEOUT
+dagu-hfi: fence allow: ctrl=0x00000000 status=0x00000000
+dagu-hfi: gx_gdscr=0xf8222800 (pwr_on=1) sptprac_pwr_clk=0x00000000
+dagu-cp: gx_on=1 pwr=0x00000000 gpu_window=1 cx_gdscr=0xf8222800(cx_on=1) gbif_halt=0x00000000 ack=0x00000003
+dagu-cp: keepalive=1 -> 0x00000001
+dagu-cp: sptprac before=0x00000000
+        ← 之后无任何输出，整机死机（挂点＝随后那四个 tsb 寄存器的读）
+```
+
+### 11.2 逐条对照 §7.1 清单：**全部满足**
+
+| # | §7 条件 | 期望 | 实测 | 判定 |
+|---|---|---|---|---|
+| 1 | AHB fence ALLOW | `ctrl=0`、`status=0` | `0x00000000 / 0x00000000` | ✅ |
+| 2 | GX 在 | `SPTPRAC_PWR_CLK_STATUS` bit6/bit7 = 0 | `pwr=0x00000000` | ✅ |
+| 3 | CX 在 | `CX_GDSCR.bit31 = 1` | `cx_gdscr=0xf8222800`，bit31=1 | ✅ |
+| 4 | SPTPRAC | bit2/bit4 = 0 | `0x00000000` | ✅ |
+| 5 | 时钟 | CBCR bit31=0、bit0=1 | boot 前置检查已过（`:3572-3589`） | ✅ |
+| 6 | GBIF 未 halt | `GBIF_HALT = 0` | `0x00000000`，`HALT_ACK=0x00000003` | ✅ |
+| 7 | keepalive | 写 1 并回读 1 | `1 -> 0x00000001` | ✅ |
+| 8 | HFI 就绪 | 全链 ack | 10 条全 success | ✅ |
+
+⇒ **§7.3 的两条主嫌疑同时出局**：fence 不是"没打开"，GBIF 也不是"没清"——两者都按厂商写法写了、读回了，然后照样死。
+
+### 11.3 OOB 门的现场实证（补强 §6.6）
+
+三次 attempt 覆盖了三种已知编码，**全部 TIMEOUT**：
+- `22/30` = upstream 的 `GMU_OOB_BOOT_SLUMBER`（`drm/msm a6xx_gmu.h:136-138`）
+- `16/24` = vendor 的 a630/a615 分支编码（`adreno_a6xx_gmu.c:616-617`）
+- `30/31` = vendor 通用分支 `req=0` 的情形（`:607-608`）
+
+配合源码结论（`oob_boot_slumber=6` 在 A650 的通用分支被 `req>=6` 直接 `-EINVAL`，§6.6）⇒ **A650 的 GX 上电只能走 HFI**，`id=30 success` 也已经证明它有效。**OOB 这条路可以永久关闭**，不必再试。
+
+### 11.4 结论与下一步（GPU 线再次暂停）
+
+**结论：GBIF 与 fence 都不是原因**。挂点固定在「GX 上电后、HFI 全链就绪后的第一条 GPU 主体 CSR 读」，即 `RBBM_SECVID_TSB_*` 四连读（`0xF800..0xF803`，`DaguGpuSmmuProbe.cpp:3105-3116`）。
+
+剩余候选（按可能性排序）：
+
+1. **`tsb` 读本身**（新增首嫌）。`RBBM_SECVID_*` 属于 Secure Video 块；非 secured 启动下厂商只在 `device->mmu.secured` 时才配置它（`adreno.c:1983-2003`），而 `TSB_ADDR_MODE_CNTL=1` 要等 `a6xx_enable_64bit()`（`adreno_a6xx.c:227`）在 hw_init 里才写。——**在 hw_init 之前读一个从未配置的 SECVID 块，可能根本不响应。**
+   **下次上机第一个实验**：把第一条 CSR 读换成 `RBBM_STATUS(0x210)`（非 SECVID）。若 `rbbm` 能读而 `tsb` 死，问题锁定 SECVID 块；若 `rbbm` 也死，问题在 AHB/供电之外的第二重闸。
+2. **更下游**：CP/ring/PM4 尚未初始化时访问 GPU 地址空间（FIFO/UCHE 未编程），第一次真正的总线事务就停在未就绪的访存路径上。
+3. **AO 域故障位**：`AO_HOST_INTERRUPT_STATUS`（`0x24C14`）若带 fault 位，说明 GMU 侧已经记录了问题——这一项我们从未打印过。
+
+**操作纪律（本轮已执行）**：
+- 三个 boot-arg（`dagu-gpu-power=6`、`dagu-gmu=2`、`dagu-gmu-hfi=1`）已从 `board.toml` 撤掉，`kernel_args` 回到 **19 条**；镜像恢复为不碰 GPU 的安全配置。
+- **代码保留**（`DaguGpuSmmuProbe.cpp` 的 A/B/C 改动仍在仓库里，全部由 boot-arg 门控，默认不执行）——它们是下次调查的现成工具，删掉只会重写一遍。
+- GPU 线回到"暂停"。下次开机**只做 §11.4-1 这一个实验**，不要再叠加变量。

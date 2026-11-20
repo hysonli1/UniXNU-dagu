@@ -148,7 +148,12 @@ title = "UniXNU - iPadOS 17.7.11"
 # device boots to SpringBoard (docs/guide/skip-setup.md). The original seed is unchanged;
 # the edited copy is packed as Payloads/scratch-data.img. --no-auto-dim sets
 # SBDisableAutoDim/SBDontDimOrLockOnAC/ SBDisableIdleSleep.
-skip_setup_tool = "scripts/seed-data-skip-setup.py"
+# The official tool owns the whole preference policy and takes no extra keys
+# (docs/guide/skip-setup.md:40-49), so the device wrapper runs it and then adds the one
+# preference this panel needs: CAEnableDeepFramebuffer=false (e5.toml:448), written into
+# Library/Preferences/backboardd.plist the way
+# refs/UniXNU-sheng/scripts/make-nosetup-seed27.py:34-42 shows it.
+skip_setup_tool = "scripts/seed-data-dagu-prefs.py"
 skip_setup_args = ["--no-auto-dim"]
 # Keep the menu on screen long enough to read and photograph during bring-up.
 timeout = 30

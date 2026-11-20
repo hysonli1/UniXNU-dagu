@@ -140,6 +140,8 @@ constexpr uint32_t kGpuccBytes = 0x9000;
 constexpr uint32_t kCxGdscr = 0x0106c;
 constexpr uint32_t kCcAhbClk = 0x01078;
 constexpr uint32_t kCcCxGmuClk = 0x01098;
+constexpr uint32_t kGbifHalt = 0x3c45u * 4u;        /* 0xF114, A6XX_GBIF_HALT */
+constexpr uint32_t kGbifHaltAck = 0x3c46u * 4u;     /* 0xF118, A6XX_GBIF_HALT_ACK */
 
 /* kgsl-smmu (qcom,kgsl-smmu@3da0000).  0x10000 is the DT range and the Android iomem
  * entry (03da0000-03daffff), i.e. the global register space plus all eight context
@@ -2131,6 +2133,23 @@ void GmuColdStart(const SmmuGeometry &g, uint32_t id0, uint32_t id2)
 			kprintf("dagu-gmu: could not reach the leaf for 0x6020; poison skipped\n");
 		}
 	}
+	/* adreno_a6xx_gmu.c:377-381: _adreno_start clears A6XX_GBIF_HALT before the GMU
+	 * leaves reset, i.e. while GX is still off.  A halted GBIF stalls GPU transactions
+	 * instead of faulting them, so the first CSR read after GX comes up never returns -
+	 * which is what killed boot-keepalive-20261120 once 607eb90 dropped this write.  Read
+	 * the pair first, so one boot shows whether the bootloader left the halt asserted. */
+	if (g_win[kWinGpu].present) {
+		const uint32_t halt = Read32(kWinGpu, kGbifHalt);
+		const uint32_t ack = Read32(kWinGpu, kGbifHaltAck);
+		kprintf("dagu-gmu: gbif halt=0x%08x ack=0x%08x (clearing, GX is off)\n", halt,
+		    ack);
+		Write32(kWinGpu, kGbifHalt, 0u);
+		Barrier();
+		kprintf("dagu-gmu: gbif halt now=0x%08x ack=0x%08x\n",
+		    Read32(kWinGpu, kGbifHalt), Read32(kWinGpu, kGbifHaltAck));
+	} else {
+		kprintf("dagu-gmu: GPU window absent: gbif halt not cleared\n");
+	}
 	const A650GmuStatus status = A650GmuLoadAndStartHfi(&device, &config, &result);
 	PrintBreadcrumb("after cold start");
 	kprintf("dagu-gmu: cold start %s phase=%u blocks=%u reset_verified=%u "
@@ -3062,8 +3081,14 @@ void GmuHfiStartup(A650GmuDevice *device)
 		const uint32_t pwr = Read32(kWinGmuWin, 0x14340u);
 		const bool gxOn = ((pwr & ((1u << 6) | (1u << 7))) == 0u);
 		const bool mapped = (g_win[kWinGpu].present);
-		kprintf("dagu-cp: gx_on=%u pwr=0x%08x gpu_window=%u\n", gxOn ? 1u : 0u, pwr,
-		    mapped ? 1u : 0u);
+		/* adreno_a6xx_gmu.c:841-850 reads the CX GDSCR bit 31, :380-381 the GBIF halt; both
+		 * are preconditions of this section and neither was observable in the log. */
+		const uint32_t cx = Read32(kWinGpucc, kCxGdscr);
+		const uint32_t halt = mapped ? Read32(kWinGpu, kGbifHalt) : 0xffffffffu;
+		const uint32_t haltAck = mapped ? Read32(kWinGpu, kGbifHaltAck) : 0xffffffffu;
+		kprintf("dagu-cp: gx_on=%u pwr=0x%08x gpu_window=%u cx_gdscr=0x%08x(cx_on=%u) "
+		        "gbif_halt=0x%08x ack=0x%08x\n", gxOn ? 1u : 0u, pwr, mapped ? 1u : 0u,
+		    cx, (cx >> 31) & 1u, halt, haltAck);
 		if (gxOn && mapped) {
 			/* The vendor only clears A6XX_GBIF_HALT while GX is *off* (adreno.c:2130, and
 			 * adreno_a6xx_gmu.c:377 before the GMU leaves reset); doing it with GX up lets the GPU
@@ -3077,6 +3102,14 @@ void GmuHfiStartup(A650GmuDevice *device)
 			kprintf("dagu-cp: keepalive=1 -> 0x%08x\n", Read32(kWinGmuWin, 0x1430cu));
 			const uint32_t pwrBefore = Read32(kWinGmuWin, 0x14340u);
 			kprintf("dagu-cp: sptprac before=0x%08x\n", pwrBefore);
+			/* adreno_a6xx_gmu.c:1667-1678: "Set fence to ALLOW mode so registers can be
+			 * read", then wmb and read it back.  The only write we have sits in
+			 * GmuOobGpuSet, three doorbells and ~200 lines earlier; re-assert it right
+			 * before the first GPU CSR read instead of trusting that state. */
+			Write32(kWinGmuWin, 0x24c40u, 0u);
+			Barrier();
+			kprintf("dagu-cp: fence allow: ctrl=0x%08x status=0x%08x\n",
+			    Read32(kWinGmuWin, 0x24c40u), Read32(kWinGmuWin, 0x24c4cu));
 			kprintf("dagu-cp: tsb %08x %08x %08x %08x\n",
 			    Read32(kWinGpu, 0xf803u * 4u), Read32(kWinGpu, 0xf800u * 4u),
 			    Read32(kWinGpu, 0xf801u * 4u), Read32(kWinGpu, 0xf802u * 4u));
