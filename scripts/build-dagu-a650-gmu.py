@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Build the vendored SM8250 platform kit (Adreno 650 GMU) for dagu.
 
-  socs/sm8250/kits/Sm8250Platform/A650Gmu.c        GMU cold start (RSC/PDC, firmware,
-  socs/sm8250/kits/Sm8250Platform/A650GmuPower.c   CX power, GPU clocks, AOP command DB
-  socs/sm8250/kits/Sm8250Platform/A650GmuRegions.c the a650_gmu.bin region table
+  package/A650/A650Gmu.c        GMU cold start (RSC/PDC, firmware, boot registers, HFI)
+  package/A650/A650GmuPower.c   CX power, GPU clocks, AOP command DB
+  package/A650/A650GmuRegions.c the a650_gmu.bin region table
   package/DaguA650GmuEntry.c                       dagu's thin entry, dagu-a650=<level>
 
-The sources are our own copy under UniXNU-dagu/socs/sm8250, NOT the soc feed's checkout:
+The sources are our own copy under UniXNU-dagu/package/A650, ported from the
+UniXNU-sm8250-common revision a67a9bf and NOT taken from the soc feed's checkout:
 feeds.toml pins sm8250 at 166235ec, which predates 52bab45 ("the HFI 30 vote alone"), and
-that commit is a fix we have already observed mattering on the device.  The vendored copy
-is the a67a9bf revision.  Only the device repository is touched.
+that commit is a fix we have already observed mattering on the device.  Each file carries
+its own provenance header.  Only the device repository is touched.
 
 The kit needs the official AdrenoFirmware headers (AdrenoHfiStartup.h, AdrenoFirmware.h,
 AdrenoHfiVotes.h); they are read from the UniXNU checkout, never copied.
@@ -112,12 +113,12 @@ def main():
 
     device_env = os.environ.get("UNIXNU_DEVICE")
     if not device_env:
-        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate socs/sm8250")
+        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/A650")
     device = Path(device_env).resolve()
 
-    kit = device / "socs/sm8250/kits/Sm8250Platform"
+    kit = device / "package/A650"
     if not kit.is_dir():
-        raise SystemExit(f"vendored kit missing: {kit}")
+        raise SystemExit(f"ported kit missing: {kit}")
     for name in KIT_SOURCES:
         if not (kit / name).is_file():
             raise SystemExit(f"kit source missing: {kit / name}")
