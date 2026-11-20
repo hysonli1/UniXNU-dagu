@@ -64,6 +64,12 @@ LEGACY_SLOTS = 358
 SERVICE_CTOR = 0xfffffff00577b510
 SERVICE_DTOR = 0xfffffff00577b55c
 
+# This board's patches against the GopFramebuffer sources, applied to a copy of the
+# component before it is compiled (apply_board_patches). Keep them in the device
+# repository: the official checkout is never edited.
+BOARD_PATCHES = ['gop-display-frameinfo.patch', 'gop-display-slot306.patch',
+                 'gop-display-enumerate.patch']
+
 FIXED_BINDINGS = {
     '__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass': LEGACY_CTOR,
     '__ZN25IOMobileFramebufferLegacyD2Ev': LEGACY_DTOR,
@@ -209,6 +215,7 @@ def roster_header(abstract):
         290: 'virtual void kickSwapQueue();',
         295: 'virtual void completeCurrentSwap();',
         296: 'virtual bool validateSwap(const OriginalLegacySwapRequest *);',
+        306: 'virtual IOReturn opaque306(void *,bool);',
         301: 'virtual bool getRefreshAttributes(uint64_t *,bool);',
         337: 'virtual IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0;',
         354: 'virtual int applyStateRequest(OriginalLegacyStateRequest *,bool);',
@@ -280,7 +287,7 @@ def roster_header(abstract):
         if index in named:
             text.append(' ' + named[index])
         elif index in abstract:
-            text.append(f' virtual __attribute__((noreturn)) void opaque{index}()=0;')
+            text.append(f' virtual IOReturn opaque{index}();')
         else:
             text.append(f' virtual __attribute__((deprecated("Unclassified ABI: never call from'
                         f' source"))) void opaque{index}();')
@@ -387,6 +394,42 @@ def find_candidate(tree, explicit):
                      'out/<device>/<os profile>/<config>/kernel/kernel.macho')
 
 
+def apply_board_patches(component, out):
+    """Compile from this board's patched copy, never from the official tree.
+
+    tree/drivers/GopFramebuffer is a symlink into the UniXNU checkout and that checkout
+    takes no modifications, so the sources are copied into the build tree here and
+    patched in place. The copy stays inside the tree, which is what report_key() needs:
+    build-xnu-4k-baseline.sh:690-692 re-hashes `tree/source_sha256[name]` after linking,
+    so every recorded path has to be the one that was actually compiled.
+    """
+    source = component.resolve()
+    destination = out / 'component-src'
+    if destination.resolve() == source:
+        return source
+    device = (Path(os.environ['UNIXNU_DEVICE']).resolve() if os.environ.get('UNIXNU_DEVICE')
+              else Path(__file__).resolve().parents[1])
+    patches = [device / 'patches' / name for name in BOARD_PATCHES]
+    missing = [str(patch) for patch in patches if not patch.is_file()]
+    if missing:
+        raise SystemExit('board display patches missing: ' + ', '.join(missing))
+    tool = shutil.which('patch')
+    if not tool:
+        raise SystemExit("patch not found (it applies this board's display patches)")
+    if destination.exists():
+        shutil.rmtree(destination)
+    shutil.copytree(source, destination)
+    for patch in patches:
+        applied = subprocess.run([tool, '-p1', '-d', str(destination), '-i', str(patch)],
+                                 capture_output=True, text=True)
+        if applied.returncode != 0:
+            raise SystemExit(f'{patch.name} did not apply to {source}:\n'
+                             f'{applied.stdout}{applied.stderr}')
+    print(f'  component source: {destination} '
+          f'(patched: {", ".join(patch.name for patch in patches)})')
+    return destination
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -424,6 +467,7 @@ def main():
 
     out = (args.directory or tree / 'build/native-legacy-display').resolve()
     out.mkdir(parents=True, exist_ok=True)
+    component = apply_board_patches(component, out)
     objcopy = shutil.which('llvm-objcopy') or next(
         (str(path) for path in (Path.home() / 'llvm-env/bin/llvm-objcopy',
                                 Path('/opt/homebrew/opt/llvm/bin/llvm-objcopy'),

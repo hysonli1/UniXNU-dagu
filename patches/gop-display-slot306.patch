@@ -1,0 +1,22 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -901,6 +901,19 @@
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+     bool consoleReleased=false;
+ #endif
++    // Slot 306. The family reaches it from opaque208 (slot 208) inside the small enumeration
++    // that also dispatches kickSwapQueue (slot 290) and slots 305/316: the caller loads the
++    // vtable entry at byte offset 0x990, passes (this, pointer, true) and branches straight to
++    // its epilogue after the indirect call, so this IOReturn is never read. Nothing in the
++    // driver names the operation, hence success plus the arguments rather than a stop. The
++    // backend guard still catches every other unclassified slot, which is how this one was
++    // found; keep it that way.
++    IOReturn opaque306(void *argument,bool enable) override {
++        static unsigned calls;
++        if(calls<8)IOLog("DAGU-SLOT: 306 arg=%p enable=%u -> Success (unverified)\n",argument,enable);
++        calls++;
++        return kIOReturnSuccess;
++    }
+     bool validateSwap(const OriginalLegacySwapRequest *request) override {
+         // Qualified original request fields are packed; use memcpy for each
+         // access. Accept only one full-frame, untransformed, nonplanar BGRA

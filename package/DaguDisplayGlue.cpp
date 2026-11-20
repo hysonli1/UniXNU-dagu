@@ -33,6 +33,9 @@
 //   native_adreno_fences*  false; native_gpu_trace_*  0 / empty;
 //   native_legacy_backend_guard  panic: an unclassified original backend slot must
 //                          never return.
+//   native_legacy_backend_fallback  the enumeration build's counterpart: it reports the
+//                          slot and returns, so one start lists them all. The component's
+//                          LEAF macro decides which of the two a slot calls.
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOKitKeys.h>
@@ -340,7 +343,20 @@ void native_legacy_registration_observed(IOService *service)
 	          service ? (unsigned long long)(uintptr_t)service : 0);
 }
 void native_legacy_gpu_fallback_observed(int) {}
-void native_legacy_vsync_observed(unsigned, unsigned) {}
+// The refresh tick's own events, so the log says whether it runs at all: 0 armed,
+// 1 sent, 2 idle (no client), 3 late (deadline passed), 4 started, 5 refresh reported.
+// A tick that never arms means no client registered for vsync; a tick that arms and
+// sends while no new swap arrives means the compositor is missing the delivery, not
+// the tick. Twenty lines separate the two readings.
+static unsigned gVsyncEvents;
+void native_legacy_vsync_observed(unsigned event, unsigned hz)
+{
+	if (gVsyncEvents < 20) {
+		kprintf("DAGU-VSYNC: observed event=%u hz=%u call=%u\n", event, hz,
+		        gVsyncEvents + 1);
+	}
+	gVsyncEvents++;
+}
 
 #pragma mark surfaces
 
@@ -627,9 +643,27 @@ bool native_legacy_gop_mapping_observed(IOService *provider, IOMemoryMap *mappin
 	return true;
 }
 
-#pragma mark refresh notifications (no tick yet)
+#pragma mark refresh notifications
 
-void native_legacy_vsync_notify(void *, uint64_t, uint64_t, uint64_t) {}
+// The reference board answers this by binding the hook straight to the original
+// IOMobileFramebufferLegacy::swap_notify_dispatch_gated, which is what puts the
+// compositor's type-5 vsync message on its port. That symbol is not in this board's
+// candidate (it is a non-virtual helper, so the prelink keeps no name for it) and the
+// address cannot be inherited from the reference build, whose layout differs. This
+// therefore counts the calls instead of forwarding them: a count that climbs while no
+// new swap arrives proves the tick runs and the compositor receives nothing, which is
+// the difference between a missing delivery and a tick that never started.
+static unsigned gVsyncNotifyCalls;
+void native_legacy_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime,
+                                uint64_t interval)
+{
+	if (gVsyncNotifyCalls < 20) {
+		kprintf("DAGU-VSYNC: notify call=%u display=%p ts=%llu ct=%llu interval=%llu\n",
+		        gVsyncNotifyCalls + 1, display, (unsigned long long)timestamp,
+		        (unsigned long long)continuousTime, (unsigned long long)interval);
+	}
+	gVsyncNotifyCalls++;
+}
 
 #pragma mark GPU trace ring (off)
 
@@ -877,6 +911,29 @@ __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *
 	panic("NativeLegacyDisplay: unclassified backend slot %u (display %p, caller %p)",
 	      slot, display, caller);
 	__builtin_unreachable();
+}
+
+// Enumeration build: the component's LEAF macro routes every unclassified backend slot
+// here and then returns kIOReturnSuccess. Three reports per slot and 60 lines in total
+// keep a polled slot from flooding the log while the order of first appearance stays
+// readable. compile-time sized: eight distinct slots is more than the roster has leaves.
+static unsigned gFallbackLines;
+static struct { unsigned slot, reported; } gFallbackSlots[8];
+static unsigned gFallbackSlotCount;
+void native_legacy_backend_fallback(unsigned slot, void *display, void *caller)
+{
+	unsigned *reported = nullptr;
+	for (unsigned index = 0; index < gFallbackSlotCount; index++) {
+		if (gFallbackSlots[index].slot == slot) reported = &gFallbackSlots[index].reported;
+	}
+	if (!reported && gFallbackSlotCount < sizeof(gFallbackSlots) / sizeof(gFallbackSlots[0])) {
+		gFallbackSlots[gFallbackSlotCount].slot = slot;
+		reported = &gFallbackSlots[gFallbackSlotCount++].reported;
+	}
+	if (!reported || *reported >= 3 || gFallbackLines >= 60) return;
+	(*reported)++;
+	gFallbackLines++;
+	kprintf("DAGU-SLOT: %u arg=%p caller=%p -> Success (fallback)\n", slot, display, caller);
 }
 
 }  // extern "C"
