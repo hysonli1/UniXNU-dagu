@@ -181,7 +181,7 @@ kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1"
                "-apfs_shared_datavolume",
                # A650 GMU kit (package/A650, ported from UniXNU-sm8250-common a67a9bf).
                # mode 2 = the reference staged bring-up level that reaches GX power on.
-               "dagu-a650=2"]
+               "dagu-a650=3"]
 
 # No serial console on this tablet: the entry probe paints stage bars on the
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is

@@ -136,7 +136,7 @@ def main():
     if not (adreno_kit / "AdrenoHfiStartup.h").is_file():
         raise SystemExit(f"AdrenoFirmware kit missing: {adreno_kit}")
 
-    entry = device / "package" / ENTRY
+    entry = device / "package/A650" / ENTRY
     if not entry.is_file():
         raise SystemExit(f"entry source missing: {entry}")
 
