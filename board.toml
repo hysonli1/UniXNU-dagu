@@ -10,7 +10,7 @@ description = "Xiaomi Pad 5 Pro 12.4 (dagu, 22081281AC), SM8250-AC, 8 GB model"
 kit = "dagu"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "VerifiedRoot"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "VerifiedRoot", "GopFramebuffer"]
 
 [kernel]
 defconfig = "dagu_defconfig"
@@ -70,11 +70,21 @@ archives = [
   # build-owner-os-policy.py + build-owner-systemos-policy.py.
   "build-verified-root-probe.py --component os --include-systemos",
   "build-libpthread-kernel.py",
+  # 显示：GopFramebuffer 是 build_stage=embedded + build=[]，写 component:GopFramebuffer 会静默空转。
+  # 板级脚本必须产出 build/native-legacy-display/libNativeLegacyDisplay.late.a 与 build-report.json，
+  # 因为 build-xnu-4k-baseline.sh:682 会校验 archive_sha256 和每个 source_sha256。
+  "build-gop-display-dagu.py",
 ]
+
 
 # The packaging script selects the defconfig of each OS profile from [package.defconfig].
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+
+# 组件 ID -> 它的 archive 命令。kernel.py:119-128 要求该命令在 archives 里恰好出现一次，
+# 且同名组件不得再有 component: 条目（否则报错或静默空转）。
+[kernel.embedded_components]
+GopFramebuffer = "build-gop-display-dagu.py"
 
 [device_tree]
 source = "device:dts/dagu.dts"
@@ -158,7 +168,9 @@ timeout = 30
 # verification. Every switch defaults to 0, so simply not passing them keeps boot away from the
 # GPU entirely. Add them back by hand when the GPU line resumes -- see docs/GPU-STATUS.md and
 # plans/GPU/GPU-STATUS.md.
-kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1", "msgbuf=1048576", "data-persist=2"]
+kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1", "msgbuf=1048576", "data-persist=2",
+               "offline-mobile-graphics-load=1", "vsync=60", "vsync-fixed=1",
+               "offline-legacy-pm=1", "offline-legacy-phase=4", "offline-legacy-register=1"]
 
 # No serial console on this tablet: the entry probe paints stage bars on the
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is
@@ -229,6 +241,13 @@ lba_bytes = 4096
 # kernel panics when the third instance exits. It also tells AMFI this board has no PMGR
 # to wait for, which is what keeps the native UFS root path from needing a PMGR stand-in.
 # sleep-disabled keeps the kernel from trying to idle the platform.
+# /chosen/debug-enabled：PE_i_can_has_debugger() 直接返回 debug_enabled，而这个全局
+# 只由 DT 属性 /chosen/debug-enabled 赋值（pexpert/arm/pe_init.c:475-492、:606-620）。
+# 没有它时 IOMobileFramebufferLegacy::start() 会在 0x787424 跳过整个"显示模式表构建"
+# （modeCount 保持 0）然后返回 false —— 这就是显示卡在 start 的根因。
+[adt.chosen.u32]
+"debug-enabled" = 1
+
 [adt.defaults.u32]
 "vmm-present" = 1
 "sleep-disabled" = 1
