@@ -75,6 +75,8 @@
 #include <stdint.h>
 
 #include "A650Gmu.h"
+#include "DaguA650CmdDb.h"
+#include "AdrenoHfiVotes.h"
 #include "AdrenoFirmware.h"
 #include "ArmSmmu4KAudit.h"
 #include "ArmSmmu4KStreams.h"
@@ -2490,6 +2492,142 @@ void AopDbProbe(void)
 	UnmapWindow(kWinAopDb);
 }
 
+/* ---- AOP command database: find it by content, then let the kit's parser judge --------
+ * There is no cmd_db node in our DT, and none in the vendor SM8250 DT either (only
+ * sdm845.dtsi carries one), so the database cannot be reached by phandle.  It is
+ * self-identifying instead: u32 version at +0, magic 0x0c0330db at +4
+ * (DaguA650CmdDb.h), and DaguCmdDbParse rejects anything that is not well formed.  So a
+ * 4-byte-aligned word equal to the magic is only a *candidate*; the parser's own bounds
+ * checks are what promote it to a hit.  Read-only throughout: one IODeviceMemory map,
+ * word reads, no writes, and the GPU block is never touched.
+ * Effort is bounded on purpose: 128 KiB by default (the documented database size) and at
+ * most kCmdDbMaxCandidates magic hits.  dagu-cmddb-base / dagu-cmddb-size let an operator
+ * aim it at a different reserved window without a rebuild - this is not a whole-RAM
+ * sweep, and it should not become one. */
+/* The default window is not a guess: the board's own firmware FDT declares both
+ * carve-outs this database can live in (inputs/stock.fdt, /reserved-memory):
+ *   xbl_aop_region@80700000   reg = 0x80600000, 0x260000   no-map
+ *   reserved-memory@80860000  reg = 0x80860000, 0x00020000 no-map
+ *                             compatible = "qcom,cmd-db"    <- the database
+ * They are contiguous (0x80600000 + 0x260000 == 0x80860000, then + 0x20000 == 0x80880000),
+ * so one 2.5 MiB window covers both with everything around it left alone.
+ * That matters: the neighbours are hyp_region (0x80000000), the UEFI log (0x80880000),
+ * smem (0x80900000) and removed_region (0x80b00000..), all no-map carve-outs.  A blind
+ * 16 MiB sweep would cross them and could fault on a hole, so the sweep stays inside the
+ * two declared regions and the candidate cap below still bounds the parsing.
+ * Note the mainline SM8250 dtsi has no such node - the vendor FDT does, and that is what
+ * this board actually runs. */
+constexpr uint32_t kCmdDbScanBase = 0x80600000u;
+constexpr uint32_t kCmdDbScanBytes = 0x280000u;
+constexpr unsigned kCmdDbMaxCandidates = 16u;
+constexpr unsigned kCmdDbMaxReported = 8u;
+constexpr unsigned kCmdDbMaxLevels = 16u;
+
+bool MapRange(uint64_t base, uint32_t bytes, IOMemoryMap **outMap, volatile uint8_t **outAddr)
+{
+	IODeviceMemory *memory = IODeviceMemory::withRange(base, bytes);
+	if (!memory) {
+		return false;
+	}
+	IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
+	memory->release();
+	if (!map) {
+		return false;
+	}
+	volatile uint8_t *addr = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+	if (!addr) {
+		map->release();
+		return false;
+	}
+	*outMap = map;
+	*outAddr = addr;
+	return true;
+}
+
+void PrintCmdDbLevels(const char *name, const uint8_t *blob, size_t bytes)
+{
+	if (!blob || bytes < 2u) {
+		kprintf("DAGU-CMDDB: %s: absent\n", name);
+		return;
+	}
+	const unsigned words = (unsigned)(bytes / 2u);
+	const unsigned n = words > kCmdDbMaxLevels ? kCmdDbMaxLevels : words;
+	kprintf("DAGU-CMDDB: %s[%u of %u words]:", name, n, words);
+	for (unsigned i = 0; i < n; ++i) {
+		const unsigned v = (unsigned)blob[2u * i] | ((unsigned)blob[2u * i + 1u] << 8);
+		kprintf(" %u", v);
+	}
+	kprintf("\n");
+}
+
+void PrintCmdDbResult(const DaguDbResult &r, uint32_t at)
+{
+	const unsigned gfx = r.gfx ? (unsigned)(r.gfx_bytes / 2u) : 0u;
+	const unsigned mx = r.mx ? (unsigned)(r.mx_bytes / 2u) : 0u;
+	const unsigned cx = r.cx ? (unsigned)(r.cx_bytes / 2u) : 0u;
+	kprintf("DAGU-CMDDB: parsed at 0x%08x gmxc=%u gfx=%u levels mx=%u cx=%u "
+	        "SH0=0x%08x MC0=0x%08x ACV=0x%08x CN0=0x%08x\n", at, (unsigned)r.gmxc_present,
+	    gfx, mx, cx, r.sh0, r.mc0, r.acv, r.cn0);
+	PrintCmdDbLevels("gfx.lvl", r.gfx, r.gfx_bytes);
+	PrintCmdDbLevels("mx.lvl", r.mx, r.mx_bytes);
+	PrintCmdDbLevels("cx.lvl", r.cx, r.cx_bytes);
+	if (r.gmxc_present) {
+		PrintCmdDbLevels("gmxc.lvl", r.gmxc, r.gmxc_bytes);
+	}
+	/* What the HFI tables are built from today, for the side-by-side. */
+	kprintf("DAGU-CMDDB: ours: performance 8 levels 305..670 MHz (hardcoded), "
+	        "bandwidth 1 level / 0 commands (bwTable in GmuHfiStartup)\n");
+}
+
+void CmdDbScanProbe(void)
+{
+	const uint32_t base = BootArg("dagu-cmddb-base", kCmdDbScanBase, 0xffffffffu);
+	const uint32_t bytes = BootArg("dagu-cmddb-size", kCmdDbScanBytes, 0x8000000u);
+	IOMemoryMap *map = nullptr;
+	volatile uint8_t *ram = nullptr;
+	if (!MapRange(base, bytes, &map, &ram)) {
+		kprintf("DAGU-CMDDB: mapping 0x%08x/0x%x refused\n", base, bytes);
+		return;
+	}
+	kprintf("DAGU-CMDDB: scanning 0x%08x..0x%08x step=4 magic=0x%08x at +4 (read-only)\n",
+	    base, base + bytes, (unsigned)DAGU_CMD_DB_MAGIC);
+	const uint8_t *const bytes0 = const_cast<const uint8_t *>(
+	    static_cast<const volatile uint8_t *>(ram));
+	unsigned candidates = 0;
+	unsigned hits = 0;
+	for (uint32_t off = 0; off + 8u <= bytes; off += 4u) {
+		const uint32_t word = *reinterpret_cast<const volatile uint32_t *>(ram + off + 4u);
+		if (word != DAGU_CMD_DB_MAGIC) {
+			continue;
+		}
+		if (candidates >= kCmdDbMaxCandidates) {
+			kprintf("DAGU-CMDDB: stopping after %u candidates\n", candidates);
+			break;
+		}
+		++candidates;
+		DaguDbResult r = {};
+		const DaguDbStatus st = DaguCmdDbParse(bytes0 + off, (size_t)(bytes - off), &r);
+		/* A candidate only exists because the magic matched, but say so explicitly: when a
+		 * boot reports nothing parsed, the log still shows which addresses were tried. */
+		if (candidates <= kCmdDbMaxReported) {
+			kprintf("DAGU-CMDDB: candidate at 0x%08x magic=ok parse=%s\n", base + off,
+			    DaguDbStatusName(st));
+		}
+		if (st != DaguDbSuccess) {
+			continue;
+		}
+		++hits;
+		PrintCmdDbResult(r, base + off);
+		break;   /* the first well-formed database wins */
+	}
+	if (hits == 0u) {
+		kprintf("DAGU-CMDDB: no well-formed database in range\n");
+	}
+	kprintf("DAGU-CMDDB: scan 0x%08x..0x%08x (%u candidates checked)\n", base, base + bytes,
+	    candidates);
+	map->release();
+}
+
 
 /* ---- AOP command-db lookups for the GMU startup tables -------------------------------
  * Ported from the working nabu driver (drivers/NabuAdreno/NativeAdrenoA6xxPower.cpp,
@@ -2732,6 +2870,89 @@ bool AopDbLookup(AopDbResource res[kAopNames])
 /* The performance table kgsl_hfi.c sends before core_start.  The two ARC votes are computed
  * exactly as setup_volt_dependency_tbl does; the fixed slots and their order come from
  * hfi_dcvstable_cmd, with this board's lowest GPU OPP (305 MHz) and the 200 MHz GMU clock. */
+/* The parsed command database, kept across the probe: the parser's aux pointers alias the
+ * mapped window, so everything it hands back has to be copied out before the map is
+ * released (the earlier AOP lookup dereferenced such pointers afterwards and took a data
+ * abort, esr 0x96000007).  The level lists are 16 u16 at most; 32 bytes covers them. */
+struct CmdDbCache {
+	bool tried;
+	bool ok;
+	uint32_t at;
+	uint8_t gfx[32], mx[32], cx[32], gmxc[32];
+	unsigned gfx_bytes, mx_bytes, cx_bytes, gmxc_bytes;
+	uint32_t sh0, mc0, acv, cn0;
+	unsigned gmxc_present;
+};
+
+CmdDbCache g_cmdDb;
+
+bool CmdDbLoad(void)
+{
+	if (g_cmdDb.tried) {
+		return g_cmdDb.ok;
+	}
+	g_cmdDb.tried = true;
+	g_cmdDb.ok = false;
+
+	const uint32_t base = BootArg("dagu-cmddb-base", kCmdDbScanBase, 0xffffffffu);
+	const uint32_t bytes = BootArg("dagu-cmddb-size", kCmdDbScanBytes, 0x8000000u);
+	IOMemoryMap *map = nullptr;
+	volatile uint8_t *ram = nullptr;
+	if (!MapRange(base, bytes, &map, &ram)) {
+		kprintf("DAGU-CMDDB: mapping 0x%08x/0x%x refused; HFI tables stay hardcoded\n", base,
+		    bytes);
+		return false;
+	}
+	const uint8_t *const flat = const_cast<const uint8_t *>(
+	    static_cast<const volatile uint8_t *>(ram));
+	for (uint32_t off = 0; off + 8u <= bytes; off += 4u) {
+		if (*reinterpret_cast<const volatile uint32_t *>(ram + off + 4u) !=
+		    DAGU_CMD_DB_MAGIC) {
+			continue;
+		}
+		DaguDbResult r = {};
+		if (DaguCmdDbParse(flat + off, (size_t)(bytes - off), &r) != DaguDbSuccess) {
+			continue;
+		}
+		/* Copy: aux aliases the window that gets released below. */
+		const struct {
+			const uint8_t *src;
+			size_t src_bytes;
+			uint8_t *dst;
+			unsigned *dst_bytes;
+		} copies[4] = {
+			{ r.gfx,  r.gfx_bytes,  g_cmdDb.gfx,  &g_cmdDb.gfx_bytes },
+			{ r.mx,   r.mx_bytes,   g_cmdDb.mx,   &g_cmdDb.mx_bytes },
+			{ r.cx,   r.cx_bytes,   g_cmdDb.cx,   &g_cmdDb.cx_bytes },
+			{ r.gmxc, r.gmxc_bytes, g_cmdDb.gmxc, &g_cmdDb.gmxc_bytes },
+		};
+		for (unsigned c = 0; c < 4u; ++c) {
+			const size_t n = copies[c].src_bytes > 32u ? 32u : copies[c].src_bytes;
+			for (size_t b = 0; b < n; ++b) {
+				copies[c].dst[b] = copies[c].src ? copies[c].src[b] : 0u;
+			}
+			*copies[c].dst_bytes = (unsigned)(copies[c].src ? n : 0u);
+		}
+		g_cmdDb.sh0 = r.sh0;
+		g_cmdDb.mc0 = r.mc0;
+		g_cmdDb.acv = r.acv;
+		g_cmdDb.cn0 = r.cn0;
+		g_cmdDb.gmxc_present = (unsigned)r.gmxc_present;
+		g_cmdDb.at = base + off;
+		g_cmdDb.ok = true;
+		break;
+	}
+	map->release();
+	if (g_cmdDb.ok) {
+		kprintf("DAGU-CMDDB: HFI tables will use the database at 0x%08x (gfx/mx/cx "
+		        "corner lists, BCM SH0=0x%08x MC0=0x%08x ACV=0x%08x CN0=0x%08x)\n",
+		    g_cmdDb.at, g_cmdDb.sh0, g_cmdDb.mc0, g_cmdDb.acv, g_cmdDb.cn0);
+	} else {
+		kprintf("DAGU-CMDDB: no database in the range; HFI tables stay hardcoded\n");
+	}
+	return g_cmdDb.ok;
+}
+
 bool ComputePerformance(uint32_t perf[58])
 {
 	AopDbResource res[kAopNames] = {};
@@ -2744,11 +2965,38 @@ bool ComputePerformance(uint32_t perf[58])
 			return false;
 		}
 	}
-	uint32_t gpuVote = 0;
-	uint32_t gmuVote = 0;
-	if (!AopDbArcVote(res[0], res[1], 64u, &gpuVote, "gpu gfx<-mx 64") ||
-	    !AopDbArcVote(res[2], res[1], 48u, &gmuVote, "gmu cx<-mx 48")) {
-		return false;
+	/* The reference builds these votes with AdrenoHfiArcVotes against the level lists the
+	 * AOP command database carries (A650Gmu.c:392-398): every RSS level we ask for is looked
+	 * up in the gfx (primary) and mx (secondary) corner list and packed as
+	 * primary_corner<<16 | secondary_index<<8 | primary_index.  The GMU level is the same
+	 * shape against cx (primary) and mx (secondary).  The levels themselves are the RPMh
+	 * corners of the DTS gpu-opp-table, exactly as A650Gmu.c:386-389 has them; the command
+	 * database supplies the corners, not the frequencies. */
+	static const uint32_t kGpuLevels[8] = { 0u, 64u, 128u, 144u, 192u, 224u, 256u, 320u };
+	static const uint32_t kGmuLevels[2] = { 0u, 48u };
+	uint32_t gpuVotes[8] = {};
+	uint32_t gmuVotes[2] = {};
+	bool fromDb = false;
+	if (CmdDbLoad()) {
+		fromDb = AdrenoHfiArcVotes(kGpuLevels, 8u, g_cmdDb.gfx, g_cmdDb.gfx_bytes,
+		             g_cmdDb.mx, g_cmdDb.mx_bytes, gpuVotes, 8u) == AdrenoHfiStartupSuccess &&
+		         AdrenoHfiArcVotes(kGmuLevels, 2u, g_cmdDb.cx, g_cmdDb.cx_bytes, g_cmdDb.mx,
+		             g_cmdDb.mx_bytes, gmuVotes, 2u) == AdrenoHfiStartupSuccess;
+		if (!fromDb) {
+			kprintf("dagu-hfi: the database level lists do not cover our OPP corners; "
+			        "falling back to the flat AOP vote\n");
+		}
+	}
+	if (!fromDb) {
+		uint32_t gpuVote = 0, gmuVote = 0;
+		if (!AopDbArcVote(res[0], res[1], 64u, &gpuVote, "gpu gfx<-mx 64") ||
+		    !AopDbArcVote(res[2], res[1], 48u, &gmuVote, "gmu cx<-mx 48")) {
+			return false;
+		}
+		for (unsigned i = 0; i < 8u; ++i) {
+			gpuVotes[i] = gpuVote;
+		}
+		gmuVotes[1] = gmuVote;
 	}
 	/* kgsl_hfi.h struct hfi_dcvstable_cmd: payload is {gpu_level_num, gmu_level_num,
 	 * gx_votes[16]{vote, acd, freq}, cx_votes[4]{vote, freq}}.  The device has eight GPU power
@@ -2767,17 +3015,24 @@ bool ComputePerformance(uint32_t perf[58])
 			v[1] = 0xffffffffu;
 			v[2] = 0u;
 		} else {
-			v[0] = gpuVote;
+			v[0] = gpuVotes[i];
 			v[1] = 0xffffffffu;
 			v[2] = kGpuFreqs[i - 1u];
 		}
 	}
 	perf[50] = 0xffffffffu;             /* cx level 0: off */
 	perf[51] = 0u;
-	perf[52] = gmuVote;                 /* cx level 1: the active vote */
+	perf[52] = gmuVotes[1];             /* cx level 1: the active vote */
 	perf[53] = 200000u;
-	kprintf("dagu-hfi: performance[] gpu=%08x gmu=%08x gfx=%u mx=%u cx=%u\n", gpuVote, gmuVote,
-	    gpuVote & 0xffu, (gpuVote >> 8) & 0xffu, gmuVote & 0xffu);
+	kprintf("dagu-hfi: performance[] source=%s gfx=%u mx=%u cx=%u words\n",
+	    fromDb ? "cmd-db" : "aop-flat", g_cmdDb.gfx_bytes / 2u, g_cmdDb.mx_bytes / 2u,
+	    g_cmdDb.cx_bytes / 2u);
+	for (unsigned i = 1; i < 8u; ++i) {
+		kprintf("dagu-hfi:   gpu[%u] %u kHz vote=0x%08x corner=%u mx=%u\n", i, kGpuFreqs[i - 1u],
+		    gpuVotes[i], gpuVotes[i] >> 16, (gpuVotes[i] >> 8) & 0xffu);
+	}
+	kprintf("dagu-hfi:   gmu[1] 200000 kHz vote=0x%08x corner=%u\n", gmuVotes[1],
+	    gmuVotes[1] >> 16);
 	return true;
 }
 
@@ -2950,7 +3205,35 @@ void GmuHfiStartup(A650GmuDevice *device)
 	 * is the minimal table: one level and no commands.  If the firmware accepts it, HFI can
 	 * reach its on state and the OOB request has a chance; the real table follows later. */
 	uint32_t bwTable[159] = {};
-	bwTable[0] = 1u;
+	/* The 159-word hfi_bwtable_cmd, laid out exactly as the kit serialises it
+	 * (UniXNU/kits/AdrenoFirmware/AdrenoHfiStartup.c:71-76):
+	 *   [0] bandwidth_count [1] cnoc_count [2] ddr_count [3] cnoc_wait_mask
+	 *   [4] ddr_wait_mask  [5..10] cnoc addresses  [11..22] cnoc data 2x6
+	 *   [23..30] ddr addresses  [31..158] ddr data 16x8
+	 * and filled the way A650GmuBuildStartup fills it (A650Gmu.c:399-412): one bandwidth
+	 * level, one CNOC command against cn0, three DDR commands against mc0, sh0 and acv,
+	 * every command word 0x40000000 (the kit's "enabled, level 0" encoding).  Before this
+	 * the table declared a level and no commands at all, so the GMU had nothing to vote. */
+	const bool bwFromDb = CmdDbLoad();
+	bwTable[0] = 1u;                       /* bandwidth_count */
+	bwTable[1] = 1u;                       /* cnoc_count */
+	bwTable[2] = bwFromDb ? 3u : 0u;       /* ddr_count */
+	bwTable[3] = 1u;                       /* cnoc_wait_mask */
+	bwTable[4] = bwFromDb ? 1u : 0u;       /* ddr_wait_mask */
+	if (bwFromDb) {
+		bwTable[5] = g_cmdDb.cn0;          /* cnoc address[0] */
+		bwTable[11] = 0x40000000u;         /* cnoc data[0][0] */
+		bwTable[23] = g_cmdDb.mc0;         /* ddr address[0] */
+		bwTable[24] = g_cmdDb.sh0;         /* ddr address[1] */
+		bwTable[25] = g_cmdDb.acv;         /* ddr address[2] */
+		bwTable[31] = 0x40000000u;         /* ddr data[0][0] */
+		bwTable[32] = 0x40000000u;         /* ddr data[0][1] */
+		bwTable[33] = 0x40000000u;         /* ddr data[0][2] */
+	}
+	kprintf("dagu-hfi: bandwidth[] source=%s levels=%u cnoc=%u ddr=%u "
+	        "SH0=0x%08x MC0=0x%08x ACV=0x%08x CN0=0x%08x\n",
+	    bwFromDb ? "cmd-db" : "none", bwTable[0], bwTable[1], bwTable[2], g_cmdDb.sh0,
+	    g_cmdDb.mc0, g_cmdDb.acv, g_cmdDb.cn0);
 	/* kgsl_hfi.h feature ids: CLOCKS_ON = 3, BUS_ON = 4, RAIL_ON = 5.  The GMU owns the GX
 	 * power domain (A650GmuPower.h: "gpu_gx_gdsc: owned by GMU"), and its OOB door does not
 	 * answer us, so ask it to bring clocks, bus and rails up through the HFI features. */
@@ -3458,6 +3741,13 @@ void GmuHfiRawTest(A650GmuDevice *device, volatile uint32_t *shared, uint32_t io
 
 extern "C" void dagu_gpu_smmu_probe_run(void)
 {
+	/* Its own switch, checked first: the command database lives in ordinary RAM
+	 * and this path maps no GPU register, so it must not inherit the SMMU
+	 * levels that gate everything below. */
+	if (BootArg("dagu-cmddb", 0, 1) != 0u) {
+		CmdDbScanProbe();
+		return;
+	}
 	if (BootArg("dagu-gmu-tables", 0, 1) != 0u) {
 		GmuTablesProbe();
 		return;

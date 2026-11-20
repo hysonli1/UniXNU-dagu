@@ -887,3 +887,90 @@ dagu-cp: sptprac before=0x00000000
 - `board.toml` 与 HEAD 一致，无 diff。
 
 **GPU 线到此为止。** 下一步是 **CP/ring（P5）**，不是继续在读寄存器这条路上试。
+
+---
+
+## 13. 2026-11-21 夜：死机点终于前进（`rbbm_status` 读到、SMMU 映射全对）
+
+这一节记录的是**第一次越过历史卡点**的实测。之前每一次都死在"GX 上电后读第一条 GPU CSR"，
+这一次不但读到了，还一路走到了 SMMU context bank ready —— 然后才死机。**死机点变了**，
+这是本轮最重要的结论。
+
+### 13.1 真机实到（按日志顺序）
+
+```
+oob acked after 1 polls                                    ← 新现象，见 §13.3
+rbbm_status=0x00000001                                     ← 第一次读到 GPU CSR 且不挂
+rb_base=0x60030000 rb_cntl=0x0000002c sqe_base=0x60050000 apriv=0x000006e…
+build success ranges=3 root=0xd3af9000 table_pages=3 leaf_pages=17 start_level=1
+  range[0] lova=0x60030000 -> pa=0xd3ae9000 bytes=0x8000
+  range[1] lova=0x60040000 -> pa=0xd29f7000 bytes=0x1000
+  range[2] lova=0x60050000 -> pa=0xd3af1000 bytes=0x1000
+program success phase=5 writes=13 enabled=1 tlb_sync=1 fault=0x00000000 sctlr=0x00000167
+gfsr=0x00000000 after program
+leaf walk lova=0x60030000 levels=3 pa=0xd3ae9000 want=0xd3ae9000 -> mapped
+gpu context bank 2 ready ttbr0=0x00010000d3af9000
+→ 然后死机
+```
+
+### 13.2 死亡点已从"读第一个 CSR"推进到"context bank ready 之后"
+
+| 里程碑 | 之前 | 本次 |
+|---|---|---|
+| OOB 门握手 | 三次全 **TIMEOUT** | **acked after 1 polls** |
+| 第一条 GPU CSR（`rbbm_status`） | 读即挂 | **读到 `0x00000001`** |
+| CP 寄存器落值（rb_base/rb_cntl/sqe_base/apriv） | 未到达 | **读到且非零** |
+| SMMU 建表 | 未到达 | `build success ranges=3` |
+| SMMU 编程 | 未到达 | `program success phase=5 writes=13 enabled=1 tlb_sync=1` |
+| 地址回翻译 | 未到达 | `leaf walk … -> mapped`（3 级页表，PA 一致） |
+| context bank | 未到达 | `gpu context bank 2 ready` |
+| **死机点** | **第一条 GPU CSR** | **`context bank ready` 之后** |
+
+**累计排除（每一条都有真机证据，不再是假设）**：
+
+1. **OOB 门** —— 以前三次 TIMEOUT，这次 1 次轮询就 ack。门本身没问题（§13.3）。
+2. **fence** —— `fence allow: ctrl=0x00000000 status=0x00000000`，ALLOW 生效且能回读。
+3. **GBIF** —— `gbif_halt=0 ack=0x3`，halt 已清、ack 已确认。
+4. **CX 供电** —— `cx_on=1`（`gpu_cx_gdscr` bit31）。
+5. **`tsb` 读本身** —— 已整段删除（§12）。现在证明它既不必要也不是原因：
+   同一路径下 `rbbm_status` 能读，说明 GPU CSR 通路通了。
+6. **SMMU 映射正确性** —— `fault=0x00000000`、`gfsr=0x00000000`、`sctlr=0x00000167`、
+   `leaf walk -> mapped` 且 PA 与表里一致。**SMMU 这一层是对的。**
+
+### 13.3 `oob acked` 是新现象 —— 是什么改动让它通的？
+
+**之前三次都是 TIMEOUT，这一轮第一次 ack。** 本轮与那三次之间，`GmuHfiStartup` 里
+只有两处数据来源变了（都在 OOB 之前发出）：
+
+| 消息 | 之前 | 现在 |
+|---|---|---|
+| `id=4 performance` | 八档共用**一个 flat vote**（`AopDbArcVote(...,64)`） | 逐档由 `AdrenoHfiArcVotes` 从 cmd-db 的 gfx/mx corner 表算出（`corner<<16\|sidx<<8\|pidx`） |
+| `id=3 bandwidth` | `bwTable[0]=1`，**cnoc_count=0、ddr_count=0、0 条命令** | cnoc_count=1（`CN0`）、ddr_count=3（`MC0/SH0/ACV`）、wait mask 1、命令字 `0x40000000` |
+
+**最可能的因果**：那张"只有档数、零命令"的带宽表在协议上是**残缺**的 —— GMU 回了 success，
+但没有据此把 OOB ack 武装起来；补上真实的 DDR/CNOC 命令后，OOB 门才第一次应答。
+其次是 performance 从 flat vote 改为逐档 corner。
+
+**这是假设，未证实。** 判定实验（一次一个变量）：**只回退 bandwidth 的填充**、保留逐档
+performance，再上机看 OOB 是否退回 TIMEOUT。若退回，因果坐实。
+
+⚠️ 另需从完整日志确认：ack 是**哪个 door** 开的。我们的 `GmuOobGpuSet` 依次试
+`22/30 → 16/24 → 30/31`，日志里有 `oob attempt %u req=BIT(%u) ack=BIT(%u)` 行；
+上面这段摘录只保留了 `acked after 1 polls`，把 req/ack 位号补上才能定论。
+
+### 13.4 下一个要查的：`context bank ready` 之后的下一步是什么
+
+死机点已经落在 SMMU 就绪**之后**，所以问题不再是"能不能访问 GPU"，而是"访问了哪些还没准备好的东西"。
+按 Linux/厂商顺序，`a6xx_gpu` 在 context bank 之后紧接着做的是：
+
+1. **CP 启动的收尾** —— `rb_base/rb_cntl/sqe_base/apriv` 已落值（日志可见），
+   但 `CP_SQE_CNTL` 的 `SQE_HALT` 是否已清、`CP_ME_INIT` 是否已发，日志未显示。
+2. **microcode** —— `a650_sqe.fw` / `a650_sqe_me.fw` 是否已正确写入并被 CP 取到；
+   取指失败时 CP 会挂总线，症状与本次一致。
+3. **PM4 ring kick** —— 第一次真正的 ring 提交（`CP_RB_WPTR` 推进）会触发 CP 访存，
+   这时才第一次真正用到刚建好的页表。
+4. **UCHE/FIFO 等 3D 块** —— 若在它们未编程时访问其地址空间，第一次总线事务就会停住。
+
+**因此下一步不是继续读寄存器弄清楚"哪里挂了"，而是把 CP 侧的状态补齐再打印**：
+`CP_SQE_CNTL`、`CP_STATUS`（含 `CP_STATUS_1` 的 CP 内部状态）、`CP_ME_CNTL`、
+以及 ring 的 `rptr/wptr` 实际值。**在拿到这些之前不要再做任何 ring kick。**

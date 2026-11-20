@@ -155,12 +155,29 @@ def main():
                              + (result.stderr or "")[-4000:])
         objects.append(obj)
 
+    # The AOP command-db parser: our own copy of the Sm8250Platform algorithm
+    # (kits/Sm8250Platform/A650GmuPower.c:43-121), compiled from the device package
+    # because it is ours to keep, not a kit source.
+    cmddb_source = device / "package/DaguA650CmdDb.c"
+    if not cmddb_source.is_file():
+        raise SystemExit(f"command-db parser missing: {cmddb_source}")
+    cmddb_obj = out / "DaguA650CmdDb.o"
+    result = run(command_for(c_record, cmddb_source, cmddb_obj,
+                             ["-I", str(device / "package")]),
+                 cwd=c_record["directory"],
+                 log_path=out / "DaguA650CmdDb-compile.log")
+    if result.returncode:
+        raise SystemExit("DaguA650CmdDb compile failed:" + (result.stdout or "")[-4000:]
+                         + (result.stderr or "")[-4000:])
+    objects.append(cmddb_obj)
+
     probe = out / "DaguGpuSmmuProbe.o"
     # The probe also carries the P2b GMU entry, whose A650Gmu.h (vendored in package/)
     # includes the official AdrenoFirmware kit headers.  They are read from the official
     # checkout, never copied.
     adreno_kit = unixnu_root(device) / "kits/AdrenoFirmware"
-    extra = ["-fno-exceptions", "-fno-rtti", "-I", str(kit)]
+    extra = ["-fno-exceptions", "-fno-rtti", "-I", str(kit),
+             "-I", str(device / "package")]
     if adreno_kit.is_dir():
         extra += ["-I", str(adreno_kit)]
     result = run(command_for(cxx_record, Path(source), probe, extra),
