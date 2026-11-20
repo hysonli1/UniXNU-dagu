@@ -56,6 +56,7 @@ dagu-init-watch.patch
 # interrupts disabled, where console I/O panics. Answers whether SpringBoard's sig=5
 # comes from the kernel exception path, from a platform watch/kill, or from itself.
 dagu-sig-trace.patch
+dagu-ips-read.patch
 # dagu-death-report.patch: print the fatal signal a process dies from (psignal) and a
 # launcher child's wait status plus kernel exit reason (exit1). The .ips that would
 # carry the same facts is data protected before the first unlock, which a boot that never

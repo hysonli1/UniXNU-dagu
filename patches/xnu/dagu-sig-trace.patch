@@ -1,8 +1,8 @@
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 11a8212..ec2b057 100644
+index 11a8212..6db2e7d 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1493,6 +1493,12 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+@@ -1493,6 +1493,13 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
  /*
   * NOTE: exit_with_reason drops a reference on the passed exit_reason
   */
@@ -11,11 +11,12 @@ index 11a8212..ec2b057 100644
 +extern void dagu_sig2_dump(proc_t p);
 +extern void dagu_exc_dump(uint64_t task, int pid, const char *comm);
 +extern void dagu_brk_dump(int pid, const char *comm);
++extern void dagu_ips_dump(void);
 +
  int
  exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, boolean_t perf_notify,
      int jetsam_flags, struct os_reason *exit_reason)
-@@ -1503,6 +1509,24 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1503,6 +1510,24 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  

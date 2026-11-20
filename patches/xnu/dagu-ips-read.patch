@@ -1,0 +1,120 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 6db2e7d..64620f0 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -158,6 +158,11 @@ void dtrace_proc_exit(proc_t p);
+ #include <security/mac_framework.h>
+ #include <security/mac_mach_internal.h>
+ #include <sys/syscall.h>
++#include <sys/vnode.h>
++#include <sys/namei.h>
++#include <sys/uio.h>
++#include <sys/dirent.h>
++#include <sys/vnode_if.h>
+ #endif /* CONFIG_MACF */
+ 
+ #ifdef CONFIG_EXCLAVES
+@@ -1500,6 +1505,92 @@ extern void dagu_exc_dump(uint64_t task, int pid, const char *comm);
+ extern void dagu_brk_dump(int pid, const char *comm);
+ extern void dagu_ips_dump(void);
+ 
++
++/*
++ * dagu-ips-read: print the newest crash report the previous boot left on the Data
++ * volume. ReportCrash writes /private/var/mobile/Library/Logs/CrashReporter/<name>.ips,
++ * so by the time this boot's own processes die that file already exists. Static
++ * buffers only: the exit path gets no allocation, and every failure is printed.
++ */
++static char dagu_ips_list[8192];
++static char dagu_ips_body[16384];
++static int dagu_ips_done;
++
++void
++dagu_ips_dump(void)
++{
++	if (dagu_ips_done) {
++		return;
++	}
++	dagu_ips_done = 1;
++
++	const char *directory = "/private/var/mobile/Library/Logs/CrashReporter";
++	vfs_context_t context = vfs_context_current();
++	struct vnode *vnode = NULLVP;
++	int error = vnode_lookup(directory, 0, &vnode, context);
++	printf("DAGU-IPS: lookup %s errno=%d\n", directory, error);
++	if (error != 0 || vnode == NULLVP) {
++		return;
++	}
++
++	uio_t listing = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (listing == NULL) {
++		printf("DAGU-IPS: no uio for the listing\n");
++		vnode_put(vnode);
++		return;
++	}
++	uio_addiov(listing, CAST_USER_ADDR_T(dagu_ips_list), sizeof(dagu_ips_list) - 1);
++	int eofflag = 0;
++	int numdirent = 0;
++	error = VNOP_READDIR(vnode, listing, 0, &eofflag, &numdirent, context);
++	size_t used = (sizeof(dagu_ips_list) - 1) - uio_resid(listing);
++	uio_free(listing);
++	vnode_put(vnode);
++	printf("DAGU-IPS: readdir errno=%d bytes=%zu\n", error, used);
++
++	char newest[128] = {0};
++	size_t at = 0;
++	while (at + sizeof(struct dirent) <= used) {
++		struct dirent *entry = (struct dirent *)(dagu_ips_list + at);
++		if (entry->d_reclen == 0) {
++			break;
++		}
++		size_t length = strlen(entry->d_name);
++		if (length > 4 && strcmp(entry->d_name + length - 4, ".ips") == 0) {
++			strlcpy(newest, entry->d_name, sizeof(newest));
++		}
++		at += entry->d_reclen;
++	}
++	if (newest[0] == 0) {
++		printf("DAGU-IPS: no .ips entry in the listing\n");
++		return;
++	}
++
++	char path[192];
++	snprintf(path, sizeof(path), "%s/%s", directory, newest);
++	vnode = NULLVP;
++	error = vnode_lookup(path, 0, &vnode, context);
++	printf("DAGU-IPS: open %s errno=%d\n", newest, error);
++	if (error != 0 || vnode == NULLVP) {
++		return;
++	}
++	uio_t body = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (body == NULL) {
++		vnode_put(vnode);
++		return;
++	}
++	uio_addiov(body, CAST_USER_ADDR_T(dagu_ips_body), 8192);
++	error = VNOP_READ(vnode, body, 0, context);
++	size_t got = 8192 - uio_resid(body);
++	uio_free(body);
++	vnode_put(vnode);
++	dagu_ips_body[got < sizeof(dagu_ips_body) ? got : sizeof(dagu_ips_body) - 1] = 0;
++	printf("DAGU-IPS: %s bytes=%zu errno=%d\n", newest, got, error);
++	for (size_t index = 0; index < got; index += 240) {
++		printf("DAGU-IPS: %.240s\n", dagu_ips_body + index);
++	}
++}
++
+ int
+ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, boolean_t perf_notify,
+     int jetsam_flags, struct os_reason *exit_reason)
+@@ -1510,6 +1601,10 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++	if (WIFSIGNALED(rv)) {
++		dagu_ips_dump();
++	}
++
+ 	if (WIFSIGNALED(rv)) {
+ 		/* dagu-sig-trace: the SIGTRAP that ends SpringBoard never enters
+ 		 * psignal_internal, so the wait status is set by whoever calls this

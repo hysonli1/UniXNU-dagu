@@ -244,3 +244,55 @@ sheng 自己的板级探针与内核补丁。**离开 sheng 的补丁，这些�
 不可行。
 
 至此低成本手段已穷尽，只剩两条：取 `.ips`，或解 `LC_DYLD_CHAINED_FIXUPS`。
+
+### 28. 取 `.ips` 与解 fixups 的进展（本轮）
+
+**A. 崩溃报告落盘路径（已确认）**
+
+`/System/Library/CoreServices/ReportCrash`（OS 卷）里的字符串：
+
+```
+/var/mobile/Library/Logs/CrashReporter/MemoryGraph_%@_%@-%s
+/var/root/Library/Logs/tailspin
+```
+
+⇒ 崩溃报告目录是 **`/private/var/mobile/Library/Logs/CrashReporter/`**（`/var` → `/private/var`）。
+我们的 Data 卷可写、ReportCrash 在跑，所以**理论上会落盘**；`.ips` 的写入还受
+`OSAnalytics` 的 `skipReports`/数据保护判断影响，但普通进程崩溃默认写盘。
+
+取出方案（按成本）：
+
+1. **TWRP `dd` `unixnu` 分区 → 传到 Mac → macOS 挂 APFS**：可行（`unixnu` 是裸 APFS 分区；
+   `hdiutil attach -imagekey diskimage-class=CRawDiskImage <img>` 或用 `diskutil` 逐分区挂），
+   代价是 8 GB 传输。
+2. **内核侧复制**（最优雅）：我们已经能读 UFS（`ShengUfs`）并写 BootLog 槽；
+   在 late probe 之后加一步 `vn_open`/`read` 把 `*.ips` 读进内存再写进日志窗，
+   代价是一条新补丁 + 一次内核构建。
+
+**B. chained fixups：找到数据位置，尚未解码**
+
+主缓存头里**没有** `LC_DYLD_CHAINED_FIXUPS`（split cache 常态）。真正的 fixups 在：
+
+```
+dyld_shared_cache_arm64.33.dylddata  (226 MB)
+dyld_shared_cache_arm64.51.dylddata  (118 MB)
+dyld_shared_cache_arm64.34.dyldlinkedit
+dyld_shared_cache_arm64.52.dyldlinkedit
+```
+
+下一步：在 `.dylddata` 里按 `dyld_chained_fixups_header`（`fixups_version` 起始）定位 imports/symbols，
+再沿 `.09` 子缓存的 chain 走到 `0x19fcd82e8` / `0x19fcd7f04` 两个槽，取 bind ordinal → 符号名。
+
+### 29. DAGU-IPS 编译通过（可刷）
+
+按 lead 的指引，把调用改成 vfs 层的真实形态（源码核对：`bsd/vfs/vfs_vnops.c:1137` 用
+`VNOP_READ(vp, uio, ioflag, ctx)`，`bsd/vfs/vfs_syscalls.c:10303` 用
+`VNOP_READDIR(vp, uio, 0, eofflag, numdirent, ctxp)`），include 用 `<sys/vnode_if.h>`。
+静态缓冲（8 KB 目录 + 16 KB 文件头）替代 kalloc；`exit_with_reason` 的 `WIFSIGNALED` 分支一次性调用。
+
+```
+KERNEL_RC=0  BOOT_RC=0
+kernel/kernel.macho  c01eb1e98995b6f85d92e457b953ee1b6b602e253a5d6d714f7a0acfdcc89597
+boot/boot.img        3f37d91a72c43fc17ae154dcc196f3718e7f04951f2400c57fa607bbfbb469f1
+strings kernel.macho | grep -c DAGU-IPS = 7
+```
