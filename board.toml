@@ -178,7 +178,12 @@ kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1"
                # CPU presentation: the display copies the client's surface into the
                # scanout it mapped (NativeLegacyDisplay.cpp:603/795/796).
                "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
-               "offline-legacy-retire=1"]
+               "offline-legacy-retire=1",
+               # Userland visibility of the Data volume (APFS kext reads it). The other
+               # sheng switches (disable-watchdogd/lite/appsync/staged-apps/no-lc/
+               # boot-ui-focus4/offline-apfs-load) are consumed by sheng-side probe code
+               # this port does not have, so they are deliberately not added.
+               "-apfs_shared_datavolume"]
 
 # No serial console on this tablet: the entry probe paints stage bars on the
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is
