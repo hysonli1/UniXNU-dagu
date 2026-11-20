@@ -73,3 +73,24 @@ diff -ru /tmp/ShengUfs-upstream UniXNU-dagu/package/ShengUfs \
 
 `patches/shengufs-dagu.patch` 只作历史记录；它与本目录内容的对应关系应始终是
 "本目录 = 上游 + 该补丁"。若两者不再一致，以本目录为准并重生成补丁。
+
+## 遗留项：`board.toml` 里仍有一个 `component:ShengUfs`
+
+构建日志里还会看到 `fetch .../ShengUfs.git`。**它不参与编译**——recipe 读的是
+`package/ShengUfs`，走的是 `build-sheng-ufs-dagu.py` 的裸文件名条目。但严格说
+"不再从上游拉取"这一点还没做到。
+
+试着删过，删不掉，原因是组件之间绑着：
+
+- `[components] include` 里的 `ShengUfs` 会把依赖 `VirtioMmioBlock` 一并拉进
+  `tree/drivers/`（`UniXNU/components.toml:135` 的 `dependencies` 字段）。
+- 把 `ShengUfs` 从 include 去掉 ⇒ `tree/drivers/VirtioMmioBlock/` 消失 ⇒
+  构建在 `archive-08-build-arm-driver` 报
+  `no such file or directory: .../VirtioMmioBlock/NativeVirtioBlock.cpp`。
+- 改成把 `VirtioMmioBlock` 显式列进 include ⇒ 构建又报
+  `[kernel] archives needs component entries for: VirtioMmioBlock`
+  （`include` 里有的组件，archives 必须有对应条目）。
+
+所以要真正去掉，得同时调整三处：`include`（加 `VirtioMmioBlock`、去 `ShengUfs`）、
+archives（加 `component:VirtioMmioBlock`、去 `component:ShengUfs`），然后重建整棵树验证。
+不是删一行的事，单独一轮再做。
