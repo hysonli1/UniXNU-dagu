@@ -878,3 +878,159 @@ P3: modeTable[0..3] = 0x%llx 0x%llx 0x%llx 0x%llx
 另外，**"谁的返回值让 start 变 0"仍未定位**：收尾前没有再写 `[x29,#-89]` 的指令被找到，
 下一轮把这几个字段与 `[x29,#-89]` 的值一起打，或者把 `start` 的返回值与 `startDisplay` 的
 各分支对齐再判断。
+
+---
+
+## 17. 回读参考实现 `LegacyDisplayProbe.cpp`（本轮，只读 + 对比）
+
+文件：`refs/UniXNU-sheng/package/LegacyDisplayProbe.cpp`（740 行）。
+行号均指该文件。
+
+### 17.1 `native_legacy_display_probe()` 完整序（`:494-520`）
+
+1. `:498` `if(native_legacy_stage) return;` —— 一次性守卫（防二次 postModLoad）。
+2. `:499` `void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);`
+3. `:501` `native_legacy_display_static_init(); native_gop_presenter_static_init();`
+   （两个 `__asm__` 别名的 own initializer，和我们一样由 late staging 提出来的）
+4. `:501` `native_legacy_meta_status = OSMetaClass::postModLoad(handle);`
+5. `:503-506` `PE_current_console` 几何校验（32bpp/未旋转/≤16384/stride≥width*4）。
+6. `:507-510` `native_legacy_display_allocate()`、`getMetaClass()->getClassSize()`、
+   `metaCast("IOMobileFramebufferLegacy") && metaCast("IOMobileFramebuffer") && metaCast("IOService")`。
+7. `:511` `display->init()`。
+8. `:512-517` 读 `offline-legacy-phase`；`init` 成功且 phase∈{2,3,4} → 存进 `pendingLegacyDisplay` 并
+   **直接 return（不 attach、不 start）**；否则 `:518` 立刻 `release()`。
+
+我们（`package/DaguDisplayGlue.cpp`）的 P1/P3 段与它一致，只少了 presenter 的 static_init。
+
+### 17.2 `native_legacy_display_late_probe()` 完整序（`:617-739`）
+
+1. `:618` 起一个 `busyReport` 内核线程（IOKit busy 观测，与显示无关）。
+2. `:620-641` 依次跑本板全部其它探测（aes/keystore/cpufreq/thermal/…/touch/wifi/audio/backlight/dpu）；
+   **dagu 一个都不需要**。
+3. `:642` 取 `pendingLegacyDisplay`，为空则退出。
+4. `:643` **`OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface")`**。
+5. `:646-655` 用 `IOString("IOCoreSurfaceRoot")`/`"IOSurfaceRoot"` 组 `IONameMatch` 字典，
+   `IOService::waitForMatchingService(matching, 5 s)`，记录 `native_legacy_surface_found`。
+6. `:656-660` `PE_current_console` 几何校验。
+7. `:666-673` **建 nub**：`new IOService` → `IODeviceMemory::withRange(v_baseAddr, rowBytes*height)`
+   → `setDeviceMemory(OSArray)` → `setName("NativeGOPFramebuffer")`。
+8. `:683` `nub->attach(IOService::getResourceService())` → `nub->start(parent)`。
+9. `:686-696` **phase==4 才做**：`IORegistryEntry::fromPath("/arm-io", gIODTPlane)`、
+   `setProperty("device_type","display-subsystem")`、`setName("gop-display", gIODTPlane)`、
+   `attachToParent(..., gIODTPlane)`，结果存 `dtAttached`。
+10. `:697-703` phase==3 走 `native_gop_presenter_create()` 路线（不发布原版 backend）。
+11. `:705-707` **其余阶段**（含 4，但见判据）：
+    ```cpp
+    native_legacy_probe_match = (phase != 4 || dtAttached) && display->probe(nub,&score) == display;
+    if (native_legacy_probe_match) attached = display->attach(nub);
+    if (attached) { started = display->start(nub); native_legacy_start_result = started; }
+    ```
+12. `:708-726` 成功后登记 `activeLegacyDisplay`、phase==4 时可选建 GPU hand-off presenter、
+    发布 `display-scale/rotation`；`fb-gpu=1` 的 presenter 挂 `getResourceService()` 而**不是**显示节点。
+13. `:730-736` 失败：`stop/detach`、从 `/arm-io` 摘除、`release`。
+
+**`startHardware()`（slot 288）在全文件里没有显式调用**（grep 无命中）。
+它由族自己的 `start` 通过 slot 288 调用——见 §17.5 的更正。
+
+### 17.3 base `start()` 返 false 时它怎么办
+
+不重试、不走替代路径：`:707` 记下 `started`，失败就落到 `:730-738` 的清理分支，
+并由 `native_legacy_display_checkpoint()`（`:116-122`）打一行
+`NativeLegacyDisplay: not published: stage %u meta %d init %u surface %d/%u probe %u start %u dt %u`。
+即：**它也只打印，不做补救**。这行日志正是我们现在缺的诊断——`surface`/`dt` 两个字段我们压根没有。
+
+### 17.4 `native_legacy_backend_guard` 在 sheng 里（`:485-492`）
+
+```cpp
+__attribute__((noreturn,noinline)) void native_legacy_backend_guard(unsigned slot,void *object,void *caller) {
+    native_legacy_guard_slot=slot;native_legacy_guard_object=(uintptr_t)object;native_legacy_guard_caller=(uintptr_t)caller;
+    panic("NativeLegacyDisplay: leaf=%u caller=%llx stage=%u PM=%u swap=%u/%u copy=%08x bytes=%llu retire=%u handoff=%u/%u", ...);
+}
+```
+
+**也是 `panic`**，与我们一致；差别只是它先把 slot/object/caller 与一批计数器落到全局再 panic。
+我们的 `panic(...)` 已经带了 slot/display/caller，不需要改。
+
+### 17.5 更正 §16.3：族 start **确实**调用 slot 288
+
+§16.3 说"整个 `start` 没有 `blr`"是**我扫的窗口太短**（只到 `0x7879e8`）。参考板自己的脚本
+`refs/UniXNU-sheng/scripts/build-gop-legacy-display.py:184` 断言的正是这段：
+`0xfffffff005787ef8` 处 `ldr x8,[x0] ; ldr x8,[x8,#2304] ; blr x8 ; tbnz w0,#0`，
+其中 `2304 = 288*8` —— 即 `this->slot288(provider)`，注释就写着
+"Original bool start_hardware() call and result check"。
+所以 **`startHardware()` 由族自己的 `start` 调用**，不是平台子类；我们的 `gop=0`
+说明执行在到达 `0x787ef8` 之前就返回了 false。
+
+### 17.6 差异表（sheng vs 我们）
+
+| # | 项 | sheng | dagu 现在 | 影响 |
+|---|---|---|---|---|
+| 1 | IOSurface 前置 | `:643` load kext + `:646-655` 等 `IOCoreSurfaceRoot`/`IOSurfaceRoot` 5 s | **完全没有** | 族 start 若要建默认面/发布 surface 相关属性，缺它就会失败 |
+| 2 | `/arm-io` 挂载 | `:686-696` phase=4 挂 `device_type="display-subsystem"`、名字 `gop-display` | **完全没有**（我们 phase=4 却不挂） | 参考流程在 phase=4 时 `probe` 的前置是 `dtAttached` |
+| 3 | probe 前置判据 | `:705` `(phase != 4 || dtAttached) && probe(...)` | 无条件 `probe/attach/start` | 我们跑了参考实现本来会拒绝的组合 |
+| 4 | presenter 初始化 | `:501` 同时调 presenter 的 own initializer | 未调（未编 presenter） | 只有 fb-gpu 路线需要 |
+| 5 | 其它探测 | `:620-641` 二十余个 sheng 板级探测 | 无 | 与显示无关，保持无 |
+| 6 | 失败诊断 | `checkpoint()` 打 stage/meta/init/surface/probe/start/dt | 只打返回值 | 缺 `surface`/`dt` 两个阶段位 |
+| 7 | guard | 记录 + `panic` | `panic` | 一致 |
+
+我们做了而 sheng 没做的：`open()` 自试/复位、`isOpen/isInactive/owner` 探针、
+`progress`（`this+6288`）与 `this+6088` 探针——这些是诊断手段，保留即可。
+
+### 17.7 下一步只做这三条
+
+1. **补 IOSurface 前置**：在 late probe 建 nub 之前 `OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface")`，
+   并用 `IONameMatch` 等待 `IOCoreSurfaceRoot`/`IOSurfaceRoot`（5 s），把两个结果打印成
+   `DAGU-DISPLAY P4: iosurface load=%d found=%u`。
+2. **补 phase=4 的 `/arm-io` 挂载**，并把 `(phase != 4 || dtAttached)` 作为 `probe` 的前置判据
+   （与 `:705` 一致），打印 `dtAttached`。
+3. **沿用 sheng 的 checkpoint 思路**，在 start 失败时一次打印
+   `stage/meta/init/surface/probe/start/dt`，把"停在哪一阶段"变成一行日志。
+
+三条都不改判定逻辑，只是把参考实现里"启动前必须存在的东西"补齐；
+做完之后如果 base start 仍返回 false，再回到反汇编，用 `0x787ef8` 之前的分支定位。
+
+---
+
+## 18. 按参考实现补齐前置（本轮出镜像）
+
+真机证据：`P3: probe`/`attach` 发生在 `IOSurfaceRoot::installMemoryRegions()` **之前 14 ms**，
+即我们在 surface root 就绪前就建了显示对象。照 `LegacyDisplayProbe.cpp` 的顺序补齐：
+
+### 18.1 改动（只动 `package/DaguDisplayGlue.cpp`）
+
+1. **IOSurface 前置 + 等待**（对应参考 `:643-655`）
+   - `OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface")`；
+   - `IONameMatch = ["IOCoreSurfaceRoot","IOSurfaceRoot"]` 字典；
+   - 以 100 ms 为一轮、最多 50 轮（5 s）轮询 `IOService::copyMatchingService(matching)`；
+   - 日志：`DAGU-DISPLAY P4: iosurface load=0x%x rounds=%u waited_ms=%llu found=%u root=%p`。
+     若 `found=0`，这行就是"sheng 的 5 秒等不到"的直接证据，`rounds=50` 即超时。
+2. **phase=4 的 `/arm-io` 挂载 + probe 前置**（对应参考 `:686-696`、`:705`）
+   - `IORegistryEntry::fromPath("/arm-io", gIODTPlane)` → `setProperty("device_type","display-subsystem")`
+     → `setName("gop-display", gIODTPlane)` → `attachToParent(arm, gIODTPlane)`；
+   - 日志：`DAGU-DISPLAY P4: dt attached=%u (phase=%u)`；
+   - `probe` 前置改成 `(phase != 4 || dtAttached)`，与参考一字不差；
+   - 不满足则 `P3: probe refused the node; nothing attached`（不再硬上）。
+3. **失败 checkpoint**（对应参考 `:116-122`）
+   - `DAGU-DISPLAY P4: not published: stage=%u meta=0 init=1 surface=%u probe=%u start=%u dt=%u`；
+   - `stage=10` 表示已发布，`5` 表示走到 start 但被拒；`meta` 恒为 0（我们注册成功才会走到这里）。
+
+其余诊断（open 自试、`progress`、`ordinal`）保留，但收敛成两行：
+`before start isOpen/isInactive/owner` 与 `base start progress a -> b (passed open gate) ordinal`。
+
+### 18.2 本轮日志的判读
+
+| 现象 | 结论 |
+|---|---|
+| `found=1` 且 `dt attached=1` 且 `start=1` | 前置补齐即解决，进入 P4（`/arm-io` 已挂，接下来是 refresh/vsync） |
+| `found=1`、`dt attached=1`、`start=0`，`progress 0 -> 0` | 失败仍在 base start 的 open 之前/之中，需要回到 `0x787ef8` 之前的分支 |
+| `found=1`、`dt attached=1`、`start=0`，`progress 0 -> 1` | 过了 open 门闸，卡在建表之后的某步（用 `ordinal` 与静态表探针继续） |
+| `found=0`（`rounds=50`） | dagu 上 5 秒内没有 `IOCoreSurfaceRoot/IOSurfaceRoot`，那是另一个问题（kext 装载或 prelink 角色） |
+| `dt attached=0` | `/arm-io` 在 dagu 上不存在（dagu DTS 只有内存节点），则 phase=4 的 DT 路线不成立，需退回 phase=3 语义 |
+
+### 18.3 构建结果
+
+```
+KERNEL_RC=0  BOOT_RC=0  （Undefined symbols / duplicate symbol 均为 0）
+kernel/kernel.macho  adb9aca87cdd38aee28f82e6941d486e10013619746b1aa5dfeecb396adb2dfa
+boot/boot.img        2c34ccc03a461e21fb9aaeab29f7c4def2650b8a41c6fb349926fd93cbba6450
+```

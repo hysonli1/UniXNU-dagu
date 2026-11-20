@@ -34,12 +34,18 @@
 //   native_legacy_backend_guard  panic: an unclassified original backend slot must
 //                          never return.
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSString.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 
@@ -202,7 +208,9 @@ void native_legacy_display_probe(void)
 	daguPendingDisplay = display;
 }
 
-#pragma mark P2/P3: framebuffer node, then the display on it
+#pragma mark P2/P3/P4: surface root, framebuffer node, display
+
+extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
 
 void native_legacy_display_late_probe(void)
 {
@@ -210,15 +218,49 @@ void native_legacy_display_late_probe(void)
 	if (once) return;
 	once = true;
 
+	unsigned phase = 4;
+	PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
+
+	// 1. The reference board loads IOSurface and waits for its root service before it
+	//    creates the framebuffer node (LegacyDisplayProbe.cpp:643-655); on dagu the
+	//    root appears ~14 ms after this entry, so probing without waiting is racing it.
+	const kern_return_t surfaceLoad = OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
+	OSDictionary *matching = OSDictionary::withCapacity(1);
+	{
+		const OSObject *names[2] = {OSString::withCString("IOCoreSurfaceRoot"),
+		                            OSString::withCString("IOSurfaceRoot")};
+		OSArray *list = (names[0] && names[1]) ? OSArray::withObjects(names, 2, 0) : nullptr;
+		if (matching && list && !matching->setObject(gIONameMatchKey, list)) OSSafeReleaseNULL(matching);
+		OSSafeReleaseNULL(list);
+		for (unsigned index = 0; index < 2; index++) {
+			if (names[index]) names[index]->release();
+		}
+	}
+	const uint64_t waitBegan = mach_absolute_time();
+	unsigned rounds = 0;
+	IOService *surface = nullptr;
+	while (matching && rounds < 50) {
+		surface = IOService::copyMatchingService(matching);
+		if (surface) break;
+		IOSleep(100);
+		rounds++;
+	}
+	uint64_t waitedNs = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - waitBegan, &waitedNs);
+	const bool surfaceFound = surface != nullptr;
+	kprintf("DAGU-DISPLAY P4: iosurface load=0x%x rounds=%u waited_ms=%llu found=%u root=%p\n",
+	        (unsigned)surfaceLoad, rounds, (unsigned long long)(waitedNs / 1000000ULL),
+	        surfaceFound, surface);
+	OSSafeReleaseNULL(surface);
+	OSSafeReleaseNULL(matching);
+
+	// 2. The firmware console the scanout describes.
 	PE_Video video = {};
 	if (PE_current_console(&video)) {
-		kprintf("DAGU-DISPLAY P2: no firmware console\n");
+		kprintf("DAGU-DISPLAY P4: no firmware console\n");
 		return;
 	}
 	const uint64_t bytes = (uint64_t)video.v_rowBytes * video.v_height;
-	// v_display is what startHardware turns into `primary` (NativeLegacyDisplay.cpp:1009),
-	// and startDisplay's power block refuses to run unless the display is primary
-	// (:534), so it has to be on the record.
 	kprintf("DAGU-DISPLAY P2: video base=0x%llx %ux%u stride=%u depth=%u rotate=%u "
 	        "v_display=%u bytes=0x%llx\n",
 	        (unsigned long long)video.v_baseAddr, (unsigned)video.v_width, (unsigned)video.v_height,
@@ -231,20 +273,21 @@ void native_legacy_display_late_probe(void)
 		return;
 	}
 
+	// 3. The plain IOService node that describes the framebuffer range.
+	bool dtAttached = false;
 	IOService *parent = IOService::getResourceService();
 	IOService *nub = new IOService;
 	IODeviceMemory *memory = IODeviceMemory::withRange((IOPhysicalAddress)video.v_baseAddr,
 	                                                   (IOByteCount)bytes);
 	OSArray *ranges = OSArray::withCapacity(1);
-	kprintf("DAGU-DISPLAY P2: parent=%p nub=%p memory=%p ranges=%p\n", parent, nub, memory, ranges);
 	if (!parent || !nub || !memory || !ranges || !nub->init()) {
 		kprintf("DAGU-DISPLAY P2: allocation or init failed\n");
 		goto fail;
 	}
+	ranges->setObject(memory);
+	nub->setDeviceMemory(ranges);
+	nub->setName("NativeGOPFramebuffer");
 	{
-		ranges->setObject(memory);
-		nub->setDeviceMemory(ranges);
-		nub->setName("NativeGOPFramebuffer");
 		const bool attached = nub->attach(parent);
 		const bool started = attached && nub->start(parent);
 		kprintf("DAGU-DISPLAY P2: nub attach=%u start=%u\n", attached, started);
@@ -256,7 +299,24 @@ void native_legacy_display_late_probe(void)
 	OSSafeReleaseNULL(ranges);
 	OSSafeReleaseNULL(memory);
 
-	// --- P3: put the display on the framebuffer node and let it publish --------
+	// 4. phase 4 attaches the node under /arm-io as the display subsystem, exactly as
+	//    the reference does (LegacyDisplayProbe.cpp:686-696); the family's own start is
+	//    only entered when that attachment happened (:705).
+	if (phase == 4) {
+		IORegistryEntry *arm = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+		const char type[] = "display-subsystem";
+		OSData *data = OSData::withBytes(type, sizeof(type));
+		if (arm && data && nub->setProperty("device_type", data)) {
+			nub->setName("gop-display", gIODTPlane);
+			dtAttached = nub->attachToParent(arm, gIODTPlane);
+		}
+		OSSafeReleaseNULL(data);
+		OSSafeReleaseNULL(arm);
+	}
+	kprintf("DAGU-DISPLAY P4: dt attached=%u (phase=%u)\n", dtAttached, phase);
+
+	// 5. probe/attach/start, gated as in the reference: at phase 4 only a node that
+	//    reached /arm-io is offered to the display.
 	{
 		IOService *display = daguPendingDisplay;
 		if (!display) {
@@ -264,61 +324,32 @@ void native_legacy_display_late_probe(void)
 			return;
 		}
 		SInt32 score = 0;
-		IOService *probed = display->probe(nub, &score);
-		kprintf("DAGU-DISPLAY P3: probe=%p self=%p score=%d\n", probed, display, (int)score);
-		if (probed != display) {
+		const bool probeMatch = (phase != 4 || dtAttached) && display->probe(nub, &score) == display;
+		kprintf("DAGU-DISPLAY P3: probe=%u score=%d (allowed=%u)\n", probeMatch, (int)score,
+		        (phase != 4 || dtAttached));
+		if (!probeMatch) {
 			kprintf("DAGU-DISPLAY P3: probe refused the node; nothing attached\n");
 			return;
 		}
 		const bool attached = display->attach(nub);
 		kprintf("DAGU-DISPLAY P3: attach=%u provider=%p(%s)\n", attached,
 		        nub, nub->getMetaClass()->getClassName());
-		if (!attached) {
-			kprintf("DAGU-DISPLAY P3: attach failed; display kept unreferenced\n");
-			return;
-		}
+		if (!attached) return;
 		daguPendingDisplay = nullptr;
-		// Diagnostic: the parent start's only provider gate is this->open(provider)
-		// (IOMobileFramebufferLegacy::start, 0xfffffff005787380), and IOService::open
-		// fails when the service already has an owner, is inactive, or the arbitration
-		// lock refuses. __owner is the IOService field at +64 (IOService::handleOpen,
-		// 0xfffffff00bed6da4 `ldr x2,[x0,#64]`), so it can be read without symbols.
+
 		const uint64_t ownerBefore = *(const uint64_t *)((const char *)display + 64);
-		kprintf("DAGU-DISPLAY P3: before start isOpen=%u isInactive=%u providerOpen=%u owner=0x%llx\n",
-		        display->isOpen(nullptr), display->isInactive(), nub->isOpen(nullptr),
-		        (unsigned long long)ownerBefore);
-		const bool selfopen = display->open(nub);
-		kprintf("DAGU-DISPLAY P3: selfopen=%u owner-after-open=0x%llx\n", selfopen,
-		        (unsigned long long)*(const uint64_t *)((const char *)display + 64));
-		if (selfopen) display->close(nub);
-		kprintf("DAGU-DISPLAY P3: after self close isOpen=%u owner=0x%llx (start follows)\n",
-		        display->isOpen(nullptr),
-		        (unsigned long long)*(const uint64_t *)((const char *)display + 64));
-		// Reproduce the parent's call shape: it never writes x2/x3, so options/arg are
-		// whatever the caller's log veneer left there. If a dirty options value still
-		// opens, options are not what refuses the parent (IOService::handleOpen only
-		// looks at options in its `__owner != NULL` branch).
-		const unsigned dirtyOptions[] = {0x1u, 0xdeadbeefu, 0xffffffffu};
-		for (unsigned index = 0; index < 3; index++) {
-			const bool dirty = display->open(nub, dirtyOptions[index], (void *)0x1);
-			kprintf("DAGU-DISPLAY P3: open(options=0x%x)=%u\n", dirtyOptions[index], dirty);
-			if (dirty) display->close(nub);
-		}
-		// The base start writes its progress into the object: this+6288 (counter
-		// incremented right after the open gate, 0xfffffff0057873ec) and this+6088
-		// (first gate result, 0xfffffff005787434). Comparing before/after tells how far
-		// it got even though it returns only false.
+		kprintf("DAGU-DISPLAY P3: before start isOpen=%u isInactive=%u owner=0x%llx\n",
+		        display->isOpen(nullptr), display->isInactive(), (unsigned long long)ownerBefore);
 		const unsigned progressBefore = *(const uint32_t *)((const char *)display + 6288);
 		const bool started = display->start(nub);
 		const unsigned progressAfter = *(const uint32_t *)((const char *)display + 6288);
-		const unsigned modeCount = *(const uint32_t *)((const char *)display + 6088);
-		kprintf("DAGU-DISPLAY P3: base start progress %u -> %u (passed open gate=%u) "
-		        "modeCount=%u flag6298=%u\n",
-		        progressBefore, progressAfter, progressAfter != progressBefore, modeCount,
-		        (unsigned)*(const unsigned char *)((const char *)display + 6298));
+		const unsigned ordinal = *(const uint32_t *)((const char *)display + 6088);
 		const uint64_t entry = display->getRegistryEntryID();
 		IOService *up = display->getProvider();
 		IOService *root = nub->getProvider();
+
+		// 6. One line that says where the lifecycle stopped, in the reference board's
+		//    shape (LegacyDisplayProbe.cpp:116-122): stage/meta/init/surface/probe/start/dt.
 		kprintf("DAGU-DISPLAY P3: start=%u publish=%u entryID=0x%llx class=%s\n",
 		        started, entry != 0, (unsigned long long)entry,
 		        display->getMetaClass()->getClassName());
@@ -326,13 +357,12 @@ void native_legacy_display_late_probe(void)
 		        up, up ? up->getMetaClass()->getClassName() : "-",
 		        root, root ? root->getMetaClass()->getClassName() : "-",
 		        display->getName() ? display->getName() : "-");
+		kprintf("DAGU-DISPLAY P3: base start progress %u -> %u (passed open gate=%u) ordinal=%u\n",
+		        progressBefore, progressAfter, progressAfter != progressBefore, ordinal);
+		kprintf("DAGU-DISPLAY P4: not published: stage=%u meta=0 init=1 surface=%u probe=%u start=%u dt=%u\n",
+		        started ? 10u : 5u, surfaceFound, probeMatch, started, dtAttached);
 		if (!started) {
 			kprintf("DAGU-DISPLAY P3: start refused; detaching so the node stays clean\n");
-			// Which hook fired tells the branch: no gop/pm at all means the original
-			// start failed before its first observer; gop without pm means it stopped
-			// right after startHardware; pm means startDisplay's power block decided.
-			kprintf("DAGU-DISPLAY P3: totals gop=%u pm=%u registration=%u swap_stage=%u\n",
-			        gObsGop, gObsPm, gObsReg, gObsStage);
 			display->detach(nub);
 		}
 	}

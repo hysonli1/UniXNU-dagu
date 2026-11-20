@@ -170,7 +170,11 @@ timeout = 30
 # plans/GPU/GPU-STATUS.md.
 kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1", "msgbuf=1048576", "data-persist=2",
                "offline-mobile-graphics-load=1", "vsync=60", "vsync-fixed=1",
-               "offline-legacy-pm=1", "offline-legacy-phase=4", "offline-legacy-register=1"]
+               "offline-legacy-pm=1", "offline-legacy-phase=4", "offline-legacy-register=1",
+               # startHardware() 第一句就是 if(offline-legacy-gop != 1) return false
+               # (NativeLegacyDisplay.cpp:993)，且它排在 mapDeviceMemoryWithIndex 之前，
+               # 关着就永远验证不了映射。
+               "offline-legacy-gop=1"]
 
 # No serial console on this tablet: the entry probe paints stage bars on the
 # framebuffer and resets six seconds after the MMU is enabled. panic_screen is
