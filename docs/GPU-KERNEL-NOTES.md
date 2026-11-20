@@ -974,3 +974,24 @@ performance，再上机看 OOB 是否退回 TIMEOUT。若退回，因果坐实�
 **因此下一步不是继续读寄存器弄清楚"哪里挂了"，而是把 CP 侧的状态补齐再打印**：
 `CP_SQE_CNTL`、`CP_STATUS`（含 `CP_STATUS_1` 的 CP 内部状态）、`CP_ME_CNTL`、
 以及 ring 的 `rptr/wptr` 实际值。**在拿到这些之前不要再做任何 ring kick。**
+
+---
+
+## 14. 2026-11-21 收尾：SM8250 平台 kit 改为本地 vendored（版本比 feed 新）
+
+**决策**：`socs/sm8250/` 不删，保留为 kit 源码目录。
+
+| 项 | 值 |
+|---|---|
+| 本地 vendored | `UniXNU-dagu/socs/sm8250/`（14 文件），来源镜像 **`a67a9bf`** |
+| `feeds.toml` 钉的 soc feed | `https://github.com/FFT-infra/UniXNU-sm8250-common` @ **`166235ec`** |
+| 差异 | 本地版**更新**，多出 `52bab45`（`feat(gpu)`：`A650GmuSetFreq`，"HFI 30 vote 单独发、不与 OOB 握手捆绑"） |
+
+**为什么重要**：2026-11-21 真机首次出现 `oob acked after 1 polls`（此前三次全 TIMEOUT），
+而 `52bab45` 改的正是 vote 与 OOB 的关系。用 feed 那个旧版会丢掉这次修复。
+构建产物里 `_A650GmuSetFreq` 存在即为本地版生效的证据。
+
+**注意**：`socs/sm8250/` 不会被框架自动采用 —— `feeds.py:273` 的本地分支要求 `--local`，
+而 `components.resolve` 只保留 `components.toml` 里选中的组件（官方目录无 `Sm8250Platform`）。
+所以 kit **不进 `tree/kits/`**，由 `scripts/build-dagu-a650-gmu.py` 直接从 `socs/sm8250/` 编译，
+对象经 carrier 并入 `libShengUfs.a`（内核唯一 force-load 的板级归档）。
