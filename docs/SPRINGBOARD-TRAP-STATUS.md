@@ -150,3 +150,97 @@ ldr x0,[global+3504] ; b <stub>  ; 未初始化 → 尾调用初始化例程
 里面有 **owner 密钥对**（`owner.pem` / `owner-public.pem`，只生成一次、从不入库）、
 `verified-root.dylib`、两份 policy 的 `verification.json`。删掉就必须重建整套，
 而且**旧镜像全部不兼容**。需要刷缓存时只删具体的陈旧文件（如 `tree/.cache/xnu-work`）。
+
+---
+
+## 27. FBS +0xf744 之后：内核侧无法记录 XPC 服务名（本轮结论）
+
+### 27.1 结论先说：内核里没有 `bootstrap_look_up`
+
+在本版 XNU（`out/feeds/xnu-b7545ced`）里检索：
+
+```
+find . -name "*bootstrap*" -not -path "./tests/*" -not -path "./tools/*"
+→ ./libsa/bootstrap.cpp        (引导器，非内核)
+  ./osfmk/mach/bootstrap.h     (只有 bootstrap_port 的声明/文档)
+  ./osfmk/man/bootstrap_*.html (文档)
+```
+
+`bootstrap_look_up`/`bootstrap_register` **只出现在 `tests/` 与 `tools/tests/` 的客户端代码里**，
+没有内核实现：bootstrap 服务本身是 **launchd** 提供的用户态 MIG 服务，内核只持有那个
+bootstrap port，**看不到服务名字符串**（名字在 MIG 消息体里，内核不解析）。
+
+⇒ "在 `bsd/kern/bootstrap.c` 里埋点记录服务名"这条**不可行**（该文件在本版不存在）。
+本轮**没有出镜像**，也不建议为它再造内核补丁。
+
+### 27.2 可行的替代（按成本排序）
+
+1. **launchd 侧**：`/var/log/com.apple.xpc.launchd/` 或 `launchctl print` 不可用时的
+   `libxpc` 详细日志（`XPC_DEBUG`/`LIBXPC_DEBUG` 环境或 `xpc-log` 配置）。
+2. **崩溃现场 `.ips`**：带 backtrace 与符号化帧，直接给出 FBS 调用栈与失败的服务名。
+3. **在我们的离线集里用 selector 名反推**：需要解 chained fixup（数小时），上一轮已评估。
+
+### 27.3 sheng 与 dagu 的配置差集（离线，`refs/UniXNU-sheng/board.toml`）
+
+sheng 有而 dagu **没有**、且与"用户态服务/launchd 生态"直接相关的 boot-arg：
+
+| 参数 | 作用（按名字判断） |
+|---|---|
+| `-apfs_shared_datavolume` | 以共享 Data 卷方式挂载，服务看到的数据卷与真机一致 |
+| `disable-watchdogd=1` | 关掉 watchdog 触发链路 |
+| `lite=1` | 精简服务集（少起后台服务） |
+| `appsync=1` | AppSync 安装/校验路径 |
+| `staged-apps=1` | 允许"分阶段安装"的应用可见 |
+| `boot-ui-focus4=SpringBoard` | 让 SpringBoard 作为前置 UI 进程启动 |
+| `exec-log=1` | 记录 exec 失败（能直接看到哪个二进制没起来） |
+| `no-lc=1` | 关闭某类 launch constraint 检查 |
+| `offline-apfs-load=1` | 离线加载 APFS 组件 |
+| `pmgr=2` | PMGR 探测等级（sheng 的 PMGR shim 依赖） |
+
+dagu 目前只有存储/显示相关的一小组（`native-ufs-root`、`offline-legacy-*`、`vsync` 等）。
+
+**判断**：FBS 的 trap 是"服务拿不到"，而 dagu **既没有 `-apfs_shared_datavolume`，也没有
+`lite/appsync/staged-apps/no-lc` 这一组"用户态生态"开关**；这是与 sheng 最可疑的差集，
+优先按 sheng 的组合逐项加回（先 `-apfs_shared_datavolume` + `exec-log=1`，用后者确认某个二进制是否 exec 失败）。
+
+### 27.4 逐个核对 sheng 的用户态开关（是否加进 dagu）
+
+在 `out/feeds/xnu-b7545ced`（内核源码）里**一个都搜不到**——它们要么是用户态读的，
+要么由 sheng 自己的探针/patch 消费：
+
+| 参数 | 谁消费（实际检索结果） | 我们是否有配套 | 本轮决定 |
+|---|---|---|---|
+| `-apfs_shared_datavolume` | 内核里的 APFS kext（不在 XNU 源码树） | 不需要额外代码 | **加** |
+| `disable-watchdogd=1` | sheng `package/BootWatchdogPolicy.c` + `check-boot-watchdog-policy.py` | 无（我们没有该探针） | 不加 |
+| `lite=1` | 同上（`BootWatchdogPolicy.c`/`check-boot-monitor-isolation.py`） | 无 | 不加 |
+| `appsync=1` | sheng `patches/xnu/sheng-appsync-runtime.patch` | 无（该内核补丁未移植） | 不加 |
+| `staged-apps=1` | sheng `zzzz-sheng-ipados27-bringup.patch` + `BootLog.c` | 无 | 不加 |
+| `boot-ui-focus4=SpringBoard` | sheng `BootProcessProbe.c` | 无 | 不加 |
+| `exec-log=1` | sheng 侧无命中；XNU 源码无命中 | 无（用户态，不确定谁读） | 不加 |
+| `no-lc=1` | sheng 侧无命中；XNU 源码无命中 | 无 | 不加 |
+| `offline-apfs-load=1` | sheng 侧无命中；XNU 源码无命中 | 无 | 不加 |
+| `pmgr=2` | sheng `build-sheng-payload.py` / `build-sheng-platform-power.py` | 无（dagu 用 `build-sheng-platform-power-dagu.py` 的路径，参数名不同） | 不加 |
+
+只把 `-apfs_shared_datavolume` 加进 kernel_args（其余缺配套，按"要么一起补要么不加"的原则跳过）。
+纯 boot-arg 变更，**内核未重编**（kernel sha 不变）。
+## 8. 2026-11-20 追加：`-apfs_shared_datavolume` 实测无效
+
+按"sheng 的配置差集"补了 `-apfs_shared_datavolume`（18 个 kernel_args），真机结果**无变化**：
+
+```
+进程 99   SpringBoard 崩 4 次   mediaserverd 崩 1 次
+DAGU-BRK: pc=0x1b47cc744 srbase=0x1953fc000   ← 仍崩在同一处
+```
+
+日志里也没有任何 `shared data volume` 相关新行。
+
+**同时确认了一条重要事实**：sheng 那批用户态参数（`disable-watchdogd` / `lite` / `appsync` /
+`staged-apps` / `boot-ui-focus4` / `pmgr` 等）**在内核源码里一个都搜不到** —— 消费它们的全是
+sheng 自己的板级探针与内核补丁。**离开 sheng 的补丁，这些参数就是死字符串**，不能靠"抄参数"
+复现它的行为。
+
+**另一条被证伪的路**：`bsd/kern/bootstrap.c` **不存在**。bootstrap 是 launchd 的**用户态 MIG
+服务**，内核只持端口、**看不到服务名**（名字在 MIG 消息体里，内核不解析）。所以"在内核里打服务名"
+不可行。
+
+至此低成本手段已穷尽，只剩两条：取 `.ips`，或解 `LC_DYLD_CHAINED_FIXUPS`。
