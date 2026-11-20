@@ -264,3 +264,60 @@ gpu-*、appsync、FORCE_SOFTWARE_RENDERER、CI_ENABLE_METAL_GPU
 | fence / ownership | 有 GPU 才需要，我们无 GPU |
 | 7 个 LEAF 槽的实现 | LEAF 是 tripwire，见更正 2 |
 | 结构体偏移照搬 | 本板无 21H461 fixture，见更正 6 |
+## 八、与同线参考板的显示移植进度对照（2026-11-21 00:50）
+
+参考板必须是**同 OS 版本**才有可比性：`e5` 与 `alioth` 都是 `ipados-17.7.11-21H461`
+（`e5.toml:6`、`alioth.toml:6`）。`sheng` 是 `ipados-27.0.1-24A446`、`nx769j` 是 `ios-16.5-20F66`，
+**都不能作为本线依据**（见 §七 更正 1）。
+
+| 里程碑 | **e5**（21H461） | **alioth**（21H461） | **dagu（我们）** |
+|---|---|---|---|
+| 固件 GOP 交接 | ✅ | ✅ | ✅ `0x9c000000 1600×2560 stride 6400 BGRA` |
+| 组件链进内核 | ✅ | ✅ | ✅ 180 个方法靠 vtable 重定位绑定（无符号表） |
+| 地址 / 类大小正确 | ✅ | ✅ | ✅ `metaclass 0xfffffff006b35940`、`classSize 0x18a0` 精确匹配 |
+| 显示发布 `stage=10` | ✅ | ✅ | ✅ |
+| presenter 起 | ✅ | ✅ | ✅ `attached=1 started=1` |
+| surface 字段描述 | ✅ | ✅ | ✅ 7 项实测定位（`+0x30` 描述符、`+0x58/60/68/80/90`） |
+| swap 校验通过 | ✅ | ✅ | ✅ `verify_swap failed` 506 → 0，`accepted=1 reason=0` |
+| **帧 copy** | ✅ **32 次**（R284，`e5.toml:461`） | ✅ | 🟡 **4 次**（`transfer=1..4 status=0x0 bytes=16384000`） |
+| **swap 完成 (retire)** | ✅ | ✅ | ✅ `retire=N` 与 `transfer=N` **一一对应** |
+| FrameInfo `count=1` | ✅ **必需**（`:443`） | 未记录 | ✅ 已加（`supportedFrameInfo` 返回 `count=1/Success`） |
+| soft-guard 211/306 | ✅ 零残余命中（`:596`） | 未记录 | ✅ 各一次、无 panic |
+| 父链三重校验 | ✅ | — | ✅ `legacy→IOMobileFramebuffer→IOService match=1` |
+| **桌面合成** | ✅ **79k px**（`:745`、`:858`） | ✅ `:395` "the desktop appeared" | ❌ **不出** |
+| **触控** | ✅ `:305` 601 callbacks / 599 good | ✅ `:396` 面板响应触摸 | ❌ 未开始 |
+| **背光** | ✅ | ✅ | ❌ 未开始（走默认亮度） |
+| **上游设备记录里的状态** | `device-verified` | `device-verified` | **`planned`** |
+
+### 结论
+
+**驱动链路（发布 → presenter → surface → 校验 → copy → retire → walk）与 e5/alioth 逐项对齐，全部完成。**
+
+差的是最后一段：**桌面合成 + 触控 + 背光**。
+
+### ⚠️ 一个必须正视的不确定点：本线的桌面是否需要 GPU
+
+e5 出桌面那一轮的证据是 **`gpu-r390-evidence.json`**（`:745`、`:858` 都出自该文件），
+而 R388/R390 那组对照实验归在 **GPU / 合成** 那一弧。
+
+⇒ **e5 的桌面很可能是 GPU 合成出来的，不是纯 CPU。**
+
+这直接影响我们此前采纳的一条结论：
+
+| 之前的依据 | 问题 |
+|---|---|
+| nx769j（**iOS 16.5**）"无 GPU 也出桌面" | **不同 OS 版本**，未必适用 |
+| sheng 17.7 内核未启用 `XNU_NATIVE_ADRENO` | sheng 是 **iOS 27**，也不是本线 |
+
+**所以"无 GPU 也能出桌面"在 21H461 这条线上，目前没有同版本证据。**
+
+**如果本线桌面确实需要 GPU**，那么：
+
+```
+现在的 4 次 copy = 启动进度内容（CPU 合成可得）
+桌面            = 需要 GPU 合成
+⇒ GPU 从"以后再说"变成"出桌面的前置条件"
+```
+
+**待确认**：读 `e5.toml` 里 `gpu-r390-evidence.json` 相关原文，确认 e5 出桌面时 **GPU 是启用状态**。
+这一个问题决定下一步是"继续查 UI 会话"还是"回去攻 Adreno 650"。
