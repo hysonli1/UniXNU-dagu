@@ -50,6 +50,11 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 
+/* dagu-video-physical: the scanout switch that stops the kernel console drawing into
+ * the frame buffer once the compositor owns the panel. Serial and msgbuf are unaffected.
+ */
+extern "C" int dagu_video_console_active;
+
 // Bound by build-gop-display-dagu.py: __ZN25IOMobileFramebufferLegacy10gMetaClassE.
 static const uintptr_t kExpectedLegacyMeta = 0xfffffff006b35940ULL;
 static const unsigned kExpectedLegacySize = 0x18a0;
@@ -146,6 +151,38 @@ static uint32_t dagu_req_word(const void *request, unsigned offset)
  * 0 accepted), and the request fields are what the compositor actually submitted, so
  * a rejection can be read against the boot framebuffer geometry without guessing.
  */
+/* DAGU-SURF: the swap request names a real IOSurface object (metaclass by name,
+ * class size 0x3b8), so the instance itself can be read instead of its methods being
+ * located. One dump turns the known constants - 1600 pixels, 2560 lines, 6400 bytes
+ * per row, 'BGRA' - into field offsets, which is what the accessors need.
+ */
+static bool gSurfDumped;
+static bool gSurfaceSlotsDumped;
+static bool gSurfaceProbed;
+static void dagu_dump_surface_slots(const OSObject *surface);
+static void dagu_probe_surface(const void *surface);
+
+static void dagu_dump_surface(const void *surface)
+{
+	unsigned char bytes[0x3b8];
+
+	memcpy(bytes, surface, sizeof(bytes));
+	for (unsigned offset = 0; offset < sizeof(bytes); offset += 32) {
+		uint64_t words[4] = {};
+		memcpy(words, bytes + offset, sizeof(words));
+		kprintf("DAGU-SURF: +0x%03x=%016llx %016llx %016llx %016llx\n", offset,
+		        (unsigned long long)words[0], (unsigned long long)words[1],
+		        (unsigned long long)words[2], (unsigned long long)words[3]);
+	}
+	for (unsigned offset = 0; offset < sizeof(bytes); offset += 4) {
+		uint32_t value = 0;
+		memcpy(&value, bytes + offset, sizeof(value));
+		if (value == 0x640 || value == 0xa00 || value == 0x1900 || value == 0x42475241) {
+			kprintf("DAGU-SURF: match +0x%03x=0x%x\n", offset, (unsigned)value);
+		}
+	}
+}
+
 static unsigned gValidationCalls;
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request,
                                             const void *surface)
@@ -179,6 +216,18 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
 		        slots[0], slots[1], slots[2], slots[3]);
 	}
 	gValidationCalls++;
+	if (!gSurfDumped && surface) {
+		gSurfDumped = true;
+		dagu_dump_surface(surface);
+	}
+	if (!gSurfaceSlotsDumped && surface) {
+		gSurfaceSlotsDumped = true;
+		dagu_dump_surface_slots((const OSObject *)surface);
+	}
+	if (!gSurfaceProbed && surface) {
+		gSurfaceProbed = true;
+		dagu_probe_surface(surface);
+	}
 }
 
 /* DAGU-SWAP: the surface the request named, exactly as the validator measured it
@@ -205,6 +254,25 @@ void native_legacy_surface_rejected(uint64_t width, uint64_t height, uint32_t fo
  * of the surface source. The pixel format is 'ARGB' little-endian, i.e. bytes B,G,R,A,
  * so 0xAARRGGBB is the value the compositor's BGRA surfaces would carry.
  */
+static bool gIosurfProbed;
+
+/* DAGU-IOSURF: the IOSurface class has no symbol this image can bind (the prelinked
+ * kext exports no method names), so the first question is whether the metadata system
+ * can hand out its metaclass by name at run time. A non-null metaclass with a real
+ * class size is the anchor every further address would be derived from.
+ */
+static void dagu_iosurface_probe(void)
+{
+	const OSSymbol *name = OSSymbol::withCString("IOSurface");
+	const OSMetaClass *meta = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+
+	for (unsigned repeat = 0; repeat < 3; repeat++) {
+		kprintf("DAGU-IOSURF: metaclass=%p name=%s classSize=0x%x\n",
+		        meta, meta ? meta->getClassName() : "none",
+		        meta ? meta->getClassSize() : 0);
+	}
+}
+
 static bool gPainted;
 static void dagu_paint(void)
 {
@@ -235,7 +303,17 @@ void native_legacy_transfer_observed(IOReturn status, const void *request, uint6
 		        gTransferCalls + 1, (unsigned)status, (unsigned long long)bytes, request);
 	}
 	gTransferCalls++;
-	if (!gPainted && gBootVirtual && gBootWidth && gBootHeight) {
+	if (status == kIOReturnSuccess && dagu_video_console_active) {
+		dagu_video_console_active = 0;
+		kprintf("DAGU-VIDEO: console released to the compositor\n");
+	}
+	if (!gIosurfProbed) {
+		gIosurfProbed = true;
+		dagu_iosurface_probe();
+	}
+	unsigned paint = 0;
+	PE_parse_boot_argn("dagu-paint", &paint, sizeof(paint));
+	if (!gPainted && paint == 1 && gBootVirtual && gBootWidth && gBootHeight) {
 		gPainted = true;
 		dagu_paint();
 	}
@@ -273,26 +351,237 @@ void native_legacy_vsync_observed(unsigned, unsigned) {}
  * first device-memory range. NativeLegacyDisplay's transfer path copies into exactly
  * this buffer, so the validator's bounds check is meaningful rather than nominal.
  */
-static IOMemoryDescriptor *gBootDescriptor;
+/* DAGU-SURF field offsets, read from the dumped instance of the surface the compositor
+ * submits (metaclass IOSurface, class size 0x3b8): +0x58 width 1600, +0x60 height 2560,
+ * +0x68 bytesPerRow 6400, +0x80 pixelFormat 'ARGB'/BGRA, +0x90 allocation 16384000.
+ * +0x48 and +0x50 hold objects; the backing memory descriptor is resolved by asking
+ * each one whether it is an IOMemoryDescriptor.
+ */
+#define DAGU_SURF_MEMORY_A    0x48u
+#define DAGU_SURF_MEMORY_B    0x50u
+#define DAGU_SURF_WIDTH       0x58u
+#define DAGU_SURF_HEIGHT      0x60u
+#define DAGU_SURF_STRIDE      0x68u
+#define DAGU_SURF_FORMAT      0x80u
+#define DAGU_SURF_ALLOCATION  0x90u
 
-IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *)
+static IOMemoryDescriptor *gBootDescriptor;
+static unsigned gSurfaceFallbacks;
+
+static void dagu_surface_fallback(const char *what)
+{
+	if (gSurfaceFallbacks < 6) {
+		kprintf("DAGU-SURF: fallback reason=%s\n", what);
+	}
+	gSurfaceFallbacks++;
+}
+
+static uint32_t dagu_surface_u32(const OSObject *surface, unsigned offset)
+{
+	uint32_t value = 0;
+	memcpy(&value, (const unsigned char *)surface + offset, sizeof(value));
+	return value;
+}
+
+static uint64_t dagu_surface_u64(const OSObject *surface, unsigned offset)
+{
+	uint64_t value = 0;
+	memcpy(&value, (const unsigned char *)surface + offset, sizeof(value));
+	return value;
+}
+
+/* Kernel pointer plus geometry that can be a frame: anything else falls back to the
+ * scanout geometry, so a stale or foreign pointer cannot be turned into a copy that
+ * runs off the end of a surface.
+ */
+static bool dagu_surface_valid(const OSObject *surface)
+{
+	uint32_t width, height, stride;
+
+	if (!surface || (uintptr_t)surface < 0xffff000000000000ULL || ((uintptr_t)surface & 7)) {
+		return false;
+	}
+	width = dagu_surface_u32(surface, DAGU_SURF_WIDTH);
+	height = dagu_surface_u32(surface, DAGU_SURF_HEIGHT);
+	stride = dagu_surface_u32(surface, DAGU_SURF_STRIDE);
+	return width > 0 && width <= 16384 && height > 0 && height <= 16384 &&
+	    stride >= width * 4 && stride <= 16384 * 8;
+}
+
+static IOMemoryDescriptor *dagu_boot_descriptor(void)
 {
 	/* getDeviceMemoryWithIndex(0) answered an object of length 0 (memlen=0 in the
-	 * swap report), so the descriptor is built from the mapping physical range:
-	 * its length is exactly stride * height, the bound the validator checks.
+	 * swap report), so the fallback is built from the mapping physical range: its
+	 * length is exactly stride * height, the bound the validator checks.
 	 */
 	if (!gBootDescriptor && gBootPhysical && gBootLength) {
 		gBootDescriptor = IODeviceMemory::withRange(gBootPhysical, gBootLength);
 	}
 	return gBootDescriptor;
 }
-uint64_t native_legacy_surface_width(OSObject *) { return gBootWidth; }
-uint64_t native_legacy_surface_height(OSObject *) { return gBootHeight; }
-uint64_t native_legacy_surface_stride(OSObject *) { return gBootStride; }
-/* 'ARGB' little-endian is the BGRA byte order nativeBgra() takes: one plane, 32bpp. */
-uint32_t native_legacy_surface_format(OSObject *) { return 0x42475241u; }
-uint32_t native_legacy_surface_planes(OSObject *) { return 0; }
-uint64_t native_legacy_surface_allocation(OSObject *) { return (uint64_t)gBootStride * gBootHeight; }
+
+/* DAGU-SURF: no method is called on a slot value here. A bare 64-bit word that merely
+ * looks like a kernel pointer can be a hash or an id, and metaCast() on it faults the
+ * kernel (the image before this one panicked before its first swap line). The slots are
+ * dumped raw instead, and only a value inside the mapped heap window is dereferenced to
+ * show its first word. Runs once, before any swap line.
+ */
+#define DAGU_KERNEL_MIN  0xfffffff000000000ULL
+#define DAGU_HEAP_MIN    0xfffffff300000000ULL
+#define DAGU_HEAP_MAX    0xfffffff800000000ULL
+
+static void dagu_dump_surface_slots(const OSObject *surface)
+{
+	unsigned char bytes[0x3b8];
+
+	memcpy(bytes, surface, sizeof(bytes));
+	for (unsigned offset = 0; offset < sizeof(bytes); offset += 8) {
+		uint64_t value = 0;
+
+		memcpy(&value, bytes + offset, sizeof(value));
+		if (value < DAGU_KERNEL_MIN) {
+			continue;
+		}
+		if (value >= DAGU_HEAP_MIN && value < DAGU_HEAP_MAX) {
+			uint64_t first = 0;
+			memcpy(&first, (const void *)(uintptr_t)value, sizeof(first));
+			kprintf("DAGU-SURF: slot +0x%03x=%016llx first=%016llx\n", offset,
+			        (unsigned long long)value, (unsigned long long)first);
+		} else {
+			kprintf("DAGU-SURF: slot +0x%03x=%016llx first=unread\n", offset,
+			        (unsigned long long)value);
+		}
+	}
+}
+
+/* DAGU-SURF: only these offsets were proved, by the raw slot dump, to hold a kernel
+ * object whose first word is a vtable inside the kernel text. No other slot is
+ * dereferenced: a word that merely looks like a pointer is not an object, and casting
+ * one faults the kernel (the earlier scan did exactly that).
+ */
+static const unsigned dagu_probe_offsets[] = { 0x030u, 0x1a8u, 0x248u, 0x2d0u };
+#define DAGU_TEXT_MIN 0xfffffff005000000ULL
+#define DAGU_TEXT_MAX 0xfffffff00c400000ULL
+
+static void dagu_probe_surface(const void *surface)
+{
+	unsigned char bytes[0x3b8];
+
+	memcpy(bytes, surface, sizeof(bytes));
+	for (unsigned index = 0;
+	    index < sizeof(dagu_probe_offsets) / sizeof(dagu_probe_offsets[0]); index++) {
+		unsigned offset = dagu_probe_offsets[index];
+		uint64_t value = 0, vtbl = 0;
+		const OSMetaClassBase *object;
+		const OSMetaClass *klass;
+		const char *name;
+
+		memcpy(&value, bytes + offset, sizeof(value));
+		if (value < DAGU_KERNEL_MIN) {
+			continue;
+		}
+		memcpy(&vtbl, (const void *)(uintptr_t)value, sizeof(vtbl));
+		/* Printed before any method call: if the next line never appears, this is
+		 * the slot that faulted.
+		 */
+		kprintf("DAGU-SURF: probe +0x%03x=%016llx vtbl=%016llx\n", offset,
+		        (unsigned long long)value, (unsigned long long)vtbl);
+		if (vtbl < DAGU_TEXT_MIN || vtbl >= DAGU_TEXT_MAX) {
+			continue;
+		}
+		object = (const OSMetaClassBase *)(uintptr_t)value;
+		klass = object->getMetaClass();
+		name = klass ? klass->getClassName() : "?";
+		kprintf("DAGU-SURF: probe +0x%03x name=%s\n", offset, name);
+		if (offset != 0x2d0u && object->metaCast("IOMemoryDescriptor")) {
+			kprintf("DAGU-SURF: desc-candidate +0x%03x name=%s\n", offset, name);
+		}
+	}
+}
+
+/* DAGU-SURF: the backing memory is the IOBufferMemoryDescriptor at +0x30, named by the
+ * whitelisted probe. It is validated before the cast (vtable inside the kernel text and
+ * the descriptor cast succeeds); anything else falls back to the boot descriptor so a
+ * wrong slot cannot turn into a copy from foreign memory.
+ */
+#define DAGU_SURF_BUFFER 0x30u
+
+IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *surface)
+{
+	if (dagu_surface_valid(surface)) {
+		OSObject *buffer = nullptr;
+		uintptr_t meta = 0;
+
+		memcpy(&buffer, (const unsigned char *)surface + DAGU_SURF_BUFFER, sizeof(buffer));
+		if (buffer && (uintptr_t)buffer >= 0xffff000000000000ULL) {
+			memcpy(&meta, buffer, sizeof(meta));
+			if (meta >= DAGU_TEXT_MIN && meta < DAGU_TEXT_MAX &&
+			    (buffer->metaCast("IOBufferMemoryDescriptor") ||
+			     buffer->metaCast("IOMemoryDescriptor"))) {
+				return (IOMemoryDescriptor *)buffer;
+			}
+		}
+		dagu_surface_fallback("buffer");
+	} else {
+		dagu_surface_fallback("descriptor");
+	}
+	return dagu_boot_descriptor();
+}
+
+uint64_t native_legacy_surface_width(OSObject *surface)
+{
+	if (dagu_surface_valid(surface)) {
+		return dagu_surface_u32(surface, DAGU_SURF_WIDTH);
+	}
+	dagu_surface_fallback("width");
+	return gBootWidth;
+}
+
+uint64_t native_legacy_surface_height(OSObject *surface)
+{
+	if (dagu_surface_valid(surface)) {
+		return dagu_surface_u32(surface, DAGU_SURF_HEIGHT);
+	}
+	dagu_surface_fallback("height");
+	return gBootHeight;
+}
+
+uint64_t native_legacy_surface_stride(OSObject *surface)
+{
+	if (dagu_surface_valid(surface)) {
+		return dagu_surface_u32(surface, DAGU_SURF_STRIDE);
+	}
+	dagu_surface_fallback("stride");
+	return gBootStride;
+}
+
+/* 'ARGB' little-endian is the BGRA byte order nativeBgra() takes. */
+uint32_t native_legacy_surface_format(OSObject *surface)
+{
+	if (dagu_surface_valid(surface)) {
+		return dagu_surface_u32(surface, DAGU_SURF_FORMAT);
+	}
+	dagu_surface_fallback("format");
+	return 0x42475241u;
+}
+
+/* nativeBgra() accepts 'ARGB' only with planes == 0; the plane count is not a field
+ * this dump identified, and one plane for a plain BGRA surface is what that check wants.
+ */
+uint32_t native_legacy_surface_planes(OSObject *surface)
+{
+	(void)surface;
+	return 0;
+}
+
+uint64_t native_legacy_surface_allocation(OSObject *surface)
+{
+	if (dagu_surface_valid(surface)) {
+		return dagu_surface_u64(surface, DAGU_SURF_ALLOCATION);
+	}
+	dagu_surface_fallback("allocation");
+	return (uint64_t)gBootStride * gBootHeight;
+}
 
 #pragma mark gates (all off)
 

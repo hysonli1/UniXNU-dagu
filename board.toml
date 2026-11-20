@@ -143,6 +143,13 @@ size_mib = 160
 tools = true
 loader = "firmware"
 title = "UniXNU - iPadOS 17.7.11"
+# Skip Setup: the payload runs this tool on a copy of the Data seed to mark Setup done and
+# keep SpringBoard from auto-dimming (no buttons or idle timer on this board), so the
+# device boots to SpringBoard (docs/guide/skip-setup.md). The original seed is unchanged;
+# the edited copy is packed as Payloads/scratch-data.img. --no-auto-dim sets
+# SBDisableAutoDim/SBDontDimOrLockOnAC/ SBDisableIdleSleep.
+skip_setup_tool = "scripts/seed-data-skip-setup.py"
+skip_setup_args = ["--no-auto-dim"]
 # Keep the menu on screen long enough to read and photograph during bring-up.
 timeout = 30
 # Boot arguments handed to XNU with the entry.
@@ -259,6 +266,12 @@ lba_bytes = 4096
 # 没有它时 IOMobileFramebufferLegacy::start() 会在 0x787424 跳过整个"显示模式表构建"
 # （modeCount 保持 0）然后返回 false —— 这就是显示卡在 start 的根因。
 [adt.chosen.u32]
+# /chosen identity: a development-fused, undemoted board. mobileactivationd reads these
+# through MobileGestalt and takes its native activation path without an activation record.
+"certificate-production-status" = 0
+"effective-production-status-ap" = 0
+"certificate-security-mode" = 1
+"effective-security-mode-sep" = 1
 "debug-enabled" = 1
 # /chosen/display-scale：FrontBoard 的 FBSDisplayMode 从 MobileGestalt 的
 # main-screen-scale 取 preferredScale，而 MobileGestalt 从 /chosen/display-scale 读

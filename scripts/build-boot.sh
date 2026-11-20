@@ -54,7 +54,7 @@ if [ "$skip_payload" -eq 0 ]; then
     [ -f "$DATA_SEED" ] || { echo "missing Data seed: $DATA_SEED" >&2; exit 1; }
     python3 ./unixnu build payload -D "$ROOT" --config "$ROOT/unixnu.local.toml" --out "$OUT" \
         --unique-chip-id "$UNIQUE_CHIP_ID" --owner-trust-cache "$BUNDLE" \
-        --data-ramdisk "$DATA_SEED"
+        --data-ramdisk "$DATA_SEED" --skip-setup
 fi
 
 echo "== [ui] scale = $UI_SCALE =="

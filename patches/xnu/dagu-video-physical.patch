@@ -1,17 +1,44 @@
-From: dagu port
-Subject: [PATCH] dagu: always map the frame buffer handed over by the firmware
-
-DarwinBoot passes the physical frame buffer base. With kernel_map already created
-by arm_vm_init, vc_initialize() took that physical address for a kernel virtual
-address and faulted on the first draw inside PE_create_console().
-
-Map the frame buffer unconditionally. kernel_map == VM_MAP_NULL already implied a
-mapping, so this only changes the case this board hits.
-
 diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 40efc69..5616f2d 100644
 --- a/osfmk/console/video_console.c
 +++ b/osfmk/console/video_console.c
-@@ -2840,7 +2840,14 @@
+@@ -1228,9 +1228,35 @@ gc_update_color(int color, boolean_t fore)
+ 	gc_ops.update_color(color, fore);
+ }
+ 
++/*
++ * dagu: once the display is published the compositor owns the panel, and the kernel
++ * console stops drawing into the same frame buffer; serial and msgbuf keep their
++ * output. dagu-video-console=0 keeps the console off the frame buffer from boot.
++ */
++int dagu_video_console_active = 1;
++static int dagu_video_console_checked;
++
++static bool
++dagu_video_console_enabled(void)
++{
++	if (!dagu_video_console_checked) {
++		unsigned enabled = 1;
++
++		dagu_video_console_checked = 1;
++		if (PE_parse_boot_argn("dagu-video-console", &enabled, sizeof(enabled)) &&
++		    enabled == 0) {
++			dagu_video_console_active = 0;
++		}
++	}
++	return dagu_video_console_active != 0;
++}
++
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
++	if (!dagu_video_console_enabled()) {
++		return;
++	}
+ 	if (boot_progress_active()) { boot_progress_putc(c); return; }
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+@@ -2842,7 +2868,14 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  		 *  If VM is up, we are given a virtual address, unless b0 is set to indicate physical.
  		 */
  		newVideoVirt = boot_vinfo->v_baseAddr;
