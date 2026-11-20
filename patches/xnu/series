@@ -50,6 +50,12 @@ dagu-panic-capture.patch
 # dagu-init-watch.patch: print the binary that becomes pid 1 and how pid 1 leaves, so a
 # boot that stops after load_init_program says whether the exec or the process failed.
 dagu-init-watch.patch
+# dagu-sig-trace.patch: record who sends SIGTRAP (target pid/comm, sender pid/comm, flavor)
+# in a fixed ring from psignal_internal, and print the entries of the process a fatal
+# signal kills from exit_with_reason. Records only: the signal path may run with
+# interrupts disabled, where console I/O panics. Answers whether SpringBoard's sig=5
+# comes from the kernel exception path, from a platform watch/kill, or from itself.
+dagu-sig-trace.patch
 # dagu-death-report.patch: print the fatal signal a process dies from (psignal) and a
 # launcher child's wait status plus kernel exit reason (exit1). The .ips that would
 # carry the same facts is data protected before the first unlock, which a boot that never
