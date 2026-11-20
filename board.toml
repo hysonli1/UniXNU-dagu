@@ -37,7 +37,7 @@ archives = [
   # follows rebuilds the same archive without that flag and binds the 15
   # IOBlockStorageDevice symbols to the addresses the kernel already has.
   "component:ShengUfs",
-  "build-sheng-ufs-dagu.py",
+  "build-dagu-ufs.py",
   # GPU P2c: the SM8250 platform kit, vendored under socs/sm8250 (revision a67a9bf, which
   # is newer than the 166235ec feeds.toml pins: it carries 52bab45, "the HFI 30 vote
   # alone"). Compiles A650Gmu.c / A650GmuPower.c / A650GmuRegions.c plus

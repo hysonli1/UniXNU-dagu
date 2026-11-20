@@ -1,6 +1,17 @@
-# ShengUfs — 本仓库自有的 UFS 驱动
+# DaguUfs — 本仓库自有的 UFS 驱动
 
 本目录是 `UniXNU/ShengUfs` 的**收纳副本**（vendored），不再是 git 子模块，也不再在构建时打补丁。
+
+## 命名分层
+
+- **DaguUfs** = 我们这份代码的名字：目录 `package/DaguUfs/`、构建脚本
+  `scripts/build-dagu-ufs.py`、本文档。
+- **ShengUfs** = 上游组件标识符，仍然出现在 `component:ShengUfs`、`drivers/ShengUfs`、
+  `build/sheng-ufs/libShengUfs.a` 里。
+- 原因：官方 `UniXNU/scripts/build-sheng-source-storage.py` 硬编码
+  `drivers/ShengUfs/NativeUfs.cpp`，`build-arm-driver.py` 也按 `identifier == 'ShengUfs'`
+  分支；零修改原则下这两处不能动，所以下游标识沿用上游名。
+- 结论：改名只发生在我们自己的那一层。
 
 ## 出处
 
