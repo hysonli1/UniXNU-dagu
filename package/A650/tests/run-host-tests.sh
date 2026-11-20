@@ -18,8 +18,8 @@ if [ -z "${AD:-}" ] || [ ! -f "$AD/AdrenoFirmware.h" ]; then
     exit 1
 fi
 
-# The GMU firmware this board ships, used by the regions test as its real image.
-FW=$(cd "$KIT/../../../UniXNU/.cache/firmware/gpu/device" 2>/dev/null && pwd || true)
+# The GMU firmware, committed beside the module, is the real image the regions test plans.
+FW=$KIT/firmware
 
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT

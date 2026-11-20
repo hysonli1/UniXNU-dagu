@@ -165,7 +165,9 @@ def main():
 
     # The firmware blob, generated here rather than checked in.
     import hashlib
-    firmware = unixnu_root(device) / ".cache/firmware/gpu/device" / FIRMWARE
+    # Committed on purpose as a user-authorised exception to AGENTS 2.7, so the module
+    # is self-contained. See package/A650/firmware/FIRMWARE.md.
+    firmware = device / "package/A650/firmware" / FIRMWARE
     if not firmware.is_file():
         raise SystemExit(f"firmware missing: {firmware}")
     blob = firmware.read_bytes()
