@@ -1,8 +1,8 @@
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 11a8212..85d5c06 100644
+index 11a8212..ec2b057 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1493,6 +1493,11 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+@@ -1493,6 +1493,12 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
  /*
   * NOTE: exit_with_reason drops a reference on the passed exit_reason
   */
@@ -10,11 +10,12 @@ index 11a8212..85d5c06 100644
 +extern void dagu_sig_dump(proc_t p);
 +extern void dagu_sig2_dump(proc_t p);
 +extern void dagu_exc_dump(uint64_t task, int pid, const char *comm);
++extern void dagu_brk_dump(int pid, const char *comm);
 +
  int
  exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, boolean_t perf_notify,
      int jetsam_flags, struct os_reason *exit_reason)
-@@ -1503,6 +1508,23 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1503,6 +1509,24 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
@@ -27,6 +28,7 @@ index 11a8212..85d5c06 100644
 +		dagu_sig_dump(p);
 +		dagu_sig2_dump(p);
 +		dagu_exc_dump((uint64_t)(uintptr_t)proc_task(p), proc_getpid(p), p->p_comm);
++		dagu_brk_dump(proc_getpid(p), p->p_comm);
 +		if (dagu_exit_reported < 10) {
 +			dagu_exit_reported++;
 +			printf("DAGU-EXIT: pid=%d comm=%s rv=0x%x sig=%d caller=%p\n",
@@ -245,11 +247,60 @@ index c22d239..ef2ab32 100644
  			ut->uu_siglist |= sigmask(uap->data);
  		}
  		proc_lock(t);
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index 1780c2a..1adb7fd 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -44,6 +44,9 @@
+ #include <sys/vmparam.h>        /* MAXSSIZ */
+ 
+ #include <sys/ux_exception.h>
++#include <mach/arm/_structs.h>
++#include <mach/arm/thread_status.h>
++#include <vm/vm_shared_region.h>
+ 
+ /*
+  * Translate Mach exceptions to UNIX signals.
+@@ -110,6 +113,9 @@ ux_exception(int                        exception,
+ /*
+  * Sends the corresponding UNIX signal to a thread that has triggered a Mach exception.
+  */
++extern struct arm_saved_state *get_user_regs(thread_t);
++extern void dagu_brk_note(int pid, const char *comm, uint64_t exception, uint64_t code,
++    uint64_t subcode, uint64_t pc, uint64_t lr, uint64_t sr_start);
+ kern_return_t
+ handle_ux_exception(thread_t                    thread,
+     int                         exception,
+@@ -177,6 +183,24 @@ handle_ux_exception(thread_t                    thread,
+ 		ut->uu_exception = exception;
+ 		//ut->uu_code = code; // filled in by threadsignal
+ 		ut->uu_subcode = subcode;
++		{
++			struct arm_saved_state *dagu_state = get_user_regs(thread);
++			struct task *dagu_task = proc_task(p);
++			struct vm_shared_region *dagu_sr = dagu_task ? vm_shared_region_get(dagu_task) : NULL;
++			uint64_t dagu_srbase = 0;
++			if (dagu_sr) {
++				mach_vm_offset_t dagu_start = 0;
++				if (vm_shared_region_start_address(dagu_sr, &dagu_start, dagu_task) == KERN_SUCCESS) {
++					dagu_srbase = (uint64_t)dagu_start;
++				}
++				vm_shared_region_deallocate(dagu_sr);
++			}
++			dagu_brk_note(proc_getpid(p), p->p_comm, (uint64_t)exception, (uint64_t)code,
++			    (uint64_t)subcode,
++			    dagu_state ? (uint64_t)get_saved_state_pc(dagu_state) : 0,
++			    dagu_state ? (uint64_t)get_saved_state_lr(dagu_state) : 0,
++			    dagu_srbase);
++		}
+ 		threadsignal(thread, ux_signal, code, TRUE);
+ 	}
+ 
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index 5c88e69..d0af5b0 100644
+index 5c88e69..71b9352 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -827,6 +827,56 @@ exception_triage(
+@@ -827,6 +827,117 @@ exception_triage(
  	return exception_triage_thread(exception, code, codeCnt, thread);
  }
  
@@ -303,10 +354,71 @@ index 5c88e69..d0af5b0 100644
 +	}
 +}
 +
++
++/*
++ * dagu-brk-trace: the pc of the user BRK that becomes SIGTRAP.
++ * handle_ux_exception() has the thread and its saved state, so the faulting pc/lr are
++ * recorded there and printed by exit_with_reason(). Records only.
++ */
++#define DAGU_BRK_RING 16
++struct dagu_brk_record {
++	uint32_t seq;
++	int32_t  pid;
++	uint64_t exception;
++	uint64_t code;
++	uint64_t subcode;
++	uint64_t pc;
++	uint64_t lr;
++	uint64_t sr_start;
++	char     comm[17];
++};
++
++static struct dagu_brk_record dagu_brk_ring[DAGU_BRK_RING];
++static uint32_t dagu_brk_seq;
++
++void
++dagu_brk_note(int pid, const char *comm, uint64_t exception, uint64_t code, uint64_t subcode,
++    uint64_t pc, uint64_t lr, uint64_t sr_start)
++{
++	struct dagu_brk_record *record = &dagu_brk_ring[dagu_brk_seq % DAGU_BRK_RING];
++
++	record->pid = pid;
++	record->exception = exception;
++	record->code = code;
++	record->subcode = subcode;
++	record->pc = pc;
++	record->lr = lr;
++	record->sr_start = sr_start;
++	memset(record->comm, 0, sizeof(record->comm));
++	if (comm) {
++		strlcpy(record->comm, comm, sizeof(record->comm));
++	}
++	record->seq = ++dagu_brk_seq;
++}
++
++void
++dagu_brk_dump(int pid, const char *comm)
++{
++	uint32_t total = dagu_brk_seq;
++	uint32_t first = total > DAGU_BRK_RING ? total - DAGU_BRK_RING : 0;
++	unsigned shown = 0;
++
++	for (uint32_t index = first; index < total && shown < 4; index++) {
++		struct dagu_brk_record *record = &dagu_brk_ring[index % DAGU_BRK_RING];
++		if (record->seq != index + 1 || record->pid != pid) {
++			continue;
++		}
++		printf("DAGU-BRK: pid=%d comm=%s exc=0x%llx code0=0x%llx pc=0x%llx lr=0x%llx srbase=0x%llx seq=%u\n",
++		    record->pid, comm ? comm : record->comm, record->exception, record->code,
++		    record->pc, record->lr, record->sr_start, record->seq);
++		shown++;
++	}
++}
++
  kern_return_t
  bsd_exception(
  	exception_type_t        exception,
-@@ -838,6 +888,9 @@ bsd_exception(
+@@ -838,6 +949,9 @@ bsd_exception(
  	thread_t                self = current_thread();
  	kern_return_t           kr;
  

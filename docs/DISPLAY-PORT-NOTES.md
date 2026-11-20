@@ -1092,3 +1092,447 @@ kernel_args 含 offline-legacy-gop/transfer/cpu-present/retire
 kernel/kernel.macho  8a87ab51add2bc2134a0aa5b15515aaa5517bc6f489ce5dcfefb1f099de20b2f
 boot/boot.img        719c1af19ddc8c39b40c096f74a7b76caf0dc21522d6c35acebd9868b10ddd56
 ```
+
+---
+
+## 20. `DAGU-EXIT`：谁终结了进程（同一补丁内扩展）
+
+`dagu-sig-trace.patch` 的 `kern_exit.c` 段扩展（仍是同一个补丁，未新开）：
+
+```c
+if (WIFSIGNALED(rv)) {
+    static unsigned dagu_exit_reported;
+    dagu_sig_dump(p);
+    if (dagu_exit_reported < 10) {
+        dagu_exit_reported++;
+        printf("DAGU-EXIT: pid=%d comm=%s rv=0x%x sig=%d caller=%p\n",
+            proc_getpid(p), p->p_comm, rv, WTERMSIG(rv), __builtin_return_address(0));
+    }
+}
+```
+
+注释里写明：SpringBoard 的 SIGTRAP 从不进 `psignal_internal`，所以终止状态是调用者直接设的；
+RELEASE 下此处 x30 仍活着，`__builtin_return_address(0)` 就是返回地址。
+
+### 20.1 预先算好的符号化表（本轮 kernel.macho）
+
+`_exit_with_reason = 0xfffffff00bd0a6a0`，整个内核只有 **3 个 BL 调用点**：
+
+| 调用点 | 返回地址 | 所在函数 |
+|---|---|---|
+| `0xfffffff00bd25804` | `0xfffffff00bd25808` | **`_postsig_locked` + 0x364** ← 致命信号的正规路径 |
+| `0xfffffff00bd35294` | `0xfffffff00bd35298` | `_jetsam_on_ledger_cpulimit_exceeded` + 0xb4 |
+| `0xfffffff00bd363a4` | `0xfffffff00bd363a8` | `_memorystatus_do_kill` + 0x22c |
+
+`exit1_internal` 是 `return exit_with_reason(...)`，实际编译成 **尾转移（b）**，因此它不会出现在上表里：
+若真机打出的 `caller` 不是这三个之一，就是"经 `exit1_internal` 尾调用退出"，
+`caller` 会是 `exit1_internal` 的调用者（exit(2) 或 `thread_terminate` 路径）。
+
+### 20.2 判读
+
+- `caller=0xfffffff00bd25808` ⇒ SIGTRAP 是经由 `postsig_locked`（信号投递后的退出）走的，
+  说明发信号的一侧没走 `psignal_internal` 的记录分支（例如 `sigsendsig` 直接构造 sigacts 路径，
+  或我们记录的位置在它之后），下一步查 `postsig_locked` 的 sigacts 来源。
+- `caller` 属于 jetsam/memorystatus 两个 ⇒ 被内存压力杀掉（但那样 sig 通常不是 5）。
+- 其它值 ⇒ 尾调用自退，用同一个 `nm` 查即可定位。
+
+### 20.3 构建结果（含 DAGU-EXIT）
+
+```
+KERNEL_RC=0  BOOT_RC=0  （Undefined symbols / duplicate symbol 均为 0）
+kernel/kernel.macho  10a745018f099634edc4d1b25636f216b47718a775a1615b436cb494c5512387
+boot/boot.img        c5e04d7cccc0cfbf9fa5102f5dc8a5c0a57a2489fb4f314dc99ff4feff2f1ae1
+```
+
+### 20.4 异常层记录（同一补丁内再扩展）+ EXC 判读表
+
+补丁新增第三段 `osfmk/kern/exception.c`：`bsd_exception()` 入口把
+`{task, exception, code[0], code[1], codeCnt}` 写进 `dagu_exc_ring[16]`（序号最后写、无 printf、无分配），
+`exit_with_reason()` 侧调用 `dagu_exc_dump(proc_task(p), pid, p_comm)` 打印该 task 的条目：
+
+```
+DAGU-EXC: target=SpringBoard(27) exc=0x6 code=0x…,0x… cnt=2
+```
+
+`EXC_*` 常量取自 `osfmk/mach/exception_types.h`（xnu-b7545ced）：
+
+| 值 | 名称 | 含义 / 与本问题的关系 |
+|---|---|---|
+| 1 | `EXC_BAD_ACCESS` | 访存错误；通常转 SIGBUS/SIGSEGV，**不会**是 sig=5 |
+| 2 | `EXC_BAD_INSTRUCTION` | 非法指令；常转 SIGILL |
+| 5 | `EXC_SOFTWARE` | 软件抛出（含 `__builtin_trap` 一类）→ 可转 SIGTRAP |
+| **6** | **`EXC_BREAKPOINT`** | 断点/跟踪类 → **转 SIGTRAP(5)**，与观察一致；若真机 exc=6，说明是 Mach 异常层的断点，而 `sleh_synchronous` 环没记到 ⇒ 不是用户态 BRK 指令直接触发的那条路 |
+| 10 | `EXC_CRASH` | 已转换的崩溃载荷（crash report 用） |
+| 11 | `EXC_RESOURCE` | 资源限额（CPU/内存/wakeups）→ 平台策略杀，与 jetsam 同类 |
+| **12** | **`EXC_GUARD`** | guarded 资源违规（注意：**12 不是 13**，13 是 `EXC_CORPSE_NOTIFY`）；`exception.c:873` 对非 developer mode 的 fatal EXC_GUARD 有专门处理 |
+| 13 | `EXC_CORPSE_NOTIFY` | 已退出到 corpse 状态的通知，非致命源 |
+
+判读：`exc=0x6` ⇒ 断点类异常经 Mach 层投递（查谁 raise：`ptrace`/调试器/内核注入）；
+`exc=0xb` ⇒ 资源限额（与 jetsam 同类，查平台策略）；`exc=0xc` ⇒ guard 违规（框架断言）；
+`exc=0xa` ⇒ 已是崩溃载荷。
+
+### 20.5 构建结果（含 DAGU-EXC）
+
+```
+KERNEL_RC=0  BOOT_RC=0  （failed hunk / Undefined symbols / duplicate symbol 均为 0）
+kernel/kernel.macho  822ea15a9de3c2745b15d10307192e32b69eed78f9b8ef4d60b9b3b1744286a0
+boot/boot.img        48b3cc3c53c5eed17d2c0a18cb6af1c014494feadc6ec1c946c0d65a0725acf5
+```
+
+---
+
+## 21. SIGTRAP 的真身：`ux_handler` × `EXC_BREAKPOINT`（本轮，纯分析）
+
+### 21.1 符号化（镜像 `63cf5689…`）
+
+```
+$ python3 /tmp/symbolize_caller.py
+0xfffffff00bdb24c0 -> _handle_ux_exception + 0x10c
+_threadsignal: 0xfffffff00bd23d78
+_postsig_locked: 0xfffffff00bd256a8
+_kill: 0xfffffff00bd230ec
+_ptrace: 0xfffffff00bd48ebc
+```
+
+`0xfffffff00bdb24c0` 正是 `bsd/uxkern/ux_exception.c:180` 那条调用的返回地址。
+
+### 21.2 完整链路
+
+```
+Mach 异常（无 task/thread exception port 接管）
+  -> exception_triage 交给默认 ux_handler 端口
+  -> osfmk/kern/ux_handler.c:150  catch_mach_exception_raise()
+  -> bsd/uxkern/ux_exception.c:114 handle_ux_exception()
+     :128  ux_signal = ux_exception(exception, code, subcode)
+     :103-104  case EXC_BREAKPOINT: return SIGTRAP;      <-- 就是这里
+     :176  if (ux_signal != 0)
+     :180  threadsignal(thread, ux_signal, code, TRUE)   <-- tag=1 的来源
+  -> 待决信号 -> postsig_locked(tag=3) -> exit_with_reason
+```
+
+这也解释了前两轮的空白：
+
+- `DAGU-SIG`=0：`threadsignal()` 不走 `psignal_internal()`；
+- `DAGU-EXC`=0：`exception_triage` 走的是 **ux_handler 的 MIG 服务**（`catch_mach_exception_raise`），
+  不是 `bsd_exception()`；
+- `DAGU-EXIT` 的 caller 恒为 `postsig_locked`：它只是取走这条已被 `threadsignal` 置位的致命信号。
+
+### 21.3 触发条件
+
+`handle_ux_exception()` 在 `proc_findthread(thread)` 非空（该线程属于某个 BSD 进程）且
+`ux_exception()` 返回非 0 时，用 `threadsignal()` 投递；对我们而言是
+**`exception == EXC_BREAKPOINT` 且没有别的异常端口先接走它**。
+发送者是内核的 ux_handler 线程（`current_proc()` 为 NULL），所以第 2 步要求的
+`sender=<pid>` 只会打出 `(kernel)`——本轮**没有**再改补丁出镜像。
+
+### 21.4 下一步（若要继续）
+
+`EXC_BREAKPOINT` 在 arm64 上要么来自硬件 `BRK`（会先过 `sleh_synchronous`，而那是空的），
+要么由内核/其它进程**合成**投递（调试器 `ptrace`、`thread_tell_debug`、看门狗类策略）。
+下一轮应把 `mach_exception_raise`/`exception_triage` 里 `EXC_BREAKPOINT` 的投递方一并记录，
+或在 ux_handler 侧记录 `code[0]`（`EXC_ARM_BREAKPOINT` vs `EXC_ARM_DA_DEBUG`）以区分"谁要求断点"。
+
+---
+
+## 22. DAGU-BRK：用户态 BRK 的 pc/lr（本轮）
+
+### 22.1 取 pc 的位置与方式（源码确认）
+
+- `osfmk/kern/ux_handler.c:150 catch_mach_exception_raise()` 只把 `code[0]`/`code[1]` 传给
+  `handle_ux_exception()`，**自己不读线程状态**（`:128-151`）；
+- `bsd/uxkern/ux_exception.c:114 handle_ux_exception(thread_t thread, int exception, code, subcode)`
+  手里有目标 `thread_t`，在 `:180 threadsignal(...)` 之前插入记录即可；
+- 读保存态**不走 `thread_get_state`**（避免拿锁/在异常路径重入），而是
+  `struct arm_saved_state *ss = get_user_regs(thread);` 再用
+  `get_saved_state_pc(ss)` / `get_saved_state_lr(ss)`（`osfmk/mach/arm/thread_status.h:549/651`），
+  与 `osfmk/arm64/sleh.c:518` 用法一致。两个头（`<mach/arm/_structs.h>`、`<mach/arm/thread_status.h>`）
+  必须放在文件自己的 include 之后，否则 `uint32_t` 未定义。
+
+### 22.2 记录与输出
+
+`osfmk/kern/exception.c` 新增 `dagu_brk_ring[16]`（pid/comm/exception/code/subcode/pc/lr/seq，序号最后写），
+`exit_with_reason()` 按 pid 打印最多 4 行：
+
+```
+DAGU-BRK: pid=27 comm=SpringBoard exc=0x6 code0=0x… pc=0x… lr=0x… seq=…
+```
+
+`seq` 是该环的**总计数**，可用于判断 BRK 是否被重复投递。
+
+### 22.3 关于 `DAGU-TRAP2`（本轮未做）
+
+trap 环由 `patches/xnu/experimental/dagu-trap-commit.patch` 定义，并且那条链在 series 里**排在本补丁之后**；
+本补丁既不能引用后定义的 static 符号，也不该去改它。要加"总计数器 + 无条件打印最新一条"，
+应直接改 `experimental/dagu-trap-commit.patch`（一行计数 + 一行 exit 打印），下一轮可做。
+本轮用 `DAGU-BRK.seq` 作为对照计数。
+
+### 22.4 构建结果（DAGU-BRK）
+
+```
+KERNEL_RC=0  BOOT_RC=0  （error: 计数 0）
+kernel/kernel.macho  0477ea98bbb30571312f68bb447b37a93dba19942542db56d7b01d4403ffd96c
+boot/boot.img        60f318be425bcd76bf71d1848d924a213ee409f5693253e5995ae591df7b094f
+```
+
+---
+
+## 23. 用户态 pc `0x1a2f4c744` 的离线符号化（本轮，未完成）
+
+### 23.1 已确认
+
+- 共享缓存位置：`044-76034-038.dmg`（SystemCryptex 卷）
+  `/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64` + 52 个 `.NN` 子缓存
+  （`hdiutil attach -readonly -nobrowse` 后可直接读）。
+- 解析 61 个子缓存的 mapping 表（`dyld_cache_header` 偏移 `0x10` 起，每项 32 字节）：
+  **缓存 VA 覆盖 `0x180000000`..`0x24c5ec000`**，`0x1a2f4c744` 落在这个区间内 ⇒
+  该 pc 确实在共享缓存里，不是文件镜像。
+- `dyld_info -shared_region` 不接受缓存文件（`file does not start with MH_MAGIC_64`），
+  主缓存头的 `imagesCount` 在本版布局里读出来是 0（split-cache 的镜像表不在 `0x18`），
+  所以"按镜像表查库名"这条路本机没走通。
+
+### 23.2 未完成的一步：slide
+
+slide=0 时读 `0x1a2f4c744` 得到的是数据字（`0x102b4, 0x20102bc, …`），不是代码 ⇒ **运行时 slide ≠ 0**。
+用"该地址处必须是一条 `BRK`"作约束扫描 `0..0x60000000`（步长 `0x4000`），得到 **46 个候选 slide**，
+每个候选处都是 `0xd4200020` = **`brk #1`**（个别是 `brk #0` / `brk #0xc471`）。
+
+结论（不含库名）：
+
+- 崩溃指令是 **`brk #1`**，即 arm64 上 `__builtin_trap()` / `os_crash()` / `__assert_rtn()` 的落点，
+  属"主动断言"，与 `EXC_BREAKPOINT/code=1` 一致；`pc == lr` 说明就是该指令自身触发。
+- 46 个候选无法靠字节唯一确定 slide，需要**一个已知的缓存内运行期地址**做锚点。
+
+### 23.3 拿到 slide 的两个办法（下一步）
+
+1. 内核侧一行打印：`shared_region` / dyld 缓存基址（我们 `log=1` 的持久日志能拿到），
+   或让用户态 `dyld` 打 `_dyld_get_shared_cache_range()`。
+2. 任意一份 `.ips`/crash 报告里都会写 `"sharedCache": {"base":…}` 与库名——最省事。
+
+有了 slide：`cache_va = pc - slide` → 子缓存文件偏移 → 向前找 `MH_MAGIC_64` 得镜像 `LC_ID_DYLIB`，
+即可给出"库名 + 偏移"并按同样的方式反汇编前后指令。
+
+### 23.4 用 H9 数据点标定：数据点不可用（已验伪）
+
+在主缓存 `dyld_shared_cache_arm64` 的**镜像表**里按路径串定位到 H9 条目
+（`pathFileOffset=0x3b72d`，结构体 `{uint64 address, modtime, inode, uint32 pathOff, pad}`）：
+
+```
+H9.videoencoder image_info.address = 0x1b63f1000
+```
+
+而按老记录反推的运行期基址 = `0x1b642f2ec − 0x3e2ec` = **`0x1b63f1000`** ⇒ `slide = 0`。
+
+**自校验通过但结论矛盾**：
+
+- 读 `0x1b63f1000` 得到 `cf fa ed fe 0c 00 00 01 …`（MH_MAGIC_64）⇒ VA→文件偏移的映射方法正确、
+  且 H9 确实在共享缓存里；
+- 但读 `slide=0` 时的目标地址 `0x1a2f4c744` 得到的是数据（`4c 04 01 00 6c 04 01 04 48 06 01 00 …`），
+  而且在 **±0x2000 内没有任何 BRK**。
+
+⇒ 这条老数据点**不能用于标定本机**：要么那次崩溃发生在另一台/另一次引导（缓存带 ASLR slide），
+要么当时是把地址按"文件镜像"而不是"缓存 VA"反算的。`slide=0` 与真机 BRK 事实不相容。
+
+### 23.5 现状与下一步
+
+- 已确证：崩溃指令是 `brk #1`（**7 次同址**、`pc==lr`）；
+- 未确证：库名。滑动量需要**一个运行期锚点**：
+  1. 任一份 `.ips` 的 `sharedCache.base`（最省事）；
+  2. 或内核/`dyld` 打一行 `_dyld_get_shared_cache_range()`；
+- 有锚点后：`cache_va = pc − slide` → 子缓存文件偏移 → 向前找 `MH_MAGIC_64` 读 `LC_ID_DYLIB`
+  （本轮已验证这套映射在 H9 上正确：`0x1b63f1000` 处正是 Mach-O 头）。
+
+---
+
+## 24. shared region 的 base/slide：源码位置与本轮结果
+
+### 24.1 源码事实（`out/feeds/xnu-b7545ced`）
+
+| 内容 | 位置 |
+|---|---|
+| `struct vm_shared_region` 定义，含 **`uint32_t sr_slide`**、**`mach_vm_offset_t sr_base_address`**、`sr_size`、`sr_first_mapping` | `osfmk/vm/vm_shared_region.h:238-248` |
+| `vm_shared_region_t vm_shared_region_get(struct task *)`（取引用，需 `vm_shared_region_deallocate`） | `osfmk/vm/vm_shared_region.h:321` |
+| `kern_return_t vm_shared_region_start_address(sr, mach_vm_offset_t *, task_t)`（返回滑动后的起始地址） | `osfmk/vm/vm_shared_region.h:345` |
+| `shared_region_map_and_slide_setup()`（建立时算 slide） | `bsd/vm/vm_unix.c:2235` / 调用点 `:2740` |
+
+### 24.2 本轮未完成的原因
+
+把 `vm_shared_region_get(proc_task(p))` 放进 `bsd/uxkern/ux_exception.c` 编译失败：
+**`struct vm_shared_region` 在 bsd 视角是不完整类型**（字段定义在 `vm_shared_region.h` 的
+`MACH_KERNEL_PRIVATE` 区段里），因此 `sr_base_address`/`sr_slide` 读不到
+（`ux_exception.c:190-191: incomplete definition of type 'struct vm_shared_region'`）。
+换成只看 `vm_shared_region_start_address()` 的写法仍需该结构的不完整指针即可，但同一段代码里
+`dagu_brk_note` 的旧调用签名未同步，最后一版镜像没有产出。
+
+**本轮没有新镜像**：磁盘上的 `kernel.macho` 仍是上一轮的 `0477ea98…`（DAGU-BRK 无 sr 字段），
+boot.img 是各次失败尝试的产物，两者不配套，不要拿去刷。
+
+### 24.3 下一步（一条明确动作）
+
+把 shared region 的读取放到 **osfmk 侧**：在 `osfmk/vm/vm_shared_region.c` 里加一个导出函数
+
+```c
+void dagu_sr_range(struct task *task, uint64_t *base, uint64_t *slide);
+```
+
+（内部用 `vm_shared_region_get` + 读 `sr_base_address`/`sr_slide`，读完 deallocate），
+再由 `bsd/uxkern/ux_exception.c` 只调用这个函数——bsd 侧不需要看到结构体定义。
+随后 `DAGU-BRK` 打出 `srbase=0x… slide=0x…`，即可 `cache_va = pc − slide` 定位库名。
+
+### 25.6 srbase 已进内核（本轮构建成功）
+
+原型可见性确认：`osfmk/vm/vm_shared_region.h` 里 `#ifdef MACH_KERNEL_PRIVATE` 区段是 `:92-294`，
+而 `vm_shared_region_get`（`:321`）、`vm_shared_region_deallocate`（`:325`）、
+`vm_shared_region_start_address`（`:341`）都在**区段之外** ⇒ bsd 可直接调用，无需碰结构体字段。
+
+因此 `handle_ux_exception()` 里改为：
+
+```c
+struct task *dagu_task = proc_task(p);
+struct vm_shared_region *dagu_sr = dagu_task ? vm_shared_region_get(dagu_task) : NULL;
+uint64_t dagu_srbase = 0;
+if (dagu_sr) {
+    mach_vm_offset_t dagu_start = 0;
+    if (vm_shared_region_start_address(dagu_sr, &dagu_start, dagu_task) == KERN_SUCCESS)
+        dagu_srbase = (uint64_t)dagu_start;
+    vm_shared_region_deallocate(dagu_sr);
+}
+```
+
+`DAGU-BRK` 现在打 `… pc=0x… lr=0x… srbase=0x… seq=…`；
+拿到 `srbase` 后 `slide = srbase − 0x180000000`。
+
+**只删了 `tree/.cache/xnu-work`，没有动 `tree/build/verified-root-host/keys/`。**
+
+### 25.7 离线交集：不收敛
+
+`SpringBoard`（OS 卷 `System/Library/CoreServices/SpringBoard.app/SpringBoard`）只有 **4** 条
+`LC_LOAD_DYLIB`，`mediaserverd`（`/usr/sbin/mediaserverd`）**14** 条；交集 3 条：
+`Foundation`、`/usr/lib/libSystem.B.dylib`、`/usr/lib/libobjc.A.dylib`。
+24 个候选库**没有一个**出现在交集里（缓存化后二进制的直接依赖被大幅裁剪），
+所以这条路无法把 24 缩到 1，必须靠 `srbase`。
+
+### 25.8 构建结果（含 srbase，可刷）
+
+```
+KERNEL_RC=0  BOOT_RC=0  （error 计数 0）
+kernel/kernel.macho  19c6affa08b9f2340531746246ebea8d03997e82fec28d867013721f5e272c78
+boot/boot.img        9a0fcd89054e9ad5b16643a7ac1be367b2f3c76b397499ad1b9d4388a1a25307
+```
+
+### 25.9 srbase 格式串修正（可刷）
+
+上一轮只把 `sr_start` 放进了结构体与实参，**没改格式串**，于是实参多一个、`seq` 读错位
+（真机 `seq=2182742016`，未打印 `srbase=`）。本轮修正：
+
+```
+DAGU-BRK: pid=%d comm=%s exc=0x%llx code0=0x%llx pc=0x%llx lr=0x%llx srbase=0x%llx seq=%u
+```
+
+8 个占位符对应 8 个实参（pid, comm, exception, code, pc, lr, sr_start, seq）。
+内核内已验证：`strings kernel.macho | grep DAGU-BRK` 输出带 `srbase=0x%llx` 的那一行。
+
+```
+KERNEL_RC=0  BOOT_RC=0  error 0
+kernel/kernel.macho  fabda219d64e94ae2119833445d3214903b5a6223971b8680e7b721a8d77e635
+boot/boot.img        f9b26398118be987c38d646b9d76a9d4e3bdba1c5e756eace6e31ef20d5588e8
+```
+
+另记：两次崩溃 pc 不同（`0x1a2f4c744` → `0x1a1570744`）⇒ **共享缓存 slide 每次引导都变（ASLR）**，
+任何地址都不能跨引导复用，必须用当期 `srbase` 现算 `slide = srbase − 0x180000000`。
+
+### 26. 崩溃点定位完成：FrontBoardServices + 0xf744
+
+当期数据（同一次引导）：`pc = 0x1afe74744`、`srbase = 0x190aa4000`
+
+```
+slide    = 0x190aa4000 − 0x180000000 = 0x10aa4000
+cache_va = 0x1afe74744 − 0x10aa4000  = 0x19f3d0744
+```
+（注意：`0x19f3cf744` 少算了 0x1000；正确值是 `0x19f3d0744`，且该处确实是 BRK，反证 `srbase` 就是缓存基址。）
+
+| 项 | 值 |
+|---|---|
+| 子缓存 | `dyld_shared_cache_arm64.09`，文件偏移 `0x62a0744` |
+| 指令 | `0xd4200000` = **`brk #0`**，紧邻 `0x19f3d0748` 是 `brk #1` |
+| 镜像 | **`/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices` + `0xf744`** |
+
+附近指令（`0x19f3d0704..0x19f3d0760`）：
+
+```
+0x19f3d0710: adrp x0, ...          ; 取一个全局指针
+0x19f3d0714: ldr  x0, [x0, #768]
+0x19f3d0718: mov  w1, #16
+0x19f3d071c: bl   #9469272         ; 调用（比较/查找）
+0x19f3d0720: cbz  w0, #20          ; 结果为空则跳过
+0x19f3d0724: mov  x0, x20
+0x19f3d0728: mov  x1, x19
+0x19f3d072c: mov  x2, x21
+0x19f3d0730: bl   #444748
+0x19f3d0734: mov  x0, x21
+0x19f3d0738: bl   -> 0x19fcd82e8   (桩区，未落到镜像)
+0x19f3d073c: bl   -> FrontBoardServices + 0xad740
+0x19f3d0740: bl   -> 0x19fcd7f04   (桩区)
+0x19f3d0744: brk  #0
+0x19f3d0748: brk  #1
+0x19f3d074c: cmp  x0, #3
+0x19f3d0750: cset w0, lo
+0x19f3d0754: ret
+```
+
+判读：`brk` 紧跟一串 `bl`（其中一条落在 FrontBoardServices 自身 `+0xad740`），是
+"调用→失败→编译器 emit 的 trap" 的尾部；该窗口内**没有** `adr`/`adrp` 指向 C 字符串，
+所以**拿不到断言原文**（`__assert_rtn` 那种会先把字符串地址装进 x0，这里没有）。
+`brk #0` 与 `brk #1` 相邻，符合 `__builtin_trap()` / `os_crash()` 一类的落点特征。
+
+结论：**SpringBoard 与 mediaserverd 的 `sig=5` 来自 FrontBoardServices 内部一处 trap（+0xf744）**，
+不是内核注入、不是 jetsam、不是硬件断点。
+
+### 26.1 `FrontBoardServices +0xf744` 周围调用解析（离线）
+
+| 指令 | 目标 | 归属 |
+|---|---|---|
+| `0x19f3d071c bl` | `0x19fcd8474` | **stub island**（`adrp x16,page ; add x16,x16,#imm ; br x16`），不是 GOT 装载 |
+| `0x19f3d0730 bl` | `0x19f43d07c` | `FrontBoardServices + 0x7c07c`（库内函数） |
+| `0x19f3d0738 bl` | `0x19fcd82e8` | **stub island**；同款 `adrp/add/br`，其 adrp/add 目标 ≈ `0x1800edc88`（缓存首子缓存区） |
+| `0x19f3d073c bl` | `0x19f46e740` | `FrontBoardServices + 0xad740`，而这里本身是 **objc_msgSend thunk**：`adrp x1; ldr x1,[sel]; adrp x16; ldr x16; br x16` |
+| `0x19f3d0740 bl` | `0x19fcd7f04` | **stub island**（`adrp x16; add x16,x16,#0x888; br x16`） |
+
+函数边界：崩溃点所在函数的**真实入口是 `0x19f3cf710`**（`stp d15,d14,[sp,#-160]!` … `sub sp,sp,#448`）。
+它前面 `0x19f3cf6d0` 是紧邻的小 thunk：
+
+```
+ldr  x8,[global+3512] ; cmn x8,#1      ; x8 == -1 ?
+b.ne +20                               ; 已初始化 -> 跳过
+ldr  x0,[global+3504]                  ; x0 = 参数
+b    <stub>                            ; 尾调用（初始化例程）
+```
+
+即典型的 **"缓存全局对象，未初始化则先初始化"**（dispatch_once / os_once 风格）。
+把这两处放在一起看：`+0xf744` 的 trap 是**在一次 objc_msgSend 与两个桩调用之后**发生的，
+符合"取某个 FrontBoardServices 服务对象 → 拿不到 → 编译器 trap"的形态；
+但窗口内没有字符串地址装载，**无法给出断言原文**。
+
+判读（保守）：这是 FrontBoardServices 内部的服务/对象懒初始化路径，在缺少对应
+XPC/bootstrap 服务的移植环境下失败并触发 `__builtin_trap()` 一类的落点；
+不是内核注入，也不是资源限制。
+
+### 26.2 selector / 符号解析：本轮未成功（如实记录）
+
+尝试与结果：
+
+1. **函数体内可达字符串扫描**（`0x19f3cf710..0x19f3d0744`）：逐条跟踪 `adrp`→`add`→`ldr xN,[slot]`，
+   把槽内容当作指针读字符串——**0 命中**。
+   原因：这些槽（`__objc_selrefs`、`__got`）里存的是 **chained fixup 编码值**，不是明文指针；
+   直接 `ldr` 得到的是带 next/target 位域的整数，解出来才是地址。
+2. **两个桩**（`0x19fcd82e8`、`0x19fcd7f04`）位于 **stub island**，自身是 `adrp x16; add x16,x16,#imm; br x16`；
+   其 `adrp+add` 目标（如 `0x1800edc88`）落回缓存首块区，但**该处同样是 fixup 重定向的跳板**，
+   未解码前无法给出符号名。
+3. `FBS +0xad740` 确认是 **objc_msgSend thunk**（`adrp x1; ldr x1,[sel]; adrp x16; ldr x16; br x16`），
+   其 `sel` 槽同样是 chained fixup。
+
+结论：**本轮没有拿到任何明文 selector / 符号名**，不编造。要拿到需要：
+
+- 解析主缓存头 `LC_DYLD_CHAINED_FIXUPS`（`dyld_chained_fixups_header` → `imports` + `symbols` 池 +
+  `starts_in_image`/`seg_info`），把 `DYLD_CHAINED_PTR_ARM64E` 的 `bind` 项解成符号名；
+  这条对我们 `.09` 子缓存同样适用（fixups 在主缓存里，按子缓存索引）。
+- 或者直接用崩溃现场的 `.ips`（有 backtrace 与符号化帧），成本更低。
