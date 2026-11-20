@@ -30,13 +30,13 @@ archives = [
   # for the owner root trust path. Same source as the plain transport with authenticated
   # macros (alioth: build-arm-driver.py NativeVirtioBlock --verified-root --verified-root-bundle).
   "build-arm-driver.py NativeVirtioBlock --verified-root --verified-root-bundle",
-  "component:ShengUfs",
   # RamBlock: serves the packed scratch Data seed wired by XNU_OWNER_DATA_MOUNT.
   "component:RamBlock",
   # The catalog build forces -DNATIVE_VERIFIED_BLOCK=1, which makes the driver
   # refuse to publish without a signed root; dagu has none. The script that
   # follows rebuilds the same archive without that flag and binds the 15
   # IOBlockStorageDevice symbols to the addresses the kernel already has.
+  "component:ShengUfs",
   "build-sheng-ufs-dagu.py",
   # GPU P2c: the SM8250 platform kit, vendored under socs/sm8250 (revision a67a9bf, which
   # is newer than the 166235ec feeds.toml pins: it carries 52bab45, "the HFI 30 vote

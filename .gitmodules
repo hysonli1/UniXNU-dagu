@@ -1,3 +1,0 @@
-[submodule "drivers/ShengUfs"]
-	path = drivers/ShengUfs
-	url = https://github.com/UniXNU/ShengUfs.git

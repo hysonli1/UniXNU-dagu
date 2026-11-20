@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Build ShengUfs for dagu: the driver plus bindings to the kernel storage class.
+"""Build ShengUfs for dagu: the vendored driver plus bindings to the kernel storage class.
+
+The driver is vendored: the sources are UniXNU-dagu/package/ShengUfs, taken from
+UniXNU/ShengUfs at dc3a1d6 with the board changes applied, and recorded in
+package/ShengUfs/SHENGUFS.md. It is not a submodule any more, so no refetch can drop a
+board change, and no patch is applied at build time.
 
 Two departures from the catalog recipe, both forced by this board:
 
@@ -52,36 +57,14 @@ def main():
     if feed is None or not (feed / "IOBlockStorageDevice.cpp").is_file():
         raise SystemExit("IOStorageFamily feed missing; searched upwards from " + str(tree))
 
-    #
-    # The board changes live in patches/shengufs-dagu.patch of the device repository,
-    # because drivers/ShengUfs is fetched: a refetch would otherwise drop the SM8250
-    # clock offsets, the SMMU stream, the stale stream-match release and the wider
-    # context-bank search. Applying the patch here makes a clean fetch build correctly
-    # with no manual step. The patch is applied idempotently: an already patched tree is
-    # proven by a reverse --check, and a tree that is neither patched nor patchable stops
-    # the build instead of compiling the reference driver by accident.
-    #
-    patch = device / "patches/shengufs-dagu.patch" if device is not None else None
-    if patch is not None and patch.is_file():
-        driver_dir = tree / "drivers/ShengUfs"
-
-        def applies(*extra):
-            return subprocess.run(["git", "-C", str(driver_dir), "apply", "--check", *extra, str(patch)],
-                                  capture_output=True, text=True).returncode == 0
-
-        # Three outcomes, and the third one must stop the build: a driver that is neither
-        # patched nor patchable would otherwise be compiled unpatched, because the SM8550
-        # constants and the 0x60 storage stream still build and link cleanly. That silent
-        # fallback is how a board can end up testing the reference driver by accident.
-        if applies("--reverse"):
-            print("ShengUfs: board patch already applied")
-        elif applies():
-            subprocess.run(["git", "-C", str(driver_dir), "apply", str(patch)], check=True)
-            print("ShengUfs: board patch applied")
-        else:
-            raise SystemExit(
-                "ShengUfs: the board patch neither applies nor is already applied; refusing to "
-                f"build the reference driver. Inspect {driver_dir} against {patch}.")
+    # The driver is vendored in this repository now (package/ShengUfs), so there is no
+    # fetch and no patch step: the board changes are already in the sources, nothing has
+    # to be re-applied after an update, and a missing driver stops here instead of
+    # silently compiling the reference tree. patches/shengufs-dagu.patch is kept as the
+    # record of what was changed, but nothing applies it any more.
+    driver_dir = device / "package/ShengUfs" if device is not None else None
+    if driver_dir is None or not (driver_dir / "NativeUfs.cpp").is_file():
+        raise SystemExit(f"ShengUfs: vendored driver missing: {driver_dir}")
     out = (args.directory or tree / "build/sheng-ufs").resolve()
     out.mkdir(parents=True, exist_ok=True)
 
@@ -145,7 +128,7 @@ def main():
         return command + extra
 
     driver_obj = out / "NativeUfs.o"
-    result = subprocess.run(command_for(tree / "drivers/ShengUfs/NativeUfs.cpp", driver_obj,
+    result = subprocess.run(command_for(driver_dir / "NativeUfs.cpp", driver_obj,
                                         ['-DNATIVE_VERIFIED_BLOCK=1']),
                             cwd=record["directory"], capture_output=True, text=True)
     (out / "NativeUfs-compile.log").write_text((result.stdout or "") + (result.stderr or ""))
