@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Build DaguUfs for dagu: the vendored UFS driver plus bindings to the kernel storage class.
+"""Build NativeUfs-dagu for dagu: the vendored UFS driver plus bindings to the kernel storage class.
 
-The driver is vendored: the sources are UniXNU-dagu/package/DaguUfs, taken from
+The driver is vendored: the sources are UniXNU-dagu/package/NativeUfs-dagu, taken from
 UniXNU/ShengUfs at dc3a1d6 with the board changes applied, and recorded in
-package/DaguUfs/DAGU-UFS.md.
+package/NativeUfs-dagu/NATIVE-UFS-DAGU.md.
 
-Names: DaguUfs is ours (directory, this script, the doc). ShengUfs is the upstream
+Names: NativeUfs-dagu is ours (directory, this script, the doc). ShengUfs is the upstream
 component identifier and still appears in `component:ShengUfs`, `drivers/ShengUfs`
 and libShengUfs.a, because the official build-sheng-source-storage.py hardcodes
 drivers/ShengUfs/NativeUfs.cpp and build-arm-driver.py branches on
@@ -63,14 +63,14 @@ def main():
     if feed is None or not (feed / "IOBlockStorageDevice.cpp").is_file():
         raise SystemExit("IOStorageFamily feed missing; searched upwards from " + str(tree))
 
-    # The driver is vendored in this repository now (package/DaguUfs), so there is no
+    # The driver is vendored in this repository now (package/NativeUfs-dagu), so there is no
     # fetch and no patch step: the board changes are already in the sources, nothing has
     # to be re-applied after an update, and a missing driver stops here instead of
     # silently compiling the reference tree. patches/shengufs-dagu.patch is kept as the
     # record of what was changed, but nothing applies it any more.
-    driver_dir = device / "package/DaguUfs" if device is not None else None
+    driver_dir = device / "package/NativeUfs-dagu" if device is not None else None
     if driver_dir is None or not (driver_dir / "NativeUfs.cpp").is_file():
-        raise SystemExit(f"DaguUfs: vendored driver missing: {driver_dir}")
+        raise SystemExit(f"NativeUfs-dagu: vendored driver missing: {driver_dir}")
     out = (args.directory or tree / "build/sheng-ufs").resolve()
     out.mkdir(parents=True, exist_ok=True)
 
@@ -226,7 +226,7 @@ def main():
             raise SystemExit(f"RamBlock object missing: {ram_object}")
         members.append(str(ram_object))
     subprocess.run(["xcrun", "ar", "rcs", archive, *members], check=True)
-    print(f"DaguUfs: {archive} (source-compiled base, no address bindings)")
+    print(f"NativeUfs-dagu: {archive} (source-compiled base, no address bindings)")
 
 
 if __name__ == "__main__":
