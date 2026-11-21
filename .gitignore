@@ -13,3 +13,8 @@ __pycache__/
 # 044-76034-038.dmg stays tracked: it is an 85-byte placeholder symlink, not the DMG.
 /.cache/firmware/target-volumes/*
 !/.cache/firmware/target-volumes/044-76034-038.dmg
+
+# Not tracked: build-side firmware cache and the remote CI workflows. Both were carried
+# by the device repo template; the cache holds multi-gigabyte Apple media locally.
+/.cache/
+/.github/
