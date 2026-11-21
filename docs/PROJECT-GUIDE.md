@@ -193,7 +193,7 @@ D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\
 | `scripts/build-owner-systemos-policy.py` | SystemOS 签名策略 |
 | `scripts/audit-storage-interface.py` | 存储 ABI 审计 |
 | `scripts/build-arm-driver.py` | 共享驱动构建（**同名覆盖**官方版，加 iOS TargetConditionals） |
-| `scripts/prepare-dagu-firmware.py`、`patch-xnu-entry-probe.py`、`parse_fdt.py`、`build-all.sh`、`package.sh` | 固件准备、入口探针、FDT 解析、一键编译、打包 |
+| `scripts/prepare-dagu-firmware.py`、`parse_fdt.py`、`build-all.sh`、`package.sh` | 固件准备、FDT 解析、一键编译、打包 |
 | `feeds.toml` + `unixnu.lock` | 组件版本覆盖与解析锁定 |
 | `docs/` | **全部技术文档**（见下节） |
 

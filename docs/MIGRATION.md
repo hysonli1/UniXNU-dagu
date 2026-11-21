@@ -38,7 +38,7 @@
 | 文件 | 用途 | 迁移到 |
 |---|---|---|
 | `scripts/audit-storage-interface.py` | ABI 审计 | `UniXNU-dagu/scripts/` |
-| `scripts/patch-xnu-entry-probe.py` | 入口探针 | `UniXNU-dagu/scripts/` |
+| `scripts/patch-xnu-entry-probe.py` | 入口探针（2026-11-21 删除，被 kprintf 与 zzz-boot-progress 取代） | — |
 | `scripts/build-owner-systemos-policy.py` | SystemOS 签名 | `UniXNU-dagu/scripts/` |
 
 ### D 组：配置（2 个，os_overrides）

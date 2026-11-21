@@ -142,7 +142,7 @@ right after the entry point. This board's kernel links elsewhere, so the probe s
 with "Padding at 0xfffffff0073fe500 is not empty".
 
 * A free zero run inside __TEXT_EXEC was located at 0xFFFFFFF0073F92D8 (0xD29 bytes).
-* scripts/patch-xnu-entry-probe.py in the UniXNU checkout accepts UNIXNU_PROBE_CAVE_BASE
+* (removed 2026-11-21) the entry probe tool used to accept UNIXNU_PROBE_CAVE_BASE; the variable still names the cave base the payload uses
   to use a cave from the actual kernel layout (local edit, not upstream).
 * board.toml [payload] entry_probe_reset_delay = 6 enables the probe: blue bar = kernel
   entry with the MMU off, magenta bar = just before the MMU is enabled, reset about six

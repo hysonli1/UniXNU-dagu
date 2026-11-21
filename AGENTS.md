@@ -59,7 +59,7 @@
 | `scripts/build-sheng-ufs-dagu.py` | UFS 驱动构建（prepend iOS `TargetConditionals.h`，190 槽 ABI） |
 | `scripts/build-sheng-platform-power-dagu.py` | PMGR shim |
 | `scripts/build-owner-systemos-policy.py` | SystemOS 签名策略 |
-| `scripts/audit-storage-interface.py`、`patch-xnu-entry-probe.py`、`parse_fdt.py`、`prepare-dagu-firmware.py`、`build-all.sh`、`package.sh` | 存储 ABI 审计、入口探针、FDT 解析、固件准备、一键编译、打包 |
+| `scripts/audit-storage-interface.py`、`parse_fdt.py`、`prepare-dagu-firmware.py`、`build-all.sh`、`package.sh` | 存储 ABI 审计、FDT 解析、固件准备、一键编译、打包 |
 | `scripts/build-arm-driver.py` | 共享驱动构建（**同名覆盖**官方版，见下） |
 | `feeds.toml` + `unixnu.lock` | 组件版本覆盖与解析锁定 |
 | `docs/` | 项目文档（含 `abi-scripts/`、`bootlog-tools/`） |
