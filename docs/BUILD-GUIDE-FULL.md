@@ -197,7 +197,7 @@ fastboot flash boot <boot.img>   # 仅在确认后使用
 | `UniXNU-dagu/scripts/build-userdata.sh` | 生成 `userdata-root.img` + sparse |
 | `UniXNU-dagu/scripts/build-dagu-gmu-probe.py` | 编 GMU/GPU 探针（嵌入 `a650_gmu.bin`、`a650_sqe.fw`）|
 | `UniXNU-dagu/scripts/build-dagu-gpu-probe.py` / `-power-probe.py` / `-smmu-probe.py` | P1/P2 阶段探针 |
-| `UniXNU-dagu/scripts/build-sheng-ufs-dagu.py`、`build-sheng-platform-power-dagu.py` | UFS 驱动 / PMGR shim（板级 archive）|
+| `UniXNU-dagu/scripts/build-sheng-ufs-dagu.py`、`build-platform-power-dagu.py` | UFS 驱动 / PMGR shim（板级 archive）|
 | `UniXNU-dagu/scripts/inject-menu-ui.py` | 给 payload 注入菜单 UI |
 | `kits/VerifiedRoot/tests/check.py` | 生成 owner 密钥 + `verified-root.dylib`（**一次性**）|
 

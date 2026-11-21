@@ -84,7 +84,7 @@ The `[kernel] archives` list includes device-specific scripts from `UniXNU-dagu/
 | Script | Purpose |
 | --- | --- |
 | `build-sheng-ufs-dagu.py` | ShengUfs driver with iOS TargetConditionals + VerifiedRoot |
-| `build-sheng-platform-power-dagu.py` | PMGR shim |
+| `build-platform-power-dagu.py` | PMGR shim |
 | `build-verified-root-probe.py` | VerifiedRoot probe (signed hash tables) |
 | `build-arm-driver.py` | Shared driver build (same-name override with iOS TargetConditionals) |
 

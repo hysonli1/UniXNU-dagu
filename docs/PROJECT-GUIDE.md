@@ -189,7 +189,7 @@ D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\
 | `package/native_source_storage_parent.cpp` | 存储父类注册（含 `boot_progress_poll` weak no-op） |
 | `scripts/dual_sys/` | **双系统分区工具**（`gpt.py`、`partition.py`、`restore.sh`、`write_gpt.sh`、`f2fs-shrink.c`…） |
 | `scripts/build-sheng-ufs-dagu.py` | UFS 驱动构建（prepend iOS `TargetConditionals.h`，190 槽 ABI） |
-| `scripts/build-sheng-platform-power-dagu.py` | PMGR shim |
+| `scripts/build-platform-power-dagu.py` | PMGR shim |
 | `scripts/build-owner-systemos-policy.py` | SystemOS 签名策略 |
 | `scripts/audit-storage-interface.py` | 存储 ABI 审计 |
 | `scripts/build-arm-driver.py` | 共享驱动构建（**同名覆盖**官方版，加 iOS TargetConditionals） |

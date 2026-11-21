@@ -326,7 +326,7 @@ sheng `package/` 是一个**板级内核对象目录**（编译进内核/归档�
 | `AppleKeyStoreState` | 有 | 无（用 `VerifiedRoot`/`SoftwareAES`） | `UniXNU` 组件 | ⚠️ 需组件移植 |
 | `ShengPreflight` | 有 | 无 | 板级组件 | ⚠️ 需组件移植 |
 | `ShengHidInput` / `ShengNovatekTouch` | 有 | 无 | 输入驱动 | ⚠️ 需驱动移植（触控按 `STATUS.md` 本来就没开始） |
-| `CONFIG_XNU_SHENG_PMGR` | `=y` | `=n` (`dagu_defconfig:45`) | `arch:patches/xnu/sheng-platform-power.patch`（**已在 device series `:25`**）+ `build-xnu-4k-baseline.sh:357,371` | ⚠️ **打开需要 shim 真的编进内核**：`build-sheng-platform-power-dagu.py` 已在 `archives`（`board.toml:67`）但 dagu 注释称从未编译成功 |
+| `CONFIG_XNU_SHENG_PMGR` | `=y` | `=n` (`dagu_defconfig:45`) | `arch:patches/xnu/sheng-platform-power.patch`（**已在 device series `:25`**）+ `build-xnu-4k-baseline.sh:357,371` | ⚠️ **打开需要 shim 真的编进内核**：`build-platform-power-dagu.py` 已在 `archives`（`board.toml:67`）但 dagu 注释称从未编译成功 |
 | `CONFIG_XNU_BOOT_PROGRESS` | `=y` | 无（默认 0） | `zzz-boot-progress.patch`（device series `:28`） | ⚠️ 打开需要板级 `BootProgress.c`（我方无） |
 | `CONFIG_XNU_NATIVE_ADRENO` | **未开** | 未开 | — | ✅ 一致 |
 
@@ -359,7 +359,7 @@ sheng `package/` 是一个**板级内核对象目录**（编译进内核/归档�
 | `boot-ui-focus4=SpringBoard` | 移植 `package/BootProcessProbe.c`（`:112`）；纯诊断 |
 | `touch=4` / `touch-hid=1` / `buttons=1` / `backlight=1` / `offline-hid-*` / `offline-key-events` | 移植 `ShengHidInput`/`ShengNovatekTouch`/`ButtonProbe.cpp`/`BacklightProbe.cpp`/`KeyStoreProbe.cpp` |
 | `gpu-power/gpu-metal/gpu-dcvs/gpu-addon` | 移植 `Adreno740`/`AdrenoMetal` + `GpuPowerProbe.cpp`；**sheng 17.7 内核同样未开 `CONFIG_XNU_NATIVE_ADRENO`** |
-| `CONFIG_XNU_SHENG_PMGR=y` | `build-sheng-platform-power-dagu.py` 从未编译成功过（`dagu_defconfig:43-45` 注释）；开之前先让 shim 产出 `libShengPlatformPower.a` |
+| `CONFIG_XNU_SHENG_PMGR=y` | `build-platform-power-dagu.py` 从未编译成功过（`dagu_defconfig:43-45` 注释）；开之前先让 shim 产出 `libShengPlatformPower.a` |
 | `cpufreq=4` / `wifi=5` / `aks=1` | 各自驱动组件（CpuFreqProbe / WcnPower / AppleKeyStoreState） |
 
 ### 6.4 ❌ 死字符串（不要加）

@@ -117,7 +117,7 @@
    - `kernel_args` 增加 `dagu-audio=1`（开关，默认关）；
    - 不要动 `[components].include`（组件登记在官方 `UniXNU/components.toml` 才算 component；设备侧先用 archives 路径）。
 4. `UniXNU-dagu/configs/dagu_defconfig`：A1 只需要一个自有开关（例如 `CONFIG_XNU_DAGU_AUDIO=y`）。**注意**：新增 `CONFIG_*` 若要在 XNU 源码里被识别，通常需要 arch/configs 里的 Kconfig/配置项（属官方仓库）⇒ 先确认项目里已有的做法（`CONFIG_XNU_SHENG_PMGR` 是官方 arch 配置），**这项可能要走上游 PR，或退化为 boot-arg/编译期宏，标注待定**。
-5. `UniXNU-dagu/dts/dagu.dts`：**默认不加节点**——AGENTS.md 明说该文件只放内存节点（UFS 节点一加就冻死）。A1 的寄存器基址/中断/GPIO 先按"驱动内常量 + board.toml/脚本生成"处理（与 `build-sheng-platform-power-dagu.py`、`build-sheng-ufs-dagu.py` 的既有做法一致）；真要加 DT 节点，先单独实验证明不影响启动。
+5. `UniXNU-dagu/dts/dagu.dts`：**默认不加节点**——AGENTS.md 明说该文件只放内存节点（UFS 节点一加就冻死）。A1 的寄存器基址/中断/GPIO 先按"驱动内常量 + board.toml/脚本生成"处理（与 `build-platform-power-dagu.py`、`build-sheng-ufs-dagu.py` 的既有做法一致）；真要加 DT 节点，先单独实验证明不影响启动。
 6. `UniXNU-dagu/docs/`：记录 route（codec/amp 型号、I2C 地址、GPIO、时钟、采样率）与验证结果（AGENTS.md §3.4）。
 
 阶段 A2（1–3 月）：ADSP + audioreach（GPR/APM）接 WCD938x + WSA881x + 麦克风。
@@ -139,7 +139,7 @@
 
 - `IOAudio2Device` 的类定义/ABI 来源不明（不开源、SDK 无头）⇒ A1 用自有 user client + 自写 HAL 插件规避；若最终要走 Apple `BuiltinAudioPlugin` 自动接管，需要逆向 `IOAudio2DeviceUserClient` 的 external method 表（风险高，参照 ShengUfs 194 槽 dispatch table 的教训）。
 - sealed root 卷：自写 HAL 插件的安装路径未验证（iOS 是否只认 `/System/Library/Audio/Plug-Ins/HAL`）。
-- LPASS 时钟/供电：没有 `vote_lpass_audio_hw` 级别的 power vote 会导致"寄存器写进去没声音"或总线挂死；dagu 现有 PMGR shim（`build-sheng-platform-power-dagu.py`）是否覆盖 LPASS 域**未知**。
+- LPASS 时钟/供电：没有 `vote_lpass_audio_hw` 级别的 power vote 会导致"寄存器写进去没声音"或总线挂死；dagu 现有 PMGR shim（`build-platform-power-dagu.py`）是否覆盖 LPASS 域**未知**。
 - CS35L41 无 DSP 固件时的直通模式需要正确的 I2S 位宽/主从配置，配错表现为爆音/无声而非崩溃。
 - 24 MHz vs 19.2 MHz 音频时基（power.md 明确警告）——dagu 未测。
 

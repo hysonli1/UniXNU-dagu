@@ -57,7 +57,7 @@
 | `package/native_source_storage_parent.cpp` | 存储父类注册（`boot_progress_poll` weak no-op） |
 | `scripts/dual_sys/` | 双系统分区工具（`gpt.py`、`partition.py`、`restore.sh`、`write_gpt.sh`、`f2fs-shrink.c`…） |
 | `scripts/build-sheng-ufs-dagu.py` | UFS 驱动构建（prepend iOS `TargetConditionals.h`，190 槽 ABI） |
-| `scripts/build-sheng-platform-power-dagu.py` | PMGR shim |
+| `scripts/build-platform-power-dagu.py` | PMGR shim |
 | `scripts/build-owner-systemos-policy.py` | SystemOS 签名策略 |
 | `scripts/audit-storage-interface.py`、`parse_fdt.py`、`prepare-dagu-firmware.py`、`build-all.sh`、`package.sh` | 存储 ABI 审计、FDT 解析、固件准备、一键编译、打包 |
 | `scripts/build-arm-driver.py` | 共享驱动构建（**同名覆盖**官方版，见下） |
@@ -89,7 +89,7 @@
 
 **默认答案：所有 dagu 专属改动。** 判定标准：这段代码/配置换个板子就不再成立 → 设备专属 → `UniXNU-dagu/`。
 
-- 新增构建脚本（如 `build-sheng-ufs-dagu.py`、`build-sheng-platform-power-dagu.py`）→ `UniXNU-dagu/scripts/`
+- 新增构建脚本（如 `build-sheng-ufs-dagu.py`、`build-platform-power-dagu.py`）→ `UniXNU-dagu/scripts/`
 - 手工工具（如 `dual_sys/restore.sh`、`restore_gpt.py`、`write_gpt.sh`）→ `UniXNU-dagu/scripts/dual_sys/`
 - 板级内核补丁 → `UniXNU-dagu/patches/xnu/`，并在设备 `series` 中按依赖顺序登记
 - defconfig、board.toml、DTS、ADT 默认值、分区几何 → 对应设备仓库文件

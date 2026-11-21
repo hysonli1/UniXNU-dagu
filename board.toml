@@ -47,7 +47,7 @@ archives = [
   # PMGR shim: CONFIG_XNU_SHENG_PMGR=1 makes the kernel build link
   # build/sheng-platform-power/libShengPlatformPower.a, which nothing upstream
   # produces; the shim publishes the ApplePMGRNub service AMFI waits for.
-  "build-sheng-platform-power-dagu.py",
+  "build-platform-power-dagu.py",
   # VerifiedRoot probe: provides native_verified_block_root_authorized() for the
   # owner root trust path (CONFIG_XNU_OWNER_ROOT_TRUST). Signed by
   # build-owner-os-policy.py + build-owner-systemos-policy.py.

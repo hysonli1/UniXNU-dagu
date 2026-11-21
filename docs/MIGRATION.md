@@ -22,7 +22,7 @@
 | 文件 | 用途 | 迁移到 |
 |---|---|---|
 | `scripts/build-sheng-ufs-dagu.py` | UFS 驱动构建 | `UniXNU-dagu/scripts/` |
-| `scripts/build-sheng-platform-power-dagu.py` | PMGR shim | `UniXNU-dagu/scripts/` |
+| `scripts/build-platform-power-dagu.py` | PMGR shim | `UniXNU-dagu/scripts/` |
 | `scripts/dual_sys/restore.sh` | 双系统恢复 | `UniXNU-dagu/scripts/dual_sys/` |
 | `scripts/dual_sys/restore_gpt.py` | GPT 恢复 | `UniXNU-dagu/scripts/dual_sys/` |
 | `scripts/dual_sys/write_gpt.sh` | GPT 写入 | `UniXNU-dagu/scripts/dual_sys/` |
