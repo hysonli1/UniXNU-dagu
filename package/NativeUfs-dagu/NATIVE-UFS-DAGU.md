@@ -84,23 +84,39 @@ diff -ru /tmp/ShengUfs-upstream UniXNU-dagu/package/ShengUfs \
 `patches/shengufs-dagu.patch` 只作历史记录；它与本目录内容的对应关系应始终是
 "本目录 = 上游 + 该补丁"。若两者不再一致，以本目录为准并重生成补丁。
 
-## 遗留项：`board.toml` 里仍有一个 `component:ShengUfs`
+## 已解决：不再拉取上游 `ShengUfs` 组件（2026-08-21 收尾）
 
-构建日志里还会看到 `fetch .../ShengUfs.git`。**它不参与编译**——recipe 读的是
-`package/ShengUfs`，走的是 `build-sheng-ufs-dagu.py` 的裸文件名条目。但严格说
-"不再从上游拉取"这一点还没做到。
+早先 `board.toml` 的 `[components] include` 和 `[kernel] archives` 里都还留着
+`ShengUfs`，于是每次构建都会 fetch 一份上游仓库——**但没有任何东西编译它**，
+因为驱动早就是 `package/NativeUfs-dagu/` 里的自有代码了。
 
-试着删过，删不掉，原因是组件之间绑着：
+**当时删不掉，是因为组件之间有依赖牵连**：
 
-- `[components] include` 里的 `ShengUfs` 会把依赖 `VirtioMmioBlock` 一并拉进
-  `tree/drivers/`（`UniXNU/components.toml:135` 的 `dependencies` 字段）。
-- 把 `ShengUfs` 从 include 去掉 ⇒ `tree/drivers/VirtioMmioBlock/` 消失 ⇒
+- `components.toml` 里 `ShengUfs` 声明了 `dependencies = ["VirtioMmioBlock", "VerifiedRoot"]`。
+  `VirtioMmioBlock`（块传输驱动）原本**只靠这条依赖**被拉进 `tree/drivers/`。
+- 从 include 里删掉 `ShengUfs` ⇒ `VirtioMmioBlock` 也不再被拉取 ⇒
   构建在 `archive-08-build-arm-driver` 报
   `no such file or directory: .../VirtioMmioBlock/NativeVirtioBlock.cpp`。
-- 改成把 `VirtioMmioBlock` 显式列进 include ⇒ 构建又报
+- 只把 `VirtioMmioBlock` 加进 include 而不动 archives ⇒ 构建报
   `[kernel] archives needs component entries for: VirtioMmioBlock`
-  （`include` 里有的组件，archives 必须有对应条目）。
+  （凡是列在 include 里的组件，archives 必须有对应条目）。
 
-所以要真正去掉，得同时调整三处：`include`（加 `VirtioMmioBlock`、去 `ShengUfs`）、
-archives（加 `component:VirtioMmioBlock`、去 `component:ShengUfs`），然后重建整棵树验证。
-不是删一行的事，单独一轮再做。
+**正确的改法是两处同时动**（已提交，commit `1cb50ec`）：
+
+```diff
+- include = [..., "DarwinBoot", "ShengUfs", "RamBlock", "VerifiedRoot", ...]
++ include = [..., "DarwinBoot", "RamBlock", "VirtioMmioBlock", "VerifiedRoot", ...]
+
+- "component:ShengUfs",
++ "component:VirtioMmioBlock",
+```
+
+改完 `kernel` 与 `bootimg` 均构建通过，**构建日志里 `ShengUfs` 出现 0 次**。
+
+### 现在 `ShengUfs` 这个名字只剩一处
+
+| 位置 | 为什么还在 |
+|---|---|
+| `build/sheng-ufs/libShengUfs.a` | carrier 归档的**文件名与路径**，多份共享脚本（含官方）按这个名字读取 |
+
+组件拉取、`drivers/ShengUfs/` 目录、`component:ShengUfs` 条目全部已移除。
