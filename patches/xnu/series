@@ -55,39 +55,30 @@ dagu-init-watch.patch
 # signal kills from exit_with_reason. Records only: the signal path may run with
 # interrupts disabled, where console I/O panics. Answers whether SpringBoard's sig=5
 # comes from the kernel exception path, from a platform watch/kill, or from itself.
-dagu-sig-trace.patch
-dagu-ips-read.patch
 # dagu-brk-regs.patch: record x0-x8/sp/fp at the BRK and read the user stack window
 # from exit_with_reason, so the BaseBoard assertion message can surface as DAGU-STK.
-dagu-brk-regs.patch
 # dagu-death-report.patch: print the fatal signal a process dies from (psignal) and a
 # launcher child's wait status plus kernel exit reason (exit1). The .ips that would
 # carry the same facts is data protected before the first unlock, which a boot that never
 # reaches the lock screen does not get.
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
-experimental/dagu-death-report.patch
 # dagu-trap-report.patch: print pid/comm/pc/lr/far/esr for a user-mode synchronous
 # exception. SpringBoard and mediaserverd die of SIGTRAP here, and the pc is the only
 # thing that names the library which trapped (their .ips is data protected).
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
-experimental/dagu-trap-report.patch
 # dagu-trap-record.patch: the trap path runs with interrupts disabled, where the serial
 # console panics on console I/O ("Console I/O from interrupt-disabled context"), so
 # sleh_synchronous keeps the last 64 traps and exit1 prints the newest one belonging to a
 # process that a signal killed (pc/lr/far/esr included).
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
-experimental/dagu-trap-record.patch
 # dagu-trap-commit.patch: the record now commits with a sequence number stored last (the
 # pid-first version let exit1 print a half-written entry) and carries the instruction word
 # COPYIN- ed from pc, so the log says what trapped and not only where.
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
-experimental/dagu-trap-commit.patch
 # dagu-trap-nocopyin.patch: the COPYIN of the trapping instruction allocated from the
 # interrupt-disabled trap path (zalloc.c:6932 assertion); the instruction word is dropped
 # and only the sequence-number commit stays.
 # stashed 2026-11-18: diagnostic probe, keep the file for later.
-experimental/dagu-trap-nocopyin.patch
-experimental/dagu-trap-traponly.patch
 #
 # 2026-11-20: 这五条是一条链，必须按序全开——trap-record 是**替换** trap-report 的 printf 版本
 # （把 printf/comm/rate-limit 删掉换成环形记录），只开 record 会在 sleh.c 上打不上。
@@ -101,3 +92,9 @@ experimental/dagu-trap-traponly.patch
 # UniXNU-sm8250-common (feed pin 166235ec), where they were the soc layer patches. Kept in
 # the device series so a clean tree reproduces them instead of relying on hand edits in
 # tree/.cache/xnu-work.
+
+# 进程死亡 / 信号 / trap 诊断：九个补丁已合并成一个。它们互相咬合（sig-trace 提供 ring
+# 骨架，trap 链逐条替换前一条，death-report 给 trap-record 提供 exit_lines），无法单独
+# 开关，且已在 SpringBoard 结案后证明无用（trap 环零记录）。需要重查时取消下面一行注释，
+# 并确认它能干净打在当前树上。
+# experimental/dagu-process-diagnostics.patch
