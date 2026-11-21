@@ -38,7 +38,6 @@ dagu-kprintf-release.patch
 dagu-source-storage-runtime.patch
 # dagu-owner-cache-report.patch: print the root/cache decision before the hard panic,
 # because the owner cache path is not soft-fail.
-dagu-owner-cache-report.patch
 # dagu-bootlog-panic-flush.patch installs the first flush call at the top of
 # panic_trap_to_debugger; dagu-panic-capture.patch then extends that same spot, so the
 # order is fixed.
@@ -49,7 +48,6 @@ dagu-bootlog-panic-flush.patch
 dagu-panic-capture.patch
 # dagu-init-watch.patch: print the binary that becomes pid 1 and how pid 1 leaves, so a
 # boot that stops after load_init_program says whether the exec or the process failed.
-dagu-init-watch.patch
 # dagu-sig-trace.patch: record who sends SIGTRAP (target pid/comm, sender pid/comm, flavor)
 # in a fixed ring from psignal_internal, and print the entries of the process a fatal
 # signal kills from exit_with_reason. Records only: the signal path may run with
