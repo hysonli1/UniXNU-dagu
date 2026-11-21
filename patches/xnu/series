@@ -96,3 +96,8 @@ experimental/dagu-trap-traponly.patch
 # patches/xnu/experimental: the trap path may neither print (console I/O panics with
 # interrupts disabled) nor copyin (allocates), and the last version stopped reporting a pc.
 # They are not in this series; add them back here when the reporting is reworked.
+
+# SMP for SM8250-AC: eight cores and the two heterogeneous clusters. Taken verbatim from
+# UniXNU-sm8250-common (feed pin 166235ec), where they were the soc layer patches. Kept in
+# the device series so a clean tree reproduces them instead of relying on hand edits in
+# tree/.cache/xnu-work.

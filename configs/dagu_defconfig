@@ -49,16 +49,19 @@ CONFIG_XNU_SHENG_PMGR=n
 # scripts/unixnu/kernel.py fail the build when the entry is missing, so the two
 # cannot drift apart. The probe itself is off unless `dagu-gpu-probe=<level>` is on
 # the boot command line; this switch only decides whether it is linked.
-CONFIG_XNU_DAGU_GPU_PROBE_ARCHIVE="{tree}/build/dagu-gpu-probe/libDaguGpuProbe.a"
+# removed with the hand-rolled GPU probes (2026-11-21): the archives no longer exist
+# CONFIG_XNU_DAGU_GPU_PROBE_ARCHIVE="{tree}/build/dagu-gpu-probe/libDaguGpuProbe.a"
 
 # GPU P2a SMMU context probe (package/DaguGpuSmmuProbe.cpp, built by
 # scripts/build-dagu-gpu-smmu-probe.py from the ArmSmmu4K kit). Naming the archive
 # here makes scripts/unixnu/kernel.py fail the build when the archives entry is
 # missing, so the two cannot drift apart. The probe stays off unless
 # `dagu-gpu-smmu=<level>` is on the boot command line.
-CONFIG_XNU_DAGU_GPU_SMMU_PROBE_ARCHIVE="{tree}/build/dagu-gpu-smmu-probe/libDaguGpuSmmuProbe.a"
+# removed with the hand-rolled GPU probes (2026-11-21): the archives no longer exist
+# CONFIG_XNU_DAGU_GPU_SMMU_PROBE_ARCHIVE="{tree}/build/dagu-gpu-smmu-probe/libDaguGpuSmmuProbe.a"
 
 # GPU P2b GMU cold-start objects (scripts/build-dagu-gmu-probe.py).
 # Listing the archive here makes the kernel build fail when the archives entry
 # is missing. The probe stays off unless `dagu-gmu=<level>` is on the command line.
-CONFIG_XNU_DAGU_GMU_PROBE_ARCHIVE="{tree}/build/dagu-gmu-probe/libDaguGmuProbe.a"
+# removed with the hand-rolled GPU probes (2026-11-21): the archives no longer exist
+# CONFIG_XNU_DAGU_GMU_PROBE_ARCHIVE="{tree}/build/dagu-gmu-probe/libDaguGmuProbe.a"
