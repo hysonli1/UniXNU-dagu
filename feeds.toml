@@ -3,3 +3,20 @@ name = "sm8250"
 kind = "soc"
 git = "https://github.com/FFT-infra/UniXNU-sm8250-common"
 commit = "166235ec2480ff0992627b7aafa15c65ce6b4efa"
+
+# [[source]]
+# 本板追加/覆盖的源码条目。读取顺序 root → arch → soc → os → device → device local.toml；
+# 同一 (kind, name) 后读到的覆盖前面的，所以设备层最后读、必然赢
+# （docs/zh/reference/configuration.md:227-251、scripts/unixnu/feeds.py:38-87）。
+# name        模块名；本条的 sm8250 必须与 board.toml 的 [board] soc_source 一致
+#             （docs/zh/porting/device-repository.md:174）。
+# kind        driver|kit|patch|script|package|refer|soc（scripts/unixnu/config.py:18、
+#             docs/zh/reference/configuration.md:232）。
+# git         源码仓库 URL；官方 base 已提供 xnu/libplatform/libdispatch/AvailabilityVersions/
+#             edk2/libpthread/corecrypto-2023，不要重复声明（device-repository.md:405）。
+# commit      固定 40 位 commit；format 2 下显式 commit 优先于 unixnu.lock
+#             （configuration.md:272、feeds.py:238-243）。
+# 可选未用：ref（分支/tag）、path（只稀疏拉子目录）、local（用本地目录代替 git，不入 lock）、
+# submodules（要初始化的上游子模块）（configuration.md:241-250）。
+# 本条不写 ref/path/local：拉整仓默认分支并 pin 到 commit；它决定第二层 profile 从哪读
+# （board.toml [board] soc_source = "sm8250"）。
