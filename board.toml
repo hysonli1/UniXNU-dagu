@@ -67,7 +67,12 @@ patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches
 # 组件 ID -> 它的 archive 命令。kernel.py:119-128 要求该命令在 archives 里恰好出现一次，
 # 且同名组件不得再有 component: 条目（否则报错或静默空转）。
 [kernel.embedded_components]
+# build_stage = "embedded" components (components.toml) have build = [] and no outputs:
+# the board supplies the archive through a script. Listing it here is what makes the
+# mapping explicit; without it a component: entry in archives would be a silent no-op.
+# The command string must equal the archives entry verbatim and appear there once.
 GopFramebuffer = "build-gop-display-dagu.py --with-presenter"
+VerifiedRoot  = "build-verified-root-probe.py --component os --include-systemos"
 
 [device_tree]
 source = "device:dts/dagu.dts"
