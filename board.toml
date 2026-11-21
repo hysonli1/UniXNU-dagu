@@ -5,12 +5,12 @@ schema_version = 2
 #                 省略则退回格式 1（docs/zh/reference/configuration.md:3-5）。
 
 [board]
-name = "dagu"
-soc = "SM8250-AC"
-soc_source = "sm8250"
-os_profile = "ipados-17.7.11-21H461"
+name        = "dagu"
+soc         = "SM8250-AC"
+soc_source  = "sm8250"
+os_profile  = "ipados-17.7.11-21H461"
 description = "Xiaomi Pad 5 Pro 12.4 (dagu, 22081281AC), SM8250-AC, 8 GB model"
-kit = "dagu"
+kit         = "dagu"
 
 # [board]
 # name          out/ 下的输出目录名；格式 2 产物落在 out/<name>/<os_profile>/<config>/
@@ -36,7 +36,7 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 
 [kernel]
 defconfig = "dagu_defconfig"
-archives = [
+archives  = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
@@ -55,7 +55,7 @@ archives = [
   "build-gop-display-dagu.py --with-presenter",
 ]
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
-patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+patch_series     = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
 
 # [kernel]
 # defconfig         configs/ 下的内核开关文件名（docs/zh/reference/configuration.md:110）。
@@ -95,7 +95,7 @@ patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches
 
 [kernel.embedded_components]
 GopFramebuffer = "build-gop-display-dagu.py --with-presenter"
-VerifiedRoot  = "build-verified-root-probe.py --component os --include-systemos"
+VerifiedRoot   = "build-verified-root-probe.py --component os --include-systemos"
 
 # [kernel.embedded_components]
 # 组件 ID → 它的 archive 命令。build_stage = "embedded" 的组件（components.toml）build = []、没有输出，
@@ -106,7 +106,7 @@ VerifiedRoot  = "build-verified-root-probe.py --component os --include-systemos"
 # VerifiedRoot     build-verified-root-probe.py --component os --include-systemos（认证块读）
 
 [device_tree]
-source = "device:dts/dagu.dts"
+source       = "device:dts/dagu.dts"
 include_dirs = ["soc:dts"]
 
 # [device_tree]
@@ -115,12 +115,12 @@ include_dirs = ["soc:dts"]
 #               （docs/zh/porting/device-repository.md:145-148）。
 
 [firmware]
-config = "dagu"
-dsc = "Platforms/Xiaomi/daguPkg/dagu.dsc"
-fd = "Build/daguPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+config     = "dagu"
+dsc        = "Platforms/Xiaomi/daguPkg/dagu.dsc"
+fd         = "Build/daguPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 submodules = ["Binaries", "Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI"]
-preflight = ["scripts/prepare-dagu-firmware.py"]
-packages = [
+preflight  = ["scripts/prepare-dagu-firmware.py"]
+packages   = [
   "{uefi}/Platforms/Xiaomi",
   "{uefi}/Silicon/Qualcomm",
   "{uefi}/Common/Mu",
@@ -166,23 +166,23 @@ ENABLE_SECUREBOOT = "0"
 # ENABLE_SECUREBOOT SiliciumPkg 用 "#if ENABLE_SECUREBOOT == 1" 判断；空值是预处理错误，所以写 "0"。
 
 [payload]
-volume = "DAGU"
-dram_size = "0x1c0000000"
-size_mib = 160
-tools = true
-loader = "firmware"
-title = "UniXNU - iPadOS 17.7.11"
+volume          = "DAGU"
+dram_size       = "0x1c0000000"
+size_mib        = 160
+tools           = true
+loader          = "firmware"
+title           = "UniXNU - iPadOS 17.7.11"
 skip_setup_tool = "scripts/seed-data-dagu-prefs.py"
 skip_setup_args = ["--no-auto-dim"]
-timeout = 30
-kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1", "msgbuf=1048576", "data-persist=2",
-               "offline-mobile-graphics-load=1", "vsync=60", "vsync-fixed=1",
-               "offline-legacy-pm=1", "offline-legacy-phase=4", "offline-legacy-register=1",
-               "offline-legacy-gop=1",
-               "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
-               "offline-legacy-retire=1", "offline-legacy-validate=1",
-               "-apfs_shared_datavolume",
-               "dagu-a650=2"]
+timeout         = 30
+kernel_args     = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1", "msgbuf=1048576", "data-persist=2",
+                   "offline-mobile-graphics-load=1", "vsync=60", "vsync-fixed=1",
+                   "offline-legacy-pm=1", "offline-legacy-phase=4", "offline-legacy-register=1",
+                   "offline-legacy-gop=1",
+                   "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
+                   "offline-legacy-retire=1", "offline-legacy-validate=1",
+                   "-apfs_shared_datavolume",
+                   "dagu-a650=2"]
 
 # [payload]
 # volume           FAT 卷标，最多 11 字符（docs/zh/reference/configuration.md:168）。
@@ -239,10 +239,10 @@ kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1"
 # 不传就不碰 GPU；重开时手工加回，见 docs/GPU-STATUS.md、plans/GPU/GPU-STATUS.md）。
 
 [payload.install]
-title = "Install and boot"
-confirm = "Start the Data store over?"
+title          = "Install and boot"
+confirm        = "Start the Data store over?"
 confirm_titles = ["Keep Data", "Start over (data-reset)"]
-confirm_args = ["", "data-reset=1"]
+confirm_args   = ["", "data-reset=1"]
 
 # [payload.install]
 # 文档未覆盖，见 scripts/unixnu/payload.py:254-265（菜单第二项 id = "install"）。
@@ -285,10 +285,10 @@ patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "device:pat
 #   remove = ["payload.root_policies"]
 
 [payload.adt]
-chip_id = "0x164"
-unique_chip_id = "required"
+chip_id             = "0x164"
+unique_chip_id      = "required"
 packed_data_ramdisk = true
-owned_memory_size = 0x100000000
+owned_memory_size   = 0x100000000
 root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 
 # [payload.adt]
@@ -305,7 +305,7 @@ root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 
 [userdata]
 first_lba = 0x113AF00
-last_lba = 0x1D3AEFF
+last_lba  = 0x1D3AEFF
 lba_bytes = 4096
 
 # [userdata]
@@ -315,10 +315,10 @@ lba_bytes = 4096
 # build/flash 默认仍按这里的几何产出/写入 userdata 镜像。
 
 [adt.chosen.u32]
-"certificate-production-status" = 0
+"certificate-production-status"  = 0
 "effective-production-status-ap" = 0
-"certificate-security-mode" = 1
-"effective-security-mode-sep" = 1
+"certificate-security-mode"      = 1
+"effective-security-mode-sep"    = 1
 "debug-enabled" = 1
 "display-scale" = 2
 
@@ -338,7 +338,7 @@ lba_bytes = 4096
 #   -[FBSDisplayMode _initWithWidth:height:preferredScale:] 断言。面板 1600x2560，scale 2 → 800x1280 点。
 
 [adt.defaults.u32]
-"vmm-present" = 1
+"vmm-present"    = 1
 "sleep-disabled" = 1
 
 # [adt.defaults.u32]
