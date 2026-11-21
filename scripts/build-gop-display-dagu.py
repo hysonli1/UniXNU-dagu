@@ -67,7 +67,7 @@ SERVICE_DTOR = 0xfffffff00577b55c
 # This board's patches against the GopFramebuffer sources, applied to a copy of the
 # component before it is compiled (apply_board_patches). Keep them in the device
 # repository: the official checkout is never edited.
-BOARD_PATCHES = ['gop-display-frameinfo.patch', 'gop-display-softguard.patch']
+BOARD_PATCHES = ['dagu-display-frameinfo.patch', 'dagu-display-softguard.patch']
 
 FIXED_BINDINGS = {
     '__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass': LEGACY_CTOR,
