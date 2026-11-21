@@ -1,0 +1,848 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 321eb57..8965c55 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -161,6 +161,13 @@ void dtrace_proc_exit(proc_t p);
+ #include <sys/syscall.h>
+ #endif /* CONFIG_MACF */
+ 
++/* dagu-ips-read: vnode/namei/uio/dirent for reading the crash report directory. */
++#include <sys/vnode.h>
++#include <sys/namei.h>
++#include <sys/uio.h>
++#include <sys/dirent.h>
++#include <sys/vnode_if.h>
++
+ #ifdef CONFIG_EXCLAVES
+ void
+ task_add_conclave_crash_info(task_t task, void *crash_info_ptr);
+@@ -1494,6 +1501,187 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+ /*
+  * NOTE: exit_with_reason drops a reference on the passed exit_reason
+  */
++/* dagu-sig-trace: see psignal_internal(), osfmk/kern/exception.c and mach_process.c. */
++extern void dagu_sig_dump(proc_t p);
++extern void dagu_sig2_dump(proc_t p);
++extern void dagu_exc_dump(uint64_t task, int pid, const char *comm);
++extern void dagu_brk_dump(int pid, const char *comm);
++extern void dagu_ips_dump(void);
++
++/*
++ * dagu-ips-read: print the newest crash report the previous boot left on the Data
++ * volume. ReportCrash writes /private/var/mobile/Library/Logs/CrashReporter/<name>.ips,
++ * so by the time this boot's own processes die that file already exists. Static
++ * buffers only: the exit path gets no allocation, and every failure is printed.
++ *
++ * The directory also holds .stacks+ tailspin trailers, which are not crash reports, so
++ * a name that starts with SpringBoard or mediaserverd wins; otherwise the newest
++ * remaining .ips. Report names end in name-YYYY-MM-DD-HHMMSS.ips, so the plain string
++ * maximum is the newest report.
++ */
++static char dagu_ips_list[8192];
++static char dagu_ips_body[16384];
++static int dagu_ips_done;
++
++/* Copy one dirent name, honouring d_namlen: d_name is not always NUL-terminated. */
++static int
++dagu_ips_entry_name(const struct dirent *entry, char *out, size_t size)
++{
++	size_t length = entry->d_namlen;
++	size_t room = (size_t)entry->d_reclen -
++	    (size_t)((const char *)entry->d_name - (const char *)entry);
++
++	if (length == 0 || length > sizeof(entry->d_name) - 1 ||
++	    length > room || length >= size) {
++		return 0;
++	}
++	memcpy(out, entry->d_name, length);
++	out[length] = 0;
++	return 1;
++}
++
++static int
++dagu_ips_is_report(const char *name)
++{
++	size_t length = strlen(name);
++
++	return length > 4 && strcmp(name + length - 4, ".ips") == 0;
++}
++
++void
++dagu_ips_dump(void)
++{
++	if (dagu_ips_done) {
++		return;
++	}
++	dagu_ips_done = 1;
++
++	const char *directory = "/private/var/mobile/Library/Logs/CrashReporter";
++	vfs_context_t context = vfs_context_current();
++	struct vnode *vnode = NULLVP;
++	int error = vnode_lookup(directory, 0, &vnode, context);
++	printf("DAGU-IPS: lookup %s errno=%d\n", directory, error);
++	if (error != 0 || vnode == NULLVP) {
++		return;
++	}
++
++	uio_t listing = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (listing == NULL) {
++		printf("DAGU-IPS: no uio for the listing\n");
++		vnode_put(vnode);
++		return;
++	}
++	uio_addiov(listing, CAST_USER_ADDR_T(dagu_ips_list), sizeof(dagu_ips_list) - 1);
++	int eofflag = 0;
++	int numdirent = 0;
++	error = VNOP_READDIR(vnode, listing, 0, &eofflag, &numdirent, context);
++	size_t used = (sizeof(dagu_ips_list) - 1) - uio_resid(listing);
++	uio_free(listing);
++	vnode_put(vnode);
++	printf("DAGU-IPS: readdir errno=%d bytes=%zu eof=%d\n", error, used, eofflag);
++
++	char preferred[128] = {0};
++	char fallback[128] = {0};
++	char name[128];
++	int entries = 0;
++	int reports = 0;
++	size_t at = 0;
++
++	/* Walk by d_reclen while a whole header still fits in the returned bytes. */
++	while (at < used) {
++		struct dirent *entry = (struct dirent *)(void *)(dagu_ips_list + at);
++		size_t header = (size_t)((char *)entry->d_name - (char *)entry);
++
++		if (at + header > used || entry->d_reclen <= header ||
++		    at + entry->d_reclen > used) {
++			printf("DAGU-IPS: stop at %zu/%zu reclen=%u\n", at, used,
++			    (unsigned)entry->d_reclen);
++			break;
++		}
++		if (dagu_ips_entry_name(entry, name, sizeof(name))) {
++			if (entries < 40) {
++				printf("DAGU-IPS: dir[%d]=%s\n", entries, name);
++			}
++			entries++;
++			if (dagu_ips_is_report(name)) {
++				reports++;
++				if (strncmp(name, "SpringBoard", 11) == 0 ||
++				    strncmp(name, "mediaserverd", 12) == 0) {
++					if (strcmp(name, preferred) > 0) {
++						strlcpy(preferred, name, sizeof(preferred));
++					}
++				} else if (strncmp(name, ".stacks+", 8) != 0) {
++					if (strcmp(name, fallback) > 0) {
++						strlcpy(fallback, name, sizeof(fallback));
++					}
++				}
++			}
++		}
++		at += entry->d_reclen;
++	}
++
++	printf("DAGU-IPS: dirents=%d reports=%d preferred=%s fallback=%s\n", entries,
++	    reports, preferred[0] != 0 ? preferred : "-",
++	    fallback[0] != 0 ? fallback : "-");
++	const char *chosen = preferred[0] != 0 ? preferred : fallback;
++	if (chosen[0] == 0) {
++		printf("DAGU-IPS: no usable report in the listing\n");
++		return;
++	}
++
++	char path[192];
++	snprintf(path, sizeof(path), "%s/%s", directory, chosen);
++	vnode = NULLVP;
++	error = vnode_lookup(path, 0, &vnode, context);
++	printf("DAGU-IPS: open %s errno=%d\n", chosen, error);
++	if (error != 0 || vnode == NULLVP) {
++		return;
++	}
++
++	struct vnode_attr attr;
++	VATTR_INIT(&attr);
++	VATTR_WANTED(&attr, va_data_size);
++	VATTR_WANTED(&attr, va_mode);
++	int aerror = vnode_getattr(vnode, &attr, context);
++	uint64_t filesize = 0;
++	uint16_t filemode = 0;
++	if (aerror == 0 && VATTR_IS_SUPPORTED(&attr, va_data_size)) {
++		filesize = attr.va_data_size;
++	}
++	if (aerror == 0 && VATTR_IS_SUPPORTED(&attr, va_mode)) {
++		filemode = attr.va_mode;
++	}
++	printf("DAGU-IPS: stat %s errno=%d size=%llu mode=%o\n", chosen, aerror,
++	    (unsigned long long)filesize, (unsigned)filemode);
++
++	size_t want = 8192;
++	if (want > sizeof(dagu_ips_body) - 1) {
++		want = sizeof(dagu_ips_body) - 1;
++	}
++	uio_t body = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (body == NULL) {
++		printf("DAGU-IPS: no uio for the body\n");
++		vnode_put(vnode);
++		return;
++	}
++	uio_addiov(body, CAST_USER_ADDR_T(dagu_ips_body), want);
++	error = VNOP_READ(vnode, body, 0, context);
++	size_t got = want - uio_resid(body);
++	uio_free(body);
++	vnode_put(vnode);
++	dagu_ips_body[got] = 0;
++	printf("DAGU-IPS: read %s bytes=%zu want=%zu size=%llu errno=%d\n", chosen, got, want,
++	    (unsigned long long)filesize, error);
++	if (got == 0) {
++		printf("DAGU-IPS: %s\n", filesize == 0 ?
++		    "empty file" : "read returned 0 bytes on a non-empty file");
++		return;
++	}
++	for (size_t index = 0; index < got; index += 240) {
++		printf("DAGU-IPS: %.240s\n", dagu_ips_body + index);
++	}
++}
++
+ int
+ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, boolean_t perf_notify,
+     int jetsam_flags, struct os_reason *exit_reason)
+@@ -1504,6 +1692,38 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++	if (WIFSIGNALED(rv)) {
++		/* dagu-ips-read: proves the exit hook is reached at all, so a boot with no
++		 * DAGU-IPS lines separates "hook never ran" from "reader failed inside".
++		 * Bounded: every signal death reaches this path.
++		 */
++		static int dagu_ips_marks;
++		if (dagu_ips_marks < 5) {
++			dagu_ips_marks++;
++			printf("DAGU-IPS: trigger pid=%d sig=%d comm=%s\n",
++			    proc_getpid(p), WTERMSIG(rv), p->p_comm);
++		}
++		dagu_ips_dump();
++	}
++
++	if (WIFSIGNALED(rv)) {
++		/* dagu-sig-trace: the SIGTRAP that ends SpringBoard never enters
++		 * psignal_internal, so the wait status is set by whoever calls this
++		 * function. RELEASE keeps x30 live here.
++		 */
++		static unsigned dagu_exit_reported;
++		dagu_sig_dump(p);
++		dagu_sig2_dump(p);
++		dagu_exc_dump((uint64_t)(uintptr_t)proc_task(p), proc_getpid(p), p->p_comm);
++		dagu_brk_dump(proc_getpid(p), p->p_comm);
++		if (dagu_exit_reported < 10) {
++			dagu_exit_reported++;
++			printf("DAGU-EXIT: pid=%d comm=%s rv=0x%x sig=%d caller=%p\n",
++			    proc_getpid(p), p->p_comm, rv, WTERMSIG(rv),
++			    __builtin_return_address(0));
++		}
++	}
++
+ #if DEVELOPMENT || DEBUG
+ 	/*
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+@@ -1613,6 +1833,51 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 
+ 	p->p_lflag |= P_LEXIT;
+ 	p->p_xstat = rv;
++	// dagu: a launcher's child dying. The wait status says whether a signal killed it (low seven
++	// bits) or it exited with a code, and the kernel's exit reason names a jetsam kill and its
++	// namespace/code, so the boot log says how a process died when userland cannot write a report.
++	{
++		static int dagu_exit_lines;
++		// dagu: the trap ring sleh_synchronous fills (osfmk/arm64/sleh.c).
++		extern struct {
++			uint32_t seq;
++			uint32_t pid;
++			uint32_t class, esr;
++			uint64_t pc, lr, far;
++		} dagu_traps[64];
++		extern volatile uint32_t dagu_trap_seq;
++		if (p->p_ppid == 1 && dagu_exit_lines < 200) {
++			dagu_exit_lines++;
++			uint32_t dagu_seq = __atomic_load_n(&dagu_trap_seq, __ATOMIC_ACQUIRE);
++			uint32_t dagu_seen = 0;
++			for (; dagu_seen < dagu_seq && dagu_seen < 64; dagu_seen++) {
++				uint32_t slot = (dagu_seq - 1 - dagu_seen) % 64;
++				// A slot is only trusted once its commit sequence names this record, and the
++				// record must still belong to the process that is dying.
++				if (__atomic_load_n(&dagu_traps[slot].seq, __ATOMIC_ACQUIRE) != dagu_seq - dagu_seen) continue;
++				if ((int)dagu_traps[slot].pid == p->p_pid) break;
++			}
++			if (WIFSIGNALED(rv) && dagu_seen < dagu_seq && dagu_seen < 64) {
++				// The newest trapping instruction of this process: its pc names the library.
++				uint32_t slot = (dagu_seq - 1 - dagu_seen) % 64;
++				printf("[dagu] exit pid=%d comm=%s status=%#x sig=%d code=%d reason=%d:%#x "
++				    "trap=%#x pc=%#llx lr=%#llx far=%#llx esr=%#x\n",
++				    p->p_pid, p->p_comm, rv,
++				    WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WIFEXITED(rv) ? WEXITSTATUS(rv) : 0,
++				    exit_reason != OS_REASON_NULL ? exit_reason->osr_namespace : 0,
++				    exit_reason != OS_REASON_NULL ? exit_reason->osr_code : 0,
++				    (unsigned int)dagu_traps[slot].class, (unsigned long long)dagu_traps[slot].pc,
++				    (unsigned long long)dagu_traps[slot].lr, (unsigned long long)dagu_traps[slot].far,
++				    (unsigned int)dagu_traps[slot].esr);
++			} else {
++				printf("[dagu] exit pid=%d comm=%s status=%#x sig=%d code=%d reason=%d:%#x\n",
++				    p->p_pid, p->p_comm, rv,
++				    WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, WIFEXITED(rv) ? WEXITSTATUS(rv) : 0,
++				    exit_reason != OS_REASON_NULL ? exit_reason->osr_namespace : 0,
++				    exit_reason != OS_REASON_NULL ? exit_reason->osr_code : 0);
++			}
++		}
++	}
+ 	p->p_lflag |= jetsam_flags;
+ 
+ 	proc_transend(p, 1);
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+index 6f93e15..ac07cbe 100644
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -1368,9 +1368,73 @@ sigaltstack(__unused proc_t p, struct sigaltstack_args *uap, __unused int32_t *r
+ 	return 0;
+ }
+ 
++/*
++ * dagu-sig2-trace: every interface that can make a signal pending.
++ *
++ * DAGU-SIG shows psignal_internal() never sees the SIGTRAP that ends SpringBoard and
++ * DAGU-EXC shows the Mach exception layer never sees it either, so the pending signal
++ * is set somewhere else. Each remaining interface records its tag and the return
++ * address of its caller; exit_with_reason() prints them for the dying process.
++ * Records only: no printing, no allocation on these paths.
++ */
++#define DAGU_SIG2_RING 32
++enum {
++	DAGU_SIG2_THREADSIGNAL = 1,
++	DAGU_SIG2_KILL,
++	DAGU_SIG2_POSTSIG,
++	DAGU_SIG2_PTRACE
++};
++struct dagu_sig2_record {
++	uint32_t seq;
++	int32_t  target_pid;
++	int32_t  signum;
++	int32_t  tag;
++	uint64_t caller;
++};
++
++static struct dagu_sig2_record dagu_sig2_ring[DAGU_SIG2_RING];
++static uint32_t dagu_sig2_seq;
++
++void
++dagu_sig2_note(int32_t target_pid, int signum, int tag, void *caller)
++{
++	struct dagu_sig2_record *record = &dagu_sig2_ring[dagu_sig2_seq % DAGU_SIG2_RING];
++
++	record->target_pid = target_pid;
++	record->signum = signum;
++	record->tag = tag;
++	record->caller = (uint64_t)(uintptr_t)caller;
++	record->seq = ++dagu_sig2_seq;
++}
++
++void
++dagu_sig2_dump(proc_t p)
++{
++	int32_t pid = proc_getpid(p);
++	uint32_t total = dagu_sig2_seq;
++	uint32_t first = total > DAGU_SIG2_RING ? total - DAGU_SIG2_RING : 0;
++	unsigned shown = 0;
++
++	for (uint32_t index = first; index < total && shown < 6; index++) {
++		struct dagu_sig2_record *record = &dagu_sig2_ring[index % DAGU_SIG2_RING];
++		if (record->seq != index + 1 || record->target_pid != pid) {
++			continue;
++		}
++		printf("DAGU-SIG2: target=%s(%d) sig=%d tag=%d caller=%p\n",
++		    p->p_comm, record->target_pid, record->signum, record->tag,
++		    (void *)(uintptr_t)record->caller);
++		shown++;
++	}
++}
++
+ int
+ kill(proc_t cp, struct kill_args *uap, __unused int32_t *retval)
+ {
++
++	if (uap && uap->signum == SIGTRAP) {
++		dagu_sig2_note(proc_getpid(cp), uap->signum, DAGU_SIG2_KILL,
++		    __builtin_return_address(0));
++	}
+ 	proc_t p;
+ 	kauth_cred_t uc = kauth_cred_get();
+ 	int posix = uap->posix;         /* !0 if posix behaviour desired */
+@@ -1793,6 +1857,11 @@ threadsignal(thread_t sig_actthread, int signum, mach_exception_code_t code, boo
+ 
+ 	uth = get_bsdthread_info(sig_actthread);
+ 
++	if (signum == SIGTRAP) {
++		dagu_sig2_note(proc_getpid(current_proc()), signum, DAGU_SIG2_THREADSIGNAL,
++		    __builtin_return_address(0));
++	}
++
+ 	proc_lock(p);
+ 	if (!(p->p_lflag & P_LTRACED) && (p->p_sigignore & mask)) {
+ 		proc_unlock(p);
+@@ -2036,6 +2105,69 @@ build_signal_reason(int signum, const char *procname)
+  *
+  * Other ignored signals are discarded immediately.
+  */
++/*
++ * dagu-sig-trace: record who sends SIGTRAP.
++ *
++ * The signal path can run with interrupts disabled, where console I/O panics
++ * ("Console I/O from interrupt-disabled context"), so this records only: a fixed ring
++ * of the newest entries, printed later from exit_with_reason(). No allocation, no
++ * locks, no printing here.
++ */
++#define DAGU_SIG_RING 32
++struct dagu_sig_record {
++	uint32_t seq;
++	uint32_t target_pid;
++	int32_t  sender_pid;	/* -1 when there is no current_proc() */
++	int32_t  signum;
++	int32_t  flavor;
++	char     target_comm[MAXCOMLEN + 1];
++	char     sender_comm[MAXCOMLEN + 1];
++};
++
++static struct dagu_sig_record dagu_sig_ring[DAGU_SIG_RING];
++static uint32_t dagu_sig_seq;
++
++static void
++dagu_sig_note(proc_t p, int signum, int flavor)
++{
++	proc_t sender = current_proc();
++	struct dagu_sig_record *record = &dagu_sig_ring[dagu_sig_seq % DAGU_SIG_RING];
++
++	record->target_pid = (uint32_t)proc_getpid(p);
++	record->sender_pid = sender ? proc_getpid(sender) : -1;
++	record->signum = signum;
++	record->flavor = flavor;
++	memcpy(record->target_comm, p->p_comm, sizeof(record->target_comm));
++	if (sender) {
++		memcpy(record->sender_comm, sender->p_comm, sizeof(record->sender_comm));
++	} else {
++		strlcpy(record->sender_comm, "(kernel)", sizeof(record->sender_comm));
++	}
++	/* The sequence number is stored last, so a reader never sees a half-written entry. */
++	record->seq = ++dagu_sig_seq;
++}
++
++/* Called from exit_with_reason() for the process a fatal signal is killing. */
++void
++dagu_sig_dump(proc_t p)
++{
++	uint32_t pid = (uint32_t)proc_getpid(p);
++	uint32_t total = dagu_sig_seq;
++	uint32_t first = total > DAGU_SIG_RING ? total - DAGU_SIG_RING : 0;
++	unsigned shown = 0;
++
++	for (uint32_t index = first; index < total && shown < 4; index++) {
++		struct dagu_sig_record *record = &dagu_sig_ring[index % DAGU_SIG_RING];
++		if (record->seq != index + 1 || record->target_pid != pid) {
++			continue;
++		}
++		printf("DAGU-SIG: target=%s(%u) sig=%d flavor=%d sender=%s(%d)\n",
++		    record->target_comm, record->target_pid, record->signum, record->flavor,
++		    record->sender_comm, record->sender_pid);
++		shown++;
++	}
++}
++
+ static void
+ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum, os_reason_t signal_reason)
+ {
+@@ -2057,6 +2189,10 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
+ 		panic("psignal: bad signal number %d", signum);
+ 	}
+ 
++	if (signum == SIGTRAP) {
++		dagu_sig_note(p, signum, flavor);
++	}
++
+ 	mask = sigmask(signum);
+ 	prop = sigprop[signum];
+ 
+@@ -2573,6 +2709,18 @@ sigout_unlocked:
+ void
+ psignal(proc_t p, int signum)
+ {
++	// dagu: name the process and the fatal signal it is about to die from. The crash report that
++	// would say this is an .ips under /private/var/mobile, which is data protected on a boot that
++	// never reaches the lock screen, so the kernel log is the only place this port can read it.
++	// Rate limited: a boot prints at most a page of them.
++	static int dagu_signal_lines;
++	if (p != PROC_NULL && dagu_signal_lines < 200 &&
++	    (signum == SIGABRT || signum == SIGSEGV || signum == SIGBUS ||
++	    signum == SIGILL || signum == SIGTRAP || signum == SIGKILL)) {
++		dagu_signal_lines++;
++		printf("[dagu] sig pid=%d ppid=%d sig=%d comm=%s\n",
++		    p->p_pid, p->p_ppid, signum, p->p_comm);
++	}
+ 	psignal_internal(p, NULL, NULL, 0, signum, NULL);
+ }
+ 
+@@ -3043,6 +3191,11 @@ void
+ postsig_locked(int signum)
+ {
+ 	proc_t p = current_proc();
++
++	if (signum == SIGTRAP) {
++		dagu_sig2_note(proc_getpid(p), signum, DAGU_SIG2_POSTSIG,
++		    __builtin_return_address(0));
++	}
+ 	struct sigacts *ps = &p->p_sigacts;
+ 	user_addr_t catcher;
+ 	uint32_t code;
+diff --git a/bsd/kern/mach_process.c b/bsd/kern/mach_process.c
+index c22d239..ef2ab32 100644
+--- a/bsd/kern/mach_process.c
++++ b/bsd/kern/mach_process.c
+@@ -114,6 +114,7 @@ extern thread_t get_firstthread(task_t);
+  * sys-trace system call.
+  */
+ 
++extern void dagu_sig2_note(int32_t target_pid, int signum, int tag, void *caller);
+ int
+ ptrace(struct proc *p, struct ptrace_args *uap, int32_t *retval)
+ {
+@@ -490,6 +491,11 @@ resume:
+ 		}
+ 		ut = (uthread_t)get_bsdthread_info(th_act);
+ 		if (uap->data) {
++
++		if (uap->data == SIGTRAP) {
++			dagu_sig2_note(proc_getpid(p), (int)uap->data, 4 /* ptrace */,
++			    __builtin_return_address(0));
++		}
+ 			ut->uu_siglist |= sigmask(uap->data);
+ 		}
+ 		proc_lock(t);
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index 1780c2a..270aa9c 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -44,6 +44,9 @@
+ #include <sys/vmparam.h>        /* MAXSSIZ */
+ 
+ #include <sys/ux_exception.h>
++#include <mach/arm/_structs.h>
++#include <mach/arm/thread_status.h>
++#include <vm/vm_shared_region.h>
+ 
+ /*
+  * Translate Mach exceptions to UNIX signals.
+@@ -110,6 +113,10 @@ ux_exception(int                        exception,
+ /*
+  * Sends the corresponding UNIX signal to a thread that has triggered a Mach exception.
+  */
++extern struct arm_saved_state *get_user_regs(thread_t);
++extern void dagu_brk_note(int pid, const char *comm, uint64_t exception, uint64_t code,
++    uint64_t subcode, uint64_t pc, uint64_t lr, uint64_t sr_start,
++    const uint64_t regs[11]);
+ kern_return_t
+ handle_ux_exception(thread_t                    thread,
+     int                         exception,
+@@ -177,6 +184,35 @@ handle_ux_exception(thread_t                    thread,
+ 		ut->uu_exception = exception;
+ 		//ut->uu_code = code; // filled in by threadsignal
+ 		ut->uu_subcode = subcode;
++		{
++			struct arm_saved_state *dagu_state = get_user_regs(thread);
++			struct task *dagu_task = proc_task(p);
++			struct vm_shared_region *dagu_sr = dagu_task ? vm_shared_region_get(dagu_task) : NULL;
++			uint64_t dagu_srbase = 0;
++			if (dagu_sr) {
++				mach_vm_offset_t dagu_start = 0;
++				if (vm_shared_region_start_address(dagu_sr, &dagu_start, dagu_task) == KERN_SUCCESS) {
++					dagu_srbase = (uint64_t)dagu_start;
++				}
++				vm_shared_region_deallocate(dagu_sr);
++			}
++			/* dagu-brk-regs: x0-x8, sp and fp as they were at the BRK, so the
++			 * exit path can read the user stack the assertion message sits on. */
++			uint64_t dagu_regs[11] = { 0 };
++			if (dagu_state) {
++				for (unsigned dagu_index = 0; dagu_index < 9; dagu_index++) {
++					dagu_regs[dagu_index] =
++					    (uint64_t)get_saved_state_reg(dagu_state, dagu_index);
++				}
++				dagu_regs[9] = (uint64_t)get_saved_state_sp(dagu_state);
++				dagu_regs[10] = (uint64_t)get_saved_state_fp(dagu_state);
++			}
++			dagu_brk_note(proc_getpid(p), p->p_comm, (uint64_t)exception, (uint64_t)code,
++			    (uint64_t)subcode,
++			    dagu_state ? (uint64_t)get_saved_state_pc(dagu_state) : 0,
++			    dagu_state ? (uint64_t)get_saved_state_lr(dagu_state) : 0,
++			    dagu_srbase, dagu_regs);
++		}
+ 		threadsignal(thread, ux_signal, code, TRUE);
+ 	}
+ 
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index ae94c7e..d792fcd 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -604,6 +604,19 @@ is_platform_error(uint32_t esr)
+ 	return fault_code == FSC_SYNC_PARITY;
+ }
+ 
++// dagu: user-mode synchronous exceptions, for exit1() (bsd/kern/kern_exit.c) to report. Written
++// from the exception path, which may not print; read once a process's death is known. The same
++// struct is declared in kern_exit.c.
++#define DAGU_TRAP_SLOTS 64
++struct dagu_trap {
++	uint32_t seq;           /* written last: the slot is committed when it names this record */
++	uint32_t pid;
++	uint32_t class, esr;
++	uint64_t pc, lr, far;
++};
++struct dagu_trap dagu_traps[DAGU_TRAP_SLOTS];
++volatile uint32_t dagu_trap_seq;
++
+ void
+ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
+ {
+@@ -642,6 +655,29 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far, __unused
+ #endif
+ 	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
+ 
++	// dagu: record a user-mode synchronous exception for exit1() to print. Nothing is printed
++	// here: this path runs with interrupts disabled and the serial console panics on console I/O
++	// from that context ("Console I/O from interrupt-disabled context @serial_console.c:175"),
++	// which is what the first version of this probe did to the board. The ring matters because
++	// every demand-paging abort passes through here, so the record the process dies next to is not
++	// necessarily the last one taken.
++	// dagu: only real traps are recorded. Page aborts also pass through here and would
++	// churn the ring between a trap and the exit that reports it.
++	if (is_user &&
++	    (class == ESR_EC_UNCATEGORIZED || class == ESR_EC_BRK_AARCH64 ||
++	    class == ESR_EC_PTRAUTH_INSTR_TRAP)) {
++		uint32_t myseq = __atomic_fetch_add(&dagu_trap_seq, 1, __ATOMIC_RELAXED) + 1;
++		struct dagu_trap *entry = &dagu_traps[myseq % DAGU_TRAP_SLOTS];
++		entry->seq = 0;
++		entry->pid = (uint32_t)task_pid(current_task());
++		entry->class = (uint32_t)class;
++		entry->esr = esr;
++		entry->pc = get_saved_state_pc(state);
++		entry->lr = get_saved_state_lr(state);
++		entry->far = far;
++		__atomic_store_n(&entry->seq, myseq, __ATOMIC_RELEASE);
++	}
++
+ #if CONFIG_SPTM
+ 	// Lockdown should only be initiated for kernel exceptions
+ 	assert(!(is_user && did_initiate_panic_lockdown));
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 5c88e69..01cc036 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -827,6 +827,195 @@ exception_triage(
+ 	return exception_triage_thread(exception, code, codeCnt, thread);
+ }
+ 
++/*
++ * dagu-exc-trace: which Mach exception becomes the fatal signal.
++ * Records only: the exception path may run with interrupts disabled.
++ */
++#define DAGU_EXC_RING 16
++struct dagu_exc_record {
++	uint32_t seq;
++	uint32_t codeCnt;
++	uint64_t task;
++	uint64_t exception;
++	uint64_t code0;
++	uint64_t code1;
++};
++
++static struct dagu_exc_record dagu_exc_ring[DAGU_EXC_RING];
++static uint32_t dagu_exc_seq;
++
++static void
++dagu_exc_note(task_t task, exception_type_t exception, mach_exception_data_t code,
++    mach_msg_type_number_t codeCnt)
++{
++	struct dagu_exc_record *record = &dagu_exc_ring[dagu_exc_seq % DAGU_EXC_RING];
++
++	record->task = (uint64_t)(uintptr_t)task;
++	record->exception = (uint64_t)exception;
++	record->codeCnt = (uint32_t)codeCnt;
++	record->code0 = (codeCnt > 0 && code) ? (uint64_t)code[0] : 0;
++	record->code1 = (codeCnt > 1 && code) ? (uint64_t)code[1] : 0;
++	record->seq = ++dagu_exc_seq;
++}
++
++/* Called from exit_with_reason() with the task, pid and comm of the dying process. */
++void
++dagu_exc_dump(uint64_t task, int pid, const char *comm)
++{
++	uint32_t total = dagu_exc_seq;
++	uint32_t first = total > DAGU_EXC_RING ? total - DAGU_EXC_RING : 0;
++	unsigned shown = 0;
++
++	for (uint32_t index = first; index < total && shown < 4; index++) {
++		struct dagu_exc_record *record = &dagu_exc_ring[index % DAGU_EXC_RING];
++		if (record->seq != index + 1 || record->task != task) {
++			continue;
++		}
++		printf("DAGU-EXC: target=%s(%d) exc=0x%llx code=0x%llx,0x%llx cnt=%u\n",
++		    comm, pid, record->exception, record->code0, record->code1, record->codeCnt);
++		shown++;
++	}
++}
++
++
++/*
++ * dagu-brk-trace: the pc of the user BRK that becomes SIGTRAP.
++ * handle_ux_exception() has the thread and its saved state, so the faulting pc/lr are
++ * recorded there and printed by exit_with_reason(). Records only.
++ */
++#define DAGU_BRK_RING 16
++struct dagu_brk_record {
++	uint32_t seq;
++	int32_t  pid;
++	uint64_t exception;
++	uint64_t code;
++	uint64_t subcode;
++	uint64_t pc;
++	uint64_t lr;
++	uint64_t sr_start;
++	uint64_t regs[9];
++	uint64_t sp;
++	uint64_t fp;
++	char     comm[17];
++};
++
++static struct dagu_brk_record dagu_brk_ring[DAGU_BRK_RING];
++static uint32_t dagu_brk_seq;
++
++void
++dagu_brk_note(int pid, const char *comm, uint64_t exception, uint64_t code, uint64_t subcode,
++    uint64_t pc, uint64_t lr, uint64_t sr_start, const uint64_t regs[11])
++{
++	struct dagu_brk_record *record = &dagu_brk_ring[dagu_brk_seq % DAGU_BRK_RING];
++
++	record->pid = pid;
++	record->exception = exception;
++	record->code = code;
++	record->subcode = subcode;
++	record->pc = pc;
++	record->lr = lr;
++	record->sr_start = sr_start;
++	for (unsigned index = 0; index < 9; index++) {
++		record->regs[index] = regs[index];
++	}
++	record->sp = regs[9];
++	record->fp = regs[10];
++	memset(record->comm, 0, sizeof(record->comm));
++	if (comm) {
++		strlcpy(record->comm, comm, sizeof(record->comm));
++	}
++	record->seq = ++dagu_brk_seq;
++}
++
++static char dagu_brk_window[1024];
++static char dagu_brk_text[256];
++
++/* The exception handler thread has another address space, so the user window is read
++ * from exit_with_reason(), i.e. from the dying process itself.
++ */
++static void
++dagu_brk_strings(uint64_t address, size_t length)
++{
++	size_t start = 0;
++	int in_run = 0;
++	int shown = 0;
++	int error;
++
++	if (length > sizeof(dagu_brk_window)) {
++		length = sizeof(dagu_brk_window);
++	}
++	error = copyin((user_addr_t)address, dagu_brk_window, length);
++	if (error != 0) {
++		printf("DAGU-STK: copyin 0x%llx len=%zu errno=%d\n",
++		    (unsigned long long)address, length, error);
++		return;
++	}
++	for (size_t index = 0; index <= length; index++) {
++		int printable = index < length && dagu_brk_window[index] >= 0x20 &&
++		    dagu_brk_window[index] < 0x7f;
++
++		if (printable) {
++			if (!in_run) {
++				start = index;
++				in_run = 1;
++			}
++		} else if (in_run) {
++			size_t run = index - start;
++			in_run = 0;
++			if (run >= 8 && shown < 16) {
++				size_t take = run > sizeof(dagu_brk_text) - 1 ?
++				    sizeof(dagu_brk_text) - 1 : run;
++
++				memcpy(dagu_brk_text, dagu_brk_window + start, take);
++				dagu_brk_text[take] = 0;
++				printf("DAGU-STK: 0x%llx+%zu %s\n",
++				    (unsigned long long)address, start, dagu_brk_text);
++				shown++;
++			}
++		}
++	}
++}
++
++#define DAGU_USER_MIN 0x100000000ULL
++#define DAGU_USER_MAX 0x200000000ULL
++
++void
++dagu_brk_dump(int pid, const char *comm)
++{
++	uint32_t total = dagu_brk_seq;
++	uint32_t first = total > DAGU_BRK_RING ? total - DAGU_BRK_RING : 0;
++	unsigned shown = 0;
++
++	for (uint32_t index = first; index < total && shown < 4; index++) {
++		struct dagu_brk_record *record = &dagu_brk_ring[index % DAGU_BRK_RING];
++		if (record->seq != index + 1 || record->pid != pid) {
++			continue;
++		}
++		printf("DAGU-BRK: pid=%d comm=%s exc=0x%llx code0=0x%llx pc=0x%llx lr=0x%llx srbase=0x%llx seq=%u\n",
++		    record->pid, comm ? comm : record->comm, record->exception, record->code,
++		    record->pc, record->lr, record->sr_start, record->seq);
++		printf("DAGU-BRK: x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
++		    record->regs[0], record->regs[1], record->regs[2], record->regs[3]);
++		printf("DAGU-BRK: x4=0x%llx x5=0x%llx x6=0x%llx x7=0x%llx x8=0x%llx\n",
++		    record->regs[4], record->regs[5], record->regs[6], record->regs[7],
++		    record->regs[8]);
++		printf("DAGU-BRK: sp=0x%llx fp=0x%llx\n", record->sp, record->fp);
++		if (record->sp >= DAGU_USER_MIN && record->sp < DAGU_USER_MAX) {
++			dagu_brk_strings(record->sp, 1024);
++		}
++		if (record->fp >= DAGU_USER_MIN && record->fp < DAGU_USER_MAX) {
++			dagu_brk_strings(record->fp, 256);
++		}
++		for (unsigned reg = 0; reg < 2; reg++) {
++			if (record->regs[reg] >= DAGU_USER_MIN &&
++			    record->regs[reg] < DAGU_USER_MAX) {
++				dagu_brk_strings(record->regs[reg], 256);
++			}
++		}
++		shown++;
++	}
++}
++
+ kern_return_t
+ bsd_exception(
+ 	exception_type_t        exception,
+@@ -838,6 +1027,9 @@ bsd_exception(
+ 	thread_t                self = current_thread();
+ 	kern_return_t           kr;
+ 
++	/* dagu-exc-trace: what the Mach exception layer hands to bsd_exception. */
++	dagu_exc_note(current_task(), exception, code, codeCnt);
++
+ 	/*
+ 	 * Maybe the task level will handle it.
+ 	 */
