@@ -1,99 +1,56 @@
-# Device-specific XNU patch series for dagu.
+# dagu 设备层 XNU 补丁序列。
 #
-# Diagnostic probes are stashed below (commented out, files kept in this directory): they
-# answer "how did this process die" and "what did the kernel see", and are not part of a
-# normal image. Re-enable one by removing the leading "# ".
+# 分层拼接顺序 arch → soc → os → device（scripts/unixnu/patches.py:10-30），本文件是 device 层。
+# 生效条目在上，说明在下；停用的诊断补丁放最后并保持注释。
 #
-# Order matters. The two platform patches come first because both are prerequisites for a
-# later boot stage and because zzz-boot-progress inserts into the #if XNU_SHENG_PMGR block
-# that sheng-platform-power adds; applied the other way round it fails hunk 4 of
-# bsd/kern/bsd_init.c. Measured 2026-11-15: power then progress is rc=0 with zero failed
-# hunks, and our own two patches still apply on top of them.
-#
-# OS-level XnuPrelink patches. The board no longer reads the official
-# os:patches/xnu/series: its zzz-boot-progress entry duplicates ours and would
-# apply before sheng-platform-power (fails hunk 4 of bsd/kern/bsd_init.c).
-# dagu-driverkit-headers.patch: creates the DriverKit and TrustCache headers that newer xnu
-# omits, which scripts/prepare-xnu-source.py otherwise restores from
-# raw.githubusercontent.com - unreachable from this host. The restore skips existing files,
-# so the patch keeps every kernel build offline and reproducible.
+# 本板在 board.toml [os_overrides] 用 remove = ["kernel.patch_series"] 停掉了官方
+# os:patches/xnu/series：它的 zzz-boot-progress 与本板重复，且会先于 sheng-platform-power
+# 应用而失败在 bsd_init.c hunk 4。所以 arch 层那两条必须在这里显式重列。
+# soc 层（UniXNU-sm8250-common）的补丁仍自动应用，不需要在此登记。
+
 dagu-driverkit-headers.patch
 component:XnuPrelink/patches/xnu-10063.141.1-security-init.patch
 component:XnuPrelink/patches/xnu-10063.141.1-sparse-index.patch
-# sheng-platform-power.patch: calls sheng_pmgr_run() from bsd_init. Without PMGR the boot
-# ends in "AMFI: No PMGR root".
 arch:../../../patches/xnu/sheng-platform-power.patch
-# zzz-boot-progress.patch: boot_progress_init/stage/start, and the hook the UFS driver
-# references as a weak symbol.
 arch:../../../patches/xnu/zzz-boot-progress.patch
-#
-# dagu-video-physical.patch: map the frame buffer the firmware hands over instead of
-# dereferencing its physical address.
 dagu-video-physical.patch
-# dagu-kprintf-release.patch: enable kprintf and panic output in RELEASE so the panel shows
-# where the kernel stops.
 dagu-kprintf-release.patch
-# dagu-source-storage-runtime.patch: call native_source_storage_start() after vfsinit so the
-# manually registered storage classes exist before the root wait needs them.
 dagu-source-storage-runtime.patch
-# dagu-owner-cache-report.patch: print the root/cache decision before the hard panic,
-# because the owner cache path is not soft-fail.
-# dagu-bootlog-panic-flush.patch installs the first flush call at the top of
-# panic_trap_to_debugger; dagu-panic-capture.patch then extends that same spot, so the
-# order is fixed.
-# panic 日志：capture 往缓冲写 panic 文本+回溯，flush 把缓冲落盘。两者总是一起
-# 开，已合并；拆开任何一个都只能拿到半个 panic 日志。
 dagu-panic-logging.patch
-# dagu-panic-capture.patch: keep the panic text channel alive without a DT pram region
-# (64 KiB debug_buf), record the debugger entry, print a frame-pointer backtrace and
-# persist all of it through BootLog.
-# dagu-init-watch.patch: print the binary that becomes pid 1 and how pid 1 leaves, so a
-# boot that stops after load_init_program says whether the exec or the process failed.
-# dagu-sig-trace.patch: record who sends SIGTRAP (target pid/comm, sender pid/comm, flavor)
-# in a fixed ring from psignal_internal, and print the entries of the process a fatal
-# signal kills from exit_with_reason. Records only: the signal path may run with
-# interrupts disabled, where console I/O panics. Answers whether SpringBoard's sig=5
-# comes from the kernel exception path, from a platform watch/kill, or from itself.
-# dagu-brk-regs.patch: record x0-x8/sp/fp at the BRK and read the user stack window
-# from exit_with_reason, so the BaseBoard assertion message can surface as DAGU-STK.
-# dagu-death-report.patch: print the fatal signal a process dies from (psignal) and a
-# launcher child's wait status plus kernel exit reason (exit1). The .ips that would
-# carry the same facts is data protected before the first unlock, which a boot that never
-# reaches the lock screen does not get.
-# stashed 2026-11-18: diagnostic probe, keep the file for later.
-# dagu-trap-report.patch: print pid/comm/pc/lr/far/esr for a user-mode synchronous
-# exception. SpringBoard and mediaserverd die of SIGTRAP here, and the pc is the only
-# thing that names the library which trapped (their .ips is data protected).
-# stashed 2026-11-18: diagnostic probe, keep the file for later.
-# dagu-trap-record.patch: the trap path runs with interrupts disabled, where the serial
-# console panics on console I/O ("Console I/O from interrupt-disabled context"), so
-# sleh_synchronous keeps the last 64 traps and exit1 prints the newest one belonging to a
-# process that a signal killed (pc/lr/far/esr included).
-# stashed 2026-11-18: diagnostic probe, keep the file for later.
-# dagu-trap-commit.patch: the record now commits with a sequence number stored last (the
-# pid-first version let exit1 print a half-written entry) and carries the instruction word
-# COPYIN- ed from pc, so the log says what trapped and not only where.
-# stashed 2026-11-18: diagnostic probe, keep the file for later.
-# dagu-trap-nocopyin.patch: the COPYIN of the trapping instruction allocated from the
-# interrupt-disabled trap path (zalloc.c:6932 assertion); the instruction word is dropped
-# and only the sequence-number commit stays.
-# stashed 2026-11-18: diagnostic probe, keep the file for later.
+
+# ---- 生效条目说明 ----
 #
-# 2026-11-20: 这五条是一条链，必须按序全开——trap-record 是**替换** trap-report 的 printf 版本
-# （把 printf/comm/rate-limit 删掉换成环形记录），只开 record 会在 sleh.c 上打不上。
-# 最终状态 slew 路径里没有任何 printf，所以不会踩“关中断 console panic”。
-# The process-death diagnostics (dagu-death-report, dagu-trap-*) are parked in
-# patches/xnu/experimental: the trap path may neither print (console I/O panics with
-# interrupts disabled) nor copyin (allocates), and the last version stopped reporting a pc.
-# They are not in this series; add them back here when the reporting is reworked.
+# dagu-driverkit-headers.patch (6200 行)
+#     生成新版 xnu 缺的 DriverKit / TrustCache 头文件。scripts/prepare-xnu-source.py 原本从
+#     raw.githubusercontent.com 取，本机不可达；它的 restore 会跳过已存在的文件，所以这个
+#     补丁让每次内核构建都离线可复现。
+# component:XnuPrelink/patches/xnu-10063.141.1-security-init.patch
+# component:XnuPrelink/patches/xnu-10063.141.1-sparse-index.patch
+#     官方预链接组件自带的补丁，走 component: 前缀从组件目录解析。
+# arch:../../../patches/xnu/sheng-platform-power.patch
+#     从 bsd_init 调 sheng_pmgr_run()。没有 PMGR 时启动停在 "AMFI: No PMGR root"。
+# arch:../../../patches/xnu/zzz-boot-progress.patch
+#     boot_progress_init/stage/start，以及 UFS 驱动作为弱符号引用的那个 hook。
+#     ⚠ 顺序固定：须在 sheng-platform-power 之后。它插入后者新增的 #if XNU_SHENG_PMGR
+#     块，反过来应用会失败在 bsd/kern/bsd_init.c hunk 4（2026-11-15 实测）。
+# dagu-video-physical.patch
+#     映射固件交出的帧缓冲，而不是把它的物理地址当指针解引用。
+# dagu-kprintf-release.patch
+#     RELEASE 内核打开 kprintf 与 panic 输出，否则内核停在哪一屏都看不到。
+# dagu-source-storage-runtime.patch (14 行)
+#     vfsinit 之后调用 native_source_storage_start()，让手工注册的存储类在 root wait
+#     需要它们之前就位。
+# dagu-panic-logging.patch (157 行)
+#     两个补丁的合并：capture 把 panic 文本和栈回溯写进 debug_buf（不碰控制台，init 交接
+#     后往控制台写会挂总线），flush 再把缓冲交到 UFS 日志窗。原本顺序是 flush 在前、
+#     capture 扩展同一处，现在同一个文件内部保持该顺序。
 
-# SMP for SM8250-AC: eight cores and the two heterogeneous clusters. Taken verbatim from
-# UniXNU-sm8250-common (feed pin 166235ec), where they were the soc layer patches. Kept in
-# the device series so a clean tree reproduces them instead of relying on hand edits in
-# tree/.cache/xnu-work.
-
-# 进程死亡 / 信号 / trap 诊断：九个补丁已合并成一个。它们互相咬合（sig-trace 提供 ring
-# 骨架，trap 链逐条替换前一条，death-report 给 trap-record 提供 exit_lines），无法单独
-# 开关，且已在 SpringBoard 结案后证明无用（trap 环零记录）。需要重查时取消下面一行注释，
-# 并确认它能干净打在当前树上。
+# ---- 停用 ----
+#
+# 进程死亡 / 信号 / trap 诊断（原 9 个补丁，已合并为 1 个）。
+# sig-trace 提供 ring 骨架，ips-read 与 brk-regs 往里填；trap 链逐条替换前一条；
+# death-report 给 trap-record 提供 exit_lines —— 互相咬合，无法单独开关。
+# SpringBoard 结案后证明无用（trap 环一条记录都没收到），故停用。
+# 需要重查时取消下面一行的注释，并确认它能干净打在当前树上。
+#
 # experimental/dagu-process-diagnostics.patch
