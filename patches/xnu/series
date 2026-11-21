@@ -41,11 +41,12 @@ dagu-source-storage-runtime.patch
 # dagu-bootlog-panic-flush.patch installs the first flush call at the top of
 # panic_trap_to_debugger; dagu-panic-capture.patch then extends that same spot, so the
 # order is fixed.
-dagu-bootlog-panic-flush.patch
+# panic 日志：capture 往缓冲写 panic 文本+回溯，flush 把缓冲落盘。两者总是一起
+# 开，已合并；拆开任何一个都只能拿到半个 panic 日志。
+dagu-panic-logging.patch
 # dagu-panic-capture.patch: keep the panic text channel alive without a DT pram region
 # (64 KiB debug_buf), record the debugger entry, print a frame-pointer backtrace and
 # persist all of it through BootLog.
-dagu-panic-capture.patch
 # dagu-init-watch.patch: print the binary that becomes pid 1 and how pid 1 leaves, so a
 # boot that stops after load_init_program says whether the exec or the process failed.
 # dagu-sig-trace.patch: record who sends SIGTRAP (target pid/comm, sender pid/comm, flavor)

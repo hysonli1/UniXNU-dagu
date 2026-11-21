@@ -1,6 +1,44 @@
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+index 0a0e04f..ba7e6ce 100644
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -860,6 +860,18 @@ void
+ SavePanicInfo(
+ 	const char *message, __unused void *panic_data, uint64_t panic_options)
+ {
++	/* dagu: panic_info is NULL without the iBoot panic region, so the spin loop
++	 * below never exits. Persist what we have and stay here. */
++	if (!gPanicBase) {
++		extern void boot_log_panic_flush_text(int) __attribute__((weak_import));
++
++		if (boot_log_panic_flush_text) {
++			boot_log_panic_flush_text(3);
++		}
++		for (;;) {
++			;
++		}
++	}
+ 	/*
+ 	 * This should be initialized by the time we get here, but
+ 	 * if it is not, asserting about it will be of no use (it will
+@@ -927,6 +939,12 @@ paniclog_flush()
+ {
+ 	unsigned int panicbuf_length = 0;
+ 
++	/* dagu: without a DT panic region there is no header to update and no region
++	 * to sync; the text already lives in the BootLog capture buffer. */
++	if (!gPanicBase) {
++		return;
++	}
++
+ 	panicbuf_length = (unsigned int)(debug_buf_ptr - gPanicBase);
+ 	if (!debug_buf_ptr || !panicbuf_length) {
+ 		return;
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index e9daeed..0f502e4 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -489,6 +489,17 @@
+@@ -489,6 +489,17 @@ debug_log_init(void)
  {
  #if defined(__arm64__)
  	if (!gPanicBase) {
@@ -18,7 +56,7 @@
  		printf("debug_log_init: Error!! gPanicBase is still not initialized\n");
  		return;
  	}
-@@ -1128,6 +1139,49 @@
+@@ -1128,10 +1139,83 @@ panic_with_thread_context(unsigned int reason, void *ctx, uint64_t debugger_opti
  
  #pragma clang diagnostic push
  #pragma clang diagnostic ignored "-Wmissing-noreturn"
@@ -68,10 +106,11 @@
  void
  panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsigned int reason, void *ctx,
      uint64_t panic_options_mask, void *panic_data_ptr, unsigned long panic_caller)
-@@ -1136,6 +1190,32 @@
- 	 * Weak import: no-op when BootLog is not linked. */
- 	extern void boot_log_panic_flush(void) __attribute__((weak_import));
- 	if (boot_log_panic_flush) boot_log_panic_flush();
+ {
++	/* Flush the persistent BootLog before the panic path takes over.
++	 * Weak import: no-op when BootLog is not linked. */
++	extern void boot_log_panic_flush(void) __attribute__((weak_import));
++	if (boot_log_panic_flush) boot_log_panic_flush();
 +	/* dagu: record what kind of debugger entry this is, who called it, the fully
 +	 * formatted panic message and the stack - all before anything below can hang. */
 +	{
@@ -101,7 +140,7 @@
  #pragma clang diagnostic pop
  
  #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
-@@ -1366,6 +1446,14 @@
+@@ -1362,6 +1446,14 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
  	if (debugger_current_op == DBOP_PANIC) {
  		paniclog_append_noflush("panic(cpu %u caller 0x%lx): ", (unsigned) cpu_number(), debugger_panic_caller);
  		if (debugger_panic_str) {
@@ -116,37 +155,3 @@
  #pragma clang diagnostic push
  #pragma clang diagnostic ignored "-Wformat-nonliteral"
  			_doprnt(debugger_panic_str, debugger_panic_args, consdebug_putc, 0);
---- a/osfmk/arm/model_dep.c
-+++ b/osfmk/arm/model_dep.c
-@@ -860,6 +860,18 @@
- SavePanicInfo(
- 	const char *message, __unused void *panic_data, uint64_t panic_options)
- {
-+	/* dagu: panic_info is NULL without the iBoot panic region, so the spin loop
-+	 * below never exits. Persist what we have and stay here. */
-+	if (!gPanicBase) {
-+		extern void boot_log_panic_flush_text(int) __attribute__((weak_import));
-+
-+		if (boot_log_panic_flush_text) {
-+			boot_log_panic_flush_text(3);
-+		}
-+		for (;;) {
-+			;
-+		}
-+	}
- 	/*
- 	 * This should be initialized by the time we get here, but
- 	 * if it is not, asserting about it will be of no use (it will
-@@ -926,6 +938,12 @@
- paniclog_flush()
- {
- 	unsigned int panicbuf_length = 0;
-+
-+	/* dagu: without a DT panic region there is no header to update and no region
-+	 * to sync; the text already lives in the BootLog capture buffer. */
-+	if (!gPanicBase) {
-+		return;
-+	}
- 
- 	panicbuf_length = (unsigned int)(debug_buf_ptr - gPanicBase);
- 	if (!debug_buf_ptr || !panicbuf_length) {
