@@ -39,6 +39,9 @@ extern "C" {
 static int dagu_adreno_phase_m3(void);
 static int dagu_adreno_phase_m4(bool write_ok);
 static int dagu_adreno_phase_m6a(void);
+static int dagu_adreno_phase_m6d(void);
+static int dagu_adreno_phase_m7(void);
+static int dagu_adreno_phase_m6b1(void);
 }
 
 extern "C" void IODelay(unsigned microseconds);
@@ -100,13 +103,46 @@ bool MapWindow(unsigned index)
 	return w.addr != nullptr;
 }
 
+
+
+/* Write trace (2026-11-22). A650GmuLoadAndStartHfi stops without returning, and it
+ * only reports its phase on the way out, so a hang inside it says nothing. Every
+ * register access it makes goes through these two callbacks, so logging each one
+ * makes the last line before a hang name the exact register. Gated by
+ * dagu-a650-trace=1 and bounded, because the console is slow and a runaway loop
+ * would flood the 1 MiB log buffer. */
+static unsigned g_traceWrites;
+static unsigned g_traceReads;
+#define DAGU_TRACE_MAX 400u
+
+static bool
+dagu_trace_on(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		int value = 0;
+		PE_parse_boot_argn("dagu-a650-trace", &value, sizeof(value));
+		cached = value ? 1 : 0;
+	}
+	return cached == 1;
+}
+
 int PeerRead32(void *, unsigned window, size_t offset, uint32_t *out)
 {
 	if (window >= kWinCount || !out || !g_win[window].addr ||
 	    offset + 4u > kWindows[window].bytes) {
 		return -1;
 	}
-	*out = *reinterpret_cast<const volatile uint32_t *>(g_win[window].addr + offset);
+	/* Log before the access and log the address, not the value: a hung read never
+	 * returns, so the line that identifies it has to be written first. */
+	if (dagu_trace_on() && g_traceReads < DAGU_TRACE_MAX) {
+		kprintf("dagu-a650-trace: r%d win=%u off=0x%05x reading...\n",
+		        g_traceReads++, window, (unsigned)offset);
+	}
+	*out = *reinterpret_cast<volatile uint32_t *>(g_win[window].addr + offset);
+	if (dagu_trace_on() && g_traceReads <= DAGU_TRACE_MAX) {
+		kprintf("dagu-a650-trace:   -> 0x%08x\n", *out);
+	}
 	return 0;
 }
 
@@ -115,6 +151,10 @@ int PeerWrite32(void *, unsigned window, size_t offset, uint32_t value)
 	if (window >= kWinCount || !g_win[window].addr ||
 	    offset + 4u > kWindows[window].bytes) {
 		return -1;
+	}
+	if (dagu_trace_on() && g_traceWrites < DAGU_TRACE_MAX) {
+		kprintf("dagu-a650-trace: w%d win=%u off=0x%05x val=0x%08x\n",
+		        g_traceWrites++, window, (unsigned)offset, value);
 	}
 	*reinterpret_cast<volatile uint32_t *>(g_win[window].addr + offset) = value;
 	return 0;
@@ -385,7 +425,7 @@ dagu_adreno_start(void)
  * against plans/GPU/ADRENO650-DESIGN.md section 2.
  * ------------------------------------------------------------------------- */
 
-#define DAGU_ADRENO_MAX_LEVEL 7u
+#define DAGU_ADRENO_MAX_LEVEL 10u
 
 /* One line per phase, all at the same prefix so a single grep collects the flow. */
 static void
@@ -402,6 +442,20 @@ dagu_adreno_report_phases(unsigned level)
 			if (m4 == 0 && level >= 6u) {
 				const int m6a = dagu_adreno_phase_m6a();
 				kprintf("DAGU-ADRENO: M6a rc=%d\n", m6a);
+			}
+			if (m4 == 0 && level >= 7u) {
+				const int m6b1 = dagu_adreno_phase_m6b1();
+				kprintf("DAGU-ADRENO: M6b1 rc=%d\n", m6b1);
+			}
+			if (m4 == 0 && level >= 8u) {
+				const int m6d = dagu_adreno_phase_m6d();
+				kprintf("DAGU-ADRENO: M6d rc=%d\n", m6d);
+			}
+			/* Level 9 skips the plain canary: M7 enables the GMU clocks first and
+			 * then does the same read, so the two are not run back to back. */
+			if (m4 == 0 && level >= 10u) {
+				const int m7 = dagu_adreno_phase_m7();
+				kprintf("DAGU-ADRENO: M7 rc=%d\n", m7);
 			}
 		}
 	}
@@ -840,5 +894,189 @@ dagu_adreno_phase_m6a(void)
 	        scr0, scr0 & 1u, (scr0 >> 6) & 3u);
 
 	kprintf("DAGU-ADRENO: M6a complete, all three reads survived\n");
+	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * M6b-1 (2026-11-22): validate the four GMU memory regions before the kit is
+ * allowed to touch any register.
+ *
+ * The first GMU load attempt stopped inside A650GmuLoadAndStartHfi with no
+ * return, and the addresses it printed looked like they might sit in the MMIO
+ * window rather than DRAM. If a region really landed at the GMU base, loading
+ * the firmware would overwrite the GMU registers and the hang follows.
+ *
+ * So this level allocates the same four regions, prints exact addresses, checks
+ * each one against the DRAM range the device tree declares, and proves the
+ * mapping works by writing a pattern through the CPU pointer and reading it
+ * back. It calls nothing and writes no register.
+ * ------------------------------------------------------------------------- */
+
+/* The device tree memory node: memory@c0000000 = 0xc0000000 + 0x1c0000000. */
+#define DAGU_DRAM_BASE 0xc0000000ull
+#define DAGU_DRAM_END  0x280000000ull
+
+static bool
+dagu_region_in_dram(const char *name, uint64_t pa, uint64_t bytes)
+{
+	const bool inside = pa >= DAGU_DRAM_BASE && (pa + bytes) <= DAGU_DRAM_END;
+	kprintf("DAGU-ADRENO: M6b1 %s pa=0x%llx bytes=0x%llx end=0x%llx %s\n",
+	        name, (unsigned long long)pa, (unsigned long long)bytes,
+	        (unsigned long long)(pa + bytes),
+	        inside ? "in DRAM" : "NOT IN DRAM");
+	return inside;
+}
+
+static int
+dagu_adreno_phase_m6b1(void)
+{
+	bool ok = true;
+
+	Region icache = {}, dummy = {}, log = {}, hfi = {};
+	if (!AllocRegion(&icache, kIcacheBytes) || !AllocRegion(&dummy, kDummyBytes) ||
+	    !AllocRegion(&log, kLogBytes) || !AllocRegion(&hfi, kHfiBytes)) {
+		kprintf("DAGU-ADRENO: M6b1 allocation failed\n");
+		return -1;
+	}
+
+	ok &= dagu_region_in_dram("icache", icache.physical, kIcacheBytes);
+	ok &= dagu_region_in_dram("dummy",  dummy.physical,  kDummyBytes);
+	ok &= dagu_region_in_dram("log",    log.physical,    kLogBytes);
+	ok &= dagu_region_in_dram("hfi",    hfi.physical,    kHfiBytes);
+
+	/* The CPU pointer has to be usable, because the firmware is copied through it.
+	 * Write a distinct pattern into each region and read it back; a descriptor that
+	 * maps the wrong pages fails here instead of inside the load. */
+	struct { const char *name; Region *r; uint32_t magic; } regions[] = {
+		{ "icache", &icache, 0xa650ca01u },
+		{ "dummy",  &dummy,  0xa650ca02u },
+		{ "log",    &log,    0xa650ca03u },
+		{ "hfi",    &hfi,    0xa650ca04u },
+	};
+	for (unsigned i = 0; i < sizeof(regions) / sizeof(regions[0]); ++i) {
+		volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(regions[i].r->cpu);
+		if (!p) {
+			kprintf("DAGU-ADRENO: M6b1 %s has no cpu pointer\n", regions[i].name);
+			ok = false;
+			continue;
+		}
+		p[0] = regions[i].magic;
+		p[regions[i].r->bytes / 4u - 1u] = ~regions[i].magic;
+		__asm__ volatile("dsb sy" ::: "memory");
+		const bool first = p[0] == regions[i].magic;
+		const bool last = p[regions[i].r->bytes / 4u - 1u] == ~regions[i].magic;
+		kprintf("DAGU-ADRENO: M6b1 %s self-test first=%u last=%u %s\n",
+		        regions[i].name, first ? 1u : 0u, last ? 1u : 0u,
+		        (first && last) ? "ok" : "FAILED");
+		ok &= first && last;
+	}
+
+	IOFreeContiguous(icache.cpu, kIcacheBytes);
+	IOFreeContiguous(dummy.cpu, kDummyBytes);
+	IOFreeContiguous(log.cpu, kLogBytes);
+	IOFreeContiguous(hfi.cpu, kHfiBytes);
+
+	kprintf("DAGU-ADRENO: M6b1 %s\n", ok ? "all regions usable" : "regions REJECTED");
+	return ok ? 0 : -1;
+}
+
+/* ---------------------------------------------------------------------------
+ * M6d (2026-11-22): the GMU register canary.
+ *
+ * LoadAndStartHfi's first act is a read of GMU_CM3_SYSRESET, and the traced build
+ * produced no trace line at all, which is what a hung read looks like. The likely
+ * reason is that the GMU's own clock is still off: only the SMMU vote clock was
+ * enabled in M5, while the kit's own step-6 stub still says
+ * "vote GPLL0 and set gpu_cc_gmu_clk_src=200MHz, 5 branches (WRITE, not wired)".
+ *
+ * So this reads one GMU register and nothing else. If the machine stops here, the
+ * GMU block is not clocked and the clock sequence is the next thing to build.
+ * ------------------------------------------------------------------------- */
+static int
+dagu_adreno_phase_m6d(void)
+{
+	if (!dagu_gpu_map(5u /* Gmu */)) {
+		kprintf("DAGU-ADRENO: M6d map gmu failed\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M6d canary: reading GMU_CM3_SYSRESET @gmu+0x%05x ...\n", 0x5000u);
+	uint32_t value = 0;
+	if (dagu_gpu_read32(nullptr, 5u, 0x5000u, &value)) {
+		kprintf("DAGU-ADRENO: M6d canary read error\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M6d canary ok, GMU_CM3_SYSRESET=0x%08x\n", value);
+	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * M7 (2026-11-22): enable the GMU clocks, then read the GMU block again.
+ *
+ * M6d proved the GMU window stalls the bus: reading GMU_CM3_SYSRESET printed its
+ * "reading" line and the machine stopped. A block that stalls on access is a
+ * block without a clock, and the only clock we turned on so far is the SMMU vote,
+ * not the GMU's own.
+ *
+ * The kit already has the sequence, so it is used rather than reinvented:
+ *   A650GpuBringup(io, 3, ...)   - GCC read, GPUCC read, CX power-on, and the two
+ *                                  domain clocks; every step checks before it
+ *                                  writes, so running it after M4/M5 is a no-op.
+ *   A650GmuClocksEnable(io, r, o) - "mode 6: after mode 3, the GMU clocks (200 MHz)".
+ *
+ * The canary runs immediately afterwards: if the same read that killed the last
+ * build now returns a value, the clocks were the cause and the GMU is reachable.
+ * ------------------------------------------------------------------------- */
+
+static int
+dagu_adreno_phase_m7(void)
+{
+	/* Windows the kit's mode 3 and mode 6 touch. */
+	const unsigned have = (1u << 0) | (1u << 2);   /* GccGpu | Gpucc */
+	if (!dagu_gpu_map(0u) || !dagu_gpu_map(2u)) {
+		kprintf("DAGU-ADRENO: M7 map failed gcc=%d gpucc=%d\n",
+		        g_gpuAddr[0] ? 1 : 0, g_gpuAddr[2] ? 1 : 0);
+		return -1;
+	}
+
+	A650GpuIo io;
+	io.cookie = nullptr;
+	io.read32 = dagu_gpu_read32;
+	io.write32 = dagu_gpu_write32;
+	io.barrier = dagu_gpu_barrier;
+	io.delay_us = dagu_gpu_delay_us;
+
+	A650GpuResult bringup;
+	A650GpuBringup(&io, 3u, have, &bringup);
+	kprintf("DAGU-ADRENO: M7 bringup mode3 gcc=%u cc=%u powered_cx=%u clocks=%u "
+	        "cx_gdscr=0x%08x\n",
+	        (unsigned)bringup.gcc, (unsigned)bringup.cc,
+	        bringup.powered_cx, bringup.powered_clocks, bringup.cx_gdscr);
+
+	A650GmuClocksResult clocks;
+	const int rc = A650GmuClocksEnable(&io, &bringup, &clocks);
+	kprintf("DAGU-ADRENO: M7 clocks rc=%d step=%u failed=%d rcg_polls=%u branch_polls=%u\n",
+	        rc, clocks.step, clocks.failed, clocks.rcg_polls, clocks.branch_polls);
+	kprintf("DAGU-ADRENO: M7 clocks vote=0x%08x gmu_cmd=0x%08x gmu_cfg=0x%08x "
+	        "cx_gmu=0x%08x ahb=0x%08x\n",
+	        clocks.vote, clocks.gmu_cmd, clocks.gmu_cfg, clocks.cx_gmu, clocks.ahb);
+
+	if (rc != 0) {
+		kprintf("DAGU-ADRENO: M7 clocks failed, not touching the GMU\n");
+		return rc;
+	}
+
+	/* The canary that killed the previous build. */
+	if (!dagu_gpu_map(5u /* Gmu */)) {
+		kprintf("DAGU-ADRENO: M7 map gmu failed\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M7 canary: reading GMU_CM3_SYSRESET ...\n");
+	uint32_t value = 0;
+	if (dagu_gpu_read32(nullptr, 5u, 0x5000u, &value)) {
+		kprintf("DAGU-ADRENO: M7 canary read error\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M7 canary OK, GMU_CM3_SYSRESET=0x%08x (GMU block is reachable now)\n",
+	        value);
 	return 0;
 }
