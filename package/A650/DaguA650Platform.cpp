@@ -37,6 +37,7 @@ extern "C" {
 /* Defined at the bottom of this file; the level ladder calls it before the
  * definition appears, so the prototype has to sit at file scope up here. */
 static int dagu_adreno_phase_m3(void);
+static int dagu_adreno_phase_m4(void);
 }
 
 extern "C" void IODelay(unsigned microseconds);
@@ -392,6 +393,10 @@ dagu_adreno_report_phases(unsigned level)
 	if (level >= 3u) {
 		const int m3 = dagu_adreno_phase_m3();
 		kprintf("DAGU-ADRENO: M3 rc=%d\n", m3);
+		if (m3 == 0 && level >= 4u) {
+			const int m4 = dagu_adreno_phase_m4();
+			kprintf("DAGU-ADRENO: M4 rc=%d\n", m4);
+		}
 	}
 
 	/* Everything below needs writes. Only the plan is printed. */
@@ -589,4 +594,105 @@ dagu_adreno_phase_m3(void)
 	kprintf("DAGU-ADRENO: M3 cfg_ahb=0x%08x memnoc=0x%08x dvm=0x%08x misc=0x%08x "
 	        "pll_vote=0x%08x\n", r.cfg_ahb, r.memnoc, r.dvm, r.misc, r.pll_vote);
 	return r.io_error ? -1 : 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * M4 (2026-11-22): CX domain power-on, following the vendor driver rather than
+ * the kit.
+ *
+ * The kit's A650GpuBringup mode 3 clears SW_COLLAPSE straight away. The vendor
+ * gdsc-regulator.c does three things first (gdsc_enable, around :211-250):
+ *
+ *   1. if (sc->bus_handle) msm_bus_scale_client_update_request(bus, 1);
+ *   2. if (sc->root_en)    clk_prepare_enable(sc->clocks[root_clk_idx]);
+ *   3. regmap_read(REG_OFFSET); if (regval & HW_CONTROL_MASK) return -EBUSY;
+ *
+ * Step 3 is the one that matters here and the one the kit omits: when the
+ * domain is under hardware control, software writing SW_COLLAPSE is invalid.
+ * We have neither a bus framework nor a clk framework, so steps 1 and 2 cannot
+ * be reproduced; step 3 can, and it turns an invalid write into a log line.
+ *
+ * Bit layout from gdsc-regulator.c:28-35:
+ *   PWR_ON_MASK        BIT(31)
+ *   RETAIN_FF_ENABLE   BIT(11)
+ *   SW_OVERRIDE        BIT(2)
+ *   HW_CONTROL         BIT(1)
+ *   SW_COLLAPSE        BIT(0)
+ *
+ * Register address verified against the live device tree on 2026-11-22:
+ * /proc/device-tree/soc/qcom,gdsc@3d9106c has reg = <0x03d9106c 0x4> and
+ * regulator-name = "gpu_cx_gdsc", and both GDSCs read state=disabled in idle.
+ * ------------------------------------------------------------------------- */
+
+#define DAGU_GPUCC_OFF_CX_GDSCR 0x106cu   /* 0x3d90000 + 0x106c = 0x3d9106c */
+
+#define DAGU_GDSCR_PWR_ON       (1u << 31)
+#define DAGU_GDSCR_HW_CONTROL   (1u << 1)
+#define DAGU_GDSCR_SW_COLLAPSE  (1u << 0)
+
+/* qcom,gds-timeout in the device tree is 500; treat it as microseconds and give
+ * the poll the same ceiling. */
+#define DAGU_GDSCR_POLL_US      500u
+
+static int
+dagu_adreno_phase_m4(void)
+{
+	if (!dagu_gpu_map(2u /* Gpucc */)) {
+		kprintf("DAGU-ADRENO: M4 map gpucc=0x3d90000 failed\n");
+		return -1;
+	}
+
+	uint32_t gdscr = 0;
+	if (dagu_gpu_read32(nullptr, 2u, DAGU_GPUCC_OFF_CX_GDSCR, &gdscr)) {
+		kprintf("DAGU-ADRENO: M4 read cx_gdscr failed\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M4 cx_gdscr=0x%08x pwr_on=%u hw_control=%u sw_collapse=%u\n",
+	        gdscr,
+	        (gdscr & DAGU_GDSCR_PWR_ON) ? 1u : 0u,
+	        (gdscr & DAGU_GDSCR_HW_CONTROL) ? 1u : 0u,
+	        (gdscr & DAGU_GDSCR_SW_COLLAPSE) ? 1u : 0u);
+
+	/* Vendor gdsc-regulator.c refuses here; so do we. */
+	if (gdscr & DAGU_GDSCR_HW_CONTROL) {
+		kprintf("DAGU-ADRENO: M4 refused: domain is under hardware control "
+		        "(HW_CONTROL bit1 set), not writing SW_COLLAPSE\n");
+		return -1;
+	}
+	if (gdscr & DAGU_GDSCR_PWR_ON) {
+		kprintf("DAGU-ADRENO: M4 already on (PWR_ON bit31 set), nothing to write\n");
+		return 0;
+	}
+
+	/* The power-on write: clear SW_COLLAPSE, leave every other bit as read. */
+	const uint32_t want = gdscr & ~DAGU_GDSCR_SW_COLLAPSE;
+	kprintf("DAGU-ADRENO: M4 write cx_gdscr 0x%08x -> 0x%08x\n", gdscr, want);
+	if (dagu_gpu_write32(nullptr, 2u, DAGU_GPUCC_OFF_CX_GDSCR, want)) {
+		kprintf("DAGU-ADRENO: M4 write failed\n");
+		return -1;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	/* Poll PWR_ON the way gdsc_toggle_logic does. */
+	unsigned waited = 0;
+	uint32_t now = 0;
+	for (;;) {
+		if (dagu_gpu_read32(nullptr, 2u, DAGU_GPUCC_OFF_CX_GDSCR, &now)) {
+			kprintf("DAGU-ADRENO: M4 poll read failed at %uus\n", waited);
+			return -1;
+		}
+		if (now & DAGU_GDSCR_PWR_ON) {
+			break;
+		}
+		if (waited >= DAGU_GDSCR_POLL_US) {
+			kprintf("DAGU-ADRENO: M4 timeout after %uus, cx_gdscr=0x%08x "
+			        "(PWR_ON never set)\n", waited, now);
+			return -1;
+		}
+		dagu_gpu_delay_us(nullptr, 10);
+		waited += 10;
+	}
+
+	kprintf("DAGU-ADRENO: M4 CX on after %uus, cx_gdscr=0x%08x\n", waited, now);
+	return 0;
 }
