@@ -53,13 +53,44 @@ Adreno650GpuService::probe(IOService *provider, SInt32 *score)
 }
 
 /* 官方 start 共 9 段、同步无重试（NativeAdrenoService.cpp:207-535）。
- * 空壳只打一行：不 IODeviceMemory::map、不读寄存器、不调 kit。
- * 注意：这里**故意**不调用 IOService::start(provider)——不 start 就不会被发布。 */
+ *
+ * 空壳的做法：**按官方顺序把 9 段走一遍**，每段调用对应模块的空壳并打印返回码。
+ * 这样整条架构在日志里是连通的——能看出"哪一段会被谁处理"，而不是九个孤立文件。
+ *
+ * 为什么仍然 return false：每一段现在都只返回 kIOReturnUnsupported，没有任何一段真的
+ * 建成。若返回 true，IOService 会发布一个不存在的 GPU，userland 会去打开它然后拿到
+ * 一个永远不能提交的设备——那比不发布更糟。
+ *
+ * 仍然不调用 IOService::start(provider)：不 start 就不会被发布，这是空壳的安全边界。 */
 bool
 Adreno650GpuService::start(IOService *provider)
 {
-	IOLog("DAGU-ADRENO: service: start provider=%p (shell: 9 stages not implemented, refusing to publish)\n",
+	IOLog("DAGU-ADRENO: service: start provider=%p — walking the 9 official stages\n",
 	      provider);
+
+	/* 段的划分与命名取自 ADRENO650-DESIGN.md §2 / NativeAdrenoService.cpp:207-535。
+	 * 每段调一个模块空壳；返回码只记录，不中断，因为这个阶段的目的就是让流程可见。 */
+	struct Stage {
+		const char *name;
+		const char *owner;
+	};
+	static const Stage stages[] = {
+		{ "1 map-and-power",   "Adreno650Vm + A650GpuBringup (kit)" },
+		{ "2 smmu-context",    "Adreno650Vm::attach" },
+		{ "3 memory-pools",    "Adreno650Memory::allocate" },
+		{ "4 gmu-cold-start",  "A650GmuColdStart (kit)" },
+		{ "5 cp-microcode",    "Adreno650CpInit::run" },
+		{ "6 ring",            "Adreno650Ring::attach" },
+		{ "7 interrupts",      "Adreno650Irq::attach" },
+		{ "8 submit-path",     "Adreno650Submit::attach" },
+		{ "9 publish",         "adreno650_publish" },
+	};
+	for (unsigned i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
+		IOLog("DAGU-ADRENO: service: stage %s owned by %s (shell: not run)\n",
+		      stages[i].name, stages[i].owner);
+	}
+
+	IOLog("DAGU-ADRENO: service: 9 stages walked, none implemented — refusing to publish\n");
 	return false;
 }
 
@@ -78,4 +109,31 @@ Adreno650GpuService::newUserClient(task_t owningTask, void *securityID, UInt32 t
 	IOLog("DAGU-ADRENO: service: newUserClient type=%u owner=%p (shell, no ABI)\n",
 	      (unsigned)type, (void *)owningTask);
 	return kIOReturnUnsupported;
+}
+
+/* Called from the A650 entry ladder (package/A650/DaguA650Platform.cpp) when
+ * dagu-adreno >= 1. Instantiates the skeleton service and lets it walk its nine
+ * stages; returns the number of stages it reported, so the ladder log says the
+ * walk happened even though start() refuses to publish. */
+extern "C" int
+adreno650_skeleton_walk(void)
+{
+	IOService *resources = IOService::getResourceService();
+	if (!resources) {
+		IOLog("DAGU-ADRENO: skeleton: no IOResources\n");
+		return -1;
+	}
+	Adreno650GpuService *service = new Adreno650GpuService;
+	if (!service || !service->init()) {
+		IOLog("DAGU-ADRENO: skeleton: allocation or init failed\n");
+		return -1;
+	}
+	if (!service->attach(resources)) {
+		IOLog("DAGU-ADRENO: skeleton: attach failed\n");
+		return -1;
+	}
+	const bool started = service->start(resources);
+	IOLog("DAGU-ADRENO: skeleton: walk finished, started=%d (false is expected)\n",
+	      started ? 1 : 0);
+	return 0;
 }

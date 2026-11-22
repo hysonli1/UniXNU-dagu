@@ -414,6 +414,10 @@ dagu_adreno_report_phases(unsigned level)
 	}
 }
 
+/* package/Adreno650: walks the nine official stages and refuses to publish.
+ * Weak so the module can be left out without breaking the link. */
+extern "C" int adreno650_skeleton_walk(void) __attribute__((weak_import));
+
 int
 dagu_adreno_run(void)
 {
@@ -434,6 +438,12 @@ dagu_adreno_run(void)
 		return 0;
 	}
 
+	/* The skeleton module (package/Adreno650) walks the nine official stages and
+	 * refuses to publish; the M1 service below is the one that does publish a node.
+	 * Both run so the log shows the whole architecture, not one half of it. */
+	if (adreno650_skeleton_walk) {
+		kprintf("DAGU-ADRENO: skeleton walk rc=%d\n", adreno650_skeleton_walk());
+	}
 	rc = dagu_adreno_start();
 	kprintf("DAGU-ADRENO: M1 service rc=%d\n", rc);
 	if (rc != 0) {
