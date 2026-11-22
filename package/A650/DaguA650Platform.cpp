@@ -485,7 +485,7 @@ dagu_adreno_run(void)
 
 /* A650GmuPower.h:51-52 — seven windows, numbering must match the kit. */
 #define DAGU_GPU_WINDOWS 7
-#define DAGU_GPU_HAVE_GCC  ((1u << 0) | (1u << 1))   /* GccGpu | GccVote */
+#define DAGU_GPU_HAVE_GCC  (1u << 0)   /* GccGpu only: the GccVote read is the suspect */
 
 static const struct {
 	uint64_t base;
