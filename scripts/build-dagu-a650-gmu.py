@@ -211,6 +211,30 @@ def main():
                          + (result.stderr or "")[-6000:])
     objects.append(platform_obj)
 
+    # Adreno650 skeleton (2026-11-22). The eight files are stubs:每一 个函数只打一行
+    # DAGU-ADRENO 日志并返回 kIOReturnUnsupported，没有寄存器访问、没有 DMA、不注册中断。
+    # They are compiled now so the whole module is known to build together rather than
+    # being a pile of files nobody has ever passed through the compiler. Nothing calls
+    # them yet, so they are dead code until a later step wires one in.
+    adreno_dir = device / "package/Adreno650"
+    adreno_objects = []
+    if adreno_dir.is_dir():
+        for source in sorted(adreno_dir.glob("*.cpp")):
+            obj = out / (source.stem + ".o")
+            # The stubs keep their state members for the implementation that will fill
+            # them in, so unused-private-field must not be an error here.
+            result = run(command_for(cxx_record, source, obj,
+                                     ["-fno-exceptions", "-fno-rtti",
+                                      "-Wno-unused-private-field"] + includes),
+                         cwd=cxx_record["directory"],
+                         log_path=out / (source.stem + "-compile.log"))
+            if result.returncode:
+                raise SystemExit(source.name + " compile failed:" + (result.stdout or "")[-4000:]
+                                 + (result.stderr or "")[-4000:])
+            adreno_objects.append(obj)
+        objects.extend(adreno_objects)
+        print(f"DaguA650Gmu: adreno skeleton {len(adreno_objects)} objects")
+
     # The four NativeUfs link adapters are C++ too.
     stubs_source = device / "package" / STUBS
     if not stubs_source.is_file():
