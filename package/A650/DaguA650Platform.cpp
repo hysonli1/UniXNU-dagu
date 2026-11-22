@@ -38,6 +38,7 @@ extern "C" {
  * definition appears, so the prototype has to sit at file scope up here. */
 static int dagu_adreno_phase_m3(void);
 static int dagu_adreno_phase_m4(bool write_ok);
+static int dagu_adreno_phase_m6a(void);
 }
 
 extern "C" void IODelay(unsigned microseconds);
@@ -396,6 +397,12 @@ dagu_adreno_report_phases(unsigned level)
 		if (m3 == 0 && level >= 4u) {
 			const int m4 = dagu_adreno_phase_m4(level >= 5u);
 			kprintf("DAGU-ADRENO: M4 rc=%d\n", m4);
+			/* M6a probes the GPU and SMMU blocks, which only makes sense with
+			 * CX powered, so it hangs off the same chain. */
+			if (m4 == 0 && level >= 6u) {
+				const int m6a = dagu_adreno_phase_m6a();
+				kprintf("DAGU-ADRENO: M6a rc=%d\n", m6a);
+			}
 		}
 	}
 
@@ -758,5 +765,80 @@ dagu_adreno_phase_m4(bool write_ok)
 		        vnow, vwait, (vnow & DAGU_CBCR_CLK_OFF) ? 1u : 0u);
 	}
 	kprintf("DAGU-ADRENO: M5 complete\n");
+	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * M6a (2026-11-22): probe the GPU and SMMU blocks one register at a time.
+ *
+ * plans/GPU/HISTORY.md records that reading GPU CSRs used to hang the bus, that
+ * rbbm_status was the one read that worked, and that a hung read leaves no log
+ * at all. So this walks the registers in the order that history suggests,
+ * printing a line before each one: if the machine stops, the last line names the
+ * register that did it.
+ *
+ * What the values tell us:
+ *   GBIF_HALT (GPU+0xf114) - the vendor clears it before every GMU boot when
+ *     adreno_has_gbif() is true (a6xx and not a630, so true for a650);
+ *     a6xx_gmu.c:381. Our kit never touches it.
+ *   SMMU sCR0 (GR0+0x000)  - whether the SMMU is bypassed. The four GMU regions
+ *     are handed over with iova == physical and no context bank configured, so
+ *     identity only works if the SMMU is not translating.
+ *
+ * Offsets: A6XX_GBIF_HALT is 0x3c45 in a6xx_reg.h, a dword offset from the GPU
+ * base, so 0x3d00000 + 0x3c45*4 = 0x3d0f114. RBBM_STATUS is GPU+0x004.
+ * ------------------------------------------------------------------------- */
+
+#define DAGU_GPU_OFF_RBBM_STATUS 0x004u
+#define DAGU_GPU_OFF_GBIF_HALT   0xf114u   /* 0x3c45 * 4 */
+#define DAGU_GPU_WIN  4u                   /* A650GpuWinGpu  */
+#define DAGU_SMMU_WIN 3u                   /* A650GpuWinSmmu */
+#define DAGU_SMMU_OFF_SCR0 0x000u
+
+static int
+dagu_adreno_phase_m6a(void)
+{
+	uint32_t value = 0;
+
+	/* 1. The GPU block. History says rbbm_status is the read that worked. */
+	kprintf("DAGU-ADRENO: M6a map gpu=0x3d00000 smmu=0x3da0000\n");
+	if (!dagu_gpu_map(DAGU_GPU_WIN)) {
+		kprintf("DAGU-ADRENO: M6a map gpu failed\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M6a read rbbm_status @0x%05x ...\n", DAGU_GPU_OFF_RBBM_STATUS);
+	if (dagu_gpu_read32(nullptr, DAGU_GPU_WIN, DAGU_GPU_OFF_RBBM_STATUS, &value)) {
+		kprintf("DAGU-ADRENO: M6a rbbm_status read error\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M6a rbbm_status=0x%08x\n", value);
+
+	/* 2. GBIF halt, the write the vendor does before booting the GMU. */
+	kprintf("DAGU-ADRENO: M6a read gbif_halt @0x%05x ...\n", DAGU_GPU_OFF_GBIF_HALT);
+	uint32_t halt = 0;
+	if (dagu_gpu_read32(nullptr, DAGU_GPU_WIN, DAGU_GPU_OFF_GBIF_HALT, &halt)) {
+		kprintf("DAGU-ADRENO: M6a gbif_halt read error\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M6a gbif_halt=0x%08x client_halt=%u "
+	        "(the vendor clears this before every GMU boot)\n",
+	        halt, (halt & 1u) ? 1u : 0u);
+
+	/* 3. The SMMU, which decides whether identity mapping can work. */
+	if (!dagu_gpu_map(DAGU_SMMU_WIN)) {
+		kprintf("DAGU-ADRENO: M6a map smmu failed\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M6a read smmu_scr0 @0x%05x ...\n", DAGU_SMMU_OFF_SCR0);
+	uint32_t scr0 = 0;
+	if (dagu_gpu_read32(nullptr, DAGU_SMMU_WIN, DAGU_SMMU_OFF_SCR0, &scr0)) {
+		kprintf("DAGU-ADRENO: M6a smmu_scr0 read error\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M6a smmu_scr0=0x%08x clientpd=%u gfcfg=%u "
+	        "(clientpd set means the SMMU is not translating)\n",
+	        scr0, scr0 & 1u, (scr0 >> 6) & 3u);
+
+	kprintf("DAGU-ADRENO: M6a complete, all three reads survived\n");
 	return 0;
 }
