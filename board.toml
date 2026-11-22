@@ -175,13 +175,26 @@ title           = "UniXNU - iPadOS 17.7.11"
 skip_setup_tool = "scripts/seed-data-dagu-prefs.py"
 skip_setup_args = ["--no-auto-dim"]
 timeout         = 30
-kernel_args     = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1", "msgbuf=1048576", "data-persist=2",
+kernel_args     = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1",
+                   "msgbuf=1048576",
+                   # kextlog: libkern/c++/OSKext.cpp:1009 的 kext 日志过滤位图；0xff 全开，可看 IOKit 匹配与依赖失败。
+                   "kextlog=0xff",
+                   "data-persist=2",
                    "offline-mobile-graphics-load=1", "vsync=60", "vsync-fixed=1",
                    "offline-legacy-pm=1", "offline-legacy-phase=4", "offline-legacy-register=1",
                    "offline-legacy-gop=1",
                    "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
                    "offline-legacy-retire=1", "offline-legacy-validate=1",
                    "-apfs_shared_datavolume",
+  # 次要核启动（2026-11-22）：官方 docs/zh/xnu/boot-arguments.md:63-64 给出 smp=1 与
+  # armcpu-spi-ipi=1；参考项目 sheng 的每一组 kernel_args 都带这三条。实现在
+  # drivers/ArmCpu/ArmCpu.cpp（PSCI CPU_ON，step 1-7 对应 armcpu_smp_psci_rc[]）。
+  # armcpu-spi-ipi 必须开：该文件注释写明 ICC_SGI1R_EL1 在这块板上不产生中断，
+  # IPI 只能走软件 pend 的 SPI 1008+core。
+  "smp=1",
+  "armcpu-spi-ipi=1",
+  "armcpu-self-ipi=1",
+  "armcpu-diagnostics=1",
                    "dagu-a650=2"]
 
 # [payload]

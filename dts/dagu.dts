@@ -1,6 +1,19 @@
 /dts-v1/;
 /include/ "sm8250.dtsi"
 
+/*
+ * Xiaomi Pad 5 Pro 12.4 (dagu, 22081281AC), SM8250-AC, 8 GB.
+ *
+ * Node definitions live in sm8250.dtsi (taken from linux sm8250.dtsi at
+ * 5b0764a53235d3c77e1ed674e836e1b3fe1a4b1f); this file is board policy only:
+ * memory, reserved regions, cluster types and which peripherals are enabled.
+ *
+ * Reference for the shape of this overlay: refs/UniXNU-sheng/dts/sheng.dts.
+ * Hardware addresses come from the tablet's own stock device tree
+ * (inputs/stock.fdt, summarised by docs/HW-INVENTORY.md), never from the sheng
+ * board file, because that one is an SM8550.
+ */
+
 / {
     model = "Xiaomi Pad 5 Pro 12.4 (dagu)";
     compatible = "xiaomi,dagu", "qcom,sm8250";
@@ -11,19 +24,67 @@
         device_type = "memory";
         reg = <0 0xc0000000 0x1 0xc0000000>;
     };
+
+    // The firmware splash the bootloader leaves behind. The kernel console maps this
+    // range itself (initialize_screen reports b=9C000000, 1600x2560), so the node only
+    // records the region; marking it no-map keeps the allocator off it.
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        splash_region: framebuffer@9c000000 {
+            label = "cont_splash_region";
+            reg = <0 0x9c000000 0 0x2300000>;
+        };
+    };
+
+    // Export the radio before launchd evaluates wifid's device-tree condition, as sheng does.
+    // The driver reports the real MAC at runtime; these nodes only make the hardware visible.
+    wlan {
+        compatible = "qcom,wcn6855";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
+
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "qcom,wcn6855-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <1>;
+        transport-speed = <3200000>;
+        status = "okay";
+    };
 };
 
-// UFS controller and PHY.
-//
-// The nodes are enabled without an "interrupts" property on purpose. Adding one
-// was measured to freeze the boot right after the DarwinBoot bar:
-//
-//   status only                        -> boots, kernel log scrolls
-//   status + interrupts = <0 0x109 4 0> -> freezes after the green bar
-//   status + phys + ufsphy (this file)  -> boots normally
-//
-// The UFS driver polls for completion (ShengUfs keeps interrupts masked), so the
-// property buys nothing and the boot stays regression-free without it.
+/*
+ * Cluster types, so native-smp-type-clusters.patch builds two processor sets and
+ * selects the Edge scheduler. sm8250.dtsi declares cpu0-3 as Cortex-A55 (Silver) and
+ * cpu4-7 as Cortex-A77 (Gold), which is the opposite of sheng's three-plus-five split;
+ * copying its letters would put the little cores in the P set.
+ */
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "E"; };
+&cpu4 { unixnu,cluster-type = "P"; };
+&cpu5 { unixnu,cluster-type = "P"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };
+
+/*
+ * UFS controller and PHY.
+ *
+ * The nodes are enabled without an "interrupts" property on purpose. Adding one
+ * was measured to freeze the boot right after the DarwinBoot bar:
+ *
+ *   status only                        -> boots, kernel log scrolls
+ *   status + interrupts = <0 0x109 4 0> -> freezes after the green bar
+ *   status + phys + ufsphy (this file)  -> boots normally
+ *
+ * The UFS driver polls for completion (NativeUfs keeps interrupts masked), so the
+ * property buys nothing and the boot stays regression-free without it.
+ */
 &ufs {
     status = "okay";
     phys = <&ufsphy>;
@@ -36,3 +97,27 @@
     #phy-cells = <0>;
     lanes-per-direction = <2>;
 };
+
+/*
+ * GPU, GMU and the GPU SMMU stay DISABLED for now.
+ *
+ * The nodes are complete in sm8250.dtsi (reg, interrupts, iommus all present), so
+ * enabling them is one line each. They are off because there is no GPU driver to
+ * bind yet: package/A650 is the GMU cold-start kit, and it is called from a stub,
+ * not from an IOService that would match these nodes. Enabling them first would
+ * only let the kernel try to match a driver that does not exist.
+ *
+ * Turn them on together with DaguAdrenoService, one node at a time, and watch for
+ * the bus lockup that the hand-rolled probe hit (plans/GPU/GPU-STATUS.md):
+ *
+ * &gpu      { status = "okay"; };
+ * &gmu      { status = "okay"; };
+ * &gpu_smmu { status = "okay"; };
+ */
+
+/*
+ * QUPv3 wrapper 0 for the Himax touch controller (SPI). Left disabled until the
+ * touch work starts; enabling it without a driver gains nothing and costs a probe.
+ *
+ * &qupv3_id_0 { status = "okay"; };
+ */

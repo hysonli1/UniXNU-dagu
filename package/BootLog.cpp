@@ -40,7 +40,10 @@ extern struct boot_log_msgbuf *msgbufp;
 enum {
   LogBlock = 4096,
   LogMsgFirst = 1,
-  LogMsgBlocks = 256,   // 1 MiB: the kernel msgbuf cap, set with msgbuf=1048576 in board.toml
+  LogMsgBlocks = 256,   // 1 MiB: MAX_MSG_BSIZE (bsd/sys/msgbuf.h:68) is the kernel cap;
+                        // a larger msgbuf boot-arg is rejected with EINVAL and leaves the
+                        // 128 KiB static default in place.
+
   LogPeriodMs = 400,    // 1 MiB every round at 50 ms would be 20 MB/s of forced-unit writes;
                         // 400 ms keeps the media traffic the 32-block version had.
   LogMaxErrors = 3,

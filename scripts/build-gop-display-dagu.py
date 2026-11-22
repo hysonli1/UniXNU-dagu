@@ -67,6 +67,17 @@ SERVICE_DTOR = 0xfffffff00577b55c
 # This board's patches against the GopFramebuffer sources, applied to a copy of the
 # component before it is compiled (apply_board_patches). Keep them in the device
 # repository: the official checkout is never edited.
+# 2026-11-22 A/B: the soft-guard patch cannot be removed either. It is not a hook: the kernel
+# carries no IOMobileFramebufferLegacy::opaque211/306 at all, only three symbols of that
+# class are bound (ctor, dtor, gMetaClass), and the class has 300+ virtual slots. The patch
+# supplies the two entries the IOKit object walk reaches (e5.toml:592/596: both soft-guarded,
+# answer success once each, walk completes). Without it those slots cannot be resolved and
+# the build refuses with "original-family imports without a verified slot".
+# Both patches are REQUIRED, proven by A/B on 2026-11-22. Without the frame-info one,
+# supportedFrameInfo answers count=0 + kIOReturnUnsupported again; the UI session stalls
+# (exactly what the e5 record R388-R390 describes), the watchdog fires a stackshot, and
+# stackshot_thread_wait_owner_info data-aborts at 93 seconds. Without the soft-guard one
+# the vtable cannot resolve slots 211 and 306 and the build refuses to link.
 BOARD_PATCHES = ['dagu-display-frameinfo.patch', 'dagu-display-softguard.patch']
 
 FIXED_BINDINGS = {
