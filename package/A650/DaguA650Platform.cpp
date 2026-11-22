@@ -625,6 +625,11 @@ dagu_adreno_phase_m3(void)
  * ------------------------------------------------------------------------- */
 
 #define DAGU_GPUCC_OFF_CX_GDSCR 0x106cu   /* 0x3d90000 + 0x106c = 0x3d9106c */
+#define DAGU_GPUCC_OFF_SMMU_VOTE  0x5000u  /* gpu_cc_hlos1_vote_gpu_smmu_clk */
+
+/* clk-branch.c:47 - BRANCH_CLK_OFF is BIT(31); the enable bit is BIT(0). */
+#define DAGU_CBCR_ENABLE      (1u << 0)
+#define DAGU_CBCR_CLK_OFF     (1u << 31)
 
 #define DAGU_GDSCR_PWR_ON       (1u << 31)
 #define DAGU_GDSCR_HW_CONTROL   (1u << 1)
@@ -710,5 +715,48 @@ dagu_adreno_phase_m4(bool write_ok)
 	}
 
 	kprintf("DAGU-ADRENO: M4 CX on after %uus, cx_gdscr=0x%08x\n", waited, now);
+
+	/* The vendor enables the domain clocks right after powering it, and M4a
+	 * measured which ones need it: cc_ahb already reads ENABLE set (0x80000001),
+	 * smmu_vote reads 0x80000000 with ENABLE clear. So only smmu_vote is written,
+	 * and cc_ahb is left alone rather than re-enabled for no reason.
+	 * A powered domain with its SMMU clock still gated is the best explanation for
+	 * why the power-on-only build froze. */
+	uint32_t vote = 0;
+	if (dagu_gpu_read32(nullptr, 2u, DAGU_GPUCC_OFF_SMMU_VOTE, &vote)) {
+		kprintf("DAGU-ADRENO: M5 read smmu_vote failed\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M5 smmu_vote=0x%08x enable=%u\n", vote,
+	        (vote & DAGU_CBCR_ENABLE) ? 1u : 0u);
+	if (!(vote & DAGU_CBCR_ENABLE)) {
+		const uint32_t want_vote = vote | DAGU_CBCR_ENABLE;
+		kprintf("DAGU-ADRENO: M5 write smmu_vote 0x%08x -> 0x%08x\n", vote, want_vote);
+		if (dagu_gpu_write32(nullptr, 2u, DAGU_GPUCC_OFF_SMMU_VOTE, want_vote)) {
+			kprintf("DAGU-ADRENO: M5 write smmu_vote failed\n");
+			return -1;
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+
+		/* BRANCH_CLK_OFF is BIT(31), per the vendor clk-branch.c:47. A voted branch
+		 * may keep CLK_OFF set while hardware-gated, so report the value and only
+		 * fail on a read error, matching how the kit treats these. */
+		unsigned vwait = 0;
+		uint32_t vnow = 0;
+		for (;;) {
+			if (dagu_gpu_read32(nullptr, 2u, DAGU_GPUCC_OFF_SMMU_VOTE, &vnow)) {
+				kprintf("DAGU-ADRENO: M5 smmu_vote poll read failed\n");
+				return -1;
+			}
+			if (!(vnow & DAGU_CBCR_CLK_OFF) || vwait >= DAGU_GDSCR_POLL_US) {
+				break;
+			}
+			dagu_gpu_delay_us(nullptr, 10);
+			vwait += 10;
+		}
+		kprintf("DAGU-ADRENO: M5 smmu_vote now 0x%08x after %uus clk_off=%u\n",
+		        vnow, vwait, (vnow & DAGU_CBCR_CLK_OFF) ? 1u : 0u);
+	}
+	kprintf("DAGU-ADRENO: M5 complete\n");
 	return 0;
 }
