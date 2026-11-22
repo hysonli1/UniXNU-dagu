@@ -98,8 +98,11 @@
     lanes-per-direction = <2>;
 };
 
-/*
- * GPU, GMU and the GPU SMMU stay DISABLED for now.
+/* M0 (2026-11-22): the three GPU nodes are enabled to prove that exposing them
+ * does not disturb the boot. Registers are not touched: nothing matches these
+ * nodes yet, so enabling them only adds the nodes to the ADT.
+ *
+ * GPU, GMU and the GPU SMMU were DISABLED until now.
  *
  * The nodes are complete in sm8250.dtsi (reg, interrupts, iommus all present), so
  * enabling them is one line each. They are off because there is no GPU driver to
@@ -110,10 +113,14 @@
  * Turn them on together with DaguAdrenoService, one node at a time, and watch for
  * the bus lockup that the hand-rolled probe hit (plans/GPU/GPU-STATUS.md):
  *
- * &gpu      { status = "okay"; };
- * &gmu      { status = "okay"; };
- * &gpu_smmu { status = "okay"; };
  */
+/* unixnu,adt-name is what exports a node into the ADT; nodes without it stay in
+ * the hardware DTB only and the kernel never sees them (verified 2026-11-22: the
+ * ADT carried bluetooth/intc/ufshc/ufsphy/wlan, which all have the property, and
+ * none of the GPU nodes). */
+&gpu      { status = "okay"; unixnu,adt-name = "gpu"; };
+&gmu      { status = "okay"; unixnu,adt-name = "gmu"; };
+&gpu_smmu { status = "okay"; unixnu,adt-name = "gpu_smmu"; };
 
 /*
  * QUPv3 wrapper 0 for the Himax touch controller (SPI). Left disabled until the

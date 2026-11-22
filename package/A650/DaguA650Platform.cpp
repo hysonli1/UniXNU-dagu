@@ -282,3 +282,85 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 
 	return status == A650GmuSuccess ? 0 : (int)status;
 }
+
+/* ---------------------------------------------------------------------------
+ * M1 (2026-11-22): the smallest IOService skeleton for the GPU.
+ *
+ * It subclasses IOService, attaches to IOResources and, in start(), only reads
+ * the provider's properties and logs them. It touches no GPU register, maps no
+ * window and does not call the A650 kit, so a wrong address cannot hang the bus
+ * the way the hand-rolled probe did (plans/GPU/HISTORY.md).
+ *
+ * Gated by boot-arg dagu-adreno=<level>; level 1 starts this service only.
+ *
+ * Deliberately in this translation unit rather than its own: the A650 recipe
+ * already compiles DaguA650Platform.cpp as C++, and splitting the module is a
+ * build-system change that M1 does not need. Move it out when the driver grows
+ * a ring and a submit path.
+ * ------------------------------------------------------------------------- */
+
+#include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
+
+class DaguAdrenoService : public IOService {
+	OSDeclareDefaultStructors(DaguAdrenoService)
+public:
+	bool start(IOService *provider) override;
+};
+
+OSDefineMetaClassAndStructors(DaguAdrenoService, IOService)
+
+bool
+DaguAdrenoService::start(IOService *provider)
+{
+	if (!IOService::start(provider)) {
+		IOLog("DAGU-ADRENO: IOService::start failed\n");
+		return false;
+	}
+
+	/* Report what the provider actually is. A node that never reached the ADT would
+	 * show up here as a NULL name, which is exactly the M0 failure mode. */
+	OSString *name = OSDynamicCast(OSString, provider->getProperty("name"));
+	OSString *compat = OSDynamicCast(OSString, provider->getProperty("compatible"));
+	IOLog("DAGU-ADRENO: probe provider=%s name=%s compat=%s\n",
+	      provider ? provider->getMetaClass()->getClassName() : "(null)",
+	      name ? name->getCStringNoCopy() : "(none)",
+	      compat ? compat->getCStringNoCopy() : "(none)");
+	IOLog("DAGU-ADRENO: service up (M1 skeleton, no register access)\n");
+
+	registerService();
+	return true;
+}
+
+/* Called from the entry point when dagu-adreno >= 1. Manual instantiation mirrors
+ * NativeUfs (NativeUfs.cpp:3099-3104): this kernel has no driver matching pass for
+ * board drivers, the board starts them itself. */
+extern "C" int
+dagu_adreno_start(void)
+{
+	IOService *resources = IOService::getResourceService();
+	if (!resources) {
+		IOLog("DAGU-ADRENO: no IOResources\n");
+		return -1;
+	}
+
+	DaguAdrenoService *service = new DaguAdrenoService;
+	if (!service) {
+		IOLog("DAGU-ADRENO: allocation failed\n");
+		return -1;
+	}
+	if (!service->init()) {
+		IOLog("DAGU-ADRENO: init failed\n");
+		return -1;
+	}
+	if (!service->attach(resources)) {
+		IOLog("DAGU-ADRENO: attach failed\n");
+		return -1;
+	}
+	if (!service->start(resources)) {
+		IOLog("DAGU-ADRENO: start failed\n");
+		return -1;
+	}
+	return 0;
+}

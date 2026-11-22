@@ -31,6 +31,17 @@ static unsigned BootArgU(const char *name, unsigned fallback, unsigned maximum)
 void dagu_a650_gmu_run(void)
 {
 	const unsigned level = BootArgU("dagu-a650", 0, 3);
+	/* M1 (2026-11-22): the IOService skeleton runs on its own switch so it can be
+	 * tested with the A650 kit still off. Level 1 starts the service and nothing
+	 * else; it reads no register. See plans/GPU/IMPLEMENTATION.md section 7. */
+	{
+		extern int dagu_adreno_start(void) __attribute__((weak_import));
+		const unsigned adreno = BootArgU("dagu-adreno", 0, 1);
+		if (adreno != 0u && dagu_adreno_start) {
+			const int rc = dagu_adreno_start();
+			kprintf("dagu-adreno: start rc=%d\n", rc);
+		}
+	}
 	if (level == 0u) {
 		return;
 	}
