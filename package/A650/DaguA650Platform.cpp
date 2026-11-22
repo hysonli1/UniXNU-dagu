@@ -37,7 +37,7 @@ extern "C" {
 /* Defined at the bottom of this file; the level ladder calls it before the
  * definition appears, so the prototype has to sit at file scope up here. */
 static int dagu_adreno_phase_m3(void);
-static int dagu_adreno_phase_m4(void);
+static int dagu_adreno_phase_m4(bool write_ok);
 }
 
 extern "C" void IODelay(unsigned microseconds);
@@ -394,7 +394,7 @@ dagu_adreno_report_phases(unsigned level)
 		const int m3 = dagu_adreno_phase_m3();
 		kprintf("DAGU-ADRENO: M3 rc=%d\n", m3);
 		if (m3 == 0 && level >= 4u) {
-			const int m4 = dagu_adreno_phase_m4();
+			const int m4 = dagu_adreno_phase_m4(level >= 5u);
 			kprintf("DAGU-ADRENO: M4 rc=%d\n", m4);
 		}
 	}
@@ -634,8 +634,12 @@ dagu_adreno_phase_m3(void)
  * the poll the same ceiling. */
 #define DAGU_GDSCR_POLL_US      500u
 
+/* write_ok comes from the level ladder: false maps and reads GPUCC only, true
+ * performs the CX power-on. Mapping a window and writing it are different risks
+ * (the GPLL0 page taught us a readable-looking page can be fatal), so they get
+ * their own levels. */
 static int
-dagu_adreno_phase_m4(void)
+dagu_adreno_phase_m4(bool write_ok)
 {
 	if (!dagu_gpu_map(2u /* Gpucc */)) {
 		kprintf("DAGU-ADRENO: M4 map gpucc=0x3d90000 failed\n");
@@ -652,6 +656,18 @@ dagu_adreno_phase_m4(void)
 	        (gdscr & DAGU_GDSCR_PWR_ON) ? 1u : 0u,
 	        (gdscr & DAGU_GDSCR_HW_CONTROL) ? 1u : 0u,
 	        (gdscr & DAGU_GDSCR_SW_COLLAPSE) ? 1u : 0u);
+
+	/* Read-only pass: also report GX and the two clocks the vendor enables right
+	 * after powering CX, so the next level has their starting values in the log. */
+	if (!write_ok) {
+		uint32_t gx = 0, ahb = 0, vote = 0;
+		(void)dagu_gpu_read32(nullptr, 2u, 0x100cu, &gx);          /* GX_GDSCR */
+		(void)dagu_gpu_read32(nullptr, 2u, 0x1078u, &ahb);         /* gpu_cc_ahb_clk */
+		(void)dagu_gpu_read32(nullptr, 2u, 0x5000u, &vote);        /* hlos1_vote gpu_smmu */
+		kprintf("DAGU-ADRENO: M4 read-only gx_gdscr=0x%08x cc_ahb=0x%08x "
+		        "smmu_vote=0x%08x (no write at this level)\n", gx, ahb, vote);
+		return 0;
+	}
 
 	/* Vendor gdsc-regulator.c refuses here; so do we. */
 	if (gdscr & DAGU_GDSCR_HW_CONTROL) {
