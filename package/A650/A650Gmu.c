@@ -264,6 +264,14 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
     {
         const uint32_t mask = r->firmware_version <= 0x20010004u ? 0xffffffffu : 0x1ffu;
         const uint32_t ready = mask == 0xffffffffu ? 0xbabefaceu : 0x100u;
+        /* a6xx_gmu_fw_start writes this before the register batch and calls it
+         * "Turn on TCM retention" (adreno_a6xx_gmu.c:1064). The kit never writes it,
+         * and without it the ITCM/DTCM contents are not retained across the reset
+         * release: the CM3 comes out of reset to empty TCM, runs garbage, touches an
+         * invalid address, and the bus transaction that released it never completes.
+         * That matches what the register trace showed: firmware written and verified,
+         * then an immediate stop on the SYSRESET=0 write with no follow-up read. */
+        if (core_write(d, GMU_GENERAL_7, 1, r) || d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
         if (core_write(d, GMU_CM3_SYSRESET, 1, r) || core_write(d, GMU_PWR_COL_CP_RESP, 0, r) || d->io.barrier(d->io.cookie)) {
             status = A650GmuIoError; goto failed;
         }

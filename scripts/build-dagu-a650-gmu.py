@@ -55,6 +55,12 @@ FIRMWARE_SHA256 = "df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b
 ADRENO_SOURCES = ["AdrenoFirmware.c", "AdrenoHfi.c", "AdrenoHfiStartup.c",
                   "AdrenoHfiVotes.c"]
 
+# ArmSmmu4K: the official kit. The test_*.c files are host tests and are not
+# part of the kernel archive.
+SMMU_SOURCES = ["ArmSmmu4K.c", "ArmSmmu4KAudit.c", "ArmSmmu4KContext.c",
+                "ArmSmmu4KLive.c", "ArmSmmu4KMmio.c", "ArmSmmu4KProgram.c",
+                "ArmSmmu4KStreams.c", "ArmSmmu4KTableMemory.c"]
+
 # Symbols the archive must expose; a rename upstream would fail here rather than at link.
 REQUIRED = ["A650GmuColdStart", "A650GmuLoadAndStartHfi", "A650GmuBuildStartup",
             "A650GmuPowerGx", "A650GmuSetFreq", "dagu_a650_gmu_run",
@@ -133,6 +139,7 @@ def main():
             raise SystemExit(f"kit source missing: {kit / name}")
 
     adreno_kit = unixnu_root(device) / "kits/AdrenoFirmware"
+    smmu_kit = unixnu_root(device) / "kits/ArmSmmu4K"
     if not (adreno_kit / "AdrenoHfiStartup.h").is_file():
         raise SystemExit(f"AdrenoFirmware kit missing: {adreno_kit}")
 
@@ -146,12 +153,14 @@ def main():
     out = (args.directory or tree / "build/dagu-a650-gmu").resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    includes = ["-I", str(kit), "-I", str(adreno_kit)]
+    includes = ["-I", str(kit), "-I", str(adreno_kit),
+                "-I", str(smmu_kit)]
 
     objects = []
     plan = [(kit / name, name) for name in KIT_SOURCES]
     plan.append((entry, ENTRY))
     plan += [(adreno_kit / name, name) for name in ADRENO_SOURCES]
+    plan += [(smmu_kit / name, name) for name in SMMU_SOURCES]
     for source, name in plan:
         if not source.is_file():
             raise SystemExit(f"source missing: {source}")

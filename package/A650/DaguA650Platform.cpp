@@ -33,6 +33,10 @@
 extern "C" {
 #include "A650Gmu.h"
 #include "A650GmuPower.h"
+#include "ArmSmmu4K.h"
+#include "ArmSmmu4KMmio.h"
+#include "ArmSmmu4KContext.h"
+#include "ArmSmmu4KStreams.h"
 
 /* Defined at the bottom of this file; the level ladder calls it before the
  * definition appears, so the prototype has to sit at file scope up here. */
@@ -41,6 +45,11 @@ static int dagu_adreno_phase_m4(bool write_ok);
 static int dagu_adreno_phase_m6a(void);
 static int dagu_adreno_phase_m6d(void);
 static int dagu_adreno_phase_m7(void);
+static int dagu_adreno_phase_m8(void);
+static int dagu_adreno_phase_s1(void);
+static int dagu_adreno_phase_s2a(void);
+static int dagu_adreno_phase_s2b1(void);
+static int dagu_adreno_phase_s2b2(bool attach_stream);
 static int dagu_adreno_phase_m6b1(void);
 }
 
@@ -113,7 +122,7 @@ bool MapWindow(unsigned index)
  * would flood the 1 MiB log buffer. */
 static unsigned g_traceWrites;
 static unsigned g_traceReads;
-#define DAGU_TRACE_MAX 400u
+#define DAGU_TRACE_MAX 2000u
 
 static bool
 dagu_trace_on(void)
@@ -127,6 +136,21 @@ dagu_trace_on(void)
 	return cached == 1;
 }
 
+/* Reads are off by default: the load scans whole windows a word at a time, which
+ * floods the console and exhausts any sane budget before it reaches the writes that
+ * matter. Writes stay on because they are few and they are what hangs. */
+static bool
+dagu_trace_reads_on(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		int value = 0;
+		PE_parse_boot_argn("dagu-a650-trace-reads", &value, sizeof(value));
+		cached = value ? 1 : 0;
+	}
+	return cached == 1;
+}
+
 int PeerRead32(void *, unsigned window, size_t offset, uint32_t *out)
 {
 	if (window >= kWinCount || !out || !g_win[window].addr ||
@@ -134,14 +158,34 @@ int PeerRead32(void *, unsigned window, size_t offset, uint32_t *out)
 		return -1;
 	}
 	/* Log before the access and log the address, not the value: a hung read never
-	 * returns, so the line that identifies it has to be written first. */
-	if (dagu_trace_on() && g_traceReads < DAGU_TRACE_MAX) {
-		kprintf("dagu-a650-trace: r%d win=%u off=0x%05x reading...\n",
-		        g_traceReads++, window, (unsigned)offset);
+	 * returns, so the line that identifies it has to be written first. The "after"
+	 * line repeats the same counter so the two can be paired by eye, and it uses the
+	 * same strictly-less test: with <= the counter floor stopped the "before" lines
+	 * while the "after" ones kept printing, which filled the console with bare values
+	 * and threw away the only information these lines exist for. */
+	/* Reads of the GMU control/status window are always traced when tracing is on.
+	 * These are BYTE offsets: the kit's dword constants 0x4c00..0x5400 land at
+	 * 0x13000..0x15000 here. The first version of this test compared the byte offset
+	 * against the dword constants, which traced the ITCM instead and hid the poll
+	 * read the whole exercise was about.
+	 * the load's poll of GMU_CM3_FW_INIT_RESULT is the first thing that touches the
+	 * GMU after it is released from reset, and that read is the one that has been
+	 * killing the machine. Everything else is off by default because the firmware
+	 * copy does thousands of sequential reads that would exhaust any budget. */
+	const bool control_window = (window == 0u) &&
+	    (unsigned)offset >= 0x13000u && (unsigned)offset < 0x15000u;
+	const bool trace = dagu_trace_on() &&
+	    (dagu_trace_reads_on() || control_window) &&
+	    g_traceReads < DAGU_TRACE_MAX;
+	const unsigned index = g_traceReads;
+	if (trace) {
+		g_traceReads++;
+		kprintf("dagu-a650-trace: r%u win=%u off=0x%05x reading...\n",
+		        index, window, (unsigned)offset);
 	}
 	*out = *reinterpret_cast<volatile uint32_t *>(g_win[window].addr + offset);
-	if (dagu_trace_on() && g_traceReads <= DAGU_TRACE_MAX) {
-		kprintf("dagu-a650-trace:   -> 0x%08x\n", *out);
+	if (trace) {
+		kprintf("dagu-a650-trace: r%u -> 0x%08x\n", index, *out);
 	}
 	return 0;
 }
@@ -152,9 +196,24 @@ int PeerWrite32(void *, unsigned window, size_t offset, uint32_t value)
 	    offset + 4u > kWindows[window].bytes) {
 		return -1;
 	}
-	if (dagu_trace_on() && g_traceWrites < DAGU_TRACE_MAX) {
-		kprintf("dagu-a650-trace: w%d win=%u off=0x%05x val=0x%08x\n",
-		        g_traceWrites++, window, (unsigned)offset, value);
+	if (dagu_trace_on()) {
+		/* Window bytes 0x7000 and up are DTCM (GMU_CM3_DTCM_START 0x1c00 dwords). The
+		 * load died partway into DTCM, so every write from there on is logged in full:
+		 * that is a few hundred lines, and the last one names the exact word. Below
+		 * 0x7000 the writes are the ITCM and icache bulk, where a heartbeat is enough.
+		 *
+		 * The earlier whitelist could not work: during the bulk copy the offsets that
+		 * look like control registers are firmware payload, so matching on offset alone
+		 * logged code words as if they were register values. */
+		const bool in_dtcm = (unsigned)offset >= 0x7000u;
+		if (in_dtcm) {
+			kprintf("dagu-a650-trace: w%u off=0x%05x val=0x%08x\n",
+			        g_traceWrites, (unsigned)offset, value);
+		} else if ((g_traceWrites % 250u) == 0u) {
+			kprintf("dagu-a650-trace: %u writes so far, at win=%u off=0x%05x\n",
+			        g_traceWrites, window, (unsigned)offset);
+		}
+		g_traceWrites++;
 	}
 	*reinterpret_cast<volatile uint32_t *>(g_win[window].addr + offset) = value;
 	return 0;
@@ -197,6 +256,14 @@ struct Region {
 	IOPhysicalAddress physical;
 	vm_size_t bytes;
 };
+
+/* The four buffers the GPU SMMU maps for SID 5. S2b3 programmes the stream
+ * against these exact allocations, so the GMU firmware load has to write into the
+ * same memory; otherwise the IOVAs the GMU is told to use point at memory nothing
+ * ever filled. Before this the load allocated its own set, which is why routing
+ * the stream alone was not enough. */
+static Region g_smmuRegions[4];
+static bool g_smmuRegionsReady;
 
 bool AllocRegion(Region *r, vm_size_t bytes)
 {
@@ -264,8 +331,18 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 	}
 
 	Region icache = {}, dummy = {}, log = {}, hfi = {};
-	if (!AllocRegion(&icache, kIcacheBytes) || !AllocRegion(&dummy, kDummyBytes) ||
-	    !AllocRegion(&log, kLogBytes) || !AllocRegion(&hfi, kHfiBytes)) {
+	if (g_smmuRegionsReady) {
+		/* The SMMU already translates for these addresses, so the firmware must be
+		 * loaded into them. A fresh set would leave the GMU reading memory nothing
+		 * ever wrote. */
+		icache = g_smmuRegions[0];
+		dummy  = g_smmuRegions[1];
+		log    = g_smmuRegions[2];
+		hfi    = g_smmuRegions[3];
+		kprintf("dagu-a650: reusing the SMMU-mapped regions icache=0x%llx hfi=0x%llx\n",
+		        (unsigned long long)icache.physical, (unsigned long long)hfi.physical);
+	} else if (!AllocRegion(&icache, kIcacheBytes) || !AllocRegion(&dummy, kDummyBytes) ||
+	           !AllocRegion(&log, kLogBytes) || !AllocRegion(&hfi, kHfiBytes)) {
 		kprintf("dagu-a650: contiguous allocation failed; nothing started\n");
 		return (int)A650GmuIoError;
 	}
@@ -425,7 +502,7 @@ dagu_adreno_start(void)
  * against plans/GPU/ADRENO650-DESIGN.md section 2.
  * ------------------------------------------------------------------------- */
 
-#define DAGU_ADRENO_MAX_LEVEL 10u
+#define DAGU_ADRENO_MAX_LEVEL 16u
 
 /* One line per phase, all at the same prefix so a single grep collects the flow. */
 static void
@@ -447,7 +524,9 @@ dagu_adreno_report_phases(unsigned level)
 				const int m6b1 = dagu_adreno_phase_m6b1();
 				kprintf("DAGU-ADRENO: M6b1 rc=%d\n", m6b1);
 			}
-			if (m4 == 0 && level >= 8u) {
+			/* Level 8 and 9 only: the bare canary is expected to hang, so it must not
+			 * run in front of M7, which is the build that enables the clocks first. */
+			if (m4 == 0 && level >= 8u && level < 10u) {
 				const int m6d = dagu_adreno_phase_m6d();
 				kprintf("DAGU-ADRENO: M6d rc=%d\n", m6d);
 			}
@@ -456,6 +535,30 @@ dagu_adreno_report_phases(unsigned level)
 			if (m4 == 0 && level >= 10u) {
 				const int m7 = dagu_adreno_phase_m7();
 				kprintf("DAGU-ADRENO: M7 rc=%d\n", m7);
+				if (m7 == 0 && level >= 11u) {
+					const int m8 = dagu_adreno_phase_m8();
+					kprintf("DAGU-ADRENO: M8 rc=%d\n", m8);
+				}
+				/* S1 builds and verifies the SMMU tables. Pure memory, so it cannot
+				 * hang a bus; it sits here so one image exercises the whole chain. */
+				if (level >= 12u && level < 13u) {
+					const int s1 = dagu_adreno_phase_s1();
+					kprintf("DAGU-ADRENO: S1 rc=%d\n", s1);
+				}
+				/* Level 13 reads the SMMU only: no tables needed, so S1 stays off
+				 * and nothing it allocated is in the way. */
+				if (level >= 13u && level < 14u) {
+					const int s2a = dagu_adreno_phase_s2a();
+					kprintf("DAGU-ADRENO: S2a rc=%d\n", s2a);
+				}
+				if (level >= 14u && level < 15u) {
+					const int s2b1 = dagu_adreno_phase_s2b1();
+					kprintf("DAGU-ADRENO: S2b1 rc=%d\n", s2b1);
+				}
+				if (level >= 15u) {
+					const int s2b2 = dagu_adreno_phase_s2b2(level >= 16u);
+					kprintf("DAGU-ADRENO: S2b2 rc=%d\n", s2b2);
+				}
 			}
 		}
 	}
@@ -1078,5 +1181,763 @@ dagu_adreno_phase_m7(void)
 	}
 	kprintf("DAGU-ADRENO: M7 canary OK, GMU_CM3_SYSRESET=0x%08x (GMU block is reachable now)\n",
 	        value);
+	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * M8 (2026-11-22): the first write to the GMU block.
+ *
+ * M7 proved the block is readable once its clocks are on, but GMU_CM3_SYSRESET
+ * read back 0xa5155413 — an uninitialised value, because CX has been off since
+ * boot and the GMU therefore lost all state. The kit's phase 1 requires exactly 1
+ * ("the GMU is held in reset") and would otherwise return Busy.
+ *
+ * So this writes 1 and reads it back. It is deliberately one register and no kit
+ * call: if a write to this block stalls the bus the way reads used to, we learn
+ * that here rather than in the middle of a firmware load.
+ *
+ * GMU_CM3_SYSRESET is dword 0x5000 in the GMU window, the same offset the canary
+ * read.
+ * ------------------------------------------------------------------------- */
+static int
+dagu_adreno_phase_m8(void)
+{
+	if (!dagu_gpu_map(5u /* Gmu */)) {
+		kprintf("DAGU-ADRENO: M8 map gmu failed\n");
+		return -1;
+	}
+
+	uint32_t before = 0;
+	(void)dagu_gpu_read32(nullptr, 5u, 0x5000u, &before);
+	kprintf("DAGU-ADRENO: M8 sysreset before=0x%08x\n", before);
+
+	kprintf("DAGU-ADRENO: M8 writing 1 to GMU_CM3_SYSRESET ...\n");
+	if (dagu_gpu_write32(nullptr, 5u, 0x5000u, 1u)) {
+		kprintf("DAGU-ADRENO: M8 write rejected\n");
+		return -1;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	uint32_t after = 0;
+	if (dagu_gpu_read32(nullptr, 5u, 0x5000u, &after)) {
+		kprintf("DAGU-ADRENO: M8 read back failed\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M8 sysreset after=0x%08x %s\n", after,
+	        (after & 1u) ? "(bit0 set, GMU now held in reset as phase 1 expects)"
+	                     : "(bit0 CLEAR, write did not stick)");
+	if ((after & 1u) == 0u) {
+		return -1;
+	}
+
+	/* a6xx_gmu_start does this first, every boot:
+	 *   if (adreno_has_gbif(device)) kgsl_regwrite(device, A6XX_GBIF_HALT, 0x0);
+	 * with the comment "we may have asserted gbif halt as part of the reset
+	 * sequence which may not get cleared if the gdsc was not reset, so clear it
+	 * before attempting GMU boot". a650 reports has_gbif (every a6xx except a630).
+	 *
+	 * The kit does not do this, and the one reading we had of gbif_halt was taken
+	 * before CX was powered, so it says nothing about the state now. If GBIF is
+	 * halted, the GMU's memory traffic never reaches the SMMU or DRAM and the CM3
+	 * stalls on its first fetch, which deadlocks the interconnect no matter how the
+	 * SMMU is configured. That would explain why every SMMU change so far made no
+	 * difference at all. */
+	if (!dagu_gpu_map(4u /* Gpu */)) {
+		kprintf("DAGU-ADRENO: M8 map gpu for gbif failed\n");
+		return -1;
+	}
+	uint32_t halt = 0;
+	if (dagu_gpu_read32(nullptr, 4u, DAGU_GPU_OFF_GBIF_HALT, &halt)) {
+		kprintf("DAGU-ADRENO: M8 gbif_halt read error\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: M8 gbif_halt before GMU boot = 0x%08x client_halt=%u\n",
+	        halt, (halt & 1u) ? 1u : 0u);
+	if (halt != 0u) {
+		kprintf("DAGU-ADRENO: M8 clearing gbif_halt 0x%08x -> 0x00000000\n", halt);
+		if (dagu_gpu_write32(nullptr, 4u, DAGU_GPU_OFF_GBIF_HALT, 0u)) {
+			kprintf("DAGU-ADRENO: M8 gbif_halt write rejected\n");
+			return -1;
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+		uint32_t cleared = 0;
+		if (dagu_gpu_read32(nullptr, 4u, DAGU_GPU_OFF_GBIF_HALT, &cleared)) {
+			kprintf("DAGU-ADRENO: M8 gbif_halt readback failed\n");
+			return -1;
+		}
+		kprintf("DAGU-ADRENO: M8 gbif_halt now 0x%08x\n", cleared);
+	}
+	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * S1 (2026-11-22): build the GPU SMMU stage-1 tables for the four GMU regions,
+ * then walk them back and check every leaf. No MMIO, no register, no stream.
+ *
+ * Why this exists: the GMU was released from reset with the firmware loaded and
+ * all twelve boot registers correct, and the machine died on the spot. The four
+ * GMU buffers are handed over with fixed IOVAs (0x4000 and 0x6000_0000 plus its
+ * 0x10000/0x20000 offsets, matching kgsl_gmu.c gmu_vma) while their physical
+ * addresses are wherever IOMallocContiguous put them. The SMMU reads as
+ * SMMUEN=0 CLIENTPD=1, so those IOVAs pass through untranslated and the GMU's
+ * first memory access lands on addresses that are not its buffers.
+ *
+ * ArmSmmu4KBuild does the table construction (the earlier note that the kit had
+ * no builder was wrong: it is declared in ArmSmmu4K.h alongside the rest). This
+ * phase proves the tables it produces actually resolve each IOVA to the buffer we
+ * allocated, before anything is programmed into hardware.
+ * ------------------------------------------------------------------------- */
+
+/* ARM LPAE index shifts for a 4 KiB granule. */
+#define DAGU_SMMU_SHIFT_L1 30u
+#define DAGU_SMMU_SHIFT_L2 21u
+#define DAGU_SMMU_SHIFT_L3 12u
+#define DAGU_SMMU_INDEX_MASK 0x1ffu
+#define DAGU_SMMU_TABLE_PAGES 64u
+
+/* Walk the built tables the way the SMMU would and return the physical address a
+ * given IOVA resolves to, or 0 when the walk hits an invalid descriptor. */
+/* Descriptors carry attributes above the output address, so the leaf must be
+ * masked to the output size (40 bits here) or attribute bits come back glued on
+ * top of it and every probe appears to resolve to 0x600000_xxxxxxxx. */
+#define DAGU_SMMU_OAS_MASK 0xfffffffffull
+
+/* Walk the built tables the way the SMMU would and return the physical address a
+ * given IOVA resolves to, or 0 when the walk hits an invalid descriptor.
+ *
+ * Two things this has to get right, both learned the hard way on the host:
+ *   - at levels 1 and 2, bits[1:0] = 0b11 is a NEXT-LEVEL TABLE and 0b01 is a
+ *     BLOCK; only at level 3 is 0b11 a leaf. Treating every 0b11 as a leaf walks
+ *     into the table pages themselves and reports mismatches the tables do not
+ *     have.
+ *   - the descriptor holds a PHYSICAL address while the kernel's PA is not its
+ *     VA, so following a table has to go through the pool's own (pa, va) pair. */
+static uint64_t
+dagu_smmu_translate(const volatile uint64_t *root, unsigned start_level,
+                    uint64_t pool_pa, uintptr_t pool_cpu, uint64_t iova)
+{
+	const volatile uint64_t *table = root;
+	for (unsigned level = start_level; level <= 3u; ++level) {
+		const unsigned shift = level == 1u ? DAGU_SMMU_SHIFT_L1
+		                              : level == 2u ? DAGU_SMMU_SHIFT_L2
+		                                            : DAGU_SMMU_SHIFT_L3;
+		const uint64_t entry = table[(iova >> shift) & DAGU_SMMU_INDEX_MASK];
+		const unsigned bits = (unsigned)(entry & 3u);
+		if (level == 3u) {
+			if (bits != 3u) {
+				return 0;               /* not a page: no mapping */
+			}
+			return (entry & DAGU_SMMU_OAS_MASK & ~0xfffull) + (iova & 0xfffull);
+		}
+		if (bits == 1u) {
+			/* Block descriptor: an L1 block covers 1 GiB, an L2 block 2 MiB. */
+			const uint64_t mask = level == 2u ? 0x1fffffull : 0x3fffffffull;
+			return (entry & DAGU_SMMU_OAS_MASK & ~mask) + (iova & mask);
+		}
+		if (bits != 3u) {
+			return 0;                   /* invalid */
+		}
+		const uint64_t next_pa = entry & ~0xfffull;
+		if (next_pa < pool_pa ||
+		    next_pa >= pool_pa + (uint64_t)DAGU_SMMU_TABLE_PAGES * 4096u) {
+			return 0;                   /* outside the pool: cannot resolve */
+		}
+		table = reinterpret_cast<const volatile uint64_t *>(
+		    pool_cpu + (uintptr_t)(next_pa - pool_pa));
+	}
+	return 0;
+}
+
+static int
+dagu_adreno_phase_s1(void)
+{
+	/* The kit requires the table pool to be caller-owned, contiguous, 4 KiB
+	 * aligned, and not aliased by any range it is asked to map. */
+	IOPhysicalAddress table_pa = 0;
+	void *table_cpu = IOMallocContiguous(DAGU_SMMU_TABLE_PAGES * 4096u, 4096u, &table_pa);
+	if (!table_cpu || !table_pa) {
+		kprintf("DAGU-ADRENO: S1 table pool allocation failed\n");
+		return -1;
+	}
+	memset(table_cpu, 0, DAGU_SMMU_TABLE_PAGES * 4096u);
+	kprintf("DAGU-ADRENO: S1 table pool pa=0x%llx pages=%u\n",
+	        (unsigned long long)table_pa, DAGU_SMMU_TABLE_PAGES);
+
+	/* The same four buffers the load allocates, so the table is built against
+	 * real addresses rather than invented ones. */
+	Region icache = {}, dummy = {}, log = {}, hfi = {};
+	if (!AllocRegion(&icache, kIcacheBytes) || !AllocRegion(&dummy, kDummyBytes) ||
+	    !AllocRegion(&log, kLogBytes) || !AllocRegion(&hfi, kHfiBytes)) {
+		kprintf("DAGU-ADRENO: S1 buffer allocation failed\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: S1 buffers icache=0x%llx dummy=0x%llx log=0x%llx hfi=0x%llx\n",
+	        (unsigned long long)icache.physical, (unsigned long long)dummy.physical,
+	        (unsigned long long)log.physical, (unsigned long long)hfi.physical);
+
+	/* Sorted, disjoint, 4 KiB aligned ranges. The IOVAs are the vendor's gmu_vma
+	 * values and are fixed by the firmware image. Normal non-cacheable, inner
+	 * shareable: these are host DRAM buffers the GMU reads and writes. */
+	ArmSmmu4KRange ranges[4];
+	ranges[0] = (ArmSmmu4KRange){ kIcacheIova, icache.physical, kIcacheBytes,
+	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+	ranges[1] = (ArmSmmu4KRange){ kDummyIova, dummy.physical, kDummyBytes,
+	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+	ranges[2] = (ArmSmmu4KRange){ kLogIova, log.physical, kLogBytes,
+	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+	ranges[3] = (ArmSmmu4KRange){ kHfiIova, hfi.physical, kHfiBytes,
+	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+	for (unsigned i = 0; i < 4u; ++i) {
+		kprintf("DAGU-ADRENO: S1 range %u iova=0x%llx pa=0x%llx bytes=0x%llx\n", i,
+		        (unsigned long long)ranges[i].iova,
+		        (unsigned long long)ranges[i].physical,
+		        (unsigned long long)ranges[i].bytes);
+	}
+
+	/* input_bits 32: the highest IOVA is 0x60020000. output_bits 40: the buffers
+	 * land anywhere in DRAM. leaf_budget covers 4092 icache leaves plus nine
+	 * single pages for dummy, log and hfi. */
+	ArmSmmu4KConfig config = {
+		32u, 40u, (uint64_t)table_pa, 4200u
+	};
+	ArmSmmu4KResult result;
+	memset(&result, 0, sizeof(result));
+	const ArmSmmu4KStatus status = ArmSmmu4KBuild(&config, ranges, 4u,
+	    reinterpret_cast<uint64_t *>(table_cpu), DAGU_SMMU_TABLE_PAGES, &result);
+	kprintf("DAGU-ADRENO: S1 build status=%u root=0x%llx pages=%zu leaves=%zu "
+	        "start_level=%u mair=0x%llx\n",
+	        (unsigned)status, (unsigned long long)result.root_physical,
+	        result.table_pages, result.leaf_pages, result.start_level,
+	        (unsigned long long)result.mair);
+	if (status != ArmSmmu4KSuccess) {
+		kprintf("DAGU-ADRENO: S1 build FAILED, nothing to verify\n");
+		return -1;
+	}
+	if (result.root_physical != (uint64_t)table_pa) {
+		kprintf("DAGU-ADRENO: S1 root does not match the pool we handed over\n");
+		return -1;
+	}
+	if (result.table_pages > DAGU_SMMU_TABLE_PAGES) {
+		kprintf("DAGU-ADRENO: S1 build used %zu pages, more than the %u given\n",
+		        result.table_pages, DAGU_SMMU_TABLE_PAGES);
+		return -1;
+	}
+
+	/* Walk back through the tables for the first, a middle and the last page of
+	 * each range: if the descriptors are wrong the mismatch shows here, not on
+	 * the GMU's first access. */
+	const volatile uint64_t *root =
+	    reinterpret_cast<const volatile uint64_t *>(table_cpu);
+	int mismatches = 0;
+	const uint64_t fixed[4] = { kIcacheIova, kDummyIova, kLogIova, kHfiIova };
+	const uint64_t bytes[4] = { kIcacheBytes, kDummyBytes, kLogBytes, kHfiBytes };
+	const uint64_t phys[4] = { icache.physical, dummy.physical, log.physical, hfi.physical };
+	for (unsigned r = 0; r < 4u; ++r) {
+		const uint64_t probes[3] = { fixed[r], fixed[r] + bytes[r] / 2u,
+		                             fixed[r] + bytes[r] - 0x1000u };
+		for (unsigned k = 0; k < 3u; ++k) {
+			const uint64_t want = phys[r] + (probes[k] - fixed[r]);
+			const uint64_t got = dagu_smmu_translate(root, result.start_level, (uint64_t)table_pa,
+			                            (uintptr_t)table_cpu, probes[k]);
+			if (got != want) {
+				kprintf("DAGU-ADRENO: S1 MISMATCH range=%u iova=0x%llx want=0x%llx got=0x%llx\n",
+				        r, (unsigned long long)probes[k],
+				        (unsigned long long)want, (unsigned long long)got);
+				++mismatches;
+			}
+		}
+	}
+	kprintf("DAGU-ADRENO: S1 walk checked 12 leaves, mismatches=%d\n", mismatches);
+
+	/* Anything outside the ranges must resolve to nothing, so a stray GMU access
+	 * faults instead of quietly reading someone else's memory. */
+	const uint64_t outside = dagu_smmu_translate(root, result.start_level, (uint64_t)table_pa,
+		                            (uintptr_t)table_cpu, 0x60030000ull);
+	kprintf("DAGU-ADRENO: S1 unmapped probe 0x60030000 -> 0x%llx (0 means no mapping)\n",
+	        (unsigned long long)outside);
+
+	kprintf("DAGU-ADRENO: S1 %s\n",
+	        (mismatches == 0 && outside == 0) ? "tables verified" : "TABLES REJECTED");
+
+	IOFreeContiguous(hfi.cpu, kHfiBytes);
+	IOFreeContiguous(log.cpu, kLogBytes);
+	IOFreeContiguous(dummy.cpu, kDummyBytes);
+	IOFreeContiguous(icache.cpu, kIcacheBytes);
+	IOFreeContiguous(table_cpu, DAGU_SMMU_TABLE_PAGES * 4096u);
+	return (mismatches == 0 && outside == 0) ? 0 : -1;
+}
+
+/* ---------------------------------------------------------------------------
+ * S2a (2026-11-22): read the GPU SMMU's identification and stream table.
+ * Read-only. No register is written, nothing is enabled.
+ *
+ * S1 proved the tables we build resolve every fixed IOVA to the right buffer.
+ * Before programming anything, two things have to be known rather than assumed:
+ *
+ *   - which context bank the GMU's stream id actually reaches, and whether that
+ *     bank is already in use. Qualcomm's SMMU uses stream matching, so the answer
+ *     is found by scanning SMR[0..n) for an entry whose (ID, MASK) matches SID 5
+ *     and then reading that slot's S2CR. Writing a bank someone else owns would
+ *     be worse than the hang we are trying to fix.
+ *   - what the SMMU claims to support: IDR0/IDR1/IDR2 decide stage support, the
+ *     stream matching mode, how many streams there are, and the context-bank
+ *     layout the kit will derive from them.
+ *
+ * Offsets from the kit's own use (ArmSmmu4KStreams.c:36): SMRn = 0x800 + 4n,
+ * S2CRn = 0xc00 + 4n. IDR0/1/2 are the architectural 0x20/0x24/0x28.
+ * ------------------------------------------------------------------------- */
+
+#define DAGU_SMMU_OFF_SCR0   0x000u
+#define DAGU_SMMU_OFF_SACR   0x010u
+#define DAGU_SMMU_OFF_IDR0   0x020u
+#define DAGU_SMMU_OFF_IDR1   0x024u
+#define DAGU_SMMU_OFF_IDR2   0x028u
+#define DAGU_SMMU_OFF_SMR0   0x800u
+#define DAGU_SMMU_OFF_S2CR0  0xc00u
+#define DAGU_SMMU_STREAM_SCAN 96u    /* enough for SM8250, bounded on purpose */
+
+/* The GMU kernel stream id, from /proc/device-tree soc/qcom,gmu@3d6a000/gmu_kernel
+ * iommus = <0x182 0x05 0x400>: phandle 0x182, SID 5, mask 0x400. */
+#define DAGU_SMMU_GMU_SID 5u
+
+static int
+dagu_adreno_phase_s2a(void)
+{
+	if (!dagu_gpu_map(3u /* Smmu */)) {
+		kprintf("DAGU-ADRENO: S2a map smmu failed\n");
+		return -1;
+	}
+
+	/* The kit's MMIO adapter gives a ready ArmSmmu4KIo with 32- and 64-bit
+	 * accessors and dsb barriers, so its own routines can be called directly. */
+	ArmSmmu4KMmio mmio;
+	mmio.mapping = const_cast<volatile unsigned char *>(g_gpuAddr[3]);
+	mmio.bytes = kGpuWindows[3].bytes;
+	ArmSmmu4KIo io;
+	memset(&io, 0, sizeof(io));
+	const ArmSmmu4KStatus bind = ArmSmmu4KBindMmio(&mmio, &io);
+	kprintf("DAGU-ADRENO: S2a bind mmio status=%u bytes=0x%x\n",
+	        (unsigned)bind, kGpuWindows[3].bytes);
+	if (bind != ArmSmmu4KSuccess) {
+		return -1;
+	}
+
+	uint32_t scr0 = 0, sacr = 0, idr0 = 0, idr1 = 0, idr2 = 0;
+	if (io.read32(io.cookie, DAGU_SMMU_OFF_IDR0, &idr0) ||
+	    io.read32(io.cookie, DAGU_SMMU_OFF_IDR1, &idr1) ||
+	    io.read32(io.cookie, DAGU_SMMU_OFF_IDR2, &idr2) ||
+	    io.read32(io.cookie, DAGU_SMMU_OFF_SCR0, &scr0) ||
+	    io.read32(io.cookie, DAGU_SMMU_OFF_SACR, &sacr)) {
+		kprintf("DAGU-ADRENO: S2a id read failed\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: S2a idr0=0x%08x idr1=0x%08x idr2=0x%08x\n", idr0, idr1, idr2);
+	kprintf("DAGU-ADRENO: S2a scr0=0x%08x smmuen=%u clientpd=%u sacr=0x%08x\n",
+	        scr0, scr0 & 1u, (scr0 >> 1) & 1u, sacr);
+
+	/* Scan the stream table. An SMR is valid when bit 31 is set; it matches a
+	 * stream id when (sid & ~MASK) == (ID & ~MASK). Print every valid entry so
+	 * the mapping is visible even if the decode below misses something. */
+	unsigned matches = 0;
+	unsigned gmu_bank = 0xffffffffu;
+	unsigned gmu_s2cr = 0;
+	for (unsigned slot = 0; slot < DAGU_SMMU_STREAM_SCAN; ++slot) {
+		uint32_t smr = 0, s2cr = 0;
+		if (io.read32(io.cookie, DAGU_SMMU_OFF_SMR0 + 4u * slot, &smr) ||
+		    io.read32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * slot, &s2cr)) {
+			break;
+		}
+		if ((smr & 0x80000000u) == 0u && s2cr == 0u) {
+			continue;                       /* unused slot: stop printing noise */
+		}
+		const uint32_t id = smr & 0xffffu;
+		const uint32_t mask = (smr >> 16) & 0x7fffu;
+		const uint32_t type = s2cr & 0xfu;
+		const uint32_t cbank = (s2cr >> 8) & 0xffu;
+		const bool hit = (smr & 0x80000000u) &&
+		    ((DAGU_SMMU_GMU_SID & ~mask) == (id & ~mask));
+		kprintf("DAGU-ADRENO: S2a slot=%u smr=0x%08x(id=%u mask=0x%x valid=%u) "
+		        "s2cr=0x%08x(type=%u cbank=%u)%s\n",
+		        slot, smr, id, mask, (smr >> 31) & 1u, s2cr, type, cbank,
+		        hit ? "  <== matches SID 5" : "");
+		if (hit) {
+			++matches;
+			gmu_bank = cbank;
+			gmu_s2cr = s2cr;
+		}
+	}
+
+	kprintf("DAGU-ADRENO: S2a scan done, %u stream(s) match SID %u\n",
+	        matches, DAGU_SMMU_GMU_SID);
+	if (matches == 1u) {
+		kprintf("DAGU-ADRENO: S2a GMU stream -> context bank %u, s2cr=0x%08x\n",
+		        gmu_bank, gmu_s2cr);
+	} else if (matches == 0u) {
+		kprintf("DAGU-ADRENO: S2a no stream matches SID %u: the GMU's stream is "
+		        "not routed yet, the SMMU is bypassing it\n", DAGU_SMMU_GMU_SID);
+	} else {
+		kprintf("DAGU-ADRENO: S2a %u streams match SID %u, ambiguous\n",
+		        matches, DAGU_SMMU_GMU_SID);
+	}
+	kprintf("DAGU-ADRENO: S2a complete\n");
+	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * S2b1 (2026-11-22): settle three things about the GPU SMMU before writing it.
+ * Read-only.
+ *
+ * S2a showed SMIM=1 and SMNUM=12 from IDR0=0x4c017e06, no stream for SID 5, and
+ * S2CR values that decode as type=15 — a reserved encoding, which means either
+ * the offset we used is wrong or the table holds leftovers from Android (the GPU
+ * SMMU was live before the reboot, and nothing clears it on the way in).
+ *
+ * So this reads the stream table twice, at 0xa00 and at 0xc00, for the twelve
+ * real slots only (SMNUM), prints every SMR unconditionally, and then walks the
+ * context banks to see which ones are already programmed. Choosing a bank that
+ * something else owns would be worse than the hang this is meant to fix.
+ *
+ * Context bank registers, ARM SMMU-500: CBAR at gr1 + bank*4, CBA2R at
+ * gr1 + 0x800 + bank*4, and the bank's own block at context_offset (the kit
+ * derives it from IDR1). We cannot derive it here without duplicating the kit's
+ * arithmetic, so instead CBAR/CBA2R/S2CR are read — they are in GR0 and give the
+ * same answer about which bank a stream reaches.
+ * ------------------------------------------------------------------------- */
+
+#define DAGU_SMMU_OFF_CBAR0   0x000u   /* + bank*4, GR1 */
+#define DAGU_SMMU_OFF_CBA2R0  0x800u   /* + bank*4, GR1 */
+#define DAGU_SMMU_OFF_S2CR_ALT 0xa00u  /* candidate offset to compare against 0xc00 */
+#define DAGU_SMMU_BANK_SCAN 16u
+
+static int
+dagu_adreno_phase_s2b1(void)
+{
+	if (!dagu_gpu_map(3u /* Smmu */)) {
+		kprintf("DAGU-ADRENO: S2b1 map smmu failed\n");
+		return -1;
+	}
+	ArmSmmu4KMmio mmio;
+	mmio.mapping = const_cast<volatile unsigned char *>(g_gpuAddr[3]);
+	mmio.bytes = kGpuWindows[3].bytes;
+	ArmSmmu4KIo io;
+	memset(&io, 0, sizeof(io));
+	if (ArmSmmu4KBindMmio(&mmio, &io) != ArmSmmu4KSuccess) {
+		kprintf("DAGU-ADRENO: S2b1 bind failed\n");
+		return -1;
+	}
+
+	uint32_t idr0 = 0, idr1 = 0, idr2 = 0;
+	if (io.read32(io.cookie, DAGU_SMMU_OFF_IDR0, &idr0) ||
+	    io.read32(io.cookie, DAGU_SMMU_OFF_IDR1, &idr1) ||
+	    io.read32(io.cookie, DAGU_SMMU_OFF_IDR2, &idr2)) {
+		kprintf("DAGU-ADRENO: S2b1 id read failed\n");
+		return -1;
+	}
+	const unsigned smim = (idr0 >> 30) & 1u;
+	const unsigned smnum = (idr0 >> 24) & 0x3fu;
+	const unsigned sidsize = idr1 & 0x3fu;
+	kprintf("DAGU-ADRENO: S2b1 idr0=0x%08x smim=%u smnum=%u | idr1=0x%08x sidsize=%u "
+	        "| idr2=0x%08x\n", idr0, smim, smnum, idr1, sidsize, idr2);
+
+	/* Both candidate S2CR bases, same slots, side by side. Whichever column shows
+	 * a sane TYPE for the valid SMR slot is the real one. */
+	kprintf("DAGU-ADRENO: S2b1 stream table (every slot up to SMNUM=%u)\n", smnum);
+	for (unsigned slot = 0; slot < smnum && slot < 32u; ++slot) {
+		uint32_t smr = 0, s2cr_c = 0, s2cr_a = 0;
+		if (io.read32(io.cookie, DAGU_SMMU_OFF_SMR0 + 4u * slot, &smr) ||
+		    io.read32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * slot, &s2cr_c) ||
+		    io.read32(io.cookie, DAGU_SMMU_OFF_S2CR_ALT + 4u * slot, &s2cr_a)) {
+			kprintf("DAGU-ADRENO: S2b1 slot %u read failed\n", slot);
+			break;
+		}
+		kprintf("DAGU-ADRENO: S2b1  slot=%2u smr=0x%08x(id=%u mask=0x%x v=%u) "
+		        "s2cr@c00=0x%08x s2cr@a00=0x%08x\n",
+		        slot, smr, smr & 0xffffu, (smr >> 16) & 0x7fffu, (smr >> 31) & 1u,
+		        s2cr_c, s2cr_a);
+	}
+
+	/* Which context banks are alive. CBAR is meaningful only when a valid SMR
+	 * points at it, but a non-zero CBAR still shows the bank was touched. */
+	kprintf("DAGU-ADRENO: S2b1 context banks\n");
+	for (unsigned bank = 0; bank < DAGU_SMMU_BANK_SCAN; ++bank) {
+		uint32_t cbar = 0, cba2r = 0;
+		if (io.read32(io.cookie, DAGU_SMMU_OFF_CBAR0 + 4u * bank, &cbar) ||
+		    io.read32(io.cookie, DAGU_SMMU_OFF_CBA2R0 + 4u * bank, &cba2r)) {
+			break;
+		}
+		if (cbar == 0u && cba2r == 0u) {
+			continue;                       /* untouched bank: keep the log short */
+		}
+		kprintf("DAGU-ADRENO: S2b1  bank=%2u cbar=0x%08x cba2r=0x%08x\n",
+		        bank, cbar, cba2r);
+	}
+
+	kprintf("DAGU-ADRENO: S2b1 complete\n");
+	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * S2b2 (2026-11-22): program context bank 0 of the GPU SMMU with the tables S1
+ * builds. No stream is attached and SMMUEN is left alone.
+ *
+ * Everything here comes from the kit's own requirements, read rather than guessed:
+ *   - IDR1 = 0x20000005 gives stride 0x1000, pages 8, banks 5, so bank 0 is legal
+ *     and its block sits at (pages + bank) * stride = 0x8000.
+ *   - sCR0 = 0x00260406 satisfies the kit's global check (scr0 & 0x407 == 0x406),
+ *     and its comment notes an Adreno SMMU reading 0x002f0406 — a near match.
+ *   - stall_on_fault = 0 is the vendor's DOMAIN_ATTR_FAULT_MODEL_NO_STALL
+ *     (kgsl_gmu.c:302, "this sets SCTLR.CFCFG = 0"). With it, a GMU access to an
+ *     unmapped IOVA returns a fault instead of stalling the interconnect, which is
+ *     what killed the machine after M9 released the GMU from reset.
+ *
+ * Attaching the stream is deliberately a separate image: if programming the bank
+ * itself breaks something, that has to be visible on its own.
+ * ------------------------------------------------------------------------- */
+
+/* attach_stream: 0 programs the bank only, 1 also routes SID 5 to it. The kit's
+ * attach demands the target S2CR already be in FAULT before it will write, and
+ * S2b1 showed slot 0 holding leftovers from Android, so the FAULT write is part
+ * of this step rather than something the caller may forget. */
+static int
+dagu_adreno_phase_s2b2(bool attach_stream)
+{
+	/* --- the same table build as S1, kept alive for the programming call --- */
+	IOPhysicalAddress table_pa = 0;
+	void *table_cpu = IOMallocContiguous(DAGU_SMMU_TABLE_PAGES * 4096u, 4096u, &table_pa);
+	if (!table_cpu || !table_pa) {
+		kprintf("DAGU-ADRENO: S2b2 table pool allocation failed\n");
+		return -1;
+	}
+	memset(table_cpu, 0, DAGU_SMMU_TABLE_PAGES * 4096u);
+
+	Region icache = {}, dummy = {}, log = {}, hfi = {};
+	if (!AllocRegion(&icache, kIcacheBytes) || !AllocRegion(&dummy, kDummyBytes) ||
+	    !AllocRegion(&log, kLogBytes) || !AllocRegion(&hfi, kHfiBytes)) {
+		kprintf("DAGU-ADRENO: S2b2 buffer allocation failed\n");
+		return -1;
+	}
+
+	ArmSmmu4KRange ranges[4];
+	ranges[0] = (ArmSmmu4KRange){ kIcacheIova, icache.physical, kIcacheBytes,
+	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+	ranges[1] = (ArmSmmu4KRange){ kDummyIova, dummy.physical, kDummyBytes,
+	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+	ranges[2] = (ArmSmmu4KRange){ kLogIova, log.physical, kLogBytes,
+	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+	ranges[3] = (ArmSmmu4KRange){ kHfiIova, hfi.physical, kHfiBytes,
+	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+
+	ArmSmmu4KConfig build;
+	build.input_bits = 32u;
+	/* The encoder derives the address widths from IDR2 and refuses an output wider
+	 * than the SMMU reports. Our IDR2 = 0x00005511 gives VA code 5 (48 bits) and PA
+	 * code 1 (36 bits), so 36 it is; 40 was refused with Unsupported. */
+	build.output_bits = 36u;
+	build.table_physical = (uint64_t)table_pa;
+	build.leaf_budget = 4200u;
+
+	ArmSmmu4KResult tables;
+	memset(&tables, 0, sizeof(tables));
+	ArmSmmu4KStatus status = ArmSmmu4KBuild(&build, ranges, 4u,
+	    reinterpret_cast<uint64_t *>(table_cpu), DAGU_SMMU_TABLE_PAGES, &tables);
+	kprintf("DAGU-ADRENO: S2b2 build status=%u root=0x%llx pages=%zu leaves=%zu\n",
+	        (unsigned)status, (unsigned long long)tables.root_physical,
+	        tables.table_pages, tables.leaf_pages);
+	if (status != ArmSmmu4KSuccess) {
+		return -1;
+	}
+
+	/* The SMMU walks with outer non-cacheable attributes (coherent_walk = 0), so it
+	 * reads DRAM directly and never snoops the CPU caches. The descriptors were just
+	 * written to a cacheable allocation, so they are still dirty and the walk would
+	 * see zeros. AllocRegion flushes the four data buffers; the table pool was
+	 * missed. Clean exactly the pages the build reported, then order. */
+	const size_t table_bytes = tables.table_pages * 4096u;
+	if (!table_bytes || table_bytes > (size_t)DAGU_SMMU_TABLE_PAGES * 4096u) {
+		kprintf("DAGU-ADRENO: S2b2 build reported %zu table pages, out of range\n",
+		        tables.table_pages);
+		return -1;
+	}
+	flush_dcache64((addr64_t)(uintptr_t)table_cpu, (unsigned)table_bytes, 0);
+	__asm__ volatile("dsb sy" ::: "memory");
+	kprintf("DAGU-ADRENO: S2b2 flushed %zu table bytes for the non-coherent walk\n",
+	        table_bytes);
+
+	/* --- the SMMU window and the kit's MMIO adapter --- */
+	if (!dagu_gpu_map(3u /* Smmu */)) {
+		kprintf("DAGU-ADRENO: S2b2 map smmu failed\n");
+		return -1;
+	}
+	ArmSmmu4KMmio mmio;
+	mmio.mapping = const_cast<volatile unsigned char *>(g_gpuAddr[3]);
+	mmio.bytes = kGpuWindows[3].bytes;
+	ArmSmmu4KIo io;
+	memset(&io, 0, sizeof(io));
+	status = ArmSmmu4KBindMmio(&mmio, &io);
+	if (status != ArmSmmu4KSuccess) {
+		kprintf("DAGU-ADRENO: S2b2 bind failed status=%u\n", (unsigned)status);
+		return -1;
+	}
+
+	/* The encoder takes the identification registers as inputs and rejects zeros:
+	 * it checks IDR0 bit30 (stream matching), IDR2's VA/PA width codes and IDR2
+	 * bit12. The programming call fills these from hardware itself, but calling the
+	 * encoder directly means supplying the real values read here. */
+	uint32_t id0 = 0, id2 = 0;
+	if (io.read32(io.cookie, DAGU_SMMU_OFF_IDR0, &id0) ||
+	    io.read32(io.cookie, DAGU_SMMU_OFF_IDR2, &id2)) {
+		kprintf("DAGU-ADRENO: S2b2 id read failed\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: S2b2 ids id0=0x%08x id2=0x%08x va_code=%u pa_code=%u\n",
+	        id0, id2, (id2 >> 8) & 15u, (id2 >> 4) & 15u);
+
+	ArmSmmu4KContextConfig config;
+	memset(&config, 0, sizeof(config));
+	config.lower = &build;
+	config.lower_tables = &tables;
+	config.id0 = id0;
+	config.id2 = id2;
+	config.asid = 1u;
+	config.coherent_walk = 0u;          /* outer non-cacheable, as the tables are */
+	config.stall_on_fault = 0u;         /* the vendor's CFCFG = 0 */
+	config.continue_after_fault = 0u;
+	config.ttbr0_switched = 0u;
+
+	/* Encode first: a pure function, so a rejected config is caught before any
+	 * register is touched. */
+	ArmSmmu4KContextImage image;
+	memset(&image, 0, sizeof(image));
+	const ArmSmmu4KStatus encoded = ArmSmmu4KEncodeContext(&config, &image);
+	kprintf("DAGU-ADRENO: S2b2 encode status=%u cbar=0x%08x cba2r=0x%08x tcr=0x%08x "
+	        "sctlr=0x%08x ttbr0=0x%llx mair0=0x%x\n",
+	        (unsigned)encoded, image.cbar, image.cba2r, image.tcr, image.sctlr,
+	        (unsigned long long)image.ttbr0, image.mair0);
+	if (encoded != ArmSmmu4KSuccess) {
+		kprintf("DAGU-ADRENO: S2b2 encode rejected the config, nothing written\n");
+		return -1;
+	}
+
+	/* --- program bank 0 --- */
+	const unsigned bank = 0u;
+	kprintf("DAGU-ADRENO: S2b2 programming context bank %u ...\n", bank);
+	ArmSmmu4KProgramResult program;
+	memset(&program, 0, sizeof(program));
+	status = ArmSmmu4KProgramDisabledContext(&io, bank, &config, 1000u, &program);
+	kprintf("DAGU-ADRENO: S2b2 program status=%u phase=%u offset=0x%llx enabled=%u "
+	        "readback_valid=%u writes=%u\n",
+	        (unsigned)status, program.phase,
+	        (unsigned long long)program.context_offset, program.enabled,
+	        program.readback_valid, program.writes);
+	if (status != ArmSmmu4KSuccess) {
+		kprintf("DAGU-ADRENO: S2b2 program FAILED, the SMMU may be left disabled\n");
+		return -1;
+	}
+
+	/* The readback is the evidence: it compares every context register against
+	 * the image the encoder produced. */
+	kprintf("DAGU-ADRENO: S2b2 readback sctlr=0x%08x tcr=0x%08x ttbr0=0x%llx "
+	        "mair0=0x%x id0=0x%08x\n",
+	        program.readback.sctlr, program.readback.tcr,
+	        (unsigned long long)program.readback.ttbr0, program.readback.mair0,
+	        program.id0);
+	kprintf("DAGU-ADRENO: S2b2 bank %u programmed, enabled=%u, SMMUEN untouched\n",
+	        bank, program.enabled);
+
+	if (!attach_stream) {
+		kprintf("DAGU-ADRENO: S2b2 stream deliberately not attached at this level\n");
+		return 0;
+	}
+
+	/* --- route SID 5 to the bank we just programmed --- */
+	const unsigned slot = 0u;
+	const uint32_t fault = UINT32_C(2) << 16;    /* S2CR TYPE = FAULT */
+
+	kprintf("DAGU-ADRENO: S2b3 forcing S2CR[%u] to FAULT before attach\n", slot);
+	if (io.write32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * slot, fault) ||
+	    io.barrier(io.cookie)) {
+		kprintf("DAGU-ADRENO: S2b3 S2CR write failed\n");
+		return -1;
+	}
+	uint32_t check = 0;
+	if (io.read32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * slot, &check) || check != fault) {
+		kprintf("DAGU-ADRENO: S2b3 S2CR readback 0x%08x, expected 0x%08x\n", check, fault);
+		return -1;
+	}
+
+	ArmSmmu4KStream streams[1];
+	streams[0].slot = slot;
+	streams[0].sid = DAGU_SMMU_GMU_SID;
+
+	ArmSmmu4KStreamState state;
+	memset(&state, 0, sizeof(state));
+	ArmSmmu4KStreamResult attach;
+	memset(&attach, 0, sizeof(attach));
+
+	kprintf("DAGU-ADRENO: S2b3 attaching SID %u to slot %u bank %u ...\n",
+	        DAGU_SMMU_GMU_SID, slot, bank);
+	status = ArmSmmu4KAttachStreams(&io, &state, streams, 1u, bank, &config, &attach);
+	kprintf("DAGU-ADRENO: S2b3 attach status=%u phase=%u reads=%u writes=%u "
+	        "verified=%u faulted=%u bank=%u\n",
+	        (unsigned)status, attach.phase, attach.reads, attach.writes,
+	        attach.streams_verified, attach.streams_faulted, state.bank);
+	if (status != ArmSmmu4KSuccess) {
+		kprintf("DAGU-ADRENO: S2b3 attach FAILED\n");
+		return -1;
+	}
+
+	/* Read the route back independently of the kit's own verification. */
+	uint32_t smr = 0, s2cr = 0;
+	if (io.read32(io.cookie, DAGU_SMMU_OFF_SMR0 + 4u * slot, &smr) ||
+	    io.read32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * slot, &s2cr)) {
+		kprintf("DAGU-ADRENO: S2b3 route readback failed\n");
+		return -1;
+	}
+	kprintf("DAGU-ADRENO: S2b3 route smr=0x%08x (sid=%u valid=%u) s2cr=0x%08x "
+	        "(cbank=%u)\n", smr, smr & 0xffffu, (smr >> 31) & 1u, s2cr,
+	        (s2cr >> 8) & 0xffu);
+	kprintf("DAGU-ADRENO: S2b3 complete: SID %u now translates through bank %u\n",
+	        DAGU_SMMU_GMU_SID, bank);
+
+	/* Publish exactly these allocations so the firmware load writes into the memory
+	 * the SMMU has just been told about. */
+	g_smmuRegions[0] = icache;
+	g_smmuRegions[1] = dummy;
+	g_smmuRegions[2] = log;
+	g_smmuRegions[3] = hfi;
+	g_smmuRegionsReady = true;
+	kprintf("DAGU-ADRENO: S2b3 published regions icache=0x%llx dummy=0x%llx "
+	        "log=0x%llx hfi=0x%llx\n",
+	        (unsigned long long)icache.physical, (unsigned long long)dummy.physical,
+	        (unsigned long long)log.physical, (unsigned long long)hfi.physical);
+
+	/* Enable the SMMU globally. sCR0 read 0x00260406, and ARM SMMU-500 puts SMMUEN
+	 * in bit 0: a zero there means the SMMU is off, so the stream mapping and the
+	 * tables above are inert and every GMU access passes straight through. The kit's
+	 * global check only looks at the fault-policy bits (0x407 mask) and expects the
+	 * platform to turn the SMMU on, which nothing had done. Enabling is the last step
+	 * on purpose: the configuration has to be complete before traffic can hit it. */
+	uint32_t scr0 = 0;
+	if (io.read32(io.cookie, DAGU_SMMU_OFF_SCR0, &scr0)) {
+		kprintf("DAGU-ADRENO: S2b3 sCR0 read failed\n");
+		return -1;
+	}
+	if ((scr0 & 1u) == 0u) {
+		const uint32_t want = scr0 | 1u;
+		kprintf("DAGU-ADRENO: S2b3 enabling SMMU sCR0 0x%08x -> 0x%08x\n", scr0, want);
+		if (io.write32(io.cookie, DAGU_SMMU_OFF_SCR0, want) || io.barrier(io.cookie)) {
+			kprintf("DAGU-ADRENO: S2b3 sCR0 write failed\n");
+			return -1;
+		}
+		uint32_t now = 0;
+		if (io.read32(io.cookie, DAGU_SMMU_OFF_SCR0, &now)) {
+			kprintf("DAGU-ADRENO: S2b3 sCR0 readback failed\n");
+			return -1;
+		}
+		kprintf("DAGU-ADRENO: S2b3 sCR0 now 0x%08x smmuen=%u clientpd=%u\n",
+		        now, now & 1u, (now >> 1) & 1u);
+	} else {
+		kprintf("DAGU-ADRENO: S2b3 SMMU already enabled, sCR0=0x%08x\n", scr0);
+	}
 	return 0;
 }
