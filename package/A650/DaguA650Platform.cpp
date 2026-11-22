@@ -418,7 +418,11 @@ dagu_adreno_report_phases(unsigned level)
  * Weak so the module can be left out without breaking the link. */
 extern "C" int adreno650_skeleton_walk(void) __attribute__((weak_import));
 
-int
+/* extern "C" is load bearing: the entry point lives in a .c file and reaches this
+ * through a weak import. Without it the symbol is mangled to __Z15dagu_adreno_runv,
+ * the weak import resolves to NULL, and the whole adreno path is skipped in silence
+ * (found 2026-11-22 by nm on the built kernel). */
+extern "C" int
 dagu_adreno_run(void)
 {
 	unsigned level;
