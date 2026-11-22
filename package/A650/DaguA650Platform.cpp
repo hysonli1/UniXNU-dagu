@@ -32,6 +32,11 @@
 
 extern "C" {
 #include "A650Gmu.h"
+#include "A650GmuPower.h"
+
+/* Defined at the bottom of this file; the level ladder calls it before the
+ * definition appears, so the prototype has to sit at file scope up here. */
+static int dagu_adreno_phase_m3(void);
 }
 
 extern "C" void IODelay(unsigned microseconds);
@@ -385,10 +390,8 @@ static void
 dagu_adreno_report_phases(unsigned level)
 {
 	if (level >= 3u) {
-		/* VENDOR-A650.md 3.2: A650 bringup touches GCC first; mode 1 only reads. */
-		kprintf("DAGU-ADRENO: M3 GCC bringup mode=1 (reads only) "
-		        "gpu_cc_gmu_clk_src=0x%x gpoll0=0x%x\n", 0x5090u, 0x50a0u);
-		kprintf("DAGU-ADRENO: M3 step=gcc_read would report cfg_ahb_clk enable bit\n");
+		const int m3 = dagu_adreno_phase_m3();
+		kprintf("DAGU-ADRENO: M3 rc=%d\n", m3);
 	}
 
 	/* Everything below needs writes. Only the plan is printed. */
@@ -463,4 +466,127 @@ dagu_adreno_run(void)
 
 	kprintf("DAGU-ADRENO: done rc=0\n");
 	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * M3 (2026-11-22): the first real register reads.
+ *
+ * A650GpuBringup with mode 1 is proven read-only by inspection of the kit:
+ * A650GmuPower.c:170-179 issues one A650GpuRead per GCC branch, and its single
+ * write32 is guarded by `mode >= 2`. So this phase can only read.
+ *
+ * Only the two GCC windows are mapped. The other five belong to phases that do
+ * write, and mapping a window is what would let a wrong base dereference real
+ * hardware.
+ *
+ * Window bases and numbering come from A650GmuPower.h:39-45 and :51-52, which
+ * are in turn from gcc-sm8250.c (Linux v6.6) and the board DT.
+ * ------------------------------------------------------------------------- */
+
+/* A650GmuPower.h:51-52 — seven windows, numbering must match the kit. */
+#define DAGU_GPU_WINDOWS 7
+#define DAGU_GPU_HAVE_GCC  ((1u << 0) | (1u << 1))   /* GccGpu | GccVote */
+
+static const struct {
+	uint64_t base;
+	unsigned bytes;
+} kGpuWindows[DAGU_GPU_WINDOWS] = {
+	{ 0x00171000ull, 0x1000u },   /* GccGpu   */
+	{ 0x00152000ull, 0x1000u },   /* GccVote  */
+	{ 0x03d90000ull, 0x9000u },   /* Gpucc    */
+	{ 0x03da0000ull, 0x10000u },  /* Smmu     */
+	{ 0x03d00000ull, 0x40000u },  /* Gpu      */
+	{ 0x03d6a000ull, 0x30000u },  /* Gmu      */
+	{ 0x03de0000ull, 0x10000u },  /* Rscc     */
+};
+
+static IOMemoryMap *g_gpuMaps[DAGU_GPU_WINDOWS];
+static volatile uint8_t *g_gpuAddr[DAGU_GPU_WINDOWS];
+
+static bool
+dagu_gpu_map(unsigned index)
+{
+	if (index >= DAGU_GPU_WINDOWS) {
+		return false;
+	}
+	if (g_gpuAddr[index]) {
+		return true;
+	}
+	IODeviceMemory *memory = IODeviceMemory::withRange(kGpuWindows[index].base,
+	    kGpuWindows[index].bytes);
+	if (!memory) {
+		return false;
+	}
+	IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
+	memory->release();
+	if (!map) {
+		return false;
+	}
+	g_gpuMaps[index] = map;
+	g_gpuAddr[index] = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+	return g_gpuAddr[index] != nullptr;
+}
+
+static int
+dagu_gpu_read32(void *, unsigned window, size_t offset, uint32_t *out)
+{
+	if (window >= DAGU_GPU_WINDOWS || !out || !g_gpuAddr[window] ||
+	    offset + 4u > kGpuWindows[window].bytes) {
+		return -1;
+	}
+	*out = *reinterpret_cast<volatile uint32_t *>(g_gpuAddr[window] + offset);
+	return 0;
+}
+
+static int
+dagu_gpu_write32(void *, unsigned window, size_t offset, uint32_t value)
+{
+	if (window >= DAGU_GPU_WINDOWS || !g_gpuAddr[window] ||
+	    offset + 4u > kGpuWindows[window].bytes) {
+		return -1;
+	}
+	*reinterpret_cast<volatile uint32_t *>(g_gpuAddr[window] + offset) = value;
+	return 0;
+}
+
+static int
+dagu_gpu_barrier(void *)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+	return 0;
+}
+
+static void
+dagu_gpu_delay_us(void *, unsigned us)
+{
+	IODelay(us);
+}
+
+/* M3: map the two GCC windows, ask the kit for its read-only GCC report, and
+ * print every field it fills. Nothing here writes. */
+static int
+dagu_adreno_phase_m3(void)
+{
+	kprintf("DAGU-ADRENO: M3 map gcc_gpu=0x%llx gcc_vote=0x%llx (read only)\n",
+	        (unsigned long long)kGpuWindows[0].base,
+	        (unsigned long long)kGpuWindows[1].base);
+	if (!dagu_gpu_map(0) || !dagu_gpu_map(1)) {
+		kprintf("DAGU-ADRENO: M3 map failed gcc_gpu=%d gcc_vote=%d\n",
+		        g_gpuAddr[0] ? 1 : 0, g_gpuAddr[1] ? 1 : 0);
+		return -1;
+	}
+	A650GpuIo io;
+	io.cookie = nullptr;
+	io.read32 = dagu_gpu_read32;
+	io.write32 = dagu_gpu_write32;
+	io.barrier = dagu_gpu_barrier;
+	io.delay_us = dagu_gpu_delay_us;
+
+	A650GpuResult r;
+	A650GpuBringup(&io, 1u, DAGU_GPU_HAVE_GCC, &r);
+
+	kprintf("DAGU-ADRENO: M3 gcc=%u io_error=%d\n", (unsigned)r.gcc, r.io_error);
+	kprintf("DAGU-ADRENO: M3 cfg_ahb=0x%08x memnoc=0x%08x dvm=0x%08x misc=0x%08x "
+	        "pll_vote=0x%08x\n", r.cfg_ahb, r.memnoc, r.dvm, r.misc, r.pll_vote);
+	return r.io_error ? -1 : 0;
 }
