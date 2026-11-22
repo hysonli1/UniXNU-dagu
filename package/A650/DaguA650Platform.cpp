@@ -364,3 +364,72 @@ dagu_adreno_start(void)
 	}
 	return 0;
 }
+
+/* ---------------------------------------------------------------------------
+ * M2+ scaffold (2026-11-22): the phase ladder and its log points.
+ *
+ * Level ladder, one variable per image:
+ *   dagu-adreno=0   off
+ *   dagu-adreno=1   service only, no register access           (M1, safe)
+ *   dagu-adreno=2   + log the window bases, read chip id       (read only)
+ *   dagu-adreno=3   + A650GpuBringup mode 1, GCC reads         (read only)
+ *
+ * Levels 4 and up write power and clock registers. Not implemented yet on
+ * purpose: writing is what hung the machine on 2026-11-21
+ * (plans/GPU/HISTORY.md), so each write gets its own level and its own image.
+ *
+ * Window bases and the chip-id register come from plans/GPU/VENDOR-A650.md 3.1
+ * (vendor kgsl) cross-checked against plans/GPU/ADRENO650-DESIGN.md. The three
+ * bases are the same ones the kernel already prints at dagu-a650=2.
+ * ------------------------------------------------------------------------- */
+
+#define DAGU_ADRENO_MAX_LEVEL 3u
+
+static unsigned
+dagu_adreno_level(void)
+{
+	uint32_t value = 0;
+	if (!PE_parse_boot_argn("dagu-adreno", &value, sizeof(value))) {
+		return 0;
+	}
+	return value > DAGU_ADRENO_MAX_LEVEL ? DAGU_ADRENO_MAX_LEVEL : value;
+}
+
+int
+dagu_adreno_run(void)
+{
+	unsigned level;
+	int rc;
+
+	if (!PE_parse_boot_argn("dagu-adreno", NULL, 0)) {
+		return 0;                       /* boot arg absent: do nothing at all */
+	}
+	level = dagu_adreno_level();
+	kprintf("DAGU-ADRENO: enter level=%u max=%u\n", level, DAGU_ADRENO_MAX_LEVEL);
+	if (level == 0u) {
+		kprintf("DAGU-ADRENO: level 0, nothing to do\n");
+		return 0;
+	}
+
+	rc = dagu_adreno_start();
+	kprintf("DAGU-ADRENO: M1 service rc=%d\n", rc);
+	if (rc != 0) {
+		return rc;
+	}
+
+	if (level >= 2u) {
+		/* Read-only. The mapping itself still lives in the A650 kit; this phase
+		 * only records the bases the later phases will use, so a wrong base is
+		 * visible in the log before anything dereferences it. */
+		kprintf("DAGU-ADRENO: M2 bases core=0x3d6a000 rscc=0x3de0000 pdc=0xb290000 "
+		        "gpu=0x3d00000 smmu=0x3da0000 (read only)\n");
+	}
+
+	if (level >= 3u) {
+		kprintf("DAGU-ADRENO: M3 would call A650GpuBringup mode 1 (GCC reads); "
+		        "not wired yet\n");
+	}
+
+	kprintf("DAGU-ADRENO: done rc=0\n");
+	return 0;
+}

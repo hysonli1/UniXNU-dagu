@@ -35,11 +35,9 @@ void dagu_a650_gmu_run(void)
 	 * tested with the A650 kit still off. Level 1 starts the service and nothing
 	 * else; it reads no register. See plans/GPU/IMPLEMENTATION.md section 7. */
 	{
-		extern int dagu_adreno_start(void) __attribute__((weak_import));
-		const unsigned adreno = BootArgU("dagu-adreno", 0, 1);
-		if (adreno != 0u && dagu_adreno_start) {
-			const int rc = dagu_adreno_start();
-			kprintf("dagu-adreno: start rc=%d\n", rc);
+		extern int dagu_adreno_run(void) __attribute__((weak_import));
+		if (dagu_adreno_run) {
+			(void)dagu_adreno_run();
 		}
 	}
 	if (level == 0u) {
