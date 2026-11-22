@@ -420,11 +420,10 @@ dagu_adreno_run(void)
 	unsigned level;
 	int rc;
 
-	if (!PE_parse_boot_argn("dagu-adreno", NULL, 0)) {
-		return 0;                       /* boot arg absent: do nothing at all */
-	}
 	{
 		uint32_t value = 0;
+		/* One parse, no NULL probe: an absent boot arg leaves value at 0, which is the
+		 * same as an explicit dagu-adreno=0 and means do nothing at all. */
 		(void)PE_parse_boot_argn("dagu-adreno", &value, sizeof(value));
 		level = value > DAGU_ADRENO_MAX_LEVEL ? DAGU_ADRENO_MAX_LEVEL : value;
 	}
