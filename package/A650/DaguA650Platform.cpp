@@ -366,33 +366,52 @@ dagu_adreno_start(void)
 }
 
 /* ---------------------------------------------------------------------------
- * M2+ scaffold (2026-11-22): the phase ladder and its log points.
+ * M3-M7 phase stubs (2026-11-22): the rest of the ladder.
  *
- * Level ladder, one variable per image:
- *   dagu-adreno=0   off
- *   dagu-adreno=1   service only, no register access           (M1, safe)
- *   dagu-adreno=2   + log the window bases, read chip id       (read only)
- *   dagu-adreno=3   + A650GpuBringup mode 1, GCC reads         (read only)
+ * Each phase logs what it would do, with the constants it would use, and does
+ * nothing else. The writes are deliberately not wired: plans/GPU/HISTORY.md
+ * records that adding the bringup writes is what hung the machine, so each one
+ * gets an image of its own once the read-only phases report sane values.
  *
- * Levels 4 and up write power and clock registers. Not implemented yet on
- * purpose: writing is what hung the machine on 2026-11-21
- * (plans/GPU/HISTORY.md), so each write gets its own level and its own image.
- *
- * Window bases and the chip-id register come from plans/GPU/VENDOR-A650.md 3.1
- * (vendor kgsl) cross-checked against plans/GPU/ADRENO650-DESIGN.md. The three
- * bases are the same ones the kernel already prints at dagu-a650=2.
+ * The step names and order come from plans/GPU/VENDOR-A650.md section 2 (the
+ * vendor kgsl start path) and section 3 (the constant tables), cross-checked
+ * against plans/GPU/ADRENO650-DESIGN.md section 2.
  * ------------------------------------------------------------------------- */
 
-#define DAGU_ADRENO_MAX_LEVEL 3u
+#define DAGU_ADRENO_MAX_LEVEL 7u
 
-static unsigned
-dagu_adreno_level(void)
+/* One line per phase, all at the same prefix so a single grep collects the flow. */
+static void
+dagu_adreno_report_phases(unsigned level)
 {
-	uint32_t value = 0;
-	if (!PE_parse_boot_argn("dagu-adreno", &value, sizeof(value))) {
-		return 0;
+	if (level >= 3u) {
+		/* VENDOR-A650.md 3.2: A650 bringup touches GCC first; mode 1 only reads. */
+		kprintf("DAGU-ADRENO: M3 GCC bringup mode=1 (reads only) "
+		        "gpu_cc_gmu_clk_src=0x%x gpoll0=0x%x\n", 0x5090u, 0x50a0u);
+		kprintf("DAGU-ADRENO: M3 step=gcc_read would report cfg_ahb_clk enable bit\n");
 	}
-	return value > DAGU_ADRENO_MAX_LEVEL ? DAGU_ADRENO_MAX_LEVEL : value;
+
+	/* Everything below needs writes. Only the plan is printed. */
+	if (level >= 4u) {
+		kprintf("DAGU-ADRENO: M4 step=cx_gdsc would power on (WRITE, not wired)\n");
+	}
+	if (level >= 5u) {
+		/* VENDOR-A650.md 3.5: the five GMU branch clocks plus gmu_clk_src at 200 MHz. */
+		kprintf("DAGU-ADRENO: M5 step=clocks would vote GPLL0 and set "
+		        "gpu_cc_gmu_clk_src=200MHz, 5 branches (WRITE, not wired)\n");
+	}
+	if (level >= 6u) {
+		/* The kit: A650GmuColdStart takes the cmd-db OPP tables. */
+		kprintf("DAGU-ADRENO: M6 step=coldstart would call A650GmuColdStart "
+		        "fw=%s bytes=%u cm3_cfg=0x%x expect_fw_init=0x%x (WRITE, not wired)\n",
+		        "a650_gmu.bin", 41548u, 0x4052u, 0x100u);
+	}
+	if (level >= 7u) {
+		kprintf("DAGU-ADRENO: M7 step=cp_init would load %s and program "
+		        "CP_THREAD_CONTROL + CP_ME_INIT 0x48 (WRITE, not wired)\n", "a650_sqe.fw");
+		kprintf("DAGU-ADRENO: M7 step=ring would allocate the ring and fence pair "
+		        "(WRITE, not wired)\n");
+	}
 }
 
 int
@@ -404,7 +423,12 @@ dagu_adreno_run(void)
 	if (!PE_parse_boot_argn("dagu-adreno", NULL, 0)) {
 		return 0;                       /* boot arg absent: do nothing at all */
 	}
-	level = dagu_adreno_level();
+	{
+		uint32_t value = 0;
+		(void)PE_parse_boot_argn("dagu-adreno", &value, sizeof(value));
+		level = value > DAGU_ADRENO_MAX_LEVEL ? DAGU_ADRENO_MAX_LEVEL : value;
+	}
+
 	kprintf("DAGU-ADRENO: enter level=%u max=%u\n", level, DAGU_ADRENO_MAX_LEVEL);
 	if (level == 0u) {
 		kprintf("DAGU-ADRENO: level 0, nothing to do\n");
@@ -418,17 +442,11 @@ dagu_adreno_run(void)
 	}
 
 	if (level >= 2u) {
-		/* Read-only. The mapping itself still lives in the A650 kit; this phase
-		 * only records the bases the later phases will use, so a wrong base is
-		 * visible in the log before anything dereferences it. */
 		kprintf("DAGU-ADRENO: M2 bases core=0x3d6a000 rscc=0x3de0000 pdc=0xb290000 "
 		        "gpu=0x3d00000 smmu=0x3da0000 (read only)\n");
 	}
 
-	if (level >= 3u) {
-		kprintf("DAGU-ADRENO: M3 would call A650GpuBringup mode 1 (GCC reads); "
-		        "not wired yet\n");
-	}
+	dagu_adreno_report_phases(level);
 
 	kprintf("DAGU-ADRENO: done rc=0\n");
 	return 0;
