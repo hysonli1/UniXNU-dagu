@@ -274,9 +274,12 @@ def main():
 
     carrier = tree / "build/sheng-ufs/libShengUfs.a"
     if not carrier.is_file():
-        print(f"DaguA650Gmu: warning: {carrier} missing; archive built but nothing links it. "
-              "Run the build-sheng-ufs-dagu.py archive step first.")
-        return
+        # A warning plus a zero exit used to make this silent: the kernel linked fine
+        # without the kit, so dagu-a650=N looked like a no-op. Fail instead; the
+        # --no-carrier flag exists for the rare case where the archive alone is wanted.
+        raise SystemExit(
+            f"DaguA650Gmu: {carrier} is missing, so nothing would link the kit. "
+            "Run the build-native-ufs-dagu.py archive step first, or pass --no-carrier.")
     subprocess.run(["xcrun", "ar", "r", str(carrier), *[str(o) for o in objects]], check=True)
     carrier_listing = symbols(carrier)
     for name in ("_A650GmuColdStart", "_dagu_a650_gmu_run"):

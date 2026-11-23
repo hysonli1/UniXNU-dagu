@@ -200,7 +200,7 @@ int PeerRead32(void *, unsigned window, size_t offset, uint32_t *out)
 
 void PeerPhase(void *, unsigned phase)
 {
-	kprintf("dagu-a650: phase=%u\n", phase);
+	kprintf("dagu-a650: lhs phase=%u\n", phase);
 	if (dagu_a650_breakpoint && phase == dagu_a650_breakpoint) {
 		kprintf("dagu-a650: BREAKPOINT at phase=%u, spinning\n", phase);
 		volatile unsigned spin = 1u;

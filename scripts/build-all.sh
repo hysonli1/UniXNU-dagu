@@ -45,6 +45,26 @@ build_kernel() {
     echo "== ① kernel =="
     cd "$UX_ROOT"
     python3 ./unixnu build kernel -D ../UniXNU-dagu --config "$DEV_ROOT/unixnu.local.toml"
+    echo "== kernel provenance =="
+    local carrier="$OUT/tree/build/sheng-ufs/libShengUfs.a"
+    local kit="$OUT/tree/build/dagu-a650-gmu/libDaguA650Gmu.a"
+    for f in "$OUT/kernel/kernel.macho" "$carrier" "$kit"; do
+        if [ -f "$f" ]; then
+            printf '  %-24s %s  %s\n' "$(basename "$f")" \
+                "$(stat -f '%Sm' -t '%H:%M:%S' "$f")" "$(shasum -a 256 "$f" | cut -c1-16)"
+        fi
+    done
+    if [ -f "$carrier" ]; then
+        # No pipe here: `grep -q` exits early, llvm-nm dies of SIGPIPE, and `set -o pipefail`
+        # then reports the pipeline as failed even though the symbol was found.
+        nm_out=$(llvm-nm -g "$carrier" 2>/dev/null || true)
+        case "$nm_out" in
+            *_A650GmuColdStart*)
+                echo "  a650 kit: _A650GmuColdStart present in libShengUfs.a" ;;
+            *)
+                echo "  WARNING: _A650GmuColdStart is NOT in $carrier - the kernel will not contain the a650 kit" >&2 ;;
+        esac
+    fi
     echo "== kernel: $OUT/kernel/kernel.macho =="
 }
 

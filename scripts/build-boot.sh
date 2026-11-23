@@ -25,10 +25,12 @@ DATA_SEED="${DATA_SEED:-$UNIXNU/.cache/firmware/data-21H461.dbr}"
 
 skip_payload=0
 skip_bootimg=0
+allow_stale_kernel=0
 for arg in "$@"; do
     case "$arg" in
         --skip-payload) skip_payload=1 ;;
         --skip-bootimg) skip_bootimg=1 ;;
+        --allow-stale-kernel) allow_stale_kernel=1 ;;
         *) echo "unknown argument: $arg" >&2; exit 2 ;;
     esac
 done
@@ -41,6 +43,38 @@ export UNIXNU_PROBE_CAVE_BASE="${UNIXNU_PROBE_CAVE_BASE:-0xFFFFFFF0073F92D8}"
 
 [ -d "$UNIXNU" ] || { echo "missing UniXNU checkout: $UNIXNU" >&2; exit 1; }
 [ -f "$DTB" ] || { echo "missing device tree: $DTB" >&2; exit 1; }
+
+
+KERNEL_MACHO="$DEVICE_DIR/kernel/kernel.macho"
+
+# This script never builds the kernel: it packages whatever kernel.macho is present.
+# After the 2026-11-24 incident (a driver edit plus build-boot.sh produced an image
+# carrying the previous kernel while boot.img's own sha changed, so the build looked
+# successful) refuse to package a kernel that is older than its inputs.
+kernel_staleness() {
+    [ -f "$KERNEL_MACHO" ] || { echo "missing kernel: $KERNEL_MACHO (run build-all.sh kernel)"; return 1; }
+    local newer
+    newer=$(find "$ROOT/package" "$ROOT/patches/xnu" "$ROOT/configs" \
+                 -type f \( -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.patch' \
+                             -o -name 'series' -o -name '*defconfig' \) \
+                 -newer "$KERNEL_MACHO" -print -quit 2>/dev/null || true)
+    if [ -z "$newer" ]; then
+        newer=$(find "$ROOT/scripts" -maxdepth 1 -type f -name 'build-*.py' \
+                     -newer "$KERNEL_MACHO" -print -quit 2>/dev/null || true)
+    fi
+    [ -n "$newer" ] && { echo "$newer"; return 1; }
+    return 0
+}
+
+if [ "$skip_payload" -eq 0 ] && [ "$allow_stale_kernel" -eq 0 ]; then
+    if ! stale=$(kernel_staleness); then
+        echo "== STALE KERNEL ==" >&2
+        echo "  $stale is newer than $KERNEL_MACHO" >&2
+        echo "  This script only packages; run ./scripts/build-all.sh kernel first," >&2
+        echo "  or pass --allow-stale-kernel to package the existing kernel anyway." >&2
+        exit 1
+    fi
+fi
 
 cd "$UNIXNU"
 
@@ -55,6 +89,22 @@ if [ "$skip_payload" -eq 0 ]; then
     python3 ./unixnu build payload -D "$ROOT" --config "$ROOT/unixnu.local.toml" --out "$OUT" \
         --unique-chip-id "$UNIQUE_CHIP_ID" --owner-trust-cache "$BUNDLE" \
         --data-ramdisk "$DATA_SEED" --skip-setup
+    python3 - "$DEVICE_DIR/payload/payload.json" "$KERNEL_MACHO" <<'PYCHECK'
+import hashlib, json, sys
+meta = json.load(open(sys.argv[1]))
+h = hashlib.sha256()
+with open(sys.argv[2], "rb") as fh:
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        h.update(chunk)
+want = h.hexdigest()
+got = meta.get("kernel_sha256")
+if got != want:
+    sys.exit("payload carries a DIFFERENT kernel than kernel.macho\n"
+             "  payload.json kernel_sha256 = %s\n"
+             "  kernel.macho        sha256 = %s\n"
+             "re-run ./scripts/build-all.sh kernel" % (got, want))
+print("payload kernel == kernel.macho (%s)" % want[:16])
+PYCHECK
 fi
 
 echo "== [ui] scale = $UI_SCALE =="
