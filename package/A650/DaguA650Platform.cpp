@@ -38,6 +38,10 @@ extern "C" {
 #include "ArmSmmu4KContext.h"
 #include "ArmSmmu4KStreams.h"
 
+/* Defined in DaguA650GmuEntry.c (C linkage): dagu-a650-stub / dagu-a650-bp. */
+extern "C" unsigned dagu_a650_stub_firmware;
+extern "C" unsigned dagu_a650_breakpoint;
+
 /* Defined at the bottom of this file; the level ladder calls it before the
  * definition appears, so the prototype has to sit at file scope up here. */
 static int dagu_adreno_phase_m3(void);
@@ -50,6 +54,8 @@ static int dagu_adreno_phase_s1(void);
 static int dagu_adreno_phase_s2a(void);
 static int dagu_adreno_phase_s2b1(void);
 static int dagu_adreno_phase_s2b2(bool attach_stream);
+static int dagu_adreno_phase_s11(void);
+static int dagu_adreno_phase_d1(void);
 static int dagu_adreno_phase_m6b1(void);
 }
 
@@ -69,7 +75,7 @@ namespace {
 constexpr uint32_t kWinCore = 0u;
 constexpr uint32_t kWinRscc = 1u;
 constexpr uint32_t kWinPdc  = 2u;
-constexpr unsigned kWinCount = 3u;
+constexpr unsigned kWinCount = 4u;
 
 struct WindowDesc {
 	uint64_t base;
@@ -82,6 +88,7 @@ const WindowDesc kWindows[kWinCount] = {
 	{ 0x03d6a000ull, 0x30000u },
 	{ 0x03de0000ull, 0x10000u },
 	{ 0x0b290000ull, 0x10000u },
+	{ 0x03d00000ull, 0x40000u },   /* GPU block: A6XX_GBIF_HALT at 0xf114, as a6xx_gmu_start writes it */
 };
 
 struct Window {
@@ -142,7 +149,8 @@ dagu_trace_on(void)
 static bool
 dagu_trace_reads_on(void)
 {
-	static int cached = -1;
+	
+static int cached = -1;
 	if (cached < 0) {
 		int value = 0;
 		PE_parse_boot_argn("dagu-a650-trace-reads", &value, sizeof(value));
@@ -188,6 +196,16 @@ int PeerRead32(void *, unsigned window, size_t offset, uint32_t *out)
 		kprintf("dagu-a650-trace: r%u -> 0x%08x\n", index, *out);
 	}
 	return 0;
+}
+
+void PeerPhase(void *, unsigned phase)
+{
+	kprintf("dagu-a650: phase=%u\n", phase);
+	if (dagu_a650_breakpoint && phase == dagu_a650_breakpoint) {
+		kprintf("dagu-a650: BREAKPOINT at phase=%u, spinning\n", phase);
+		volatile unsigned spin = 1u;
+		while (spin) { }
+	}
 }
 
 int PeerWrite32(void *, unsigned window, size_t offset, uint32_t value)
@@ -250,6 +268,10 @@ constexpr uint32_t kLogIova = 0x60010000u;
 constexpr uint32_t kLogBytes = 0x4000u;
 constexpr uint32_t kHfiIova = 0x60020000u;
 constexpr uint32_t kHfiBytes = 0x4000u;
+/* One allocation backs every access in the 0x6000_0000 window: the firmware
+ * reaches 0x6000f440 and 0x60014xxx-0x60016xxx, which the three small
+ * windows never covered. */
+constexpr uint32_t kNonCachedBytes = 0x40000u;
 
 struct Region {
 	void *cpu;
@@ -264,6 +286,28 @@ struct Region {
  * the stream alone was not enough. */
 static Region g_smmuRegions[4];
 static bool g_smmuRegionsReady;
+
+/* The GMU reads its firmware, its HFI queue table and its log through its own SMMU
+ * context, and that walk is non-coherent: it never snoops the CPU caches. The four
+ * regions come from IOMallocContiguous, which is cacheable, and AllocRegion's single
+ * flush happens before a byte of firmware is copied in. So by the time the CM3 is
+ * released the newest writes are still dirty in L1/L2 and the GMU would read stale
+ * memory.
+ *
+ * This has to be a real clean to the point of coherency: the kit's phase 4 read-back
+ * verification reads through the same cache and therefore cannot detect the problem.
+ * dsb sy afterwards orders the clean before the register write that releases the CM3. */
+static int
+PeerCleanMemory(void *cookie, void *cpu, size_t bytes)
+{
+	(void)cookie;
+	if (!cpu || !bytes) {
+		return -1;
+	}
+	flush_dcache64((addr64_t)(uintptr_t)cpu, (unsigned)bytes, 0);
+	__asm__ volatile("dsb sy" ::: "memory");
+	return 0;
+}
 
 bool AllocRegion(Region *r, vm_size_t bytes)
 {
@@ -312,6 +356,13 @@ const char *StatusName(A650GmuStatus status)
 
 /* Returns 0 when the kit reports A650GmuSuccess, otherwise the kit's status as an int.
  * Level 1 and 2 never reach here (DaguA650GmuEntry.c handles those). */
+/* Defined below the SMMU helpers; the kit path calls it before releasing the CM3. */
+static int dagu_a650_smmu_for_kit(const Region &icache, const Region &ncb);
+/* Defined further down in this file; the SMMU pre-kit probe below uses them. */
+static bool dagu_gpu_map(unsigned index);
+static int dagu_gpu_read32(void *, unsigned window, size_t offset, uint32_t *out);
+static int dagu_gpu_write32(void *, unsigned window, size_t offset, uint32_t value);
+
 extern "C" int dagu_a650_load_and_start_hfi(void)
 {
 	for (unsigned i = 0; i < kWinCount; ++i) {
@@ -321,7 +372,7 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 			return (int)A650GmuIoError;
 		}
 	}
-	kprintf("dagu-a650: windows mapped core=0x3d6a000 rscc=0x3de0000 pdc=0xb290000\n");
+	kprintf("dagu-a650: windows mapped core=0x3d6a000 rscc=0x3de0000 pdc=0xb290000 gpu=0x3d00000\n");
 
 	if (dagu_a650_gmu_firmware_bytes != dagu_a650_gmu_firmware_expected_bytes) {
 		kprintf("dagu-a650: firmware is %lu bytes, expected %lu (%s); not starting\n",
@@ -330,7 +381,7 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 		return (int)A650GmuFirmware;
 	}
 
-	Region icache = {}, dummy = {}, log = {}, hfi = {};
+	Region icache = {}, ncb = {}, dummy = {}, log = {}, hfi = {};
 	if (g_smmuRegionsReady) {
 		/* The SMMU already translates for these addresses, so the firmware must be
 		 * loaded into them. A fresh set would leave the GMU reading memory nothing
@@ -341,10 +392,18 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 		hfi    = g_smmuRegions[3];
 		kprintf("dagu-a650: reusing the SMMU-mapped regions icache=0x%llx hfi=0x%llx\n",
 		        (unsigned long long)icache.physical, (unsigned long long)hfi.physical);
-	} else if (!AllocRegion(&icache, kIcacheBytes) || !AllocRegion(&dummy, kDummyBytes) ||
-	           !AllocRegion(&log, kLogBytes) || !AllocRegion(&hfi, kHfiBytes)) {
+	} else if (!AllocRegion(&icache, kIcacheBytes) || !AllocRegion(&ncb, kNonCachedBytes)) {
 		kprintf("dagu-a650: contiguous allocation failed; nothing started\n");
 		return (int)A650GmuIoError;
+	} else {
+		/* dummy, log and hfi are views into that one allocation, at the offsets
+		 * their IOVAs imply, so a single SMMU range covers all of them. */
+		dummy.cpu = reinterpret_cast<uint8_t *>(ncb.cpu) + 0x00000;
+		dummy.physical = ncb.physical + 0x00000; dummy.bytes = kDummyBytes;
+		log.cpu = reinterpret_cast<uint8_t *>(ncb.cpu) + 0x10000;
+		log.physical = ncb.physical + 0x10000; log.bytes = kLogBytes;
+		hfi.cpu = reinterpret_cast<uint8_t *>(ncb.cpu) + 0x20000;
+		hfi.physical = ncb.physical + 0x20000; hfi.bytes = kHfiBytes;
 	}
 	kprintf("dagu-a650: regions icache pa=0x%llx dummy pa=0x%llx log pa=0x%llx "
 	        "hfi pa=0x%llx (iova == pa: no SMMU context yet)\n",
@@ -362,11 +421,35 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 	device.services.cookie = nullptr;
 	device.services.now_us = PeerNowUs;
 	device.services.wait_us = PeerWaitUs;
+	device.services.phase = PeerPhase;   /* seven prints, one per kit phase */
+	device.services.clean_memory = PeerCleanMemory;
 
 	A650GmuConfig config = {};
 	config.chip_id = A650_GMU_CHIP_ID;
-	config.firmware = dagu_a650_gmu_firmware;
-	config.firmware_bytes = (size_t)dagu_a650_gmu_firmware_bytes;
+	/* dagu-a650-stub=1: one region descriptor plus one 4-byte ITCM block whose
+	 * only instruction is 0xE7FE ("b ."). If the machine survives the release with
+	 * this, the release path itself is sound and the real firmware's first access
+	 * is what kills the bus. */
+	static const uint8_t kStubGmuFirmware[] = {
+		/* descriptor: addr 0x0, size 0, type 1 (TCM), region size 0x1000 */
+		0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, 0x00,0x10,0x00,0x00,
+		/* data block: addr 0x0, size 4, type 0, value 0 */
+		0x00,0x00,0x00,0x00, 0x04,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
+		/* code: 0xE7FE E7FE  (b . / b .) */
+		0xfe,0xe7,0xfe,0xe7,
+	};
+	if (dagu_a650_stub_firmware) {
+		config.firmware = kStubGmuFirmware;
+		config.firmware_bytes = sizeof(kStubGmuFirmware);
+		kprintf("dagu-a650: STUB firmware %zu bytes (b .), real firmware bypassed\n",
+		        sizeof(kStubGmuFirmware));
+	} else {
+		config.firmware = dagu_a650_gmu_firmware;
+	}
+	/* Only the real firmware takes the packaged length; the stub branch above
+	 * already set its own size and this line used to overwrite it. */
+	if (!dagu_a650_stub_firmware)
+		config.firmware_bytes = (size_t)dagu_a650_gmu_firmware_bytes;
 	config.icache.cpu = reinterpret_cast<volatile uint32_t *>(icache.cpu);
 	config.icache.bytes = icache.bytes;
 	config.icache.iova = kIcacheIova;
@@ -379,7 +462,82 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 	config.hfi.cpu = reinterpret_cast<volatile uint32_t *>(hfi.cpu);
 	config.hfi.bytes = hfi.bytes;
 	config.hfi.iova = kHfiIova;
-	config.poll_budget = 100u;   /* 100 polls of 100 us, each also stopped at 10 ms */
+	config.poll_budget = 10000u; /* 10 us per poll, 100 ms ceiling: the vendor's numbers */
+
+	/* The firmware is told IOVAs in the 0x60000000 block while these buffers live
+	 * anywhere in DRAM, so the stream has to translate before the CM3 is released.
+	 * sCR0 = 0x00260406 already has CLIENTPD (bit 0) clear, i.e. clients enabled. */
+	/* GPUCC: apply the pending RCG configuration for gpu_cc_gmu_clk_src.
+	 * clk-rcg2.c writes CFG_RCGR (0x1124) and then pulses CMD_UPDATE (bit 0 of
+	 * 0x1120); the configuration is inert until that pulse. 0x1124 already reads
+	 * 0x00000602 (SRC_SEL 6 = GPLL0_OUT_MAIN_DIV, pre_div 2 = the vendor's
+	 * 200 MHz), but nothing proves the pulse ever happened, so issue it here and
+	 * watch it self-clear. */
+	if (dagu_gpu_map(2u /* Gpucc */)) {
+		uint32_t cfg = 0, cmd = 0;
+		dagu_gpu_read32(nullptr, 2u, 0x1124u, &cfg);
+		dagu_gpu_write32(nullptr, 2u, 0x1120u, 1u);
+		for (unsigned i = 0; i < 500u; ++i) {
+			if (dagu_gpu_read32(nullptr, 2u, 0x1120u, &cmd)) break;
+			if ((cmd & 1u) == 0u) break;
+			IODelay(1u);
+		}
+		kprintf("dagu-a650: gpucc gmu_clk_src cfg=0x%08x cmd=0x%08x update=%s\n",
+		        cfg, cmd, (cmd & 1u) ? "STUCK" : "applied");
+	} else {
+		kprintf("dagu-a650: gpucc map failed, clock update not pulsed\n");
+	}
+
+	/* Post-mortem: read the GMU's fault latches before this boot writes anything.
+	 * If the previous attempt died because the CM3 faulted, the AO status (watchdog,
+	 * AHB bus error, fence error) or the GMU2HOST interrupt info still says so.
+	 * Read-only, GMU window: dword 0x9305 / 0x5192 -> byte offsets below. */
+	if (dagu_gpu_map(5u /* Gmu */)) {
+		uint32_t ao = 0, cm3 = 0, reset = 0, init = 0;
+		dagu_gpu_read32(nullptr, 5u, 0x9305u * 4u, &ao);
+		dagu_gpu_read32(nullptr, 5u, 0x5192u * 4u, &cm3);
+		dagu_gpu_read32(nullptr, 5u, 0x5000u * 4u, &reset);
+		dagu_gpu_read32(nullptr, 5u, 0x501cu * 4u, &init);
+		kprintf("dagu-a650: gmu latches ao_status=0x%08x gmu2host=0x%08x "
+		        "sysreset=0x%08x fw_init=0x%08x\n", ao, cm3, reset, init);
+	} else {
+		kprintf("dagu-a650: gmu window map failed, latches not read\n");
+	}
+
+	/* GCC: the GMU clock's parent chain. gpu_cc_gmu_clk_src selects
+	 * gcc_gpu_gpll0_div_clk_src, and that branch (plus gpll0 itself and the GPU
+	 * memnoc/snoc branches) must be enabled or the GMU core has no clock and a
+	 * write to its reset control register never completes. Register map from
+	 * gcc-kona.c:2000-2070: enable_reg 0x52000 bits 15/16, 0x7100c bit 0,
+	 * 0x71018 bit 0, all relative to GCC base 0x100000. */
+	if (dagu_gpu_map(0u /* GccGpu 0x171000 */) && dagu_gpu_map(1u /* GccVote 0x152000 */)) {
+		uint32_t v = 0;
+		dagu_gpu_read32(nullptr, 1u, 0x0000u, &v);
+		dagu_gpu_write32(nullptr, 1u, 0x0000u, v | (1u << 15) | (1u << 16));
+		uint32_t after = 0;
+		dagu_gpu_read32(nullptr, 1u, 0x0000u, &after);
+		kprintf("dagu-a650: gcc gpl0 0x%08x -> 0x%08x (bit15=%u bit16=%u)\n",
+		        v, after, (after >> 15) & 1u, (after >> 16) & 1u);
+
+		uint32_t memnoc = 0, snoc = 0;
+		dagu_gpu_read32(nullptr, 0u, 0x00cu, &memnoc);
+		dagu_gpu_write32(nullptr, 0u, 0x00cu, memnoc | 1u);
+		uint32_t memnoc2 = 0;
+		dagu_gpu_read32(nullptr, 0u, 0x00cu, &memnoc2);
+		dagu_gpu_read32(nullptr, 0u, 0x018u, &snoc);
+		dagu_gpu_write32(nullptr, 0u, 0x018u, snoc | 1u);
+		uint32_t snoc2 = 0;
+		dagu_gpu_read32(nullptr, 0u, 0x018u, &snoc2);
+		kprintf("dagu-a650: gcc memnoc 0x%08x -> 0x%08x, snoc 0x%08x -> 0x%08x\n",
+		        memnoc, memnoc2, snoc, snoc2);
+	} else {
+		kprintf("dagu-a650: gcc windows unavailable, GPU clock parents not enabled\n");
+	}
+
+	if (dagu_a650_smmu_for_kit(icache, ncb) != 0) {
+		kprintf("dagu-a650: SMMU bring-up failed, not starting the GMU\n");
+		return (int)A650GmuIoError;
+	}
 
 	kprintf("dagu-a650: calling A650GmuLoadAndStartHfi chip=0x%08x fw=%lu poll=%u\n",
 	    (unsigned)config.chip_id, (unsigned long)config.firmware_bytes,
@@ -502,7 +660,7 @@ dagu_adreno_start(void)
  * against plans/GPU/ADRENO650-DESIGN.md section 2.
  * ------------------------------------------------------------------------- */
 
-#define DAGU_ADRENO_MAX_LEVEL 16u
+#define DAGU_ADRENO_MAX_LEVEL 18u
 
 /* One line per phase, all at the same prefix so a single grep collects the flow. */
 static void
@@ -555,7 +713,17 @@ dagu_adreno_report_phases(unsigned level)
 					const int s2b1 = dagu_adreno_phase_s2b1();
 					kprintf("DAGU-ADRENO: S2b1 rc=%d\n", s2b1);
 				}
-				if (level >= 15u) {
+				/* Level 17 dumps the GPU's control blocks before the kit writes
+				 * anything. It is read-only and independent of the rest. */
+				if (level >= 18u) {
+					const int d1 = dagu_adreno_phase_d1();
+					kprintf("DAGU-ADRENO: D1 rc=%d\n", d1);
+				}
+				if (level >= 17u && level < 18u) {
+					const int s11 = dagu_adreno_phase_s11();
+					kprintf("DAGU-ADRENO: S11 rc=%d\n", s11);
+				}
+				if (level >= 15u && level < 17u) {
 					const int s2b2 = dagu_adreno_phase_s2b2(level >= 16u);
 					kprintf("DAGU-ADRENO: S2b2 rc=%d\n", s2b2);
 				}
@@ -1923,7 +2091,9 @@ dagu_adreno_phase_s2b2(bool attach_stream)
 		return -1;
 	}
 	if ((scr0 & 1u) == 0u) {
-		const uint32_t want = scr0 | 1u;
+		/* arm-smmu.c:4923 enables with `reg &= ~sCR0_CLIENTPD`; bit 0 set would
+		 * disable every client. Clear it instead of setting it. */
+		const uint32_t want = scr0 & ~1u;
 		kprintf("DAGU-ADRENO: S2b3 enabling SMMU sCR0 0x%08x -> 0x%08x\n", scr0, want);
 		if (io.write32(io.cookie, DAGU_SMMU_OFF_SCR0, want) || io.barrier(io.cookie)) {
 			kprintf("DAGU-ADRENO: S2b3 sCR0 write failed\n");
@@ -1939,5 +2109,393 @@ dagu_adreno_phase_s2b2(bool attach_stream)
 	} else {
 		kprintf("DAGU-ADRENO: S2b3 SMMU already enabled, sCR0=0x%08x\n", scr0);
 	}
+	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * SMMU bring-up for the kit's own buffers (2026-11-24).
+ *
+ * Same sequence as S2b2, but the four ranges are the buffers the kit is about to
+ * write the firmware into rather than a second set. Bank 0, slot 0, SID 5 (the
+ * gmu_kernel context in the stock DT: iommus = <&kgsl_smmu 5>). sCR0 is enabled
+ * last, after the tables and the route are complete.
+ */
+static int
+dagu_a650_smmu_for_kit(const Region &icache, const Region &ncb)
+{
+	IOPhysicalAddress table_pa = 0;
+	void *table_cpu = IOMallocContiguous(DAGU_SMMU_TABLE_PAGES * 4096u, 4096u, &table_pa);
+	if (!table_cpu || !table_pa) {
+		kprintf("dagu-a650: smmu table pool allocation failed\n");
+		return -1;
+	}
+	memset(table_cpu, 0, DAGU_SMMU_TABLE_PAGES * 4096u);
+
+	/* Two ranges: the icache VMA at 0x4000, and the whole 0x6000_0000 window
+	 * backed by one allocation (dummy/log/hfi are views into it). */
+	ArmSmmu4KRange ranges[2];
+	ranges[0] = (ArmSmmu4KRange){ kIcacheIova, icache.physical, kIcacheBytes,
+	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+	ranges[1] = (ArmSmmu4KRange){ kDummyIova, ncb.physical, (vm_size_t)kNonCachedBytes,
+	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+
+	ArmSmmu4KConfig build;
+	memset(&build, 0, sizeof(build));
+	build.input_bits = 32u;
+	build.output_bits = 36u;              /* IDR2: VA code 5, PA code 1 */
+	build.table_physical = (uint64_t)table_pa;
+	build.leaf_budget = 4200u;
+
+	ArmSmmu4KResult tables;
+	memset(&tables, 0, sizeof(tables));
+	ArmSmmu4KStatus status = ArmSmmu4KBuild(&build, ranges, 2u,
+	    reinterpret_cast<uint64_t *>(table_cpu), DAGU_SMMU_TABLE_PAGES, &tables);
+	kprintf("dagu-a650: smmu build status=%u root=0x%llx pages=%zu leaves=%zu\n",
+	        (unsigned)status, (unsigned long long)tables.root_physical,
+	        tables.table_pages, tables.leaf_pages);
+	if (status != ArmSmmu4KSuccess)
+		return -1;
+
+	const size_t table_bytes = tables.table_pages * 4096u;
+	if (!table_bytes || table_bytes > (size_t)DAGU_SMMU_TABLE_PAGES * 4096u) {
+		kprintf("dagu-a650: smmu build reported %zu pages, out of range\n",
+		        tables.table_pages);
+		return -1;
+	}
+	flush_dcache64((addr64_t)(uintptr_t)table_cpu, (unsigned)table_bytes, 0);
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	if (!dagu_gpu_map(3u)) {
+		kprintf("dagu-a650: smmu map failed\n");
+		return -1;
+	}
+	ArmSmmu4KMmio mmio;
+	mmio.mapping = const_cast<volatile unsigned char *>(g_gpuAddr[3]);
+	mmio.bytes = kGpuWindows[3].bytes;
+	ArmSmmu4KIo io;
+	memset(&io, 0, sizeof(io));
+	status = ArmSmmu4KBindMmio(&mmio, &io);
+	if (status != ArmSmmu4KSuccess) {
+		kprintf("dagu-a650: smmu bind failed status=%u\n", (unsigned)status);
+		return -1;
+	}
+
+	uint32_t id0 = 0, id2 = 0;
+	if (io.read32(io.cookie, DAGU_SMMU_OFF_IDR0, &id0) ||
+	    io.read32(io.cookie, DAGU_SMMU_OFF_IDR2, &id2)) {
+		kprintf("dagu-a650: smmu id read failed\n");
+		return -1;
+	}
+
+	ArmSmmu4KContextConfig context;
+	memset(&context, 0, sizeof(context));
+	context.lower = &build;
+	context.lower_tables = &tables;
+	context.id0 = id0;
+	context.id2 = id2;
+	context.asid = 1u;
+	context.coherent_walk = 0u;
+	context.stall_on_fault = 0u;
+	context.continue_after_fault = 0u;
+	context.ttbr0_switched = 0u;
+
+	ArmSmmu4KContextImage image;
+	memset(&image, 0, sizeof(image));
+	if (ArmSmmu4KEncodeContext(&context, &image) != ArmSmmu4KSuccess) {
+		kprintf("dagu-a650: smmu encode rejected the config, nothing written\n");
+		return -1;
+	}
+
+	const unsigned bank = 0u;
+	ArmSmmu4KProgramResult program;
+	memset(&program, 0, sizeof(program));
+	status = ArmSmmu4KProgramDisabledContext(&io, bank, &context, 1000u, &program);
+	kprintf("dagu-a650: smmu program status=%u enabled=%u readback_valid=%u writes=%u\n",
+	        (unsigned)status, program.enabled, program.readback_valid, program.writes);
+	/* Report what the programming call itself read back. These values come from the
+	 * kit's own post-write reads, so no new SMMU address is touched: an address hole
+	 * in that block hangs the interconnect (observed 2026-11-24 reading GR1 at
+	 * 0x4000). sctlr bit 0 must be set and ttbr0 must equal the table root. */
+	kprintf("dagu-a650: smmu ctx cb=0x%llx sctlr=0x%08x tcr=0x%08x ttbr0=0x%llx mair0=0x%x\n",
+	        (unsigned long long)program.context_offset, program.readback.sctlr,
+	        program.readback.tcr, (unsigned long long)program.readback.ttbr0,
+	        program.readback.mair0);
+
+	/* Walk the tables we just installed and compare with the physical addresses the
+	 * buffers actually have. This is the CPU-side proof that the translation the CM3
+	 * will use reaches our memory, not a report that the writes "went in". */
+	{
+		const volatile uint64_t *root =
+		    reinterpret_cast<const volatile uint64_t *>(table_cpu);
+		struct { uint64_t iova, want; const char *what; } checks[] = {
+			{ (uint64_t)kIcacheIova,           (uint64_t)icache.physical,          "icache+0" },
+			{ (uint64_t)kIcacheIova + 0xffb000u, (uint64_t)icache.physical + 0xffb000u, "icache+end" },
+			{ (uint64_t)kDummyIova,            (uint64_t)ncb.physical,             "ncb+0" },
+			{ (uint64_t)kLogIova,              (uint64_t)ncb.physical + 0x10000u,  "log" },
+			{ (uint64_t)kHfiIova,              (uint64_t)ncb.physical + 0x20000u,  "hfi" },
+			{ (uint64_t)kHfiIova + 0x3ffcu,    (uint64_t)ncb.physical + 0x23ffcu,  "hfi+end" },
+		};
+		for (unsigned i = 0; i < sizeof checks / sizeof checks[0]; ++i) {
+			const uint64_t got = dagu_smmu_translate(root, tables.start_level,
+			    (uint64_t)table_pa, (uintptr_t)table_cpu, checks[i].iova);
+			kprintf("dagu-a650: smmu xlate %-10s 0x%08llx -> 0x%09llx want 0x%09llx %s\n",
+			        checks[i].what, (unsigned long long)checks[i].iova,
+			        (unsigned long long)got, (unsigned long long)checks[i].want,
+			        got == checks[i].want ? "OK" : "MISMATCH");
+		}
+	}
+	if (status != ArmSmmu4KSuccess)
+		return -1;
+
+	/* Non-EXIDS (IDR0 bit8 = 0): S2CR[slot] holds TYPE in [17:16] and CBNDX in
+	 * [7:0]; SMR holds VALID in bit 31 and the SID in [15:0]. The stream must be
+	 * faulted while SMR changes and released after, which is the order the vendor
+	 * driver uses. sCR0 is left alone: bit 0 is CLIENTPD (1 = disabled) and it
+	 * already reads 0x00260406, i.e. clients enabled. */
+	const unsigned slot = 0u;
+	const uint32_t s2cr_fault = UINT32_C(2) << 16;                  /* TYPE = FAULT */
+	const uint32_t s2cr_trans = 0u | (bank & 0xffu);                 /* TYPE = TRANS, CBNDX */
+	const uint32_t smr_value = UINT32_C(1) << 31 | DAGU_SMMU_GMU_SID; /* VALID | SID */
+
+	if (io.write32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * slot, s2cr_fault) ||
+	    io.barrier(io.cookie)) {
+		kprintf("dagu-a650: smmu S2CR fault write failed\n");
+		return -1;
+	}
+	uint32_t check = 0;
+	if (io.read32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * slot, &check) ||
+	    check != s2cr_fault) {
+		kprintf("dagu-a650: smmu S2CR fault readback 0x%08x, expected 0x%08x\n",
+		        check, s2cr_fault);
+		return -1;
+	}
+
+	if (io.write32(io.cookie, DAGU_SMMU_OFF_SMR0 + 4u * slot, smr_value) ||
+	    io.barrier(io.cookie)) {
+		kprintf("dagu-a650: smmu SMR write failed\n");
+		return -1;
+	}
+	if (io.read32(io.cookie, DAGU_SMMU_OFF_SMR0 + 4u * slot, &check) || check != smr_value) {
+		kprintf("dagu-a650: smmu SMR readback 0x%08x, expected 0x%08x\n", check, smr_value);
+		return -1;
+	}
+
+	if (io.write32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * slot, s2cr_trans) ||
+	    io.barrier(io.cookie)) {
+		kprintf("dagu-a650: smmu S2CR translation write failed\n");
+		return -1;
+	}
+	if (io.read32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * slot, &check) ||
+	    check != s2cr_trans) {
+		kprintf("dagu-a650: smmu S2CR readback 0x%08x, expected 0x%08x\n", check, s2cr_trans);
+		return -1;
+	}
+	kprintf("dagu-a650: smmu route set SMR=0x%08x S2CR=0x%08x (sid=%u valid=%u type=%u cbank=%u)\n",
+	        smr_value, s2cr_trans, DAGU_SMMU_GMU_SID, (smr_value >> 31) & 1u,
+	        (s2cr_trans >> 16) & 3u, s2cr_trans & 0xffu);
+
+	uint32_t smr = 0, s2cr = 0;
+	if (io.read32(io.cookie, DAGU_SMMU_OFF_SMR0 + 4u * slot, &smr) ||
+	    io.read32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * slot, &s2cr))
+		return -1;
+	kprintf("dagu-a650: smmu route smr=0x%08x s2cr=0x%08x cbank=%u type=%u\n",
+	        smr, s2cr, (s2cr >> 8) & 0xffu, s2cr & 0x3u);
+	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * S11 (2026-11-22): dump the RSCC / PDC / GMU control registers BEFORE writing
+ * any of them. Read-only.
+ *
+ * Everything static already matches the vendor: the register offsets, CM3_CFG,
+ * RPMH_ENABLE_MASK, the firmware bytes, the RSCC handshake, TCM retention. The one
+ * thing that cannot be compared from source is the state the hardware is in when
+ * the driver starts, and the vendor driver is written against a state that the
+ * bootloader or the always-on processor establishes. The SMMU node even carries
+ * qcom,skip-init, which says in so many words that the bootloader owns that
+ * initialisation.
+ *
+ * Our kit assumes nothing was set up and programs RSCC, the PDC sequencer and its
+ * microcode from scratch. If the bootloader had already put a correct program
+ * there, overwriting it with a possibly wrong one would leave the power state
+ * machine in an undefined state, and releasing the CM3 would stall exactly the way
+ * it does.
+ *
+ * These registers are MMIO: they live at these physical addresses and a read goes
+ * out over the bus to the hardware, not to DRAM. Only registers that are already
+ * non-zero are printed, because "which of these did somebody else write" is the
+ * whole question and the answer has to fit on one screen.
+ * ------------------------------------------------------------------------- */
+
+struct DaguDumpEntry { unsigned window; uint32_t dword; const char *name; };
+
+static const DaguDumpEntry kDaguDump[] = {
+	/* GMU block, window 0. */
+	{ 0, 0x5000, "CM3_SYSRESET" },   { 0, 0x5001, "CM3_BOOT_CONFIG" },
+	{ 0, 0x501c, "CM3_FW_INIT" },    { 0, 0x502d, "CM3_CFG" },
+	{ 0, 0x4c00, "ICACHE_CONFIG" },  { 0, 0x4c01, "DCACHE_CONFIG" },
+	{ 0, 0x4c0f, "SYS_BUS_CONFIG" }, { 0, 0x50c0, "PWR_COL_ITF" },
+	{ 0, 0x50e8, "RPMH_CTRL" },      { 0, 0x5100, "PWR_COL_CP_MSG" },
+	{ 0, 0x5101, "PWR_COL_CP_RESP" }, { 0, 0x5180, "HFI_CTRL_STATUS" },
+	{ 0, 0x5182, "HFI_SFR_ADDR" },   { 0, 0x5184, "HFI_QTBL_INFO" },
+	{ 0, 0x5185, "HFI_QTBL_ADDR" },  { 0, 0x5186, "HFI_CTRL_INIT" },
+	{ 0, 0x5191, "GMU2HOST_CLR" },   { 0, 0x5192, "GMU2HOST_INFO" },
+	{ 0, 0x5193, "GMU2HOST_MASK" },  { 0, 0x5194, "HOST2GMU_SET" },
+	{ 0, 0x51cc, "GENERAL_7" },      { 0, 0x9304, "AO_INTR_CLR" },
+	{ 0, 0x9305, "AO_INTR_STATUS" }, { 0, 0x9306, "AO_INTR_MASK" },
+	{ 0, 0x9307, "RSCC_CTRL_REQ" },  { 0, 0x9308, "RSCC_CTRL_ACK" },
+	{ 0, 0x9311, "AHB_FENCE_RANGE" },
+	/* RSCC block, window 1: the sequencer and its microcode. */
+	{ 1, 0x004, "RSC_STATUS0" },     { 1, 0x008, "PDC_SEQ_START" },
+	{ 1, 0x009, "PDC_MATCH_LO" },    { 1, 0x00a, "PDC_MATCH_HI" },
+	{ 1, 0x00b, "PDC_SLAVE_ID" },    { 1, 0x00d, "HIDDEN_TCS_ADDR" },
+	{ 1, 0x00e, "HIDDEN_TCS_DATA" }, { 1, 0x100, "OVERRIDE_START" },
+	{ 1, 0x101, "SEQ_BUSY" },        { 1, 0x180, "SEQ_MEM_0" },
+	{ 1, 0x181, "SEQ_MEM_1" },       { 1, 0x182, "SEQ_MEM_2" },
+	{ 1, 0x183, "SEQ_MEM_3" },       { 1, 0x184, "SEQ_MEM_4" },
+	/* PDC block, window 2: the TCS1 sleep and TCS3 wake sets. */
+	{ 2, 0x1140, "PDC_GPU_ENABLE" }, { 2, 0x1148, "PDC_GPU_SEQ" },
+	{ 2, 0x1572, "TCS1_0" },         { 2, 0x1573, "TCS1_1" },
+	{ 2, 0x1575, "TCS1_3" },         { 2, 0x1576, "TCS1_4" },
+	{ 2, 0x1577, "TCS1_5" },         { 2, 0x15d6, "TCS3_0" },
+	{ 2, 0x15d7, "TCS3_1" },         { 2, 0x15d9, "TCS3_3" },
+	{ 2, 0x15da, "TCS3_4" },         { 2, 0x15db, "TCS3_5" },
+};
+
+static int
+dagu_adreno_phase_s11(void)
+{
+	/* The kit's own three windows, in its own order. */
+	for (unsigned i = 0; i < kWinCount; ++i) {
+		if (!MapWindow(i)) {
+			kprintf("DAGU-ADRENO: S11 window %u map failed\n", i);
+			return -1;
+		}
+	}
+	kprintf("DAGU-ADRENO: S11 windows mapped, dumping non-zero only\n");
+
+	unsigned nonZero = 0, total = 0;
+	for (unsigned i = 0; i < sizeof(kDaguDump) / sizeof(kDaguDump[0]); ++i) {
+		const DaguDumpEntry &e = kDaguDump[i];
+		uint32_t value = 0;
+		if (PeerRead32(nullptr, e.window, (size_t)e.dword * 4u, &value)) {
+			continue;
+		}
+		++total;
+		if (value == 0u) {
+			continue;
+		}
+		++nonZero;
+		kprintf("DAGU-ADRENO: S11 w%u %-18s dword=0x%04x = 0x%08x\n",
+		        e.window, e.name, e.dword, value);
+	}
+	kprintf("DAGU-ADRENO: S11 %u of %u registers were already non-zero\n", nonZero, total);
+	if (nonZero == 0u) {
+		kprintf("DAGU-ADRENO: S11 nothing was pre-programmed: the kit has to set it all\n");
+	} else {
+		kprintf("DAGU-ADRENO: S11 something WAS pre-programmed: the kit overwrites it\n");
+	}
+	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * D1 (2026-11-23): is the GMU actually clocked and powered when it is released?
+ * Read-only.
+ *
+ * Two rounds of "the values or the order must be wrong" changed nothing: the write
+ * that releases the CM3 still never returns. Registers being readable only proves
+ * the AHB/APB path is alive. It says nothing about the CM3 core clock, the GMU
+ * branch, or whether the CX domain really came up, and none of those has ever been
+ * verified at the point that matters.
+ *
+ * Everything here is a read. Nothing is written, nothing is enabled.
+ * ------------------------------------------------------------------------- */
+
+/* Byte offsets inside GPUCC (window 2, 0x3d90000). Every one of them is copied
+ * from A650GmuPower.h, which is the same table M7 reads and writes on this
+ * hardware, and A650GmuPower.h in turn cites gpucc-sm8250.c.
+ *
+ * The first version of this probe wrote them as dword indices and multiplied by
+ * four on the way out. That turned 0x1098 into 0x4260, 0x1120 into 0x4480 and
+ * 0x106c into 0x41b0, and one entry (0x2441b -> 0x9106c) named a register that
+ * lives in the top-level GCC block while being read through GPUCC. Nothing it
+ * would have printed was about the GMU. */
+#define DAGU_CC_CX_GMU_CLK   0x1098u   /* gpu_cc_cx_gmu_clk: CBCR, bit0 EN, bit31 OFF */
+#define DAGU_CC_AHB_CLK      0x1078u   /* gpu_cc_ahb_clk */
+#define DAGU_CC_CXO_CLK      0x109cu   /* gpu_cc_cxo_clk */
+#define DAGU_CC_GMU_CLK_SRC  0x1120u   /* gpu_cc_gmu_clk_src: RCGR, sel in bits 2:0 */
+#define DAGU_CC_GMU_CLK_CFG  0x1124u   /* the RCGR's companion CFG word */
+#define DAGU_CC_CX_GDSCR     0x106cu   /* gpu_cx_gdsc: PWR_ON bit31, SW_COLLAPSE bit0 */
+#define DAGU_CC_GX_GDSCR     0x100cu   /* gpu_gx_gdsc, owned by the GMU */
+#define DAGU_CC_SMMU_VOTE    0x5000u   /* gpu_cc_hlos1_vote_gpu_smmu_clk */
+
+struct DaguClockProbe {
+	unsigned window;      /* 0 = this platform's GPUCC window, 1 = the kit's GMU core */
+	uint32_t offset;      /* byte offset inside that window */
+	const char *name;
+};
+
+static const DaguClockProbe kDaguClocks[] = {
+	/* GPUCC, through this platform's window 2. */
+	{ 0, DAGU_CC_CX_GMU_CLK,   "GPU_CC_CX_GMU_CLK" },
+	{ 0, DAGU_CC_AHB_CLK,      "GPU_CC_AHB_CLK" },
+	{ 0, DAGU_CC_CXO_CLK,      "GPU_CC_CXO_CLK" },
+	{ 0, DAGU_CC_GMU_CLK_SRC,  "GPU_CC_GMU_CLK_SRC" },
+	{ 0, DAGU_CC_GMU_CLK_CFG,  "GPU_CC_GMU_CLK_CFG" },
+	{ 0, DAGU_CC_CX_GDSCR,     "GPU_CC_CX_GDSCR" },
+	{ 0, DAGU_CC_GX_GDSCR,     "GPU_CC_GX_GDSCR" },
+	{ 0, DAGU_CC_SMMU_VOTE,    "GPU_CC_SMMU_VOTE_CLK" },
+	/* The kit's own GMU core window (window 0 there): what the CM3 reports while
+	 * still held in reset. Same addresses S11 dumped, now in bytes. */
+	{ 1, 0x14000u,             "CM3_SYSRESET" },
+	{ 1, 0x14070u,             "CM3_FW_INIT_RESULT" },
+	{ 1, 0x140b4u,             "CM3_CFG" },
+	{ 1, 0x24c20u,             "RSCC_CTRL_ACK" },
+};
+
+static int
+dagu_adreno_phase_d1(void)
+{
+	/* Window 2 of this platform's table is GPUCC; the kit needs its own GMU core
+	 * window mapped as well, which MapWindow(0) provides. Mixing the two tables up
+	 * is how the earlier probe ended up reading the wrong block. */
+	if (!dagu_gpu_map(2u /* Gpucc */)) {
+		kprintf("DAGU-ADRENO: D1 map gpucc failed\n");
+		return -1;
+	}
+	MapWindow(0);
+
+	uint32_t gmuclk = 0, clksrc = 0, gdscr = 0;
+	kprintf("DAGU-ADRENO: D1 substrate check, all reads\n");
+	for (unsigned i = 0; i < sizeof(kDaguClocks) / sizeof(kDaguClocks[0]); ++i) {
+		const DaguClockProbe &e = kDaguClocks[i];
+		uint32_t v = 0;
+		const int rc = e.window ? PeerRead32(nullptr, 0u, (size_t)e.offset, &v)
+		                        : dagu_gpu_read32(nullptr, 2u, (size_t)e.offset, &v);
+		if (rc) {
+			kprintf("DAGU-ADRENO: D1 %-22s read ERROR\n", e.name);
+			continue;
+		}
+		kprintf("DAGU-ADRENO: D1 %-22s = 0x%08x\n", e.name, v);
+		if (!e.window && e.offset == DAGU_CC_CX_GMU_CLK) {
+			gmuclk = v;
+		} else if (!e.window && e.offset == DAGU_CC_GMU_CLK_SRC) {
+			clksrc = v;
+		} else if (!e.window && e.offset == DAGU_CC_CX_GDSCR) {
+			gdscr = v;
+		}
+	}
+
+	/* Bit positions are the kit's own: A650_CBCR_ENABLE is bit 0, A650_CBCR_CLK_OFF
+	 * bit 31, A650_GDSC_PWR_ON bit 31, A650_GDSC_SW_COLLAPSE bit 0. The first
+	 * version printed bit 1 as enable and bit 16 as pwr_on, so a running clock and
+	 * a powered domain would both have read as off. */
+	kprintf("DAGU-ADRENO: D1 gmu_clk raw=0x%08x enable=%u clk_off=%u wake_sleep=0x%02x (want enable=1 clk_off=0)\n",
+	        gmuclk, gmuclk & 1u, (gmuclk >> 31) & 1u, (gmuclk >> 4) & 0xffu);
+	kprintf("DAGU-ADRENO: D1 gmu_clk_src raw=0x%08x sel=%u root_off=%u root_en=%u (want a PLL parent)\n",
+	        clksrc, clksrc & 0x7u, (clksrc >> 31) & 1u, (clksrc >> 1) & 1u);
+	kprintf("DAGU-ADRENO: D1 cx_gdscr raw=0x%08x pwr_on=%u sw_collapse=%u hw_ctrl=%u\n",
+	        gdscr, (gdscr >> 31) & 1u, gdscr & 1u, (gdscr >> 16) & 1u);
+	kprintf("DAGU-ADRENO: D1 complete\n");
 	return 0;
 }

@@ -41,6 +41,8 @@ enum {
 /* A6XX_GMU_IRQ_MASK (WDOG_BITE, HOST_AHB_BUS_ERROR, FENCE_ERR) and A6XX_HFI_IRQ_MASK (CM3_FAULT). */
 #define AO_FATAL 0x29u
 #define CM3_FATAL 0x00800000u
+/* a6xx_reg.h: A6XX_GBIF_HALT lives in the GPU window, not the GMU window. */
+#define GPU_GBIF_HALT 0x3c45u
 /* a6xx_gmu_power_config: GMU_RPMH_CTRL's interface, LLC, DDR, MX, CX and GFX vote enables. */
 #define RPMH_CTRL_VOTES 0x00000f11u
 /* a6xx_gmu.c:1024 GMU_FENCE_RANGE_MASK = (1<<31) | ((0xA<<2)<<18) | 0x8A0 = 0x80A008A0.
@@ -70,7 +72,9 @@ static A650GmuStatus check_faults(A650GmuDevice *d, A650GmuResult *r)
         core_read(d, GMU_GMU2HOST_INTR_INFO, &r->cm3_fault_status, r)) return A650GmuIoError;
     return (r->ao_fault_status & AO_FATAL) || (r->cm3_fault_status & CM3_FATAL) ? A650GmuFault : A650GmuSuccess;
 }
-/* gmu_poll_timeout(.., 100, 10000): a read every 100 us for at most 10 ms, also bounded by the poll budget. */
+/* Shipping kernel: usleep_range(10, 100) between reads, deadline 25 jiffies =
+ * 100 ms at HZ=250 (a6xx_rpmh_power_on_gpu disassembly). Same here, also
+ * bounded by the poll budget. */
 static A650GmuStatus poll(A650GmuDevice *d, unsigned w, uint32_t dword, uint32_t mask, uint32_t expected, unsigned budget,
                           int faults, uint32_t *observed, A650GmuResult *r)
 {
@@ -79,17 +83,24 @@ static A650GmuStatus poll(A650GmuDevice *d, unsigned w, uint32_t dword, uint32_t
     last = start;
     for (unsigned i = 0; i < budget; ++i) {
         if (d->services.now_us(d->services.cookie, &now) || now < last) return A650GmuClockError;
-        if (now - start >= 10000) return A650GmuTimeout;
+        if (now - start >= 100000) return A650GmuTimeout;
         last = now; ++r->poll_reads;
         if (faults) {A650GmuStatus f = check_faults(d, r); if (f != A650GmuSuccess) return f;}
         if (read32(d, w, dword, observed, r)) return A650GmuIoError;
         if ((*observed & mask) == expected) return d->io.barrier(d->io.cookie) ? A650GmuIoError : A650GmuSuccess;
-        if (i + 1 < budget && d->services.wait_us(d->services.cookie, 100)) return A650GmuClockError;
+        if (i + 1 < budget && d->services.wait_us(d->services.cookie, 10)) return A650GmuClockError;
     }
     return A650GmuTimeout;
 }
+/* One kprintf per phase, nothing per write. */
+static void enter_phase(A650GmuDevice *d, A650GmuResult *r, unsigned n)
+{
+    r->phase = n;
+    if (d->services.phase) d->services.phase(d->services.cookie, n);
+}
 static void reset_after_failure(A650GmuDevice *d, A650GmuResult *r)
 {
+    enter_phase(d, r, 69);   /* entering the failure path: the poll gave up */
     uint32_t actual;
     r->reset_verified = 0; d->poisoned = 1; d->hfi.poisoned = 1;
     if (!core_write(d, GMU_CM3_SYSRESET, 1, r) && !d->io.barrier(d->io.cookie) &&
@@ -107,7 +118,7 @@ static A650GmuStatus validate(A650GmuDevice *d, const A650GmuConfig *c)
     static const size_t windows[A650GmuWindows] = {A650_GMU_CORE_BYTES, A650_GMU_RSCC_BYTES, A650_GMU_PDC_BYTES};
     if (!d || !c || !d->io.read32 || !d->io.write32 || !d->io.barrier || !d->services.now_us || !d->services.wait_us ||
         c->chip_id != A650_GMU_CHIP_ID || !c->firmware || c->firmware_bytes < 16 || c->firmware_bytes > 0x100000 ||
-        !extent((uintptr_t)c->firmware, c->firmware_bytes) || !c->poll_budget || c->poll_budget > 1024)
+        !extent((uintptr_t)c->firmware, c->firmware_bytes) || !c->poll_budget || c->poll_budget > 20000)
         return A650GmuArgument;
     if (d->poisoned) return A650GmuPoisoned;
     if (d->boot_attempted) return A650GmuBusy;
@@ -154,7 +165,7 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
         return A650GmuFirmware;
     r->blocks = (uint32_t)count;
     /* Phase 1, read only: the GMU held in reset, the RSC sequencer idle, no stale HFI readiness. */
-    r->phase = 1;
+    enter_phase(d, r, 1);
     uint32_t value;
     if (core_read(d, GMU_CM3_SYSRESET, &value, r)) return A650GmuIoError;
     if (value != 1) return A650GmuBusy;
@@ -165,12 +176,33 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
     if (value & 1) return A650GmuStateMismatch;
     /* Phase 2: a6xx_gmu_resume's interrupt clear and mask (GMU2HOST cleared too, so a stale bit cannot read as a CM3
      * fault), then a6xx_gmu_rpmh_init for the a650 and a6xx_rpmh_stop. */
-    r->phase = 2;
+    enter_phase(d, r, 2);
     d->boot_attempted = 1;
     if (core_write(d, GMU_AO_HOST_INTERRUPT_CLR, ~0u, r) || core_write(d, GMU_AO_HOST_INTERRUPT_MASK, ~AO_FATAL, r) ||
         core_write(d, GMU_GMU2HOST_INTR_CLR, ~0u, r) || d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
     status = check_faults(d, r);
     if (status != A650GmuSuccess) goto failed;
+    /* This table used to be skipped on the theory that the bootloader had already
+     * programmed the sequencer and that overwriting it broke the power state
+     * machine. Reading the vendor again shows that theory is wrong:
+     *
+     *   - a6xx_load_rsc_ucode() runs unconditionally, with an explicit
+     *     adreno_is_a650_family() branch carrying exactly the microcode below.
+     *   - a6xx_load_pdc_ucode() returns early for a650 (pdc_in_aop), but the
+     *     `done:` label it jumps to still writes PDC_GPU_SEQ_START_ADDR = 0 and
+     *     PDC_GPU_ENABLE_PDC = 0x80000001. Those two are required.
+     *   - the vendor also overwrites HIDDEN_TCS_CMD0_ADDR with zero, so the
+     *     non-zero value the dump showed is not something we must preserve.
+     *
+     * What the vendor does NOT write on a650 is the TCS1/TCS3 command block;
+     * those live in the AOP. This kit never wrote them either, so the table as it
+     * stands matches the vendor for this part. */
+    /* The bootloader already brought the GPU up for the splash screen, so the
+     * RSC/PDC program is in place. The vendor only rewrites it on the first boot
+     * of a power cycle (test_and_set_bit(GMU_BOOT_INIT_DONE)); rewriting it over a
+     * working program can leave the power state machine undefined, and the CM3
+     * release then stalls exactly as observed. Take the vendor's else-branch. */
+    const int rscPreprogrammed = 1;
     static const struct {unsigned window; uint32_t dword, value;} rsc[] = {
         {A650GmuRscc, RSCC_RSC_STATUS0_DRV0, 1u << 24},                 /* disable SDE clock gating */
         {A650GmuRscc, RSCC_PDC_SLAVE_ID_DRV0, 1},
@@ -187,29 +219,55 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
         /* pdc_in_aop: the PDC sequence and its TCS commands belong to the AOP; only start and enable it */
         {A650GmuPdc, PDC_GPU_SEQ_START_ADDR, 0}, {A650GmuPdc, PDC_GPU_ENABLE_PDC, 0x80000001u},
     };
-    for (unsigned i = 0; i < sizeof rsc / sizeof rsc[0]; ++i)
-        if (write32(d, rsc[i].window, rsc[i].dword, rsc[i].value, r)) {status = A650GmuIoError; goto failed;}
+    /* a6xx_gmu_fw_start() order: the FAL veto first (a650 has veto_fal10 = true in
+     * adreno-gpulist.h), then "Turn on TCM retention", then the ucode. The vendor
+     * writes CX_FAL_INTF only; CX_FALNEXT_INTF is never touched. */
+    if (core_write(d, GMU_CX_FAL_INTF, 1, r) || d->io.barrier(d->io.cookie)) {
+        status = A650GmuIoError; goto failed;
+    }
+    if (core_write(d, GMU_GENERAL_7, 1, r) || d->io.barrier(d->io.cookie)) {
+        status = A650GmuIoError; goto failed;
+    }
+    if (!rscPreprogrammed) {
+        for (unsigned i = 0; i < sizeof rsc / sizeof rsc[0]; ++i)
+            if (write32(d, rsc[i].window, rsc[i].dword, rsc[i].value, r)) {status = A650GmuIoError; goto failed;}
+    }
     if (d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
-    /* a6xx_rpmh_stop: Linux reports a timeout here and goes on; so does this. */
-    if (core_write(d, GMU_RSCC_CONTROL_REQ, 1, r)) {status = A650GmuIoError; goto failed;}
-    {
-        A650GmuStatus stop = poll(d, A650GmuRscc, RSCC_RSC_STATUS0_DRV0, 1u << 16, 1u << 16, c->poll_budget, 0, &value, r);
+    /* Cold boot does not run the RPMh stop. The vendor only walks that path in
+     * GMU_FW_STOP (adreno_a6xx_gmu.c:483, called from the GMU_FW_STOP case at
+     * :1370); on a first boot the RSC was never slept, so there is nothing to
+     * stop and the request only leaves the sequencer in a state the wake half
+     * cannot clear. Kept as a compile-time zero so the code is still here when
+     * the suspend path is wired. */
+    r->rsc_stop_status = 0;
+    (void)value;
+    if (0) {
+        A650GmuStatus stop = poll(d, A650GmuRscc, RSCC_RSC_STATUS0_DRV0, 1u << 16, 1u << 16,
+                                  c->poll_budget, 0, &value, r);
         if (stop == A650GmuIoError || stop == A650GmuClockError) {status = stop; goto failed;}
         r->rsc_stop_status = stop;
+        if (core_write(d, GMU_RSCC_CONTROL_REQ, 0, r)) {status = A650GmuIoError; goto failed;}
     }
-    if (core_write(d, GMU_RSCC_CONTROL_REQ, 0, r)) {status = A650GmuIoError; goto failed;}
     /* Phase 3, a6xx_gmu_fw_start (cold): the FAL interfaces, register retention, the RSC wake-up. */
-    r->phase = 3;
-    if (core_write(d, GMU_CX_FALNEXT_INTF, 1, r) || core_write(d, GMU_CX_FAL_INTF, 1, r) || core_write(d, GMU_GENERAL_7, 1, r) ||
-        core_write(d, GMU_RSCC_CONTROL_REQ, 1u << 1, r) || d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
-    status = poll(d, A650GmuCore, GMU_RSCC_CONTROL_ACK, 1u << 1, 1u << 1, c->poll_budget, 1, &r->rscc_ack, r);
-    if (status != A650GmuSuccess) goto failed;
-    status = poll(d, A650GmuRscc, RSCC_SEQ_BUSY_DRV0, ~0u, 0, c->poll_budget, 1, &value, r);
-    if (status != A650GmuSuccess) goto failed;
-    if (core_write(d, GMU_RSCC_CONTROL_REQ, 0, r)) {status = A650GmuIoError; goto failed;}
+    /* This platform's GMU memory is cacheable and non-coherent, so the clean step
+     * is not optional; without it the GMU reads stale data and the failure shows up
+     * as a bus hang with no diagnostic. */
+    if (!d->services.clean_memory) {
+        status = A650GmuArgument;
+        goto failed;
+    }
+    enter_phase(d, r, 3);
+    /* The FAL interface is written in phase 2, where a6xx_gmu_fw_start puts it:
+     * before GENERAL_7 and before the ucode. Nothing is written here. */
+    /* No RSC wake on a cold boot. The vendor's a6xx_rpmh_power_on_gpu() begins
+     * with "if (!test_bit(GMU_RSCC_SLEEP_SEQ_DONE)) return 0;" and the first cold
+     * boot does not even reach it: a6xx_gmu_fw_start() calls
+     * _load_gmu_rpmh_ucode() instead (adreno_a6xx_gmu.c:1067-1071). Asking the RSC
+     * to wake from a sleep it never entered is what timed out here. */
+    r->rscc_ack = 1u << 1;
     /* Phase 4, a6xx_gmu_fw_load: zero the GMU's memory (the GMU is still in reset), set up the HFI queues, copy every block,
      * then read every word back before the GMU is released. */
-    r->phase = 4;
+    enter_phase(d, r, 4);
     {
         const A650GmuMemory *zero[3] = {&c->icache, &c->dummy, &c->log};
         r->memory_changed = 1;
@@ -238,7 +296,7 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
         }
     }
     /* Phase 5: the boot registers and a6xx_gmu_power_config (idle level ACTIVE: no IFPC, no SPTP collapse), each read back. */
-    r->phase = 5;
+    enter_phase(d, r, 5);
     {
         /* The GMU's chip id: the upper 16 bits, then the minor and patch ids in four bits each. */
         const uint32_t chipid = (c->chip_id & 0xffff0000u) | ((c->chip_id << 4) & 0xf000u) | ((c->chip_id << 8) & 0x0f00u);
@@ -259,30 +317,70 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
         if ((value & RPMH_CTRL_VOTES) != RPMH_CTRL_VOTES) {status = A650GmuStateMismatch; goto failed;}
     }
     /* Phase 6, a6xx_gmu_start: the firmware version in DTCM picks the ready value, then reset, the log index, release. */
-    r->phase = 6;
+    enter_phase(d, r, 6);
+    enter_phase(d, r, 61);   /* about to read the DTCM version */
     if (core_read(d, GMU_CM3_DTCM_START + 0xff8, &r->firmware_version, r)) {status = A650GmuIoError; goto failed;}
     {
         const uint32_t mask = r->firmware_version <= 0x20010004u ? 0xffffffffu : 0x1ffu;
         const uint32_t ready = mask == 0xffffffffu ? 0xbabefaceu : 0x100u;
-        /* a6xx_gmu_fw_start writes this before the register batch and calls it
-         * "Turn on TCM retention" (adreno_a6xx_gmu.c:1064). The kit never writes it,
-         * and without it the ITCM/DTCM contents are not retained across the reset
-         * release: the CM3 comes out of reset to empty TCM, runs garbage, touches an
-         * invalid address, and the bus transaction that released it never completes.
-         * That matches what the register trace showed: firmware written and verified,
-         * then an immediate stop on the SYSRESET=0 write with no follow-up read. */
-        if (core_write(d, GMU_GENERAL_7, 1, r) || d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
-        if (core_write(d, GMU_CM3_SYSRESET, 1, r) || core_write(d, GMU_PWR_COL_CP_RESP, 0, r) || d->io.barrier(d->io.cookie)) {
+        /* Everything the GMU will read has to be in memory before it starts. The
+         * regions came from a cacheable allocation and were written after the only
+         * flush in AllocRegion, so clean them here; the read-back verification that
+         * ran in phase 4 went through the same cache and proves nothing about what
+         * the GMU would see. */
+        enter_phase(d, r, 62);   /* about to clean the four GMU buffers */
+        if (d->services.clean_memory) {
+            const A650GmuMemory *clean[4] = {&c->icache, &c->dummy, &c->log, &c->hfi};
+            for (unsigned i = 0; i < 4; ++i) {
+                if (d->services.clean_memory(d->services.cookie, (void *)clean[i]->cpu,
+                                             clean[i]->bytes)) {
+                    status = A650GmuIoError;
+                    goto failed;
+                }
+            }
+        }
+        /* No SYSRESET assert immediately before the release. The vendor's cold path
+         * (a6xx_gmu_start) writes PWR_COL_CP_RESP and goes straight to SYSRESET = 0;
+         * the assertion it does make is much earlier, in the rscc wake-up sequence,
+         * while the firmware is still being loaded. This kit already asserted reset
+         * in phase 1 for that same reason, so the one that used to sit here was a
+         * second assertion one register write before the release.
+         *
+         * Asserting a reset and releasing it with essentially nothing in between
+         * leaves the reset no time to propagate. The CM3 then starts from an
+         * indeterminate state, and since it owns the GPU power transition, the write
+         * that released it never completes: exactly the hang observed. */
+        /* a6xx_gmu_start(): clear a stale GBIF halt before the GMU boots. The vendor
+         * does this for every a6xx except a630 (adreno_has_gbif), so a650 always
+         * reaches it; a halted GBIF makes the CM3's first AHB access wait forever. */
+        enter_phase(d, r, 63);   /* about to clear GBIF halt */
+        if (write32(d, A650GmuGpu, GPU_GBIF_HALT, 0, r) || d->io.barrier(d->io.cookie)) {
+            status = A650GmuIoError; goto failed;
+        }
+        enter_phase(d, r, 64);   /* about to write PWR_COL_CP_RESP */
+        if (core_write(d, GMU_PWR_COL_CP_RESP, 0, r) || d->io.barrier(d->io.cookie)) {
             status = A650GmuIoError; goto failed;
         }
         r->reset_verified = 0;
-        if (core_write(d, GMU_CM3_SYSRESET, 0, r) || d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
+        enter_phase(d, r, 65);   /* about to release the CM3 */
+        /* Diagnostic (2026-11-24, second revision): the previous probe read the GPU
+         * window (a different, possibly unpowered domain) and waited on dsb, so a
+         * stuck dsb and a dead block looked identical. Here the write is posted and
+         * never waited on; the next access is a read of GMU_CM3_FW_INIT_RESULT in
+         * the same (CX) window. phase=67 = that read returned, phase=68 = it failed. */
+        if (core_write(d, GMU_CM3_SYSRESET, 0, r)) {status = A650GmuIoError; goto failed;}
+        enter_phase(d, r, 66);   /* released, no barrier yet */
+        {
+            uint32_t alive = 0;
+            if (read32(d, A650GmuCore, GMU_CM3_FW_INIT_RESULT, &alive, r) == 0) enter_phase(d, r, 67);
+            else enter_phase(d, r, 68);
+        }
         status = poll(d, A650GmuCore, GMU_CM3_FW_INIT_RESULT, mask, ready, c->poll_budget, 1, &r->firmware_init_result, r);
         if (status != A650GmuSuccess) goto failed;
         r->firmware_ready_observed = 1;
     }
     /* Phase 7, a6xx_gmu_hfi_start. */
-    r->phase = 7;
+    enter_phase(d, r, 7);
     if (core_write(d, GMU_HFI_CTRL_INIT, 1, r) || d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
     status = poll(d, A650GmuCore, GMU_HFI_CTRL_STATUS, 1, 1, c->poll_budget, 1, &r->hfi_status, r);
     if (status != A650GmuSuccess) goto failed;

@@ -17,6 +17,13 @@
 extern int PE_parse_boot_argn(const char *name, void *value, int size);
 extern void kprintf(const char *format, ...);
 extern int dagu_a650_load_and_start_hfi(void);
+/* dagu-a650-stub=1 swaps the real GMU firmware for a 4-byte "b ." stub, so the
+ * release path can be tested without the firmware touching memory at all. */
+unsigned dagu_a650_stub_firmware = 0;
+/* dagu-a650-bp=<phase>: spin forever when the kit enters that phase. A spin hangs
+ * the machine instead of letting it reboot, so 'hung here' vs 'rebooted' tells us how
+ * far execution really got when the log itself is buffered. */
+unsigned dagu_a650_breakpoint = 0;
 
 /* dagu-a650=<0|1|2|3>; anything above 3 is capped, anything missing means off. */
 static unsigned BootArgU(const char *name, unsigned fallback, unsigned maximum)
@@ -31,6 +38,8 @@ static unsigned BootArgU(const char *name, unsigned fallback, unsigned maximum)
 void dagu_a650_gmu_run(void)
 {
 	const unsigned level = BootArgU("dagu-a650", 0, 3);
+	dagu_a650_stub_firmware = BootArgU("dagu-a650-stub", 0, 1);
+	dagu_a650_breakpoint = BootArgU("dagu-a650-bp", 0, 99);
 	/* M1 (2026-11-22): the IOService skeleton runs on its own switch so it can be
 	 * tested with the A650 kit still off. Level 1 starts the service and nothing
 	 * else; it reads no register. See plans/GPU/IMPLEMENTATION.md section 7. */

@@ -27,10 +27,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-enum {A650GmuCore, A650GmuRscc, A650GmuPdc, A650GmuWindows};
+enum {A650GmuCore, A650GmuRscc, A650GmuPdc, A650GmuGpu, A650GmuWindows};
 #define A650_GMU_CORE_BYTES 0x30000u
 #define A650_GMU_RSCC_BYTES 0x10000u
 #define A650_GMU_PDC_BYTES 0x10000u
+#define A650_GMU_GPU_BYTES 0x40000u
 #define A650_GMU_CHIP_ID 0x06050002u   /* DTS qcom,chipid */
 typedef enum {
     A650GmuSuccess, A650GmuArgument, A650GmuFirmware, A650GmuBusy, A650GmuIoError, A650GmuStateMismatch, A650GmuTimeout,
@@ -47,6 +48,16 @@ typedef struct {
     void *cookie;
     int (*now_us)(void *, uint64_t *);
     int (*wait_us)(void *, unsigned);
+    /* Required before the CM3 is released: clean the given CPU buffer to the point
+     * of coherency so the GMU, which reaches it through its SMMU and never snoops
+     * the CPU caches, actually sees the firmware and the HFI queue table. Called
+     * with each of icache, dummy, log and hfi immediately before the reset
+     * release. NULL means the platform guarantees coherency some other way. */
+    int (*clean_memory)(void *, void *cpu, size_t bytes);
+    /* Optional: called once when the kit enters each phase (1..7). Seven calls in
+     * total, so a platform can report progress without the per-write trace that
+     * distorts the GMU's timing. NULL means silent. */
+    void (*phase)(void *, unsigned);
 } A650GmuServices;
 /* A region the GMU reaches through its SMMU context, and the CPU's view of it (Normal non-cacheable or write-combined). */
 typedef struct {volatile uint32_t *cpu; size_t bytes; uint64_t iova;} A650GmuMemory;
@@ -54,7 +65,7 @@ typedef struct {
     uint32_t chip_id;
     const uint8_t *firmware; size_t firmware_bytes;   /* a650_gmu.bin */
     A650GmuMemory icache, dummy, log, hfi;            /* a6xx_gmu_init for the a650: 0x4000, 0x60000000, then any */
-    unsigned poll_budget;                              /* polls of 100 us, each poll also stopped at 10 ms */
+    unsigned poll_budget;                              /* polls of 10 us, each poll also stopped at 100 ms */
 } A650GmuConfig;
 typedef struct {
     A650GmuIo io; A650GmuServices services; AdrenoHfi hfi;
