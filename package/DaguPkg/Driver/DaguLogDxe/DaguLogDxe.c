@@ -29,16 +29,7 @@
 #define DAGU_LOG_FILE_NAME  L"DAGU.LOG"
 #define DAGU_LOG_PERIOD     (500 * 1000) /* 100 ns units, 500 ms: flush often before an assert halts dispatch */
 
-//
-// Raw LBA mirror of the Advanced Logger ring: the ring starts at
-// PcdAdvancedLoggerBase (8 MiB), its first 4 MiB go into the last 4 MiB of the
-// 8 MiB logfs partition.  See DaguDumpRawRing() for the recovery command.
-//
-#define DAGU_RAW_RING_BYTES  (4u * 1024u * 1024u)
-#define DAGU_LOGFS_BYTES     (8u * 1024u * 1024u)
-
 STATIC EFI_EVENT  mTimerEvent = NULL;
-STATIC UINTN      mRawDumpTick = 0;
 
 //
 // Values parsed from the bootloader device tree, repeated on the console so the
@@ -782,89 +773,6 @@ DaguSmmuProbe (
   }
 }
 
-//
-// Write the head of the Advanced Logger ring to the tail of logfs.
-//
-// Only the 8 MiB logfs partition is touched, identified by its exact media size,
-// and only its last 4 MiB.  Recovery in TWRP or Android:
-//
-//   dd if=/dev/block/by-name/logfs of=/sdcard/ulog.bin bs=1M skip=4 count=4
-//
-// The dump is the raw ring, header included, so DecodeUefiLog.py can read it.
-//
-STATIC
-VOID
-DaguDumpRawRing (
-  VOID
-  )
-{
-  EFI_STATUS             Status;
-  EFI_HANDLE             *Handles = NULL;
-  UINTN                  Count    = 0;
-  UINTN                  Index;
-  EFI_BLOCK_IO_PROTOCOL  *BlockIo;
-  EFI_BLOCK_IO_MEDIA     *Media;
-  UINT64                 Total;
-  UINT64                 Blocks;
-  UINT64                 Lba;
-  UINT8                  *Source;
-
-  if (FixedPcdGet64 (PcdAdvancedLoggerBase) == 0) {
-    return;
-  }
-
-  if ((UINT64)FixedPcdGet32 (PcdAdvancedLoggerPages) * EFI_PAGE_SIZE < DAGU_RAW_RING_BYTES) {
-    return;
-  }
-
-  Source = (UINT8 *)(UINTN)FixedPcdGet64 (PcdAdvancedLoggerBase);
-
-  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles);
-  if (EFI_ERROR (Status) || (Handles == NULL)) {
-    return;
-  }
-
-  for (Index = 0; Index < Count; Index++) {
-    BlockIo = NULL;
-    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo)) ||
-        (BlockIo == NULL) || (BlockIo->Media == NULL))
-    {
-      continue;
-    }
-
-    Media = BlockIo->Media;
-    if (Media->ReadOnly || (Media->BlockSize == 0) || (Media->LastBlock == 0)) {
-      continue;
-    }
-
-    //
-    // Match logfs by size alone: every other volume here is far larger, and
-    // writing a log over a real file system would be unrecoverable.
-    //
-    Total = MultU64x32 (Media->LastBlock + 1, Media->BlockSize);
-    if (Total != DAGU_LOGFS_BYTES) {
-      continue;
-    }
-
-    Blocks = DAGU_RAW_RING_BYTES / Media->BlockSize;
-    if ((Blocks == 0) || ((Media->LastBlock + 1) <= Blocks)) {
-      continue;
-    }
-
-    Lba    = Media->LastBlock + 1 - Blocks;
-    Status = BlockIo->WriteBlocks (BlockIo, Media->MediaId, Lba, Blocks * Media->BlockSize, Source);
-    DEBUG ((
-      DEBUG_ERROR,
-      "DAGULOG: raw ring -> logfs LBA 0x%lx, %u KiB, %r\n",
-      Lba,
-      (UINT32)(Blocks * Media->BlockSize / 1024),
-      Status
-      ));
-  }
-
-  FreePool (Handles);
-}
-
 STATIC
 VOID
 EFIAPI
@@ -874,14 +782,6 @@ DaguLogTimer (
   )
 {
   FlushLog ();
-
-  //
-  // Mirror the ring right away and then every 10 s for the first 100 s: a
-  // stall anywhere between DXE dispatch and the menu still leaves a full log.
-  //
-  if ((mRawDumpTick < 200) && ((mRawDumpTick++ % 20) == 0)) {
-    DaguDumpRawRing ();
-  }
 
   //
   // Keep a one-line summary on the console after the boot manager goes quiet.
