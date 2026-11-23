@@ -12,6 +12,7 @@
 [Packages]
   MdePkg/MdePkg.dec
   DaguPkg/DaguPkg.dec
+  AdvLoggerPkg/AdvLoggerPkg.dec
 
 [LibraryClasses]
   BaseLib
@@ -32,6 +33,10 @@
 [Pcd]
   gDaguPkgTokenSpaceGuid.PcdDaguLogBufferBase
   gDaguPkgTokenSpaceGuid.PcdDaguLogBufferSize
+
+[FixedPcd]
+  gAdvLoggerPkgTokenSpaceGuid.PcdAdvancedLoggerBase
+  gAdvLoggerPkgTokenSpaceGuid.PcdAdvancedLoggerPages
 
 [Depex]
   gEfiSimpleFileSystemProtocolGuid
