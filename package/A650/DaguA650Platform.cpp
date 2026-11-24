@@ -40,6 +40,7 @@ extern "C" {
 
 /* Defined in DaguA650GmuEntry.c (C linkage): dagu-a650-stub / dagu-a650-bp. */
 extern "C" unsigned dagu_a650_stub_firmware;
+extern "C" unsigned dagu_a650_route_fault;
 extern "C" unsigned dagu_a650_breakpoint;
 
 /* Defined at the bottom of this file; the level ladder calls it before the
@@ -679,10 +680,11 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 
 	/* Whether the micro firmware's store landed: 0xDEADBEEF here means the GMU fetched
 	 * its code, translated IOVA 0x60000000 and wrote through to this memory. */
-	if (dagu_a650_stub_firmware == 2u) {
+	{
 		uint32_t bc = 0;
 		(void)PeerRead32(nullptr, kWinCore, 0x2bf7u * 4u, &bc);
-		kprintf("dagu-a650: micro check icache[0]=0x%08x (want 0x11111111) dummy[0]=0x%08x (want 0xdeadbeef) bc=0x%08x (A2 = both stores issued)\n",
+		kprintf("dagu-a650: micro check stub=%u route=%s icache[0]=0x%08x dummy[0]=0x%08x bc=0x%08x\n",
+		        dagu_a650_stub_firmware, dagu_a650_route_fault ? "FAULT" : "trans",
 		        reinterpret_cast<volatile uint32_t *>(icache.cpu)[0],
 		        reinterpret_cast<volatile uint32_t *>(dummy.cpu)[0], bc);
 		/* The micro firmware's store did not land, and the machine survived, so the
@@ -2487,22 +2489,23 @@ dagu_a650_smmu_for_kit(const Region &icache, const Region &ncb)
 		static const uint32_t sids[] = {0u, 2u, 4u, 5u, 0x400u, 0x401u};
 		const unsigned total = (unsigned)(sizeof sids / sizeof sids[0]);
 		unsigned routed = 0;
+		/* dagu-a650-fault=1 selects the faulting route for the M0 experiment: the
+		 * hardware will not take BYPASS, and a faulting stream answers its master with
+		 * an error, which the micro firmware turns into the 0xBADD breadcrumb. */
+		const uint32_t s2cr_final = dagu_a650_route_fault ? s2cr_fault : s2cr_trans;
 		for (unsigned i = 0; i < total; ++i) {
 			const uint32_t smr = (UINT32_C(1) << 31) | sids[i];
-			/* BYPASS for this test: S2CR type 1 leaves translation out of the path
-			 * entirely, so a transaction that still never completes proves the break
-			 * is before the TCU (the GPU's outbound interconnect), not in the tables. */
 			if (io.write32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * i, s2cr_fault) ||
 			    io.write32(io.cookie, DAGU_SMMU_OFF_SMR0 + 4u * i, smr) ||
-			    io.write32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * i, UINT32_C(1) << 16))
+			    io.write32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * i, s2cr_final))
 				break;
 			++routed;
 		}
 		if (io.barrier(io.cookie) || routed != total) {
 			kprintf("dagu-a650: smmu routes written %u of %u\n", routed, total);
 		} else {
-			kprintf("dagu-a650: smmu routed %u streams BYPASS (no translation, bank %u)\n",
-			        routed, bank);
+			kprintf("dagu-a650: smmu routed %u streams to bank %u (%s)\n",
+			        routed, bank, dagu_a650_route_fault ? "FAULT" : "translation");
 		}
 		/* Read the six slots back: a write to an SMR the hardware does not implement
 		 * is ignored, and then "routed" would only describe what we asked for. */
@@ -2512,7 +2515,7 @@ dagu_a650_smmu_for_kit(const Region &icache, const Region &ncb)
 			    io.read32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * i, &s2cr_rb))
 				break;
 			kprintf("dagu-a650: smmu slot%u smr=0x%08x s2cr=0x%08x (want smr=0x%08x s2cr=0x%08x)\n",
-			        i, smr_rb, s2cr_rb, (UINT32_C(1) << 31) | sids[i], s2cr_trans);
+			        i, smr_rb, s2cr_rb, (UINT32_C(1) << 31) | sids[i], s2cr_final);
 		}
 	}
 
