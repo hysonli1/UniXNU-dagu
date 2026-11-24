@@ -29,8 +29,28 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 
 ```toml
 kernel_args = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1",
-               "msgbuf=1048576", "data-persist=2"]
+               "msgbuf=1048576", "kextlog=0xff", "data-persist=2",
+               "offline-mobile-graphics-load=1", "vsync=60", "vsync-fixed=1",
+               "offline-legacy-pm=1", "offline-legacy-phase=4", "offline-legacy-register=1",
+               "offline-legacy-gop=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
+               "offline-legacy-retire=1", "offline-legacy-validate=1",
+               "-apfs_shared_datavolume", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1",
+               "armcpu-diagnostics=1",
+               "dagu-adreno=18", "dagu-a650=3", "dagu-a650-stub=2", "dagu-a650-bp=99"]
 ```
+
+**GPU / 诊断开关（dagu 私有，`DaguA650GmuEntry.c` 解析）**
+
+| 参数 | 取值 | 作用 |
+|---|---|---|
+| `dagu-adreno` | `18` | 启动 `Adreno650Vm` IOService 骨架（不含 GPU 上电）|
+| `dagu-a650` | `0..3` | A650 kit 层级：0 关、1 只打印形状、2 加三个入口地址、3 真正跑 GMU 冷启动 |
+| `dagu-a650-stub` | `0/1/2` | 固件替换：0 用真实 `a650_gmu.bin`；1 是 4 字节 `b .` 桩；**2 是自写微固件 oracle**（写 breadcrumb + 共享内存后自旋），见 `docs/gpu-re/05-FINDINGS-20261124.md` |
+| `dagu-a650-bp` | `0..99` | 进入该 phase 时原地自旋（挂住而不是重启），用于判定"走到哪一步" |
+
+`offline-legacy-*` 一组是启动阶段探针（`offline-legacy-phase` 指定停在哪一阶段并在 framebuffer 上画进度），
+`offline-mobile-graphics-load=1` 让离线渲染路径接管 GPU 加载。`armcpu-*` 与 `smp=1` 是次要核启动
+（`drivers/ArmCpu/ArmCpu.cpp`，PSCI CPU_ON）。
 
 `native-ufs-root=1` selects the root publication path. `native-ufs-diagnostics=1` makes the
 driver panic with its own stage name and register dump instead of returning silently; keep it

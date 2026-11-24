@@ -1,0 +1,460 @@
+================================================================================
+ A650 (SM8250-AC) GMU 冷启动 —— 寄存器 读/写/值/延时 汇总
+--------------------------------------------------------------------------------
+ 生成 2026-11-24     只记录"读了什么 / 写了什么 / 什么值 / 有无延时"，不含判断
+ PART A  厂商源码   Linux 4.19.157 (小米 kona)  drivers/gpu/msm/
+ PART B  GMU 固件   a650_gmu.bin (41548 B) 反汇编后的访问清单
+ PART C  本机 kit   UniXNU-dagu/package/A650/  (A650Gmu.c / A650GmuPower.c /
+                    DaguA650Platform.cpp)
+ 缩写: W=写 R=读 RMW=读-改-写 P=轮询 B=屏障
+ 地址口径:
+   源码 idx = a6xx_reg.h 的 dword 偏移;  AP 物理 = 0x3D00000 + idx*4
+        (GMU/GPU 同在一个 0x3d00000 起的 CSR 窗; gmu_core_* 内部先 idx-=0x1A800)
+        RSCC 独立基址 0x3DE0000, PDC 独立基址 0x0B290000
+   固件 CM3 侧 = 0x18000000 + 4*idx (GMU/AO 窗) 或 0x44000000 + 4*idx (GPU 窗)
+   本机 = 窗口基址 + 偏移, 见 C0
+================================================================================
+
+
+################################################################################
+ PART A  厂商源码：a6xx GMU 冷启动全序
+################################################################################
+
+--------------------------------------------------------------------------------
+ A0  前置：CX GDSC → GMU 时钟 → 才允许第一次寄存器访问
+--------------------------------------------------------------------------------
+ 顺序证据  kgsl_gmu.c:1609 cx_gdsc 打开 / :1610 GMU 时钟 / :1611 第一次寄存器访问
+ 时钟      gmu_enable_clks() kgsl_gmu.c:1417-1445
+           clk_set_rate(clks[0], GMU_FREQUENCY=200000000)   kgsl_gmu.h:12
+           再按 DT clock-names 顺序逐个 clk_prepare_enable
+           a650 的 6 个: gmu(cx_gmu) / cxo / axi(ddrss_gpu_axi) /
+                        memnoc(gpu_memnoc_gfx) / gpu_cc_ahb / apb_pclk(aopclk)
+           ※ 走 clk 框架，本文件不直接写寄存器
+ 电源      vdd(GX gdsc@3d9100c) / vddcx(CX gdsc@3d9106c) 由 regulator 框架开
+           ※ 同上，不直接写寄存器
+
+--------------------------------------------------------------------------------
+ A1  FAL veto + TCM 保持        adreno_a6xx_gmu.c:1058-1065
+--------------------------------------------------------------------------------
+ #  动  idx      寄存器                               AP 地址     值
+ 1  W   0x1F8F0  GPU_GMU_CX_GMU_CX_FAL_INTF            0x3D7E3C0   1   (条件 veto_fal10, a650=true)
+ 2  W   0x1F9CC  GMU_GENERAL_7                          0x3D7E730   1   (TCM retention)
+
+--------------------------------------------------------------------------------
+ A2  RSC / PDC ucode —— 只在"每次上电的第一次"执行
+     :1067-1071 test_and_set_bit(GMU_BOOT_INIT_DONE)
+                未置位 → _load_gmu_rpmh_ucode() ; 已置位 → a6xx_rpmh_power_on_gpu()
+--------------------------------------------------------------------------------
+ a6xx_load_rsc_ucode()  :70-112   基址 RSCC 0x3DE0000
+ #  动  idx    寄存器                            AP 地址     值
+ 3  W   0x004  GPU_RSCC_RSC_STATUS0_DRV0          0x3DE0010   0x01000000 (1<<24)
+ 4  W   0x00B  RSCC_PDC_SLAVE_ID_DRV0             0x3DE002C   1
+ 5  W   0x00E  RSCC_HIDDEN_TCS_CMD0_DATA           0x3DE0038   0
+ 6  W   0x00D  RSCC_HIDDEN_TCS_CMD0_ADDR           0x3DE0034   0
+ 7  W   0x010  RSCC_HIDDEN_TCS_CMD0_DATA+2         0x3DE0040   0
+ 8  W   0x00F  RSCC_HIDDEN_TCS_CMD0_ADDR+2         0x3DE003C   0
+ 9  W   0x012  RSCC_HIDDEN_TCS_CMD0_DATA+4         0x3DE0048   0x80000000
+ 10 W   0x011  RSCC_HIDDEN_TCS_CMD0_ADDR+4         0x3DE0044   0
+ 11 W   0x100  RSCC_OVERRIDE_START_ADDR            0x3DE0400   0
+ 12 W   0x008  RSCC_PDC_SEQ_START_ADDR             0x3DE0020   0x4520
+ 13 W   0x009  RSCC_PDC_MATCH_VALUE_LO             0x3DE0024   0x4510
+ 14 W   0x00A  RSCC_PDC_MATCH_VALUE_HI             0x3DE0028   0x4514
+ 15 W   0x180  RSCC_SEQ_MEM_0_DRV0                 0x3DE0600   0xEAAAE5A0   ← a650 分支
+ 16 W   0x181  RSCC_SEQ_MEM_0_DRV0+1               0x3DE0604   0xE1A1EBAB
+ 17 W   0x182  RSCC_SEQ_MEM_0_DRV0+2               0x3DE0608   0xA2E0A581
+ 18 W   0x183  RSCC_SEQ_MEM_0_DRV0+3               0x3DE060C   0xECAC82E2
+ 19 W   0x184  RSCC_SEQ_MEM_0_DRV0+4               0x3DE0610   0x0020EDAD
+
+ a6xx_load_pdc_ucode()  :114-282   基址 PDC 0x0B290000
+ a650 pdc_in_aop=true (adreno-gpulist.h:1243) → :187-188 goto done
+   跳过: PDC_GPU_SEQ_MEM_0..4 = FEBEA1E1 / A5A4A3A2 / 8382A6E0 / BCE3E284 / 002081FC
+         PDC_GPU_TCS1_* (0x1572..0x157F) 与 PDC_GPU_TCS3_* (0x15D6..0x1583) 全部
+ 只做:
+ 20 W   0x1148  PDC_GPU_SEQ_START_ADDR             0x0B294520  0
+ 21 W   0x1140  PDC_GPU_ENABLE_PDC                 0x0B294500  0x80000001
+ 22 B   —       wmb()                              —           —          (:279)
+
+--------------------------------------------------------------------------------
+ A3  固件载入        load_gmu_fw()  :540-591
+--------------------------------------------------------------------------------
+ 逐块:
+   ITCM → gmu_core_blkwrite(idx = 0x1B400 + (addr-0x0)/4)          基址 AP 0x3D6D000
+   DTCM → gmu_core_blkwrite(idx = 0x1C400 + (addr-0x10004000)/4)   基址 AP 0x3D71000
+   其它 → memcpy 到主机内存(GMU 经自己的 SMMU 读)
+ 23 B   wmb()   (:589)
+ a650_gmu.bin 的 7 块: 0x0/0xC0, 0x200/0x140, 0x400/0x370C, 0x4000/0x55D0,
+                       0x157000/0x398, 0x10004000/0xEC0, 0x10007FDC/0x18
+
+--------------------------------------------------------------------------------
+ A4  启动寄存器（8 写）  :1096-1132
+--------------------------------------------------------------------------------
+ #  动  idx     寄存器                           AP 地址     值
+ 24 W   0x1F81C CM3_FW_INIT_RESULT                 0x3D7E070   0           (先清零)
+ 25 W   0x1F801 CM3_BOOT_CONFIG                    0x3D7E004   load_mode   (TCM_BOOT=2)
+ 26 W   0x1F985 HFI_QTBL_ADDR                      0x3D7E614   hfi 区 IOVA
+ 27 W   0x1F984 HFI_QTBL_INFO                      0x3D7E610   1
+ 28 W   0x23B11 AHB_FENCE_RANGE_0                  0x3D8EC44   0x80A008A0  (宏 :1024)
+ 29 W   0x1F82D CM3_CFG                            0x3D7E0B4   0x4052      (清 NMI 位)
+ 30 W   0x1F982 HFI_SFR_ADDR                       0x3D7E608   chipid 压缩值
+ 31 W   0x1F900 GPU_GMU_CX_GMU_PWR_COL_CP_MSG       0x3D7E400   (log&0xFFFFF000)|(LOGMEM_SIZE/4K-1)
+ chipid 压缩(:1116-1124): (chipid&0xFFFF0000)|(MINOR<<12)|(PATCH<<8)
+   本机 chipid=0x06050002 → 0x06050200        LOGMEM_SIZE=SZ_4K (kgsl_gmu.h:77)
+
+--------------------------------------------------------------------------------
+ A5  a6xx_gmu_power_config()  :311-357
+--------------------------------------------------------------------------------
+ 32 W   0x1F40F SYS_BUS_CONFIG                    0x3D7D03C   1
+ 33 W   0x1F400 ICACHE_CONFIG                     0x3D7D000   1
+ 34 W   0x1F401 DCACHE_CONFIG                     0x3D7D004   1
+ 35 W   0x1F8C0 PWR_COL_INTER_FRAME_CTRL           0x3D7E300   0x09C40400
+ 按 gmu->idle_level 级联(fall-through):
+   GPU_HW_MIN_VOLT: RMW 0x1F8E8 |= BIT(12) ; W 0x1F8E9(RPMH_HYST_CTRL)=0xFA0
+   GPU_HW_NAP:      RMW 0x1F8E4(GPU_NAP_CTRL) |= BIT(0)
+   GPU_HW_IFPC:     W 0x1F8C1(PWR_COL_INTER_FRAME_HYST)=0x000A1680 ; RMW 0x1F8C0 |= 0x3
+   GPU_HW_SPTP_PC:  W 0x1F8C2(PWR_COL_SPTPRAC_HYST)=0x000A1680 ; RMW 0x1F8C0 |= 0x5
+ 36 RMW 0x1F8E8 RPMH_CTRL                         0x3D7E3A0   |= 0xF11
+
+--------------------------------------------------------------------------------
+ A6  版本读（5 个读，全在 DTCM）  :1026-1041
+--------------------------------------------------------------------------------
+ #  动  idx          DTCM 字节   AP 地址    用途
+ 37 R   0x1C400+0xFF8 0x3FE0     0x3D74FE0  gmu->ver.core
+ 38 R   0x1C400+0xFF9 0x3FE4     0x3D74FE4  core_dev
+ 39 R   0x1C400+0xFFA 0x3FE8     0x3D74FE8  pwr
+ 40 R   0x1C400+0xFFB 0x3FEC     0x3D74FEC  pwr_dev
+ 41 R   0x1C400+0xFFC 0x3FF0     0x3D74FF0  hfi
+ DTCM 字节偏移 = (idx - 0x1C400)*4
+
+--------------------------------------------------------------------------------
+ A7  a6xx_gmu_start()：释放 CM3 + 轮询  :363-408
+--------------------------------------------------------------------------------
+ #  动  idx     寄存器                           AP 地址     值
+ 42 W   0x3C45  GBIF_HALT (kgsl_regwrite,GPU窗)   0x3D0F114   0    (条件 adreno_has_gbif)
+ 43 W   0x1F901 GPU_GMU_CX_GMU_PWR_COL_CP_RESP      0x3D7E404   log_wptr_retention(=0 冷启动)
+ 44 W   0x1F800 CM3_SYSRESET                      0x3D7E000   0    ← 释放 M3
+ 45 B   —       wmb() = dsb(st)   arch/arm64/include/asm/barrier.h:39  ← 等 #44 完成应答
+ 46 P   0x1F81C CM3_FW_INIT_RESULT                 0x3D7E070   (v&mask)==ready
+     轮询参数: 超时 100 ms (GMU_START_TIMEOUT); 两次读之间 usleep_range(10,100)
+     ready/mask: ver.core > 0x20010004 → mask=0x1FF, ready=0x100
+                 否则                → mask=0xFFFFFFFF, ready=0xBABEFACE
+     超时后额外读 DTCM 0x3FDC (idx 0x1C400+0xFF7, AP 0x3D74FDC) 打印 breadcrumb
+
+--------------------------------------------------------------------------------
+ A8  GX 上电（仅 ADRENO_QUIRK_HFI_USE_REG 时）  :875-889
+--------------------------------------------------------------------------------
+ 47 W   0x1CBF8 BOOT_SLUMBER_OPTION                0x3D72FE0   0
+ 48 W   0x1CBF9 GX_VOTE_IDX                        0x3D72FE4   opp & 0xFF
+ 49 W   0x1CBFA MX_VOTE_IDX                        0x3D72FE8   (opp>>8) & 0xFF
+ 50 W   0x1F994 HOST2GMU_INTR_SET                   0x3D7E650   BIT(28)
+ 51 P   0x1F992 GMU2HOST_INTR_INFO                   0x3D7E648   BIT(30) 置位, 100 ms
+ 52 W   0x1F991 GMU2HOST_INTR_CLR                    0x3D7E644   BIT(30)
+
+--------------------------------------------------------------------------------
+ A9  SPTPRAC + HFI 启动  :1152-1163 / :414-430
+--------------------------------------------------------------------------------
+ a6xx_gmu_sptprac_enable: a650 has_sptprac_gdsc=false → 直接返回 (no-op)
+ 53 W   0x1F986 HFI_CTRL_INIT                     0x3D7E618   1
+ 54 P   0x1F980 HFI_CTRL_STATUS                    0x3D7E600   bit0==1, 100 ms
+ 55 B   wmb()  (:1163)
+
+--------------------------------------------------------------------------------
+ A10 延时 / 超时 / 屏障 / 掩码 / HFI 表布局
+--------------------------------------------------------------------------------
+ 唯一延时      usleep_range(10, 100)  只在两个轮询循环内   adreno_a6xx.h:199
+ 超时          GMU_START_TIMEOUT=100ms  GPU_START_TIMEOUT=100ms  GPU_RESET_TIMEOUT=1ms
+               :291-295
+ 屏障          mb()=dsb(sy) rmb()=dsb(ld) wmb()=dsb(st)    barrier.h:37-39
+               gmu_core_regwrite 写前 wmb() ; gmu_core_regread 读后 rmb()
+               RSCC/PDC 的 _regwrite() 无屏障, 由 :279 一条 wmb() 收口
+ 掩码          SPTP_ENABLE_MASK=0x5  IFPC_ENABLE_MASK=0x3  HW_NAP_ENABLE_MASK=0x1
+               MIN_BW_ENABLE_MASK=BIT(12)  MIN_BW_HYST=0xFA0
+               RPMH_ENABLE_MASK=0xF11 (BIT0|4|8|9|10|11)        kgsl_gmu.h:34-52
+ HFI 队列表    sizeof(hfi_queue_table)=54 dwords → hdr.size=54
+               qhdr0_offset=6  qhdr_size=12  num_q=num_active_q=4
+               start_addr = iova + ALIGN(54*4,16) + i*4096 = iova + 0xE0 + i*0x1000
+               type = id | prio<<8 : cmd 0x0A00 / msg 0x0A01 / dbg 0x2802 / dsp 0x1403
+               status = 1,1,1,0 ; queue_size = 4096>>2 = 1024
+               kgsl_hfi.c:15-22,169,206-223 ; kgsl_hfi.h:8-47,112-150
+
+################################################################################
+ PART B  GMU 固件：a650_gmu.bin（41548 B）释放复位之后做了什么
+################################################################################
+
+--------------------------------------------------------------------------------
+ B0  容器与块
+--------------------------------------------------------------------------------
+ 9 个描述符 + 7 个数据块（解析到 EOF 0xA24C）:
+   块  CM3 地址      大小     内容
+   0   0x00000000   0x0C0   复位桩 + 桩向量表
+   1   0x00000200   0x140   真向量表（复位桩把 VTOR 改成 0x200）
+   2   0x00000400   0x370C  主代码（__main 起）
+   3   0x00004000   0x55D0  经 GMU SMMU 读的区域（"icache" VMA）
+   4   0x00157000   0x398   同上区域的另一段
+   5   0x10004000   0x0EC0  DTCM 数据
+   6   0x10007FDC   0x018   DTCM: breadcrumb(0x3FDC) + 版本 5 字(0x3FE0..0x3FF0)
+   0xC0..0x200 之间无加载数据
+
+--------------------------------------------------------------------------------
+ B1  复位桩 0x10..0x52（无寄存器访问，只有内存）
+--------------------------------------------------------------------------------
+ - 读/写 DTCM 0x10007FDC: 写 breadcrumb #1 再 #2   格式 val=(val<<8)|id, 初值 0xFFFFFFFF
+ - msr msp / msr psp（PSP 填 0xDEADBEEF）
+ - 写 0xE000ED08 (VTOR) = 0x200
+ - 把 0x10007000..0x10007F7F 全填 0xAA（栈着色; SP=0x10007F80）
+ - b.w 0x400
+
+--------------------------------------------------------------------------------
+ B2  0x400 起前 512 条指令（覆盖 0x400..0xA66）
+--------------------------------------------------------------------------------
+ 不访问任何硬件寄存器；唯一的绝对地址访问是写 DTCM 0x10007FDC 的 breadcrumb。
+
+--------------------------------------------------------------------------------
+ B3  breadcrumb 阶段表（AP 读 DTCM 0x3FDC = 最近 4 个阶段号）
+--------------------------------------------------------------------------------
+ id   写点(CM3)         紧随调用             阶段
+ 5    0x1AA6..0x1AAA    0x1888              早期初始化
+ 6    0x1AB2..0x1AB8    0x1C9C              返回码检查
+ 0xE  0x1AD2..0x1AD6    0x1638              时钟/复位
+ 0xF  0x1ADE..0x1AE4    0x195C(1 或 2)      供电/上电序列
+ 7    0x1B14..0x1B18    0x1F00              —
+ 8    0x1B34..0x1B38    0x167C              —
+ 9    0x1B42..0x1B46    0x2744              清 HFI_CTRL_STATUS 与 GENERAL_0..5
+ 0xA  0x1B50..0x1B54    0x2E38              —
+ 0xB  0x1B6E..0x1B72    0x1A2C              缓存 / 看门狗 / HFI 表等待
+ 0xC  0x1B8E..0x1B92    0x25E8(0x21,1)      —
+ 0xD  0x1BA0..0x1BA4    0x5E70              电源/状态机
+ 0x10 0x1BDA..0x1BDE    0x93E/0x4660/0x2BB8 —
+ 0x11 0x1C0A..0x1C0E    —                   写 ICSR(0xE000ED04)=0x80000000 → 进 RTOS
+ 0x13 （故障路径滚动）  —                   HardFault
+
+--------------------------------------------------------------------------------
+ B4  GMU 自身寄存器访问（CM3 地址 = 0x18000000 + 4*idx）
+--------------------------------------------------------------------------------
+ idx      CM3 地址      寄存器                     动   值
+ 0x1F400  0x1807D000    ICACHE_CONFIG              RMW  写回配置
+ 0x1F401  0x1807D004    DCACHE_CONFIG              RMW  写回配置
+ 0x1F404  0x1807D010    未命名(cache)              W    3
+ 0x1F405  0x1807D014    未命名(cache)              W    0 / 1
+ 0x1F40F  0x1807D03C    SYS_BUS_CONFIG             W    1
+ 0x1F803  0x1807E00C    未命名(CM3 配置)           W
+ 0x1F804  0x1807E010    未命名                     W
+ 0x1F807  0x1807E01C    未命名                     W
+ 0x1F808  0x1807E020    未命名                     W
+ 0x1F813  0x1807E04C    CX_GMU_WDOG_CTRL           W    3      (使能看门狗 bit0/1)
+ 0x1F81C  0x1807E070    CM3_FW_INIT_RESULT         W    0x100(成功) / 0x101(失败) ; bfi bit9..11
+ 0x1F990  0x1807E640    GMU2HOST_INTR_SET          W    1(正常) / 0x8000(故障上报)
+ 0x1F997  0x1807E65C    HOST2GMU_INTR_EN_0         W    1
+ 0x1F998  0x1807E660    HOST2GMU_INTR_EN_1         W    0xFFFE
+ 0x1F999  0x1807E664    HOST2GMU_INTR_EN_2         W    0xFFF00000
+ 0x1F99A  0x1807E668    HOST2GMU_INTR_EN_3         W    0x20000
+ 0x1F980  0x1807E600    HFI_CTRL_STATUS            W
+ 0x1F981  0x1807E604    HFI_VERSION_INFO           W
+ 0x1F888  0x1807E220    ALWAYS_ON_COUNTER_L        R    (计时源)
+ 0x1F8D0  0x1807E340    SPTPRAC_PWR_CLK_STATUS     R    bit7 / bit8
+ 0x2301A  0x1808C068    未命名(GMU 状态)           R    bit10
+ 0x23120  0x1808C480    GPU_CS_ENABLE              W
+ 0x1F984  0x1807E610    HFI_QTBL_INFO              R    ≠0
+ 0x1F8F0  —             CX_GMU_CX_FAL_INTF         无访问
+ 0x1F800  0x1807E000    CM3_SYSRESET              无访问（固件不复位自己）
+
+--------------------------------------------------------------------------------
+ B5  GPUCC（CM3 地址 = 0x44000000 + 4*idx）—— 固件唯一动电源域的地方
+--------------------------------------------------------------------------------
+ idx      CM3 地址      寄存器                  动   值
+ 0x24403  0x4409100C    GPU_CC_GX_GDSCR         W    0x222000 → 0x222001 ; 另读 bit31
+ 0x24402  0x44091008    GX GDSC 邻位             W
+ 0x24542  0x44091508    GPU_CC_GX_DOMAIN_MISC   RMW
+ 0x24459  0x44091164    GPUCC                   W    1
+ 0x2445A  0x44091168    GPUCC                   W    1
+ 0x26401..0x26424   0x44099004..0x44099090   GPU CC "CX" 组   W    多次
+ 0x269C0  0x4409A700    未命名                  RMW  bit5
+ 0x26A08  0x4409A820    未命名                  W    4 → 0
+ 0x1A860..0x1A867   0x4406A180..0x4406A19C   未命名(a650 新块)   W
+
+--------------------------------------------------------------------------------
+ B6  AHB fence / RSCC / PDC
+--------------------------------------------------------------------------------
+ AHB_FENCE_RANGE_0(idx 0x23B11, CM3 0x4408EC44 / 0x1808EC44)   零访问
+ AHB_FENCE_RANGE_1(0x23B12)                                     零访问
+ AHB_FENCE_STATUS (0x23B13)                                     零访问
+ AHB_FENCE_STATUS_CLR(0x23B14)                                  零访问
+ AO_AHB_FENCE_CTRL(0x23B10, CM3 0x4408EC40)                     只读一次(0x93E8),
+                                                                 存进 DTCM 快照, 不回写
+ RSCC_CONTROL_REQ/ACK(0x23B07/08)、RSCC_SEQ_*、PDC_GPU_*        零访问
+
+--------------------------------------------------------------------------------
+ B7  等待点（读哪个地址 / 等什么 / 有无超时）
+--------------------------------------------------------------------------------
+ #  CM3 地址       读的寄存器                        等的值          超时
+ 1  0x62DC        0x1807E610 HFI_QTBL_INFO            !=0             无  ← 等 AP 预写 HFI 表
+ 2  0x9582        0x4409100C GPU_CC_GX_GDSCR          bit31==0        无
+ 3  0x958A/0x9592 0x1807E340 SPTPRAC_PWR_CLK_STATUS bit7/bit8==1    无
+ 4  0x95AE/0x95B6 0x1807E340 SPTPRAC_PWR_CLK_STATUS bit7/bit8==0    无
+ 5  0x95C0        0x4409100C GPU_CC_GX_GDSCR          bit31==1        无
+ 6  0x54A0        0x1808C068 未命名                    bit10!=0        10 次 + AO 延时, 超时返回 1
+ 7  0x2444        r0 传入任意寄存器                  (v&mask)==val   有: 超时ms × 19200 tick
+                   AO counter = 0x1807E220, 19.2 MHz → 19200/ms
+
+--------------------------------------------------------------------------------
+ B8  0x60000000 "dummy" 区（经 GMU 自己的 SMMU）
+--------------------------------------------------------------------------------
+ 启动期 4 个 dword: [0x60000000]=0xEEEEABBA  [+0x10]=0xDABBAD00
+                    [+0x20]=0xEEEEABBA        [+0x30]=0xDABBAD00   然后 dmb sy
+ 故障路径: memcpy(0x60000800, DTCM 0x100054A0, 0x100)
+ 最大写偏移: 0x600008FF  → AP 侧映射 0x60000000..0x60001000 (4 KiB) 即够
+
+--------------------------------------------------------------------------------
+ B9  几个固定的"值"
+--------------------------------------------------------------------------------
+ DTCM 0x3FDC = 0xFFFFFFFF (初值), 之后每阶段 (val<<8)|id
+ DTCM 0x3FE0 = 0x20010008   ver.core   ← 镜像静态数据, CM3 不写它
+ DTCM 0x3FE4 = 0xFFFFFFFF   core_dev
+ DTCM 0x3FE8 = 0x20010008   pwr
+ DTCM 0x3FEC = 0x00000000   pwr_dev
+ DTCM 0x3FF0 = 0x20000001   hfi
+ 成功路径 0x8CB2:  str 0x100 → 0x1807E070
+ 失败路径 0x1A8E:  str 0x101 → 0x1807E070
+ 停机 0x504: wfi; bx lr ; 故障路径先 0x7618 → str 0x8000,[0x1807E640] → b.w 0x504
+
+################################################################################
+ PART C  本机 kit：UniXNU-dagu/package/A650/
+################################################################################
+
+--------------------------------------------------------------------------------
+ C0  窗口表与地址换算
+--------------------------------------------------------------------------------
+ 平台层 kGpuWindows[]（DaguA650Platform.cpp，7 个）
+   0 GccGpu  0x00171000 / 0x1000     1 GccVote 0x00152000 / 0x1000
+   2 Gpucc   0x03d90000 / 0x9000     3 Smmu    0x03da0000 / 0x10000
+   4 Gpu     0x03d00000 / 0x40000    5 Gmu     0x03d6a000 / 0x30000
+   6 Rscc    0x03de0000 / 0x10000
+ kit 自己的 4 窗口（A650Gmu.c 的 kWindows[]）
+   kWinCore 0x03d6a000/0x30000   kWinRscc 0x03de0000/0x10000
+   kWinPdc  0x0b290000/0x10000   kWinGpu  0x03d00000/0x40000
+ kit 的 dword 偏移 = 源码 idx - 0x1A800；AP 地址 = 0x3D00000 + idx*4
+
+--------------------------------------------------------------------------------
+ C1  SMMU（dagu_a650_smmu_for_kit）：SID 5 → bank 0
+--------------------------------------------------------------------------------
+ 页表  2 区间: 0x00004000 → icache 物理, 长 0xFFC000 (16M-16K), RW
+               0x60000000 → ncb   物理, 长 0x00040000,           RW
+       context: ASID=1, stall_on_fault=0, continue_after_fault=0, 4K granule
+       读回: sctlr=0x67, ttbr0=<root>, tcr/mair 由 ArmSmmu4KEncodeContext 编出
+ 路由  写 S2CR[0]=0x00020000 (TYPE=FAULT)              AP 0x3DA0C00
+       写 SMR [0]=0x80000005 (VALID | SID 5)            AP 0x3DA0800
+       写 S2CR[0]=0x00000000 (TYPE=TRANS, CBNDX=0)      AP 0x3DA0C00
+       sCR0 不动（读得 0x00260406，CLIENTPD 已为 0）    AP 0x3DA0000
+
+--------------------------------------------------------------------------------
+ C2  A650GmuLoadAndStartHfi：按 phase 的每一次访问
+     poll 参数统一: 读间隔 10 us, 总上限 100 ms, budget=config.poll_budget(本机 10000)
+--------------------------------------------------------------------------------
+ phase 1（只读）
+   R 0x5000 CM3_SYSRESET        期望 1         AP 0x3D7E000
+   R 0x0101 RSCC_SEQ_BUSY_DRV0  期望 0         AP 0x3DE0404
+   R 0x5180 HFI_CTRL_STATUS     bit0 期望 0    AP 0x3D7E600
+
+ phase 2
+   W 0x9304 AO_HOST_INTERRUPT_CLR   = 0xFFFFFFFF  AP 0x3D8EC10
+   W 0x9306 AO_HOST_INTERRUPT_MASK  = 0xFFFFFFD6  AP 0x3D8EC18  (~0x29: WDOG/FENCE/AHB_ERR)
+   W 0x5191 GMU2HOST_INTR_CLR       = 0xFFFFFFFF  AP 0x3D7E644
+   B dsb sy
+   R 0x9305 AO_HOST_INTERRUPT_STATUS / R 0x5192 GMU2HOST_INTR_INFO   (fault 检查)
+   W 0x50f0 GMU_CX_FAL_INTF = 1                   AP 0x3D7E3C0
+   B dsb sy
+   W 0x51cc GMU_GENERAL_7   = 1                   AP 0x3D7E730
+   B dsb sy
+   （RSCC/PDC 19 条不写：rscPreprogrammed=1）
+
+ phase 3  无寄存器写（只 clean_memory）
+
+ phase 4
+   零 icache(0xFFC000)/dummy(0x10000)/log(0x4000)  —— CPU 内存
+   QTBL 由 AdrenoHfiInitializeStopped 写 CPU 内存（不是寄存器）:
+        hdr [0]=0 [1]=168 [2]=6 [3]=12 [4]=3 [5]=3
+        q0..q2: status=1, start_addr=iova+(q+1)*0x1000, type=0xA00|q,
+                size=1024, msg_size=0, rd/wr=1/1
+   固件块: ITCM → W 0x0C00+Δ (AP 0x3D6D000+Δ*4)
+           DTCM → W 0x1C00+Δ (AP 0x3D71000+Δ*4)
+           其它 → 写 CPU 内存
+   B dsb sy
+   回读全部块，逐字比对
+
+ phase 5（12 写 + 1 RMW，随后全部回读）
+   W 0x501c CM3_FW_INIT_RESULT        = 0            AP 0x3D7E070
+   W 0x5001 CM3_BOOT_CONFIG           = 2            AP 0x3D7E004
+   W 0x5185 HFI_QTBL_ADDR             = hfi.iova     AP 0x3D7E614
+   W 0x5184 HFI_QTBL_INFO             = 1            AP 0x3D7E610
+   W 0x9311 AHB_FENCE_RANGE_0         = 0x80A008A0   AP 0x3D8EC44
+   W 0x502d CM3_CFG                   = 0x4052       AP 0x3D7E0B4
+   W 0x5182 HFI_SFR_ADDR              = 0x06050200   AP 0x3D7E608
+   W 0x5100 PWR_COL_CP_MSG             = log.iova|3   AP 0x3D7E400
+   W 0x4c0f SYS_BUS_CONFIG             = 1            AP 0x3D7D03C
+   W 0x4c00 ICACHE_CONFIG              = 1            AP 0x3D7D000
+   W 0x4c01 DCACHE_CONFIG              = 1            AP 0x3D7D004
+   W 0x50c0 PWR_COL_INTER_FRAME_CTRL    = 0x09C40400   AP 0x3D7E300
+   R 0x50e8 RPMH_CTRL ; W 0x50e8 = (v | 0xF11)          AP 0x3D7E3A0
+   B dsb sy
+
+ phase 6
+   61 R 0x1C00+0xFF8 (DTCM 字节 0x3FE0) = firmware_version   AP 0x3D74FE0
+   62 clean_memory × icache/dummy/log/hfi
+   63 W 0x3C45 GBIF_HALT = 0 (A650GmuGpu 窗)                AP 0x3D0F114 ; B dsb sy
+   64 W 0x5101 PWR_COL_CP_RESP = 0                          AP 0x3D7E404 ; B dsb sy
+   65 W 0x5000 CM3_SYSRESET = 0                             AP 0x3D7E000
+   66   (无屏障) R 0x501c CM3_FW_INIT_RESULT                 AP 0x3D7E070
+   67 P 0x501c 期望 (v & mask) == ready
+         mask = firmware_version <= 0x20010004 ? 0xFFFFFFFF : 0x1FF
+         ready= mask==0xFFFFFFFF ? 0xBABEFACE : 0x100
+         faults=1（每轮先读 0x9305 / 0x5192）
+
+ phase 7
+   W 0x5186 HFI_CTRL_INIT = 1                              AP 0x3D7E618 ; B dsb sy
+   P 0x5180 HFI_CTRL_STATUS mask=1 ready=1                 AP 0x3D7E600
+   R 0x9305 / 0x5192 查 fault ; phase=8
+
+ failed
+   69 W 0x5000 CM3_SYSRESET = 1 ; B dsb sy ; R 0x5000 回读期望 1
+
+--------------------------------------------------------------------------------
+ C3  A650GmuPower.c：时钟 / GDSC / 复位（按 step）
+--------------------------------------------------------------------------------
+ mode2  W GccGpu+0x004 (gcc_gpu_cfg_ahb_clk) = 读值 | BIT(0)   AP 0x171004
+ mode3  若 CX GDSC 未 on:
+          W Gpucc+0x106c (gpu_cx_gdsc)  = 读值 & ~BIT(0)       AP 0x3D9106C
+          delay 1 us
+          P Gpucc+0x1540 (gds_hw_ctrl)  bit31=1, 2000 us/10 us   AP 0x3D91540
+          R Gpucc+0x106c 回读
+        W Gpucc+0x1078 (gpu_cc_ahb_clk)      |= BIT(0)             AP 0x3D91078
+        W Gpucc+0x5000 (hlos1_vote_gpu_smmu) |= BIT(0)             AP 0x3D95000
+        P Gpucc+0x5000 CLK_OFF(bit31)=0, 500×10 us
+ A650GmuClocksEnable
+  step1 W GccVote+0x000 (GPLL0 votes) |= (BIT(15)|BIT(16))       AP 0x152000
+  step2 R Gpucc+0x1120 (gmu_clk_src cmd) ; W cmd |= BIT(1)
+        P ROOT_OFF(bit31)=0, 500×1 us
+        W Gpucc+0x1124 (cfg) = (cfg & ~0x1F|0x700|0x3000|0x100000)
+                               | sel(6)<<8 | hid(2)              AP 0x3D91124
+        W Gpucc+0x1120 cmd |= BIT(0) ; P CMD_UPDATE 自清, 500×1 us
+        W Gpucc+0x1120 cmd &= ~BIT(1) ; R cfg 回读
+  step3 W Gpucc+0x1098 (gpu_cc_cx_gmu_clk) |= (0xFF<<4)          AP 0x3D91098
+  step4 W Gpucc+0x1078 (ahb)   |= BIT(0)
+        W Gpucc+0x1098 (cx_gmu)|= BIT(0)
+        W Gpucc+0x109c (cxo)   |= BIT(0)                          AP 0x3D9109C
+        W GccGpu+0x154 (ddrss_gpu_axi)  |= BIT(0)                 AP 0x171154
+        W GccGpu+0x00c (gpu_memnoc_gfx) |= BIT(0)                 AP 0x17100C
+        P Gpucc+0x1098 CLK_OFF(bit31)=0, 500×1 us
+
+--------------------------------------------------------------------------------
+ C4  本机屏障与时钟函数
+--------------------------------------------------------------------------------
+ barrier  dsb sy   (dagu_gpu_barrier)
+ delay    IODelay(us)
+ poll     services.now_us / wait_us(10)
+ 总上限   100 ms（poll() 内 now-start>=100000 即返回 Timeout）
+ kit 不做：任何 RSC/PDC 写、任何 AHB fence 写、任何 GX GDSCR 写
+
+================================================================================
+ 文件结束
+================================================================================
+
+
