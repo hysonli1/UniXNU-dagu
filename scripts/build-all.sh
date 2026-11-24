@@ -43,6 +43,12 @@ check_deps() {
 # === 单步构建 ===
 build_kernel() {
     echo "== ① kernel =="
+    # .config is only read by the build, never regenerated. If its inputs changed since
+    # it was produced, compiling here would silently use the old CONFIG_* set.
+    python3 "$SCRIPT_DIR/config-freshness.py" --device "$DEV_ROOT" --out "$OUT" || {
+        echo "  .config is stale: run scripts/defconfig-dagu.sh, then rebuild" >&2
+        exit 1
+    }
     cd "$UX_ROOT"
     python3 ./unixnu build kernel -D ../UniXNU-dagu --config "$DEV_ROOT/unixnu.local.toml"
     echo "== kernel provenance =="
