@@ -198,7 +198,8 @@ kernel_args     = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostic
                    # M1：只启动 IOService 骨架，不读寄存器（plans/GPU/IMPLEMENTATION.md §7）
                    "dagu-adreno=18",
                    "dagu-a650=3",
-                   "dagu-a650-bp=65"]
+                   "dagu-a650-stub=2",
+                   "dagu-a650-bp=99"]
 
 # [payload]
 # volume           FAT 卷标，最多 11 字符（docs/zh/reference/configuration.md:168）。

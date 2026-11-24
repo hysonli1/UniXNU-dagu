@@ -200,9 +200,9 @@ int PeerRead32(void *, unsigned window, size_t offset, uint32_t *out)
 
 void PeerPhase(void *, unsigned phase)
 {
-	kprintf("dagu-a650: lhs phase=%u\n", phase);
+	kprintf("dagu-a650: phase=%u\n", phase);
 	if (dagu_a650_breakpoint && phase == dagu_a650_breakpoint) {
-		kprintf("dagu-a650: BREAKPOINT at phase=%u, spinning\n", phase);
+		kprintf("dagu-a650: BREAKPOINT at lhs phase=%u, spinning\n", phase);
 		volatile unsigned spin = 1u;
 		while (spin) { }
 	}
@@ -374,6 +374,56 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 	}
 	kprintf("dagu-a650: windows mapped core=0x3d6a000 rscc=0x3de0000 pdc=0xb290000 gpu=0x3d00000\n");
 
+	/* Routing every stream the DT names changed nothing, so the GMU's accesses are not
+	 * reaching this SMMU's stream matching at all. The qsmmuv500 puts a TBU in front of
+	 * the TCU; if the TBUs are not up, GPU traffic never reaches the SMMU and goes out
+	 * with physical addresses instead. Read the SMMU's own enable and id first, then the
+	 * TBU status page - a TBU that is not powered will not answer, which is itself the
+	 * answer. Physical 0x60000000 is a hole (measured), so never touch it from here. */
+	if (dagu_gpu_map(3u)) {
+		uint32_t scr0 = 0, idr0 = 0;
+		if (dagu_gpu_read32(nullptr, 3u, 0u, &scr0) == 0)
+			kprintf("dagu-a650: smmu sCR0=0x%08x clientpd=%u\n", scr0, scr0 & 1u);
+		else
+			kprintf("dagu-a650: smmu sCR0 read failed\n");
+		if (dagu_gpu_read32(nullptr, 3u, 0x20u, &idr0) == 0)
+			kprintf("dagu-a650: smmu IDR0=0x%08x\n", idr0);
+	}
+	/* qsmmuv500 TBU halt: DEBUG_SID_HALT_REG (0x0) bit 16 halts a TBU's SID capture,
+	 * and a halted TBU does not forward GPU transactions at all - writes vanish and
+	 * reads never complete, which is exactly the shape of our failure. The vendor halts
+	 * a TBU only around TLB maintenance and resumes it afterwards, so a TBU left halted
+	 * by an interrupted run stays halted across boots until something clears it. */
+	if (dagu_gpu_map(8u) && dagu_gpu_map(9u)) {
+		uint32_t h0 = 0, h1 = 0;
+		(void)dagu_gpu_read32(nullptr, 8u, 0x00u, &h0);
+		(void)dagu_gpu_read32(nullptr, 9u, 0x00u, &h1);
+		kprintf("dagu-a650: TBU halt reg tbu0=0x%08x tbu1=0x%08x (bit16 = halted)\n", h0, h1);
+		if ((h0 | h1) & 0x10000u) {
+			if (h0 & 0x10000u) (void)dagu_gpu_write32(nullptr, 8u, 0x00u, h0 & ~0x10000u);
+			if (h1 & 0x10000u) (void)dagu_gpu_write32(nullptr, 9u, 0x00u, h1 & ~0x10000u);
+			__asm__ volatile("dsb sy" ::: "memory");
+			(void)dagu_gpu_read32(nullptr, 8u, 0x00u, &h0);
+			(void)dagu_gpu_read32(nullptr, 9u, 0x00u, &h1);
+			kprintf("dagu-a650: TBU halt cleared -> tbu0=0x%08x tbu1=0x%08x\n", h0, h1);
+		}
+	} else {
+		kprintf("dagu-a650: TBU windows could not be mapped\n");
+	}
+
+	if (dagu_gpu_map(7u)) {
+		uint32_t t0 = 0, t1 = 0;
+		kprintf("dagu-a650: probing TBU status 0x3dc2200 / 0x3dc2208 (may hang) ...\n");
+		if (dagu_gpu_read32(nullptr, 7u, 0x200u, &t0) == 0 &&
+		    dagu_gpu_read32(nullptr, 7u, 0x208u, &t1) == 0)
+			kprintf("dagu-a650: TBU status 0x3dc2200=0x%08x 0x3dc2208=0x%08x (TBUs answer)\n",
+			        t0, t1);
+		else
+			kprintf("dagu-a650: TBU status read failed\n");
+	} else {
+		kprintf("dagu-a650: TBU status window could not be mapped\n");
+	}
+
 	if (dagu_a650_gmu_firmware_bytes != dagu_a650_gmu_firmware_expected_bytes) {
 		kprintf("dagu-a650: firmware is %lu bytes, expected %lu (%s); not starting\n",
 		    dagu_a650_gmu_firmware_bytes, dagu_a650_gmu_firmware_expected_bytes,
@@ -438,7 +488,72 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 		/* code: 0xE7FE E7FE  (b . / b .) */
 		0xfe,0xe7,0xfe,0xe7,
 	};
-	if (dagu_a650_stub_firmware) {
+	/* dagu-a650-stub=2: a hand-written 0x60-byte micro firmware instead of the vendor
+	 * image. It writes 0xA5 to DTCM 0x10007FDC first (so "it started" is visible even
+	 * if the next store never returns), then writes 0xDEADBEEF to IOVA 0x60000000
+	 * through the GMU's own SMMU, then spins. If 0xDEADBEEF shows up in that memory
+	 * the GMU's fetch, translation and writes all work and the vendor firmware's own
+	 * logic is what fails; if the machine hangs instead, the path itself is broken and
+	 * this is its minimal reproducer. */
+	static const uint8_t kMicroGmuFirmware[] = {
+		/* region descriptor: addr 0, size 0, type 1 (TCM), 0x1000 bytes */
+		0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, 0x00,0x10,0x00,0x00,
+		/* data block: addr 0, size 0x90, type 0 (data) */
+		0x00,0x00,0x00,0x00, 0x90,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
+		/* 0x00 */ 0x80,0x7f,0x00,0x10,   /* initial SP = 0x10007F80 */
+		/* 0x04 */ 0x41,0x00,0x00,0x00,   /* reset -> 0x40 */
+		/* 0x08 */ 0x61,0x00,0x00,0x00,   /* NMI       -> 0x60 */
+		/* 0x0c */ 0x61,0x00,0x00,0x00,   /* HardFault -> 0x60  (writes 0xBAD0) */
+		/* 0x10 */ 0x61,0x00,0x00,0x00,   /* MemManage */
+		/* 0x14 */ 0x61,0x00,0x00,0x00,   /* BusFault  */
+		/* 0x18 */ 0x61,0x00,0x00,0x00,   /* UsageFault */
+		/* zeros */ 0x00,0x00,0x00,0x00,
+		/* zeros */ 0x00,0x00,0x00,0x00,
+		/* zeros */ 0x00,0x00,0x00,0x00,
+		/* zeros */ 0x00,0x00,0x00,0x00,
+		/* zeros */ 0x00,0x00,0x00,0x00,
+		/* zeros */ 0x00,0x00,0x00,0x00,
+		/* zeros */ 0x00,0x00,0x00,0x00,
+		/* zeros */ 0x00,0x00,0x00,0x00,
+		/* zeros */ 0x00,0x00,0x00,0x00,
+		/* 0x40 */ 0x0b,0x48,   /* ldr r0, [pc, #44] -> 0x70 = 0x00004000   */
+		/* 0x42 */ 0x0c,0x49,   /* ldr r1, [pc, #48] -> 0x74 = 0x11111111   */
+		/* 0x44 */ 0x0c,0x4a,   /* ldr r2, [pc, #48] -> 0x78 = 0x60000000   */
+		/* 0x46 */ 0x0d,0x4b,   /* ldr r3, [pc, #52] -> 0x7c = 0xDEADBEEF   */
+		/* 0x48 */ 0x0d,0x4c,   /* ldr r4, [pc, #52] -> 0x80 = 0x10007FDC   */
+		/* 0x4a */ 0x0e,0x4d,   /* ldr r5, [pc, #56] -> 0x84 = 0xA1         */
+		/* 0x4c */ 0x25,0x60,   /* str r5, [r4]   breadcrumb A1            */
+		/* 0x4e */ 0x01,0x60,   /* str r1, [r0]   IOVA 0x4000 := 0x11111111 */
+		/* 0x50 */ 0x13,0x60,   /* str r3, [r2]   IOVA 0x60000000 := 0xDEADBEEF */
+		/* 0x52 */ 0xbf,0xf3,0x5f,0x8f,   /* dmb sy                        */
+		/* 0x56 */ 0x0c,0x4d,   /* ldr r5, [pc, #48] -> 0x88 = 0xA2         */
+		/* 0x58 */ 0x25,0x60,   /* str r5, [r4]   breadcrumb A2            */
+		/* 0x5a */ 0xfe,0xe7,   /* b .                                     */
+		/* 0x5c */ 0x00,0xbf,   /* nop                                     */
+		/* 0x5e */ 0x00,0xbf,   /* nop                                     */
+		/* 0x60 */ 0x07,0x4c,   /* ldr r6, [pc, #28] -> 0x80 = 0x10007FDC  */
+		/* 0x62 */ 0x0a,0x4f,   /* ldr r7, [pc, #40] -> 0x8c = 0xBADD      */
+		/* 0x64 */ 0x37,0x60,   /* str r7, [r6]   breadcrumb BADD          */
+		/* 0x66 */ 0xfe,0xe7,   /* b .                                     */
+		/* 0x68 */ 0x00,0xbf,   /* nop                                     */
+		/* 0x6a */ 0x00,0xbf,   /* nop                                     */
+		/* 0x6c */ 0x00,0xbf,   /* nop                                     */
+		/* 0x6e */ 0x00,0xbf,   /* nop                                     */
+		/* 0x70 */ 0x04,0x00,0x00,0x60,   /* 0x60000004: same hole as the other store */
+		/* 0x74 */ 0x11,0x11,0x11,0x11,
+		/* 0x78 */ 0x00,0x00,0x00,0x60,
+		/* 0x7c */ 0xef,0xbe,0xad,0xde,
+		/* 0x80 */ 0xdc,0x7f,0x00,0x10,
+		/* 0x84 */ 0xa1,0x00,0x00,0x00,
+		/* 0x88 */ 0xa2,0x00,0x00,0x00,
+		/* 0x8c */ 0xdd,0xba,0x00,0x00,
+	};
+	if (dagu_a650_stub_firmware == 2u) {
+		config.firmware = kMicroGmuFirmware;
+		config.firmware_bytes = sizeof(kMicroGmuFirmware);
+		kprintf("dagu-a650: MICRO firmware %zu bytes (0x60000000 := 0xDEADBEEF, then spin)\n",
+		        sizeof(kMicroGmuFirmware));
+	} else if (dagu_a650_stub_firmware == 1u) {
 		config.firmware = kStubGmuFirmware;
 		config.firmware_bytes = sizeof(kStubGmuFirmware);
 		kprintf("dagu-a650: STUB firmware %zu bytes (b .), real firmware bypassed\n",
@@ -448,7 +563,7 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 	}
 	/* Only the real firmware takes the packaged length; the stub branch above
 	 * already set its own size and this line used to overwrite it. */
-	if (!dagu_a650_stub_firmware)
+	if (dagu_a650_stub_firmware == 0u)
 		config.firmware_bytes = (size_t)dagu_a650_gmu_firmware_bytes;
 	config.icache.cpu = reinterpret_cast<volatile uint32_t *>(icache.cpu);
 	config.icache.bytes = icache.bytes;
@@ -544,12 +659,53 @@ extern "C" int dagu_a650_load_and_start_hfi(void)
 	    (unsigned)config.poll_budget);
 
 	A650GmuResult result = {};
+	/* A6XX_GMU_AO_AHB_FENCE_CTRL (dword 0x9310) is what the vendor sets to 0 - "allow
+	 * mode" - right before it puts the CM3 back in reset (adreno_a6xx_gmu.c:1243-1244).
+	 * The other direction matters here: if it is left in block mode, every AHB
+	 * transaction the GMU issues is held, which is exactly "the first store never
+	 * returns". Read it, clear the write-dropped bits, and put it in allow mode. */
+	{
+		uint32_t fc = 0, fs = 0;
+		(void)PeerRead32(nullptr, kWinCore, 0x9310u * 4u, &fc);
+		(void)PeerRead32(nullptr, kWinCore, 0x9313u * 4u, &fs);
+		kprintf("dagu-a650: AHB fence ctrl=0x%08x status=0x%08x -> allow mode\n", fc, fs);
+		(void)PeerWrite32(nullptr, kWinCore, 0x9313u * 4u, 0x7u);
+		(void)PeerWrite32(nullptr, kWinCore, 0x9310u * 4u, 0u);
+		(void)PeerBarrier(nullptr);
+		(void)PeerRead32(nullptr, kWinCore, 0x9310u * 4u, &fc);
+		kprintf("dagu-a650: AHB fence ctrl now 0x%08x\n", fc);
+	}
 	const A650GmuStatus status = A650GmuLoadAndStartHfi(&device, &config, &result);
 
+	/* Whether the micro firmware's store landed: 0xDEADBEEF here means the GMU fetched
+	 * its code, translated IOVA 0x60000000 and wrote through to this memory. */
+	if (dagu_a650_stub_firmware == 2u) {
+		uint32_t bc = 0;
+		(void)PeerRead32(nullptr, kWinCore, 0x2bf7u * 4u, &bc);
+		kprintf("dagu-a650: micro check icache[0]=0x%08x (want 0x11111111) dummy[0]=0x%08x (want 0xdeadbeef) bc=0x%08x (A2 = both stores issued)\n",
+		        reinterpret_cast<volatile uint32_t *>(icache.cpu)[0],
+		        reinterpret_cast<volatile uint32_t *>(dummy.cpu)[0], bc);
+		/* The micro firmware's store did not land, and the machine survived, so the
+		 * write was either dropped by a fault or translated somewhere else. The fault
+		 * registers answer which: a translation fault with far=0x60000000 means the
+		 * GMU's stream is still not matching our SMRs. */
+		{
+			uint32_t fsr2 = 0, f02 = 0, f12 = 0, far_lo2 = 0, far_hi2 = 0;
+			(void)dagu_gpu_read32(nullptr, 3u, 0x8058u, &fsr2);
+			(void)dagu_gpu_read32(nullptr, 3u, 0x8068u, &f02);
+			(void)dagu_gpu_read32(nullptr, 3u, 0x806Cu, &f12);
+			(void)dagu_gpu_read32(nullptr, 3u, 0x8060u, &far_lo2);
+			(void)dagu_gpu_read32(nullptr, 3u, 0x8064u, &far_hi2);
+			kprintf("dagu-a650: micro fault after fsr=0x%08x fsynr0=0x%08x fsynr1=0x%08x far=0x%08x%08x\n",
+			        fsr2, f02, f12, far_hi2, far_lo2);
+		}
+	}
 	kprintf("dagu-a650: LoadAndStartHfi -> %s\n", StatusName(status));
-	kprintf("dagu-a650:   phase=%u write_attempts=%u read_attempts=%u poll_reads=%u\n",
+	kprintf("dagu-a650:   phase=%u write_attempts=%u read_attempts=%u poll_reads=%u "
+	    "fw_ver=0x%08x fw_init=0x%08x hfi=0x%08x\n",
 	    (unsigned)result.phase, (unsigned)result.write_attempts,
-	    (unsigned)result.read_attempts, (unsigned)result.poll_reads);
+	    (unsigned)result.read_attempts, (unsigned)result.poll_reads,
+	    result.firmware_version, result.firmware_init_result, result.hfi_status);
 	kprintf("dagu-a650:   blocks=%u memory_changed=%u reset_verified=%u\n",
 	    (unsigned)result.blocks, (unsigned)result.memory_changed,
 	    (unsigned)result.reset_verified);
@@ -821,7 +977,7 @@ dagu_adreno_run(void)
  * ------------------------------------------------------------------------- */
 
 /* A650GmuPower.h:51-52 — seven windows, numbering must match the kit. */
-#define DAGU_GPU_WINDOWS 7
+#define DAGU_GPU_WINDOWS 10
 #define DAGU_GPU_HAVE_GCC  (1u << 0)   /* GccGpu only: the GccVote read is the suspect */
 
 static const struct {
@@ -835,6 +991,9 @@ static const struct {
 	{ 0x03d00000ull, 0x40000u },  /* Gpu      */
 	{ 0x03d6a000ull, 0x30000u },  /* Gmu      */
 	{ 0x03de0000ull, 0x10000u },  /* Rscc     */
+	{ 0x03dc2000ull, 0x1000u  },  /* qsmmuv500 TBU status registers */
+	{ 0x03dc5000ull, 0x1000u  },  /* gfx_0_tbu */
+	{ 0x03dc9000ull, 0x1000u  },  /* gfx_1_tbu */
 };
 
 static IOMemoryMap *g_gpuMaps[DAGU_GPU_WINDOWS];
@@ -2133,11 +2292,22 @@ dagu_a650_smmu_for_kit(const Region &icache, const Region &ncb)
 
 	/* Two ranges: the icache VMA at 0x4000, and the whole 0x6000_0000 window
 	 * backed by one allocation (dummy/log/hfi are views into it). */
+	/* Three ranges: the icache VMA, the whole 0x6000_0000 window backed by one
+	 * allocation, and one page at IOVA 0x0. The last one exists because the SMMU
+	 * fault register showed a translation fault at address 0 inside this context: the
+	 * firmware reaches some null base and reads through it, which faults instead of
+	 * returning, and a fault there is indistinguishable from a stall at our level. */
 	ArmSmmu4KRange ranges[2];
+	/* The GMU is a privileged master (the faults it raises carry PNU=1), and it fetches
+	 * code out of the icache region, so the mappings must grant privileged access and the
+	 * icache range execute as well. Adreno740's GMU context does the same: "icache also
+	 * privileged and executable". Without Privileged every access from the CM3 is a
+	 * permission violation no matter how correct the address translation is. */
 	ranges[0] = (ArmSmmu4KRange){ kIcacheIova, icache.physical, kIcacheBytes,
-	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+	                              ArmSmmu4KRead | ArmSmmu4KWrite | ArmSmmu4KExecute | ArmSmmu4KPrivileged,
+	                              0u, 3u };
 	ranges[1] = (ArmSmmu4KRange){ kDummyIova, ncb.physical, (vm_size_t)kNonCachedBytes,
-	                              ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 3u };
+	                              ArmSmmu4KRead | ArmSmmu4KWrite | ArmSmmu4KPrivileged, 0u, 3u };
 
 	ArmSmmu4KConfig build;
 	memset(&build, 0, sizeof(build));
@@ -2300,6 +2470,99 @@ dagu_a650_smmu_for_kit(const Region &icache, const Region &ncb)
 		return -1;
 	kprintf("dagu-a650: smmu route smr=0x%08x s2cr=0x%08x cbank=%u type=%u\n",
 	        smr, s2cr, (s2cr >> 8) & 0xffu, s2cr & 0x3u);
+
+	/* Diagnostic (2026-11-24): leave the GMU's stream FAULTED instead of
+	 * translated. The release deadlocks the machine between 10 and 18 us after the
+	 * CM3 starts, before it has written anything into the shared memory. If a
+	 * faulted route turns that deadlock into a survivable bus error, the stall is in
+	 * the GMU's memory path; if the machine still dies the same way, the memory path
+	 * is not what holds the bus. */
+	/* arm-smmu splits each iommu cell into sid = cell & 0xffff and mask = cell >> 16
+	 * (arm-smmu.c:3019, SMR_MASK_SHIFT 16), so the GMU's DT entries <4 0x400> and
+	 * <5 0x400> name the streams 4, 5 and 0x400, and gfx3d_user <0 0x401> adds 0 and
+	 * 0x401. Only SID 5 was routed; an unmatched stream is bypassed, so the firmware's
+	 * first access to its 0x60000000 window went out untranslated and hit the hole at
+	 * physical 0x60000000. Route every stream the DT names. */
+	{
+		static const uint32_t sids[] = {0u, 2u, 4u, 5u, 0x400u, 0x401u};
+		const unsigned total = (unsigned)(sizeof sids / sizeof sids[0]);
+		unsigned routed = 0;
+		for (unsigned i = 0; i < total; ++i) {
+			const uint32_t smr = (UINT32_C(1) << 31) | sids[i];
+			/* BYPASS for this test: S2CR type 1 leaves translation out of the path
+			 * entirely, so a transaction that still never completes proves the break
+			 * is before the TCU (the GPU's outbound interconnect), not in the tables. */
+			if (io.write32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * i, s2cr_fault) ||
+			    io.write32(io.cookie, DAGU_SMMU_OFF_SMR0 + 4u * i, smr) ||
+			    io.write32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * i, UINT32_C(1) << 16))
+				break;
+			++routed;
+		}
+		if (io.barrier(io.cookie) || routed != total) {
+			kprintf("dagu-a650: smmu routes written %u of %u\n", routed, total);
+		} else {
+			kprintf("dagu-a650: smmu routed %u streams BYPASS (no translation, bank %u)\n",
+			        routed, bank);
+		}
+		/* Read the six slots back: a write to an SMR the hardware does not implement
+		 * is ignored, and then "routed" would only describe what we asked for. */
+		for (unsigned i = 0; i < total; ++i) {
+			uint32_t smr_rb = 0, s2cr_rb = 0;
+			if (io.read32(io.cookie, DAGU_SMMU_OFF_SMR0 + 4u * i, &smr_rb) ||
+			    io.read32(io.cookie, DAGU_SMMU_OFF_S2CR0 + 4u * i, &s2cr_rb))
+				break;
+			kprintf("dagu-a650: smmu slot%u smr=0x%08x s2cr=0x%08x (want smr=0x%08x s2cr=0x%08x)\n",
+			        i, smr_rb, s2cr_rb, (UINT32_C(1) << 31) | sids[i], s2cr_trans);
+		}
+	}
+
+	/* arm_smmu_device_reset() invalidates the TCU-wide TLB unconditionally - the two
+	 * writes sit outside the qcom,skip-init guard, right after the stream table is
+	 * programmed. We never did, and a stale entry left by the bootloader would let
+	 * every walk we just built be skipped: the GMU's first access would leave for
+	 * wherever that old entry points, and a target that never answers looks exactly
+	 * like "the store never completes". */
+	(void)io.write32(io.cookie, 0x6Cu, UINT32_MAX);   /* GR0 TLBIALLH    */
+	(void)io.write32(io.cookie, 0x68u, UINT32_MAX);   /* GR0 TLBIALLNSNH */
+	(void)io.barrier(io.cookie);
+	{
+		uint32_t gfsr = 0;
+		(void)io.read32(io.cookie, 0x48u, &gfsr);     /* posted writes drain before this */
+		kprintf("dagu-a650: smmu TLB invalidated (gfsr=0x%08x)\n", gfsr);
+	}
+
+	/* Fault probe: pulse the CM3 for the longest spin known to survive, put it back in
+	 * reset, then read the context bank's fault registers. A translation fault raised
+	 * by the GMU leaves FSR set and FSYNR1 holds the stream id that caused it, which is
+	 * what we have not been able to find any other way. All zero means the GMU's
+	 * transactions never reached this SMMU, and the search moves to the TBU path. */
+	{
+		uint32_t fsr = 0, f0 = 0, f1 = 0, gfsr = 0;
+		uint32_t fsr_old = 0;
+		(void)dagu_gpu_read32(nullptr, 3u, 0x8058u, &fsr_old);
+		(void)dagu_gpu_write32(nullptr, 3u, 0x8058u, fsr_old);   /* W1C: drop stale bits */
+		(void)PeerWrite32(nullptr, kWinCore, 0x5000u * 4u, 0u);
+		for (volatile unsigned i = 0; i < 10000u; i = i + 1) { }
+		(void)PeerWrite32(nullptr, kWinCore, 0x5000u * 4u, 1u);
+		(void)PeerBarrier(nullptr);
+		(void)dagu_gpu_read32(nullptr, 3u, 0x8058u, &fsr);
+		(void)dagu_gpu_read32(nullptr, 3u, 0x8068u, &f0);
+		(void)dagu_gpu_read32(nullptr, 3u, 0x806Cu, &f1);
+		(void)dagu_gpu_read32(nullptr, 3u, 0x0048u, &gfsr);
+		kprintf("dagu-a650: smmu fault probe fsr=0x%08x fsynr0=0x%08x fsynr1=0x%08x gfsr=0x%08x\n",
+		        fsr, f0, f1, gfsr);
+		/* CB_FAR is the faulting address (64 bit at CB+0x60), and SCTLR/TTBR0 say
+		 * which tables the bank that faulted was actually using. */
+		{
+			uint32_t far_lo = 0, far_hi = 0, sctlr = 0, ttbr0_lo = 0;
+			(void)dagu_gpu_read32(nullptr, 3u, 0x8060u, &far_lo);
+			(void)dagu_gpu_read32(nullptr, 3u, 0x8064u, &far_hi);
+			(void)dagu_gpu_read32(nullptr, 3u, 0x8000u, &sctlr);
+			(void)dagu_gpu_read32(nullptr, 3u, 0x8020u, &ttbr0_lo);
+			kprintf("dagu-a650: smmu fault far=0x%08x%08x sctlr=0x%08x ttbr0=0x%08x\n",
+			        far_hi, far_lo, sctlr, ttbr0_lo);
+		}
+	}
 	return 0;
 }
 

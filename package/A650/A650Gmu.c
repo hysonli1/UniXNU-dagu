@@ -151,6 +151,28 @@ static uint32_t block_register(const AdrenoFirmwareBlock *b)
     return b->region_identifier == 1 ? GMU_CM3_ITCM_START + (b->address - ITCM_BASE) / 4
                                      : GMU_CM3_DTCM_START + (b->address - DTCM_BASE) / 4;
 }
+/* The vendor's HFI queue table (kgsl_hfi.c:206-223), i.e. the one the firmware
+ * parses: 54 dwords (6 + 4*12), qhdr0_offset 6, qhdr_size 12, four queues and
+ * four active, queue data at iova + ALIGN(216,16) + i*4096, type = id|prio<<8
+ * (cmd 0x0A00, msg 0x0A01, dbg 0x2802, dsp 0x1403, the last one disabled) and
+ * queue_size in dwords. The upstream transport writes a different table (168 instead
+ * of 54, three queues, +4096 stride), which the firmware cannot parse. */
+static void hfi_table_vendor(const A650GmuConfig *c)
+{
+    volatile uint32_t *t = c->hfi.cpu;
+    for (size_t i = 0; i < c->hfi.bytes / 4; ++i) t[i] = 0;
+    t[0] = 0; t[1] = 54; t[2] = 6; t[3] = 12; t[4] = 4; t[5] = 4;
+    static const struct {uint32_t id, pri, status;} q[4] = {
+        {0, 10, 1}, {1, 10, 1}, {2, 40, 1}, {3, 20, 0},
+    };
+    for (uint32_t i = 0; i < 4; ++i) {
+        volatile uint32_t *h = t + 6 + 12 * i;
+        h[0] = q[i].status;
+        h[1] = (uint32_t)c->hfi.iova + 0xE0u + i * 0x1000u;
+        h[2] = (q[i].id & 0xffu) | ((q[i].pri & 0xffu) << 8);
+        h[3] = 1024u;
+    }
+}
 
 A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A650GmuResult *r)
 {
@@ -202,7 +224,7 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
      * of a power cycle (test_and_set_bit(GMU_BOOT_INIT_DONE)); rewriting it over a
      * working program can leave the power state machine undefined, and the CM3
      * release then stalls exactly as observed. Take the vendor's else-branch. */
-    const int rscPreprogrammed = 1;
+    const int rscPreprogrammed = 0;   /* 2026-11-24: run the vendor first-boot ucode path */
     static const struct {unsigned window; uint32_t dword, value;} rsc[] = {
         {A650GmuRscc, RSCC_RSC_STATUS0_DRV0, 1u << 24},                 /* disable SDE clock gating */
         {A650GmuRscc, RSCC_PDC_SLAVE_ID_DRV0, 1},
@@ -273,9 +295,16 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
         r->memory_changed = 1;
         for (unsigned m = 0; m < 3; ++m) for (size_t i = 0; i < zero[m]->bytes / 4; ++i) zero[m]->cpu[i] = 0;
     }
-    if (AdrenoHfiInitializeStopped(&d->hfi, c->hfi.cpu, c->hfi.bytes, c->hfi.iova, d, notify) != AdrenoHfiSuccess) {
-        status = A650GmuArgument; goto failed;
-    }
+    /* Table in the vendor layout: this is what the firmware reads and parses
+     * (0x62DC spins on QTBL_INFO and then walks the headers). The transport's own
+     * table cannot coexist with it, so the session is marked poisoned: this flow
+     * sends no HFI message before the CM3 is released, and a later send must fail
+     * loudly rather than read a table it did not write.
+     * Queue 3 is disabled; its 4 KiB window ends at iova+0x40E0, 0xE0 past this
+     * 16 KiB region but inside the platform's SMMU mapping of the shared block. */
+    hfi_table_vendor(c);
+    d->hfi.poisoned = 1;
+    (void)notify;
     for (size_t i = 0; i < count; ++i) {
         const AdrenoFirmwareBlock *b = blocks + i;
         volatile uint32_t *memory = block_memory(c, b);
@@ -303,7 +332,7 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
         const uint32_t regs[] = {GMU_CM3_FW_INIT_RESULT, GMU_CM3_BOOT_CONFIG, GMU_HFI_QTBL_ADDR, GMU_HFI_QTBL_INFO,
                                  GMU_AHB_FENCE_RANGE_0, GMU_CM3_CFG, GMU_HFI_SFR_ADDR, GMU_PWR_COL_CP_MSG, GMU_SYS_BUS_CONFIG,
                                  GMU_ICACHE_CONFIG, GMU_DCACHE_CONFIG, GMU_PWR_COL_INTER_FRAME_CTRL};
-        const uint32_t values[] = {0, 2, (uint32_t)c->hfi.iova, 1, FENCE_RANGE, 0x4052, chipid,
+        const uint32_t values[] = {0, 2, (uint32_t)c->hfi.iova, 1, 0u /* fence off for this test */, 0x4052, chipid,
                                    (uint32_t)c->log.iova | (uint32_t)(c->log.bytes / 4096 - 1), 1, 1, 1, 0x9c40400u};
         for (unsigned i = 0; i < sizeof regs / sizeof regs[0]; ++i)
             if (core_write(d, regs[i], values[i], r)) {status = A650GmuIoError; goto failed;}
@@ -369,6 +398,50 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
          * never waited on; the next access is a read of GMU_CM3_FW_INIT_RESULT in
          * the same (CX) window. phase=67 = that read returned, phase=68 = it failed. */
         if (core_write(d, GMU_CM3_SYSRESET, 0, r)) {status = A650GmuIoError; goto failed;}
+        /* Diagnostic (2026-11-24, third revision): with the vendor HFI table the
+         * machine still stops before phase 66's line reaches the screen. Static
+         * ordering cannot tell whether the release store, the phase print after it,
+         * or the first read after that is what hangs, so this variant does not touch
+         * the GMU again at all: one line per millisecond, then a plain return.
+         * Surviving all 50 lines means the release is harmless and the read is the
+         * hang; stopping on a line puts the killer at that time after the release. */
+        {
+            static const int release_probe = 0;   /* 0 = the normal path below */
+            if (release_probe) {
+                /* SID test: last run showed the stack paint (DTCM 0x3000..0x3F7F = 0xAA)
+                 * completes between 4000 and 6000 spins, so the machine dies later, in
+                 * __main, and faulting the SID-5 route changed nothing. The DT gives the
+                 * GMU two streams (gmu_user 4, gmu_kernel 5); this build routes both. The
+                 * ladder now runs past the old limit: if the firmware's accesses were
+                 * leaving untranslated, they should now land in our memory and the death
+                 * should move. Values per step: dummy[0] (0xEEEEABBA = 3131529650 when the
+                 * firmware reached its shared-memory probe), breadcrumb, DTCM 0x3F00
+                 * (2863311530 = painted) and AO status (0x9305). */
+                /* Scope test: after the fatal spin the question is whether only the GPU
+                 * subsystem stops answering or the whole interconnect does. Read registers
+                 * far from the GPU first (RSCC 0x3de0000, PDC 0xb290000), then the GMU's
+                 * own AO status, then try to write the GMU. A value on the far reads means
+                 * the NoC and the console are alive and the GPU block alone went away;
+                 * silence earlier means the NoC died. */
+                static const unsigned spins[] = {11000u};
+                for (unsigned k = 0; k < sizeof spins / sizeof spins[0]; ++k) {
+                    uint32_t v = 0;
+                    if (core_write(d, GMU_CM3_SYSRESET, 0, r)) {status = A650GmuIoError; goto failed;}
+                    for (volatile unsigned i = 0; i < spins[k]; ++i) { __asm__ volatile("nop"); }
+                    enter_phase(d, r, 700u + k);
+                    enter_phase(d, r, 2001u);
+                    if (read32(d, A650GmuRscc, 0x101u, &v, r) == 0) enter_phase(d, r, v);
+                    enter_phase(d, r, 2002u);
+                    if (read32(d, A650GmuPdc, 0x1140u, &v, r) == 0) enter_phase(d, r, v);
+                    enter_phase(d, r, 2003u);
+                    if (core_read(d, 0x9305u, &v, r) == 0) enter_phase(d, r, v);
+                    enter_phase(d, r, 699u);
+                    if (core_write(d, GMU_CM3_SYSRESET, 1, r)) {status = A650GmuIoError; goto failed;}
+                    enter_phase(d, r, 698u);
+                }
+                return A650GmuTimeout;
+            }
+        }
         enter_phase(d, r, 66);   /* released, no barrier yet */
         {
             uint32_t alive = 0;

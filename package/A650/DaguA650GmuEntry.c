@@ -38,7 +38,7 @@ static unsigned BootArgU(const char *name, unsigned fallback, unsigned maximum)
 void dagu_a650_gmu_run(void)
 {
 	const unsigned level = BootArgU("dagu-a650", 0, 3);
-	dagu_a650_stub_firmware = BootArgU("dagu-a650-stub", 0, 1);
+	dagu_a650_stub_firmware = BootArgU("dagu-a650-stub", 0, 2);
 	dagu_a650_breakpoint = BootArgU("dagu-a650-bp", 0, 99);
 	/* M1 (2026-11-22): the IOService skeleton runs on its own switch so it can be
 	 * tested with the A650 kit still off. Level 1 starts the service and nothing
