@@ -27,6 +27,14 @@ unsigned dagu_a650_stub_firmware = 0;
  * handler writes 0xBADD, which separates "the transaction reached the SMMU" from "it never
  * left the GMU". Default 0 keeps the product path on translation. */
 unsigned dagu_a650_route_fault = 0;
+/* dagu-a650-bypass=1 keeps the GMU's streams out of the SMMU: sCR0.USFCFG is cleared so
+ * an unmatched stream bypasses translation, and the micro firmware stores to physical
+ * addresses instead of IOVAs. Used to test whether the GMU can reach memory at all while
+ * the TBU answers no translation request. */
+unsigned dagu_a650_bypass = 0;
+/* dagu-a650-dump=1 reads the GPU SMMU and TBU state the boot chain left and returns
+ * before this kernel writes anything, so the log can be compared with a working boot. */
+unsigned dagu_a650_dump_only = 0;
 /* dagu-a650-bp=<phase>: spin forever when the kit enters that phase. A spin hangs
  * the machine instead of letting it reboot, so 'hung here' vs 'rebooted' tells us how
  * far execution really got when the log itself is buffered. */
@@ -47,6 +55,8 @@ void dagu_a650_gmu_run(void)
 	const unsigned level = BootArgU("dagu-a650", 0, 3);
 	dagu_a650_stub_firmware = BootArgU("dagu-a650-stub", 0, 2);
 	dagu_a650_route_fault = BootArgU("dagu-a650-fault", 0, 1);
+	dagu_a650_bypass = BootArgU("dagu-a650-bypass", 0, 1);
+	dagu_a650_dump_only = BootArgU("dagu-a650-dump", 0, 1);
 	dagu_a650_breakpoint = BootArgU("dagu-a650-bp", 0, 99);
 	/* M1 (2026-11-22): the IOService skeleton runs on its own switch so it can be
 	 * tested with the A650 kit still off. Level 1 starts the service and nothing
