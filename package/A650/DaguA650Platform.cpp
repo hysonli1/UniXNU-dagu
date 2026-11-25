@@ -2705,6 +2705,33 @@ dagu_a650_smmu_for_kit(const Region &icache, const Region &ncb)
 		kprintf("dagu-a650: smmu TLB invalidated (gfsr=0x%08x)\n", gfsr);
 	}
 
+	/* arm_smmu_device_reset() writes sCR0 outside the qcom,skip-init guard, so Android's
+	 * kernel applies these bits on every boot and we never did. The one that matters most
+	 * is SHCFG (bits 22:23): it sets the shareability of the SMMU's own table-walk
+	 * transactions, and a walk is exactly the traffic that never completes here. The rest
+	 * (fault reporting, VMIDPNE, PTM, UBFCFG, BSU) is the vendor's computation verbatim. */
+	{
+		uint32_t scr0 = 0, reg = 0;
+		(void)io.read32(io.cookie, 0x00u, &scr0);
+		reg = scr0;
+		reg |= (UINT32_C(1) << 1) | (UINT32_C(1) << 2) | (UINT32_C(1) << 4) | (UINT32_C(1) << 5);
+		reg |= (UINT32_C(1) << 11) | (UINT32_C(1) << 12);
+		reg &= ~UINT32_C(1);                       /* CLIENTPD = 0                */
+		reg |= (UINT32_C(1) << 10);                /* USFCFG, disable_bypass=true */
+		reg &= ~(UINT32_C(1) << 13);               /* FB = 0                      */
+		reg &= ~(UINT32_C(3) << 14);               /* BSU = 0                     */
+		reg &= ~(UINT32_C(3) << 22);
+		reg |= (UINT32_C(3) << 22);                /* SHCFG = NSH                 */
+		(void)io.write32(io.cookie, 0x00u, reg);
+		(void)io.barrier(io.cookie);
+		{
+			uint32_t after = 0;
+			(void)io.read32(io.cookie, 0x00u, &after);
+			kprintf("dagu-a650: smmu sCR0 0x%08x -> 0x%08x (readback 0x%08x)\n",
+			        scr0, reg, after);
+		}
+	}
+
 	/* Recovery before the test. ECATS has been reporting "running" for every
 	 * translation, which is what a TBU with a transaction stuck in front of it looks
 	 * like. arm-smmu.c's halt path does two things that address it: terminate the
