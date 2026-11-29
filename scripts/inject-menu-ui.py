@@ -9,7 +9,7 @@ so this must run again for each payload; `scripts/build-boot.sh` does both.
 Why scale 4 for dagu: at the automatic scale 5 the portrait list fits three cards
 only (MaxRows = (1722 - 128 - 409 - 95) / 280 = 3), so the fourth entry (Tools) is
 never drawn. scale 4 shrinks the pitch to 221 px and four cards fit. See
-docs/MENU-LAYOUT.md.
+_work/archive/MENU-LAYOUT.md.
 
 Note on mtools: inheriting LC_CTYPE=UTF-8 from an SSH session makes the FAT lookup
 case-sensitive and every path fails with "File ... not found", so mtools is always

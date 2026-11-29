@@ -2,7 +2,7 @@ schema_version = 2
 
 # [top-level]
 # schema_version  格式版本：2 = 四层 profile（arch→soc→os→device）按键深合并、普通数组整体替换；
-#                 省略则退回格式 1（docs/zh/reference/configuration.md:3-5）。
+#                 省略则退回格式 1（UniXNU/docs/zh/reference/configuration.md:3-5）。
 
 [board]
 name        = "dagu"
@@ -14,7 +14,7 @@ kit         = "dagu"
 
 # [board]
 # name          out/ 下的输出目录名；格式 2 产物落在 out/<name>/<os_profile>/<config>/
-#               （docs/zh/reference/configuration.md:72、docs/zh/porting/device-repository.md:193）。
+#               （UniXNU/docs/zh/reference/configuration.md:72、UniXNU/docs/zh/porting/device-repository.md:193）。
 # soc           报告与脚本使用的 SoC 标识（configuration.md:73）。
 # soc_source    feeds.toml 里 kind = "soc" 的 name，决定第二层 profile 从哪个 SoC 仓读（:49）。
 # os_profile    profiles/os/ 下的目录名（不是版本号），决定第三层 profile（:50）。
@@ -27,8 +27,8 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 
 # [components]
 # include  选中的组件 canonical ID（components.toml 的 id，不是仓库名）；数组是替换不是追加，
-#          依赖由解析器按构建顺序自动补齐（docs/zh/reference/configuration.md:51、
-#          docs/reference/components.md:4-6,53,64-66）。本板 9 个：
+#          依赖由解析器按构建顺序自动补齐（UniXNU/docs/zh/reference/configuration.md:51、
+#          UniXNU/docs/reference/components.md:4-6,53,64-66）。本板 9 个：
 #          ArmDTPlatform 设备树平台专家；ArmCpu ARM GIC/定时器；SoftwareAES AES-CBC；
 #          XnuPrelink kernelcache 预链接；DarwinBoot UEFI XNU loader；RamBlock RAM 块设备/稀疏种子；
 #          VirtioMmioBlock VirtIO MMIO 只读块传输；VerifiedRoot 认证块读；GopFramebuffer GOP 帧缓冲集成。
@@ -58,14 +58,14 @@ config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "
 patch_series     = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
 
 # [kernel]
-# defconfig         configs/ 下的内核开关文件名（docs/zh/reference/configuration.md:110）。
+# defconfig         configs/ 下的内核开关文件名（UniXNU/docs/zh/reference/configuration.md:110）。
 # archives          链接内核前按顺序执行的 archive 脚本（:111）。整体替换 arch 层列表，不是追加；
 #                   arch 层的 8 个条目必须全部重列，漏了就缺件（:57-59、scripts/unixnu/kernel.py:112-165）。
 #                   裸文件名解析到 tree/scripts/<name>；component:<ID> 插到该组件 recipe 处（依赖先跑）；
 #                   不支持 device: 前缀；embedded 组件的命令必须与 [kernel.embedded_components] 逐字一致。
 # config_fragments  有序配置片段，先片段后 defconfig（defconfig 最后应用、优先级最高）（:52,58-59）。
 # patch_series      有序补丁序列文件；顺序固定 arch→soc→os→device，同一补丁出现在两层会硬报错
-#                   （docs/zh/porting/device-repository.md:150-162）。
+#                   （UniXNU/docs/zh/porting/device-repository.md:150-162）。
 # archives 逐条：
 #   build-corecrypto-14.py                 corecrypto 14 归档（arch 层条目，重列）
 #   build-corecrypto-14.py --namespace     同脚本的 namespace 变体（arch 层条目，重列）
@@ -110,9 +110,9 @@ source       = "device:dts/dagu.dts"
 include_dirs = ["soc:dts"]
 
 # [device_tree]
-# source        DTS 入口，device: 前缀指向设备仓（docs/zh/reference/configuration.md:54）。
+# source        DTS 入口，device: 前缀指向设备仓（UniXNU/docs/zh/reference/configuration.md:54）。
 # include_dirs  DTS 包含路径，soc:dts 指向 SoC 仓（:55）；ADT 生成器据此把 FDT 翻成 Apple 设备树
-#               （docs/zh/porting/device-repository.md:145-148）。
+#               （UniXNU/docs/zh/porting/device-repository.md:145-148）。
 
 [firmware]
 config     = "dagu"
@@ -136,32 +136,32 @@ packages   = [
 ]
 
 # [firmware]
-# config       Mu-Silicium Resources/Configs/<name>.toml（docs/zh/reference/configuration.md:130）。
+# config       Mu-Silicium Resources/Configs/<name>.toml（UniXNU/docs/zh/reference/configuration.md:130）。
 # dsc          固件仓里的 DSC 路径（:131）。
 # fd           固件卷路径，{target} 替换成 DEBUG|RELEASE（:132）。
 # submodules   构建前要初始化的 Mu-Silicium 子模块（:136）。
 # preflight    构建树预检脚本；环境里有 UNIXNU_UEFI / UNIXNU_DEVICE，负责校验/准备原厂输入
-#              （:134、docs/zh/porting/packaging.md:53、scripts/prepare-dagu-firmware.py）。
+#              （:134、UniXNU/docs/zh/porting/packaging.md:53、scripts/prepare-dagu-firmware.py）。
 # packages     PACKAGES_PATH 条目，{uefi}/{tree}/{edk2} 会被替换（:133）；顺序即搜索顺序，
 #              {tree}/kits/dagu 让板级 package 以 kits/dagu 挂进树。
 # 可选未用：patches（构建期间打到共享 edk2、构建后回滚，:135）；
 # [firmware.image] 的 url/sha256/md5/bytes（固件压缩包下载校验；字段语义文档未覆盖，
-# 见 docs/zh/porting/packaging.md:64-66、examples/device/board.toml:35-39）。
+# 见 UniXNU/docs/zh/porting/packaging.md:64-66、examples/device/board.toml:35-39）。
 
 [bootimg]
 
 # [bootimg]
-# dtb  可选：boot.img 里那颗设备树的树内相对路径（docs/zh/porting/packaging.md:97）。本板未设置：
+# dtb  可选：boot.img 里那颗设备树的树内相对路径（UniXNU/docs/zh/porting/packaging.md:97）。本板未设置：
 #      build-boot.sh 用 --dtb 传 ../uefi-dagu/Resources/DTBs/dagu.dtb（scripts/build-boot.sh:67），
 #      只有没给 --dtb/UNIXNU_DTB 时才回退到这里的值（scripts/unixnu/cli.py:201-204）。
-# [[bootimg.dtb_node]]  可选：追加 DT 前改节点/属性（docs/zh/reference/configuration.md:155-165）；本板未用。
+# [[bootimg.dtb_node]]  可选：追加 DT 前改节点/属性（UniXNU/docs/zh/reference/configuration.md:155-165）；本板未用。
 
 [firmware.defines]
 DEVICE_MODEL = "dagu"
 ENABLE_SECUREBOOT = "0"
 
 # [firmware.defines]
-# 任意 NAME = "VALUE" → EDK II 构建的 -D NAME=VALUE（docs/zh/reference/configuration.md:138-142）。
+# 任意 NAME = "VALUE" → EDK II 构建的 -D NAME=VALUE（UniXNU/docs/zh/reference/configuration.md:138-142）。
 # DEVICE_MODEL      板级模型名，dagu。
 # ENABLE_SECUREBOOT SiliciumPkg 用 "#if ENABLE_SECUREBOOT == 1" 判断；空值是预处理错误，所以写 "0"。
 
@@ -186,7 +186,7 @@ kernel_args     = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostic
                    "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
                    "offline-legacy-retire=1", "offline-legacy-validate=1",
                    "-apfs_shared_datavolume",
-  # 次要核启动（2026-11-22）：官方 docs/zh/xnu/boot-arguments.md:63-64 给出 smp=1 与
+  # 次要核启动（2026-11-22）：官方 UniXNU/docs/zh/xnu/boot-arguments.md:63-64 给出 smp=1 与
   # armcpu-spi-ipi=1；参考项目 sheng 的每一组 kernel_args 都带这三条。实现在
   # drivers/ArmCpu/ArmCpu.cpp（PSCI CPU_ON，step 1-7 对应 armcpu_smp_psci_rc[]）。
   # armcpu-spi-ipi 必须开：该文件注释写明 ICC_SGI1R_EL1 在这块板上不产生中断，
@@ -202,14 +202,14 @@ kernel_args     = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostic
                    "dagu-a650-bp=99"]
 
 # [payload]
-# volume           FAT 卷标，最多 11 字符（docs/zh/reference/configuration.md:168）。
+# volume           FAT 卷标，最多 11 字符（UniXNU/docs/zh/reference/configuration.md:168）。
 # dram_size        传给 ADT 工具的 DRAM 大小（:172）。
 # size_mib         payload 卷大小（:169）。
 # tools            在生成的菜单里加 Tools（:176）。
-# loader           firmware = DarwinBoot 在固件卷里（:170、docs/zh/porting/device-repository.md:354）。
+# loader           firmware = DarwinBoot 在固件卷里（:170、UniXNU/docs/zh/porting/device-repository.md:354）。
 # title            菜单标题（:171）。
 # skip_setup_tool  --skip-setup 使用的脚本（:178）；本板用设备侧 wrapper scripts/seed-data-dagu-prefs.py：
-#                  官方工具拥有整套 preference 策略、不收额外键（docs/zh/guide/skip-setup.md:40-49），
+#                  官方工具拥有整套 preference 策略、不收额外键（UniXNU/docs/zh/guide/skip-setup.md:40-49），
 #                  所以 wrapper 先跑它，再补本面板需要的 CAEnableDeepFramebuffer=false（e5.toml:448），
 #                  写进 Library/Preferences/backboardd.plist，写法见
 #                  refs/UniXNU-sheng/scripts/make-nosetup-seed27.py:34-42。
@@ -221,7 +221,7 @@ kernel_args     = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostic
 # PE_create_console() 返回后 6 秒，一次启动就能判断内核是否过了视频控制台初始化）。panic_screen 未开：
 # 它需要的 padding cave 在本内核里被占用（本板未设置该键）。
 # kernel_args 逐项：
-#   -v                        详细启动输出（XNU 标准 -v；示例见 docs/zh/guide/debugging.md:86）
+#   -v                        详细启动输出（XNU 标准 -v；示例见 UniXNU/docs/zh/guide/debugging.md:86）
 #   serial=3                  串口控制台模式（同文档 :358；本板无串口，仅保留）
 #   native-ufs-root=1         native UFS 根设备路径（package/NativeUfs-dagu/NativeUfs.cpp:2875）
 #   native-ufs-diagnostics=1  UFS 根路径诊断输出（同文件 :2888-2889；失败时打印阶段名/寄存器）
@@ -253,7 +253,7 @@ kernel_args     = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostic
 # 已刻意不加：data-reset=1（store 已存在，每次启动续用；需要重置时走 [payload.install] 的第二个菜单项，
 # 否则每次启动都会丢已写页面）；GPU 探针开关 dagu-gpu-power/dagu-gmu/dagu-gmu-hfi 自 2026-11-20 起停用
 # （dagu-gmu-hfi 下 GX 起来后读 GPU CSR 锁死总线，且探针在 pid 1 之前跑、吞掉了 AMFI 校验；全部默认 0，
-# 不传就不碰 GPU；重开时手工加回，见 docs/archive/GPU-STATUS.md 与 docs/gpu-re/00-STATUS.md）。
+# 不传就不碰 GPU；重开时手工加回，见 _work/archive/GPU-STATUS.md 与 _work/archive/gpu-re/00-STATUS.md）。
 
 [payload.install]
 title          = "Install and boot"
@@ -282,7 +282,7 @@ unixnu = "../UniXNU"
 
 # [package.defconfig]
 # 每个 OS profile → 它的 defconfig；release（package.sh）总是用它，其他命令带 --os 时用
-# （docs/zh/reference/configuration.md:143-144、scripts/unixnu/config.py:153-159）。
+# （UniXNU/docs/zh/reference/configuration.md:143-144、scripts/unixnu/config.py:153-159）。
 # 本板只有 ipados-17.7.11-21H461 一行；config_fragments/patch_series 仍来自 [kernel] 与 [os_overrides]。
 
 [os_overrides."ipados-17.7.11-21H461".kernel]
@@ -290,7 +290,7 @@ patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "device:pat
 
 # [os_overrides."ipados-17.7.11-21H461".kernel]
 # 只为选中的这个 profile 覆盖板级值：表按键深合并到板级配置上，其他 profile 的表丢弃
-# （docs/zh/reference/configuration.md:62-64、scripts/unixnu/profiles.py:60-71）。
+# （UniXNU/docs/zh/reference/configuration.md:62-64、scripts/unixnu/profiles.py:60-71）。
 # patch_series  去掉 os:patches/xnu/series：官方 os series 带 zzz-boot-progress，与 device series
 #               条目重复，且应用在 sheng-platform-power 之前会失败；它的两个 XnuPrelink 补丁已在
 #               device series 顶部重列。
@@ -309,7 +309,7 @@ owned_memory_size   = 0x100000000
 root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 
 # [payload.adt]
-# ADT 生成器的板级输入（docs/zh/reference/configuration.md:180-196）。
+# ADT 生成器的板级输入（UniXNU/docs/zh/reference/configuration.md:180-196）。
 # chip_id                 ADT 芯片 ID（:185）。devicetree.py:313 按 HEX 解析：写成 "356" 会变成 0x356
 #                         （854）；0x164 = 356 是 umi 在本 SM8250 上量到的 platform_chip_id。
 # unique_chip_id          "required"：平台种子必须由 --unique-chip-id 提供（:196），种子不入库。
@@ -326,7 +326,7 @@ last_lba  = 0x1D3AEFF
 lba_bytes = 4096
 
 # [userdata]
-# userdata 分区的 GPT 几何（docs/zh/reference/configuration.md:97-104）：起止 LBA 与逻辑块大小。
+# userdata 分区的 GPT 几何（UniXNU/docs/zh/reference/configuration.md:97-104）：起止 LBA 与逻辑块大小。
 # 本板值 = 双系统切分后新建的 unixnu 分区 LBA 18067200..30650111（0x113AF00..0x1D3AEFF），48 GiB，
 # userdata 留 58.67 GiB 且 Android 完整。旧的 userdata 几何 0x290000..0x1D3AFFA 已被替换；
 # build/flash 默认仍按这里的几何产出/写入 userdata 镜像。
@@ -340,7 +340,7 @@ lba_bytes = 4096
 "display-scale" = 2
 
 # [adt.chosen.u32]
-# /chosen 下的 u32 属性；类型支持 string/strings/u32/u64/bytes（docs/zh/porting/device-tree.md:81-95）。
+# /chosen 下的 u32 属性；类型支持 string/strings/u32/u64/bytes（UniXNU/docs/zh/porting/device-tree.md:81-95）。
 # OS profile 已声明 [adt.*] 表，板级在这里补/覆盖（四层合并按表键深合并，profiles.py:9-16,57-59）。
 # certificate-production-status / effective-production-status-ap = 0  开发熔断、非降级的板身份；
 #   mobileactivationd 经 MobileGestalt 读这些属性，走原生激活路径（无激活记录）。
@@ -359,7 +359,7 @@ lba_bytes = 4096
 "sleep-disabled" = 1
 
 # [adt.defaults.u32]
-# /defaults 下的 u32 属性，OS profile 未提供、由板级补上（docs/zh/porting/device-tree.md:81-95）。
+# /defaults 下的 u32 属性，OS profile 未提供、由板级补上（UniXNU/docs/zh/porting/device-tree.md:81-95）。
 # vmm-present     1 = 让 kern.hv_vmm_present 为真：缺它时 watchdogd 第三次实例退出会 SIGTRAP panic；
 #                 同时告诉 AMFI 本板没有要等的 PMGR，native UFS root 路径因此不需要 PMGR 替身。
 # sleep-disabled  1 = 不让内核尝试让平台 idle/睡眠。

@@ -11,7 +11,7 @@
 ## 0. 四条铁律
 
 1. **`UniXNU/` 零修改**：不在官方仓库产生任何未提交改动。需要改官方代码 = 走上游 PR，不落工作区。
-2. **设备专属改动只进本仓**；UEFI/固件板级改动进 `../uefi-dagu/`。设备专属文件**禁止**出现在 `UniXNU/`（历史事故：14 个文件误入，见 `docs/archive/MIGRATION.md`）。
+2. **设备专属改动只进本仓**；UEFI/固件板级改动进 `../uefi-dagu/`。设备专属文件**禁止**出现在 `UniXNU/`（历史事故：14 个文件误入，见 `_work/archive/MIGRATION.md`）。
 3. **能机制覆盖就不改源**：同名覆盖 / `os_overrides` / `feeds.toml` / 板级补丁，优先于动官方文件。
 4. **未经用户明确允许，禁止 push**（含 `--force`、推 tag、建 PR、触发远端发布）。本地 commit 可以；获准只对当次推送有效。
 
@@ -20,7 +20,7 @@
 | 路径 | 职责 | 能改 |
 |---|---|---|
 | `UniXNU/` | 官方框架：构建系统、组件目录、OS profile、通用 UEFI 包 | ❌ |
-| `UniXNU-dagu/`（本仓） | 设备仓：板级配置/补丁/脚本/`package/`/`docs/`/`_work/` | ✅ 主修改区 |
+| `UniXNU-dagu/`（本仓） | 设备仓：板级配置/补丁/脚本/`package/`/`_work/`（唯一知识入口） | ✅ 主修改区 |
 | `../uefi-dagu/` | Mu-Silicium 固件：`Platforms/Xiaomi/daguPkg/`、BootShim、DTB | ✅ |
 | `../inputs/`、`../refs/` | IPSW/工具链；参考实现 | ⚠️ 只读（`inputs/` 本机尚不存在） |
 
@@ -43,8 +43,7 @@
 | GPU(A650) / 显示 glue / 板级 UEFI / 日志 | `package/A650/`、`package/DaguDisplayGlue.cpp`、`package/DaguPkg/`、`package/BootLog.cpp` |
 | 构建/工具脚本、双系统工具 | `scripts/`、`scripts/dual_sys/` |
 | 固件平台代码 | `../uefi-dagu/Platforms/Xiaomi/daguPkg/` |
-| 文档 | `docs/`（现状/事实）；`docs/archive/`（历史，**不要再改**） |
-| 状态/决策/证据 | `_work/`（独立 git；状态唯一来源） |
+| 知识 / 状态 / 决策 | `_work/`（独立 git）：`knowledge/` 现行知识、`modules/` 状态、`decisions.md`、`archive/`（历史只读） |
 
 ## 4. 提交规范
 
@@ -72,7 +71,7 @@
 - 提交 IPSW、kernelcache、磁盘镜像、trust cache、Data seed、厂商固件（清单进 `proprietary-files.txt`）。
 - 手改 `out/` 或 `tree/` 让构建「过」。
 - 在 `inputs/` 内增删改；动 `board-bak*.toml`（用户备份，暂不动）。
-- 让 `docs/archive/` 里的历史文档继续"生长"（只查证，不更新）。
+- 让 `_work/archive/` 里的历史文档继续"生长"（只查证，不更新）。
 
 ## 7. 索引
 
@@ -80,7 +79,7 @@
 |---|---|
 | 现状/下一步/决策 | `_work/index.md`、`_work/decisions.md` |
 | 怎么开工/收工/留证据 | `work-rules.md` |
-| 项目入门（目标/环境/构建/坑） | `docs/PROJECT-GUIDE.md` |
-| 完整构建/刷机/产物 | `docs/BUILD-GUIDE.md` |
-| 硬件事实 / 存储 / 显示 / GPU / 驱动路线 | `docs/HW-INVENTORY.md`、`docs/UFS-INVENTORY.md`、`docs/DISPLAY-STATUS.md`、`docs/gpu-re/00-STATUS.md`、`docs/PLAN-BASE-DRIVERS.md` |
-| 历史过程 | `docs/archive/`（含旧 AGENTS 双主机口径、迁移记录、里程碑） |
+| 项目入门/构建/流程 | `_work/knowledge/build-pipeline.md`、`_work/knowledge/project-mechanics.md` |
+| 硬件事实 / 存储细节 | `_work/knowledge/hardware.md`、`_work/knowledge/ufs-facts.md` |
+| 显示 / GPU 证据 / 路线 | `_work/modules/display/`、`_work/archive/gpu-re/00-STATUS.md`、`_work/archive/PLAN-BASE-DRIVERS.md` |
+| 历史过程 | `_work/archive/`（含旧 AGENTS 双主机口径、迁移记录、里程碑） |

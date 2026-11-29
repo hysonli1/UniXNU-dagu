@@ -2,7 +2,7 @@
 """dagu Data-seed preference step: run the official skip-setup tool, then add one key.
 
 Why a wrapper instead of a new tool: the official `scripts/seed-data-skip-setup.py` owns the
-whole preference policy for this OS (docs/guide/skip-setup.md:40-49 lists every file it
+whole preference policy for this OS (UniXNU/docs/guide/skip-setup.md:40-49 lists every file it
 merges), and it has no option for extra keys. Re-implementing that policy in the device
 repository would fork it. So this runs the official tool into an intermediate seed and then
 adds exactly one preference to the result.
@@ -21,7 +21,7 @@ Invoked by the payload step through the board file exactly like the official too
     [payload] skip_setup_tool = "scripts/seed-data-dagu-prefs.py"
               skip_setup_args = ["--no-auto-dim"]
 
-The payload passes BASE OUTPUT followed by skip_setup_args (docs/guide/skip-setup.md:44-46),
+The payload passes BASE OUTPUT followed by skip_setup_args (UniXNU/docs/guide/skip-setup.md:44-46),
 and keeps the original seed unchanged.
 """
 import json

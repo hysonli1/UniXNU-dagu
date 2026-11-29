@@ -27,7 +27,7 @@
 ## 2. 一次一变量（硬件项目尤其致命）
 
 - 每次刷机 / 改配置 / 改 DTS / 加探针，**只动一个变量**，记录「镜像名 + 改动 + 结果」；否则失败无法归因。
-- 反例教训：GPU 实验一度被总结成「5 次挂在 5 个地方」，实际是每轮代码只写到那么远（`docs/archive/GPU-STATUS.md` §1）。**结论必须能被单变量复现。**
+- 反例教训：GPU 实验一度被总结成「5 次挂在 5 个地方」，实际是每轮代码只写到那么远（`_work/archive/GPU-STATUS.md` §1）。**结论必须能被单变量复现。**
 - 对照实验成对做：改前一组、改后一组，其它条件完全相同。
 
 ## 3. 证据纪律（防假精度）
@@ -44,7 +44,7 @@
 - **只追加**：`notes.md`、`log/`、`decisions.md`；living 文件要改写时留原因（结论被推翻 → `decisions.md` 记一条 + 正文标「已排除」）。
 - `log/<日期>.md` 每次任务一段：**改 / 因 / 证 / 提交**。
 - 新增或删除 md **必须同步** `index.md` 文件地图；表里没有的算黑户。
-- 细节不搬进 `_work`：`docs/` 是权威原文，`_work` 只放指针 + 结论（一行一条）。
+- 现行知识只写 `_work/knowledge/` 与 `modules/*/notes.md`；**历史原文与证据链在 `_work/archive/`，只读**，引用写 `_work/archive/<文件>:行号`。
 - `_work` 是独立 git 仓库；外层 `UniXNU-dagu/.git/info/exclude` 已忽略它（D-003）。
 
 ## 5. 工作区清洁
@@ -60,7 +60,7 @@
 
 - 写 GPT / 改分区表、`fastboot flash`、格式化、erase、擦除 userdata、改槽位、写 NVRAM / EFI 变量。
 - `git reset --hard`、`--force`、改写已推送历史、删分支/tag。
-- 删 `docs/`、删 40 GB+ 的 `out/` 或 `dagu-measured/`。
+- 删 `_work/archive/` 里任何内容、删 40 GB+ 的 `out/` 或 `dagu-measured/`。
 - 做法：先落「当前状态快照」（分区表 dump、镜像 sha256、槽位、备份路径），再操作，做完**立刻回读验证**。
 - 用户没明确同意 → 不做；同意只对当次描述的操作有效。
 
@@ -68,7 +68,7 @@
 
 - 每次操作前记录：当前槽位（`fastboot getvar current-slot`）、待刷镜像 sha256、电量、连接方式（USB/ADB）。
 - 操作后立刻取证：分区表、`adb`/msgbuf 日志、启动到哪一步。**没有日志 = 没发生。**
-- 优先用已有工具（`docs/bootlog-tools/`、`scripts/dual_sys/`、`scripts/verify-boot-artifacts.py`），不要现场手搓一次性命令。
+- 优先用已有工具（`scripts/bootlog-tools/`、`scripts/dual_sys/`、`scripts/verify-boot-artifacts.py`），不要现场手搓一次性命令。
 - 设备上的写操作一律先备份到本机磁盘（记录路径），再动手。
 
 ## 8. 并行与子 agent
@@ -93,18 +93,18 @@
 - 「这个很快就改完」→ 先读再改。
 - 「先提交再说」→ 先 `git diff --cached`。
 - 「应该是环境问题」「我确信能工作」→ 贴输出，或标「待验证」。
-- **「为了让检查通过，先把断言/检查放宽」→ 禁止**。脚本报错是在说明**前置条件缺失**，不是在阻碍工作（`docs/archive/MILESTONE-2026-11-16-UFS-DUALBOOT.md` §三.3 的教训）。
+- **「为了让检查通过，先把断言/检查放宽」→ 禁止**。脚本报错是在说明**前置条件缺失**，不是在阻碍工作（`_work/archive/MILESTONE-2026-11-16-UFS-DUALBOOT.md` §三.3 的教训）。
 - 同一类失败连续两次 → 停手换假设。
 - 「文档说 X」但本机文件/路径不存在 → 以实测为准，并把文档问题记进 `_work/AGENTS-review.md` 或对应模块 notes。
 - 想把结论写成「应该可以」→ 改成「待验证 + 验证方法」。
 
 ## 11. 本项目专属约定
 
-- `docs/` 旧输出本轮**只读**（D-001）；要删 / 归档某份文档，逐份向用户确认。
+- `_work/archive/` 是历史证据区，**永久只读**（D-011/D-012）；要删任何归档内容，逐份向用户确认。
 - 本机 = 唯一权威工作区（D-002）；旧「Mac VM + Windows」双机流程作废，`AGENTS.md` §1.3 / §3.3 待修订（清单见 `_work/AGENTS-review.md`）。
 - 双系统现状（48 GiB `unixnu` 分区已落地）在真机上**只做只读复核**；任何写分区动作先备份 + 问。
 - GPU 冻结中（D-008），不要顺手重启 A650 调查。
-- 接手顺序：`index.md` → 目标 `status.md` → 需要细节再按指针跳 `docs/`。
+- 接手顺序：`index.md` → 目标 `status.md` → 细节按指针跳 `knowledge/` 或 `archive/`。
 
 ## 12. 写错了怎么办
 

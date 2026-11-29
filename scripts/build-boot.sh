@@ -81,7 +81,7 @@ cd "$UNIXNU"
 if [ "$skip_payload" -eq 0 ]; then
     [ -f "$BUNDLE" ] || {
         echo "missing owner trust bundle: $BUNDLE" >&2
-        echo "rebuild it with: UniXNU-dagu/scripts/bundle-ipsw-trust.py ... (see docs/BUILD-GUIDE.md)" >&2
+        echo "rebuild it with: UniXNU-dagu/scripts/bundle-ipsw-trust.py ... (see _work/archive/BUILD-GUIDE-20261121.md)" >&2
         exit 1
     }
     echo "== payload (owner trust cache: $(basename "$BUNDLE")) =="

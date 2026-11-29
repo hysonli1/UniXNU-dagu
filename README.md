@@ -9,18 +9,16 @@ UniXNU（把 XNU 内核移植到非 Apple ARM64 硬件）在 **小米平板 5 Pr
 | 想知道 | 去哪 |
 |---|---|
 | **现在做到哪、下一步做什么** | [`_work/index.md`](_work/index.md)（状态唯一来源） |
-| 入门：目标、现状、代码在哪、怎么构建 | [`docs/PROJECT-GUIDE.md`](docs/PROJECT-GUIDE.md) |
-| 完整构建/刷机流程 | [`docs/BUILD-GUIDE.md`](docs/BUILD-GUIDE.md) |
+| 入门：目标、现状、代码在哪、怎么构建 | [`_work/archive/PROJECT-GUIDE-20261130.md`](_work/archive/PROJECT-GUIDE-20261130.md) |
+| 完整构建/刷机流程 | [`_work/archive/BUILD-GUIDE-20261121.md`](_work/archive/BUILD-GUIDE-20261121.md) |
 | 改代码的落点与铁律 | [`AGENTS.md`](AGENTS.md) |
 | 怎么开工/收工/留证据 | [`work-rules.md`](work-rules.md) |
-| 历史过程（只查证） | [`docs/archive/`](docs/archive/) |
+| 历史过程（只查证） | [`_work/archive/`](_work/archive/) |
 
 ## 目录
 
 - `board.toml`、`configs/`、`dts/`、`patches/`、`scripts/`、`package/` —— 设备仓主体（板级配置、补丁、脚本、DaguPkg / NativeUfs-dagu / A650）
-- `docs/` —— **现状与事实参考**（构建指南、硬件清单、显示/GPU 证据、驱动路线）
-- `docs/archive/` —— 历史文档，不再更新
-- `_work/` —— 工作记录（独立 git 仓库；状态、决策、证据索引）
+- `_work/` —— **唯一知识入口**（独立 git 仓库）：`knowledge/` 现行知识、`modules/` 各模块状态、`archive/` 历史原文与证据链
 
 ## 相关仓库与资料
 
@@ -33,4 +31,4 @@ UniXNU（把 XNU 内核移植到非 Apple ARM64 硬件）在 **小米平板 5 Pr
 - `UniXNU/` **零修改**；设备专属改动只落本仓（UEFI 板级进 `uefi-dagu/`）。
 - 未经明确许可 **不 push**（本地 commit 可以）。
 - 专有二进制（IPSW、kernelcache、镜像、trust cache、厂商固件）**不入库**。
-- 改完代码按 `work-rules.md` §9 过收工门；状态更新到 `_work/`，历史文档不要再改。
+- 改完代码按 `work-rules.md` §9 过收工门；新知识/状态只写 `_work/`（`archive/` 只读）。

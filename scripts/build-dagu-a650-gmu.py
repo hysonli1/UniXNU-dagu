@@ -41,7 +41,7 @@ ENTRY = "DaguA650GmuEntry.c"
 STUBS = "DaguGpuStubs.cpp"
 PLATFORM = "DaguA650Platform.cpp"
 
-# The GMU firmware, pinned the same way the retired probe pinned it (docs/HW-INVENTORY.md
+# The GMU firmware, pinned the same way the retired probe pinned it (_work/archive/HW-INVENTORY.md
 # section 8.1).  The generator below reads it from the UniXNU cache and refuses to emit a
 # blob whose size or digest drifted.
 FIRMWARE = "a650_gmu.bin"

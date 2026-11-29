@@ -7,11 +7,11 @@ commit = "166235ec2480ff0992627b7aafa15c65ce6b4efa"
 # [[source]]
 # 本板追加/覆盖的源码条目。读取顺序 root → arch → soc → os → device → device local.toml；
 # 同一 (kind, name) 后读到的覆盖前面的，所以设备层最后读、必然赢
-# （docs/zh/reference/configuration.md:227-251、scripts/unixnu/feeds.py:38-87）。
+# （UniXNU/docs/zh/reference/configuration.md:227-251、scripts/unixnu/feeds.py:38-87）。
 # name        模块名；本条的 sm8250 必须与 board.toml 的 [board] soc_source 一致
-#             （docs/zh/porting/device-repository.md:174）。
+#             （UniXNU/docs/zh/porting/device-repository.md:174）。
 # kind        driver|kit|patch|script|package|refer|soc（scripts/unixnu/config.py:18、
-#             docs/zh/reference/configuration.md:232）。
+#             UniXNU/docs/zh/reference/configuration.md:232）。
 # git         源码仓库 URL；官方 base 已提供 xnu/libplatform/libdispatch/AvailabilityVersions/
 #             edk2/libpthread/corecrypto-2023，不要重复声明（device-repository.md:405）。
 # commit      固定 40 位 commit；format 2 下显式 commit 优先于 unixnu.lock

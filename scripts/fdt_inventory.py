@@ -4,7 +4,7 @@
 The tablet's stock FDT (inputs/stock.fdt) is the authoritative board description: it carries the
 GPU/GMU/SMMU windows, the display and touch buses, the audio codec/macro nodes, the video and NPU
 remoteproc entries, and the firmware file names each one expects. This tool prints a Markdown
-report; redirect it to docs/HW-INVENTORY.md.
+report; redirect it to _work/archive/HW-INVENTORY.md.
 """
 import struct
 import sys

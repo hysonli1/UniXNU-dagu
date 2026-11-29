@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Device packaging script, identical in every device repository. Do not edit it: a board changes board.toml
 # ([package] and the sections it names), never this file. Steps (run by "unixnu release"): deps, preflight,
-# patches, build, pack, verify. Documentation: docs/porting/packaging.md in the UniXNU repository.
+# patches, build, pack, verify. Documentation: UniXNU/docs/porting/packaging.md in the UniXNU repository.
 # usage: scripts/package.sh [--os 17|26|27|PROFILE] [--no-deps] [--check] [any other unixnu option]
 set -euo pipefail
 DEVICE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
