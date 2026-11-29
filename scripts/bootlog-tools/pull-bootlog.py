@@ -7,15 +7,16 @@
 流程：fastboot boot TWRP → adb dd 提取 → adb pull → read-sheng-log.py 解码。
 """
 import argparse
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-ADB = r'C:\env\platform-tools_r37.0.1-win\platform-tools\adb.exe'
-FASTBOOT = r'C:\env\platform-tools_r37.0.1-win\platform-tools\fastboot.exe'
-TWRP = r'D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\tools\twrp\RE0479boot\boot.img'
-DECODER = r'D:\Users\12189\Desktop\work\deepseek\work-place\work\uinxnu-dagu-3\mirror\refs\UniXNU-sheng\scripts\read-sheng-log.py'
+ADB = os.environ.get('ADB', 'adb')
+FASTBOOT = os.environ.get('FASTBOOT', 'fastboot')
+TWRP = os.environ.get('TWRP_IMG', 'tools/twrp/RE0479boot/boot.img')
+DECODER = os.environ.get('SHENG_DECODER', str(Path(__file__).with_name('read-sheng-log.py')))
 BIN = 'bootlog.bin'
 
 

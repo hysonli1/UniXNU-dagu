@@ -6,10 +6,11 @@ GPU/GMU/SMMU windows, the display and touch buses, the audio codec/macro nodes, 
 remoteproc entries, and the firmware file names each one expects. This tool prints a Markdown
 report; redirect it to _work/archive/HW-INVENTORY.md.
 """
+import os
 import struct
 import sys
 
-FDT = '/Users/mymac/Desktop/work/unixnu-dagu-3/inputs/stock.fdt'
+FDT = os.environ.get('UNIXNU_STOCK_FDT', 'inputs/stock.fdt')
 
 
 class Tree:

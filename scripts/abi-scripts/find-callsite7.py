@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 # The format string starts with "%s[IOBlockStorageDriver]..." (3 bytes before my needle).
 import struct, sys
-sys.path.insert(0, "/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU/kits/XnuPrelink")
+import os
+from pathlib import Path as _Path
+WORKSPACE = _Path(os.environ.get("UNIXNU_WORKSPACE", _Path(__file__).resolve().parents[3]))
+ROOT = WORKSPACE / "UniXNU"
+sys.path.insert(0, str(ROOT / "kits/XnuPrelink"))
 import native_prelink as np
 from pathlib import Path
-ROOT = Path("/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU")
+ROOT = WORKSPACE / "UniXNU"
 kernel = (ROOT / "out/ipsw/21H461/kernelcache.decompressed").read_bytes()
 native = np.macho(kernel)
 segs = [(s['fileoff'], s['fileoff'] + s['filesize'], s['va'], s['name']) for s in native['segments']]

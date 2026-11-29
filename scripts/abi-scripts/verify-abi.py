@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 # Verify the rebuilt base/driver objects match the measured iOS 17.7.11 ABI.
 import struct, sys
-sys.path.insert(0, "/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU/kits/XnuPrelink")
+import os
+from pathlib import Path as _Path
+WORKSPACE = _Path(os.environ.get("UNIXNU_WORKSPACE", _Path(__file__).resolve().parents[3]))
+ROOT = WORKSPACE / "UniXNU"
+sys.path.insert(0, str(ROOT / "kits/XnuPrelink"))
 import native_prelink as np
 from pathlib import Path
 
-BUILD = Path("/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU/out/dagu/ipados-17.7.11-21H461/dagu/tree/build/sheng-ufs")
+BUILD = _Path(os.environ.get("UNIXNU_UFS_BUILD",
+            WORKSPACE / "UniXNU-dagu/out/dagu/ipados-17.7.11-21H461/dagu/tree/build/sheng-ufs"))
 
 def dump(obj_path, vtable_symbol):
     obj = obj_path.read_bytes()

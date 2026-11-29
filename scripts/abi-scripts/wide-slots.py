@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 # Wider-window enumeration of provider calls + disassembly context for slots 188 and 211.
 import struct, sys
-sys.path.insert(0, "/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU/kits/XnuPrelink")
+import os
+from pathlib import Path as _Path
+WORKSPACE = _Path(os.environ.get("UNIXNU_WORKSPACE", _Path(__file__).resolve().parents[3]))
+ROOT = WORKSPACE / "UniXNU"
+sys.path.insert(0, str(ROOT / "kits/XnuPrelink"))
 import native_prelink as np
 from pathlib import Path
-ROOT = Path("/Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU")
+ROOT = WORKSPACE / "UniXNU"
 kernel = (ROOT / "out/ipsw/21H461/kernelcache.decompressed").read_bytes()
 native = np.macho(kernel)
 pre = next(x for x in native['segments'] if x['name'] == '__PRELINK_TEXT')
