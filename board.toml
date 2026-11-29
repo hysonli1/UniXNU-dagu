@@ -195,7 +195,7 @@ kernel_args     = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostic
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
   "armcpu-diagnostics=1",
-                   # M1：只启动 IOService 骨架，不读寄存器（plans/GPU/IMPLEMENTATION.md §7）
+                   # M1：只启动 IOService 骨架，不读寄存器（旧 plans/GPU/IMPLEMENTATION.md §7，该文件已不在本仓）
                    "dagu-adreno=18",
                    "dagu-a650=3",
                    "dagu-a650-stub=2",
@@ -253,7 +253,7 @@ kernel_args     = ["-v", "serial=3", "native-ufs-root=1", "native-ufs-diagnostic
 # 已刻意不加：data-reset=1（store 已存在，每次启动续用；需要重置时走 [payload.install] 的第二个菜单项，
 # 否则每次启动都会丢已写页面）；GPU 探针开关 dagu-gpu-power/dagu-gmu/dagu-gmu-hfi 自 2026-11-20 起停用
 # （dagu-gmu-hfi 下 GX 起来后读 GPU CSR 锁死总线，且探针在 pid 1 之前跑、吞掉了 AMFI 校验；全部默认 0，
-# 不传就不碰 GPU；重开时手工加回，见 docs/GPU-STATUS.md、plans/GPU/GPU-STATUS.md）。
+# 不传就不碰 GPU；重开时手工加回，见 docs/archive/GPU-STATUS.md 与 docs/gpu-re/00-STATUS.md）。
 
 [payload.install]
 title          = "Install and boot"

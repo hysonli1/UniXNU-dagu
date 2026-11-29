@@ -1,5 +1,7 @@
 # UFS hardware inventory: dagu (SM8250-AC)
 
+> **文档定位**：UFS 控制器/PHY/SMMU/分区/根卷的完整事实与历史。**当前状态见 `_work/modules/storage/status.md`**；日期/环境以文中标注为准（旧文档可能来自旧机器环境）。
+
 Read from the tablet own device tree (`/tmp/stock.dts`, decompiled from `inputs/stock.fdt`)
 rather than from a reference board. Everything the ShengUfs port needs to be checked
 against is here.
@@ -34,7 +36,7 @@ against is here.
 ## PHY: `ufsphy_mem@1d87000`
 
 These values come from the tablet own stock device tree (`inputs/stock.fdt`), which outranks
-a generic SoC dtsi: `docs/STOCK-FDT-ANALYSIS.md` records
+a generic SoC dtsi: ``docs/STOCK-FDT-ANALYSIS.md`（**该文件已不在本仓**）` records
 `ufsphy_mem@1d87000 qcom,ufs-phy-qmp-v4, reg 0x1d87000+0xe00, status ok`. The dtsi this repo
 builds against says `qcom,sm8250-qmp-ufs-phy` with a `0x1000` window instead; that file is a
 simplified board view and the driver does not read either property, since it maps the address
@@ -1198,7 +1200,7 @@ correct the driver itself is.
 ## Pre-flight for the userdata flash (2026-11-15 22:40)
 
 Chose the destructive path: wipe userdata and flash the UniXNU root image. Checked the
-prerequisites from `docs/guide/userdata.md` before touching the device.
+prerequisites from ``UniXNU/docs/guide/userdata.md`（官方文档）` before touching the device.
 
 ### What is ready
 

@@ -1,47 +1,36 @@
-# Device template
+# UniXNU-dagu
 
-Follow [Port a device](https://unixnu.com/porting/) from input collection through publication. Complete the [driver adaptation checklist](https://unixnu.com/porting/drivers) before selecting board-dependent components.
+UniXNU（把 XNU 内核移植到非 Apple ARM64 硬件）在 **小米平板 5 Pro 12.4**（dagu，22081281AC，SM8250-AC，8+128）上的设备仓库：目标是在裸机上启动 **iPadOS 17.7.11（21H461）**，并与 Android 双系统共存（`userdata` 缩容，切 48 GiB 作 `unixnu` 系统分区）。
 
-This template selects shared SM8550 and iPadOS 17.7.11 support. Complete the
-hardware inputs before building.
+当前进度：启动链、内核到 `bsd_init`/launchd、UFS→GPT→APFS 根卷、双系统分区与根镜像刷入均已打通；显示能出苹果 logo，**卡在进 SpringBoard**；触控/背光未开始；GPU 冻结在 GPU SMMU 安全侧。本机（macOS 15.8.3 x86_64）尚未重建构建链。
 
-1. Copy this directory to `UniXNU-<device>` and read `AGENTS.md`.
-2. Set the board name, description, firmware paths, and complete component selection. Add the shared `UniXNURamDiskDxe` and filesystem dependencies to the firmware DSC and FDF using the [firmware integration guide](https://unixnu.com/porting/uefi-firmware#required-integration).
-3. Pin a reviewed SoC commit in `feeds.toml`.
-4. Rename `configs/example_defconfig` and `dts/board.dts` for the board, then update `kernel.defconfig` and `device_tree.source`. Fill the DTS model, compatible values, memory map, CPU selection, and peripherals.
-5. Pin the official firmware archive in `board.toml` `[firmware.image]` and list the extracted inputs and hashes in `proprietary-files.txt`; extracted firmware lives in no repository.
-6. Set partition geometry and payload inputs from the device's records.
-7. Match the identity in `porting.toml` to `board.toml`. Cover every selected component and dependency, with board-specific ownership paths, findings and completion criteria.
-8. Enable the template CI workflows and require the `Porting record` check on the official device branch.
-9. Set `example = false`, then run `scripts/package.sh --check --os <profile>` and fix what it reports. Commit the generated `unixnu.lock`; keep local overrides in the ignored `local.toml`.
-10. Complete the shared [repository checklist](https://unixnu.com/porting/device-repository#completion), build and record results, then follow [publication](https://unixnu.com/porting/device-repository#publish). Add the **`unixnu` GitHub topic** and verify it appears in the repository topics.
+## 从哪里开始
 
-The zero memory range and `REQUIRED_` values identify inputs to complete.
-`patches/xnu/series` lists board patches in application order. `package/` contains
-board packaging. Shared resources come from the selected SoC and component sources.
+| 想知道 | 去哪 |
+|---|---|
+| **现在做到哪、下一步做什么** | [`_work/index.md`](_work/index.md)（状态唯一来源） |
+| 入门：目标、现状、代码在哪、怎么构建 | [`docs/PROJECT-GUIDE.md`](docs/PROJECT-GUIDE.md) |
+| 完整构建/刷机流程 | [`docs/BUILD-GUIDE.md`](docs/BUILD-GUIDE.md) |
+| 改代码的落点与铁律 | [`AGENTS.md`](AGENTS.md) |
+| 怎么开工/收工/留证据 | [`work-rules.md`](work-rules.md) |
+| 历史过程（只查证） | [`docs/archive/`](docs/archive/) |
 
-- [Device repository](https://unixnu.com/porting/device-repository)
-- [Device tree](https://unixnu.com/porting/device-tree)
-- [Component catalog](https://unixnu.com/reference/components)
-- [Migration](https://unixnu.com/porting/migration)
+## 目录
 
-`porting.toml` is the shared maintainer and agent record. Publish it with
-`board.toml` and the `unixnu` topic. The central catalog workflow pins the
-source and generates both language editions twice daily. Put board driver
-submodules in this device repository. See the [record guide](https://unixnu.com/porting/records)
-and [UFS guide](https://unixnu.com/porting/ufs).
+- `board.toml`、`configs/`、`dts/`、`patches/`、`scripts/`、`package/` —— 设备仓主体（板级配置、补丁、脚本、DaguPkg / NativeUfs-dagu / A650）
+- `docs/` —— **现状与事实参考**（构建指南、硬件清单、显示/GPU 证据、驱动路线）
+- `docs/archive/` —— 历史文档，不再更新
+- `_work/` —— 工作记录（独立 git 仓库；状态、决策、证据索引）
 
-```sh
-python3 scripts/porting-record.py check --device ../UniXNU-example
-```
+## 相关仓库与资料
 
-Run this command from UniXNU.
+- 官方：<https://github.com/UniXNU/UniXNU> ｜ 文档 <https://unixnu.com>
+- 固件仓：[lihaisong1/UniXNU-uefi-dagu](https://github.com/lihaisong1/UniXNU-uefi-dagu)
+- 参考实现（只读，仓库外 `refs/`）：SM8250 公共层、小米内核源码、其他机型移植
 
-## Local builds and boot diagnosis
+## 纪律
 
-Copy `unixnu.example.toml` to `unixnu.local.toml` in the main checkout and fill
-in device inputs using the [configuration reference](https://unixnu.com/reference/configuration#local-build-inputs).
-Read [boot arguments](https://unixnu.com/xnu/boot-arguments#apply-arguments)
-before changing the command line. Rebuild the payload and boot image after
-argument changes. Use the [green-bar diagnosis](https://unixnu.com/guide/debugging#green-bar)
-for stalls at loader handoff. Record the last confirmed stage and relevant logs.
+- `UniXNU/` **零修改**；设备专属改动只落本仓（UEFI 板级进 `uefi-dagu/`）。
+- 未经明确许可 **不 push**（本地 commit 可以）。
+- 专有二进制（IPSW、kernelcache、镜像、trust cache、厂商固件）**不入库**。
+- 改完代码按 `work-rules.md` §9 过收工门；状态更新到 `_work/`，历史文档不要再改。

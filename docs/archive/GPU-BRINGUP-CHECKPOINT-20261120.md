@@ -66,5 +66,5 @@
 
 - 探针：`package/DaguGpuSmmuProbe.cpp`（GMU/GPU 全流程）、`DaguGpuPowerProbe.cpp`、`DaguGpuSmmuProbe.cpp`
 - 构建：`scripts/build-dagu-gmu-probe.py`（嵌入 `a650_gmu.bin` + `a650_sqe.fw`）
-- 构建指南：`docs/BUILD-GUIDE-FULL.md`（含一次性 bootstrap，必须读）
+- 构建指南：`docs/BUILD-GUIDE.md`（含一次性 bootstrap，必须读）
 - 记忆关键词：EXIDS / GBIF_HALT / DCVS 8 档 / noncached HFI / owner 密钥

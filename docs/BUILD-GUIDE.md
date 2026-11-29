@@ -1,333 +1,232 @@
-# dagu 编译指南
+# dagu 完整构建指南（UniXNU × iPadOS 17.7.11 21H461）
 
-**设备**: Xiaomi Pad 5 Pro 12.4 (dagu, 22081281AC, SM8250-AC, 8 GB)
-**系统**: iPadOS 17.7.11 (21H461)
-**更新**: 2026-11-17
-
-> **零修改原则**: `UniXNU/`（官方仓库）不修改任何文件。所有配置和脚本在 `UniXNU-dagu/`（私有仓库）。
-
----
-
-## 一、环境准备
-
-### 1.1 主机工具（macOS）
-
-| 工具 | 安装 | 用途 |
-|---|---|---|
-| Xcode | App Store | 编译工具链（含 iphoneos SDK） |
-| Python ≥3.11 | 系统自带 | 构建脚本 |
-| git | 系统自带 | 源码管理 |
-| cmake, ninja | `brew install cmake ninja` | 构建系统 |
-| llvm | `brew install llvm` | 编译器 |
-| dtc | `brew install dtc` | 设备树编译 |
-| mtools | `brew install mtools` | FAT 镜像创建 |
-| fastboot | Android platform-tools | 刷机 |
-
-### 1.2 环境变量
-
-```bash
-# 加入 ~/.zshenv（每个新 shell 自动生效）
-export PATH="$HOME/llvm-env/bin:$HOME/.local/bin:$HOME/bin:$HOME/Library/Python/3.12/bin:$PATH"
-export UNIXNU_PROBE_CAVE_BASE=0xFFFFFFF0073F92D8   # 必需！不设内核构建失败
-```
-
-### 1.3 首次初始化
-
-```bash
-# 1. clone 官方仓库
-cd /Users/mymac/Desktop/work/unixnu-dagu-3
-git clone git@github.com:UniXNU/UniXNU.git
-git clone git@github.com:lihaisong1/UniXNU-dagu.git
-git clone git@github.com:lihaisong1/UniXNU-uefi-dagu.git uefi-dagu
-
-# 2. 复制构建配置（可选，build-all.sh 会自动设置环境变量）
-cp UniXNU-dagu/unixnu.local.toml UniXNU/unixnu.local.toml
-
-# 3. 拉取依赖源码
-cd UniXNU
-python3 ./unixnu fetch -D ../UniXNU-dagu
-
-# 4. 解析 IPSW 输入
-python3 ./unixnu ipsw fetch -D ../UniXNU-dagu
-```
+> 本文是 **实测跑通**后整理的权威流程，涵盖环境依赖、一次性 bootstrap、构建链、分区镜像与刷写、脚本参考与排错。
+> 适用主机：**本机单机**（MacBookPro x86_64 / macOS 15.8.3，`/Users/lihaisong/Desktop/work/unixnu/unixnu-dagu`）：改代码、构建、adb/fastboot 都在这台机器上做。旧「Mac VM(mymac)+Windows 双机」流程已作废（见 `../../_work/decisions.md` D-002）。
+>
+> **本机现状（2026-11-30）**：工具链基本齐（python3 3.12 / clang 17 / dtc / llvm-nm / cmake / qemu-system-aarch64 / adb / fastboot / hdiutil），但 `out/`、`inputs/`、`uefi-dagu/Build/` 尚未重建，`$HOME/env-llvm15`、`$HOME/llvm-env` 也不存在 ⇒ **下面的流程尚未在本机跑通**；§2 的一次性 bootstrap 是第一步（状态见 `../../_work/modules/env/status.md`）。
 
 ---
 
-## 二、编译配置
+## 0. 铁律（先读）
 
-### 2.1 配置文件
-
-| 文件 | 位置 | 说明 |
-|---|---|---|
-| `unixnu.local.toml` | `UniXNU-dagu/`（模板） | 构建输出路径等 |
-| `board.toml` | `UniXNU-dagu/` | 板级配置（组件、补丁、ADT） |
-| `dagu_defconfig` | `UniXNU-dagu/configs/` | 内核编译开关 |
-| `feeds.toml` | `UniXNU-dagu/` | 组件版本覆盖 |
-
-### 2.2 关键配置项
-
-```toml
-# unixnu.local.toml
-[build]
-out = "../UniXNU-dagu/out"        # 产物输出到私有仓库
-```
-
-```toml
-# board.toml 关键值
-[board]
-os_profile = "ipados-17.7.11-21H461"
-
-[payload]
-size_mib = 160
-title = "UniXNU - iPadOS 17.7.11"
-
-[payload.adt]
-chip_id = "0x164"
-unique_chip_id = "required"        # 必须传 --unique-chip-id
-```
-
-### 2.3 零修改原则
-
-**禁止修改 `UniXNU/` 任何文件**。所有配置通过：
-- 环境变量（`UNIXNU_OUT`、`UNIXNU_PROBE_CAVE_BASE`）
-- `--config` 参数
-- `UniXNU-dagu/` 的配置文件
+1. **`UniXNU/` 零修改**（官方仓库）；设备专属改动只进 `UniXNU-dagu/`（UEFI 板级进 `uefi-dagu/`）。
+2. **未经允许禁止 `git push`**（commit 可以）。
+3. **不要 `rm -rf out/dagu`**。`out/<os>/<cfg>/tree/build/` 里有 **owner 密钥**、`verified-root.dylib`、两份 policy 的 `verification.json`，它们**从不入库、无法从源重建**（密钥"只生成一次"）。需要刷新时只删具体陈旧文件。
+4. 所有 `unixnu` 命令都必须显式带 `--out ../UniXNU-dagu/out`（仓库无 `unixnu.local.toml`，否则产物落到 `UniXNU/out`）。
+5. 构建出的 **boot.img 与 userdata 必须成对使用**（owner 密钥变了要一起换）。
 
 ---
 
-## 三、编译流程（按依赖顺序）
+## 1. 环境依赖
 
-### ① 内核镜像 kernel.macho
+### 1.1 主机
 
-```bash
-cd UniXNU
-python3 ./unixnu build kernel -D ../UniXNU-dagu
-```
+- macOS 15.8.3 x86_64（本机），Xcode Command Line Tools（`xcrun clang` 可用）。旧文档写的 `/Users/mymac/tools/Xcode.app`（VM 内 14.5）属历史环境。
+- **LLVM/LLD 15**：旧环境在 `$HOME/env-llvm15/bin`（**本机不存在，需重建**）。固件编译要求 clang/lld **同版本**，否则报 `CLANGPDB requires matching LLVM and LLD releases`。本机 `/usr/bin/clang` 是 17.0.0，与固件链路是否兼容**待验证**。
+- **OpenSSL 3**：本机在 **MacPorts** 路径 `/opt/local/libexec/openssl3`（**不是** `/usr/local/opt/openssl@3`），用于编译 `verified-root.dylib`。
+- Python 3.12。
 
-| 项 | 说明 |
-|---|---|
-| 前置条件 | `defconfig` + `fetch` + `ipsw fetch` |
-| 产物 | `<OUT>/kernel/kernel.macho`（127 MB） |
-| 验证 | `shasum -a 256 <OUT>/kernel/kernel.macho` |
-| 日志 | `<OUT>/logs/kernel.log`、`archive-NN-*.log` |
-
-**注意**: 改过 `dagu_defconfig` 后必须重跑 `defconfig` 再构建。
-
-### ② UEFI 包 UniXNU.efi
+### 1.2 每个新 shell 必须 export
 
 ```bash
-python3 ./unixnu build package -D ../UniXNU-dagu
-```
-
-| 项 | 说明 |
-|---|---|
-| 前置条件 | `fetch` 提供 Mu_Basecore |
-| 产物 | `<OUT>/package/Build/Out/AARCH64-RELEASE/` |
-| 内容 | `UniXNU.efi`、`UniXNUDxe.efi`、`UniXNURamDiskDxe.efi` |
-
-### ③ UEFI 固件 SILICIUM_UEFI.fd
-
-```bash
-python3 ./unixnu build firmware -D ../UniXNU-dagu --uefi ../uefi-dagu --target RELEASE
-```
-
-| 项 | 说明 |
-|---|---|
-| 前置条件 | uefi-dagu 子模块、preflight `prepare-dagu-firmware.py` |
-| 产物 | `uefi-dagu/Build/daguPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd`（3 MB） |
-| 注意 | EDK II 原地构建，不在 `<OUT>/`（机制如此） |
-
-### ④ Payload payload.img
-
-```bash
-python3 ./unixnu build payload -D ../UniXNU-dagu --out ../UniXNU-dagu/out \
-    --unique-chip-id ac6ddcb54ddd360b \
-    --owner-trust-cache ../UniXNU/build/ipsw-21H461-trust.bundle
-```
-
-| 项 | 说明 |
-|---|---|
-| 前置条件 | 内核已构建、`--unique-chip-id` **必须**、`--out` 与既有产物目录一致（缺省会落到 `UniXNU/out`） |
-| owner trust cache | **必须**：dagu 的系统二进制是 adhoc 签名，不带外挂信任缓存时 AMFI 直接判 `unsuitable CT policy 0` 并杀掉 launchd/dyld（pid 1 退出）。bundle 的 sha256 会写进 `payload.json`（当前 `aaf8776b…`） |
-| 防漏 | `scripts/build-boot.sh` 与 `build-all.sh` 的末尾都会跑 `scripts/verify-boot-artifacts.py`：`payload.json` 的 `trust_cache_sha256` 为 `null`、FAT 里没有 `kernel.macho.trustcache`、或 `[ui] scale` 不是 4，**构建直接失败**并告诉你该跑哪条命令。不要直接 `unixnu build payload` |
-| 产物 | `<OUT>/payload/payload.img`（160 MB） |
-| 注意 | 含随机种子，两次构建不 bit-identical；**payload 不写 `[ui]`**，菜单缩放见 ⑥ |
-
-### ⑤ Userdata userdata-root.img + 稀疏镜像
-
-```bash
-bash scripts/build-userdata.sh --dry-run   # 先校验（尺寸/引脚，不写盘）
-bash scripts/build-userdata.sh             # 构建 userdata 并生成 sparse
-```
-
-| 项 | 说明 |
-|---|---|
-| 前置条件 | 目标 IPSW（默认 `../inputs/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw`，可用 `IPSW=` 覆盖） |
-| 产物 | `<OUT>/userdata/userdata-root.img`（9.4 GB）+ `userdata-root.sparse.img`（fastboot 可直接流式刷入） |
-| 格式 | SHNGROOT manifest + 原始磁盘（见第四节）；sparse 由 `scripts/make-sparse.py` 生成（纯 Python，Android sparse v2，RAW/FILL/DONTCARE 分块，往返校验一致） |
-| 校验 | 脚本打印两张镜像的 sha256；构建日志里的 `OS ... sha256` 必须等于 OS 策略的 `image_sha256`，`SystemOS ... sha256` 必须等于 `b4908cde…` |
-| ⚠️ 这两个 DMG 绝不能可写挂载 | `044-76040-038.dmg` / `044-76034-038.dmg` **只能** `hdiutil attach -readonly`；Finder 双击或默认可写挂载会改写镜像内容，使 VerifiedRoot 签名表与镜像失配，整段启动会以 `UFS ROOT FAILURE: root window read failed`（`verify=VR_BLOCK`）panic。2026-11-18 就是这样踩了一次，必须从 IPSW 重新提取才能恢复 |
-
-### ⑥ Boot 镜像 boot.img
-
-```bash
-python3 ./unixnu bootimg -D ../UniXNU-dagu --out ../UniXNU-dagu/out --uefi ../uefi-dagu \
-    --dtb ../uefi-dagu/Resources/DTBs/dagu.dtb --target RELEASE
-```
-
-| 项 | 说明 |
-|---|---|
-| 前置条件 | 固件 FD + payload，**且 payload 已注入 `[ui]`** |
-| `[ui]` 注入 | 自动 `scale = 5` 时竖屏 `MaxRows = 3`，第 4 项 Tools 根本不画。payload 生成后必须跑：`scripts/inject-menu-ui.py --payload <OUT>/dagu/ipados-17.7.11-21H461/dagu/payload/payload.img --scale 4`（幂等，自带 FAT 回读校验；原理见 `docs/MENU-LAYOUT.md`） |
-| 产物 | `<OUT>/boot/boot.img`（162 MB） |
-| 验证 | 自动拆包逐段比对输入自校验 |
-
-**一条命令（推荐）**：`scripts/build-boot.sh` = payload（带 trust bundle）→ `[ui]` 注入 →
-bootimg → 打印 kernel/payload/boot 三方 sha256；`--skip-payload` 可只重打 boot。
-两个实测坑：① `PATH` 里的 `llvm-objcopy` 必须来自 LLVM 23（MachO `--globalize-symbol`，
-LLVM 15 会报 `option is not supported for MachO`），内核编译器仍用 `CLANG_BIN=~/env-llvm15/bin`；
-② `mtools` 在 `LC_CTYPE=UTF-8` 的 SSH 环境里会按大小写敏感查找、报 `File ... not found`，
-`inject-menu-ui.py` 已强制 `LC_ALL=C`。
-
----
-
-## 四、Userdata 格式转换
-
-### 4.1 SHNGROOT 格式
-
-```
-userdata-root.img 布局:
-0x000000  SHNGROOT manifest（4096 字节）
-          magic "SHNGROOT", version, count, image_bytes
-          每个卷 128 字节条目（UUID、偏移、大小、SHA-256）
-0x001000  零填充到 1 MiB 对齐
-0x100000  OS 卷（原始磁盘，字节精确）
-...       SystemOS 卷
-```
-
-### 4.2 转换流程
-
-```
-IPSW DMG 文件（OS + SystemOS）
-    ↓ hdiutil attach -nomount -readonly
-    ↓ 逐块读取（4096 字节）
-    ↓ 前置 SHNGROOT manifest
-    ↓ fastboot flash userdata
-设备 userdata 分区
-```
-
-### 4.3 双系统 GPT 切分
-
-```
-原厂 userdata（Android F2FS）
-    ↓ partition.py plan（TWRP ADB）
-    ↓ write_gpt.sh（TWRP 写入新 GPT）
-    ↓ TWRP format userdata
-双系统（Android + unixnu 48 GiB）
-```
-
-| 工具 | 用途 |
-|---|---|
-| `scripts/dual_sys/partition.py plan` | 计算切分方案 |
-| `scripts/dual_sys/write_gpt.sh` | TWRP 写入新 GPT |
-| `scripts/dual_sys/restore_gpt.py` | 恢复原厂 GPT |
-
----
-
-## 五、一键编译
-
-### 5.1 使用 build-all.sh
-
-```bash
-# 全量编译（kernel + package + firmware + payload + bootimg）
-./scripts/build-all.sh
-
-# 只编译内核
-./scripts/build-all.sh kernel
-
-# 编译 userdata（体积大）
-./scripts/build-all.sh userdata
-
-# 全量 + userdata
-./scripts/build-all.sh full
-
-# 只校验哈希
-./scripts/build-all.sh verify
-```
-
-### 5.2 产物清单
-
-| 产物 | 位置 | 大小 |
-|---|---|---|
-| `kernel.macho` | `<OUT>/kernel/` | 127 MB |
-| `payload.img` | `<OUT>/payload/` | 160 MB |
-| `boot.img` | `<OUT>/boot/` | 162 MB |
-| `SILICIUM_UEFI.fd` | `uefi-dagu/Build/` | 3 MB |
-| `userdata-root.img` | `<OUT>/userdata/` | 9.4 GB |
-
-### 5.3 SHA-256 校验
-
-```bash
-shasum -a 256 <OUT>/kernel/kernel.macho <OUT>/payload/payload.img <OUT>/boot/boot.img
-```
-
----
-
-## 六、常见问题
-
-| 问题 | 原因/解决 |
-|---|---|
-| 内核构建失败、找不到 probe cave | `UNIXNU_PROBE_CAVE_BASE` 未设置 |
-| 改了 defconfig 不生效 | 重跑 `unixnu defconfig dagu_defconfig -D ../UniXNU-dagu` |
-| 补丁 "patch appears twice" | 用 `os_overrides` 去重（已在 board.toml） |
-| 构建树缓存陈旧 | `rm -rf <OUT>/tree/scripts/` 重建 |
-| payload 缺少平台种子 | 必须 `--unique-chip-id ac6ddcb54ddd360b` |
-| bootimg 找不到 FD | 先构建固件且 `--target` 一致 |
-| 产物疑似陈旧 | 核对 sha256 与 `boot.json`/`payload.json` |
-
----
-
-## 七、GitHub Release 发布
-
-### 7.1 发布流程
-
-```bash
-# 1. 构建并校验
-./scripts/build-all.sh
-./scripts/build-all.sh verify
-
-# 2. 打 tag
-cd UniXNU-dagu
-git tag fw-$(date +%Y%m%d)
-git push origin fw-$(date +%Y%m%d)
-
-# 3. 创建 Release（私有仓库，仅协作者可见）
-gh release create fw-$(date +%Y%m%d) \
-  --repo lihaisong1/UniXNU-dagu \
-  --title "dagu firmware $(date +%Y-%m-%d)" \
-  ../UniXNU-dagu/out/dagu/ipados-17.7.11-21H461/dagu/boot/boot.img
-```
-
-### 7.2 产物清单
-
-| 文件 | 说明 |
-|---|---|
-| `boot.img` | 刷机镜像 |
-| `build-manifest.txt` | SHA-256 清单 + 版本信息 |
-
----
-
-## 八、编译命令速查
-
-```bash
-# 环境（每个新 shell）
-export PATH="$HOME/llvm-env/bin:$HOME/.local/bin:$HOME/bin:$HOME/Library/Python/3.12/bin:$PATH"
+cd /Users/lihaisong/Desktop/work/unixnu/unixnu-dagu/UniXNU
+export PATH="$HOME/llvm-env/bin:$HOME/.local/bin:$HOME/bin:$PATH"
+export CLANG_BIN=$HOME/env-llvm15/bin
 export UNIXNU_PROBE_CAVE_BASE=0xFFFFFFF0073F92D8
-
-# 全量编译
-cd /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU-dagu
-./scripts/build-all.sh
-
-# 刷机
-fastboot boot <OUT>/boot/boot.img
+export XNU_VERIFIED_ROOT_ARCHIVE=$PWD/../UniXNU-dagu/out/dagu/ipados-17.7.11-21H461/dagu/tree/build/verified-root-os-xnu-bundle/libVerifiedRootProbe.a
 ```
+
+### 1.3 输入物料
+
+| 物料 | 位置 | 说明 |
+|---|---|---|
+| OS DMG（OS 卷）| `UniXNU/.cache/firmware/target-volumes/044-76040-038.dmg` | sha256 必须匹配 `build-owner-os-policy.py:28` 里的常量 |
+| SystemOS DMG | `UniXNU-dagu/.cache/firmware/target-volumes/044-76034-038.dmg`（符号链接到 `out/ipsw/21H461/`）| 由 `unixnu ipsw fetch` 准备 |
+| Data 种子 | `UniXNU/.cache/firmware/data-21H461.dbr` | 传给 `build payload --data-ramdisk` |
+| IPSW | **本机在** `/Users/lihaisong/Desktop/data/ipsw/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw`（旧环境的 `inputs/` 不存在）| 需从其中解出 `044-76040-038.dmg` |
+
+---
+
+## 2. 一次性 bootstrap（**最容易漏，漏了必然卡死**）
+
+> 这一步在官方文档里**没有**章节，是 archive-18 失败的根因。
+
+```bash
+R=/Users/lihaisong/Desktop/work/unixnu/unixnu-dagu
+TV=$R/UniXNU-dagu/.cache/firmware/target-volumes
+mkdir -p $TV
+
+# ① 若 OS DMG 尚未放进设备仓库 cache
+cp -n $R/UniXNU/.cache/firmware/target-volumes/044-76040-038.dmg $TV/
+
+# ② 只读挂载到两个固定挂载点（脚本用 diskutil 校验，必须 -readonly + 固定 mountpoint）
+hdiutil attach -readonly -noverify $TV/044-76040-038.dmg -mountpoint $TV/os-mount
+hdiutil attach -readonly -noverify $TV/044-76034-038.dmg -mountpoint $TV/systemos-mount
+
+# ③ 建 tree
+python3 ./unixnu tree -D ../UniXNU-dagu --out ../UniXNU-dagu/out
+T=../UniXNU-dagu/out/dagu/ipados-17.7.11-21H461/dagu/tree
+
+# ④ owner 密钥 + verified-root.dylib（一次性；幂等，已有私钥不会重生成）
+python3 $T/kits/VerifiedRoot/tests/check.py \
+        --output $T/build/verified-root-host \
+        --openssl-prefix /opt/local/libexec/openssl3
+
+# ⑤ 两份 root policy
+python3 $T/scripts/build-owner-os-policy.py        # -> $T/build/verified-root-os/verification.json
+python3 $T/scripts/build-owner-systemos-policy.py  # -> $T/build/verified-root-systemos/verification.json
+```
+
+产物：
+
+```
+$T/build/verified-root-host/keys/{owner.pem,owner-public.pem}
+$T/build/verified-root-host/verified-root.dylib
+$T/build/verified-root-os/verification.json
+$T/build/verified-root-systemos/verification.json
+```
+
+**备份提示**：把 `$T/build/verified-root-host/keys/` 单独备份一次，可避免"密钥丢失导致旧镜像全部不兼容"。
+
+---
+
+## 3. 依赖与配置
+
+```bash
+cd /Users/lihaisong/Desktop/work/unixnu/unixnu-dagu/UniXNU
+OUT=../UniXNU-dagu/out
+
+python3 ./unixnu fetch     -D ../UniXNU-dagu --out $OUT
+python3 ./unixnu ipsw fetch -D ../UniXNU-dagu --out $OUT   # 需要时（准备 044-76034 等）
+python3 ./unixnu defconfig dagu_defconfig -D ../UniXNU-dagu --out $OUT
+```
+
+> `defconfig` 必须带 `--out`，否则下次构建报 `no configuration: run "unixnu defconfig" first`。
+> 改了 `configs/dagu_defconfig` 或 `board.toml` 的 `config_fragments` 后必须重跑 `defconfig`。
+
+---
+
+## 4. 构建链
+
+```bash
+cd /Users/lihaisong/Desktop/work/unixnu/unixnu-dagu/UniXNU
+OUT=../UniXNU-dagu/out
+CHIP=ac6ddcb54ddd360b
+
+# ① kernel（必须已 export XNU_VERIFIED_ROOT_ARCHIVE，见 §1.2）
+python3 ./unixnu build kernel -D ../UniXNU-dagu --out $OUT
+#   -> $OUT/dagu/<os>/<cfg>/kernel/kernel.macho        (约 127 MB)
+
+# ② UEFI 包
+python3 ./unixnu build package -D ../UniXNU-dagu --out $OUT
+
+# ③ 固件（要 CLANG_BIN）
+python3 ./unixnu build firmware -D ../UniXNU-dagu --out $OUT --uefi ../uefi-dagu --target RELEASE
+
+# ④ payload（用 Data 种子）
+python3 ./unixnu build payload -D ../UniXNU-dagu --out $OUT \
+        --unique-chip-id $CHIP \
+        --data-ramdisk ../UniXNU/.cache/firmware/data-21H461.dbr
+#   -> $OUT/.../payload/payload.img                   (160 MiB)
+
+# ⑤ boot 镜像
+python3 ./unixnu bootimg -D ../UniXNU-dagu --out $OUT \
+        --uefi ../uefi-dagu \
+        --dtb ../uefi-dagu/Resources/DTBs/dagu.dtb \
+        --target RELEASE
+#   -> $OUT/.../boot/boot.img                         (约 162 MB)
+```
+
+### 4.1 kernel 链里的两个隐藏依赖
+
+| archive / 脚本 | 依赖 | 失败表现 |
+|---|---|---|
+| `archive-18-build-verified-root-probe` | `tree/build/verified-root-os/verification.json`（§2 ⑤）| `FileNotFoundError: .../verified-root-os/verification.json` |
+| `build-xnu-4k-baseline.sh:770-772` | `$XNU_VERIFIED_ROOT_ARCHIVE` 指向 `.../verified-root-os-xnu-bundle/libVerifiedRootProbe.a` | `test -f "$VERIFIED_ROOT_ARCHIVE" failed` |
+
+---
+
+## 5. 分区镜像（userdata / unixnu 分区）
+
+```bash
+cd /Users/lihaisong/Desktop/work/unixnu/unixnu-dagu/UniXNU-dagu
+bash scripts/build-userdata.sh
+```
+
+产物（`out/dagu/<os>/<cfg>/userdata/`）：
+
+| 文件 | 大小 | 用途 |
+|---|---|---|
+| `userdata-root.img` | ~8.7 GB | 原始镜像 |
+| `userdata-root.sparse.img` | ~8.2 GB | **刷机用**（sparse）|
+| `userdata-root.json` | 829 B | 元数据 |
+
+脚本内部会打印输入来源与哈希，例如：
+
+```
+== userdata: image 9382658048 bytes (8.74 GiB) in a partition of 51539607552 bytes
+== userdata: OS from 044-76040-038.dmg
+== userdata: SystemOS from 044-76034-038.dmg
+== next: fastboot flash unixnu userdata-root.sparse.img
+```
+
+---
+
+## 6. 刷写（双系统）
+
+本机为**双系统**（Android + UniXNU），UniXNU 的分区名是 **`unixnu`**。
+
+```powershell
+# boot：只 boot 不 flash（临时试机）
+& $fb boot dagu-measured\images\boot-rebuilt-20261120.img
+
+# 分区镜像：刷到 unixnu 分区
+fastboot flash unixnu userdata-root.sparse.img
+
+# 固件（需要时）
+fastboot flash boot <boot.img>   # 仅在确认后使用
+```
+
+> ⚠️ `boot.img` 与 `userdata-root.sparse.img` 必须来自**同一次构建**（owner 密钥一致）。
+
+---
+
+## 7. 脚本参考
+
+| 脚本 | 作用 |
+|---|---|
+| `UniXNU-dagu/scripts/build-all.sh` | 规范入口（kernel/package/firmware/payload/bootimg 顺序执行），**但不会做 §2 的 bootstrap**，需先手工完成 |
+| `UniXNU-dagu/scripts/build-userdata.sh` | 生成 `userdata-root.img` + sparse |
+| `UniXNU-dagu/scripts/build-dagu-gmu-probe.py` | 编 GMU/GPU 探针（嵌入 `a650_gmu.bin`、`a650_sqe.fw`）|
+| `UniXNU-dagu/scripts/build-dagu-gpu-probe.py` / `-power-probe.py` / `-smmu-probe.py` | P1/P2 阶段探针 |
+| `UniXNU-dagu/scripts/build-sheng-ufs-dagu.py`、`build-platform-power-dagu.py` | UFS 驱动 / PMGR shim（板级 archive）|
+| `UniXNU-dagu/scripts/inject-menu-ui.py` | 给 payload 注入菜单 UI |
+| `kits/VerifiedRoot/tests/check.py` | 生成 owner 密钥 + `verified-root.dylib`（**一次性**）|
+
+---
+
+## 8. 排错速查
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `no configuration: run "unixnu defconfig"` | `defconfig` 未带 `--out`，或清了 `out/` | 带 `--out` 重跑 `defconfig` |
+| `FileNotFoundError: .../verified-root-os/verification.json` | 未做 §2 ⑤ | 执行 bootstrap |
+| `test -f "$VERIFIED_ROOT_ARCHIVE" failed` | 未 export `XNU_VERIFIED_ROOT_ARCHIVE` | 见 §1.2 |
+| `verified-root.dylib` 缺失 / `openssl/evp.h not found` | `--openssl-prefix` 指错 | 用 `/opt/local/libexec/openssl3` |
+| `Require the existing exact original OS input` | DMG 未放到 `.cache/firmware/target-volumes/` 或未挂载 | 见 §2 ①② |
+| `Require one existing exact read-only image attachment` | 目标 DMG 未以 `-readonly` 挂到固定 mountpoint | 见 §2 ② |
+| `CLANGPDB requires matching LLVM and LLD releases` | 未设 `CLANG_BIN` | 见 §1.2 |
+| `hdiutil: attach failed - 资源忙` | 同一 DMG 已挂在别处 | `hdiutil detach /dev/diskN` 后按固定 mountpoint 重挂 |
+| 构建后探针无输出（`dagu-*` 行缺失）| 入口 patch/时序问题，与构建产物无关 | 见 `docs/` 中探针注入说明；先确认 `strings kernel.macho | grep dagu` |
+
+---
+
+## 9. 本次构建产物（2026-11-20）
+
+| 文件 | 大小 | sha256 |
+|---|---|---|
+| `boot/boot.img` | 169,930,752 | `f492f5fed545d56a4d704e0894dc4158fc538188a3a7defcbc38ff57a47fc8a9` |
+| `payload/payload.img` | 167,772,160 | — |
+| `kernel/kernel.macho` | 127,651,840 | — |
+| `userdata/userdata-root.img` | 8,743,148,032 | `fd43ee7035ce185ce4215ac93fdc006fd784a54b3b7442e21457c226cbe03093` |
+| `userdata/userdata-root.sparse.img` | 8,811,400,488 | `80e4010399bce698db9c8c8a95d1e50dc2fd4a23e751638001f485400bf30bce` |

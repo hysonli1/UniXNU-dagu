@@ -1,7 +1,8 @@
 # 显示子系统状态
 
-> 最后更新：2026-11-20。今天从"只有固件帧缓冲"推进到"屏幕上显示干净的苹果 logo"。
-> 完整证据链：`docs/SPRINGBOARD-TRAP-STATUS.md`、`docs/DISPLAY-PORT-NOTES.md` §1–26。
+> 最后更新：2026-11-20（历史环境实测）。
+> **状态以 `_work/modules/display/status.md` 为准**；本文件保留显示子系统的细节与判据，不再单独跟踪进度。
+> 完整证据链：`docs/archive/DISPLAY-PORT-NOTES.md` §1–26（历史逆向记录）。
 
 ---
 
@@ -113,9 +114,9 @@
 
 | 文档 | 内容 |
 |---|---|
-| `docs/SPRINGBOARD-TRAP-STATUS.md` | SpringBoard 崩溃的完整调查（20+ 轮真机），§9 是结案 |
-| `docs/DISPLAY-PORT-NOTES.md` | 显示移植全过程，§1–26 含每轮反汇编证据 |
-| `plans/PROJECT-STATUS.md` | 项目总状态 |
+| ~~`docs/SPRINGBOARD-TRAP-STATUS.md`~~ | **已丢失**（20+ 轮真机调查的结案文档在本仓不存在；结论散在 `DISPLAY-PORT-NOTES.md` §17 与 `_work/modules/display/notes.md`） |
+| `docs/archive/DISPLAY-PORT-NOTES.md` | 显示移植全过程，§1–26 含每轮反汇编证据 |
+| `_work/index.md` | 项目总状态（替代旧 `plans/PROJECT-STATUS.md`，该文件已不存在） |
 | `UniXNU/docs/porting/display.md` | 官方适配流程（4 步） |
 | `UniXNU/docs/guide/skip-setup.md` | 跳过 Setup、`--no-auto-dim`、`lite=1/2` |
 | `UniXNU/docs/drivers/gop-framebuffer.md` | 组件说明 |

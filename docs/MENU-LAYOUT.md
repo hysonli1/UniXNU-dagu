@@ -1,5 +1,7 @@
 # UniXNU menu layout on the dagu panel
 
+> **文档定位**：UniXNU 菜单布局（1600×2560 portrait, scale 5）。**当前状态见 `_work/modules/uefi/status.md`**；日期/环境以文中标注为准（旧文档可能来自旧机器环境）。
+
 Measured on the tablet: 1600 x 2560 portrait, scale 5. This note records how the
 boot menu decides how many entries to show, what the real numbers are, and what to
 change when the list grows.

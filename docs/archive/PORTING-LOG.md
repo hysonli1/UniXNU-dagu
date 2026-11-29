@@ -131,7 +131,7 @@ Scope of the change: one DebugLib override, one driver, one reserved memory regi
 ## Milestone summary
 
 The menu milestone and the full file/pitfall inventory now live in
-docs/MILESTONE-2026-11-14-MENU.md. Keep that file updated at each milestone; this
+docs/archive/MILESTONE-2026-11-14-MENU.md. Keep that file updated at each milestone; this
 log stays the chronological record.
 
 
@@ -413,7 +413,7 @@ It waits for explicit approval.
 
 ## Documentation layout (2026-11-15)
 
-There is now a single docs/STATUS.md that always describes the current state.
+There is now a single _work/index.md that always describes the current state.
 Dated STATUS-* files were retired: the 2026-11-14 one is superseded because its
 conclusions came from probe bars and reset timings before the kernel could print.
 History stays in this PORTING-LOG, newest last.

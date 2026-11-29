@@ -311,7 +311,7 @@ cd /Users/mymac/Desktop/work/unixnu-dagu-3/UniXNU
 ```
 
 完整构建链（bootstrap、挂 DMG、owner 密钥、`XNU_VERIFIED_ROOT_ARCHIVE`、payload、
-`inject-menu-ui.py --scale 4`）见 **[BUILD-GUIDE-FULL.md](BUILD-GUIDE-FULL.md)**，不要凭记忆敲。
+`inject-menu-ui.py --scale 4`）见 **[BUILD-GUIDE-FULL.md](../BUILD-GUIDE.md)**，不要凭记忆敲。
 
 ```bash
 # 只改探针或内核（payload 不变）：

@@ -1,5 +1,7 @@
 # dagu 硬件清单（stock FDT 实测）
 
+> **文档定位**：dagu 硬件清单（从原厂 DTS/驱动/固件取的事实）。**当前状态见 `_work/modules/kernel/status.md`**；日期/环境以文中标注为准（旧文档可能来自旧机器环境）。
+
 > 来源：`inputs/stock.fdt`（4559 个节点，`compatible = qcom,kona-mtp / qcom,kona`，`qcom,msm-id = 0x164/0x20001`）。
 > 生成：`python3 scripts/fdt_inventory.py > docs/HW-INVENTORY.md`（本文件 = 精选参数在上，原始节点清单在下）。
 > 本文只写**FDT 能回答**的东西；FDT 给不出的（运行时寄存器状态、vendor 固件、实际频率档）列在 §7。

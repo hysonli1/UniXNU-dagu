@@ -1,5 +1,7 @@
 # Measured facts: dagu (22081281AC)
 
+> **文档定位**：设备实测值（身份、内存、UFS 分区几何、显示/输入）。**当前状态见 `_work/modules/dualsys/status.md`**；日期/环境以文中标注为准（旧文档可能来自旧机器环境）。
+
 All values were read from the target tablet over adb (root) on 2026-11-14. Nothing was copied from other boards.
 
 ## Identity

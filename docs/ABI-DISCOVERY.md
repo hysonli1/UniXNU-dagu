@@ -1,5 +1,7 @@
 # IOBlockStorageDevice 190 槽 ABI 定位方法
 
+> **文档定位**：190 槽 ABI 的静态定位方法（radare2 + kernelcache）。**当前状态见 `_work/modules/kernel/status.md`**；日期/环境以文中标注为准（旧文档可能来自旧机器环境）。
+
 **日期**: 2026-11-16
 **目标**: 从 iOS 17.7.11 真实 kernelcache 中提取 `IOBlockStorageDevice` 的完整 vtable 布局
 **方法**: 纯静态分析（radare2 + kernelcache，无需虚拟机/运行时观测）
