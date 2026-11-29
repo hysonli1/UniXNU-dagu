@@ -1,28 +1,19 @@
---- a/NativeLegacyDisplay.cpp
-+++ b/NativeLegacyDisplay.cpp
-@@ -977,11 +977,22 @@
-         if(!data || data->getLength()!=sizeof(*pitch))return kIOReturnBadArgument;
-         memcpy(pitch,data->getBytesNoCopy(),sizeof(*pitch));return kIOReturnSuccess;
-     }
--    // Selector 74 enumerates optional frame-info trace keys, not display
--    // modes. This backend implements no trace-key subscription contract.
-+    // Selector 74: the optional frame-info trace-key query. The reference board never
-+    // replaces this slot, so it keeps the original family's answer; this backend replaced it
-+    // with "unsupported". That is load-bearing here too: the e5 port proved the
-+    // advertisement (count 1, empty 64-byte key, transport 0, kIOReturnSuccess) is what the
-+    // desktop composite needs, and that count 0
-+    // with kIOReturnUnsupported stalls the UI session after a handful of frames
-+    // (docs/.vitepress/device-records/e5.toml, findings R388-R390). Only the count and the
-+    // IOReturn change here: the transport word and the zeroed key are already what that
-+    // record states. The log line exists because this method had no counter, so no earlier
-+    // boot could tell whether the compositor queries it at all.
-     IOReturn supportedFrameInfo(uint32_t,uint32_t *count,char *key,uint32_t *mask) override {
-         if(!count || !key || !mask)return kIOReturnBadArgument;
--        *count=0;*mask=0;bzero(key,64);return kIOReturnUnsupported;
+--- a/NativeLegacyDisplay.cpp	2026-11-30 05:11:12
++++ b/NativeLegacyDisplay.cpp	2026-11-30 05:11:12
+@@ -2026,7 +2026,15 @@
+         return kIOReturnSuccess;
+ #else
+         (void)index;
+-        return kIOReturnUnsupported;
++        // dagu: the e5 record (findings R388-R390) shows the desktop composite needs the
++        // advertisement itself, not the macOS key list: count 1, zeroed 64-byte key,
++        // transport 0, kIOReturnSuccess. count 0 with kIOReturnUnsupported stalls the UI
++        // session after a handful of frames.
 +        static unsigned calls;
 +        if(calls<8)IOLog("DAGU-FRAMEINFO: call=%u count=1 mask=0 Success\n",calls+1);
 +        calls++;
-+        *count=1;*mask=0;bzero(key,64);return kIOReturnSuccess;
++        *count=1;*mask=0;bzero(key,64);
++        return kIOReturnSuccess;
+ #endif
      }
      IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {
-         native_legacy_client_enter(task,type);

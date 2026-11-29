@@ -80,6 +80,26 @@ SERVICE_DTOR = 0xfffffff00577b55c
 # the vtable cannot resolve slots 211 and 306 and the build refuses to link.
 BOARD_PATCHES = ['dagu-display-frameinfo.patch', 'dagu-display-softguard.patch']
 
+# The upstream display driver calls the Adreno probe/display-watch hooks through
+# __attribute__((weak_import)). This board does not select an Adreno component (the GPU
+# work is frozen), so the static kernel link still needs definitions for those symbols.
+# Weak definitions keep the real driver authoritative if it is ever linked again.
+ADRENO_STUBS_SOURCE = r"""
+#include <stdint.h>
+struct NativeAdrenoSurfaceFenceInfo;
+extern "C" {
+__attribute__((weak)) bool native_adreno_fences(uint32_t*, uint32_t*) { return false; }
+__attribute__((weak)) bool native_adreno_fences_detail(uint32_t*, uint32_t*, uint32_t*) { return false; }
+__attribute__((weak)) bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t,
+                                                        NativeAdrenoSurfaceFenceInfo*) { return false; }
+__attribute__((weak)) void native_adreno_register_display_wake(void (*)(void*), void*) {}
+__attribute__((weak)) void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
+__attribute__((weak)) void native_adreno_disarm_display_watch(void) {}
+__attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned, const uint64_t*, unsigned) { return 0; }
+__attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
+}
+"""
+
 FIXED_BINDINGS = {
     '__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass': LEGACY_CTOR,
     '__ZN25IOMobileFramebufferLegacyD2Ev': LEGACY_DTOR,
@@ -261,6 +281,11 @@ def roster_header(abstract):
         '  const OriginalLegacySwapRequest *request=nullptr;',
         '  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+5480,sizeof(request));'
         'return request;',
+        ' }',
+        ' const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {',
+        '  const OriginalLegacySwapRequest *next=nullptr;',
+        '  if(request)memcpy(&next,reinterpret_cast<const unsigned char *>(request)+2960,sizeof(next));',
+        '  return next;',
         ' }',
         ' // The pending head moves to the current slot only when it really is the head',
         ' // (head at +5480, tail pointer at +5488, next at +2960, previous link at +2968).',
@@ -509,6 +534,11 @@ def main():
     glue_object = out / (glue.stem + '.o')
     compile_recipe(tree, glue, glue_object, extra)
 
+    stub_source = out / 'gop-adreno-stubs.cpp'
+    stub_source.write_text(ADRENO_STUBS_SOURCE)
+    stub_object = out / 'gop-adreno-stubs.o'
+    compile_recipe(tree, stub_source, stub_object, extra)
+
     bindings = build_bindings(image, abstract, slots, MachO(objects[0]))
     assembly = out / 'original-bindings.S'
     assembly.write_text(bindings_assembly(bindings))
@@ -525,12 +555,12 @@ def main():
 
     archive = out / 'libNativeLegacyDisplay.late.a'
     archive.unlink(missing_ok=True)
-    run(['xcrun', 'ar', 'rcs', archive, out / 'original-bindings.o', *late, glue_object])
+    run(['xcrun', 'ar', 'rcs', archive, out / 'original-bindings.o', *late, glue_object, stub_object])
     if not args.keep_objects:
-        for path in late + [out / 'original-bindings.o', *objects, glue_object]:
+        for path in late + [out / 'original-bindings.o', *objects, glue_object, stub_object]:
             path.unlink(missing_ok=True)
 
-    tracked = sources + [glue, component / 'NativeLegacyRequest.h', component / 'NativeGOPWire.h',
+    tracked = sources + [glue, stub_source, component / 'NativeLegacyRequest.h', component / 'NativeGOPWire.h',
                          component / 'NativeHalfCodes.h', component / 'NativeGpuTrace.h', header]
     report = {
         'archive_sha256': sha256(archive),

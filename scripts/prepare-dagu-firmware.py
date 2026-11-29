@@ -42,6 +42,20 @@ def main():
     if missing:
         print('missing drivers: ' + ', '.join(missing), file=sys.stderr)
         return 1
+    # dagu.dsc names dagu/AcpiTables.inf; the precompiled Kona tables live in the
+    # Silicium-ACPI submodule under the pipa board, so prepare the dagu directory the
+    # same way Binaries/dagu is prepared (copy once, keep any edited copy).
+    acpi_source = root / 'Silicium-ACPI/Platforms/Xiaomi/pipa'
+    acpi_target = root / 'Platforms/Xiaomi/dagu'
+    if acpi_target.is_dir():
+        print('Platforms/Xiaomi/dagu ACPI present, keeping it')
+    elif acpi_source.is_dir():
+        print('copying Silicium-ACPI/Platforms/Xiaomi/pipa to Platforms/Xiaomi/dagu (Kona ACPI tables)')
+        shutil.copytree(acpi_source, acpi_target)
+    if not (acpi_target / 'AcpiTables.inf').is_file():
+        print(f'{acpi_target}/AcpiTables.inf missing: initialize Silicium-ACPI first', file=sys.stderr)
+        return 1
+
     dtb = root / 'Resources/DTBs/dagu.dtb'
     if not dtb.is_file() or dtb.read_bytes()[:4] != b'\xd0\x0d\xfe\xed':
         print(f'{dtb} is missing or not a device tree', file=sys.stderr)
