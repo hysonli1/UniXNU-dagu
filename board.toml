@@ -152,7 +152,7 @@ packages   = [
 
 # [bootimg]
 # dtb  可选：boot.img 里那颗设备树的树内相对路径（UniXNU/docs/zh/porting/packaging.md:97）。本板未设置：
-#      build-boot.sh 用 --dtb 传 ../uefi-dagu/Resources/DTBs/dagu.dtb（scripts/build-boot.sh:67），
+#      build-boot 用 --dtb 传 ../uefi-dagu/Resources/DTBs/dagu.dtb（_work/tools/build/build-boot.sh），
 #      只有没给 --dtb/UNIXNU_DTB 时才回退到这里的值（scripts/unixnu/cli.py:201-204）。
 # [[bootimg.dtb_node]]  可选：追加 DT 前改节点/属性（UniXNU/docs/zh/reference/configuration.md:155-165）；本板未用。
 
