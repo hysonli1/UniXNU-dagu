@@ -68,7 +68,7 @@
 
 - 每次操作前记录：当前槽位（`fastboot getvar current-slot`）、待刷镜像 sha256、电量、连接方式（USB/ADB）。
 - 操作后立刻取证：分区表、`adb`/msgbuf 日志、启动到哪一步。**没有日志 = 没发生。**
-- 优先用已有工具（`scripts/bootlog-tools/`、`scripts/dual_sys/`、`scripts/verify-boot-artifacts.py`），不要现场手搓一次性命令。
+- 优先用已有工具（`_work/tools/forensics/bootlog-tools/`、`_work/tools/dual_sys/`、`_work/tools/build/verify-boot-artifacts.py`），不要现场手搓一次性命令。
 - 设备上的写操作一律先备份到本机磁盘（记录路径），再动手。
 
 ## 8. 并行与子 agent

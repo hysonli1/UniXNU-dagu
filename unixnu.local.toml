@@ -9,7 +9,7 @@ owner_trust_cache = ".cache/firmware/ipsw-21H461-trust.bundle"
 # [build]
 # 用法（在 UniXNU/ 目录下）：
 #   python3 ./unixnu <子命令> -D ../UniXNU-dagu --config ../UniXNU-dagu/unixnu.local.toml
-# 设备仓的 scripts/build-all.sh、scripts/build-boot.sh 已自动带 --config；本文件放在设备仓根目录，
+# 设备仓的 _work/tools/build/build-all.sh、build-boot.sh 已自动带 --config；本文件放在设备仓根目录，
 # 官方 UniXNU/ 一个文件都不碰。
 # 语义（scripts/unixnu/config.py:41-79）：显式参数 > 环境变量 > 本文件 > 板级默认值，本文件只补
 # “没给的”；路径值按本文件所在目录解析（:73-76），所以下面全部相对 UniXNU-dagu/ 写；
@@ -31,6 +31,6 @@ owner_trust_cache = ".cache/firmware/ipsw-21H461-trust.bundle"
 #             gpu_addon/fd/ramdisk/output（:32-34）；写错键名直接报 unknown build option（:56）。
 # kernel_args 不写在这里：GPU 探针 2026-11-20 起全部关闭（真机在 TSB 读处锁死总线，见 board.toml），
 # 需要重开时再加 ["dagu-gpu-power=6", "dagu-gmu=2", "dagu-gmu-hfi=1"]。
-# unique_chip_id 故意不写：平台种子不存进任何仓库，由调用方给（scripts/*.sh 的 CHIP_ID /
+# unique_chip_id 故意不写：平台种子不存进任何仓库，由调用方给（_work/tools/build/*.sh 的 CHIP_ID /
 # UNIQUE_CHIP_ID，或环境变量 UNIXNU_UNIQUE_CHIP_ID）；少了会当场报错
 # 'the platform seed is not stored in any repository'（scripts/unixnu/payload.py:185）。
