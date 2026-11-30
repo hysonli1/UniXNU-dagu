@@ -16,12 +16,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"          # UniXNU-dagu
 UNIXNU="${UNIXNU:-$ROOT/../UniXNU}"
 OUT="${OUT:-$ROOT/out}"
 UEFI="${UNIXNU_UEFI:-$ROOT/../uefi-dagu}"
-BUNDLE="${TRUST_BUNDLE:-$UNIXNU/build/ipsw-21H461-trust.bundle}"
+BUNDLE="${TRUST_BUNDLE:-$ROOT/.cache/firmware/ipsw-21H461-trust.bundle}"
 DEVICE_DIR="${DEVICE_DIR:-$OUT/dagu/ipados-17.7.11-21H461/dagu}"
 UNIQUE_CHIP_ID="${UNIQUE_CHIP_ID:-ac6ddcb54ddd360b}"
 UI_SCALE="${UI_SCALE:-4}"
 DTB="$UEFI/Resources/DTBs/dagu.dtb"
-DATA_SEED="${DATA_SEED:-$UNIXNU/.cache/firmware/data-21H461.dbr}"
+DATA_SEED="${DATA_SEED:-$ROOT/.cache/firmware/data-21H461.dbr}"
 
 skip_payload=0
 skip_bootimg=0

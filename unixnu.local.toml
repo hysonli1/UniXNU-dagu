@@ -3,8 +3,8 @@ target = "RELEASE"
 out    = "out"
 uefi   = "../uefi-dagu"
 dtb    = "../uefi-dagu/Resources/DTBs/dagu.dtb"
-data_ramdisk      = "../UniXNU/.cache/firmware/data-21H461.dbr"
-owner_trust_cache = "../UniXNU/build/ipsw-21H461-trust.bundle"
+data_ramdisk      = ".cache/firmware/data-21H461.dbr"
+owner_trust_cache = ".cache/firmware/ipsw-21H461-trust.bundle"
 
 # [build]
 # 用法（在 UniXNU/ 目录下）：

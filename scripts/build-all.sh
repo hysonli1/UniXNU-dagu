@@ -28,6 +28,9 @@ CHIP_ID="${CHIP_ID:-ac6ddcb54ddd360b}"
 TARGET="${TARGET:-RELEASE}"
 DTB="$UEFI_ROOT/Resources/DTBs/dagu.dtb"
 OUT="$UNIXNU_OUT/dagu/ipados-17.7.11-21H461/dagu"
+# Inputs the kernel link and the XNU source prep otherwise expect from the shell.
+export XNU_VERIFIED_ROOT_ARCHIVE="${XNU_VERIFIED_ROOT_ARCHIVE:-$OUT/tree/build/verified-root-os-xnu-bundle/libVerifiedRootProbe.a}"
+export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/cert.pem}"
 
 # === 依赖检查 ===
 check_deps() {
@@ -89,9 +92,16 @@ build_firmware() {
 
 build_userdata() {
     echo "== ④ userdata =="
-    cd "$UX_ROOT"
-    python3 ./unixnu build userdata -D ../UniXNU-dagu --config "$DEV_ROOT/unixnu.local.toml"
-    echo "== userdata: $OUT/userdata/userdata-root.img =="
+    # The sparse image is what fastboot can stream; build-userdata.sh is the only step
+    # that packs it, so delegate whenever an IPSW is available.
+    if [ -n "${IPSW:-}" ]; then
+        IPSW="$IPSW" DEVICE_DIR="$OUT" OUT="$UNIXNU_OUT" bash "$SCRIPT_DIR/build-userdata.sh"
+    else
+        echo "== WARNING: IPSW is unset, so no sparse image will be packed =="
+        cd "$UX_ROOT"
+        python3 ./unixnu build userdata -D ../UniXNU-dagu --config "$DEV_ROOT/unixnu.local.toml"
+    fi
+    echo "== userdata: $OUT/userdata/userdata-root.img (+ .sparse.img when IPSW is set) =="
 }
 
 # payload 与 bootimg 不能分开做。`unixnu build payload` 只写 version/[boot]/[kits]，
