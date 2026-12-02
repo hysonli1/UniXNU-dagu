@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "A650Board.h"
+#include "A650Irq.h"
+#include "A650PlatformData.h"
+#include "A650Power.h"
+#include "A650Smmu.h"
+#include "A650Memory.h"
+#include "A650GmuAdapter.h"
+#include "../../cp/A650Cp.h"
+#include "A650Memory.h"
+#if defined(DAGU_GPU_KERNEL)
+#include "A650KernelIo.h"
+#endif
+
+namespace dagu_gpu {
+
+/* 板级单例：MakeIrq(io) 建一次，MakeIrq() 取用。 */
+static GpuIrq *gIrq = nullptr;
+
+Result A650Board::Load(GpuPlatformData *data) { return LoadA650PlatformData(data); }
+
+GpuIo *A650Board::MakeIo()
+{
+#if defined(DAGU_GPU_KERNEL)
+    return new A650KernelIo();
+#else
+    return nullptr;   /* host: M1 kernel IO only */
+#endif
+}
+
+GpuPower *A650Board::MakePower(GpuIo &io)
+{
+    return new A650Power(io);
+}
+
+GpuSmmu *A650Board::MakeSmmu(GpuIo &io, const GpuPlatformData &data)
+{
+    return new A650Smmu(io, data);
+} /* M3 */
+GpuMemory *A650Board::MakeMemory(GpuIo &, const GpuPlatformData &) { return new A650Memory(); } /* M3 */
+Gmu *A650Board::MakeGmu(GpuIo &io, const GpuPlatformData &data)
+{
+    return new A650GmuAdapter(io, data);
+}
+GpuIrq *A650Board::MakeIrq() { return gIrq; }   /* 需先经 MakeIrq(io) 建好 */
+GpuIrq *A650Board::MakeIrq(GpuIo &io)
+{
+    /* 本端口没有 GIC，"中断"以状态寄存器轮询呈现（见 irq/A650Irq.h）。 */
+    gIrq = new A650Irq(io);
+    return gIrq;
+}
+GpuCp *A650Board::MakeCp(GpuIo &io, GpuSmmu &smmu, const GpuPlatformData &data)
+{
+    return new A650Cp(io, smmu, data);
+} /* M5 */
+GpuZap *A650Board::MakeZap() { return nullptr; }                              /* M5 */
+
+} // namespace dagu_gpu

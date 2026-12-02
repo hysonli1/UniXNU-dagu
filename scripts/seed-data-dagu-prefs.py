@@ -37,8 +37,16 @@ sys.path.insert(0, str(ROOT / 'drivers/DarwinBoot/Test'))
 import packed_ramdisk  # noqa: E402  (the official tool imports it the same way)
 
 OFFICIAL = Path(__file__).resolve().parent / 'seed-data-skip-setup.py'
-EXTRA_FILE = 'backboardd'
-EXTRA_VALUES = {'CAEnableDeepFramebuffer': False}
+# 必须写进 com.apple.backboardd（CFPreferencesCurrentApplication 读的 domain），
+# 写成 'backboardd' 会落进 backboardd.plist 导致 QuartzCore 读不到，继续走
+# 'b3a8'（RGB10A8_2P_XR10）并在 metal2vulkan luma_boost_lph 触发 COREANIMATION SIGABRT（fl37 .ips 实证）。
+# 见 amethyst-bluedmc-amethyst.md:375、e5.md:433。
+EXTRA_FILE = 'com.apple.backboardd'
+EXTRA_VALUES = {
+    'CAEnableDeepFramebuffer': False,
+    'CAEnableFramebufferCompression': False,
+    'CAEnableIOSurfaceCompression': False,
+}
 
 
 def merge_pref(var, name, values):

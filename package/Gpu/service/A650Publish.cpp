@@ -1,0 +1,625 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* 服务发布面：A650AcceleratorService（普通服务与 AGXAccelerator 共用同一份 user client
+ * 创建逻辑）、PublishAccelerator、内核内提交路径自测、addon 取证。
+ * SK-02：AGXDeviceUserClient 拆到 A650UserClient.cpp，诊断助手拆到 diag/A650Diag.cpp。 */
+#include "A650Accelerator.h"
+#include "A650Abi.h"
+#include "A650BoArena.h"
+#include "GpuDevice.h"
+#include "DebugUtil/DebugUtil.h"
+
+#ifdef DAGU_GPU_KERNEL
+
+#ifdef DAGU_GPU_KERNEL
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOCatalogue.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>   /* gIOCatalogue->addDrivers：运行时登记 personality */
+#include <libkern/OSKextLib.h>                  /* OSKextLoadKextWithIdentifier */
+#include <libkern/c++/OSMetaClass.h>            /* getMetaClassWithName / getClassSize */   /* attach() 需要完整的 IOPlatformExpert 类型 */
+#include <kern/task.h>                          /* task_pid()                    —— kern/task.h:1261 */
+#include <mach/mach_time.h>                     /* mach_absolute_time()          —— mach_time.h:55 */
+#include <kern/clock.h>                         /* absolutetime_to_nanoseconds() —— clock.h:242 */
+#endif
+#include "A650ServiceState.h"
+#include "A650Diag.h"
+#include "AGXDeviceUserClient.h"
+#endif
+
+namespace dagu_gpu {
+
+#ifdef DAGU_GPU_KERNEL
+/* kern_exec.c 里的 GPU addon 全局计数器（非 static）。用来判断 addon 的写入与两处挂载
+ * 到底成不成——这是"daemon 为什么没起来"唯一现成的内核侧证据。 */
+extern "C" {
+extern volatile int native_gpu_addon_stage;
+extern volatile int native_gpu_addon_status;
+extern volatile int native_gpu_addon2_stage;
+extern volatile int native_gpu_addon2_status;
+extern volatile int native_gpu_addon_files;
+extern volatile int native_gpu_addon_written;
+extern volatile int native_gpu_addon_failed;
+extern volatile int native_gpu_addon_error;
+}
+
+/* 加速器 TU（service/AGXAccelerator.cpp，由 scripts/build-dagu-accelerator.py 单独编译）
+ * 暴露的两个 C 入口。未参与链接时（例如只跑 host 测试或该构建步骤没跑）弱引用为空，
+ * 发布方会退回普通 IOService，绝不会因为缺这一步而起不来。 */
+extern "C" IOService *dagu_accelerator_create(void) __attribute__((weak_import));
+extern "C" void dagu_accelerator_set_new_user_client(void *fn) __attribute__((weak_import));
+
+PublishedInfo gInfo{};
+A650BoArena gArena{};
+GpuDevice *gDevice = nullptr;
+UINT32 gFenceSeq = 0;
+
+/* 当前驱动只有一份地址空间：BO arena、SMMU 页表、VA 窗口全是单例，所有客户端都从同一个
+ * va_start 分配。第二个插件客户端并发进来会**静默覆写前者的页表项**（页表写入没有占用检查），
+ * 表现是前者随机 data abort，极难定位。参考实现把"单客户端"当契约，第二个返回 Busy
+ * （refs/other/SM8250_UniXNU-tb371fc/package/Tb371fcGpu/GpuProbe.cpp:1106-1108）。
+ *
+ * 只拦**插件**类型（0x4147）：进度打点也走 IOServiceOpen（type 高位 0x4147xxxx），
+ * 它们是文本回传通道，不能拦。
+ * 待多客户端/每进程页表落地后放宽（ARCHITECTURE §11.2）。 */
+volatile int gPluginClientsLive = 0;
+
+class A650AcceleratorService final : public IOService {
+    OSDeclareDefaultStructors(A650AcceleratorService)
+public:
+    /* 统计"谁在探测我们"：Metal 发现流程是 IOServiceMatching("IOAcceleratorES")
+     * → 读 MetalPluginName → 加载对应 bundle。这里只计数与打日志，不改变行为。 */
+    OSObject *copyProperty(const OSSymbol *key) const override;
+    OSObject *copyProperty(const OSString *key) const override;
+    OSObject *copyProperty(const char *key) const override;
+    /* 第 1 步：先拒绝打开并把原因说清楚；第 2 步接 AGXDeviceUserClient + 16 方法。 */
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           OSDictionary *properties, IOUserClient **handler) override;
+};
+
+OSDefineMetaClassAndStructors(A650AcceleratorService, IOService)
+
+/* 探测计数：同一把钥匙被读一次就记一次，并打日志（真机上就是"系统来看了我们"的证据）。 */
+static UINT32 gPropertyReads = 0;
+static void NotePropertyRead(const char *key)
+{
+    if (!key) return;
+    /* 先不过滤：任何属性被读都记一笔（限流：前 32 次 + 之后每 64 次一条），
+     * 这样能看清"到底有没有进程来看我们、问的是哪些键"。 */
+    const UINT32 n = ++gPropertyReads;
+    if (n <= 32 || (n % 64) == 0) {
+        LOG_S_INFO(TAG_GPU, "probe", "registry property read[%u]: %s\n", n, key);
+    }
+}
+
+OSObject *A650AcceleratorService::copyProperty(const OSSymbol *key) const
+{
+    NotePropertyRead(key ? key->getCStringNoCopy() : nullptr);
+    return IORegistryEntry::copyProperty(key);
+}
+
+OSObject *A650AcceleratorService::copyProperty(const OSString *key) const
+{
+    NotePropertyRead(key ? key->getCStringNoCopy() : nullptr);
+    return IORegistryEntry::copyProperty(key);
+}
+
+OSObject *A650AcceleratorService::copyProperty(const char *key) const
+{
+    NotePropertyRead(key);
+    return IORegistryEntry::copyProperty(key);
+}
+
+#define super IOService
+/* user client 创建逻辑提成自由函数：普通服务与 AGXAccelerator（真 IOAcceleratorES 子类）
+ * 共用同一份，避免两处实现漂移。 */
+static IOReturn MakeUserClient(IOService *provider, task_t owningTask, void *securityID,
+                               UInt32 type, OSDictionary *properties, IOUserClient **handler)
+{
+    if (!handler) return kIOReturnBadArgument;
+    *handler = nullptr;
+
+    /* 关键：在**创建之前**留痕。
+     * IOUserClient.cpp:4515 的 mac_iokit_check_open 在 newUserClient 之后执行，被拒时我们
+     * 仍能看到这一条；而 :4356 的 mac_iokit_check_open_service 在 newUserClient 之前返回，
+     * 驱动侧永远看不到——那种情况只能靠 dmesg 的 "deny(1) iokit-open-service" 区分。 */
+    const int attemptPid = task_pid(owningTask);
+    OpenRecord *attemptRec = OpenRecordFor(attemptPid, true);
+    LOG_S_INFO(TAG_GPU, "life", "ATTEMPT#%u pid=%d type=0x%x provider=%s pidOpensSoFar=%u\n",
+               ++gOpenAttempts, attemptPid, type,
+               (provider && provider->getName()) ? provider->getName() : "-",
+               attemptRec ? attemptRec->opens : 0u);
+
+    /* 只接受"我们自己的插件"这一种 open type。
+     *
+     * 依据（2026-12-04 `turnip-abi` 专家报告，全部带行号）：
+     *  - Turnip 走 `IOAcceleratorES` + type **0x4147**（tu_knl_darwin.cc:261,263,272）；
+     *  - **type 1 是系统原生 IOGPU 库**（NativeAdrenoPublish.cpp:1324-1326，真机记录
+     *    alioth-bangbang0822.md:549,552,557）；
+     *  - 参考实现对不认识的 type 一律拒绝（NativeAdrenoPublish.cpp:1326-1330），
+     *    而我们原来对**任意** type 都建连接。
+     *
+     * 后果（真机实测 fl19/fl20/fl23/fl26）：系统 IOGPU 以 type=1 打开我们的服务，
+     * 按它自己的 ABI 调 selector 2（structureInputSize=0 / structureOutputSize=536），
+     * 我们按自家 BoAlloc（16 B 输入）校验 → BadArgument → 该任务 clientDied。
+     * 那个 536 B 既不是我们的、也不是官方记录里的任何布局；支持它等于实现整套
+     * IOGPUDeviceUserClient，不是当前目标。
+     *
+     * 所以：**只放行 kPluginOpenType(0x4147)**，其余一律拒绝并留痕。
+     * 拒绝前把 type/pid 打出来，便于以后用 boot arg 做 A/B。 */
+    /* 接受 **AGX 家族**，不是只接受 0x4147。
+     *
+     * 真机 fl31 记录：只放行 0x4147 时，有 **118 次**合法打开被拒，type 形如
+     *   0x41477020 / 0x41477065 / 0x4147706e / 0x41477064 / 0x41477049 / 0x41477075 …
+     * 也就是 `'AG' + 'p' + 一个字母` —— 这是**按属性名编码的探针**：系统（pid 29 等）每读一个
+     * AGX 注册表属性就用一个新的 type 打开一次连接，日志里的 "GPU::probe registry property
+     * read[N]" 走的就是它。这些不是原生 IOGPU，属于本服务的合法使用。
+     *
+     * 所以判据改为"高 16 位是否 'AG'(0x4147)"：兼容 0x4147 本身与全部 'AGp*'；
+     * 只拒绝真正的异族 type —— 其中 type 1 是**系统原生 IOGPU**（`NativeAdrenoPublish.cpp:1324-1326`），
+     * 它按自己的 ABI 调 selector 2（in=0/out=536），我们没实现、也不该实现。 */
+    const bool agxFamily = (type == abi::kPluginOpenType) || ((type >> 16) == abi::kPluginOpenType);
+    if (!agxFamily) {
+        LOG_S_ERROR(TAG_GPU, "publish",
+                    "refusing open type=0x%x pid=%d: not an 'AG' family open "
+                    "(native IOGPU uses type 1; its ABI is not implemented)\n",
+                    type, attemptPid);
+        return kIOReturnUnsupported;
+    }
+
+    AGXDeviceUserClient *client = new AGXDeviceUserClient;
+    if (!client) return kIOReturnNoMemory;
+    if (!client->initWithTask(owningTask, securityID, type, properties) ||
+        !client->attach(provider) || !client->start(provider)) {
+        client->release();
+        LOG_S_ERROR(TAG_GPU, "publish", "user client attach/start failed (type=0x%x pid=%d)\n", type,
+                    attemptPid);
+        return kIOReturnNoMemory;
+    }
+    if (type == abi::kPluginOpenType) {
+        if (__sync_fetch_and_add(&gPluginClientsLive, 1) != 0) {
+            __sync_fetch_and_sub(&gPluginClientsLive, 1);
+            client->release();
+            LOG_S_ERROR(TAG_GPU, "publish",
+                        "refusing a second plugin client (pid=%d): single address space, "
+                        "see ARCHITECTURE §11.2\n", attemptPid);
+            return kIOReturnBusy;
+        }
+        client->notePluginSlot(true);
+    }
+    LOG_S_INFO(TAG_GPU, "publish", "=== IOServiceOpen: AGXDeviceUserClient (type=0x%x) ===\n", type);
+    *handler = client;
+    return kIOReturnSuccess;
+}
+
+IOReturn A650AcceleratorService::newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                                               OSDictionary *properties, IOUserClient **handler)
+{
+    return MakeUserClient(this, owningTask, securityID, type, properties, handler);
+}
+#undef super
+
+namespace { A650AcceleratorService *gService = nullptr;
+IOService *gAgxService = nullptr;   /* 真正的 IOAcceleratorES 实例（Metal 发现目标） */ }
+#else
+/* host 构建没有 IOKit：用一个本地标志让同一份调用点也能编译/测试。 */
+namespace { BOOL gHostPublished = false; }
+#endif
+
+BOOL AcceleratorPublished()
+{
+#ifdef DAGU_GPU_KERNEL
+    return gService != nullptr;
+#else
+    return gHostPublished;
+#endif
+}
+
+Result SelfTestSubmitPath()
+{
+#ifdef DAGU_GPU_KERNEL
+    if (!gDevice || !gDevice->Cp() || !gArena.Ready()) return Result::Unsupported;
+
+    /* 两个 BO：一个当 IB，一个当结果区。
+     * IB 里必须放**合法的 PM4**——全 0 会被 CP 当 type-0 包，那是能把 GPU 挂死的
+     * 形态。这里放已验证过的 CP_MEM_WRITE（0x3d，count=3），让 CP 把 magic 写进结果区。 */
+    constexpr UINT32 kBoBytes = 0x1000;
+    constexpr UINT32 kMagic   = 0xCAFEF00Du;
+    constexpr UINT32 kCpMemWrite = 0x3du;
+
+    UINT64 ib_handle = 0, out_handle = 0;
+    UINT64 ib_va = 0, out_va = 0;
+    Result r = gArena.AllocMapped(kBoBytes, &ib_handle, &ib_va);
+    if (r != Result::Ok) { LOG_S_ERROR(TAG_GPU, "selftest", "submit: IB alloc %s\n", ResultName(r)); return r; }
+    r = gArena.AllocMapped(kBoBytes, &out_handle, &out_va);
+    if (r != Result::Ok) { (void)gArena.Free(ib_handle); return r; }
+
+    void *ib_cpu = nullptr, *out_cpu = nullptr;
+    BYTES sz = 0;
+    if (gArena.Mapping(ib_handle, &ib_cpu, &sz) != Result::Ok ||
+        gArena.Mapping(out_handle, &out_cpu, &sz) != Result::Ok || !ib_cpu || !out_cpu) {
+        (void)gArena.Free(ib_handle); (void)gArena.Free(out_handle);
+        LOG_S_ERROR(TAG_GPU, "selftest", "submit: BO CPU view unavailable\n");
+        return Result::MemoryFailed;
+    }
+
+    auto *ib = static_cast<volatile UINT32 *>(ib_cpu);
+    auto *res = static_cast<volatile UINT32 *>(out_cpu);
+    res[0] = 0;
+    res[1] = 0;
+
+    /* 第一段（诊断）：**把 CP_MEM_WRITE 直接放进 ring**，目标就是 arena 里的 BO。
+     * 它单独验证"BO 的物理内存 + SMMU 映射 + 写入可见性"这条路——不涉及 IB 间接跳转。
+     * 若这段过、后面 IB 段不过，就可以确定问题出在 CP_INDIRECT_BUFFER 而不是内存。 */
+    {
+        constexpr UINT32 kProbeMagic = 0x1BADB002u;
+        /* CP_MEM_WRITE(0x3d, 3) 的头：count=3(popcount 偶→bit15)、opcode 0x3d(popcount 奇→bit23 不置) */
+        constexpr UINT32 kMemWriteHdr = 0x70000000u | 3u | (1u << 15) | (0x3du << 16);
+        const UINT32 direct[4] = {
+            kMemWriteHdr,
+            (UINT32)(out_va & 0xffffffffull),
+            (UINT32)(out_va >> 32),
+            kProbeMagic,
+        };
+        const Result dr = gDevice->Cp()->SubmitDirect(direct, 4);
+        UINT32 seen = 0;
+        if (dr == Result::Ok) {
+            for (UINT32 i = 0; i < 1000; i++) {
+                seen = res[0];   /* 目标地址是 out_va+0；之前误读 res[1] 才误判失败 */
+                if (seen == kProbeMagic) break;
+#ifdef DAGU_GPU_KERNEL
+                for (UINT32 s = 0; s < 20000u; s++) __asm__ __volatile__("yield" ::: "memory");
+#endif
+            }
+        }
+        LOG_S_INFO(TAG_GPU, "selftest",
+                   "submit: ring-direct CP_MEM_WRITE -> bo: %s bo_result=0x%x (want 0x%x)\n",
+                   ResultName(dr), seen, kProbeMagic);
+        if (dr != Result::Ok || seen != kProbeMagic) {
+            LOG_S_ERROR(TAG_GPU, "selftest",
+                        "submit: BO memory path failed -> IB test skipped\n");
+            (void)gArena.Free(ib_handle);
+            (void)gArena.Free(out_handle);
+            return dr != Result::Ok ? dr : Result::Timeout;
+        }
+    }
+    /* PM4 type-7 头：count 在 bits[13:0]、奇校验 bit15、opcode 在 bits[22:16]、
+     * 校验 bit23。这里按同一规则内联构造（与 cp/A650Cp.cpp 的 Pm4Type7 一致）。 */
+    const UINT32 count = 3u, opcode = kCpMemWrite;
+    UINT32 hdr = 0x70000000u | count | (opcode << 16);
+    if ((__builtin_popcount(count) & 1) == 0) hdr |= (1u << 15);
+    if ((__builtin_popcount(opcode) & 1) == 0) hdr |= (1u << 23);
+    ib[0] = hdr;
+    ib[1] = (UINT32)(out_va & 0xffffffffull);
+    ib[2] = (UINT32)(out_va >> 32);
+    ib[3] = kMagic;
+    /* IB 数据先排空到内存，再让 CP 看到 ring（顺序反了会取到旧 IB）。
+     * host 构建是 x86，没有 dsb sy，故只在内核构建里加。 */
+#ifdef DAGU_GPU_KERNEL
+    __asm__ __volatile__("dsb sy" ::: "memory");
+#endif
+
+    /* **IB 长度必须是实际命令长度（4 dwords = 16 字节）**。
+     * 传整个 BO（0x1000 = 1024 dwords）会让 CP 执行完 4 个有效词后读到全 0 →
+     * 解成 type-0 包 → CP_OPCODE_ERROR（cp_int bit0）且不推进 rptr。
+     * 这条已经在 "IB 长度" 上踩过一次，又被一次编辑覆盖回去，故在 SubmitIbs 里加日志。 */
+    const UINT32 ib_bytes = 4 * 4;
+    LOG_S_INFO(TAG_GPU, "selftest",
+               "submit: IB words in memory = %08x %08x %08x %08x (bytes=%u)\n",
+               (UINT32)ib[0], (UINT32)ib[1], (UINT32)ib[2], (UINT32)ib[3], ib_bytes);
+    const UINT32 seq = ++gFenceSeq;
+    UINT32 done = 0;
+    r = gDevice->Cp()->SubmitIbs(&ib_va, &ib_bytes, 1, seq, &done);
+    if (r == Result::Ok) {
+        /* IB 真的被执行了吗？看结果区是否出现 magic。 */
+        UINT32 seen = 0;
+        for (UINT32 i = 0; i < 1000; i++) {
+            seen = res[0];
+            if (seen == kMagic) break;
+            /* 只等内存，不读 GPU 寄存器（总线挂死时读寄存器会卡死 CPU）。 */
+            for (UINT32 spin = 0; spin < 20000u; spin++) {
+                /* 纯延时：不读 GPU 寄存器，避免总线挂死时把 CPU 卡住。 */
+                __asm__ __volatile__("yield" ::: "memory");
+            }
+        }
+        LOG_S_INFO(TAG_GPU, "selftest",
+                   "submit: ib iova=0x%llx out iova=0x%llx fence=%u ib_result=0x%x\n",
+                   (unsigned long long)ib_va, (unsigned long long)out_va, seq, seen);
+        if (seen != kMagic) r = Result::Timeout;
+    } else {
+        LOG_S_ERROR(TAG_GPU, "selftest", "submit: SubmitIbs %s\n", ResultName(r));
+    }
+    (void)gArena.Free(ib_handle);
+    (void)gArena.Free(out_handle);
+    if (r == Result::Ok) {
+        LOG_S_INFO(TAG_GPU, "selftest",
+                   "=== IOKit submit path: BoAlloc -> IB execute -> WaitFence all Ok ===\n");
+    }
+    return r;
+#else
+    return Result::Unsupported;
+#endif
+}
+
+Result PublishAccelerator(GpuDevice *device)
+{
+#ifdef DAGU_GPU_KERNEL
+    if (!device) return Result::Argument;
+    if (gService) return Result::Ok;   /* 幂等 */
+
+    A650AcceleratorService *service = new A650AcceleratorService;
+    if (!service) return Result::MemoryFailed;
+    if (!service->init() || !service->attach(IOService::getPlatform())) {
+        service->release();
+        LOG_S_ERROR(TAG_GPU, "publish", "service init/attach failed\n");
+        return Result::PublishFailed;
+    }
+    /* 名字与属性：userland 靠 `NativeAdrenoGpu` 找到服务，靠这些属性判断 ABI 版本。 */
+    service->setName("NativeAdrenoGpu");
+    service->setProperty("IOClass", "A650AcceleratorService");
+    service->setProperty("NativeAdrenoAbiVersion", (UINT64)abi::kVersion, 32);
+    service->setProperty("NativeAdrenoInputBits", (UINT64)32, 32);
+    service->setProperty("NativeAdrenoOutputBits", (UINT64)36, 32);
+    service->setProperty("AGXAccelerator", kOSBooleanTrue);
+    /* Metal 的发现流程：匹配 IOAcceleratorES → 读 MetalPluginName → 加载该 bundle。
+     * 值先指向我们计划中的插件名；真正的插件还没写，这只用于"是否有人来探测"的观测。 */
+    service->setProperty("MetalPluginName", "NativeAdrenoMetal");
+    service->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+
+    /* 探测 + **发布一个真正的 `IOAcceleratorES` 子类实例**（Metal 发现目标）。
+     *
+     * 为什么不继承：我们的 kext 在内核启动早期加载，而 `IOAcceleratorES` 的元类符号
+     * 要等 `com.apple.iokit.IOGPUFamily` 加载后才存在；在 kext 里静态继承会让加载期
+     * 符号解析失败，**整个 GPU kext 起不来**（连 GMU/CP 都一起没了）。
+     * 这里改成运行时用 Apple 的元类直接 alloc 一个实例，再把属性挂上去发布：
+     * 它的类名就是 `IOAcceleratorES`，Metal 的发现流程（IOServiceMatching("IOAcceleratorES")
+     * → 读 MetalPluginName）才能看到我们。alloc 失败就只是少一个服务，不影响现有链路。 */
+    {
+        const OSReturn kr = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+        const OSSymbol *sym = OSSymbol::withCStringNoCopy("IOAcceleratorES");
+        const OSMetaClass *mc = sym ? OSMetaClass::getMetaClassWithName(sym) : nullptr;
+        const unsigned size = mc ? mc->getClassSize() : 0u;
+        LOG_S_INFO(TAG_GPU, "probe",
+                   "IOGPUFamily load=0x%x IOAcceleratorES metaclass=%p classSize=%u (expect 136)\n",
+                   (UINT32)kr, (const void *)mc, size);
+
+        /* 真继承路径：AGXAccelerator 由 scripts/build-dagu-accelerator.py 预编译成
+         * 一个 staging 过的对象（静态初始化器已从 __DATA,__mod_init_func 移出），
+         * 父元类符号用 `.set` 钉在审计地址上。这里先把它"注册进"元类表再实例化。
+         * 该 TU 未参与链接时（例如只跑 host 测试），弱引用为空，退回普通 IOService。 */
+        if (mc && size == 136 && &dagu_accelerator_create) {
+            IOService *agx = dagu_accelerator_create();
+            /* 必须像普通服务一样先 attach 到平台专家，否则 registerService() 会报
+             * "not registry member at registerService()"（该实例当时还不是注册表成员）。 */
+            if (agx && agx->init() && agx->attach(IOService::getPlatform())) {
+                agx->setName("AGXAccelerator");
+                agx->setProperty("MetalPluginName", "NativeAdrenoMetal");
+                agx->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+                agx->setProperty("NativeSandboxGrantProcess",
+                                 "backboardd,SpringBoard,CollectionsPoster,PosterBoard,iconservicesagent,Preferences,MobileSlideShow");
+                agx->setProperty("AGXAccelerator", kOSBooleanTrue);
+                agx->registerService();
+                gAgxService = agx;
+                LOG_S_INFO(TAG_GPU, "probe",
+                           "=== published AGXAccelerator (real IOAcceleratorES subclass) ===\n");
+
+                /* 一次性判据：用**与 Metal 相同的匹配字典**查一次注册表，确认我们的实例
+                 * 会被 IOServiceMatching("IOAcceleratorES") 命中。这样即使本轮没有进程
+                 * 初始化 Metal（显示栈没起来时就是如此），也能证明"发现链路"本身是通的。 */
+                /* 先看我们是否已被登记进元类实例集合。`registerService()` 只在
+                 * `gIOCatalogue->findDrivers()` 返回非空时才调 `addInstance()`（IOService.cpp:5329），
+                 * 而我们的加速器没有任何 personality 会来驱动它 ⇒ 正常路径永远不会登记，
+                 * 于是 `IOServiceMatching("IOAcceleratorES")`（Metal 的发现方式）看不到我们。
+                 * 这里按需补一次登记：applyToInstances 支持嵌套集合，子类实例会被父类名查到。 */
+                {
+                    const OSSymbol *self = OSSymbol::withCStringNoCopy("AGXAccelerator");
+                    bool tracked = false;
+                    OSDictionary *own = IOService::serviceMatching("AGXAccelerator");
+                    if (own) {
+                        OSIterator *found = IOService::getMatchingServices(own);
+                        if (found) {
+                            tracked = found->getNextObject() != nullptr;
+                            found->release();
+                        }
+                        own->release();
+                    }
+                    /* 元类身份探针：确认我们的类确实挂在 Apple 的 IOAcceleratorES 之下。
+                     * 若 super 为空或名字不对，说明 `.set` 只影响了注册参数、并没建立亲缘关系，
+                     * 那么补 addInstance 也不会让父类名查到我们。 */
+                    {
+                        const OSMetaClass *mine = agx->getMetaClass();
+                        const OSMetaClass *super = mine ? mine->getSuperClass() : nullptr;
+                        LOG_S_INFO(TAG_GPU, "probe",
+                                   "accelerator metaclass=%p class=%s super=%p superClass=%s\n",
+                                   (const void *)mine,
+                                   (mine && mine->getClassName()) ? mine->getClassName() : "-",
+                                   (const void *)super,
+                                   (super && super->getClassName()) ? super->getClassName() : "-");
+                    }
+                    if (!tracked) {
+                        agx->getMetaClass()->addInstance(agx);
+                        LOG_S_INFO(TAG_GPU, "probe",
+                                   "accelerator instance registered manually (no driver would)\n");
+                    }
+
+                    /* 让 IOKit 真正"驱动"一个加速器实例。
+                     * 为什么必需：`IOServiceMatching("X")` 走 copyExistingServices(matching,
+                     * kIOServiceMatchedState, ...)（IOService.cpp:6569），而 matched 状态只在
+                     * 有驱动 probe 成功后才置位（doServiceMatch/probeCandidates）。
+                     * 我们自己发布的实例没有 personality 会来驱动它，永远进不了该状态，
+                     * Metal 的发现查询就会把它过滤掉。
+                     * 做法：往 IOCatalogue 登记一条 personality {IOClass=AGXAccelerator,
+                     * IOProviderClass=IOResources}，由 IOKit 实例化、attach、start —— 那个实例
+                     * 会被正常匹配，属性在 AGXAccelerator::start() 里设置。 */
+                    {
+                        OSDictionary *personality = OSDictionary::withCapacity(4);
+                        OSArray *drivers = OSArray::withCapacity(1);
+                        if (personality && drivers) {
+                            /* OSDictionary 的值必须是 OSObject：字符串要显式建 OSString。 */
+                            OSString *klass = OSString::withCString("AGXAccelerator");
+                            OSString *provider = OSString::withCString("IOResources");
+                            if (klass) {
+                                personality->setObject("IOClass", klass);
+                                klass->release();
+                            }
+                            if (provider) {
+                                personality->setObject("IOProviderClass", provider);
+                                provider->release();
+                            }
+                            personality->setObject("IOObjectRetain", kOSBooleanFalse);
+                            OSNumber *score = OSNumber::withNumber(1000ULL, 32);
+                            if (score) {
+                                personality->setObject("IOProbeScore", score);
+                                score->release();
+                            }
+                            drivers->setObject(personality);
+                            if (gIOCatalogue && gIOCatalogue->addDrivers(drivers, true)) {
+                                LOG_S_INFO(TAG_GPU, "probe",
+                                           "accelerator personality registered (IOClass=AGXAccelerator "
+                                           "provider=IOResources) -> IOKit will drive one instance\n");
+                            } else {
+                                LOG_S_ERROR(TAG_GPU, "probe",
+                                            "accelerator personality registration failed\n");
+                            }
+                        }
+                        if (drivers) drivers->release();
+                        if (personality) personality->release();
+                    }
+                    if (self) self->release();
+                }
+                {
+                    static const char *kProbeNames[] = {"IOService", "IOAcceleratorES", "AGXAccelerator"};
+                    for (UINT32 probe = 0; probe < 3; probe++) {
+                    OSDictionary *match = IOService::serviceMatching(kProbeNames[probe]);
+                    if (match) {
+                        /* 本内核的 OSPtr<T> 就是裸指针别名，直接接收并按需 release。 */
+                        OSIterator *found = IOService::getMatchingServices(match);
+                        UINT32 matched = 0;
+                        const char *first = "-";
+                        if (found) {
+                            OSObject *object = nullptr;
+                            while ((object = found->getNextObject()) != nullptr) {
+                                IOService *hit = OSDynamicCast(IOService, object);
+                                if (!hit) continue;
+                                if (matched == 0) {
+                                    first = hit->getName() ? hit->getName() : "-";
+                                }
+                                ++matched;
+                            }
+                        }
+                        LOG_S_INFO(TAG_GPU, "probe",
+                                   "matching %s -> %u service(s), first=%s\n",
+                                   kProbeNames[probe], matched, first);
+                        if (found) found->release();
+                        match->release();
+                    }
+                    }
+                }
+            } else {
+                LOG_S_ERROR(TAG_GPU, "probe",
+                            "AGXAccelerator staging failed (kept plain IOService)\n");
+                if (agx) agx->release();
+            }
+        } else if (mc && size == 136) {
+            LOG_S_ERROR(TAG_GPU, "probe",
+                        "accelerator TU not linked; plain IOService only (Metal cannot discover us)\n");
+        }
+        if (sym) sym->release();
+    }
+    /* 把我们的 user client 创建逻辑交给加速器类：它 open 进来后照样得到
+     * AGXDeviceUserClient（16 方法 ABI），而不是走 Apple 的默认实现。 */
+    if (&dagu_accelerator_set_new_user_client) {
+        dagu_accelerator_set_new_user_client(reinterpret_cast<void *>(&MakeUserClient));
+    }
+
+    gDevice = device;
+    if (device->Smmu() && gArena.Init(device->Smmu()) != Result::Ok) {
+        LOG_S_ERROR(TAG_GPU, "publish", "bo arena init failed\n");
+    }
+
+    gInfo.params.abi_version = abi::kVersion;
+    gInfo.params.input_bits = 32;
+    gInfo.params.output_bits = 36;
+    /* 能力位：
+     *  - **OwnedCoherent 必须宣告**：Turnip 只在 has_cached_coherent_memory 为真时创建
+     *    `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED` 这一种内存类型
+     *    （tu_device.cc:1768-1778），而 metal2vulkan 的 runtime floor 会逐项检查内存类型
+     *    （floor.rs:305-340，含 RING_MEMORY = DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT）。
+     *    缺了它 floor 直接判定 BelowFloor，桥接层于是**根本不会调用 vkCreateDevice** ——
+     *    真机表现就是"枚举完成、连接关闭、再无第二次 open"，最后的错误只剩
+     *    `Vulkan devices: VK_ERROR_INITIALIZATION_FAILED`。
+     *    与之对应的实现约定：这类 BO 对 CPU 可缓存、对 GPU 写回一致；我们的 arena 目前
+     *    统一给非缓存映射，后续要按 writeback 参数区分（已记在 ARCHITECTURE 待办）。
+     *  - HostImport(16) / SubmitManifest(19) / SurfaceGen(20) 仍未实现，**不宣告**。 */
+    gInfo.params.flags = abi::kParamsOwnedCoherent;
+    gInfo.params.max_bo_bytes = 1ull << A650BoArena::kMaxBoShift;
+    /* chip_id 必须是硬件/DTS 的 ADRENO_CHIPID，而不是 freedreno 设备表的编码：
+     * SM8250 的 qcom,chipid = 0x06050002（参考实现 A650Gmu.h:21 注释 "DTS qcom,chipid"；
+     * kgsl 把该值原样上报给用户态，adreno.c:2597-2600）。
+     * 本装置的 GPU 节点仍未启用、仓内也没有 qcom,chipid（dts/dagu.dts:101-116），
+     * 硬件值取自同 SoC 参考实测
+     * （GpuProbe.cpp:1041、1047）。Turnip 只用高 3 字节算 gpu_id
+     * （tu_knl_darwin.cc:2595-2598）⇒ 650，与 Mesa 表项 GPUId(650) 的
+     * 0x060500ff（freedreno_dev_info.py:75，低字节 0xff 是 patch 通配位）按 gpu_id
+     * 匹配（freedreno_dev_info.c:28-31），因此换值不会失配。 */
+    gInfo.info.chip_id = 0x06050002u;            /* ADRENO_CHIPID（DTS qcom,chipid） */
+    /* GMEM 1152 KiB = 0x120000：vendor adreno-gpulist.h:1228 的 a650 组
+     * .gmem_size = SZ_1M + SZ_128K（注释 verified 1152kB；a650v2 同值 :1257），
+     * kgsl 原样上报（adreno.c:2600）；Mesa 设备表不含 gmem_size，由内核查询
+     * （tu_knl_drm_msm.cc:64-76）。a620 组才是 512K（adreno-gpulist.h:1062）。 */
+    gInfo.info.gmem_bytes = 0x120000u;
+    gInfo.info.gmem_base = 0;
+    /* hw_init 写 UCHE_TRAP_BASE = 0x0001fffffffff000（adreno_a6xx.c:446-447；
+     * 参考实现 GpuProbe.cpp:645），Turnip 直接消费（tu_knl_darwin.cc:2605），
+     * kgsl 后端读不到时也用同一常量兜底（tu_knl_kgsl.cc:1828-1832）。 */
+    gInfo.info.uche_trap_base = 0x1fffffffff000ull;
+    /* va_start/va_size 必须是我们真正允许映射的 BO 窗口：官方插件第一次 BoMap
+     * 就拿它当基址，填 0 会让它把 BO 映到 0 地址。 */
+    gInfo.info.va_start = A650BoArena::WindowStart();
+    gInfo.info.va_size = A650BoArena::WindowBytes();
+    /* Mesa freedreno A650 表项：highest_bank_bit = 16（freedreno_devices.py:531）。
+     * A650 条目没有覆盖 ubwc_swizzle / macrotile_mode，继承 A6xxGPUInfo 的构造默认
+     * （freedreno_dev_info.py:138-139）：ubwc_swizzle = 0x6、macrotile_mode = 1。
+     * 同 SoC 参考实测一致（GpuProbe.cpp:1047-1048）；Mesa 的 kgsl 后端对 UBWC 4.0
+     * 也是 swizzle 0x6 + 八通道（tu_knl_kgsl.cc:1903-1907）。 */
+    gInfo.info.highest_bank_bit = 16;
+    gInfo.info.ubwc_swizzle = 6;                 /* level1 不置位，level2|level3 */
+    gInfo.info.macrotile_mode = 1;               /* 1 = 八通道 */
+    gInfo.info.ubwc_version = 0;                 /* Turnip 后端不消费该字段（tu_knl_darwin.cc:2626-2629 只用前三个） */
+    gInfo.info.flags = abi::kDeviceClientIova;   /* 客户端自己选 BO 地址（BoMap 的 iova） */
+    gInfo.info.reserved = 0;
+
+    service->registerService();
+    gService = service;
+
+    /* GPU addon 的写入/挂载结果（kern_exec.c 里的全局计数器，非 static，可直接读）。
+     * 这是"addon 到底装没装上、daemons 挂没挂上"的唯一现成证据：
+     *   addon_stage/status  = addons（→ /System/Library/Extensions）挂载
+     *   addon2_stage/status = daemons（→ /System/Library/LaunchDaemons）挂载
+     *   files/written/failed/error = native_gpu_addon_install 的写入结果
+     * 0 = 成功，负数/-1 = 尚未执行或失败。 */
+    LOG_S_INFO(TAG_GPU, "publish",
+               "gpu addon: extensions stage=%d status=%d, daemons stage=%d status=%d, "
+               "files=%d written=%d failed=%d error=%d\n",
+               native_gpu_addon_stage, native_gpu_addon_status,
+               native_gpu_addon2_stage, native_gpu_addon2_status,
+               native_gpu_addon_files, native_gpu_addon_written,
+               native_gpu_addon_failed, native_gpu_addon_error);
+    LOG_S_INFO(TAG_GPU, "publish",
+               "=== published: NativeAdrenoGpu (abi=%u, open type=0x%x, bo arena: %s) ===\n",
+               (UINT32)abi::kVersion, (UINT32)abi::kPluginOpenType,
+               gArena.Ready() ? "ready" : "absent");
+    return Result::Ok;
+#else
+    (void)device;
+    gHostPublished = true;
+    LOG_S_INFO(TAG_GPU, "publish", "host build: publish recorded (no IOKit)\n");
+    return Result::Ok;
+#endif
+}
+
+} // namespace dagu_gpu

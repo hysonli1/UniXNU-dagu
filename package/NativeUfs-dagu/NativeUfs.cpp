@@ -1814,6 +1814,23 @@ extern "C" int native_ufs_log_write (uint64_t rel, uint32_t blocks, const void *
   return 1;
 }
 
+// Read back inside the log window (relative block offset, same coordinate system as
+// native_ufs_log_write). Needed so the writer can see the *previous* boot's header: the
+// boot index, the previous state and its uptime are what tell "crashed" apart from
+// "shut down cleanly" on the next boot.
+extern "C" int native_ufs_log_read (uint64_t rel, uint32_t blocks, void *dst)
+{
+  if (!gLogRegionBlocks || !dst || !blocks || rel >= gLogRegionBlocks || blocks > gLogRegionBlocks - rel) return 0;
+  while (blocks) {
+    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+    if (hostRead4k (0, gLogRegionFirst + rel, chunk, dst) != kIOReturnSuccess) return 0;
+    dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
+    rel += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
 // The export region below the log window: its size in blocks once the log is open, else 0; writes at a block offset inside it.
 extern "C" uint64_t native_ufs_export_blocks (void) { return gLogRegionBlocks ? kExportBlocks : 0; }
 
@@ -3123,25 +3140,17 @@ extern "C" void native_source_storage_start (void)
   }
   // Start the persistent log writer (log=1). The window is available after the driver starts.
   extern void boot_log_tick(unsigned);
+  extern void boot_log_mark_boot(void);
   boot_log_tick(0);
-  // dagu: read-only GPU/GMU/SMMU/GPUCC inventory (package/DaguGpuProbe.cpp). Its
-  // object rides in this archive; dagu-gpu-probe=<level> selects it and it only ever
-  // loads registers. Started after the log writer so a bus hang still has a trail.
-  extern void dagu_gpu_probe_run (void) __attribute__((weak_import));
-  if (&dagu_gpu_probe_run) dagu_gpu_probe_run ();
-  // dagu: GPU P1a staged power-on probe (package/DaguGpuPowerProbe.cpp). Same
-  // carrier archive as the read-only probe above; dagu-gpu-power=<mode>[,down]
-  // selects it. It writes GPUCC/GCC registers, so it stays a separate entry point.
-  extern void dagu_gpu_power_probe_run (void) __attribute__((weak_import));
-  if (&dagu_gpu_power_probe_run) dagu_gpu_power_probe_run ();
-  // dagu: GPU P2a kgsl-SMMU context probe (package/DaguGpuSmmuProbe.cpp). Same
-  // carrier archive; dagu-gpu-smmu=<0|1|2> selects it, after dagu-gpu-power=6.
-  extern void dagu_gpu_smmu_probe_run (void) __attribute__((weak_import));
-  if (&dagu_gpu_smmu_probe_run) dagu_gpu_smmu_probe_run ();
-  // dagu: GPU P2b A650 GMU cold start (same probe TU, entry dagu_gmu_probe_run).
-  // dagu-gmu=<0|1|2> selects it, after dagu-gpu-power=6.
-  extern void dagu_gmu_probe_run (void) __attribute__((weak_import));
-  if (&dagu_gmu_probe_run) dagu_gmu_probe_run ();
+  /* 启动锚点：立刻写一份 state=1/rounds=0 的 header，让本次启动在盘上可辨认。
+   * 否则在 writer 第一次被调度之前死机，dd 读到的是上一次启动的日志。 */
+  boot_log_mark_boot();
+  /* dagu: 这里**不再**有任何 GPU / 平台初始化调用。
+   * GPU bring-up 的登记已经搬到内核初始化（设备层补丁
+   * patches/xnu/dagu-gpu-bringup-register.patch 在 bsd_init 里调
+   * dagu_platform_late_init()），由 IOKit 匹配 DaguGpuBringUpService 后在
+   * 它自己的 start() 里执行。存储驱动与图形子系统之间没有任何符号或
+   * 执行顺序关系。见 package/Gpu/ARCHITECTURE.md §11.1。 */
 }
 
 bool NativeUfs::startRoot (IOService *provider)

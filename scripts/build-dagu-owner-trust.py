@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Add the owner module for our Metal plugin to the boot trust bundle.
+
+Follows the same format and the same order as UniXNU/scripts/make-owner-trust-bundle.py:
+one owner module carrying the plugin's CDHashes, followed by the original Apple modules
+**byte for byte**. That script reads its originals from build/original-static-system-trust
+(which a full upstream workspace produces); this device workspace builds the payload from
+.cache/firmware/ipsw-21H461-trust.bundle, so this script takes that bundle as the base and
+keeps every module in it unchanged.
+
+Inputs
+  --bundle   the trust bundle the payload would have carried anyway (Apple modules)
+  --trust    build/adreno-metal-plugin/trust.json (cdhash, daemon_cdhash, turnip_cdhash)
+Output
+  the same bundle with one owner module prepended
+
+Why the owner module exists: the plugin bundle, the probe daemon and the Turnip library run
+from owner Data, so AMFI rejects them unless their CDHashes are in a trust module the kernel
+loads. The reference implementation does exactly this ("appends their CDHashes to the owner
+trust bundle"), and DarwinBoot hands the whole bundle to the kernel as before.
+"""
+import argparse
+import hashlib
+import json
+import struct
+import sys
+import uuid
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--bundle', type=Path, required=True, help='base trust bundle (Apple modules)')
+    parser.add_argument('--trust', type=Path, required=True, help='build/adreno-metal-plugin/trust.json')
+    parser.add_argument('--extra-cdhash', action='append', default=[],
+                        help='额外的 CDHash（例如诊断探针），可重复')
+    parser.add_argument('output', type=Path)
+    args = parser.parse_args()
+
+    base = args.bundle.read_bytes()
+    count = struct.unpack_from('<I', base)[0]
+    offsets = list(struct.unpack_from('<%dI' % count, base, 4))
+    modules = []
+    for index in range(count):
+        start = offsets[index]
+        end = offsets[index + 1] if index + 1 < count else len(base)
+        modules.append(base[start:end])
+    if not modules:
+        raise SystemExit('base bundle has no trust modules')
+
+    trust = json.loads(args.trust.read_text())
+    wanted = [trust['cdhash'], trust['daemon_cdhash'], trust['turnip_cdhash'], *args.extra_cdhash]
+    hashes = sorted({bytes.fromhex(value) for value in wanted})
+    if len(hashes) != len(set(wanted)):
+        raise SystemExit('duplicate CDHash in the plugin build')
+
+    identifier = uuid.uuid5(uuid.NAMESPACE_URL,
+                            'org.blu-sharky.adreno-metal:' + ''.join(h.hex() for h in hashes))
+    owner = struct.pack('<I16sI', 2, identifier.bytes, len(hashes))
+    owner += b''.join(h + bytes([2, 0, 0, 0]) for h in hashes)
+
+    ordered = [owner, *modules]
+    # The module table is "u32 count" followed by count u32 offsets; the modules start right after
+    # it (this base bundle has three modules, so the header is 4 + 3*4 = 16 bytes, but a fourth
+    # module makes it 20 — DarwinBoot validates `Start >= 4 + Count*4` and 4-byte alignment only).
+    header = 4 + 4 * len(ordered)
+    cursor, starts = header, []
+    for module in ordered:
+        starts.append(cursor)
+        cursor += len(module)
+    table = struct.pack('<I', len(ordered)) + struct.pack('<%dI' % len(ordered), *starts)
+    blob = table.ljust(header, b'\0') + b''.join(ordered)
+    if len(blob) != cursor:
+        raise SystemExit('bundle layout error')
+
+    args.output.write_bytes(blob)
+    print(f'owner trust bundle: {args.output} ({len(blob)} bytes, {len(ordered)} modules)')
+    for name, value in zip(('plugin', 'daemon', 'turnip'), wanted):
+        print(f'  {name:7s} {value}')
+    print(f'  base    {args.bundle} sha256 {hashlib.sha256(base).hexdigest()[:16]}… (modules unchanged)')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

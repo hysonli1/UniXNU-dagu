@@ -9,11 +9,11 @@ UniXNU（把 XNU 内核移植到非 Apple ARM64 硬件）在 **小米平板 5 Pr
 | 想知道 | 去哪 |
 |---|---|
 | **现在做到哪、下一步做什么** | [`_work/index.md`](_work/index.md)（状态唯一来源） |
-| 入门：目标、现状、代码在哪、怎么构建 | [`_work/archive/PROJECT-GUIDE-20261130.md`](_work/archive/PROJECT-GUIDE-20261130.md) |
-| 完整构建/刷机流程 | [`_work/archive/BUILD-GUIDE-20261121.md`](_work/archive/BUILD-GUIDE-20261121.md) |
+| 构建链实测与命令 | [`_work/knowledge/build-chain-2026-11-30.md`](_work/knowledge/build-chain-2026-11-30.md) |
+| 按改动选择编译/打包组合 | [`_work/tools/README.md`](_work/tools/README.md) |
 | 改代码的落点与铁律 | [`AGENTS.md`](AGENTS.md) |
 | 怎么开工/收工/留证据 | [`work-rules.md`](work-rules.md) |
-| 历史过程（只查证） | [`_work/archive/`](_work/archive/) |
+| 工具用途与用法 | [`_work/tools/README.md`](_work/tools/README.md) |
 
 ## 目录
 

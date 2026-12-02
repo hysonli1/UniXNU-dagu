@@ -16,6 +16,7 @@ arch:../../../patches/xnu/zzz-boot-progress.patch
 dagu-video-physical.patch
 dagu-kprintf-release.patch
 dagu-source-storage-runtime.patch
+dagu-gpu-bringup-register.patch
 dagu-panic-logging.patch
 
 # ---- 生效条目说明 ----

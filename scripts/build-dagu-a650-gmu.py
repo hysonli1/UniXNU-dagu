@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Build the vendored SM8250 platform kit (Adreno 650 GMU) for dagu.
+"""Build the SM8250 platform kit (Adreno 650 GMU) for dagu.
 
-  package/A650/A650Gmu.c        GMU cold start (RSC/PDC, firmware, boot registers, HFI)
-  package/A650/A650GmuPower.c   CX power, GPU clocks, AOP command DB
-  package/A650/A650GmuRegions.c the a650_gmu.bin region table
-  package/DaguA650GmuEntry.c                       dagu's thin entry, dagu-a650=<level>
+  A650Gmu.c        GMU cold start (RSC/PDC, firmware, boot registers, HFI)
+  A650GmuPower.c   CX power, GPU clocks, AOP command DB
+  A650GmuRegions.c the a650_gmu.bin region table
 
-The sources are our own copy under UniXNU-dagu/package/A650, ported from the
-UniXNU-sm8250-common revision a67a9bf and NOT taken from the soc feed's checkout:
-feeds.toml pins sm8250 at 166235ec, which predates 52bab45 ("the HFI 30 vote alone"), and
-that commit is a fix we have already observed mattering on the device.  Each file carries
-its own provenance header.  Only the device repository is touched.
+The A650 sources are not vendored here any more: they are the soc feed's copy of
+UniXNU-sm8250-common.  The feed checkout under out/feeds is used first and the parked
+clone in ../../refs/dagu second; feeds.toml pins sm8250 at 166235ec, and a missing kit
+reports that commit plus every path tried.  Each kit file carries its own provenance
+header.  Only the device repository is touched.
 
 The kit needs the official AdrenoFirmware headers (AdrenoHfiStartup.h, AdrenoFirmware.h,
 AdrenoHfiVotes.h); they are read from the UniXNU checkout, never copied.
@@ -37,13 +36,15 @@ EXTRA_FLAGS = [
 ]
 
 KIT_SOURCES = ["A650Gmu.c", "A650GmuPower.c", "A650GmuRegions.c"]
-ENTRY = "DaguA650GmuEntry.c"
 STUBS = "DaguGpuStubs.cpp"
-PLATFORM = "DaguA650Platform.cpp"
 
-# The GMU firmware, pinned the same way the retired probe pinned it (_work/archive/HW-INVENTORY.md
-# section 8.1).  The generator below reads it from the UniXNU cache and refuses to emit a
-# blob whose size or digest drifted.
+# feeds.toml pins the sm8250 soc feed at this commit; the "kit missing" error prints it so
+# the fix is "fetch the feed", not a hunt through feeds.toml.
+SM8250_PIN = "166235ec2480ff0992627b7aafa15c65ce6b4efa"
+
+# The GMU firmware lives in the device repository under package/Gpu/firmware (kept there on
+# purpose: the hardware files belong in this device's tree).  The generator below reads it
+# from there and refuses to emit a blob whose size or digest drifted from these pins.
 FIRMWARE = "a650_gmu.bin"
 FIRMWARE_BYTES = 41548
 FIRMWARE_SHA256 = "df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c"
@@ -62,12 +63,15 @@ SMMU_SOURCES = ["ArmSmmu4K.c", "ArmSmmu4KAudit.c", "ArmSmmu4KContext.c",
                 "ArmSmmu4KStreams.c", "ArmSmmu4KTableMemory.c"]
 
 # Symbols the archive must expose; a rename upstream would fail here rather than at link.
+# A650GmuSetFreq is deliberately absent: it only ever existed in the vendored fork that
+# lived in package/Gpu/kit (the feed at 166235ec does not have it) and nothing under
+# package/Gpu calls it, so removing the fork must not require it to exist.
 REQUIRED = ["A650GmuColdStart", "A650GmuLoadAndStartHfi", "A650GmuBuildStartup",
-            "A650GmuPowerGx", "A650GmuSetFreq", "dagu_a650_gmu_run",
+            "A650GmuPowerGx",
             "AdrenoFirmwarePlanGmu", "AdrenoHfiStartupRun", "AdrenoHfiArcVotes",
-            "dagu_a650_load_and_start_hfi", "dagu_a650_gmu_firmware",
-            "dagu_gpu_probe_run", "dagu_gpu_power_probe_run", "dagu_gmu_probe_run",
-            "dagu_gpu_smmu_probe_run"]
+            "dagu_a650_gmu_firmware",
+            "dagu_gpu_probe_run", "dagu_gmu_probe_run",
+            "dagu_platform_late_init"]
 
 
 def command_for(record, source, destination, extra):
@@ -111,6 +115,43 @@ def unixnu_root(device):
     return (device.parent / "UniXNU").resolve()
 
 
+def pinned_sm8250(device):
+    """The commit feeds.toml pins, so a missing kit names the fetch it needs."""
+    try:
+        import tomllib
+        for entry in tomllib.loads((device / "feeds.toml").read_text())["source"]:
+            if entry.get("kind") == "soc" and entry.get("name") == "sm8250":
+                return entry["commit"]
+    except Exception:
+        pass
+    return SM8250_PIN
+
+
+def a650_kit(device):
+    """Resolve the A650 kit (Sm8250Platform): the soc feed checkout first, refs second.
+
+    Neither copy is vendored here, so a missing kit has to say which commit to fetch and
+    every path that was tried.
+    """
+    out_root = Path(os.environ.get("UNIXNU_OUT") or (device / "out"))
+    feed_pattern = out_root / "feeds/*/kits/Sm8250Platform"
+    parked = (device / "../../refs/dagu/UniXNU-sm8250-common/kits/Sm8250Platform").resolve()
+    feeds = [path for path in sorted(out_root.glob("feeds/*/kits/Sm8250Platform"))
+             if (path / "A650Gmu.h").is_file()]
+    if feeds:
+        if len(feeds) > 1:
+            print("DaguA650Gmu: several feed checkouts carry the A650 kit; using {} "
+                  "(also {})".format(feeds[0], ", ".join(str(path) for path in feeds[1:])))
+        return feeds[0]
+    if (parked / "A650Gmu.h").is_file():
+        return parked
+    raise SystemExit(
+        "DaguA650Gmu: the A650 kit (Sm8250Platform) is missing. feeds.toml pins sm8250 at\n"
+        + pinned_sm8250(device) + "\n"
+        "Fetch the soc feed (python3 unixnu fetch) or point at a checkout. Tried:\n    "
+        + "\n    ".join(str(path) for path in (feed_pattern, parked)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path,
@@ -128,12 +169,10 @@ def main():
 
     device_env = os.environ.get("UNIXNU_DEVICE")
     if not device_env:
-        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/A650")
+        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate the A650 kit")
     device = Path(device_env).resolve()
 
-    kit = device / "package/A650"
-    if not kit.is_dir():
-        raise SystemExit(f"ported kit missing: {kit}")
+    kit = a650_kit(device)
     for name in KIT_SOURCES:
         if not (kit / name).is_file():
             raise SystemExit(f"kit source missing: {kit / name}")
@@ -143,22 +182,19 @@ def main():
     if not (adreno_kit / "AdrenoHfiStartup.h").is_file():
         raise SystemExit(f"AdrenoFirmware kit missing: {adreno_kit}")
 
-    entry = device / "package/A650" / ENTRY
-    if not entry.is_file():
-        raise SystemExit(f"entry source missing: {entry}")
-
     import json
     record = json.loads(record_path.read_text().strip().rstrip(","))
+    cxx_record = json.loads(cxx_record_path.read_text().strip().rstrip(","))
 
     out = (args.directory or tree / "build/dagu-a650-gmu").resolve()
     out.mkdir(parents=True, exist_ok=True)
 
     includes = ["-I", str(kit), "-I", str(adreno_kit),
-                "-I", str(smmu_kit)]
+                "-I", str(smmu_kit),
+                "-I", str(device / "package"), "-I", str(device / "package/common")]
 
     objects = []
     plan = [(kit / name, name) for name in KIT_SOURCES]
-    plan.append((entry, ENTRY))
     plan += [(adreno_kit / name, name) for name in ADRENO_SOURCES]
     plan += [(smmu_kit / name, name) for name in SMMU_SOURCES]
     for source, name in plan:
@@ -174,9 +210,9 @@ def main():
 
     # The firmware blob, generated here rather than checked in.
     import hashlib
-    # Committed on purpose as a user-authorised exception to AGENTS 2.7, so the module
-    # is self-contained. See package/A650/firmware/FIRMWARE.md.
-    firmware = device / "package/A650/firmware" / FIRMWARE
+    # The binary itself is committed on purpose as a user-authorised exception to AGENTS
+    # 2.7, so the module is self-contained; only the C blob is generated.
+    firmware = device / "package/Gpu/firmware" / FIRMWARE
     if not firmware.is_file():
         raise SystemExit(f"firmware missing: {firmware}")
     blob = firmware.read_bytes()
@@ -185,6 +221,10 @@ def main():
     digest = hashlib.sha256(blob).hexdigest()
     if digest != FIRMWARE_SHA256:
         raise SystemExit(f"{FIRMWARE} sha256 {digest} != pinned {FIRMWARE_SHA256}")
+    sqe = device / "package/Gpu/firmware" / "a650_sqe.fw"
+    if not sqe.is_file():
+        raise SystemExit(f"firmware missing: {sqe}")
+    sqe_blob = sqe.read_bytes()
     generated = out / "DaguA650Firmware.c"
     body = ["/* Generated by scripts/build-dagu-a650-gmu.py. Do not edit. */",
             "#include <stdint.h>",
@@ -196,6 +236,12 @@ def main():
              f"const unsigned long dagu_a650_gmu_firmware_bytes = {len(blob)}ul;",
              f"const unsigned long dagu_a650_gmu_firmware_expected_bytes = {FIRMWARE_BYTES}ul;",
              f'const char *const dagu_a650_gmu_firmware_expected_sha = "{FIRMWARE_SHA256}";',
+             "",
+             "const unsigned char dagu_a650_sqe_firmware[] = {"]
+    for at in range(0, len(sqe_blob), 12):
+        body.append("\t" + " ".join(f"0x{b:02x}," for b in sqe_blob[at:at + 12]))
+    body += ["};",
+             f"const unsigned long dagu_a650_sqe_firmware_bytes = {len(sqe_blob)}ul;",
              ""]
     generated.write_text("\n".join(body))
     fw_obj = out / "DaguA650Firmware.o"
@@ -206,46 +252,11 @@ def main():
                          + (result.stderr or "")[-4000:])
     objects.append(fw_obj)
 
-    # The platform glue is C++ (IOKit allocation, mach timebase): cxx record.
-    cxx_record = json.loads(cxx_record_path.read_text().strip().rstrip(","))
-    platform_source = kit / PLATFORM
-    if not platform_source.is_file():
-        raise SystemExit(f"platform glue missing: {platform_source}")
-    platform_obj = out / "DaguA650Platform.o"
-    result = run(command_for(cxx_record, platform_source, platform_obj,
-                             ["-fno-exceptions", "-fno-rtti"] + includes),
-                 cwd=cxx_record["directory"], log_path=out / "DaguA650Platform-compile.log")
-    if result.returncode:
-        raise SystemExit("DaguA650Platform compile failed:" + (result.stdout or "")[-6000:]
-                         + (result.stderr or "")[-6000:])
-    objects.append(platform_obj)
-
-    # Adreno650 skeleton (2026-11-22). The eight files are stubs:每一 个函数只打一行
-    # DAGU-ADRENO 日志并返回 kIOReturnUnsupported，没有寄存器访问、没有 DMA、不注册中断。
-    # They are compiled now so the whole module is known to build together rather than
-    # being a pile of files nobody has ever passed through the compiler. Nothing calls
-    # them yet, so they are dead code until a later step wires one in.
-    adreno_dir = device / "package/Adreno650"
-    adreno_objects = []
-    if adreno_dir.is_dir():
-        for source in sorted(adreno_dir.glob("*.cpp")):
-            obj = out / (source.stem + ".o")
-            # The stubs keep their state members for the implementation that will fill
-            # them in, so unused-private-field must not be an error here.
-            result = run(command_for(cxx_record, source, obj,
-                                     ["-fno-exceptions", "-fno-rtti",
-                                      "-Wno-unused-private-field"] + includes),
-                         cwd=cxx_record["directory"],
-                         log_path=out / (source.stem + "-compile.log"))
-            if result.returncode:
-                raise SystemExit(source.name + " compile failed:" + (result.stdout or "")[-4000:]
-                                 + (result.stderr or "")[-4000:])
-            adreno_objects.append(obj)
-        objects.extend(adreno_objects)
-        print(f"DaguA650Gmu: adreno skeleton {len(adreno_objects)} objects")
+    # 旧平台 glue（DaguA650Platform.cpp / DaguA650GmuEntry.c）和 Adreno650 骨架已删除，
+    # 仓库里不再保留副本：新框架 package/Gpu 自己走 M1/M2/M3 入口，不再链接旧 level 链。
 
     # The four NativeUfs link adapters are C++ too.
-    stubs_source = device / "package" / STUBS
+    stubs_source = device / "package" / "Gpu" / "kernel" / STUBS
     if not stubs_source.is_file():
         raise SystemExit(f"stub source missing: {stubs_source}")
     stubs_obj = out / "DaguGpuStubs.o"
@@ -256,6 +267,26 @@ def main():
         raise SystemExit("DaguGpuStubs compile failed:" + (result.stdout or "")[-4000:]
                          + (result.stderr or "")[-4000:])
     objects.append(stubs_obj)
+
+    # Component archives consumed by this carrier: device-common (DebugUtil) and
+    # the kernel half of the GPU rewrite. Expand every member so new files are
+    # picked up without editing this script.
+    for rel in ("dagu-common/libDaguCommon.a", "dagu-gpu-kernel/libDaguGpuKernel.a"):
+        comp_archive = tree / "build" / rel
+        if not comp_archive.is_file():
+            raise SystemExit(
+                f"DaguA650Gmu: {comp_archive} missing; run the component script first "
+                "(board.toml archives order)")
+        members = out / (Path(rel).stem + "-members")
+        if members.is_dir():
+            shutil.rmtree(members)
+        members.mkdir(parents=True)
+        subprocess.run(["xcrun", "ar", "x", str(comp_archive)], cwd=members, check=True)
+        found = sorted(members.glob("*.o"))
+        if not found:
+            raise SystemExit(f"DaguA650Gmu: {comp_archive} has no object members")
+        objects.extend(found)
+        print(f"DaguA650Gmu: merged {len(found)} objects from {rel}")
 
     archive = out / "libDaguA650Gmu.a"
     archive.unlink(missing_ok=True)
@@ -282,7 +313,7 @@ def main():
             "Run the build-native-ufs-dagu.py archive step first, or pass --no-carrier.")
     subprocess.run(["xcrun", "ar", "r", str(carrier), *[str(o) for o in objects]], check=True)
     carrier_listing = symbols(carrier)
-    for name in ("_A650GmuColdStart", "_dagu_a650_gmu_run"):
+    for name in ("_A650GmuColdStart",):
         if name not in carrier_listing:
             raise SystemExit(f"DaguA650Gmu: {name} missing from {carrier}")
     print(f"DaguA650Gmu: {carrier} <- " + " ".join(o.name for o in objects))

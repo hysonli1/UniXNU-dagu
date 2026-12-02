@@ -216,17 +216,37 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
 		        slots[0], slots[1], slots[2], slots[3]);
 	}
 	gValidationCalls++;
-	if (!gSurfDumped && surface) {
-		gSurfDumped = true;
-		dagu_dump_surface(surface);
+	/* 显示路径也写 step：fl22/fl23 的日志都停在 DAGU-SURF dump 附近，而 GPU 侧的 step 早就不再更新，
+	 * 说明死点可能在这里。硬复位没有"之后"，只能在动手前落一步。
+	 * 0x03=swap 校验观测，0x04=surface dump 之后。 */
+	{
+		extern int boot_log_step(uint32_t id, uint64_t arg) __attribute__((weak_import));
+		if (boot_log_step) {
+			(void)boot_log_step((0x03u << 16) | (gValidationCalls & 0xffffu),
+			                    ((uint64_t)reason << 32) | (uint64_t)(accepted ? 1 : 0));
+		}
 	}
-	if (!gSurfaceSlotsDumped && surface) {
-		gSurfaceSlotsDumped = true;
-		dagu_dump_surface_slots((const OSObject *)surface);
-	}
-	if (!gSurfaceProbed && surface) {
-		gSurfaceProbed = true;
-		dagu_probe_surface(surface);
+	/* 这三个 dump 是**逆向 IOSurface 布局时的一次性探针**，默认关闭：
+	 *   dagu_dump_surface_slots() 会把 surface 里每个"看起来落在内核堆区间"的 8 字节
+	 *   **当作指针直接解引用**；dagu_probe_surface() 同样会解引用候选地址。
+	 * 布局已经取到，留着它们只会在首次 swap 时读到失效/设备地址 —— 真机上表现就是
+	 * 一堆 DAGU-SURF 之后直接硬复位（2026-12-04 fl22，182s，panic_attempts=0）。
+	 * 需要重新逆向时用 boot arg `dagu-surf-probe=1` 显式打开。 */
+	uint32_t surfProbe = 0;
+	(void)PE_parse_boot_argn("dagu-surf-probe", &surfProbe, sizeof surfProbe);
+	if (surfProbe) {
+		if (!gSurfDumped && surface) {
+			gSurfDumped = true;
+			dagu_dump_surface(surface);
+		}
+		if (!gSurfaceSlotsDumped && surface) {
+			gSurfaceSlotsDumped = true;
+			dagu_dump_surface_slots((const OSObject *)surface);
+		}
+		if (!gSurfaceProbed && surface) {
+			gSurfaceProbed = true;
+			dagu_probe_surface(surface);
+		}
 	}
 }
 

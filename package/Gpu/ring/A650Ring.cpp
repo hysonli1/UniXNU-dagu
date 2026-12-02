@@ -1,0 +1,241 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Ring 传输层：把 PM4 包写入 ring、推进 CP_RB_WPTR 并等 CP 消费（rptr shadow 追上）。
+ *
+ * SK-01 从 cp/A650Cp.cpp 原样搬移；M4 再加三件事（对应审计 P1-7 / P0-2）：
+ *   1. `CP_RB_WPTR` 的 GMU fenced-write 重试。GMU 可以在任意时刻把 AHB 关掉
+ *      （休眠前 / power collapse），此时写 WPTR 会被**静默丢弃**；参考实现
+ *      NativeAdrenoRing::writeWptr 的做法是读 AHB_FENCE_STATUS、fenced 就清掉
+ *      再重写，最多 200 次。寄存器偏移与清位口见 include/A650Regs.h 的 GMU 段。
+ *   2. 互斥：入环 + 推 wptr_ + 写 WPTR 在 RingLock 内，超时 MMIO 诊断在锁外
+ *      （SubmitGate），避免“诊断读总线卡死时还攥着锁”。
+ *   3. 超时诊断补 CP_IB1_BASE/CP_IB1_REM/CP_PROTECT_STATUS/CP_SCRATCH。 */
+#include "A650Cp.h"
+#include "A650Layout.h"
+#include "A650Pm4.h"
+#include "A650Regs.h"
+#include "DebugUtil/DebugUtil.h"
+
+namespace dagu_gpu {
+
+namespace {
+
+using regs::kCpRbWptr;
+using regs::kCpRbRptr;
+using regs::kCpIntStatus;
+using regs::kCpHwFault;
+using regs::kCpProtectStatus;
+using regs::kCpScratch2;
+using regs::kCpIb1Base;
+using regs::kCpIb1BaseHi;
+using regs::kCpIb1Rem;
+using regs::kCpIb2Base;
+using regs::kCpIb2Rem;
+using regs::kRbbmInt0Status;
+using regs::kRbbmIntClearCmd;
+using regs::kRbbmStatus;
+using regs::kGmuAhbFenceStatus;
+using regs::kGmuAhbFenceClear;
+using layout::kRingBytes;
+
+/* AHB_FENCE_STATUS 的 bit0 = “fenced”（GPU 把 AHB 关了）。参考实现同样只读 bit0。 */
+constexpr UINT32 kAhbFenced        = 1u;
+/* 重试上限：与参考实现 writeWptr 的 `tries == 200` 对齐。每次重试前清一次
+ * fence 并重写 WPTR，所以 200 次已经覆盖了正常情况下 GMU 重新放开 AHB 的时延。 */
+constexpr UINT32 kFenceRetryLimit  = 200;
+
+} // namespace
+
+/* ---------------------------------------------------------------------------
+ * 入环：只做内存搬运 + 推进 wptr_。不碰寄存器、不等待（所以短小、可持锁）。
+ * 形状与参考实现 submitWords 一致：不跨边界拆包（包比剩余空间大就直接拒绝），
+ * 因为 CP 不支持一个 TYPE7 包被环尾裁成两半。
+ * ------------------------------------------------------------------------ */
+Result A650Cp::RingEnqueue(const UINT32 *pkt, UINT32 dwords, UINT32 *end_wptr)
+{
+    /* SubmitMeInit 在 ready_ 置位之前调用本函数，所以这里校验缓冲区已就绪，
+     * 而不检查 ready_（SubmitGate 自己在入口校验 ready_）。 */
+    if (!pkt || !dwords || !end_wptr || !ring_.cpu || !memptrs_.cpu) return Result::Argument;
+    auto *ring = static_cast<UINT32 *>(ring_.cpu);
+    const UINT32 ring_dwords = kRingBytes / 4;
+    if (dwords >= ring_dwords) return Result::Argument;
+    /* 与参考实现一致：正在被消化的 AV 指针 = (wptr_ - rptr) mod size。 */
+    auto *mp_r = static_cast<volatile UINT32 *>(memptrs_.cpu);
+    const UINT32 rptr_now = mp_r[0];
+    const UINT32 in_ring = rptr_now < ring_dwords ? (wptr_ - rptr_now) & (ring_dwords - 1) : 0;
+    /* 可写空间 = size - (在环量 + 1)。多留 1 词：ring 的“满”与“空”必须可区分。 */
+    if (dwords + in_ring + 1 > ring_dwords) {
+        /* 包放不下：这不是我们该悄悄吞掉的情形（调用方永远会在 fence 之前等消费）。 */
+        LOG_S_ERROR(TAG_GPU, "cp", "ring full: wptr=%u rptr=%u need=%u\n", wptr_, rptr_now, dwords);
+        return Result::Busy;
+    }
+    for (UINT32 i = 0; i < dwords; i++) ring[(wptr_ + i) % ring_dwords] = pkt[i];
+    wptr_ = (wptr_ + dwords) % ring_dwords;
+    *end_wptr = wptr_;
+    return Result::Ok;
+}
+
+/* ---------------------------------------------------------------------------
+ * WPTR 写入（GMU fenced-write 协议）。返回 Ok 表示“最后一次写没有遇到 fenced”，
+ * 或者“重试到上限时 fenced 还在”（此时按参考实现的做法照样放行 —— 真正的
+ * 判据是后面的 rptr 是否追上，而不是这次写）。
+ * ------------------------------------------------------------------------ */
+Result A650Cp::WriteWptrFenced(UINT32 value)
+{
+    io_.Write(Window::Gpu, kCpRbWptr * 4, value);
+    for (UINT32 tries = 0;; tries++) {
+        io_.Barrier();
+        const UINT32 status = io_.Read(Window::Gmu, kGmuAhbFenceStatus * 4);
+        /* 读回全 0/全 1 说明 GMU 窗口本身没映射好（或 GMU 已死）。这不是 fence
+         * 语义，继续重写也修不好；退回“按参考实现的宽容路径”并记一次 -1。 */
+        if (status == 0xffffffffu) {
+            wptr_retries_ = -1;
+            LOG_S_WARN(TAG_GPU, "cp", "GMU AHB_FENCE_STATUS reads 0xffffffff; WPTR fenced-write unknown\n");
+            io_.Barrier();
+            return Result::Ok;
+        }
+        if (!(status & kAhbFenced)) {
+            wptr_retries_ += (INT32)tries;
+            if (tries) {
+                LOG_S_INFO(TAG_GPU, "cp", "wptr %u fenced-write took %u retries\n", value, tries);
+            }
+            io_.Barrier();
+            return Result::Ok;
+        }
+        if (tries == kFenceRetryLimit) {
+            wptr_retries_ += (INT32)tries;
+            LOG_S_WARN(TAG_GPU, "cp", "wptr %u still fenced after %u retries (status=0x%x)\n",
+                       value, kFenceRetryLimit, status);
+            io_.Barrier();
+            return Result::Ok;
+        }
+        /* 先清 fence 位（STATUS+1 写 1，参考实现 GpuProbe.cpp:899-906），再原样重写。 */
+        io_.Write(Window::Gmu, kGmuAhbFenceClear * 4, 1u);
+        io_.Write(Window::Gpu, kCpRbWptr * 4, value);
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * RingKick：把“写 WPTR + 等 CP 消费到 want”做完。**必须**持锁调用。
+ * 只轮询 memptrs[0]（CP 写的 rptr shadow）：**不要**在循环里读 GPU 寄存器，
+ * CP 一旦出错把 AHB 从设备挂住，读 GPU 窗口会让 CPU 自己卡死（真机就是
+ * “日志定住、也不重启”）。寄存器等成功之后或超时、出锁之后再读。
+ * ------------------------------------------------------------------------ */
+Result A650Cp::RingKick(UINT32 want)
+{
+    io_.Barrier();
+    const Result wr = WriteWptrFenced(want);
+    if (wr != Result::Ok) return wr;
+    auto *mp = static_cast<volatile UINT32 *>(memptrs_.cpu);
+    for (UINT32 i = 0; i < kPollCount; i++) {
+        if (mp[0] == want) {
+            LOG_S_INFO(TAG_GPU, "cp", "ring submit: consumed (rptr=%u polls=%u wptr_retries=%d)\n",
+                       want, i + 1, wptr_retries_);
+            return Result::Ok;
+        }
+        io_.DelayUs(kPollDelayUs);
+    }
+    /* 超时：**不**在这里读诊断寄存器（可能挂总线）。返回 Timeout，由调用方
+     * 在释放锁之后调 RingTimeoutDiag。 */
+    return Result::Timeout;
+}
+
+/* ---------------------------------------------------------------------------
+ * 超时诊断（锁外）。真机上“包不被处理”时机器往往仍健康，读状态寄存器安全；
+ * 若读这里卡住，说明总线真的挂死了 —— 所以只读一轮，进循环就立刻返回。
+ * ------------------------------------------------------------------------ */
+VOID A650Cp::RingTimeoutDiag(UINT32 want)
+{
+    auto *mp = static_cast<volatile UINT32 *>(memptrs_.cpu);
+    const UINT32 cp_int = io_.Read(Window::Gpu, kCpIntStatus * 4);
+    const UINT32 cp_fault = io_.Read(Window::Gpu, kCpHwFault * 4);
+    const UINT32 cp_protect = io_.Read(Window::Gpu, kCpProtectStatus * 4);
+    const UINT32 cp_scratch = io_.Read(Window::Gpu, kCpScratch2 * 4);
+    const UINT32 ib1_base_lo = io_.Read(Window::Gpu, kCpIb1Base * 4);
+    const UINT32 ib1_base_hi = io_.Read(Window::Gpu, kCpIb1BaseHi * 4);
+    const UINT32 ib1_rem = io_.Read(Window::Gpu, kCpIb1Rem * 4);
+    const UINT32 ib2_base = io_.Read(Window::Gpu, kCpIb2Base * 4);
+    const UINT32 ib2_rem = io_.Read(Window::Gpu, kCpIb2Rem * 4);
+    const UINT32 wptr_reg = io_.Read(Window::Gpu, kCpRbWptr * 4);
+    const UINT32 rptr_reg = io_.Read(Window::Gpu, kCpRbRptr * 4);
+    const UINT32 rbbm_st = io_.Read(Window::Gpu, kRbbmInt0Status * 4);
+    const UINT32 rbbm_status = io_.Read(Window::Gpu, kRbbmStatus * 4);
+
+    /* CP_SCRATCH(2) 是 fence 包前面那条 TYPE4 写的 seq：它等于本次 seq 说明 CP
+     * 已经走过 IB 段、停在 fence 上（多半是 CACHE_FLUSH_TS 等内存写没回来）；
+     * 它是上一次的 seq 说明 CP 卡在更早的地方（IB 取指/解码）。 */
+    LOG_S_ERROR(TAG_GPU, "cp",
+                "ring timeout: want=%u mp0=%u wptr_reg=%u rptr_reg=%u scratch2=0x%x "
+                "cp_int=0x%x cp_fault=0x%x cp_protect=0x%x\n",
+                want, (UINT32)mp[0], wptr_reg, rptr_reg, cp_scratch,
+                cp_int, cp_fault, cp_protect);
+    LOG_S_ERROR(TAG_GPU, "cp",
+                "ring timeout: ib1=0x%llx rem=%u ib2=0x%x rem=%u rbbm_int=0x%x rbbm_status=0x%x\n",
+                (unsigned long long)(((UINT64)ib1_base_hi << 32) | ib1_base_lo),
+                ib1_rem, ib2_base, ib2_rem, rbbm_st, rbbm_status);
+
+    /* SMMU CB0 的故障状态：判断 CP 取 IB 时是否发生了翻译/权限故障。
+     * CBn_FSR 是 W1C 粘滞位，读完要清掉，否则下次会误以为还有故障。 */
+    const UINT32 cb_fsr = io_.Read(Window::Smmu, 0x8058);
+    const UINT32 cb_far_lo = io_.Read(Window::Smmu, 0x8060);
+    const UINT32 cb_far_hi = io_.Read(Window::Smmu, 0x8064);
+    const UINT32 cb_fsynr0 = io_.Read(Window::Smmu, 0x8068);
+    LOG_S_ERROR(TAG_GPU, "cp",
+                "ring timeout: cb0_fsr=0x%x(TF=%u AFF=%u PF=%u EF=%u) cb0_far=0x%llx "
+                "fsynr0=0x%x(IND=%u PNU=%u WNR=%u)\n",
+                cb_fsr,
+                (UINT32)((cb_fsr >> 1) & 1u), (UINT32)((cb_fsr >> 2) & 1u),
+                (UINT32)((cb_fsr >> 3) & 1u), (UINT32)((cb_fsr >> 4) & 1u),
+                (unsigned long long)(((UINT64)cb_far_hi << 32) | cb_far_lo), cb_fsynr0,
+                (UINT32)((cb_fsynr0 >> 6) & 1u), (UINT32)((cb_fsynr0 >> 5) & 1u),
+                (UINT32)((cb_fsynr0 >> 4) & 1u));
+    io_.Write(Window::Smmu, 0x8058, 0xffffffffu);   /* FSR 是 W1C */
+    /* RBBM_INT_0_STATUS(0x201) 不能用写清，唯一清位口是 RBBM_INT_CLEAR_CMD(0x37)。
+     * 不在这里清，每个 fence 包带的 IRQ 位（kEventIrq）会永久粘在状态寄存器里，
+     * 接上 GIC 后电平不掉 → 中断风暴（参考 GpuProbe.cpp:1006-1011）。
+     * CP_INTERRUPT_STATUS(0x823) 只读，原先那行 0xffffffff 写没有先例，删掉。 */
+    if (rbbm_st) io_.Write(Window::Gpu, kRbbmIntClearCmd * 4, rbbm_st);
+    io_.Barrier();
+}
+
+/* ---------------------------------------------------------------------------
+ * SubmitGate：带锁跑一次完整的“入环 → 等消费”，超时诊断在**释放锁之后**。
+ * 锁序：RingLock → RingEnqueue → RingKick → RingUnlock → RingTimeoutDiag。
+ * ------------------------------------------------------------------------ */
+Result A650Cp::SubmitGate(const UINT32 *pkt, UINT32 dwords)
+{
+    if (!ready_ || !pkt || !dwords) return Result::Argument;
+    RingLock();
+    UINT32 want = 0;
+    Result r = RingEnqueue(pkt, dwords, &want);
+    if (r == Result::Ok) r = RingKick(want);
+    else want = wptr_;
+    RingUnlock();
+    if (r == Result::Timeout) {
+        /* 锁已放开：诊断再卡也不会把别的提交者拖死。 */
+        RingTimeoutDiag(want);
+    }
+    return r;
+}
+
+/* RingSubmit：自检 / 诊断路径（SelfTest、SubmitDirect）用的入口，语义同 SubmitGate。 */
+Result A650Cp::RingSubmit(const UINT32 *pkt, UINT32 dwords)
+{
+    return SubmitGate(pkt, dwords);
+}
+
+Result A650Cp::RingStart()
+{
+    if (!ready_) return Result::Argument;
+    /* Nothing queued yet: re-kick the write pointer so a later submit starts from
+     * a known state, and report whether the CP is up to date. */
+    RingLock();
+    (void)WriteWptrFenced(wptr_);
+    RingUnlock();
+    io_.Barrier();
+    const UINT32 rptr = io_.Read(Window::Gpu, kCpRbRptr * 4);
+    LOG_S_INFO(TAG_GPU, "cp", "ring start: wptr=%u rptr=%u wptr_retries=%d\n",
+               wptr_, rptr, wptr_retries_);
+    return rptr == wptr_ ? Result::Ok : Result::Timeout;
+}
+
+} // namespace dagu_gpu

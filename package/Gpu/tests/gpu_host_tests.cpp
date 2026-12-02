@@ -1,0 +1,638 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* M0 host tests: the stage runner must be ordered, stop on failure, and unwind. */
+#include "A650Accelerator.h"
+#include "A650BoArena.h"
+#include "A650Layout.h"
+#include "A650Regs.h"
+#include "A650Io.h"
+#include "A650PlatformData.h"
+#include "A650Power.h"
+#include "A650Smmu.h"
+#include "A650SmmuPageTable.h"
+#include "A650Memory.h"
+#include "DaguTrace.h"
+#include "GpuDevice.h"
+#include "GpuMock.h"
+#include <cstdio>
+
+/* DebugUtil asks the kernel boot-arg parser for "debug-point-value". Host builds
+ * have no PE, so the parser must answer "not present" (BOOL false) and must not
+ * write through the value pointer. This is the host stand-in for
+ * PE_parse_boot_argn (declared extern "C" by DebugUtil.cpp). */
+extern "C" BOOL PE_parse_boot_argn(const CHAR8 *arg_string, VOID *arg_ptr, UINT32 max_len)
+{
+    (VOID)arg_string;
+    (VOID)arg_ptr;
+    (VOID)max_len;
+    return false;
+}
+
+using namespace dagu_gpu;
+
+/* Register field masks for the SMMU and stage-2 assertions below. The values come
+ * from the vendor arm-smmu-regs.h
+ * (refs/dagu/Xiaomi_Kernel_OpenSource/drivers/iommu/arm-smmu-regs.h) and the ARM
+ * VMSA VTCR layout: the tests pin the fields the driver owns and stay silent on
+ * reserved/handoff bits, so an encoding detail cannot masquerade as a contract. */
+namespace smmu_field {
+constexpr UINT32 kSAcrCacheLock = 1u << 26;
+
+constexpr UINT32 kScr0ClientPd = 1u << 0;
+constexpr UINT32 kScr0Gfre = 1u << 1;
+constexpr UINT32 kScr0Gfie = 1u << 2;
+constexpr UINT32 kScr0GcfgFre = 1u << 4;
+constexpr UINT32 kScr0GcfgFie = 1u << 5;
+constexpr UINT32 kScr0BsuMask = 3u << 14;
+
+constexpr UINT32 kSmrValid = 1u << 31;
+constexpr UINT32 kSmrMaskShift = 16;
+constexpr UINT32 kSmrMaskMask = 0x7fffu;
+constexpr UINT32 kSmrIdMask = 0x7fffu;
+
+constexpr UINT32 kS2crCbndxShift = 0;
+constexpr UINT32 kS2crCbndxMask = 0xffu;
+constexpr UINT32 kS2crTypeShift = 16;
+constexpr UINT32 kS2crTypeMask = 0x3u;
+constexpr UINT32 kS2crTypeTrans = 0u;
+constexpr UINT32 kS2crTypeFault = 2u;
+
+
+constexpr UINT32 kSctlrM = 1u << 0;
+constexpr UINT32 kSctlrTre = 1u << 1;
+constexpr UINT32 kSctlrAfe = 1u << 2;
+constexpr UINT32 kSctlrCfre = 1u << 5;
+constexpr UINT32 kSctlrCfie = 1u << 6;
+constexpr UINT32 kSctlrCfcfg = 1u << 7;
+
+/* ARM VMSA VTCR: T0SZ[5:0], SL0[7:6], IRGN0[9:8], ORGN0[11:10], SH0[13:12],
+ * TG0[15:14] (0 = 4K), PS[18:16], RES1[31]. */
+constexpr UINT32 kVtcrRes1 = 1u << 31;
+constexpr UINT32 kVtcrT0szMask = 0x3fu;
+constexpr UINT32 kVtcrSl0Shift = 6;
+constexpr UINT32 kVtcrSl0Mask = 0x3u;
+constexpr UINT32 kVtcrIrgn0Shift = 8;
+constexpr UINT32 kVtcrIrgn0Mask = 0x3u;
+constexpr UINT32 kVtcrOrgn0Shift = 10;
+constexpr UINT32 kVtcrOrgn0Mask = 0x3u;
+constexpr UINT32 kVtcrSh0Shift = 12;
+constexpr UINT32 kVtcrSh0Mask = 0x3u;
+constexpr UINT32 kVtcrTg0Shift = 14;
+constexpr UINT32 kVtcrTg0Mask = 0x3u;
+constexpr UINT32 kVtcrTg0_4k = 0u;
+constexpr UINT32 kVtcrPsShift = 16;
+constexpr UINT32 kVtcrPsMask = 0x7u;
+} // namespace smmu_field
+using namespace smmu_field;
+
+static INT32 failures;
+
+static VOID Check(BOOL ok, const CHAR8 *what)
+{
+    if (!ok) {
+        std::printf("FAIL %s\n", what);
+        failures++;
+    }
+}
+
+static VOID AdapterCallsKit()
+{
+    /* Zeroed registers: the kit must report a power failure instead of pretending. */
+    MockIo io;
+    A650Power power(io);
+    Check(power.CxOn() == Result::PowerFailed, "A650Power reports kit failure");
+    Check(power.ClocksOn() == Result::PowerFailed, "clocks require CX");
+}
+
+static VOID PlatformDataLoader()
+{
+    GpuPlatformData data{};
+    Check(LoadA650PlatformData(&data) == Result::Ok, "M1 loader succeeds without firmware");
+    Check(data.Validate() == Result::FirmwareFailed, "Validate still rejects missing firmware");
+    Check(data.base[(UINT32)Window::Gmu] == 0x03d6a000u, "GMU base from DTS");
+    Check(data.base[(UINT32)Window::Gpucc] == 0x03d90000u, "GPUCC base from DTS");
+    Check(data.gfx_level_words == 11 && data.gfx_level[0] == 0 && data.gfx_level[10] == 416, "gfx level table from cmd-db");
+    Check(data.mx_level_words == 9 && data.mx_level[1] == 16 && data.mx_level[8] == 416, "mx level table from cmd-db");
+    Check(data.bcm[1] == 0x50004 && data.bcm[3] == 0x50074, "BCM addresses from cmd-db");
+    Check(data.gfx_count == 8 && data.gfx[7].freq_khz == 670000 && data.gfx[7].rpmh_level == 320,
+          "8 GPU OPPs from the DTS table");
+    Check(data.mx_count == 2 && data.cx_count == 2, "2 GMU OPPs");
+}
+
+static VOID TraceAndBreakpoint()
+{
+    static CHAR8 line[256];
+    auto sink = [](VOID *cookie, const CHAR8 *text) {
+        (VOID)cookie;
+        std::snprintf((CHAR8 *)cookie, 256, "%s", text);
+    };
+    static UINT32 spins;
+    auto spin = [](VOID *) { spins++; };
+    GpuTraceFlags flags;
+    flags.diag = true;
+    flags.breakpoint_tag = "power-cx";
+    DaguTrace trace(sink, line, flags, spin, nullptr);
+
+    trace.Report("power-cx", Result::Ok);
+    Check(std::strstr(line, "node=power-cx") != nullptr, "trace reports node tag");
+    trace.Breakpoint("power-cx");
+    Check(spins == 1, "matching tag breaks once");
+    trace.Breakpoint("clocks");
+    Check(spins == 1, "other tag does not break");
+}
+
+static VOID ProbeDevicesOrder()
+{
+    MockBoard board;
+    RecordingTrace trace;
+    GpuDevice device(board, trace);
+    Check(device.ProbeDevices() == Result::Ok, "probe devices returns Ok");
+    Check(board.io && board.io->mapped, "probe maps windows");
+    Check(board.smmu && board.smmu->probed, "smmu probe called");
+    Check(board.gmu && board.gmu->probed, "gmu probe called");
+    Check(board.irq && board.irq->configured && board.irq->requested, "irq requested disabled");
+    Check(board.power == nullptr, "probe does not power on");
+    device.Stop();
+}
+
+static VOID InitOrder()
+{
+    MockBoard board;
+    RecordingTrace trace;
+    GpuDevice device(board, trace);
+    Check(device.Init() == Result::Argument, "init before probe rejected");
+    Check(device.ProbeDevices() == Result::Ok, "probe before init");
+    Check(device.Init() == Result::Ok, "init returns Ok");
+    Check(board.gmu->firmware_prealloc, "firmware prealloc called");
+    Check(board.memory && board.memory->gmu_domain, "gmu domain alloc called");
+    Check(board.gmu->hfi_inited, "hfi init called");
+    Check(board.irq->fault_inited, "fault detect init called");
+    Check(board.power == nullptr, "init does not power on");
+    device.Stop();
+}
+
+static VOID StartGmuOrder()
+{
+    MockBoard board;
+    RecordingTrace trace;
+    GpuDevice device(board, trace);
+    Check(device.ProbeDevices() == Result::Ok, "start-gmu probe");
+    Check(device.Init() == Result::Ok, "start-gmu init");
+    Check(device.StartGmu() == Result::Ok, "start-gmu returns Ok");
+    Check(board.power->cx_gdsc && board.power->gmu_clocks, "cx gdsc then gmu clocks");
+    Check(board.smmu->started && board.smmu->inited, "smmu started + context");
+    Check(board.smmu->maps == 4, "four gmu regions mapped");
+    Check(board.gmu->cold_boot, "monolithic gmu cold boot called");
+    Check(board.gmu->memory_attached, "gmu memory attached");
+    Check(board.gmu->oob && board.gmu->oob_enable, "oob set");
+    Check(board.smmu->inited, "start-gmu programs smmu context");
+    device.Stop();
+}
+
+static VOID StartGmuFwTimeout()
+{
+    MockBoard board;
+    RecordingTrace trace;
+    GpuDevice device(board, trace);
+    Check(device.ProbeDevices() == Result::Ok, "timeout probe");
+    Check(device.Init() == Result::Ok, "timeout init");
+    board.gmu->cold_boot_result = Result::Timeout;
+    Check(device.StartGmu() == Result::Timeout, "cold boot timeout propagates");
+    Check(!board.gmu->oob, "stops before oob");
+    device.Stop();
+}
+
+static VOID StartEngineOrder()
+{
+    MockBoard board;
+    RecordingTrace trace;
+    GpuDevice device(board, trace);
+    Check(device.ProbeDevices() == Result::Ok, "start-engine probe");
+    Check(device.Init() == Result::Ok, "start-engine init");
+    Check(device.StartEngine() == Result::Ok, "start-engine returns Ok");
+    Check(board.smmu->started, "smmu start called");
+    Check(board.irq->enabled, "irq enabled");
+    Check(board.cp->inited && board.cp->ring, "cp init + ring start");
+    Check(board.cp->self_tested, "cp self-test runs before zap");
+    Check(board.irq->polled, "irq status polled after self-test");
+    Check(dagu_gpu::AcceleratorPublished(), "publish is called and idempotent");
+    Check(board.zap->loaded, "zap loaded");
+    device.Stop();
+}
+
+static VOID StartEngineZapFails()
+{
+    MockBoard board;
+    RecordingTrace trace;
+    GpuDevice device(board, trace);
+    Check(device.ProbeDevices() == Result::Ok, "zap-fail probe");
+    Check(device.Init() == Result::Ok, "zap-fail init");
+    /* ZAP 缺失/不可用按"非安全模式继续"处理，不再致命。 */
+    board.zap->load_result = Result::Unsupported;
+    Check(device.StartEngine() == Result::Ok, "zap unavailable continues non-secure");
+    /* 真正的错误仍然要冒泡。 */
+    board.zap->load_result = Result::MemoryFailed;
+    Check(device.StartEngine() == Result::MemoryFailed, "real zap failure propagates");
+    device.Stop();
+}
+
+static Result FakeMap(VOID *cookie, Window window, ADDRESS, BYTES bytes, volatile UINT8 **base)
+{
+    static UINT8 storage[(UINT32)Window::Count][0x10000];
+    (VOID)cookie;
+    if (bytes > sizeof(storage[0])) return Result::MapFailed;
+    *base = storage[(UINT32)window];
+    return Result::Ok;
+}
+
+static VOID BootArgsAndIo()
+{
+    /* SK-04：A650BootArgs（结构化 boot-arg 解析器）已删除——真正的 boot arg 读取
+     * 走 PE_parse_boot_argn（见 kernel/DaguGpuStubs.cpp）。这里只保留 I/O 窗口用例。 */
+    GpuPlatformData data = MockData();
+    A650Io io(FakeMap, nullptr);
+    Check(io.Map(data) == Result::Ok, "io map");
+    io.Write(Window::Gmu, 0x10, 0xdeadbeef);
+    Check(io.Read(Window::Gmu, 0x10) == 0xdeadbeef, "io write/read");
+    Check(io.Read(Window::Gmu, 0x1000) == 0, "io bounds read");
+    Check(io.LastError() == Result::Argument, "io error recorded");
+    io.ClearError();
+    Check(io.LastError() == Result::Ok, "io error cleared");
+    io.Write(Window::Gmu, 0x1000, 1);
+    io.Unmap();
+    Check(io.WindowFor(Window::Gmu).base == nullptr, "io unmap");
+}
+
+static VOID A650SmmuStaticStart()
+{
+    GpuPlatformData data = MockData();
+    data.bytes[(UINT32)Window::Smmu] = 0x10000;
+    A650Io io(FakeMap, nullptr);
+    Check(io.Map(data) == Result::Ok, "smmu io map");
+    const UINT32 kSmr0Handoff = 0xdeadbeefu;
+    /* ID0 = 0x4c017e06 是这块板读回的真实值（NUMSMRG = 6，无 EXIDS）；
+     * ID2 = 0（IAS = OAS = 32 bit）：VTCR 必须从 ID 寄存器推导，不能写死。 */
+    io.Write(Window::Smmu, 0x20, 0x4c017e06u);
+    io.Write(Window::Smmu, 0x10, kSAcrCacheLock | 0x1u);   /* sACR with CACHE_LOCK */
+    io.Write(Window::Smmu, 0x00, 0xffffffffu);             /* sCR0 all ones */
+    io.Write(Window::Smmu, 0x800, kSmr0Handoff);           /* SMR0 handoff value */
+    io.Write(Window::Smmu, 0x810, 0xdeadbeefu);            /* SMR4 handoff value */
+
+    A650Smmu smmu(io, data);
+    Check(smmu.Probe(data) == Result::Ok, "smmu probe");
+    Check(smmu.Start() == Result::Ok, "smmu start");
+
+    /* Start() contract: unlock the stream table, then program the global
+     * configuration. Only the fields the driver owns are pinned. */
+    Check((io.Read(Window::Smmu, 0x10) & kSAcrCacheLock) == 0, "sACR cache lock cleared");
+    const UINT32 scr0 = io.Read(Window::Smmu, 0x00);
+    Check((scr0 & kScr0ClientPd) == 0, "sCR0 clientpd cleared");
+    const UINT32 faultIrqs = kScr0Gfre | kScr0Gfie | kScr0GcfgFre | kScr0GcfgFie;
+    Check((scr0 & faultIrqs) == faultIrqs, "sCR0 fault irqs enabled");
+    Check((scr0 & kScr0BsuMask) == 0, "sCR0 BSU cleared");
+    Check(io.Read(Window::Smmu, 0x800) == kSmr0Handoff, "handoff SMR untouched before InitContext");
+
+    Check(smmu.Map(0x60001000ull, 0x100000ull, 0x1000) == Result::Ok, "smmu map");
+    Check(smmu.InitContext() == Result::Ok, "smmu init context");
+
+    /* SMR/S2CR 契约（对照参考项目：精确匹配 + 两路 TBU 变体）：
+     * DT 的 <&kgsl_smmu 4/5 0x400> 里 0x400 是 TBU 选择位，SMR.MASK 只有 5 位，
+     * 装不下它，所以每条流按精确匹配登记，并且 4/0x404、5/0x405 都要有。
+     * S2CR 不能写 TYPE=BYPASS：本 SoC 家族固件上 BYPASS 读回是 FAULT。 */
+    const UINT32 gmuSids[6] = {0, 0x400, 1, 0x401, 5, 0x405};
+    for (UINT32 i = 0; i < 6; i++) {
+        const UINT32 smr = io.Read(Window::Smmu, 0x800 + i * 4);
+        const UINT32 s2cr = io.Read(Window::Smmu, 0xc00 + i * 4);
+        Check((smr & kSmrValid) != 0, "GMU SMR valid");
+        Check((smr & kSmrIdMask) == gmuSids[i], "SMR is exact for its stream ID");
+        Check(((smr >> kSmrMaskShift) & kSmrMaskMask) == 0, "GMU SMR uses exact match (mask 0)");
+        Check(((s2cr >> kS2crTypeShift) & kS2crTypeMask) == kS2crTypeTrans, "stream uses TRANS");
+        Check(((s2cr >> kS2crCbndxShift) & kS2crCbndxMask) == 0, "stream uses CB0");
+    }
+    /* 6 个槽全用上了（GPU 4 + GMU 2）；没有多余槽位可查，逻辑保留以便将来槽数变化。 */
+    for (UINT32 idx = 6; idx < 6; idx++) {
+        Check((io.Read(Window::Smmu, 0x800 + idx * 4) & kSmrValid) == 0, "unused SMR slot is invalid");
+        const UINT32 s2cr = io.Read(Window::Smmu, 0xc00 + idx * 4);
+        Check(((s2cr >> kS2crTypeShift) & kS2crTypeMask) == kS2crTypeFault, "unused S2CR is FAULT");
+    }
+
+    /* 这台 SMMU 是 S1-only（ID0.S2TS=0、ID1.NUMS2CB=0），CBAR.Type 必须是
+     * 1 = S1_TRANS_S2_BYPASS，值 0x1f300（与 ArmSmmu4K kit 编码一致）。 */
+    const UINT32 cbar = io.Read(Window::Smmu, 0x1000);
+    Check(((cbar >> 16) & 0x3u) == 1u, "CBAR0 Type = S1_TRANS_S2_BYPASS");
+    Check((cbar & 0x3fu) == 0u, "CBAR0 CBNDX = 0");
+    Check((io.Read(Window::Smmu, 0x1800) & 1u) == 1u, "CBA2R AArch64");
+    /* stage-1 TCR：4K 粒、T0SZ=32、SH0=outer、IRGN0/ORGN0=NC、EPD1=1。 */
+    Check(io.Read(Window::Smmu, 0x8030) == 0x80802020u, "CB0 TCR is stage-1 4K/32-bit/NC");
+    Check(io.Read(Window::Smmu, 0x8010) == 0x00038011u, "CB0 TCR2 PS/flags");
+    Check(io.Read(Window::Smmu, 0x8038) == 0x0000ff44u, "CB0 MAIR0 attr0 = Normal NC");
+    const UINT64 ttbr0 = ((UINT64)io.Read(Window::Smmu, 0x8024) << 32) | io.Read(Window::Smmu, 0x8020);
+    Check((ttbr0 >> 48) == 1ull, "CB0 TTBR0 carries ASID 1");
+    Check((ttbr0 & 0xfffu) == 0u, "CB0 TTBR0 root is 4K aligned");
+    const UINT32 sctlr = io.Read(Window::Smmu, 0x8000);
+    Check((sctlr & kSctlrM) != 0, "CB0 SCTLR.M set");
+    /* GMU 的 context bank 必须是 no-stall：kgsl_gmu.c:298-304 明确
+     * "Disable stall on fault for the GMU context bank. This sets SCTLR.CFCFG = 0."
+     * CFCFG=1 会让翻译失败停住访问，没有 fault handler 时表现为总线挂死。 */
+    Check((sctlr & kSctlrCfcfg) == 0, "CB0 SCTLR CFCFG clear (no-stall)");
+    Check((sctlr & (kSctlrCfie | kSctlrCfre)) == (kSctlrCfie | kSctlrCfre),
+          "CB0 SCTLR CFIE/CFRE set");
+    Check((sctlr & (kSctlrAfe | kSctlrTre)) == (kSctlrAfe | kSctlrTre), "CB0 SCTLR AFE/TRE");
+    /* stage-1 需要的 HUPCF/ASIDPNE，与 kit 的 0x1167 一致。 */
+    Check((sctlr & (1u << 12)) != 0, "CB0 SCTLR ASIDPNE set");
+}
+
+static VOID A650MemoryRegions()
+{
+    A650Memory mem;
+    GpuPlatformData data = MockData();
+    Check(mem.GmuDomainAlloc(data) == Result::Ok, "memory allocate");
+
+    /* Kit contract (A650GmuConfigValidate): the GMU icache region must sit at
+     * IOVA 0x4000, be at least 0x10000 bytes, 4K aligned and inside the GMU's
+     * 16 MiB window. The exact size is the allocator's choice, so only the
+     * contract is asserted: aligned, and large enough for the firmware cache. */
+    const GpuRegion &icache = mem.Icache();
+    Check(icache.cpu != nullptr && icache.pa != 0, "icache is backed");
+    Check(icache.iova == 0x4000ull, "icache iova is the kit's GMU cache IOVA");
+    Check((icache.bytes & 0xfffull) == 0, "icache is 4K aligned");
+    Check(icache.bytes >= 0x10000u, "icache covers the firmware cache");
+    Check(icache.iova + icache.bytes <= 0x1000000ull, "icache fits the GMU 16 MiB window");
+
+    /* The dummy page is fixed by the kit; log/HFI are exactly 16 KiB because
+     * their sizes are programmed into the firmware, but their IOVAs are free. */
+    /* dummy 的 iova 由 kit 固定；大小取 16 KiB（同型机工作实现），
+     * 固件的共享内存探测会往 0x60000000 起始处写 4 个字。 */
+    /* icache 必须给满 0xFFC000（0x4000..0x1000000）：固件会访问 cache 区高位，
+     * 给 2 MiB 时实测 far=0xA4A1E0 触发 translation fault。这里的断言以前只查
+     * ">= 0x10000"，旧值也能过，正是那次真机故障漏网的原因。 */
+    Check(mem.Icache().iova == 0x4000ull && mem.Icache().bytes == 0xFFC000ull &&
+          mem.Icache().iova + mem.Icache().bytes == 0x1000000ull,
+          "icache is exactly 16MiB-16KiB ending at 0x1000000");
+    Check(mem.Dummy().iova == 0x60000000ull && mem.Dummy().bytes >= 0x1000u,
+          "dummy page at the kit's dummy IOVA");
+    Check(mem.Log().bytes == 0x4000u && mem.Hfi().bytes == 0x4000u,
+          "log/hfi are the kit's 16 KiB");
+    const BOOL log_before_hfi = mem.Log().iova + mem.Log().bytes <= mem.Hfi().iova;
+    const BOOL hfi_before_log = mem.Hfi().iova + mem.Hfi().bytes <= mem.Log().iova;
+    Check((log_before_hfi || hfi_before_log) &&
+              (mem.Log().iova & 0xfffull) == 0 && (mem.Hfi().iova & 0xfffull) == 0,
+          "log/hfi iovas are disjoint and 4K aligned");
+
+    Check(mem.Clean(mem.Hfi()) == Result::Ok, "host clean ok");
+    mem.Free();
+    Check(mem.Icache().cpu == nullptr, "memory free");
+}
+
+/* The page table is only observable through Alloc/Map/Free/Root/RootPa: the
+ * class has no Lookup(iova), so this asserts the mapper's contract (validation,
+ * table shape, remap, release) instead of decoding descriptor pointers the way
+ * the old reinterpret_cast walk did. */
+/* A2 收敛后的单一来源契约：这些值一旦散落回各文件，就会出现"改一处忘另一处"
+ * 的映射/使用者不一致（真机表现为设备访问未映射地址）。 */
+/* BO arena 的地址空间契约：窗口必须落在已验证可翻译的 L1[1]，且与 CP 的块不重叠。
+ * 这里只检查常量与参数校验（host 上不分配物理内存）。 */
+static VOID A650BoArenaContract()
+{
+    using namespace dagu_gpu;
+    Check((A650BoArena::kBoWindowIova >> 30) == 1ull, "bo window lives in L1[1]");
+    Check(A650BoArena::kBoWindowIova >= 0x70000000ull, "bo window starts above cp buffers");
+    Check(A650BoArena::kBoWindowIova + A650BoArena::kBoWindowBytes <= 0x80000000ull,
+          "bo window stays inside L1[1]");
+    Check(A650BoArena::kMaxBoShift == 28, "single BO cap is 256 MiB");
+
+    /* ---- BO 粒度契约（R1 根因，2026-12-04）----
+     * 内核页是 4 KiB，BO 字节数必须**原样**使用：客户端请求 0x5000 就分配 0x5000。
+     * 旧的 `kAllocAlign = 0x4000` 把 0x5000 静默圆成 0x8000，而 Turnip 的 VA 树只切走 0x5000
+     * （`tu_knl_darwin.cc:713/716` 用 `os_page_size` 对齐，fl34 的 `0x70005000` 证明它是 4096），
+     * 于是下一笔 BO 必然撞出 overlap=0x3000。这里的用例就是“不再静默膨胀”的回归锁。 */
+    Check(A650BoArena::kMinAlignLog2 == 12 && A650BoArena::kMaxAlignLog2 == 24,
+          "bo align range is 4 KiB..16 MiB");
+    Check(A650BoArena::ValidateAlloc(0, 12) == Result::Argument, "alloc rejects zero bytes");
+    Check(A650BoArena::ValidateAlloc(0x1001, 12) == Result::Argument,
+          "alloc rejects non-4K bytes instead of rounding up");
+    Check(A650BoArena::ValidateAlloc(0x1000 | 0x800, 12) == Result::Argument,
+          "alloc rejects 4K+2K (would round to 8K)");
+    Check(A650BoArena::ValidateAlloc((1ull << A650BoArena::kMaxBoShift) + 0x1000, 12) ==
+              Result::Argument,
+          "alloc rejects bytes above the single-BO cap");
+    Check(A650BoArena::ValidateAlloc(1ull << A650BoArena::kMaxBoShift, 12) == Result::Ok,
+          "alloc accepts exactly the single-BO cap");
+    Check(A650BoArena::ValidateAlloc(0x1000, 11) == Result::Argument,
+          "alloc rejects align_log2 below 12");
+    Check(A650BoArena::ValidateAlloc(0x1000, 25) == Result::Argument,
+          "alloc rejects align_log2 above 24");
+    Check(A650BoArena::ValidateAlloc(0x1000, 12) == Result::Ok, "4 KiB BO is legal");
+    /* ★ 关键用例：20 KiB（不是 16 KiB 的整数倍）必须被接受，且分配字节数等于请求值。 */
+    Check(A650BoArena::ValidateAlloc(0x5000, 12) == Result::Ok,
+          "20 KiB BO is legal (0x5000 must NOT be rounded to 0x8000)");
+    Check(A650BoArena::ValidateAlloc(0x20000, 24) == Result::Ok, "128 KiB BO with 16 MiB align is legal");
+
+    A650BoArena arena;
+    UINT64 handle = 0;
+    UINT64 va = 0;
+    Check(!arena.Ready(), "arena not ready before Init");
+    Check(arena.Init(nullptr) == Result::Argument, "arena rejects null smmu");
+    Check(arena.Alloc(0x1000, 12, 1, &handle) == Result::Argument, "alloc rejected while not ready");
+    Check(arena.Free(0) == Result::Argument, "free rejects token 0");
+    Check(arena.Lookup(1, &va, nullptr) == Result::Argument, "unknown handle is not found");
+
+    /* ---- 归属粒度契约：连接实例，不是 pid（G2 / fl36）----
+     * 真机证据：同一个 backboardd 先建长寿命 `open#5`（0x4147，持有 BoMap/BoCpuMap
+     * 所需的全部 BO），随后反复开关 0-call 短连接 `open#6/#7/#8`
+     * （0x41476814 / 0x41476802 / 0x41476803）。按 pid 回收时，短连接的 clientClose
+     * 把长连接的 BO 一起 Free 掉 ⇒ 长连接的下一次 BoCpuMap/BoMap 拿到
+     * `0xe00002c2 BadArgument`（`map refused (unknown handle)`）⇒ `SIGABRT`（xstat=0x6）。
+     * 这里的用例锁住新签名的边界：`owner_client == nullptr` 的内核内部缓冲永不回收，
+     * 且"该连接名下没有 BO"时必须返回 0 —— pid 相同不能成为回收理由。 */
+    Check(arena.ReleaseAllFor(nullptr) == 0,
+          "ReleaseAllFor(nullptr) releases nothing (kernel-internal buffers are unowned)");
+    Check(arena.ReleaseAllFor(nullptr, 58) == 0,
+          "ReleaseAllFor(nullptr, pid) still releases nothing (pid must not gate ownership)");
+    Check(arena.ReleaseAllFor(&arena, 58) == 0,
+          "ReleaseAllFor of a client that owns no BO releases nothing");
+    Check(arena.ReleaseAllFor(&va, 58) == 0,
+          "ReleaseAllFor of another client instance releases nothing");
+    /* 空/未知 handle 的 SetOwner 必须是无操作（不越界、不改别人的槽）。 */
+    arena.SetOwner(0, &arena, 58);
+    arena.SetOwner(1, &arena, 58);
+    Check(arena.ReleaseAllFor(&arena, 58) == 0,
+          "SetOwner on unknown handles does not register ownership");
+    Check(arena.Live() == 0, "arena stays empty after ownership boundary checks");
+
+    /* ---- F2：跨 owner 操作必须被拒（host 上也能测：不分配物理内存也能走完
+     * 归属校验的分支）----
+     * 关键用例是 token：token = slot+1 可枚举，旧实现 HandleForToken 不带 owner
+     * 就返回 handle ⇒ 任何连接都能把别人 BO 的物理页 IOConnectMapMemory64 进来。 */
+    static int ownerA, ownerB;          /* 两个“连接实例”，只当身份用 */
+    UINT32 tok = 0;
+    Check(arena.HandleForToken(1, &va, &ownerA) == Result::Argument,
+          "HandleForToken on an empty arena is refused");
+    Check(arena.HandleForToken(0, &va, &ownerA) == Result::Argument, "HandleForToken(0) refused");
+    Check(arena.CpuToken(1, &tok, &ownerA) == Result::Argument, "CpuToken with owner on unknown handle refused");
+    Check(arena.Free(1, &ownerB) == Result::Argument, "Free with owner on unknown handle refused");
+    Check(arena.Unmap(1, &ownerB) == Result::Argument, "Unmap with owner on unknown handle refused");
+    Check(arena.Map(1, 0x70000000ull, 1, 1, 3, &ownerA) == Result::Argument,
+          "Map with owner on unknown handle refused");
+    Check(arena.Lookup(1, &va, nullptr, &ownerA) == Result::Argument,
+          "Lookup with owner on unknown handle refused");
+    Check(arena.SetMetadata(1, "x", 1, &ownerA) == Result::Argument,
+          "SetMetadata with owner on unknown handle refused");
+    UINT32 got = 0;
+    char text[8] = {0};
+    Check(arena.GetMetadata(1, text, sizeof text, &got, &ownerA) == Result::Argument,
+          "GetMetadata with owner on unknown handle refused");
+#ifdef DAGU_GPU_KERNEL
+    {
+        IOMemoryDescriptor *md = nullptr;
+        Check(arena.Descriptor(1, &md, &ownerA) == Result::Argument,
+              "Descriptor with owner on unknown handle refused");
+    }
+#endif
+    /* owner == nullptr 只留给内核自检：同样的未知句柄也是拒绝（不是“放行一切”）。 */
+    Check(arena.Free(1, nullptr) == Result::Argument, "Free(nullptr owner) on unknown handle still refused");
+    Check(arena.Live() == 0, "F2 refusals do not create entries");
+}
+
+static VOID A650LayoutContract()
+{
+    using namespace dagu_gpu;
+    Check(layout::kIcacheIova == 0x4000ull, "icache iova is 0x4000");
+    Check(layout::kIcacheIova + layout::kIcacheBytes == 0x1000000ull,
+          "icache covers up to 16 MiB (fw far 0xa4a1e0 must be inside)");
+    Check(layout::kIcacheBytes == 0xFFC000, "icache size is 0xFFC000 exactly");
+    Check(layout::kDummyIova == 0x60000000ull && layout::kLogIova == 0x60004000ull &&
+          layout::kHfiIova == 0x60008000ull, "gmu data regions are contiguous 16 KiB slots");
+    Check((layout::kSqeIova >> 30) == 1ull, "cp buffers live in L1[1] (proven translatable)");
+    Check(layout::kSqeBytes == 0x13000 && layout::kRingBytes == 0x8000 &&
+          layout::kMemptrsBytes == 0x1000 && layout::kScratchBytes == 0x1000,
+          "cp buffer sizes match the allocation sites");
+
+    Check(regs::kCpRbBase == 0x800 && regs::kCpRbWptr == 0x807 && regs::kCpSqeCntl == 0x808,
+          "cp ring/sq registers");
+    Check(regs::kRbbmInt0Mask == 0x038 && regs::kRbbmInt0Status == 0x201,
+          "rbbm interrupt registers");
+    Check(regs::kCpIntStatus == 0x823 && regs::kCpHwFault == 0x821, "cp status registers");
+}
+
+static VOID A650PageTableContract()
+{
+    A650SmmuPageTable pt;
+
+    /* No mapping before the root table exists. */
+    Check(pt.Map(0x60001000ull, 0x100000ull, 0x1000, A650SmmuPageTable::kLeafPriv) == Result::Argument, "map before alloc rejected");
+    Check(pt.Alloc() == Result::Ok, "page table alloc");
+    Check(pt.Alloc() == Result::Ok, "alloc is idempotent");
+
+    const UINT64 root_pa = pt.RootPa();
+    Check(root_pa != 0 && (root_pa & 0xfffull) == 0, "root PA recorded and page aligned");
+
+    /* A mapper accepts page-aligned runs and rejects what it cannot encode. */
+    Check(pt.Map(0x60001000ull, 0x100000ull, 0x2000, A650SmmuPageTable::kLeafPriv) == Result::Ok, "map two pages");
+    Check(pt.Map(0x60001800ull, 0x100000ull, 0x1000, A650SmmuPageTable::kLeafPriv) == Result::Argument, "unaligned iova rejected");
+    Check(pt.Map(0x60001000ull, 0x100001ull, 0x1000, A650SmmuPageTable::kLeafPriv) == Result::Argument, "unaligned pa rejected");
+    Check(pt.Map(0x60001000ull, 0x100000ull, 0, A650SmmuPageTable::kLeafPriv) == Result::Argument, "empty range rejected");
+
+    /* 叶子权限位契约：默认映射用 AP=0b00（EL1 专属），显式请求时用 AP[1]=1。
+     * GMU 侧一直用前者且真机可工作；CP 取指可能需要后者，两者不能混为一谈。 */
+    Check(A650SmmuPageTable::kLeafPriv == 0xE03ull, "privileged leaf bits are 0xE03");
+    Check(A650SmmuPageTable::kLeafUnpriv == 0xE43ull, "unprivileged leaf bits are 0xE43");
+    Check((A650SmmuPageTable::kLeafPriv & ~A650SmmuPageTable::kLeafUnpriv) == 0,
+          "unpriv leaf differs only by AP[1](bit6)");
+    Check((A650SmmuPageTable::kLeafUnpriv & 0x40ull) != 0, "unpriv leaf sets AP[1]");
+
+    /* ---- GAP-10：LeafUnprivFor(writeback, shareability) 契约 ----
+     * 硬件口径：MAIR0 = 0x0000ff44（小端）⇒ Attr0 = 0x44 Normal NC、Attr1 = 0xFF
+     * Normal WB-RWA。叶子 [4:2]=AttrIndx、[9:8]=SH。
+     *   (0, 2) = valid|AP[1]|AF|nG|AttrIndx0|SH=outer = 0xE43（= 旧 kLeafUnpriv，逐位回归）
+     *   (1, 3) = 同上但 AttrIndx1|SH=inner      = 0xF47
+     * 这两条锁住“wb/share 真的编码进叶子”，也锁住 MAIR 字节序没被写反。 */
+    Check(A650SmmuPageTable::LeafUnprivFor(0, 2) == 0xE43ull,
+          "LeafUnprivFor(0,2) == 0xE43 (Normal NC + outer shareable)");
+    Check(A650SmmuPageTable::LeafUnprivFor(1, 3) == 0xF47ull,
+          "LeafUnprivFor(1,3) == 0xF47 (Normal WB-RWA + inner shareable)");
+    Check(A650SmmuPageTable::LeafUnprivFor(0, 2) == A650SmmuPageTable::kLeafUnpriv,
+          "LeafUnprivFor(0,2) is bit-identical to the pre-GAP-10 kLeafUnpriv");
+    Check(A650SmmuPageTable::LeafUnprivFor(1, 2) == 0xE47ull,
+          "LeafUnprivFor(1,2) sets AttrIndx=1 only");
+    Check(((A650SmmuPageTable::LeafUnprivFor(1, 3) >> 2) & 0x7ull) == 1ull,
+          "writeback=1 selects MAIR attr1 (AttrIndx=1)");
+    Check(((A650SmmuPageTable::LeafUnprivFor(0, 3) >> 2) & 0x7ull) == 0ull,
+          "writeback=0 selects MAIR attr0 (AttrIndx=0)");
+    Check(((A650SmmuPageTable::LeafUnprivFor(1, 3) >> 8) & 0x3ull) == 3ull,
+          "SH[9:8] carries shareability");
+    /* 两个叶子只在 AttrIndx / SH 上不同：不能顺手改动 AP/AF/nG（那会改变访问权限）。 */
+    const UINT64 maskOther = ~((0x7ull << 2) | (0x3ull << 8));
+    Check((A650SmmuPageTable::LeafUnprivFor(0, 2) & maskOther) ==
+              (A650SmmuPageTable::LeafUnprivFor(1, 3) & maskOther),
+          "wb/share only touch AttrIndx and SH bits");
+
+    /* Contract: a mapped iova's L1 slot holds a valid table descriptor and an
+     * iova that was never mapped leaves its slot empty. (Deeper levels are not
+     * reachable through the product API, so the mapped PA itself cannot be
+     * asserted here; see the report's gap note about Lookup().) */
+    UINT64 *root = pt.Root();
+    Check(root != nullptr, "root table exposed");
+    Check((root[(0x60001000ull >> 30) & 0x1ff] & 3ull) == 3ull,
+          "mapped iova has a valid L1 table descriptor");
+    Check(root[(0x20000000ull >> 30) & 0x1ff] == 0, "unmapped L1 slot stays empty");
+
+    /* Remapping an already-mapped range must update it, not fail. */
+    Check(pt.Map(0x60001000ull, 0x200000ull, 0x2000, A650SmmuPageTable::kLeafPriv) == Result::Ok, "remap same range");
+
+    pt.Free();
+    Check(pt.Root() == nullptr && pt.RootPa() == 0, "free releases the root table");
+}
+
+/* VTCR is decoded by the hardware field by field: assert that the encoder
+ * derives every field from the ID2 nibbles and keeps a 4K, 3-level, WBWA-walk
+ * stage 2, instead of pinning a whole-register constant. */
+static VOID CheckVtcr(UINT32 id2, UINT32 ias, UINT32 ps, const CHAR8 *what)
+{
+    const UINT32 vtcr = A650Smmu::VtcrFromId2(id2);
+    Check((vtcr & kVtcrRes1) != 0, what);
+    Check((vtcr & kVtcrT0szMask) == (64u - ias), what);
+    Check(((vtcr >> kVtcrSl0Shift) & kVtcrSl0Mask) == 1u, what);
+    Check(((vtcr >> kVtcrTg0Shift) & kVtcrTg0Mask) == kVtcrTg0_4k, what);
+    Check(((vtcr >> kVtcrPsShift) & kVtcrPsMask) == ps, what);
+    Check(((vtcr >> kVtcrSh0Shift) & kVtcrSh0Mask) == 3u, what);
+    Check(((vtcr >> kVtcrIrgn0Shift) & kVtcrIrgn0Mask) == 1u, what);
+    Check(((vtcr >> kVtcrOrgn0Shift) & kVtcrOrgn0Mask) == 1u, what);
+}
+
+static VOID VtcrEncoding()
+{
+    /* ID2[3:0] = IAS, ID2[7:4] = OAS; PS 0 = 32, 1 = 36, 2 = 40, 3 = 42. */
+    CheckVtcr(0x22, 40, 2, "VTCR 40/40-bit");
+    CheckVtcr(0x00, 32, 0, "VTCR 32/32-bit");
+    CheckVtcr(0x11, 36, 1, "VTCR 36/36-bit");
+    CheckVtcr(0x33, 42, 3, "VTCR 42/42-bit");
+    /* Reserved size codes have no legal VTCR. */
+    Check(A650Smmu::VtcrFromId2(0xff) == 0, "reserved IAS has no VTCR");
+    Check(A650Smmu::VtcrFromId2(0x2f) == 0, "reserved OAS has no VTCR");
+}
+
+INT32 main()
+{
+    AdapterCallsKit();
+    PlatformDataLoader();
+    ProbeDevicesOrder();
+    InitOrder();
+    StartGmuOrder();
+    StartGmuFwTimeout();
+    StartEngineOrder();
+    StartEngineZapFails();
+    TraceAndBreakpoint();
+    BootArgsAndIo();
+    A650SmmuStaticStart();
+    A650MemoryRegions();
+    A650LayoutContract();
+    A650BoArenaContract();
+    A650PageTableContract();
+    VtcrEncoding();
+    if (failures) {
+        std::printf("%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("gpu M0 host tests: ok\n");
+    return 0;
+}

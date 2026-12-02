@@ -1,0 +1,38 @@
+diff -ruN a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+--- a/crates/metal2vulkan-runtime/src/floor.rs	2026-12-03 19:07:24
++++ b/crates/metal2vulkan-runtime/src/floor.rs	2026-12-03 19:07:24
+@@ -533,7 +533,6 @@
+     feature!(core.shader_int16 => ShaderInt16),
+     feature!(vulkan12.shader_int8 => ShaderInt8),
+     feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
+-    feature!(vulkan12.storage_buffer8_bit_access => StorageBuffer8BitAccess),
+     feature!(vulkan12.scalar_block_layout => ScalarBlockLayout),
+     feature!(vulkan12.uniform_buffer_standard_layout => UniformBufferStandardLayout),
+     feature!(vulkan12.vulkan_memory_model => VulkanMemoryModel),
+@@ -667,6 +666,12 @@
+ /// two forms; no other feature does.
+ pub(crate) const OPTIONAL: &[Feature] = &[
+     feature!(vulkan12.shader_float16 => ShaderFloat16),
++    /* A6xx (Adreno 6xx) has no 8-bit storage buffers: Turnip reports
++     * storageBuffer8BitAccess = false there (freedreno_devices.py sets storage_8bit only for
++     * a7xx_base), and Metal has no 8-bit storage buffers either. The runtime only uses the
++     * feature to choose a u8 narrow view; without it, values are composed from words
++     * (memory/views.rs), which every profile allows. Keep it where the device reports it. */
++    feature!(vulkan12.storage_buffer8_bit_access => StorageBuffer8BitAccess),
+     feature!(core.shader_storage_image_read_without_format => ShaderStorageImageReadWithoutFormat),
+     feature!(vulkan12.shader_buffer_int64_atomics => ShaderBufferInt64Atomics),
+     feature!(vulkan12.shader_shared_int64_atomics => ShaderSharedInt64Atomics),
+diff -ruN a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs	2026-12-03 19:07:24
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs	2026-12-03 19:07:24
+@@ -583,10 +583,6 @@
+             feature(V11, "storageBuffer16BitAccess"),
+         ),
+         (
+-            |f| f.vulkan12.storage_buffer8_bit_access = vk::FALSE,
+-            feature(V12, "storageBuffer8BitAccess"),
+-        ),
+-        (
+             |f| f.vulkan12.scalar_block_layout = vk::FALSE,
+             feature(V12, "scalarBlockLayout"),
+         ),

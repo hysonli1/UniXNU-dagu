@@ -1,0 +1,68 @@
+Subject: dagu iPadOS 17 / Adreno 650 (A650, XR10 550..555) Metal frontend
+applies-to: drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
+port-from: j716f (SM8150, iPadOS 17.7.11 21H461) hardware-verified M3.7 frontend set
+
+ - XR10 color attachment formats 550..555 become MTLPixelFormatRGBA16Float in render pipeline
+   descriptors: metal2vulkan refuses framebuffer-fetch (iOS 17 QuartzCore luma_boost_lph on
+   Pb3a8/f550) and blended pipelines on 550..555, and metal2vulkan-runtime cannot allocate
+   550..555 targets (Apple XR10 is an on-tile half4, i.e. RGBA16Float, representation).
+ - iOS 17 pipeline state objects ask the library for
+   newFunctionWithName:constantValues:pipelineLibrary:error:; implement it and ignore the
+   pipeline library (it changes compilation speed, not the specialisation).
+ - The iOS 17 render server (backboardd) publishing its stderr log reopens fd 2, which is an
+   EXC_GUARD (ns=25 code=0xdd): keep renderStderr false there.
+ - Diagnosis: GpuTraceProblem carries 6 parts (528 B) and gFirstProblem holds 720 bytes, so a
+   full refusal text reaches the kernel GPU ring instead of being cut at 176 characters.
+
+--- a/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -657,7 +657,7 @@
+ static std::mutex gProblemLock;
+ static char gLastProblems[2][200];
+ // The process's first problem, kept: a client process has no telemetry table, and its first refusal is usually the cause of the rest.
+-static char gFirstProblem[200];
++static char gFirstProblem[720];
+ // Called once with the first problem, on the thread that hit it: a polling reader missed WidgetRenderer's, which crashed within its first second.
+ void (*native_bridge_metal_problem_hook)(const char *);
+ // Shader priming's thread: its refusals (a vertex function primed without the vertex descriptor its app gives it) are counted, not
+@@ -699,7 +699,7 @@
+  // whose crash follows a nil Metal object (iconservicesagent in untagged-102cb4a069).
+  if(gpuTraceOn() && gFrameTransport) {
+   const char *text=what.UTF8String?:"?";const size_t length=strlen(text);
+-  for(uint64_t part=0;part<2 && part*88<length;++part) {
++  for(uint64_t part=0;part<6 && part*88<length;++part) {
+    NativeGpuTraceRecord rec{};rec.event=GpuTraceProblem;rec.value[0]=part;
+    strncpy((char *)&rec.value[1],text+part*88,88);(void)gFrameTransport(NativeGpuTraceMethod,&rec,sizeof(rec));
+   }
+@@ -2029,6 +2029,11 @@
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {
+  return [self nb_newFunctionWithName:name constantValues:values zeroRest:NO error:error];
+ }
++// iOS 17 pipeline state objects (MTLPipelineLibrary) call this SPI; a pipeline library changes speed, not the specialisation.
++- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary error:(NSError **)error {
++ (void)pipelineLibrary;
++ return [self nb_newFunctionWithName:name constantValues:values zeroRest:NO error:error];
++}
+ // zeroRest: every constant the function declares that values leaves out is zero (nmb_function_new_specialized_zero_rest); only for the
+ // retry of a pipeline the runtime refused because such a constant had no value.
+ - (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest
+@@ -5531,7 +5536,9 @@
+  p->fragment_private_linked=p->linked[3].data();p->fragment_private_linked_count=p->linked[3].size();
+  for(unsigned i=0;i<8;i++) {
+   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
+-  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
++  uint64_t fmt=(uint64_t)a.pixelFormat;
++  if(fmt>=550 && fmt<=555)fmt=(uint64_t)MTLPixelFormatRGBA16Float;
++  p->colors[i]={fmt,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
+       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
+  }
+  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=singleSample()?1:d.rasterSampleCount;
+@@ -6915,7 +6922,7 @@
+  if(gPhase1Sh && cache && *cache) scanCacheDirPreOpen(cache,&preCacheFiles,&preCacheBytes);
+  gMissing=missing;gInFlight=[NSMutableSet set];
+  if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
+- const bool renderStderr=diagOn() && nativeIsRenderServer();
++ const bool renderStderr=false;
+  if(diagOn() && !gCacheRoot.empty() && (renderStderr || (getenv("NATIVE_METAL_DUMP_CB") && !strcmp(getprogname(),"iconservicesagent")))) {
+   const std::string path=gCacheRoot+"/runtime-stderr.log";
+   const int fd=open(path.c_str(),O_WRONLY|O_CREAT|(renderStderr?O_APPEND:O_TRUNC)|O_CLOEXEC|O_NOFOLLOW,0600);
