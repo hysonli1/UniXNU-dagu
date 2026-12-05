@@ -125,7 +125,7 @@ VOID DebugUtil::panic_now(const CHAR8 *str)
      *
      * 已删除的 panic_mark() 会先 boot_log_flush_now() + boot_log_panic_flush()，所以它成功只能证明
      * "预 flush 有用"，不能证明 XNU panic 钩子本身有效。本函数要回答的是后者：
-     * 真实致命错误直接 panic() 时，patches/xnu/dagu-panic-logging.patch 挂在
+     * 真实致命错误直接 panic() 时，patches/xnu/dagu-log-kprintf-panic.patch 挂在
      * panic_trap_to_debugger() 首行 / Debugger() / SavePanicInfo() 的三级落盘是否生效。
      *
      * 判据：state 应到 6（至少 5），msgbuf 尾部应有本函数的 panic 文本与 [dagu] bt 回溯。

@@ -297,7 +297,7 @@ GMU 冷启动(fw_init=0x100) → GX 上电 → CP 消费 ring(rptr==wptr)
 
 ### 8.3 信任包
 
-`scripts/build-dagu-owner-trust.py` 在 Apple 模块（逐字节不变）**之前**插入 owner 模块，含 4 个
+`scripts/dagu/build-dagu-owner-trust.py` 在 Apple 模块（逐字节不变）**之前**插入 owner 模块，含 4 个
 CDHash（插件、Turnip、官方 daemon、自建探针），由 `build-boot.sh --owner-trust-cache` 传入；
 header = `4 + 4*count`，条目 24 B，哈希须升序。
 **"信任包里有 CDHash" 只解决"能不能执行"，不解决"能不能调用"**——后者看 entitlements。
@@ -343,8 +343,8 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 | ABI 无开关可覆盖 | flags 只有 HostImport/OwnedCoherent/MemoryPressure/SubmitManifest/StatusPage |
 
 ⇒ A650 在 pinned 的 metal2vulkan runtime 上**必然**被 floor 拒绝，与我们的驱动无关。
-**实际采用 V0-b**：设备仓自建桥接/插件变体（`build-dagu-bridge-variant.py`、
-`build-dagu-plugin-variant.py` + `patches/dagu-metal2vulkan-floor-a6xx.patch`），把该位从
+**实际采用 V0-b**：设备仓自建桥接/插件变体（`scripts/dagu/dagu-gpu-metal-bridge-variant.py`、
+`dagu/dagu-gpu-metal-plugin-variant.py` + `patches/dagu-gpu-metal2vulkan-floor-a6xx.patch`），把该位从
 `REQUIRED` 移到 `OPTIONAL`（连带删 `tests/floor.rs:586-589`）。**floor 会被校验两次**（桥接预检 +
 `Device::new` 的 `device.rs:581`），只改前者会把失败串从 `runtime floor:` 变成 `device creation:`。
 

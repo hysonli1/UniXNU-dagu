@@ -1,3 +1,75 @@
+# dagu: make the kernel log, the bsd_init progress and the panic path visible
+#
+# Merged 2026-12-06 from dagu-kprintf-release.patch (64 lines) and
+# dagu-panic-logging.patch (315 lines). The two touch disjoint files, so the
+# merged patch is byte-equivalent to applying them one after the other.
+#
+# Part 1 - four gates kept the kernel silent on this board:
+#   1. pe_kprintf.c only clears disable_kprintf_output in DEBUG/DEVELOPMENT builds,
+#      while this port builds RELEASE.
+#   2. vc_initialize() for kPEAcquireScreen calls gc_enable(FALSE), which sets
+#      disableConsoleOutput back to TRUE so the boot progress image owns the screen.
+#   3. The same gc_enable(FALSE) also clears gc_enabled, and vcputc_options() only
+#      paints when gc_initialized && gc_enabled.
+#   4. bsd_init.c hard-codes DEBUG_BSDINIT 0, so bsd_init_kprintf() is an empty macro.
+#   Clear all four. This board has no serial console, so the framebuffer is the only
+#   output, and cons_ops_index already defaults to the video console.
+#
+# Part 2 - panic / Debugger / halt all persist to the UFS log window:
+#   debug_log_init() takes over the 64 KiB kernel buffer when there is no DT pram
+#   region; dagu_logf plus a bounded backtrace write into debug_buf (never the
+#   console: writing it after the init hand-off hangs the bus); the three exits in
+#   debug.c (panic_trap_to_debugger, DebuggerWithContext, dagu_halt_flush from
+#   halt_all_cpus) hand the buffer to UFS with a rising phase 2/3/4.
+
+diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -41,6 +41,13 @@
+ 	if (debug_boot_arg & DB_KPRT) {
+ 		disable_serial_output = false;
+ 	}
+ 
++/*
++ * dagu: no serial console here, and the RELEASE build would otherwise leave kprintf
++ * and unbuffered panic output off. Route both to the framebuffer console.
++ */
++	disable_serial_output = false;
++	disable_kprintf_output = false;
++
+ #if DEBUG
+ 	disable_kprintf_output = false;
+ #elif DEVELOPMENT
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2966,7 +2966,14 @@
+ #if !defined(XNU_TARGET_OS_BRIDGE)
+ 		vc_progress_set( graphics_now, delay );
+ #endif /* !defined(XNU_TARGET_OS_BRIDGE) */
+ 		gc_enable( !graphics_now );
++/*
++ * dagu: gc_enable(FALSE) also clears the character ring (gc_buffer_size = 0), and
++ * gc_scroll_up returns immediately while that ring is empty. Setting gc_enabled by
++ * hand therefore painted characters but never scrolled: every new line simply
++ * overwrote the last one. Enable the text console properly so the ring exists.
++ */
++		gc_enable( TRUE );
+ 		gc_acquired = TRUE;
+ 		gc_desire_text = FALSE;
+ 		break;
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -496,7 +496,7 @@
+ #if (DEVELOPMENT || DEBUG)
+ 	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_BSD_INIT);
+ #endif
+ 
+-#define DEBUG_BSDINIT 0
++#define DEBUG_BSDINIT 1
+ 
+ #if DEBUG_BSDINIT
 diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
 index 0a0e04f..ba7e6ce 100644
 --- a/osfmk/arm/model_dep.c

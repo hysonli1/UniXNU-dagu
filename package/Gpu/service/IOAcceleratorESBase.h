@@ -12,7 +12,7 @@
  * 做法（与参考实现一致）：
  *   ① 这里声明一个布局完全一致的基类（`sizeof == 136`，无额外字段、无操作覆盖）；
  *   ② 构建期用 `.set` 把三个需要解析的符号钉到已审计的绝对地址
- *      （见 scripts/build-dagu-accelerator.py 与 data/ioaccelerator-base-abi.json）；
+ *      （见 scripts/dagu/dagu-gpu-accelerator.py 与 data/ioaccelerator-base-abi.json）；
  *   ③ 运行期把类的静态初始化器 staging 到 IOGPUFamily 加载之后再执行
  *      （OSMetaClass::preModLoad -> 手工调用 -> postModLoad）。
  *

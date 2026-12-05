@@ -10,7 +10,7 @@ therefore cannot go through that script, and `UniXNU/` must stay unmodified
 (UniXNU-dagu/AGENTS.md 铁律 1).
 
 So: stage a copy of the patched translator, apply our own patch
-(`patches/dagu-metal2vulkan-floor-a6xx.patch`, which makes admission of
+(`patches/dagu-gpu-metal2vulkan-floor-a6xx.patch`, which makes admission of
 `storageBuffer8BitAccess` optional — Adreno 6xx has no 8-bit storage buffers), and run
 the same cargo invocation the framework uses. The result lands in the framework's build
 output directory so the unmodified plugin script picks it up:
@@ -30,10 +30,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]  # scripts/dagu/<name>.py -> device repository
 FRAMEWORK = Path(os.environ.get('UNIXNU_ROOT', ROOT.parent / 'UniXNU')).resolve()
 TRANSLATOR = FRAMEWORK / '.cache/gpu-reference/metal2vulkan'
-PATCH = ROOT / 'patches/dagu-metal2vulkan-floor-a6xx.patch'
+PATCH = ROOT / 'patches/dagu-gpu-metal2vulkan-floor-a6xx.patch'
 STAGE = ROOT / 'build/dagu-bridge/src'
 
 

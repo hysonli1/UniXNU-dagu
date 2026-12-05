@@ -189,7 +189,7 @@ def main():
     if not args.no_carrier:
         carrier = tree / "build/sheng-ufs/libShengUfs.a"
         if not carrier.is_file():
-            raise SystemExit(f"{carrier} is missing; run the build-native-ufs-dagu.py archive "
+            raise SystemExit(f"{carrier} is missing; run the dagu-ufs-native.py archive "
                              "step first, or pass --no-carrier")
         subprocess.run(["xcrun", "ar", "r", str(carrier), str(late), str(bindings_obj)],
                        check=True, cwd=out)

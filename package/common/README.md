@@ -17,7 +17,7 @@
 
 ## DebugUtil
 
-`DebugUtil.h/.cpp` 由独立脚本 `scripts/build-dagu-common.py` 编成
+`DebugUtil.h/.cpp` 由独立脚本 `scripts/dagu/dagu-common.py` 编成
 `build/dagu-common/libDaguCommon.a`；A650 组件展开该归档的全部成员并入
 `libDaguA650Gmu.a`，再由 `libShengUfs.a` 载体进入内核。
 
@@ -46,7 +46,7 @@ DebugUtil::spin(1, "gmu-cold-start");   // 自旋断点（产品路径不要开�
 
 ```bash
 # 由 board.toml 的 [kernel].archives 在 A650 之前调用
-python3 scripts/build-dagu-common.py
+python3 scripts/dagu/dagu-common.py
 # 产物：build/dagu-common/DebugUtil.o、libDaguCommon.a
 ```
 
@@ -62,6 +62,6 @@ python3 scripts/build-dagu-common.py
 
 - 窗口布局、写入/panic 两阶段逻辑、boot args、解码方式、`state` 取值与已知限制：
   见 [`bootlog/README.md`](bootlog/README.md)
-- 构建：由 `scripts/build-native-ufs-dagu.py` 编进 `libShengUfs.a`
-- XNU 侧钩子：`patches/xnu/dagu-panic-logging.patch`
+- 构建：由 `scripts/dagu/dagu-ufs-native.py` 编进 `libShengUfs.a`
+- XNU 侧钩子：`patches/xnu/dagu-log-kprintf-panic.patch`
 - 取数与解码工具：`/Users/lihaisong/Desktop/work/unixnu/tools/pull-bootlog_v1.py`、`read-dagu-log.py`

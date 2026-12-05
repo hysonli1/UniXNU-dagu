@@ -3132,7 +3132,7 @@ extern "C" void native_storage_ram_init (void) __attribute__((weak_import))
     __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
 
 // The source-storage runtime entry, called from bsd/kern/bsd_init.c right after vfsinit()
-// (dagu-source-storage-runtime.patch, the sheng source-storage-runtime.patch pattern). The
+// (dagu-ufs-storage-runtime.patch, the sheng source-storage-runtime.patch pattern). The
 // compiler-generated class initializers were removed from __DATA,__mod_init_func because they
 // need IOStorageFamily's classes, which do not exist that early; until they run, nothing can
 // instantiate NativeUfs and the catalogue prints "Couldn't alloc class \"NativeUfs\"". This

@@ -114,7 +114,7 @@ OSObject *AGXAccelerator::copyProperty(const char *key) const
 
 /* ------------------------------------------------------------------ */
 /* staging 入口：构建脚本把本 TU 的静态初始化器改名并从 __DATA,__mod_init_func 移出
- * （见 scripts/build-dagu-accelerator.py），这里显式声明它以便手工调用。 */
+ * （见 scripts/dagu/dagu-gpu-accelerator.py），这里显式声明它以便手工调用。 */
 void dagu_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_AGXAccelerator.cpp");
 
 extern "C" IOService *dagu_accelerator_allocate(void)

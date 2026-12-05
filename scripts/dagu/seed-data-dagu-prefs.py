@@ -18,7 +18,7 @@ Nothing else is added. One variable per round.
 
 Invoked by the payload step through the board file exactly like the official tool:
 
-    [payload] skip_setup_tool = "scripts/seed-data-dagu-prefs.py"
+    [payload] skip_setup_tool = "scripts/dagu/seed-data-dagu-prefs.py"
               skip_setup_args = ["--no-auto-dim"]
 
 The payload passes BASE OUTPUT followed by skip_setup_args (UniXNU/docs/guide/skip-setup.md:44-46),
@@ -32,11 +32,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'drivers/DarwinBoot/Test'))
 import packed_ramdisk  # noqa: E402  (the official tool imports it the same way)
 
-OFFICIAL = Path(__file__).resolve().parent / 'seed-data-skip-setup.py'
+OFFICIAL = Path(__file__).resolve().parents[1] / 'seed-data-skip-setup.py'
 # 必须写进 com.apple.backboardd（CFPreferencesCurrentApplication 读的 domain），
 # 写成 'backboardd' 会落进 backboardd.plist 导致 QuartzCore 读不到，继续走
 # 'b3a8'（RGB10A8_2P_XR10）并在 metal2vulkan luma_boost_lph 触发 COREANIMATION SIGABRT（fl37 .ips 实证）。
@@ -106,7 +106,7 @@ def main():
     report = dict(base_sha256=packed_ramdisk.inspect(base)[0]['sha256'], output=metadata,
                   extra_preferences={EXTRA_FILE: sorted(EXTRA_VALUES)},
                   no_auto_dim='--no-auto-dim' in passthrough,
-                  source='UniXNU-dagu/scripts/seed-data-dagu-prefs.py',
+                  source='UniXNU-dagu/scripts/dagu/seed-data-dagu-prefs.py',
                   authority='e5.toml:448; refs/UniXNU-sheng/scripts/make-nosetup-seed27.py:34-42')
     output.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))

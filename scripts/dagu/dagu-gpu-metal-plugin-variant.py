@@ -12,11 +12,11 @@ This wrapper runs the unmodified framework script with two changes, both in the
 `subprocess.run` hook:
 
  1. The `build-adreno-metal-bridge.py` call is skipped, because
-    `scripts/build-dagu-bridge-variant.py` already produced that artifact (pinned translator
-    plus `patches/dagu-metal2vulkan-floor-a6xx.patch`).
+    `scripts/dagu/dagu-gpu-metal-bridge-variant.py` already produced that artifact (pinned
+    plus `patches/dagu-gpu-metal2vulkan-floor-a6xx.patch`).
  2. Every `NativeBridgeMetalFrontend.mm` argument (the bundle's compile line) is replaced by
     `build/dagu-plugin/NativeBridgeMetalFrontend.mm`, a staged copy of the framework's file with
-    `patches/dagu-metal-frontend-ios17-xr10.patch` applied, and
+    `patches/dagu-gpu-metal-frontend-ios17-xr10.patch` applied, and
     `-I <framework>/drivers/AdrenoMetal` is appended so the relative `#include`s (`"..."`, resolved
     from the staged copy's directory) still find their headers.
 
@@ -44,7 +44,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]  # scripts/dagu/<name>.py -> device repository
 FRAMEWORK = Path(os.environ.get('UNIXNU_ROOT', ROOT.parent / 'UniXNU')).resolve()
 PLUGIN_SCRIPT = FRAMEWORK / 'scripts/build-adreno-metal-plugin.py'
 BRIDGE_ARTIFACT = FRAMEWORK / 'build/adreno-metal-bridge/ios/libadreno_metal_bridge.a'
@@ -52,7 +52,7 @@ BRIDGE_ARTIFACT = FRAMEWORK / 'build/adreno-metal-bridge/ios/libadreno_metal_bri
 ADROOT = FRAMEWORK / 'drivers/AdrenoMetal'
 FRONTEND_NAME = 'NativeBridgeMetalFrontend.mm'
 FRONTEND_SOURCE = ADROOT / FRONTEND_NAME
-FRONTEND_PATCH = ROOT / 'patches/dagu-metal-frontend-ios17-xr10.patch'
+FRONTEND_PATCH = ROOT / 'patches/dagu-gpu-metal-frontend-ios17-xr10.patch'
 STAGE = ROOT / 'build/dagu-plugin'
 STAGED_FRONTEND = STAGE / FRONTEND_NAME
 STAGE_MANIFEST = STAGE / 'staged-frontend.json'
@@ -202,15 +202,15 @@ def main() -> int:
     if not PLUGIN_SCRIPT.is_file():
         raise SystemExit(f'framework plugin script missing: {PLUGIN_SCRIPT}')
     if not BRIDGE_ARTIFACT.is_file():
-        raise SystemExit('bridge variant missing: run scripts/build-dagu-bridge-variant.py first\n'
+        raise SystemExit('bridge variant missing: run scripts/dagu/dagu-gpu-metal-bridge-variant.py first\n'
                          f'expected: {BRIDGE_ARTIFACT}')
 
     bridge_meta = BRIDGE_ARTIFACT.with_suffix('.a.json')
     meta = json.loads(bridge_meta.read_text()) if bridge_meta.is_file() else {}
-    if meta.get('identity', {}).get('device_patch') != 'dagu-metal2vulkan-floor-a6xx.patch':
+    if meta.get('identity', {}).get('device_patch') != 'dagu-gpu-metal2vulkan-floor-a6xx.patch':
         raise SystemExit(
             'bridge artifact is NOT the device floor-patched variant (would fail runtime floor on A650)!\n'
-            f'run scripts/build-dagu-bridge-variant.py first; saw {bridge_meta}: {meta.get("identity")}'
+            f'run scripts/dagu/dagu-gpu-metal-bridge-variant.py first; saw {bridge_meta}: {meta.get("identity")}'
         )
     staged = stage_frontend()
     real_run = subprocess.run

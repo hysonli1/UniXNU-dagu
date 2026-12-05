@@ -36,10 +36,10 @@
 | 板级开关/组件/archives/ADT/存储几何/内核参数 | `board.toml`、`configs/dagu_defconfig` |
 | 设备树（**只放内存节点**） | `dts/dagu.dts` |
 | XNU 板级补丁 | `patches/xnu/*.patch` + `patches/xnu/series` 登记 |
-| 显示补丁 / Metal 前端 / 转换器补丁 | `patches/dagu-display-*.patch`（`build-gop-display-dagu.py` 打组件副本）、`patches/dagu-metal-*.patch`（`build-dagu-{plugin,bridge}-variant.py` 打 staging 副本） |
+| 显示补丁 / Metal 前端 / 转换器补丁 | `patches/dagu-display-*.patch`（`scripts/dagu/dagu-gop-display.py` 打组件副本）、`patches/dagu-gpu-metal-*.patch`（`scripts/dagu/dagu-gpu-metal-{plugin,bridge}-variant.py` 打 staging 副本） |
 | UFS 驱动（vendored，可直接改） | `package/NativeUfs-dagu/`（来源 `UniXNU/ShengUfs@dc3a1d6`） |
 | GPU(A650) / 显示 glue / 板级 UEFI / 日志 | `package/Gpu/`、`package/DaguDisplayGlue.cpp`、`package/DaguPkg/`、`package/common/bootlog/BootLog.cpp` |
-| 构建脚本（**15 个**，与代码结构绑定） | `scripts/`（被 board.toml/configs 引用，随代码提交） |
+| 构建脚本（**15 个**：`scripts/` 根 3 个 + `scripts/dagu/` 12 个，与代码结构绑定） | `scripts/`、`scripts/dagu/`（被 board.toml/configs 引用，随代码提交） |
 | 构建封装 / 取证 / 双系统工具 | `_work/tools/{build,forensics,dual_sys}/`（见 `_work/tools/README.md`） |
 | 固件平台代码 / 知识状态决策 | `../uefi-dagu/Platforms/Xiaomi/daguPkg/`；`_work/`（独立 git：`knowledge/`、`modules/`、`decisions.md`、`tools/`） |
 

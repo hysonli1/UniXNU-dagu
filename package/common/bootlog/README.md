@@ -10,7 +10,7 @@
 |---|---|
 | `BootLog.cpp` | 全部实现：窗口打开、环形流写入、双槽提交、状态块、panic 两阶段、CrashDump slot 发布 |
 
-由 `scripts/build-native-ufs-dagu.py` 编译进 `libShengUfs.a`（与 `NativeUfs.cpp` 同归档）。对 UFS 的依赖是 `NativeUfs.cpp` 提供的四个 weak 符号：
+由 `scripts/dagu/dagu-ufs-native.py` 编译进 `libShengUfs.a`（与 `NativeUfs.cpp` 同归档）。对 UFS 的依赖是 `NativeUfs.cpp` 提供的四个 weak 符号：
 
 ```c
 native_ufs_log_open(first_lba, blocks, &why)
@@ -52,7 +52,7 @@ skip = (blockdev --getsize64 /dev/block/by-name/unixnu − 8192*4096) / 4096
 
 ```text
 panic()
- └─ patches/xnu/dagu-panic-logging.patch
+ └─ patches/xnu/dagu-log-kprintf-panic.patch
      ├─ panic_trap_to_debugger() 首行 → boot_log_panic_flush()
      │     ├─ 状态块 state=4 (PANIC-BEGIN)，重试 3 次   ← 最小的、最可能成功的证据
      │     └─ 消息区线性转储 + 文本  → state=5
@@ -114,7 +114,7 @@ python3 /Users/lihaisong/Desktop/work/unixnu/tools/read-dagu-log.py --dump-state
 
 ## 相关
 
-- XNU 侧钩子：`patches/xnu/dagu-panic-logging.patch`（`panic_trap_to_debugger` / `Debugger` / `SavePanicInfo` + 64 KiB panic 文本缓冲）
+- XNU 侧钩子：`patches/xnu/dagu-log-kprintf-panic.patch`（`panic_trap_to_debugger` / `Debugger` / `SavePanicInfo` + 64 KiB panic 文本缓冲）
 - 启动点：`package/NativeUfs-dagu/NativeUfs.cpp`（`NativeUfs::startRoot()` 末尾 `boot_log_tick(0)` + `boot_log_mark_boot()`）
 - **顺序要求**：任何依赖日志的子系统（如 GPU）必须在 UFS 之后启动，否则它崩在窗口打开之前就什么都留不下。
 - 生命周期与调试入口：`package/Gpu/PLAN.md`、`package/Gpu/ARCHITECTURE.md`

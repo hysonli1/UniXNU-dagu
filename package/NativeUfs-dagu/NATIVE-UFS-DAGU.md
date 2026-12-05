@@ -5,7 +5,7 @@
 ## 命名分层
 
 - **NativeUfs-dagu** = 我们这份代码的名字：目录 `package/NativeUfs-dagu/`、构建脚本
-  `scripts/build-native-ufs-dagu.py`、本文档。
+  `scripts/dagu/dagu-ufs-native.py`、本文档。
 - **ShengUfs** = 上游组件标识符，仍然出现在 `component:ShengUfs`、`drivers/ShengUfs`、
   `libShengUfs.a` 里。
 - 原因：官方 `build-sheng-source-storage.py` 硬编码 `drivers/ShengUfs/NativeUfs.cpp`，

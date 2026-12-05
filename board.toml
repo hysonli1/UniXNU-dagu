@@ -47,16 +47,16 @@ archives  = [
   "build-arm-driver.py NativeVirtioBlock --verified-root --verified-root-bundle",
   "component:RamBlock",
   "component:VirtioMmioBlock",
-  "build-native-ufs-dagu.py",
-  "build-dagu-common.py",
-  "build-dagu-gpu-kernel.py",
-  "build-dagu-a650-gmu.py --no-carrier",
-  "build-dagu-accelerator.py --no-carrier",
-  "build-platform-power-dagu.py",
+  "dagu/dagu-ufs-native.py",
+  "dagu/dagu-common.py",
+  "dagu/dagu-gpu-kernel.py",
+  "dagu/dagu-gpu-a650-gmu.py --no-carrier",
+  "dagu/dagu-gpu-accelerator.py --no-carrier",
+  "dagu/dagu-power-platform.py",
   "build-verified-root-probe.py --component os --include-systemos",
   "build-libpthread-kernel.py",
   "component:AppleKeyStoreState",
-  "build-gop-display-dagu.py --with-presenter",
+  "dagu/dagu-gop-display.py --with-presenter",
 ]
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
 patch_series     = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
@@ -65,7 +65,8 @@ patch_series     = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:pat
 # defconfig         configs/ 下的内核开关文件名（UniXNU/docs/zh/reference/configuration.md:110）。
 # archives          链接内核前按顺序执行的 archive 脚本（:111）。整体替换 arch 层列表，不是追加；
 #                   arch 层的 8 个条目必须全部重列，漏了就缺件（:57-59、scripts/unixnu/kernel.py:112-165）。
-#                   裸文件名解析到 tree/scripts/<name>；component:<ID> 插到该组件 recipe 处（依赖先跑）；
+#                   裸文件名解析到 tree/scripts/<name>，带子目录的相对路径解析到 tree/scripts/<sub>/<name>；
+#                   component:<ID> 插到该组件 recipe 处（依赖先跑）；
 #                   不支持 device: 前缀；embedded 组件的命令必须与 [kernel.embedded_components] 逐字一致。
 # config_fragments  有序配置片段，先片段后 defconfig（defconfig 最后应用、优先级最高）（:52,58-59）。
 # patch_series      有序补丁序列文件；顺序固定 arch→soc→os→device，同一补丁出现在两层会硬报错
@@ -84,26 +85,26 @@ patch_series     = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:pat
 #                                          给 owner root 信任路径（UniXNU-dagu/scripts/build-arm-driver.py:110-115）
 #   component:RamBlock                     RAM 块设备 recipe（承载 packed scratch Data seed）
 #   component:VirtioMmioBlock              VirtIO MMIO 只读块传输目录 recipe（components.toml:296-311）
-#   build-native-ufs-dagu.py               NativeUfs-dagu + IOBlockStorageDevice + BootLog → libShengUfs.a
-#                                          （190 槽 ABI；scripts/build-native-ufs-dagu.py:1-45）
-#   build-dagu-a650-gmu.py                 A650 GMU kit（soc feed Sm8250Platform，pin 166235ec → libShengUfs.a）
-#   build-dagu-accelerator.py              staging 过的 AGXAccelerator（真 IOAcceleratorES 子类）：
+#   dagu/dagu-ufs-native.py                NativeUfs-dagu + IOBlockStorageDevice + BootLog → libShengUfs.a
+#                                          （190 槽 ABI；scripts/dagu/dagu-ufs-native.py:1-45）
+#   dagu/dagu-gpu-a650-gmu.py              A650 GMU kit（soc feed Sm8250Platform，pin 166235ec → libShengUfs.a）
+#   dagu/dagu-gpu-accelerator.py           staging 过的 AGXAccelerator（真 IOAcceleratorES 子类）：
 #                                          静态初始化器移出 __mod_init_func，三个父类符号用 `.set`
 #                                          钉在审计地址（package/Gpu/data/ioaccelerator-base-abi.json），
 #                                          运行时由 preModLoad/postModLoad 手工注册。必须排在
-#                                          build-dagu-a650-gmu.py 之后（它先重建载体归档）。
-#   build-platform-power-dagu.py           PMGR shim：CONFIG_XNU_SHENG_PMGR=1 要求 libShengPlatformPower.a
-#                                          （scripts/build-platform-power-dagu.py:1-6）
+#                                          dagu/dagu-gpu-a650-gmu.py 之后（它先重建载体归档）。
+#   dagu/dagu-power-platform.py            PMGR shim：CONFIG_XNU_SHENG_PMGR=1 要求 libShengPlatformPower.a
+#                                          （scripts/dagu/dagu-power-platform.py:1-6）
 #   build-verified-root-probe.py --component os --include-systemos
 #                                          VerifiedRoot probe：提供 native_verified_block_root_authorized()
 #                                          （UniXNU/scripts/build-verified-root-probe.py:1-2）
 #   build-libpthread-kernel.py             libpthread kernel 归档（arch 层条目，重列）
-#   build-gop-display-dagu.py --with-presenter
+#   dagu/dagu-gop-display.py --with-presenter
 #                                          显示 archive：GopFramebuffer 是 embedded 组件（build=[]），
 #                                          component: 会静默空转，必须由板级脚本产出 late.a + build-report.json
 
 [kernel.embedded_components]
-GopFramebuffer = "build-gop-display-dagu.py --with-presenter"
+GopFramebuffer = "dagu/dagu-gop-display.py --with-presenter"
 VerifiedRoot   = "build-verified-root-probe.py --component os --include-systemos"
 
 # [kernel.embedded_components]
@@ -111,7 +112,7 @@ VerifiedRoot   = "build-verified-root-probe.py --component os --include-systemos
 # 归档由板级脚本提供；在这里登记才让映射显式，否则 archives 里的 component: 条目会静默空转。
 # 命令必须与 [kernel] archives 里的对应条目逐字相同、且恰好出现一次；同一组件不得再有 component:
 # 条目，否则报错（scripts/unixnu/kernel.py:119-128）。
-# GopFramebuffer  build-gop-display-dagu.py --with-presenter（显示 archive）
+# GopFramebuffer  dagu/dagu-gop-display.py --with-presenter（显示 archive）
 # VerifiedRoot     build-verified-root-probe.py --component os --include-systemos（认证块读）
 
 [device_tree]
@@ -128,7 +129,7 @@ config     = "dagu"
 dsc        = "Platforms/Xiaomi/daguPkg/dagu.dsc"
 fd         = "Build/daguPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 submodules = ["Binaries", "Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI"]
-preflight  = ["scripts/prepare-dagu-firmware.py"]
+preflight  = ["scripts/dagu/prepare-dagu-firmware.py"]
 packages   = [
   "{uefi}/Platforms/Xiaomi",
   "{uefi}/Silicon/Qualcomm",
@@ -150,7 +151,7 @@ packages   = [
 # fd           固件卷路径，{target} 替换成 DEBUG|RELEASE（:132）。
 # submodules   构建前要初始化的 Mu-Silicium 子模块（:136）。
 # preflight    构建树预检脚本；环境里有 UNIXNU_UEFI / UNIXNU_DEVICE，负责校验/准备原厂输入
-#              （:134、UniXNU/docs/zh/porting/packaging.md:53、scripts/prepare-dagu-firmware.py）。
+#              （:134、UniXNU/docs/zh/porting/packaging.md:53、scripts/dagu/prepare-dagu-firmware.py）。
 # packages     PACKAGES_PATH 条目，{uefi}/{tree}/{edk2} 会被替换（:133）；顺序即搜索顺序，
 #              {tree}/kits/dagu 让板级 package 以 kits/dagu 挂进树。
 # 可选未用：patches（构建期间打到共享 edk2、构建后回滚，:135）；
@@ -181,7 +182,7 @@ size_mib        = 160
 tools           = true
 loader          = "firmware"
 title           = "UniXNU - iPadOS 17.7.11"
-skip_setup_tool = "scripts/seed-data-dagu-prefs.py"
+skip_setup_tool = "scripts/dagu/seed-data-dagu-prefs.py"
 skip_setup_args = ["--no-auto-dim"]
 timeout         = 30
 # 注意：内核命令行有 **1000 字节**上限（payload.py 的注释），超出部分会被截断成碎片
@@ -232,7 +233,7 @@ kernel_args     = ["gpu-addon=1", "-v", "serial=3",
 # tools            在生成的菜单里加 Tools（:176）。
 # loader           firmware = DarwinBoot 在固件卷里（:170、UniXNU/docs/zh/porting/device-repository.md:354）。
 # title            菜单标题（:171）。
-# skip_setup_tool  --skip-setup 使用的脚本（:178）；本板用设备侧 wrapper scripts/seed-data-dagu-prefs.py：
+# skip_setup_tool  --skip-setup 使用的脚本（:178）；本板用设备侧 wrapper scripts/dagu/seed-data-dagu-prefs.py：
 #                  官方工具拥有整套 preference 策略、不收额外键（UniXNU/docs/zh/guide/skip-setup.md:40-49），
 #                  所以 wrapper 先跑它，再补本面板需要的 CAEnableDeepFramebuffer=false（e5.toml:448），
 #                  写进 Library/Preferences/backboardd.plist，写法见

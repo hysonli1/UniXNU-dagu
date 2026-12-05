@@ -19,7 +19,7 @@
 //
 // The kernel build's late staging removes __DATA,__mod_init_func and globalizes
 // __GLOBAL__sub_I_NativeLegacyDisplay.cpp, so the class is registered here, on
-// purpose, instead of by a module initializer (see build-gop-display-dagu.py).
+// purpose, instead of by a module initializer (see scripts/dagu/dagu-gop-display.py).
 //
 // Everything else stays inert:
 //   observation hooks      empty: nothing is recorded and no counter is exposed;
@@ -50,12 +50,12 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 
-/* dagu-video-physical: the scanout switch that stops the kernel console drawing into
+/* dagu-display-video-physical: the scanout switch that stops the kernel console drawing into
  * the frame buffer once the compositor owns the panel. Serial and msgbuf are unaffected.
  */
 extern "C" int dagu_video_console_active;
 
-// Bound by build-gop-display-dagu.py: __ZN25IOMobileFramebufferLegacy10gMetaClassE.
+// Bound by scripts/dagu/dagu-gop-display.py: __ZN25IOMobileFramebufferLegacy10gMetaClassE.
 static const uintptr_t kExpectedLegacyMeta = 0xfffffff006b35940ULL;
 static const unsigned kExpectedLegacySize = 0x18a0;
 

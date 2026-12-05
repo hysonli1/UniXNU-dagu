@@ -136,7 +136,7 @@ GPU_ADDON=<addon.bin> GPU_EXTRA_CDHASH=<hash> CLANG_BIN=/opt/local/libexec/llvm-
 - 心跳：`dagu-watch=1` ⇒ 每 5 s `[dagu] beat t=… store: rd=… wr=… err=…`，区分"安静"与"挂死"；
 - **状态块 step 通道**（硬复位后唯一可读）：`state.txt` 的 `step_seq/step_id/step_kind/step_code/step_arg`；
   判据：`panic_attempts==0` + 屏幕像 panic ⇒ **硬复位**，只能靠 step 通道看"最后一步"；
-- 停机/非 panic 出口的落盘钩子：`patches/xnu/dagu-panic-logging.patch`（`panic_trap_to_debugger` /
+- 停机/非 panic 出口的落盘钩子：`patches/xnu/dagu-log-kprintf-panic.patch`（`panic_trap_to_debugger` /
   `DebuggerWithContext` / `dagu_halt_flush`）。判据：屏幕有 `MACH Reboot` 但日志里没有 ⇒ 钩子没跑到；
 - userspace 日志：`~/Desktop/work/unixnu/tools/read-ios-logs.sh --grep boot-args`（需 `/Volumes/dagu-data` 已挂载）。
 

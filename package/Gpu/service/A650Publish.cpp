@@ -47,7 +47,7 @@ extern volatile int native_gpu_addon_failed;
 extern volatile int native_gpu_addon_error;
 }
 
-/* 加速器 TU（service/AGXAccelerator.cpp，由 scripts/build-dagu-accelerator.py 单独编译）
+/* 加速器 TU（service/AGXAccelerator.cpp，由 scripts/dagu/dagu-gpu-accelerator.py 单独编译）
  * 暴露的两个 C 入口。未参与链接时（例如只跑 host 测试或该构建步骤没跑）弱引用为空，
  * 发布方会退回普通 IOService，绝不会因为缺这一步而起不来。 */
 extern "C" IOService *dagu_accelerator_create(void) __attribute__((weak_import));
@@ -465,7 +465,7 @@ Result PublishAccelerator(GpuDevice *device)
                    "IOGPUFamily load=0x%x IOAcceleratorES metaclass=%p classSize=%u (expect 136)\n",
                    (UINT32)kr, (const void *)mc, size);
 
-        /* 真继承路径：AGXAccelerator 由 scripts/build-dagu-accelerator.py 预编译成
+        /* 真继承路径：AGXAccelerator 由 scripts/dagu/dagu-gpu-accelerator.py 预编译成
          * 一个 staging 过的对象（静态初始化器已从 __DATA,__mod_init_func 移出），
          * 父元类符号用 `.set` 钉在审计地址上。这里先把它"注册进"元类表再实例化。
          * 该 TU 未参与链接时（例如只跑 host 测试），弱引用为空，退回普通 IOService。 */
