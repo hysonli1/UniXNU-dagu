@@ -54,5 +54,17 @@ int main()
     assert(pollUfsTransfer(fatal, f) == UfsTransferEnd::Fatal);
     assert(fatal.reads == 0 && f.interruptSeen == mask); // Fatal wins over OCS=0.
   }
-  puts("PASS: unaccepted, delayed, immediate, failed, stuck and fatal UFS completions");
+  // Preemption between doorbell()==1 and expired()==true while hardware completes (db=0, ocs=0).
+  struct PreemptPort {
+    unsigned dbCalls = 0, reads = 0;
+    uint32_t doorbell() { return ++dbCalls == 1 ? 1U : 0U; }
+    uint32_t interrupt() { return 0; }
+    uint32_t completedOcs() { ++reads; return 0; }
+    bool expired() { return true; }
+    void delay() { assert(false); }
+  } preempt;
+  UfsTransferPoll g;
+  assert(pollUfsTransfer(preempt, g) == UfsTransferEnd::Completed);
+  assert(g.polls == 1 && g.doorbellSeen == 1 && g.ocs == 0 && preempt.reads == 1);
+  puts("PASS: unaccepted, delayed, immediate, failed, stuck, fatal and post-expiry UFS completions");
 }

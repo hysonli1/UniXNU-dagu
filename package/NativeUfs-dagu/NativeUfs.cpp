@@ -1434,7 +1434,10 @@ static bool hostBringUp (const char **why)
     }
     gDmaLimit = limit;
   }
-  hostSlotsUpgrade (regionSlots, entries, wide);
+  unsigned wcList = 1, zc = 1;
+  if (PE_parse_boot_argn ("native-ufs-zero-copy", &zc, sizeof (zc))) gZeroCopy = zc != 0;
+  PE_parse_boot_argn ("native-ufs-wc-list", &wcList, sizeof (wcList));
+  if (wcList != 0) hostSlotsUpgrade (regionSlots, entries, wide);
   if (!hostStartQueue (why)) return false;
   gRootDiagnostic.stage = "NOP OUT";
   // NOP OUT proves the transport before touching the SCSI layer.
@@ -1577,6 +1580,12 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
 extern "C" volatile uint64_t native_ufs_store_rd_ops = 0, native_ufs_store_rd_ticks = 0, native_ufs_store_wr_ops = 0,
                              native_ufs_store_wr_ticks = 0, native_ufs_store_sync_ops = 0, native_ufs_store_sync_ticks = 0,
                              native_ufs_store_max_ticks = 0;
+/* 失败分类计数（2026-12-04）：用来回答"disk2 EIO 是原因还是结果"。
+ *  - param_errs：请求本身非法（rel/blocks 越界）—— 属于我们自己的 bug（H4）；
+ *  - rd_errs / wr_errs：真正走到底层且 UFS 返回失败的次数（H1）；
+ *    rd_ops 正常增长而 rd_errs 始终 0 ⇒ 存储是被动陪葬（H2）。
+ * 另外 max_ticks 由 storeAccount 维护，beats 行里打到日志，用来发现"死前变慢"（H3）。 */
+extern "C" volatile uint64_t native_ufs_store_rd_errs = 0, native_ufs_store_wr_errs = 0, native_ufs_store_param_errs = 0;
 // What the longest call was, for the log: 'r' read, 'w' write, 's' cache flush, and its blocks. Written without a lock right after the
 // longest time, so under a race the pair may name a call of almost the same length.
 static volatile uint32_t gStoreMaxKind = 0, gStoreMaxBlocks = 0;
@@ -1596,13 +1605,26 @@ static void storeAccount (volatile uint64_t *ops, volatile uint64_t *ticks, uint
 
 extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
 {
-  if (!gStoreRegionBlocks || !dst || !blocks || rel >= gStoreRegionBlocks || blocks > gStoreRegionBlocks - rel) return 0;
+  if (!gStoreRegionBlocks || !dst || !blocks || rel >= gStoreRegionBlocks || blocks > gStoreRegionBlocks - rel) {
+    if (gStoreRegionBlocks) {
+      __atomic_fetch_add (&native_ufs_store_param_errs, 1, __ATOMIC_RELAXED);
+      IOLog ("NativeUfs: store read param rejected rel=%llu blocks=%u region=%llu dst=%p\n",
+             (unsigned long long)rel, blocks, (unsigned long long)gStoreRegionBlocks, dst);
+    }
+    return 0;
+  }
   const uint64_t t0 = mach_absolute_time ();
   const uint32_t asked = blocks;
   int ok = 1;
   while (blocks) {
     uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
-    if (hostRead4k (0, gStoreRegionFirst + rel, chunk, dst) != kIOReturnSuccess) { ok = 0; break; }
+    if (hostRead4k (0, gStoreRegionFirst + rel, chunk, dst) != kIOReturnSuccess) {
+      __atomic_fetch_add (&native_ufs_store_rd_errs, 1, __ATOMIC_RELAXED);
+      IOLog ("NativeUfs: store read failed rel=%llu abs=%llu blocks=%u\n",
+             (unsigned long long)rel, (unsigned long long)(gStoreRegionFirst + rel), chunk);
+      ok = 0;
+      break;
+    }
     dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
     rel += chunk;
     blocks -= chunk;
@@ -1614,13 +1636,26 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
 static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
 {
   if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||
-      blocks > gStoreRegionBlocks - rel) return 0;
+      blocks > gStoreRegionBlocks - rel) {
+    if (gStoreRegionBlocks && src && blocks) {
+      __atomic_fetch_add (&native_ufs_store_param_errs, 1, __ATOMIC_RELAXED);
+      IOLog ("NativeUfs: store write param rejected rel=%llu blocks=%u region=%llu mode=%u\n",
+             (unsigned long long)rel, blocks, (unsigned long long)gStoreRegionBlocks, storeMode ());
+    }
+    return 0;
+  }
   const uint64_t t0 = mach_absolute_time ();
   const uint32_t asked = blocks;
   int ok = 1;
   while (blocks) {
     uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
-    if (hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, fua) != kIOReturnSuccess) { ok = 0; break; }
+    if (hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, fua) != kIOReturnSuccess) {
+      __atomic_fetch_add (&native_ufs_store_wr_errs, 1, __ATOMIC_RELAXED);
+      IOLog ("NativeUfs: store write failed rel=%llu abs=%llu blocks=%u fua=%d\n",
+             (unsigned long long)rel, (unsigned long long)(gStoreRegionFirst + rel), chunk, fua ? 1 : 0);
+      ok = 0;
+      break;
+    }
     src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;
     rel += chunk;
     blocks -= chunk;
@@ -2038,6 +2073,19 @@ static void rootDiagnosticFailure (const char *reason)
   gRootDiagnostic.failures = native_ufs_block_failures;
   formatUfsRootDiagnostics (gRootDiagnosticText, sizeof (gRootDiagnosticText), gRootDiagnostic, reason);
   strlcat (gRootDiagnosticText, gRootMediaText, sizeof (gRootDiagnosticText));
+  if (gFirstPoison.latched) {
+    char poisonLine[256];
+    snprintf (poisonLine, sizeof (poisonLine),
+              "POISON where=%u slot=%u entry=%u op=%02x res=%08x ocs=%02x proto=%u "
+              "polls=%u dbSeen=%x isSeen=%x db=%08x is=%08x rsp=%08x resd=%u lba=%llx u2=%x->%x prd=%x\n",
+              gFirstPoison.where, gFirstPoison.slot, gFirstPoison.entry, gFirstPoison.opcode,
+              gFirstPoison.result, gFirstPoison.ocs, gFirstPoison.protocol,
+              gFirstPoison.polls, gFirstPoison.dbSeen, gFirstPoison.isSeen,
+              gFirstPoison.dbNow, gFirstPoison.isNow, gFirstPoison.rsp, gFirstPoison.residual,
+              (unsigned long long) gFirstPoison.lba,
+              gFirstPoison.utrd2Before, gFirstPoison.utrd2After, gFirstPoison.prds);
+    strlcat (gRootDiagnosticText, poisonLine, sizeof (gRootDiagnosticText));
+  }
   panic ("%s", gRootDiagnosticText);
 }
 
