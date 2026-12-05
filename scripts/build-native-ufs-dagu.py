@@ -175,9 +175,7 @@ def main():
     # with -DDAGU_GPU_KERNEL=1 because that is the macro the device build uses to mean
     # "kernel-only"; the file also accepts -DKERNEL (always present on these command lines),
     # so the feature cannot silently compile away.
-    # package/CrashDump.cpp is PARKED: it calls boot_log_slot_publish(), which only exists in the
-    # v6 writer. The v6 writer is parked too (it panicked inside NativeUfs::startRoot). Keep the
-    # source in the tree, compile it with neither.
+    # package/CrashDump.cpp is compiled into libShengUfs.a (gated at runtime by dagu-dump-crashes=1).
     crashdump_obj = out / "CrashDump.o"
     crashdump_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/CrashDump.cpp"
     bootlog_obj = out / "BootLog.o"
