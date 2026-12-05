@@ -23,7 +23,7 @@ kit         = "dagu"
 # example       模板键：true 时 build/bootimg 直接拒绝（:76）；本板未设置，等同 false。
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "RamBlock", "VirtioMmioBlock", "VerifiedRoot", "GopFramebuffer"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "RamBlock", "VirtioMmioBlock", "VerifiedRoot", "GopFramebuffer", "AppleKeyStoreState"]
 
 # [components]
 # include  选中的组件 canonical ID（components.toml 的 id，不是仓库名）；数组是替换不是追加，
@@ -55,6 +55,7 @@ archives  = [
   "build-platform-power-dagu.py",
   "build-verified-root-probe.py --component os --include-systemos",
   "build-libpthread-kernel.py",
+  "component:AppleKeyStoreState",
   "build-gop-display-dagu.py --with-presenter",
 ]
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
@@ -189,10 +190,7 @@ kernel_args     = ["gpu-addon=1", "-v", "serial=3",
                    # 本板无串口：serial=3 会让 XNU 初始化 serial KDP，把真正的内核 fault 静默挂起，
                    # 只剩二次 panic（实测：pmap.c not_in_kdp 断言，卡在 logo）。kdp_match_name 取非
                    # "serial" 值时 arm64 的 kdp_init 提前返回，跳过 serial KDP（kdp_udp.c:2268-2300）。
-                   "kdp_match_name=disabled",
-                   "dagu-log-sync=1",
-                   # 调试：BootLog 写盘周期 100ms（默认 400ms），硬复位时少丢一段日志。
-                   "dagu-log-period-ms=100",  # 调试：GPU 每个 selector 调用后同步落盘（定位死机点用，稳定后删除）
+                   "kdp_match_name=disabled",  # 调试：GPU 每个 selector 调用后同步落盘（定位死机点用，稳定后删除）
                    "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1",
                    "msgbuf=1048576",
                    # dagu-watch=1：BootLog 每 5 秒打一行 "[dagu] beat t=… rounds=…"。
@@ -211,6 +209,7 @@ kernel_args     = ["gpu-addon=1", "-v", "serial=3",
                    "offline-legacy-gop=1",
                    "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
                    "offline-legacy-retire=1", "offline-legacy-validate=1",
+                   "offline-key-events=1", "aks=1",
                    "-apfs_shared_datavolume",
   # 次要核启动（2026-11-22）：官方 UniXNU/docs/zh/xnu/boot-arguments.md:63-64 给出 smp=1 与
   # armcpu-spi-ipi=1；参考项目 sheng 的每一组 kernel_args 都带这三条。实现在
@@ -380,6 +379,17 @@ lba_bytes = 4096
 #   缺它时 preferredScale 保持 0，点尺寸算成 inf，SpringBoard 在
 #   -[FBSDisplayMode _initWithWidth:height:preferredScale:] 断言。面板 1600x2560，scale 2 → 800x1280 点。
 
+["adt"."product"."string"]
+# /product/artwork-display-gamut：OS profile 默认为 "P3"（profiles/os/ipados-17.7.11-21H461/profile.toml:79）。
+# P3 ⇒ QuartzCore 选 10-bit 扩展色域双平面帧缓冲 'b3a8'（RGB10A8_2P_XR10），而 metal2vulkan 对
+# **扩展色域附件的 framebuffer fetch / blend 一律 NotImplemented**（extended_color.rs:86、fragment/color.rs:156），
+# 于是 CA::OGL::MetalContext::create_pipeline_state 直接 abort_with_payload（fl37/fl38 的 backboardd.ips 实证：
+# spec=Pb3a8Xm_TlubA2Xhf_Isrc，luma_boost_lph 在 Color(0) 上取色）。
+# 改 sRGB 的依据：同 GPU（A650）、同 OS train（21H461）的 gts7xlwifi 记录 —— "ADT artwork-display-gamut = sRGB;
+# 12 text_fixups (SM-T733 21H461 sRGB/BGRA8 policy)"，"forcing sRGB BGRA8 (text_fixups + gamut) removed the stripes"
+# （UniXNU/docs/.vitepress/device-records/gts7xlwifi.toml:95,97）；另有 5 块 sheng 板作为常态配置。
+# 注：Data seed 写 CAEnableDeepFramebuffer=false（fl38）**单独无效** —— 该键不决定色域，已实证。
+"artwork-display-gamut" = "sRGB"
 [adt.defaults.u32]
 "vmm-present"    = 1
 "sleep-disabled" = 1

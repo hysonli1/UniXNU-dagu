@@ -534,6 +534,22 @@ def main():
     glue_object = out / (glue.stem + '.o')
     compile_recipe(tree, glue, glue_object, extra)
 
+    keystore_source = tree / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
+    if not keystore_source.is_file():
+        raise SystemExit(f'{keystore_source} missing: select AppleKeyStoreState in [components] include')
+    keystore_probe = (device / 'package/DaguKeyStoreProbe.cpp' if device else
+                      Path(__file__).resolve().parents[1] / 'package/DaguKeyStoreProbe.cpp')
+    if not keystore_probe.is_file():
+        raise SystemExit(f'{keystore_probe} missing')
+    keystore_obj = out / 'NativeKeyStoreEvents.o'
+    keystore_late = out / 'NativeKeyStoreEvents.late.o'
+    keystore_probe_obj = out / 'DaguKeyStoreProbe.o'
+    compile_recipe(tree, keystore_source, keystore_obj, extra)
+    compile_recipe(tree, keystore_probe, keystore_probe_obj, extra)
+    run([objcopy, '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
+         keystore_obj, keystore_late])
+
     stub_source = out / 'gop-adreno-stubs.cpp'
     stub_source.write_text(ADRENO_STUBS_SOURCE)
     stub_object = out / 'gop-adreno-stubs.o'
@@ -555,12 +571,15 @@ def main():
 
     archive = out / 'libNativeLegacyDisplay.late.a'
     archive.unlink(missing_ok=True)
-    run(['xcrun', 'ar', 'rcs', archive, out / 'original-bindings.o', *late, glue_object, stub_object])
+    run(['xcrun', 'ar', 'rcs', archive, out / 'original-bindings.o', *late, glue_object,
+         keystore_late, keystore_probe_obj, stub_object])
     if not args.keep_objects:
-        for path in late + [out / 'original-bindings.o', *objects, glue_object, stub_object]:
+        for path in late + [out / 'original-bindings.o', *objects, glue_object,
+                            keystore_obj, keystore_late, keystore_probe_obj, stub_object]:
             path.unlink(missing_ok=True)
 
-    tracked = sources + [glue, stub_source, component / 'NativeLegacyRequest.h', component / 'NativeGOPWire.h',
+    tracked = sources + [glue, keystore_source, keystore_probe, stub_source,
+                         component / 'NativeLegacyRequest.h', component / 'NativeGOPWire.h',
                          component / 'NativeHalfCodes.h', component / 'NativeGpuTrace.h', header]
     report = {
         'archive_sha256': sha256(archive),

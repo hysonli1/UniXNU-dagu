@@ -764,12 +764,17 @@ void native_legacy_display_probe(void)
 #pragma mark P2/P3/P4: surface root, framebuffer node, display
 
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
+extern "C" void native_keystore_probe(void);
 
 void native_legacy_display_late_probe(void)
 {
 	static bool once;
 	if (once) return;
 	once = true;
+
+	// Register AppleKeyStoreState before userland daemons (liveactivitiesd / keybagd / securityd)
+	// query IOServiceMatching("AppleKeyStore") via MKBEventsRegister / libaks.
+	native_keystore_probe();
 
 	unsigned phase = 4;
 	PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
