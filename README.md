@@ -2,7 +2,7 @@
 
 UniXNU（把 XNU 内核移植到非 Apple ARM64 硬件）在 **小米平板 5 Pro 12.4**（dagu，22081281AC，SM8250-AC，8+128）上的设备仓库：目标是在裸机上启动 **iPadOS 17.7.11（21H461）**，并与 Android 双系统共存（`userdata` 缩容，切 48 GiB 作 `unixnu` 系统分区）。
 
-当前进度：启动链、内核到 `bsd_init`/launchd、UFS→GPT→APFS 根卷、双系统分区与根镜像刷入均已打通；显示能出苹果 logo，**卡在进 SpringBoard**；触控/背光未开始；GPU 冻结在 GPU SMMU 安全侧。本机（macOS 15.8.3 x86_64）尚未重建构建链。
+当前进度：启动链、内核到 `bsd_init`/launchd、UFS→GPT→APFS 根卷、双系统分区与根镜像刷入均已打通；**GPU（Adreno 650）已打通上电→CP 自检→SMMU→ZAP 退出安全模式→Metal 提交→合成，`fl55` 出全彩 iPadOS 17.7.11 桌面**（详见 [`package/Gpu/PLAN.md`](package/Gpu/PLAN.md)）；触控/背光未开始。本机（macOS 15.8.3 x86_64）尚未重建构建链。
 
 ## 从哪里开始
 

@@ -40,7 +40,7 @@
 | XNU 板级补丁 | `patches/xnu/*.patch` + `patches/xnu/series` 登记 |
 | 显示组件补丁 | `patches/dagu-display-*.patch`（由 `build-gop-display-dagu.py` 应用） |
 | UFS 驱动（vendored，可直接改） | `package/NativeUfs-dagu/`（来源 `UniXNU/ShengUfs@dc3a1d6`） |
-| GPU(A650) / 显示 glue / 板级 UEFI / 日志 | `package/A650/`、`package/DaguDisplayGlue.cpp`、`package/DaguPkg/`、`package/common/bootlog/BootLog.cpp` |
+| GPU(A650) / 显示 glue / 板级 UEFI / 日志 | `package/Gpu/`、`package/DaguDisplayGlue.cpp`、`package/DaguPkg/`、`package/common/bootlog/BootLog.cpp` |
 | 构建脚本（9 个，与代码结构绑定） | `scripts/`（被 board.toml/configs 引用，随代码提交） |
 | 构建封装 / 取证 / 双系统工具 | `_work/tools/{build,forensics,dual_sys}/`（见 `_work/tools/README.md`） |
 | 固件平台代码 | `../uefi-dagu/Platforms/Xiaomi/daguPkg/` |
