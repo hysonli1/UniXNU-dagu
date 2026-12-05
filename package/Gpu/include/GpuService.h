@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* GpuService: the product-facing lifecycle contract.
  *
- * The IOService (service/Adreno650GpuService) inherits IOService and implements
+ * The IOService (A650AcceleratorService, service/A650Publish.cpp) inherits IOService and implements
  * this interface by delegating to a GpuDevice. Keeping the contract in pure C++
  * lets the lifecycle be exercised on the host without IOKit.
  */

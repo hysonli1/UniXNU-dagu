@@ -2,6 +2,7 @@
 /* M0 host tests: the stage runner must be ordered, stop on failure, and unwind. */
 #include "A650Accelerator.h"
 #include "A650BoArena.h"
+#include "A650Cp.h"
 #include "A650Layout.h"
 #include "A650Regs.h"
 #include "A650Io.h"
@@ -491,6 +492,30 @@ static VOID A650BoArenaContract()
     /* owner == nullptr 只留给内核自检：同样的未知句柄也是拒绝（不是“放行一切”）。 */
     Check(arena.Free(1, nullptr) == Result::Argument, "Free(nullptr owner) on unknown handle still refused");
     Check(arena.Live() == 0, "F2 refusals do not create entries");
+
+    /* ---- BoImport 参数契约与宿主边界 ---- */
+    Check(A650BoArena::ValidateImport(0, 0x1000) == Result::Argument, "import rejects null address");
+    Check(A650BoArena::ValidateImport(0x10000, 0) == Result::Argument, "import rejects zero bytes");
+    Check(A650BoArena::ValidateImport(0x10001, 0x1000) == Result::Argument,
+          "import rejects misaligned address");
+    Check(A650BoArena::ValidateImport(0x10000, 0x1001) == Result::Argument,
+          "import rejects misaligned bytes");
+    Check(A650BoArena::ValidateImport(0x10000, (1ull << A650BoArena::kMaxBoShift) + 0x1000) ==
+              Result::Argument,
+          "import rejects bytes above single-BO cap");
+    Check(A650BoArena::ValidateImport(~0ull - 0xfff, 0x2000) == Result::Argument,
+          "import rejects u64 address+bytes overflow");
+    Check(A650BoArena::ValidateImport(0x10000, 16ull * 1024 * 1024) == Result::Ok,
+          "import accepts 16 MiB IOSurface-sized range");
+    Check(A650BoArena::ValidateImport(0x10000, 1ull << A650BoArena::kMaxBoShift) == Result::Ok,
+          "import accepts exact single-BO cap");
+    Check(!arena.IsImported(0, &ownerA), "IsImported(0) is false");
+    Check(!arena.IsImported(1, &ownerA), "IsImported(unknown) is false");
+    Check(!arena.IsReadOnly(1, &ownerA), "IsReadOnly(unknown) is false");
+    Check(arena.ImportTask(nullptr, 0x10000, 0x1000, &ownerA, &handle) == Result::Argument,
+          "ImportTask rejects null task");
+    Check(arena.ImportTask(&ownerA, 0x10000, 0x1000, &ownerA, &handle) == Result::Argument,
+          "ImportTask rejected while arena not ready");
 }
 
 static VOID A650LayoutContract()
@@ -611,6 +636,79 @@ static VOID VtcrEncoding()
     Check(A650Smmu::VtcrFromId2(0x2f) == 0, "reserved OAS has no VTCR");
 }
 
+/* CP poisoned_ latch: first RingKick timeout latches poisoned_ and calls
+ * RingTimeoutDiag once; subsequent submits return Result::Fault immediately
+ * without writing CP_RB_WPTR or wrapping the ring. */
+static VOID A650CpPoisonLatch()
+{
+    struct FakeCpIo final : GpuIo {
+        UINT32 last_wptr = 0;
+        UINT32 wptr_writes = 0;
+        UINT32 diag_reads = 0;
+        Result Map(const GpuPlatformData &) override { return Result::Ok; }
+        VOID Unmap() override {}
+        UINT32 Read(Window w, UINT32 off) override
+        {
+            if (w == Window::Gpu && off == regs::kCpRbRptr * 4) return last_wptr;
+            if (w == Window::Gpu && off == regs::kCpIntStatus * 4) ++diag_reads;
+            if (w == Window::Gmu && off == regs::kGmuAhbFenceStatus * 4) return 0;
+            return 0;
+        }
+        VOID Write(Window w, UINT32 off, UINT32 v) override
+        {
+            if (w == Window::Gpu && off == regs::kCpRbWptr * 4) {
+                last_wptr = v;
+                ++wptr_writes;
+            }
+        }
+        VOID Barrier() override {}
+        VOID DelayUs(UINT32) override {}
+    };
+
+    FakeCpIo io;
+    MockSmmu smmu;
+    GpuPlatformData data{};
+    static const UINT8 kFakeSqe[16] = {
+        0x01, 0x00, 0x00, 0x00,
+        0x11, 0x22, 0x33, 0x44,
+        0x55, 0x66, 0x77, 0x88,
+        0x99, 0xaa, 0xbb, 0xcc,
+    };
+    data.sqe_firmware = kFakeSqe;
+    data.sqe_firmware_bytes = sizeof(kFakeSqe);
+
+    A650Cp cp(io, smmu, data);
+    GpuCp &iface = cp;
+    Check(cp.Init() == Result::Ok, "A650Cp::Init succeeds with fake IO");
+    Check(!cp.IsPoisoned(), "CP starts unpoisoned");
+
+    const UINT32 wptr_after_init = io.wptr_writes;
+    const UINT32 diag_after_init = io.diag_reads;
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence_out = 0;
+
+    /* First submit times out because nothing updates memptrs[0]; must latch poisoned_. */
+    Check(iface.SubmitIbs(&iova, &bytes, 1, 7, &fence_out) == Result::Timeout,
+          "first stalled SubmitIbs returns Timeout");
+    Check(cp.IsPoisoned(), "CP is poisoned after first RingKick timeout");
+    Check(io.wptr_writes == wptr_after_init + 1, "first stalled submit wrote WPTR once");
+    Check(io.diag_reads == diag_after_init + 1, "RingTimeoutDiag ran once on first timeout");
+
+    /* Subsequent submits must fail fast with Fault, without touching WPTR or diag. */
+    const UINT32 wptr_after_hang = io.wptr_writes;
+    const UINT32 diag_after_hang = io.diag_reads;
+    for (UINT32 i = 0; i < 8; i++) {
+        Check(iface.SubmitIbs(&iova, &bytes, 1, 8 + i, &fence_out) == Result::Fault,
+              "subsequent SubmitIbs while poisoned returns Fault");
+    }
+    const UINT32 nop_pkt[1] = {0x70000000u};
+    Check(iface.SubmitDirect(nop_pkt, 1) == Result::Fault,
+          "SubmitDirect while poisoned returns Fault");
+    Check(io.wptr_writes == wptr_after_hang, "poisoned CP does not write WPTR again");
+    Check(io.diag_reads == diag_after_hang, "poisoned CP does not re-run RingTimeoutDiag");
+}
+
 INT32 main()
 {
     AdapterCallsKit();
@@ -629,6 +727,7 @@ INT32 main()
     A650BoArenaContract();
     A650PageTableContract();
     VtcrEncoding();
+    A650CpPoisonLatch();
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;

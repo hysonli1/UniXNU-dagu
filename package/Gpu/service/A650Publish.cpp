@@ -58,15 +58,79 @@ A650BoArena gArena{};
 GpuDevice *gDevice = nullptr;
 UINT32 gFenceSeq = 0;
 
-/* 当前驱动只有一份地址空间：BO arena、SMMU 页表、VA 窗口全是单例，所有客户端都从同一个
- * va_start 分配。第二个插件客户端并发进来会**静默覆写前者的页表项**（页表写入没有占用检查），
- * 表现是前者随机 data abort，极难定位。参考实现把"单客户端"当契约，第二个返回 Busy
- * （refs/other/SM8250_UniXNU-tb371fc/package/Tb371fcGpu/GpuProbe.cpp:1106-1108）。
- *
- * 只拦**插件**类型（0x4147）：进度打点也走 IOServiceOpen（type 高位 0x4147xxxx），
- * 它们是文本回传通道，不能拦。
- * 待多客户端/每进程页表落地后放宽（ARCHITECTURE §11.2）。 */
-volatile int gPluginClientsLive = 0;
+extern "C" void proc_name(int pid, void *buf, int size);
+
+/* 多客户端插件槽位表（对齐 SM8250_UniXNU-tb371fc：单 CB0/TTBR0 + 驱动侧划窗隔离）。
+ * 槽 0 优先给 backboardd（0x80000000 + 512 MiB），槽 1..3 给 SpringBoard/CollectionsPoster 等
+ * （0xA0000000 / 0xA8000000 / 0xB0000000，各 128 MiB），全部落在 32-bit L1[2] 且避开内核/自检窗。 */
+namespace {
+struct PluginSlotSpec {
+    UINT64 vaStart;
+    UINT64 vaSize;
+};
+constexpr PluginSlotSpec kPluginSlotSpecs[kMaxPluginClients] = {
+    { 0x80000000ull, 0x20000000ull }, /* slot 0: 512 MiB (preferred for backboardd) */
+    { 0xA0000000ull, 0x08000000ull }, /* slot 1: 128 MiB */
+    { 0xA8000000ull, 0x08000000ull }, /* slot 2: 128 MiB */
+    { 0xB0000000ull, 0x08000000ull }, /* slot 3: 128 MiB */
+    { 0xB8000000ull, 0x08000000ull }, /* slot 4: 128 MiB */
+    { 0xC0000000ull, 0x08000000ull }, /* slot 5: 128 MiB */
+    { 0xC8000000ull, 0x08000000ull }, /* slot 6: 128 MiB */
+    { 0xD0000000ull, 0x08000000ull }, /* slot 7: 128 MiB */
+};
+bool gPluginSlotInUse[kMaxPluginClients]{};
+IOLock *gPluginSlotLock = nullptr;
+
+IOLock *PluginSlotLock()
+{
+    if (IOLock *made = __atomic_load_n(&gPluginSlotLock, __ATOMIC_ACQUIRE)) return made;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&gPluginSlotLock, &expected, fresh, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
+} // namespace
+
+bool PluginSlotAcquire(const CHAR8 *comm, UINT32 *outSlot, UINT64 *outVaStart, UINT64 *outVaSize)
+{
+    if (!outSlot || !outVaStart || !outVaSize) return false;
+    const bool isBackboard = comm && (__builtin_strcmp(comm, "backboardd") == 0);
+    IOLock *const lock = PluginSlotLock();
+    if (lock) IOLockLock(lock);
+    UINT32 chosen = kNoPluginSlot;
+    if (isBackboard && !gPluginSlotInUse[0]) {
+        chosen = 0;
+    } else {
+        for (UINT32 i = 1; i < kMaxPluginClients; ++i) {
+            if (!gPluginSlotInUse[i]) {
+                chosen = i;
+                break;
+            }
+        }
+    }
+    if (chosen != kNoPluginSlot) {
+        gPluginSlotInUse[chosen] = true;
+        *outSlot = chosen;
+        *outVaStart = kPluginSlotSpecs[chosen].vaStart;
+        *outVaSize = kPluginSlotSpecs[chosen].vaSize;
+    }
+    if (lock) IOLockUnlock(lock);
+    return chosen != kNoPluginSlot;
+}
+
+void PluginSlotRelease(UINT32 slot)
+{
+    if (slot >= kMaxPluginClients) return;
+    IOLock *const lock = PluginSlotLock();
+    if (lock) IOLockLock(lock);
+    gPluginSlotInUse[slot] = false;
+    if (lock) IOLockUnlock(lock);
+}
 
 class A650AcceleratorService final : public IOService {
     OSDeclareDefaultStructors(A650AcceleratorService)
@@ -88,11 +152,9 @@ static UINT32 gPropertyReads = 0;
 static void NotePropertyRead(const char *key)
 {
     if (!key) return;
-    /* 先不过滤：任何属性被读都记一笔（限流：前 32 次 + 之后每 64 次一条），
-     * 这样能看清"到底有没有进程来看我们、问的是哪些键"。 */
     const UINT32 n = ++gPropertyReads;
-    if (n <= 32 || (n % 64) == 0) {
-        LOG_S_INFO(TAG_GPU, "probe", "registry property read[%u]: %s\n", n, key);
+    if (n <= 8 || (n % 256) == 0) {
+        LOG_S_DEBUG(TAG_GPU, "probe", "registry property read[%u]: %s\n", n, key);
     }
 }
 
@@ -129,10 +191,17 @@ static IOReturn MakeUserClient(IOService *provider, task_t owningTask, void *sec
      * 驱动侧永远看不到——那种情况只能靠 dmesg 的 "deny(1) iokit-open-service" 区分。 */
     const int attemptPid = task_pid(owningTask);
     OpenRecord *attemptRec = OpenRecordFor(attemptPid, true);
-    LOG_S_INFO(TAG_GPU, "life", "ATTEMPT#%u pid=%d type=0x%x provider=%s pidOpensSoFar=%u\n",
-               ++gOpenAttempts, attemptPid, type,
-               (provider && provider->getName()) ? provider->getName() : "-",
-               attemptRec ? attemptRec->opens : 0u);
+    if (type == abi::kPluginOpenType) {
+        LOG_S_INFO(TAG_GPU, "life", "ATTEMPT#%u pid=%d type=0x%x provider=%s pidOpensSoFar=%u\n",
+                   ++gOpenAttempts, attemptPid, type,
+                   (provider && provider->getName()) ? provider->getName() : "-",
+                   attemptRec ? attemptRec->opens : 0u);
+    } else {
+        LOG_S_DEBUG(TAG_GPU, "life", "ATTEMPT#%u pid=%d type=0x%x provider=%s pidOpensSoFar=%u\n",
+                    ++gOpenAttempts, attemptPid, type,
+                    (provider && provider->getName()) ? provider->getName() : "-",
+                    attemptRec ? attemptRec->opens : 0u);
+    }
 
     /* 只接受"我们自己的插件"这一种 open type。
      *
@@ -181,17 +250,26 @@ static IOReturn MakeUserClient(IOService *provider, task_t owningTask, void *sec
         return kIOReturnNoMemory;
     }
     if (type == abi::kPluginOpenType) {
-        if (__sync_fetch_and_add(&gPluginClientsLive, 1) != 0) {
-            __sync_fetch_and_sub(&gPluginClientsLive, 1);
+        char comm[32]{};
+        proc_name(attemptPid, comm, (int)sizeof(comm));
+        UINT32 slot = kNoPluginSlot;
+        UINT64 vaStart = 0, vaSize = 0;
+        if (!PluginSlotAcquire(comm, &slot, &vaStart, &vaSize)) {
             client->release();
             LOG_S_ERROR(TAG_GPU, "publish",
-                        "refusing a second plugin client (pid=%d): single address space, "
-                        "see ARCHITECTURE §11.2\n", attemptPid);
+                        "refusing plugin client (pid=%d comm=%s): all %u slots busy\n",
+                        attemptPid, comm[0] ? comm : "-", kMaxPluginClients);
             return kIOReturnBusy;
         }
-        client->notePluginSlot(true);
+        client->setPluginSlot(slot, vaStart, vaSize);
+        LOG_S_INFO(TAG_GPU, "publish",
+                   "=== IOServiceOpen: AGXDeviceUserClient (type=0x%x pid=%d comm=%s slot=%u va=0x%llx+0x%llx) ===\n",
+                   type, attemptPid, comm[0] ? comm : "-", slot,
+                   (unsigned long long)vaStart, (unsigned long long)vaSize);
+    } else {
+        LOG_S_DEBUG(TAG_GPU, "publish", "=== IOServiceOpen: AGXDeviceUserClient (type=0x%x pid=%d) ===\n",
+                    type, attemptPid);
     }
-    LOG_S_INFO(TAG_GPU, "publish", "=== IOServiceOpen: AGXDeviceUserClient (type=0x%x) ===\n", type);
     *handler = client;
     return kIOReturnSuccess;
 }
@@ -400,7 +478,10 @@ Result PublishAccelerator(GpuDevice *device)
                 agx->setProperty("MetalPluginName", "NativeAdrenoMetal");
                 agx->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
                 agx->setProperty("NativeSandboxGrantProcess",
-                                 "backboardd,SpringBoard,CollectionsPoster,PosterBoard,iconservicesagent,Preferences,MobileSlideShow");
+                                 "backboardd,SpringBoard,CollectionsPoster,PosterBoard,"
+                                 "AegirPoster,KaleidoscopePoster,PhotosPosterProvider,"
+                                 "UnityPosterExtension,GradientPosterExtension,EmojiPosterExtension,"
+                                 "WidgetRenderer_Default,iconservicesagent,Preferences,MobileSlideShow");
                 agx->setProperty("AGXAccelerator", kOSBooleanTrue);
                 agx->registerService();
                 gAgxService = agx;
@@ -491,34 +572,6 @@ Result PublishAccelerator(GpuDevice *device)
                     }
                     if (self) self->release();
                 }
-                {
-                    static const char *kProbeNames[] = {"IOService", "IOAcceleratorES", "AGXAccelerator"};
-                    for (UINT32 probe = 0; probe < 3; probe++) {
-                    OSDictionary *match = IOService::serviceMatching(kProbeNames[probe]);
-                    if (match) {
-                        /* 本内核的 OSPtr<T> 就是裸指针别名，直接接收并按需 release。 */
-                        OSIterator *found = IOService::getMatchingServices(match);
-                        UINT32 matched = 0;
-                        const char *first = "-";
-                        if (found) {
-                            OSObject *object = nullptr;
-                            while ((object = found->getNextObject()) != nullptr) {
-                                IOService *hit = OSDynamicCast(IOService, object);
-                                if (!hit) continue;
-                                if (matched == 0) {
-                                    first = hit->getName() ? hit->getName() : "-";
-                                }
-                                ++matched;
-                            }
-                        }
-                        LOG_S_INFO(TAG_GPU, "probe",
-                                   "matching %s -> %u service(s), first=%s\n",
-                                   kProbeNames[probe], matched, first);
-                        if (found) found->release();
-                        match->release();
-                    }
-                    }
-                }
             } else {
                 LOG_S_ERROR(TAG_GPU, "probe",
                             "AGXAccelerator staging failed (kept plain IOService)\n");
@@ -554,8 +607,10 @@ Result PublishAccelerator(GpuDevice *device)
      *    `Vulkan devices: VK_ERROR_INITIALIZATION_FAILED`。
      *    与之对应的实现约定：这类 BO 对 CPU 可缓存、对 GPU 写回一致；我们的 arena 目前
      *    统一给非缓存映射，后续要按 writeback 参数区分（已记在 ARCHITECTURE 待办）。
-     *  - HostImport(16) / SubmitManifest(19) / SurfaceGen(20) 仍未实现，**不宣告**。 */
-    gInfo.params.flags = abi::kParamsOwnedCoherent;
+     *  - **HostImport(16) 已实现**：支持 AdrenoMetal 导入 IOSurface / host 页
+     *    （VK_EXT_external_memory_host）。
+     *  - SubmitManifest(19) / SurfaceGen(20) 仍未实现，**不宣告**。 */
+    gInfo.params.flags = abi::kParamsHostImport | abi::kParamsOwnedCoherent;
     gInfo.params.max_bo_bytes = 1ull << A650BoArena::kMaxBoShift;
     /* chip_id 必须是硬件/DTS 的 ADRENO_CHIPID，而不是 freedreno 设备表的编码：
      * SM8250 的 qcom,chipid = 0x06050002（参考实现 A650Gmu.h:21 注释 "DTS qcom,chipid"；

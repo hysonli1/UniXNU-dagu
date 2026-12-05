@@ -63,9 +63,10 @@ constexpr UINT32 kGpuGbifHaltAck   = 0x3c46;   /* 写 GbifHalt 后等这里的 c
 
 /* ---- RBBM SECVID（TrustZone 内存窗口，a6xx_gpu.c:330-339 显式关掉） ----
  * TRUSTED_BASE 是 64 位，0xF800 是 LO、0xF801 是 HI（相邻 dword）。 */
-constexpr UINT32 kRbbmSecvidTsbTrustedBase = 0xf800;   /* 64 位 */
-constexpr UINT32 kRbbmSecvidTsbTrustedSize = 0xf802;
-constexpr UINT32 kRbbmSecvidTsbCntl        = 0xf803;
+constexpr UINT32 kRbbmSecvidTrustCntl       = 0xf400;   /* 1=secure, 0=non-secure (GpuProbe.cpp:759) */
+constexpr UINT32 kRbbmSecvidTsbTrustedBase  = 0xf800;   /* 64 位 */
+constexpr UINT32 kRbbmSecvidTsbTrustedSize  = 0xf802;
+constexpr UINT32 kRbbmSecvidTsbCntl         = 0xf803;
 
 /* ---- RBBM 性能计数 / QoS / GBIF ---- */
 constexpr UINT32 kRbbmGbifClientQosCntl     = 0x011;   /* A6XX_RBBM_GBIF_CLIENT_QOS_CNTL */

@@ -10,8 +10,9 @@
 namespace dagu_gpu {
 
 /* ---- PM4 编码（vendor adreno_pm4types.h） ---- */
-constexpr UINT32 kCpMemWrite    = 0x3du;   /* [addr lo, addr hi, value]，count=3 */
-constexpr UINT32 kCpEventWrite  = 0x46u;   /* [event, addr lo, addr hi, value]，count=4 */
+constexpr UINT32 kCpMemWrite      = 0x3du; /* [addr lo, addr hi, value]，count=3 */
+constexpr UINT32 kCpEventWrite    = 0x46u; /* [event, addr lo, addr hi, value]，count=4 */
+constexpr UINT32 kCpSetSecureMode = 0x66u; /* [mode: 0=non-secure, 1=secure]，count=1 */
 /* CP_INDIRECT_BUFFER = 0x3f，type-7 count=3 = [地址低, 地址高, 长度(dwords)]。
  * 取值依据同型机可真机工作的 NativeAdrenoSubmit.cpp:5-9（真机可用）。 */
 constexpr UINT32 kCpIndirectBuffer = 0x3fu;
@@ -26,7 +27,8 @@ constexpr UINT32 kEventCacheFlush = 0x04u; /* CACHE_FLUSH_TS：写时间戳并�
 constexpr UINT32 kEventIrq        = (1u << 31);
 constexpr UINT32 kFenceOffset     = 4u;    /* memptrs.fence；+0 是 CP 写的 rptr shadow */
 
-constexpr UINT32 kPollCount   = 1000;
+/* 20000 * 100 us = 2000 ms (2.0 s) timeout; normal frames complete in ~2 polls (~0.2 ms). */
+constexpr UINT32 kPollCount   = 20000;
 constexpr UINT32 kPollDelayUs = 100;
 
 /* PM4 type-7 头（三份实现一致：vendor adreno_pm4types.h、上游 adreno_gpu.h、

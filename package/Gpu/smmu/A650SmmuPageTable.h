@@ -90,10 +90,9 @@ private:
      * permission fault（CB0_FSR bit3=PF）；FSYNR0 的 IND=bit6 / PNU=bit5
      * 可以确认。ArmSmmu4K kit 的默认叶子与同型机参考实现都是 0xE43。 */
     static constexpr UINT32 kL2Slots = 8;
-    /* 128 MiB 的 BO 窗口按 2 MiB 分块需要 64 个 L3；再留出内核自己的低地址区域
-     * （固件/GMU/环缓冲等实测约 16 个，叠加客户端大 BO 后需要更多）—— 原先只有 16 个槽位，
-     * 客户端一映射超过 32 MiB 跨度的 BO（真机是 6 MiB 的那笔）就会 "slots exhausted"。 */
-    static constexpr UINT32 kL3Slots = 96;
+    /* 多客户端并发（8 槽共 1408 MiB + 内核/自检低地址区）需要 768 个 2 MiB L3 槽位
+     * （覆盖 1.5 GiB 映射范围；总页表池 (1 + 8 + 768) * 4 KiB ≈ 3.04 MiB）。 */
+    static constexpr UINT32 kL3Slots = 768;
     /* 池要装得下：根表 1 + 最多 kL2Slots 张 L2 + 最多 kL3Slots 张 L3。 */
     static constexpr UINT32 kPoolTables = 1 + kL2Slots + kL3Slots;
     static constexpr BYTES  kPoolBytes  = (BYTES)kPoolTables * 0x1000;

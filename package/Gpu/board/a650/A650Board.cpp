@@ -7,23 +7,28 @@
 #include "A650Memory.h"
 #include "A650GmuAdapter.h"
 #include "../../cp/A650Cp.h"
-#include "A650Memory.h"
+#include "../../zap/A650Zap.h"
 #if defined(DAGU_GPU_KERNEL)
 #include "A650KernelIo.h"
 #endif
 
 namespace dagu_gpu {
 
-/* 板级单例：MakeIrq(io) 建一次，MakeIrq() 取用。 */
+/* 板级单例：MakeIrq(io) 建一次，MakeIrq() 取用；gIo/gCp 供 MakeZap() 复用。 */
 static GpuIrq *gIrq = nullptr;
+static GpuIo *gIo = nullptr;
+static GpuCp *gCp = nullptr;
 
 Result A650Board::Load(GpuPlatformData *data) { return LoadA650PlatformData(data); }
 
 GpuIo *A650Board::MakeIo()
 {
+    gCp = nullptr;
 #if defined(DAGU_GPU_KERNEL)
-    return new A650KernelIo();
+    gIo = new A650KernelIo();
+    return gIo;
 #else
+    gIo = nullptr;
     return nullptr;   /* host: M1 kernel IO only */
 #endif
 }
@@ -51,8 +56,14 @@ GpuIrq *A650Board::MakeIrq(GpuIo &io)
 }
 GpuCp *A650Board::MakeCp(GpuIo &io, GpuSmmu &smmu, const GpuPlatformData &data)
 {
-    return new A650Cp(io, smmu, data);
+    gIo = &io;
+    gCp = new A650Cp(io, smmu, data);
+    return gCp;
+}
+GpuZap *A650Board::MakeZap()
+{
+    if (!gIo || !gCp) return nullptr;
+    return new A650Zap(*gIo, *gCp);
 } /* M5 */
-GpuZap *A650Board::MakeZap() { return nullptr; }                              /* M5 */
 
 } // namespace dagu_gpu

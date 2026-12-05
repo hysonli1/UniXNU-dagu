@@ -318,11 +318,27 @@ static void dagu_paint(void)
 static unsigned gTransferCalls, gCopyCalls, gRetireCalls;
 void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes)
 {
-	if (gTransferCalls < 8) {
-		kprintf("DAGU-DISPLAY P5: transfer=%u status=0x%x bytes=%llu request=%p\n",
-		        gTransferCalls + 1, (unsigned)status, (unsigned long long)bytes, request);
+	(void)request;
+	const unsigned n = gTransferCalls + 1;
+	gTransferCalls = n;
+	if (n <= 8 || n == 16 || n == 32 || (n % 64u) == 0u) {
+		uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+		if (gBootVirtual && gBootWidth >= 4 && gBootHeight >= 4) {
+			const unsigned stride = gBootStride ? gBootStride : (unsigned)(gBootWidth * 4);
+			const volatile unsigned char *base = (const volatile unsigned char *)gBootVirtual;
+			const auto sample = [&](unsigned x, unsigned y) -> uint32_t {
+				const uint64_t off = (uint64_t)y * stride + (uint64_t)x * 4u;
+				if (off + 4u > gBootLength) return 0;
+				return *(const volatile uint32_t *)(base + off);
+			};
+			p0 = sample(0, 0);
+			p1 = sample((unsigned)(gBootWidth / 4), (unsigned)(gBootHeight / 4));
+			p2 = sample((unsigned)(gBootWidth / 2), (unsigned)(gBootHeight / 2));
+			p3 = sample((unsigned)((gBootWidth * 3) / 4), (unsigned)((gBootHeight * 3) / 4));
+		}
+		kprintf("DAGU-DISPLAY P5: transfer=%u status=0x%x bytes=%llu px=%08x/%08x/%08x/%08x\n",
+		        n, (unsigned)status, (unsigned long long)bytes, p0, p1, p2, p3);
 	}
-	gTransferCalls++;
 	if (status == kIOReturnSuccess && dagu_video_console_active) {
 		dagu_video_console_active = 0;
 		kprintf("DAGU-VIDEO: console released to the compositor\n");

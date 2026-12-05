@@ -193,24 +193,6 @@ Result A650Smmu::MapWithBits(UINT64 iova, UINT64 pa, BYTES bytes, UINT64 leaf_bi
      * L2/L3 与叶子是 CPU 用可缓存 VA 写的。若不做 clean + TLBI，walk 可能读到
      * 0 或旧值（CP 的三块就是在 InitContext 之后才映射的）。
      * 启用前的映射也走这里，等于多做一次，可接受。 */
-    {
-        /* 回读根表身份和 L1[iova>>30]，用来确认 Map 写的表 == 硬件使用的表。
-         * ★ 这里原来有一句 `r[0x1fe] = 0xA5A5A5A500000000ull | iova;` 的调试写入：
-         * 它把**根表 0x1fe 槽**（L1 index 510，与任何 GPU iova 无关）写成垃圾值，
-         * 同时是一个无保护的共享写点（1 MiB 以上 IOVA 一撞上就变成野表指针）。
-         * 已删除；诊断所需的链路信息 Describe() 自己会打。 */
-        UINT64 dl1 = 0, dl2 = 0, dl3 = 0;
-        const UINT64 root_pa = vm_.RootPa();
-        const UINT64 *root = vm_.Root();
-        const UINT64 root0 = root ? root[0] : 0;
-        (void)vm_.Describe(iova, &dl1, &dl2, &dl3);
-        LOG_S_INFO(TAG_GPU, "smmu",
-                   "map iova=0x%llx leaf=0x%llx root_pa=0x%llx root[0]=0x%llx l1=0x%llx l2=0x%llx l3=0x%llx\n",
-                   (unsigned long long)iova, (unsigned long long)leaf_bits,
-                   (unsigned long long)root_pa,
-                   (unsigned long long)root0, (unsigned long long)dl1,
-                   (unsigned long long)dl2, (unsigned long long)dl3);
-    }
     if (context_ready_) {
         const Result flushed = vm_.Flush();
         if (flushed != Result::Ok) { unlock(); return flushed; }
@@ -222,7 +204,18 @@ Result A650Smmu::MapWithBits(UINT64 iova, UINT64 pa, BYTES bytes, UINT64 leaf_bi
         io_.Write(Window::Smmu, kCb0 + 0x7f0, 0u);  /* TLBSYNC */
         io_.Barrier();
     }
+    UINT64 dl1 = 0, dl2 = 0, dl3 = 0;
+    const UINT64 root_pa = vm_.RootPa();
+    const UINT64 *root = vm_.Root();
+    const UINT64 root0 = root ? root[0] : 0;
+    (void)vm_.Describe(iova, &dl1, &dl2, &dl3);
     unlock();
+    LOG_S_DEBUG(TAG_GPU, "smmu",
+                "map iova=0x%llx leaf=0x%llx root_pa=0x%llx root[0]=0x%llx l1=0x%llx l2=0x%llx l3=0x%llx\n",
+                (unsigned long long)iova, (unsigned long long)leaf_bits,
+                (unsigned long long)root_pa,
+                (unsigned long long)root0, (unsigned long long)dl1,
+                (unsigned long long)dl2, (unsigned long long)dl3);
     return Result::Ok;
 }
 
@@ -249,109 +242,8 @@ VOID A650Smmu::Unmap(UINT64 iova, BYTES bytes)
         }
     }
     unlock();
-    LOG_S_INFO(TAG_GPU, "smmu", "unmap iova=0x%llx bytes=0x%llx\n",
-               (unsigned long long)iova, (unsigned long long)bytes);
-}
-
-Result A650Smmu::VerifySmrWritable(UINT32 idx)
-{
-    if (!started_ || idx >= 8) return Result::Argument;
-    const UINT32 off = 0x800 + idx * 4;
-    const UINT32 probe = 0x840007ffu;   /* VALID | sid 0x7ff | mask 0x400 */
-    const UINT32 old = io_.Read(Window::Smmu, off);
-    io_.Write(Window::Smmu, off, probe);
-    const UINT32 rb = io_.Read(Window::Smmu, off);
-    io_.Write(Window::Smmu, off, old);
-    const UINT32 restored = io_.Read(Window::Smmu, off);
-    LOG_S_INFO(TAG_GPU, "smr", "SMR[%u] old=0x%x wrote=0x%x read=0x%x restored=0x%x\n",
-               idx, old, probe, rb, restored);
-    return rb == probe ? Result::Ok : Result::SmmuFailed;
-}
-
-Result A650Smmu::VerifyS2crWritable(UINT32 idx)
-{
-    if (!started_ || idx >= 8) return Result::Argument;
-    const UINT32 off = 0xc00 + idx * 4;
-    const UINT32 probe = 0x300u;   /* TRANS, CB0, SHCFG_NSH */
-    const UINT32 old = io_.Read(Window::Smmu, off);
-    io_.Write(Window::Smmu, off, probe);
-    const UINT32 rb = io_.Read(Window::Smmu, off);
-    io_.Write(Window::Smmu, off, old);
-    LOG_S_INFO(TAG_GPU, "smr", "S2CR[%u] old=0x%x wrote=0x%x read=0x%x restored=0x%x\n",
-               idx, old, probe, rb, io_.Read(Window::Smmu, off));
-    return rb == probe ? Result::Ok : Result::SmmuFailed;
-}
-
-Result A650Smmu::VerifySmrWithTbuHalt()
-{
-    if (!started_) return Result::Argument;
-    const Window tbus[2] = {Window::Tbu0, Window::Tbu1};
-    for (Window w : tbus) {
-        const UINT32 ctl = io_.Read(w, 0x0);
-        io_.Write(w, 0x0, ctl | (1u << 16));
-        BOOL ack = false;
-        for (UINT32 i = 0; i < 100; i++) {
-            if (io_.Read(w, 0x20) & (1u << 1)) { ack = true; break; }
-            io_.DelayUs(10);
-        }
-        LOG_S_INFO(TAG_GPU, "smr", "TBU %s halt ctl=0x%x ack=%u\n",
-                   w == Window::Tbu0 ? "0" : "1", ctl, ack);
-    }
-    const UINT32 off = 0x800;
-    const UINT32 probe = 0x840007ffu;
-    const UINT32 old = io_.Read(Window::Smmu, off);
-    io_.Write(Window::Smmu, off, probe);
-    const UINT32 rb = io_.Read(Window::Smmu, off);
-    io_.Write(Window::Smmu, off, old);
-    for (Window w : tbus) {
-        const UINT32 ctl = io_.Read(w, 0x0);
-        io_.Write(w, 0x0, ctl & ~(1u << 16));
-    }
-    LOG_S_INFO(TAG_GPU, "smr", "TBU halted SMR[0] old=0x%x wrote=0x%x read=0x%x\n",
-               old, probe, rb);
-    return rb == probe ? Result::Ok : Result::SmmuFailed;
-}
-
-Result A650Smmu::LinuxStyleProbe()
-{
-    if (!started_) return Result::Argument;
-    const UINT32 id0 = io_.Read(Window::Smmu, kId0);
-    const UINT32 id1 = io_.Read(Window::Smmu, kId1);
-    const UINT32 id2 = io_.Read(Window::Smmu, kId2);
-    LOG_S_INFO(TAG_GPU, "smmu", "linux-flow IDs: 0x%x 0x%x 0x%x\n", id0, id1, id2);
-
-    /* handoff: 只读 SMR/S2CR。 */
-    for (UINT32 i = 0; i < 6; i++) {
-        LOG_S_INFO(TAG_GPU, "smmu", "handoff SMR[%u]=0x%x S2CR[%u]=0x%x\n",
-                   i, io_.Read(Window::Smmu, 0x800 + i * 4),
-                   i, io_.Read(Window::Smmu, 0xc00 + i * 4));
-    }
-
-    /* Linux arm_smmu_device_reset: GFSR / TLBI / sCR0。 */
-    const UINT32 gfsr = io_.Read(Window::Smmu, 0x48);
-    io_.Write(Window::Smmu, 0x48, gfsr);
-    io_.Write(Window::Smmu, 0x6c, 1);   /* TLBIALLH */
-    io_.Write(Window::Smmu, 0x68, 1);   /* TLBIALLNSNH */
-    UINT32 scr0 = io_.Read(Window::Smmu, 0x0);
-    scr0 |= (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 11) | (1u << 12);
-    scr0 &= ~((1u << 0) | (1u << 13));
-    io_.Write(Window::Smmu, 0x0, scr0);
-    LOG_S_INFO(TAG_GPU, "smmu", "linux-flow gfsr=0x%x sCR0 wrote=0x%x read=0x%x\n",
-               gfsr, scr0, io_.Read(Window::Smmu, 0x0));
-
-    /* attach 风格：SMR 先写再读，S2CR 后写再读。 */
-    static const struct { UINT32 sid, mask; } streams[] = {{0, 0x401}, {2, 0x400}, {4, 0x400}, {5, 0x400}};
-    for (UINT32 i = 0; i < 4; i++) {
-        const UINT32 smr = (1u << 31) | streams[i].sid | (streams[i].mask << 16);
-        io_.Write(Window::Smmu, 0x800 + i * 4, smr);
-        const UINT32 rb = io_.Read(Window::Smmu, 0x800 + i * 4);
-        const UINT32 s2cr = (0u << 16) | 0u | (3u << 8);
-        io_.Write(Window::Smmu, 0xc00 + i * 4, s2cr);
-        LOG_S_INFO(TAG_GPU, "smmu", "attach[%u] SMR wrote=0x%x read=0x%x S2CR read=0x%x\n",
-                   i, smr, rb, io_.Read(Window::Smmu, 0xc00 + i * 4));
-        if (rb != smr) return Result::SmmuFailed;
-    }
-    return Result::Ok;
+    LOG_S_DEBUG(TAG_GPU, "smmu", "unmap iova=0x%llx bytes=0x%llx\n",
+                (unsigned long long)iova, (unsigned long long)bytes);
 }
 
 VOID A650Smmu::Stop()
@@ -393,14 +285,6 @@ Result A650Smmu::Describe(UINT64 iova, UINT64 *leaf)
                    (unsigned long long)w[8]);
     }
     return r;
-}
-
-VOID A650Smmu::Mark(const CHAR8 *what)
-{
-    LOG_S_INFO(TAG_GPU, "mark", "%s\n", what);
-    if (breakpoint_) {
-        for (;;) DebugUtil::spin(true, (CHAR8 *)what);
-    }
 }
 
 /* CB0 局部 TLBIALL + TLBSYNC（无锁）。TLBIALL 是“本上下文全部”失效，与 ASID 无关。

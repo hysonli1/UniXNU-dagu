@@ -17,8 +17,6 @@ public:
     GpuDevice(GpuBoard &board, GpuTrace &trace);
     ~GpuDevice();
 
-    /* M1: 只做 Load + MapWindows，不写寄存器、不上电。 */
-    Result Probe();
     /* P1 probe: Load + MapWindows + GpuSmmu::Probe + Gmu::Probe（不使能、不写
      * SMR/S2CR）；用于对齐 Linux probe 阶段。 */
     Result ProbeDevices();
@@ -28,8 +26,6 @@ public:
     Result StartGmu();
     /* P4 start-B: SMMU start → IRQ enable → CP/ring → ZAP → OOB clear → GX. */
     Result StartEngine();
-    /* M2: Probe + CX 上电 + GPUCC 时钟；仍不碰 SMMU/GMU。 */
-    Result ProbePower();
     VOID Stop() override;
     BOOL Published() const override { return published_; }
 

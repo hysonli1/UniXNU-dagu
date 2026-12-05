@@ -38,11 +38,16 @@ extern A650BoArena gArena;
 extern GpuDevice *gDevice;
 extern UINT32 gFenceSeq;
 
-/* 单地址空间契约：只拦插件类型 0x4147 的第二个客户端。 */
-extern volatile int gPluginClientsLive;
+/* 多客户端插件槽位（对齐 SM8250_UniXNU-tb371fc：单 CB0/TTBR0 + 驱动侧划窗隔离）。
+ * 槽 0 优先给 backboardd（512 MiB @ 0x80000000），槽 1..7 给 SpringBoard/Poster 等（各 128 MiB @ 0xA0000000..）。 */
+static constexpr UINT32 kMaxPluginClients = 8;
+static constexpr UINT32 kNoPluginSlot     = 0xffffffffu;
+bool PluginSlotAcquire(const CHAR8 *comm, UINT32 *outSlot, UINT64 *outVaStart, UINT64 *outVaSize);
+void PluginSlotRelease(UINT32 slot);
 
-/* 队列：官方语义是每客户端可开多个队列；我们只有一条 ring，所以只记账。 */
-extern UINT64 gQueues[abi::kMaxQueues];
+/* 队列：多客户端共享全局表，每条记录带 owner 连接校验，关闭连接时按 owner 回收。 */
+static constexpr UINT32 kTotalQueues = abi::kMaxQueues * kMaxPluginClients;
+extern UINT64 gQueues[kTotalQueues];
 extern UINT32 gNextQueue;
 
 GpuCp *ServiceCp();

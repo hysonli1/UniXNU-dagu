@@ -65,7 +65,11 @@ Result A650Cp::RingEnqueue(const UINT32 *pkt, UINT32 dwords, UINT32 *end_wptr)
     /* 可写空间 = size - (在环量 + 1)。多留 1 词：ring 的“满”与“空”必须可区分。 */
     if (dwords + in_ring + 1 > ring_dwords) {
         /* 包放不下：这不是我们该悄悄吞掉的情形（调用方永远会在 fence 之前等消费）。 */
-        LOG_S_ERROR(TAG_GPU, "cp", "ring full: wptr=%u rptr=%u need=%u\n", wptr_, rptr_now, dwords);
+        const UINT32 c = ++ring_full_logs_;
+        if (c <= 3u || (c % 1024u) == 0u) {
+            LOG_S_ERROR(TAG_GPU, "cp", "ring full: wptr=%u rptr=%u need=%u (count=%u)\n",
+                        wptr_, rptr_now, dwords, c);
+        }
         return Result::Busy;
     }
     for (UINT32 i = 0; i < dwords; i++) ring[(wptr_ + i) % ring_dwords] = pkt[i];
@@ -128,8 +132,22 @@ Result A650Cp::RingKick(UINT32 want)
     auto *mp = static_cast<volatile UINT32 *>(memptrs_.cpu);
     for (UINT32 i = 0; i < kPollCount; i++) {
         if (mp[0] == want) {
-            LOG_S_INFO(TAG_GPU, "cp", "ring submit: consumed (rptr=%u polls=%u wptr_retries=%d)\n",
-                       want, i + 1, wptr_retries_);
+            /* Clear sticky RBBM_INT_0_STATUS bits (e.g. CP_CACHE_FLUSH_TS bit 20 = 0x00100000)
+             * via write-only RBBM_INT_CLEAR_CMD(0x37) so they do not accumulate across frames. */
+            const UINT32 rbbm_st = io_.Read(Window::Gpu, kRbbmInt0Status * 4);
+            if (rbbm_st) {
+                constexpr UINT32 kNormalCompletionBits =
+                    (1u << 20) | (1u << 15) | (1u << 14) | (1u << 13);
+                if (rbbm_st & ~kNormalCompletionBits) {
+                    LOG_S_WARN(TAG_GPU, "cp",
+                               "ring submit: rbbm_int=0x%x (non-completion bits set)\n",
+                               rbbm_st);
+                }
+                io_.Write(Window::Gpu, kRbbmIntClearCmd * 4, rbbm_st);
+                io_.Barrier();
+            }
+            LOG_S_DEBUG(TAG_GPU, "cp", "ring submit: consumed (rptr=%u polls=%u wptr_retries=%d rbbm_int=0x%x)\n",
+                        want, i + 1, wptr_retries_, rbbm_st);
             return Result::Ok;
         }
         io_.DelayUs(kPollDelayUs);
@@ -169,6 +187,9 @@ VOID A650Cp::RingTimeoutDiag(UINT32 want)
                 want, (UINT32)mp[0], wptr_reg, rptr_reg, cp_scratch,
                 cp_int, cp_fault, cp_protect);
     LOG_S_ERROR(TAG_GPU, "cp",
+                "ring timeout: last_seq=%u ib_count=%u ib0=0x%llx bytes=%u\n",
+                last_seq_, last_ib_count_, (unsigned long long)last_ib0_iova_, last_ib0_bytes_);
+    LOG_S_ERROR(TAG_GPU, "cp",
                 "ring timeout: ib1=0x%llx rem=%u ib2=0x%x rem=%u rbbm_int=0x%x rbbm_status=0x%x\n",
                 (unsigned long long)(((UINT64)ib1_base_hi << 32) | ib1_base_lo),
                 ib1_rem, ib2_base, ib2_rem, rbbm_st, rbbm_status);
@@ -201,17 +222,38 @@ VOID A650Cp::RingTimeoutDiag(UINT32 want)
  * SubmitGate：带锁跑一次完整的“入环 → 等消费”，超时诊断在**释放锁之后**。
  * 锁序：RingLock → RingEnqueue → RingKick → RingUnlock → RingTimeoutDiag。
  * ------------------------------------------------------------------------ */
-Result A650Cp::SubmitGate(const UINT32 *pkt, UINT32 dwords)
+Result A650Cp::SubmitGate(const UINT32 *pkt, UINT32 dwords,
+                          UINT32 seq, UINT32 ib_count,
+                          UINT64 ib0_iova, UINT32 ib0_bytes)
 {
     if (!ready_ || !pkt || !dwords) return Result::Argument;
     RingLock();
+    if (poisoned_) {
+        const UINT32 rejects = ++poison_rejects_;
+        RingUnlock();
+        if (rejects <= 3u || (rejects % 1024u) == 0u) {
+            LOG_S_ERROR(TAG_GPU, "cp", "submit rejected: CP poisoned (rejects=%u)\n", rejects);
+        }
+        return Result::Fault;
+    }
+    if (seq || ib_count) {
+        last_seq_ = seq;
+        last_ib_count_ = ib_count;
+        last_ib0_iova_ = ib0_iova;
+        last_ib0_bytes_ = ib0_bytes;
+    }
     UINT32 want = 0;
     Result r = RingEnqueue(pkt, dwords, &want);
-    if (r == Result::Ok) r = RingKick(want);
-    else want = wptr_;
+    if (r == Result::Ok) {
+        r = RingKick(want);
+        if (r == Result::Timeout) poisoned_ = true;
+    } else {
+        want = wptr_;
+    }
     RingUnlock();
     if (r == Result::Timeout) {
-        /* 锁已放开：诊断再卡也不会把别的提交者拖死。 */
+        /* 锁已放开：诊断再卡也不会把别的提交者拖死。
+         * poisoned_ 已在锁内锁存，后续提交不会再触发重复诊断或写爆环形缓冲。 */
         RingTimeoutDiag(want);
     }
     return r;

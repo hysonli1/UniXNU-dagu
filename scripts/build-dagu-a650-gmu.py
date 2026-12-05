@@ -36,7 +36,6 @@ EXTRA_FLAGS = [
 ]
 
 KIT_SOURCES = ["A650Gmu.c", "A650GmuPower.c", "A650GmuRegions.c"]
-STUBS = "DaguGpuStubs.cpp"
 
 # feeds.toml pins the sm8250 soc feed at this commit; the "kit missing" error prints it so
 # the fix is "fetch the feed", not a hunt through feeds.toml.
@@ -70,7 +69,7 @@ REQUIRED = ["A650GmuColdStart", "A650GmuLoadAndStartHfi", "A650GmuBuildStartup",
             "A650GmuPowerGx",
             "AdrenoFirmwarePlanGmu", "AdrenoHfiStartupRun", "AdrenoHfiArcVotes",
             "dagu_a650_gmu_firmware",
-            "dagu_gpu_probe_run", "dagu_gmu_probe_run",
+            "dagu_gpu_start_run",
             "dagu_platform_late_init"]
 
 
@@ -251,22 +250,6 @@ def main():
         raise SystemExit("DaguA650Firmware compile failed:" + (result.stdout or "")[-4000:]
                          + (result.stderr or "")[-4000:])
     objects.append(fw_obj)
-
-    # 旧平台 glue（DaguA650Platform.cpp / DaguA650GmuEntry.c）和 Adreno650 骨架已删除，
-    # 仓库里不再保留副本：新框架 package/Gpu 自己走 M1/M2/M3 入口，不再链接旧 level 链。
-
-    # The four NativeUfs link adapters are C++ too.
-    stubs_source = device / "package" / "Gpu" / "kernel" / STUBS
-    if not stubs_source.is_file():
-        raise SystemExit(f"stub source missing: {stubs_source}")
-    stubs_obj = out / "DaguGpuStubs.o"
-    result = run(command_for(cxx_record, stubs_source, stubs_obj,
-                             ["-fno-exceptions", "-fno-rtti"] + includes),
-                 cwd=cxx_record["directory"], log_path=out / "DaguGpuStubs-compile.log")
-    if result.returncode:
-        raise SystemExit("DaguGpuStubs compile failed:" + (result.stdout or "")[-4000:]
-                         + (result.stderr or "")[-4000:])
-    objects.append(stubs_obj)
 
     # Component archives consumed by this carrier: device-common (DebugUtil) and
     # the kernel half of the GPU rewrite. Expand every member so new files are

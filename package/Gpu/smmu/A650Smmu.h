@@ -28,16 +28,8 @@ public:
     Result Probe(const GpuPlatformData &data) override;
     Result Start() override;
     Result InitContext() override;
-    VOID SetBreakpoint(BOOL on) { breakpoint_ = on; }
     /* 关闭 CB0 翻译；必须在释放页表/内存之前调用。 */
     VOID Stop();
-    /* Diagnostic: write a spare SMR and read it back; restores the old value.
-     * Only call after Start() cleared sACR.CACHE_LOCK. */
-    Result VerifySmrWritable(UINT32 idx);
-    Result VerifyS2crWritable(UINT32 idx);
-    Result VerifySmrWithTbuHalt();
-    /* 按开源 arm-smmu probe/reset/attach 顺序的诊断。 */
-    Result LinuxStyleProbe();
     Result Map(UINT64 iova, UINT64 pa, BYTES bytes) override;
     Result MapUnpriv(UINT64 iova, UINT64 pa, BYTES bytes) override;
     /* GAP-10：叶子显式带 (writeback, shareability)，见 A650SmmuPageTable::LeafUnprivFor。 */
@@ -65,10 +57,8 @@ private:
 #ifdef DAGU_GPU_KERNEL
     void *lock_ = nullptr;
 #endif
-    VOID Mark(const CHAR8 *what);
     BOOL started_ = false;
     BOOL context_ready_ = false;   /* InitContext 已使能 SCTLR */
-    BOOL breakpoint_ = false;
 };
 
 } // namespace dagu_gpu

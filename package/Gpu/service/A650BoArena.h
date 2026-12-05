@@ -27,9 +27,9 @@ namespace dagu_gpu {
 
 class A650BoArena {
 public:
-    static constexpr UINT32 kMaxBo     = 128;          /* 一个客户端可同时持有的 BO 数 */
+    static constexpr UINT32 kMaxBo     = 1024;         /* 多客户端共享的 BO 槽位总数 */
     static constexpr UINT32 kMaxBoShift = 28;          /* 单个 BO 上限 256 MiB */
-    static constexpr UINT64 kBoWindowIova = 0x70000000ull;  /* L1[1]，已验证可翻译 */
+    static constexpr UINT64 kBoWindowIova = 0x70000000ull;  /* L1[1]，默认/内核自检窗口 */
     static constexpr BYTES  kBoWindowBytes = 0x8000000ull;  /* 128 MiB */
     static constexpr UINT32 kMetadataBytes = 64;
     /* GAP-09：物理段表上限。6 MiB 全按 4 KiB 段拆 = 1536 段；2048 = 8 MiB 全 4 KiB。
@@ -41,6 +41,7 @@ public:
      * 官方口径：`NativeAdrenoUserClient.cpp:250` 只要求 `(bytes & 4095) == 0`。 */
     static constexpr UINT32 kMinAlignLog2 = 12;        /* 4 KiB */
     static constexpr UINT32 kMaxAlignLog2 = 24;        /* 16 MiB */
+    static constexpr UINT32 kOutputBits   = 36;        /* 物理地址位宽（与 gInfo.params.output_bits 一致） */
 
     Result Init(GpuSmmu *smmu);
     BOOL Ready() const { return smmu_ != nullptr; }
@@ -51,12 +52,24 @@ public:
      * 设备路径（Alloc）与 host 测试（A650BoArenaContract）走同一条判据。 */
     static Result ValidateAlloc(BYTES bytes, UINT32 align_log2);
 
+    /* BoImport 参数校验入口：address/bytes 非 0 且 4 KiB 对齐、无 u64 溢出、bytes ≤ 单 BO 上限。 */
+    static Result ValidateImport(UINT64 address, BYTES bytes);
+
     /* 分配物理内存（不映射）。bytes 必须是 4 KiB 整数倍；align_log2 取 12..24，
      * 同时作为快路径 `IOMallocContiguous` 的物理对齐（不再写死 0x4000）。
      * GAP-09 起物理连续性**不再是硬需求**：先按整块连续分配（contiguous 的两种取值都能
      * 满足）；失败则拆成多个物理段（段内连续、段间不连续）。成功时 GPU 侧仍是一段连续 iova。 */
     Result Alloc(BYTES bytes, UINT32 align_log2, BOOL contiguous, UINT64 *handle,
                  const VOID *owner = nullptr, int pid = 0);
+
+    /* 导入调用方任务的已有页（BoImport / VK_EXT_external_memory_host）：
+     * 通过 IOMemoryDescriptor::withAddressRange + prepare 固定页并解析物理段表
+     * （相邻 4 KiB 物理页合并成段）。不建内核 CPU 映射，不分配 cpuToken（禁止 BoCpuMap）。
+     * 若调用方页只读（prepare 返回 KERN_PROTECTION_FAILURE），自动回退为 kIODirectionOut
+     * 并标记 read_only，由 BoMap 剥离写权限。 */
+    Result ImportTask(void *task, UINT64 address, UINT64 bytes, const VOID *owner,
+                      UINT64 *outHandle, int pid = 0,
+                      UINT32 *outStage = nullptr, INT32 *outIoStatus = nullptr);
 
     /* 内核内部用：分配并映射，iova 从窗口**顶部向下**取，避开客户端自选的地址。
      * 只给自测/内部缓冲用；客户端一律走 Alloc + Map。 */
@@ -76,12 +89,18 @@ public:
      * `owner == nullptr` 只留给内核自检（见类注释的归属规则）。 */
     Result HandleForToken(UINT32 token, UINT64 *handle, const VOID *owner = nullptr);
 
-    /* 把 BO 映射到客户端指定的 GPU 地址（4 KiB 对齐、必须落在窗口内）。
+    /* 把 BO 映射到客户端指定的 GPU 地址（4 KiB 对齐、必须落在调用方窗口内）。
      * writeback / shareability 原样透传给 SMMU 叶子（GAP-10：LeafUnprivFor）。 */
     Result Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 writeback,
-               UINT32 shareability, const VOID *owner = nullptr);
+               UINT32 shareability, const VOID *owner = nullptr,
+               UINT64 window_iova = kBoWindowIova, BYTES window_bytes = kBoWindowBytes);
     /* 取消映射（保留物理内存，可再次 Map 到别处）。 */
     Result Unmap(UINT64 handle, const VOID *owner = nullptr);
+
+    /* GPU 提交完成后，对归属 `owner` 的所有已映射非一致可写导入 BO（如 scanout IOSurface）
+     * 执行 CPU D-cache clean+invalidate（dc civac + dsb sy），确保 CPU / 显示读取到
+     * GPU 写入 DRAM 的最新像素。host 构建为空操作。 */
+    VOID AcquireImportedWritesFor(const VOID *owner);
 
     Result Free(UINT64 handle, const VOID *owner = nullptr);
 
@@ -108,6 +127,9 @@ public:
     /* 回收孤立 BO（用户映射已消失的）。Alloc 内部会先调它。 */
     UINT32 ReapOrphans();
     Result Lookup(UINT64 handle, UINT64 *iova, BYTES *bytes, const VOID *owner = nullptr);
+    /* 查询 BO 是否为 BoImport 导入 / 是否只读（未找到或归属不匹配返回 false）。 */
+    BOOL IsImported(UINT64 handle, const VOID *owner = nullptr);
+    BOOL IsReadOnly(UINT64 handle, const VOID *owner = nullptr);
     /* 该 BO 的 CPU 视图（非缓存映射的内核 VA）。 */
     Result Mapping(UINT64 handle, void **cpu, BYTES *bytes, const VOID *owner = nullptr);
     /* CPU 映射用的 token（BO 的 slot 编号 + 1），只给 IOConnectMapMemory64 用。 */
@@ -165,6 +187,14 @@ private:
          * 不能立刻释放物理页——否则进程里残留的 PTE 指向已回收的页（UAF）。
          * 标记后由下一次 Alloc 在安全时回收槽位。见 F1（_work/reports/devcreate-audit.md）。 */
         bool   orphaned = false;
+        /* BoImport 标记：imported 表示页归调用方任务所有（非本驱动分配），
+         * read_only 表示仅能以只读方式固定，prepared 表示已调用 descriptor->prepare()。 */
+        bool   imported = false;
+        bool   read_only = false;
+        bool   prepared = false;
+        /* 非一致可写导入 BO（imported && !read_only && (eff_perms & 2u) && eff_wb == 0）：
+         * Map / Submit 完成 / Unmap / Free 时通过 phystokv + dc civac 维护 CPU D-cache。 */
+        bool   needs_cache_maint = false;
         /* ---- F3：两段式 Map 的占位标记 ----
          * Map 现在是“锁内校验 + 置位 → 锁外调 SMMU → 锁内回写结果”。`busy` 就是
          * 这个中间态的占用标记：它挡住另一个线程同时 map 同一笔 BO，也挡住
@@ -189,6 +219,10 @@ private:
      *   条目有主但不等                             → 拒绝并记 LOG_S_ERROR（F2）；
      *   相等或 owner==nullptr                      → 放行。 */
     static BOOL OwnedByLocked(const Entry &e, const void *owner);
+
+    /* CPU D-cache 物理页维护（dc civac via phystokv + dsb sy）；host 构建为空操作。 */
+    static VOID MaintainSpans(const Extent *segs, UINT32 seg_count, UINT64 pa, BYTES bytes);
+    static VOID MaintainEntryCache(const Entry &e);
 
 #ifdef DAGU_GPU_KERNEL
     /* ---- GAP-09 慢路径（只有内核构建才有 IOKit 分配器）---- */

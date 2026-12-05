@@ -558,6 +558,13 @@ Result A650Cp::Init()
 
     r = SubmitMeInit();
     if (r != Result::Ok) return r;
+    poisoned_ = false;
+    poison_rejects_ = 0;
+    ring_full_logs_ = 0;
+    last_seq_ = 0;
+    last_ib_count_ = 0;
+    last_ib0_iova_ = 0;
+    last_ib0_bytes_ = 0;
     ready_ = true;
     LOG_S_INFO(TAG_GPU, "cp", "=== CP ready: sqe=%lluB ring=%lluB rptr=%u wptr=%u consumed=%u ===\n",
                (unsigned long long)kSqeBytes, (unsigned long long)kRingBytes,

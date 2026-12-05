@@ -24,12 +24,10 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
-#include <IOKit/IONotifier.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <mach/kmod.h>
 #include <libkern/c++/OSDictionary.h>
-#include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSString.h>
 
 /* 内核自身的 kmod 句柄：OSMetaClass::preModLoad 需要它来给"本模块"分配元类表。
@@ -49,36 +47,6 @@ static DaguNewUserClientFn gNewUserClient = nullptr;
 extern "C" void dagu_accelerator_set_new_user_client(DaguNewUserClientFn fn)
 {
 	gNewUserClient = fn;
-}
-
-/* 与 A650AcceleratorService 同款：记录"谁在探测我们"。
- * Metal 的发现流程会读 MetalPluginName / MetalPluginClassName，这两条日志就是
- * "系统真的来找过我们"的直接证据。 */
-/* 匹配通知回调：如果 IOKit 真的把我们的实例当作"已匹配的 IOAcceleratorES"，
- * 这个回调就会被调用 —— 这是与 Metal 的 IOServiceGetMatchingServices 等价的证据，
- * 且不受"在 start() 内部探测自己"的时序问题影响。 */
-static bool OnAcceleratorMatched(void *target, void *refCon, IOService *newService,
-    IONotifier *notifier)
-{
-	(void)target; (void)refCon; (void)notifier;
-	IOLog("GPU::probe [notify] matched accelerator: class=%s name=%s\n",
-	    (newService && newService->getMetaClass() && newService->getMetaClass()->getClassName())
-	        ? newService->getMetaClass()->getClassName() : "-",
-	    (newService && newService->getName()) ? newService->getName() : "-");
-	return true;   /* 保持通知 */
-}
-
-static unsigned gPropertyReads = 0;
-
-static void NotePropertyRead(const char *key)
-{
-	if (!key) {
-		return;
-	}
-	const unsigned n = ++gPropertyReads;
-	if (n <= 32 || (n % 64) == 0) {
-		IOLog("GPU::probe registry property read[%u]: %s\n", n, key);
-	}
 }
 
 class AGXAccelerator : public IOAcceleratorES {
@@ -109,59 +77,19 @@ bool AGXAccelerator::start(IOService *provider)
 	setProperty("MetalPluginName", "NativeAdrenoMetal");
 	setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
 	setProperty("NativeSandboxGrantProcess",
-	    "backboardd,SpringBoard,CollectionsPoster,PosterBoard,iconservicesagent,Preferences,MobileSlideShow");
+	    "backboardd,SpringBoard,CollectionsPoster,PosterBoard,"
+	    "AegirPoster,KaleidoscopePoster,PhotosPosterProvider,"
+	    "UnityPosterExtension,GradientPosterExtension,EmojiPosterExtension,"
+	    "WidgetRenderer_Default,iconservicesagent,Preferences,MobileSlideShow");
 	setProperty("AGXAccelerator", kOSBooleanTrue);
 	IOLog("GPU::probe AGXAccelerator::start(provider=%s)\n",
 	    provider && provider->getName() ? provider->getName() : "-");
-
-	/* 此刻本实例已被 IOKit 按 personality 匹配并启动 —— 正是验证
-	 * "Metal 的发现查询能否看到 accelerator" 的正确时机
-	 * （PublishAccelerator 里那次探针跑得太早，personality 匹配还没完成）。 */
-	{
-		static const char *kNames[] = {"IOService", "IOAcceleratorES", "AGXAccelerator"};
-		for (unsigned probe = 0; probe < 3; probe++) {
-			OSDictionary *match = IOService::serviceMatching(kNames[probe]);
-			if (!match) continue;
-			OSIterator *found = IOService::getMatchingServices(match);
-			unsigned count = 0;
-			const char *first = "-";
-			if (found) {
-				OSObject *object = nullptr;
-				while ((object = found->getNextObject()) != nullptr) {
-					IOService *hit = OSDynamicCast(IOService, object);
-					if (!hit) continue;
-					if (count == 0) first = hit->getName() ? hit->getName() : "-";
-					++count;
-				}
-				found->release();
-			}
-			IOLog("GPU::probe [after start] matching %s -> %u service(s), first=%s\n",
-			    kNames[probe], count, first);
-			match->release();
-		}
-	}
-	/* 装一个"IOAcceleratorES 已匹配"的通知：装的时候会立即回放现有的匹配实例，
-	 * 之后每次新匹配也会回调。它证明"Metal 的查询会看到我们"。 */
-	{
-		OSDictionary *matching = IOService::serviceMatching("IOAcceleratorES");
-		if (matching) {
-			IONotifier *notifier = IOService::addMatchingNotification(
-			    gIOMatchedNotification, matching, &OnAcceleratorMatched, nullptr, nullptr, 0);
-			if (notifier) {
-				IOLog("GPU::probe [notify] IOAcceleratorES matched notification installed\n");
-			} else {
-				IOLog("GPU::probe [notify] matched notification install failed\n");
-			}
-		}
-	}
 	return true;
 }
 
 IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type,
     OSDictionary *properties, IOUserClient **handler)
 {
-	IOLog("GPU::probe AGXAccelerator::newUserClient type=0x%x (hook=%p)\n",
-	    type, (void *)gNewUserClient);
 	if (!gNewUserClient) {
 		/* 内核侧还没接上（或本类先于 A650Accelerator 发布），干净拒绝。 */
 		return kIOReturnUnsupported;
@@ -171,19 +99,16 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
 
 OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const
 {
-	NotePropertyRead(key ? key->getCStringNoCopy() : nullptr);
 	return IORegistryEntry::copyProperty(key);
 }
 
 OSObject *AGXAccelerator::copyProperty(const OSString *key) const
 {
-	NotePropertyRead(key ? key->getCStringNoCopy() : nullptr);
 	return IORegistryEntry::copyProperty(key);
 }
 
 OSObject *AGXAccelerator::copyProperty(const char *key) const
 {
-	NotePropertyRead(key);
 	return IORegistryEntry::copyProperty(key);
 }
 

@@ -190,7 +190,7 @@ kernel_args     = ["gpu-addon=1", "-v", "serial=3",
                    # 本板无串口：serial=3 会让 XNU 初始化 serial KDP，把真正的内核 fault 静默挂起，
                    # 只剩二次 panic（实测：pmap.c not_in_kdp 断言，卡在 logo）。kdp_match_name 取非
                    # "serial" 值时 arm64 的 kdp_init 提前返回，跳过 serial KDP（kdp_udp.c:2268-2300）。
-                   "kdp_match_name=disabled",  # 调试：GPU 每个 selector 调用后同步落盘（定位死机点用，稳定后删除）
+                   "kdp_match_name=disabled",
                    "native-ufs-root=1", "native-ufs-diagnostics=1", "log=1",
                    "msgbuf=1048576",
                    # dagu-watch=1：BootLog 每 5 秒打一行 "[dagu] beat t=… rounds=…"。
@@ -216,13 +216,12 @@ kernel_args     = ["gpu-addon=1", "-v", "serial=3",
   # drivers/ArmCpu/ArmCpu.cpp（PSCI CPU_ON，step 1-7 对应 armcpu_smp_psci_rc[]）。
   # armcpu-spi-ipi 必须开：该文件注释写明 ICC_SGI1R_EL1 在这块板上不产生中断，
   # IPI 只能走软件 pend 的 SPI 1008+core。
-  "smp=0",
+  "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
   "armcpu-diagnostics=1",
-# GPU 调试入口：只开一个，由 DaguGpuStubs 独立分发。
+# GPU 调试入口：只开一个，由 DaguGpuBringUpService 按 dagu-gpu-start=1 分发。
 "dagu-gpu-start=1",
-"dagu-gpu-diag=1",
                    # GPU 走 package/Gpu；A650 kit 来自 soc feed（只读不复制），固件在 package/Gpu/firmware。
                    ]
 

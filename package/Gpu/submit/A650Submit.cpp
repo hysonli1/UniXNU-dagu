@@ -107,7 +107,7 @@ Result A650Cp::WaitFence(UINT32 seq)
     auto *mp = static_cast<volatile UINT32 *>(memptrs_.cpu);
     for (UINT32 i = 0; i < kPollCount; i++) {
         if (mp[kFenceOffset / 4] >= seq) {
-            LOG_S_INFO(TAG_GPU, "cp", "fence %u seen after %u polls\n", seq, i + 1);
+            LOG_S_DEBUG(TAG_GPU, "cp", "fence %u seen after %u polls\n", seq, i + 1);
             return Result::Ok;
         }
         io_.DelayUs(kPollDelayUs);
@@ -206,8 +206,8 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
         if (!bytes[i] || (bytes[i] & 3u)) return Result::Argument;   /* 必须 4 字节对齐 */
         /* 明确打出每个 IB 的长度：IB 传大了会把后面的 0 当 type-0 执行，CP 只报
          * opcode error 且 rptr 不推进，很难从症状反推回"长度写错了"。 */
-        LOG_S_INFO(TAG_GPU, "cp", "ib[%u] iova=0x%llx bytes=%u dwords=%u\n",
-                   i, (unsigned long long)iovas[i], bytes[i], bytes[i] / 4);
+        LOG_S_DEBUG(TAG_GPU, "cp", "ib[%u] iova=0x%llx bytes=%u dwords=%u\n",
+                    i, (unsigned long long)iovas[i], bytes[i], bytes[i] / 4);
         pkt[n++] = Pm4Type7(kCpIndirectBuffer, kIndirectPayload);
         pkt[n++] = (UINT32)(iovas[i] & 0xffffffffull);
         pkt[n++] = (UINT32)(iovas[i] >> 32);
@@ -242,7 +242,9 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
 #endif
     /* 入环 + 等 CP 消费都在 SubmitGate 的 ring 锁内；超时 MMIO 诊断在锁外，
      * 所以走到这里时锁已经放开，后面的 WaitFence 不会再挡别的提交者。 */
-    const Result r = RingSubmit(pkt, n);
+    const Result r = SubmitGate(pkt, n, seq, count,
+                                count ? iovas[0] : 0ull,
+                                count ? bytes[0] : 0u);
     if (r != Result::Ok) return r;
     if (fence_out) *fence_out = seq;
     return WaitFence(seq);

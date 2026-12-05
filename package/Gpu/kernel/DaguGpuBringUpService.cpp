@@ -27,12 +27,13 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <pexpert/pexpert.h>
 #include "DebugUtil/DebugUtil.h"
 
 extern "C" {
-/* DaguPlatformLateInit.cpp：真正按 boot arg 分发 GPU 入口。 */
-void dagu_gpu_bring_up(void);
-/* UFS 唯一依赖的符号（P0）。 */
+/* DaguGpuEntry.cpp：唯一生产 GPU 启动入口（按 dagu-gpu-start=1 门控）。 */
+INT32 dagu_gpu_start_run(void);
+/* 平台晚期初始化入口（由 XNU dagu-gpu-bringup-register.patch 触发）。 */
 void dagu_platform_late_init(void);
 }
 
@@ -48,9 +49,13 @@ OSDefineMetaClassAndStructors(DaguGpuBringUpService, IOService)
 bool DaguGpuBringUpService::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
-    LOG_S_INFO(TAG_GPU, "publish", "DaguGpuBringUpService::start(provider=%s) -> bring-up\n",
-               provider && provider->getName() ? provider->getName() : "-");
-    dagu_gpu_bring_up();
+    DebugUtil::InitFromBootArgs();
+    INT32 enabled = 0;
+    if (PE_parse_boot_argn("dagu-gpu-start", &enabled, sizeof(enabled)) && enabled == 1) {
+        LOG_S_INFO(TAG_GPU, "publish", "DaguGpuBringUpService::start(provider=%s) -> dagu_gpu_start_run\n",
+                   provider && provider->getName() ? provider->getName() : "-");
+        (void)dagu_gpu_start_run();
+    }
     return true;
 }
 
@@ -66,6 +71,7 @@ extern "C" void dagu_platform_late_init(void)
 {
     static bool registered = false;
     if (registered) return;
+    DebugUtil::InitFromBootArgs();
 
     /* 这里只登记到 IOCatalogue；不需要 IOResources 实例（内核初始化阶段它可能还不存在，
      * 而 addDrivers 只依赖 catalogue 本身）。 */

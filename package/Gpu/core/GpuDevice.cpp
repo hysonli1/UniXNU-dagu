@@ -3,31 +3,15 @@
 #include "A650Accelerator.h"
 #include "DebugUtil/DebugUtil.h"
 
+#ifdef DAGU_GPU_KERNEL
+extern "C" BOOL PE_parse_boot_argn(const CHAR8 *arg_string, VOID *arg_ptr, UINT32 max_len);
+#endif
+
 namespace dagu_gpu {
 
 GpuDevice::GpuDevice(GpuBoard &board, GpuTrace &trace) : board_(board), trace_(trace) {}
 
 GpuDevice::~GpuDevice() { Stop(); }
-
-Result GpuDevice::Probe()
-{
-    Result r = board_.Load(&data_);
-    if (r != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "probe", "board load failed: result=%u\n", (UINT32)r);
-        return r;
-    }
-
-    io_ = board_.MakeIo();
-    if (!io_) {
-        LOG_S_ERROR(TAG_GPU, "probe", "board has no kernel IO\n");
-        return Result::Unsupported;
-    }
-
-    /* 只做映射，不读 GPU/SMMU 寄存器：时钟未开时读寄存器会挂总线。 */
-    r = io_->Map(data_);
-    LOG_S_INFO(TAG_GPU, "probe", "windows mapped: result=%u\n", (UINT32)r);
-    return r;
-}
 
 Result GpuDevice::ProbeDevices()
 {
@@ -67,7 +51,6 @@ Result GpuDevice::ProbeDevices()
     }
     probed_ = true;
     return Result::Ok;
-    trace_.Report("probe", Result::Ok);
 }
 
 Result GpuDevice::Init()
@@ -99,41 +82,6 @@ Result GpuDevice::Init()
     }
     LOG_S_INFO(TAG_GPU, "init", "fault detect skipped (no IRQ backend yet)\n");
     return Result::Ok;
-    trace_.Report("init", Result::Ok);
-}
-
-Result GpuDevice::ProbePower()
-{
-    Result r = board_.Load(&data_);
-    if (r != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "m2", "board load failed: result=%u\n", (UINT32)r);
-        return r;
-    }
-
-    io_ = board_.MakeIo();
-    if (!io_) {
-        LOG_S_ERROR(TAG_GPU, "m2", "board has no kernel IO\n");
-        return Result::Unsupported;
-    }
-    r = io_->Map(data_);
-    if (r != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "m2", "map failed: result=%u\n", (UINT32)r);
-        return r;
-    }
-
-    power_ = board_.MakePower(*io_);
-    if (!power_) {
-        LOG_S_ERROR(TAG_GPU, "m2", "board has no power backend\n");
-        return Result::Unsupported;
-    }
-
-    r = power_->CxOn();
-    LOG_S_INFO(TAG_GPU, "m2", "CxOn: result=%u\n", (UINT32)r);
-    if (r != Result::Ok) return r;
-
-    r = power_->ClocksOn();
-    LOG_S_INFO(TAG_GPU, "m2", "ClocksOn: result=%u\n", (UINT32)r);
-    return r;
 }
 
 Result GpuDevice::StartGmu()
@@ -185,8 +133,8 @@ Result GpuDevice::StartGmu()
     r = gmu_->OobSet(true);
     LOG_S_INFO(TAG_GPU, "start", "oob set: result=%s\n", ResultName(r));
     LOG_S_INFO(TAG_GPU, "start", "=== StartGmu done: %s ===\n", ResultName(r));
+    trace_.Report("start-gmu", r);
     return r;
-    trace_.Report("start-gmu", Result::Ok);
 }
 
 Result GpuDevice::StartEngine()
@@ -256,13 +204,22 @@ Result GpuDevice::StartEngine()
     r = PublishAccelerator(this);
     LOG_S_INFO(TAG_GPU, "start", "publish: result=%s\n", ResultName(r));
 
-    /* IOKit 提交链路的自测（BoAlloc → Submit → WaitFence）。失败不影响引擎可用性。 */
+    /* IOKit 提交链路的自测（BoAlloc → Submit → WaitFence），按 dagu-gpu-selftest=1 门控。 */
+#ifdef DAGU_GPU_KERNEL
+    {
+        INT32 selftest = 0;
+        if (PE_parse_boot_argn("dagu-gpu-selftest", &selftest, sizeof(selftest)) && selftest == 1) {
+            const Result st = SelfTestSubmitPath();
+            LOG_S_INFO(TAG_GPU, "start", "iokit submit self-test: result=%s\n", ResultName(st));
+        }
+    }
+#else
     const Result st = SelfTestSubmitPath();
     LOG_S_INFO(TAG_GPU, "start", "iokit submit self-test: result=%s\n", ResultName(st));
+#endif
 
     LOG_S_INFO(TAG_GPU, "start", "=== StartEngine done: Ok ===\n");
     return Result::Ok;
-    trace_.Report("start-engine", Result::Ok);
 }
 
 VOID GpuDevice::Stop()

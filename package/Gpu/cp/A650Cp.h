@@ -26,6 +26,7 @@ public:
      * 读不到 GMU_AHB_FENCE_STATUS（例如与 GMU 一起崩溃）时为 -1。 */
     INT32 WptrRetries() const { return wptr_retries_; }
     UINT32 RptrReadback() const { return rptr_; }
+    bool IsPoisoned() const { return poisoned_; }
 
 private:
     struct Buffer {
@@ -80,7 +81,9 @@ private:
     /* 超时诊断：读 CP_IB1/CP_PROTECT/CP_SCRATCH 等。**不得**在持锁期间调用。 */
     VOID RingTimeoutDiag(UINT32 want);
     /* 带锁跑一次“入环 → kick → 等完成”，超时诊断在释放锁之后。 */
-    Result SubmitGate(const UINT32 *pkt, UINT32 dwords);
+    Result SubmitGate(const UINT32 *pkt, UINT32 dwords,
+                      UINT32 seq = 0, UINT32 ib_count = 0,
+                      UINT64 ib0_iova = 0, UINT32 ib0_bytes = 0);
 
     GpuIo &io_;
     GpuSmmu &smmu_;
@@ -91,6 +94,13 @@ private:
     UINT32 rptr_ = 0;
     BOOL consumed_ = false;
     BOOL ready_ = false;
+    bool poisoned_ = false;
+    UINT32 poison_rejects_ = 0;
+    UINT32 ring_full_logs_ = 0;
+    UINT32 last_seq_ = 0;
+    UINT32 last_ib_count_ = 0;
+    UINT64 last_ib0_iova_ = 0;
+    UINT32 last_ib0_bytes_ = 0;
     /* ring 互斥。kernel 下是 IOLock，host 测试下为 nullptr（单线程，不需要）。
      * 构造/析构对称分配/释放（见 A650Cp.cpp）。 */
     void *ring_lock_ = nullptr;
