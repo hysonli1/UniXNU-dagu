@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the AGX accelerator class (package/Gpu/service/AGXAccelerator.cpp) for the kernel.
+"""Stage the AGX accelerator class (package/Adreno650/service/AGXAccelerator.cpp) for the kernel.
 
 Why this script exists
 ----------------------
@@ -7,7 +7,7 @@ Why this script exists
 runtime-loaded ``com.apple.iokit.IOGPUFamily`` kext.  This kernel is statically linked and
 cannot load native kexts (``OSKext.cpp`` refuses non-prelinked kexts without KXLD), so the
 three imports the class needs are pinned at link time with ``.set`` to the audited absolute
-addresses of that kext image (``package/Gpu/data/ioaccelerator-base-abi.json``):
+addresses of that kext image (``package/Adreno650/data/ioaccelerator-base-abi.json``):
 
     IOAcceleratorES::IOAcceleratorES(OSMetaClass const*)   ctor alias
     IOAcceleratorES::~IOAcceleratorES()                    non-deleting destructor
@@ -103,7 +103,7 @@ def main():
 
     tree = Path.cwd()
     device = Path(__import__("os").environ.get("UNIXNU_DEVICE", ".")).resolve()
-    gpu = device / "package/Gpu"
+    gpu = device / "package/Adreno650"
 
     record_path = tree / CXX_RECORD
     if not record_path.is_file():

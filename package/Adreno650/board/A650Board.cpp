@@ -6,8 +6,8 @@
 #include "A650Smmu.h"
 #include "A650Memory.h"
 #include "A650GmuAdapter.h"
-#include "../../cp/A650Cp.h"
-#include "../../zap/A650Zap.h"
+#include "../cp/A650Cp.h"
+#include "../zap/A650Zap.h"
 #if defined(DAGU_GPU_KERNEL)
 #include "A650KernelIo.h"
 #endif

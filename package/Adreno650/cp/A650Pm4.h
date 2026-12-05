@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* PM4 编码与轮询/fence 常量（cp/ring/submit 三个 TU 共享）。
+/* PM4 编码与轮询/fence 常量（cp/ 三个 TU：A650Cp/A650Ring/A650Submit 共享）。
  * 全部值取自开源 kernel（adreno_pm4types.h / a6xx.xml / a6xx_gpu.c），
  * 与同型机参考实现交叉验证。*/
 #ifndef DAGU_GPU_A650_PM4_H

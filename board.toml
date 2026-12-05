@@ -90,7 +90,7 @@ patch_series     = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:pat
 #   dagu/dagu-gpu-a650-gmu.py              A650 GMU kit（soc feed Sm8250Platform，pin 166235ec → libShengUfs.a）
 #   dagu/dagu-gpu-accelerator.py           staging 过的 AGXAccelerator（真 IOAcceleratorES 子类）：
 #                                          静态初始化器移出 __mod_init_func，三个父类符号用 `.set`
-#                                          钉在审计地址（package/Gpu/data/ioaccelerator-base-abi.json），
+#                                          钉在审计地址（package/Adreno650/data/ioaccelerator-base-abi.json），
 #                                          运行时由 preModLoad/postModLoad 手工注册。必须排在
 #                                          dagu/dagu-gpu-a650-gmu.py 之后（它先重建载体归档）。
 #   dagu/dagu-power-platform.py            PMGR shim：CONFIG_XNU_SHENG_PMGR=1 要求 libShengPlatformPower.a
@@ -223,7 +223,7 @@ kernel_args     = ["gpu-addon=1", "-v", "serial=3",
   "armcpu-diagnostics=1",
 # GPU 调试入口：只开一个，由 DaguGpuBringUpService 按 dagu-gpu-start=1 分发。
 "dagu-gpu-start=1",
-                   # GPU 走 package/Gpu；A650 kit 来自 soc feed（只读不复制），固件在 package/Gpu/firmware。
+                   # GPU 走 package/Adreno650；A650 kit 来自 soc feed（只读不复制），固件在 package/Adreno650/firmware。
                    ]
 
 # [payload]

@@ -1,4 +1,4 @@
-# package/Gpu — GPU 设备集成层（A650）
+# package/Adreno650 — GPU 设备集成层（A650）
 
 > 公共规范件在 `package/common/`（DebugUtil、README）与 `package/types.h`，与本目录无关。
 
@@ -7,8 +7,8 @@
 
 | 目录 | 内容 |
 |---|---|
-| `include/` `board/a650/` `core/` | 纯接口；`A650Board`/`A650PlatformData`/`A650KernelIo`；`GpuDevice` 组合根（唯一启动序列） |
-| `power/ smmu/ vm/ memory/ gmu/ cp/ ring/ submit/ irq/` | 各 layer 实现（中断仍轮询，见 `ARCHITECTURE.md` §11.2） |
+| `include/` `board/` `core/` | 纯接口；`A650Board`/`A650PlatformData`/`A650KernelIo`；`GpuDevice` 组合根（唯一启动序列） |
+| `power/ smmu/ memory/ gmu/ cp/ irq/` | 各 layer 实现（中断仍轮询，见 `ARCHITECTURE.md` §11.2） |
 | `zap/` `service/` | `A650Zap`（SCM PAS 13 + `CP_SET_SECURE_MODE(0)`）；IOKit 外壳：`A650AcceleratorService`、`AGXDeviceUserClient`、`A650BoArena`、ABI |
 | `kernel/` `diag/` `firmware/` `tests/` | 唯一入口（BringUpService + Entry）；`DaguTrace`/取证表；GMU/SQE/ZAP 固件；host 测试 |
 

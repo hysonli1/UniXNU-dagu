@@ -3198,7 +3198,7 @@ extern "C" void native_source_storage_start (void)
    * patches/xnu/dagu-gpu-bringup-register.patch 在 bsd_init 里调
    * dagu_platform_late_init()），由 IOKit 匹配 DaguGpuBringUpService 后在
    * 它自己的 start() 里执行。存储驱动与图形子系统之间没有任何符号或
-   * 执行顺序关系。见 package/Gpu/ARCHITECTURE.md §11.1。 */
+   * 执行顺序关系。见 package/Adreno650/ARCHITECTURE.md §11.1。 */
 }
 
 bool NativeUfs::startRoot (IOService *provider)

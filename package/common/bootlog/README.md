@@ -117,4 +117,4 @@ python3 /Users/lihaisong/Desktop/work/unixnu/tools/read-dagu-log.py --dump-state
 - XNU 侧钩子：`patches/xnu/dagu-log-kprintf-panic.patch`（`panic_trap_to_debugger` / `Debugger` / `SavePanicInfo` + 64 KiB panic 文本缓冲）
 - 启动点：`package/NativeUfs-dagu/NativeUfs.cpp`（`NativeUfs::startRoot()` 末尾 `boot_log_tick(0)` + `boot_log_mark_boot()`）
 - **顺序要求**：任何依赖日志的子系统（如 GPU）必须在 UFS 之后启动，否则它崩在窗口打开之前就什么都留不下。
-- 生命周期与调试入口：`package/Gpu/PLAN.md`、`package/Gpu/ARCHITECTURE.md`
+- 生命周期与调试入口：`package/Adreno650/PLAN.md`、`package/Adreno650/ARCHITECTURE.md`

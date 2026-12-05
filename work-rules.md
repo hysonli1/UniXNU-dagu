@@ -65,7 +65,7 @@
 
 ### 7.2 模块内三分区（`_work/modules/<模块>/`）
 
-1. **正式架构/进度文档若在代码目录已有**（如 `package/Gpu/{ARCHITECTURE,PLAN}.md`），以代码目录为**唯一事实源**；`_work/modules/<模块>/` **禁止**再建同名 `status.md` / `plan.md` / `architecture.md`。
+1. **正式架构/进度文档若在代码目录已有**（如 `package/Adreno650/{ARCHITECTURE,PLAN}.md`），以代码目录为**唯一事实源**；`_work/modules/<模块>/` **禁止**再建同名 `status.md` / `plan.md` / `architecture.md`。
 2. **长期参考底账**（硬件寄存器、逆向、ABI、未落地设计方案）放 `_work/modules/<模块>/`；大模块可分 `hardware/`、`evidence/`。**禁止按日期命名**（`*-2026-xx-xx.md`）或 `*-v2.md`。
 3. **模块专属可复用**测试/分析脚本放 `_work/modules/<模块>/scripts/`。
 4. **所有临时中间产出**（草稿 patch、一次性排查报告、实验脚本、临时 dump）**只能放** `_work/modules/<模块>/tmp/`。

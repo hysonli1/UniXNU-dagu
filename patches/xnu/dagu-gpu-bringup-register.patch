@@ -8,7 +8,7 @@
 +	 * kernel works without a GPU driver). The storage driver no longer calls
 +	 * into the GPU at all: IOResources matches this service and the GPU
 +	 * bring-up runs from its own start(), so no boot ordering depends on UFS.
-+	 * See package/Gpu/ARCHITECTURE.md §11.1 (P0/P1/P2). */
++	 * See package/Adreno650/ARCHITECTURE.md §11.1 (P0/P1/P2). */
 +	extern void dagu_platform_late_init(void) __attribute__((weak_import));
 +	if (&dagu_platform_late_init)
 +		dagu_platform_late_init();

@@ -1,4 +1,4 @@
-# package/Gpu — GPU 架构（living）
+# package/Adreno650 — GPU 架构（living）
 
 > **计划与进度看 [`PLAN.md`](PLAN.md)**（本文件只讲架构：分层、模块、调用链、判据）。
 
@@ -57,7 +57,7 @@ boot arg: gpu-addon=1 … dagu-gpu-start=1        (board.toml；关键项必须�
 bsd_init.c 在 vfsinit() 之后 weak 调用 dagu_platform_late_init()
 （设备层补丁 patches/xnu/dagu-gpu-bringup-register.patch；存储驱动里没有任何 GPU 引用）
         ▼
-package/Gpu/kernel/DaguGpuBringUpService.cpp   dagu_platform_late_init()
+package/Adreno650/kernel/DaguGpuBringUpService.cpp   dagu_platform_late_init()
         │  只登记：gIOCatalogue->addDrivers({IOClass=DaguGpuBringUpService,
         │                                     IOProviderClass=IOResources})
         ▼   ⋮ IOKit 匹配（真机约 40 s）⋮
@@ -65,12 +65,12 @@ DaguGpuBringUpService::start(provider=IOResources)
         │  → dagu_gpu_start_run()（DaguGpuEntry.cpp：唯一生产入口，按 dagu-gpu-start=1 门控）
         │  （gDevice/GpuBoard/GpuTrace 堆分配，故意泄漏，与内核同生命周期）
         ▼
-core/GpuDevice ──┬── GpuIo      → A650KernelIo            （board/a650/）
+core/GpuDevice ──┬── GpuIo      → A650KernelIo            （board/）
                  ├── GpuPower   → A650Power               （power/）
-                 ├── GpuSmmu    → A650Smmu → A650Vm → A650SmmuPageTable（smmu/、vm/）
+                 ├── GpuSmmu    → A650Smmu → A650Vm → A650SmmuPageTable（smmu/）
                  ├── GpuMemory  → A650Memory              （memory/）
                  ├── Gmu        → A650GmuAdapter + A650GmuColdStart（gmu/）
-                 ├── GpuCp      → A650Cp + A650Ring + A650Submit   （cp/·ring/·submit/）
+                 ├── GpuCp      → A650Cp + A650Ring + A650Submit   （cp/）
                  ├── GpuIrq     → A650Irq                 （irq/，仍轮询；GIC 待接）
                  └── GpuZap     → A650Zap                 （zap/，PAS 13；fl55 起生产路径加载）
         ▼
@@ -272,7 +272,7 @@ GMU 冷启动(fw_init=0x100) → GX 上电 → CP 消费 ring(rptr==wptr)
   `trace`/`board`/`device` 全部堆分配并**故意泄漏**（与内核同生命周期）。
   曾用栈对象导致 117 秒后 `gDevice` 悬空 → `panic: Kernel data abort, far=0x1`。
 - 被引用持有的依赖要一起持久化（`GpuDevice` 持有 `GpuBoard&`/`GpuTrace&`）；
-- 固件 blob 由构建期从 `package/Gpu/firmware/` 生成，运行期只读。
+- 固件 blob 由构建期从 `package/Adreno650/firmware/` 生成，运行期只读。
 
 ---
 
@@ -418,12 +418,12 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 
 - [ ] `glslc`/`spirv-val` 仍是本地 shim（跳过 `-O` 与结构校验）；
 - [ ] Turnip 选项：参考项目设 `NativeTurnipDebug`/`NativeMetalWithhold`，我们未设（当前插件不读）；
-- [x] ~~`package/GpuProbe` 探针 daemon~~ —— 已移除（靠劫持系统 daemon 启动，不适合产品 addon）。
+- [x] ~~`GpuProbe` 探针 daemon~~ —— 已移除（靠劫持系统 daemon 启动，不适合产品 addon）。
 
 ### 11.4 修复与重构历史（压缩，细节在 git 与 `PLAN.md` §7）
 
-- **SK-01..SK-05**：`cp`→`cp/ring/submit`、`A650Accelerator.cpp`(1196 行)→Publish+UserClient+Diag、
-  `vm/A650Vm` 接缝、删空壳死代码、注释订正（真机回归判据见 `_work/modules/gpu/sk-verify.md`）。
+- **SK-01..SK-05**：`cp` 曾拆为 `cp/ring/submit`，2026-12-06 目录整理时 ring/submit 并回 `cp/`（`vm` 并回 `smmu`、原来多一层的 a650 子目录被拍平）、`A650Accelerator.cpp`(1196 行)→Publish+UserClient+Diag、
+  `smmu/A650Vm` 接缝、删空壳死代码、注释订正（真机回归判据见 `_work/modules/gpu/sk-verify.md`）。
 - **fill 一/二批**：`GAP-01/02/04/07/09/10/13a/17`（BoMap 越界、WaitFence 换算、hwcg、归属回收、
   分片分配、SMMU WB-IS、清位 `0x37`、DeviceInfo）、`F1` UAF、`E1` 错误码契约、`C6'` 重叠永远拒绝、
   `G1` 4 KiB 粒度、`G2` 连接实例归属、CP `HwInit` 13 段。

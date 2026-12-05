@@ -135,7 +135,7 @@ Result A650HwcgApply(GpuIo &io, BOOL enable)
                cntl_after, sptprac_after, kTableCount);
 
     /* 只有“访问本身失败”（窗口没映射/越界）才算失败：A650Io 会把这类访问记进
-     * LastError 并让读回返回 0（board/a650/A650Io.cpp:47-63）。 */
+     * LastError 并让读回返回 0（board/A650Io.cpp:47-63）。 */
     const Result access = io.LastError();
     io.ClearError();
     if (access != Result::Ok) {

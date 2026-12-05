@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the kernel half of the GPU rewrite (package/Gpu).
+"""Build the kernel half of the GPU rewrite (package/Adreno650).
 
 Compiles the host-testable core, the A650 board adapters, the kit-backed A650Power
 and the kernel entry (DaguGpuEntry.cpp) with the kernel compile records.
@@ -80,23 +80,23 @@ def main():
         raise SystemExit(f"compile record missing: {record_path} (build the kernel once)")
     record = json.loads(record_path.read_text().strip().rstrip(","))
 
-    gpu = device / "package/Gpu"
+    gpu = device / "package/Adreno650"
     sources = [
         gpu / "core/GpuDevice.cpp",
         gpu / "core/GpuPlatformData.cpp",
-        gpu / "board/a650/A650Board.cpp",
-        gpu / "board/a650/A650Io.cpp",
-        gpu / "board/a650/A650PlatformData.cpp",
-        gpu / "board/a650/A650KernelIo.cpp",
-        gpu / "board/a650/A650Hwcg.cpp",
+        gpu / "board/A650Board.cpp",
+        gpu / "board/A650Io.cpp",
+        gpu / "board/A650PlatformData.cpp",
+        gpu / "board/A650KernelIo.cpp",
+        gpu / "board/A650Hwcg.cpp",
         gpu / "power/A650Power.cpp",
         gpu / "smmu/A650Smmu.cpp",
         gpu / "smmu/A650SmmuPageTable.cpp",
         gpu / "gmu/A650GmuAdapter.cpp",
         gpu / "gmu/A650GmuColdStart.cpp",
         gpu / "cp/A650Cp.cpp",
-        gpu / "ring/A650Ring.cpp",
-        gpu / "submit/A650Submit.cpp",
+        gpu / "cp/A650Ring.cpp",
+        gpu / "cp/A650Submit.cpp",
         gpu / "irq/A650Irq.cpp",
         gpu / "zap/A650Zap.cpp",
         gpu / "service/A650Publish.cpp",
@@ -123,9 +123,9 @@ def main():
     out = (args.directory or tree / "build/dagu-gpu-kernel").resolve()
     out.mkdir(parents=True, exist_ok=True)
     includes = ["-I", str(gpu / "include"), "-I", str(gpu / "core"),
-                "-I", str(gpu / "board/a650"), "-I", str(gpu / "power"),
+                "-I", str(gpu / "board"), "-I", str(gpu / "power"),
                 "-I", str(gpu / "diag"), "-I", str(gpu / "kernel"),
-                "-I", str(gpu / "smmu"), "-I", str(gpu / "vm"), "-I", str(gpu / "memory"), "-I", str(gpu / "gmu"),
+                "-I", str(gpu / "smmu"), "-I", str(gpu / "memory"), "-I", str(gpu / "gmu"),
                 "-I", str(gpu / "cp"), "-I", str(gpu / "irq"), "-I", str(gpu / "zap"), "-I", str(gpu / "service"),
                 "-I", str(device / "package/common"),
                 "-I", str(kit), "-I", str(adreno_kit)]

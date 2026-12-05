@@ -22,7 +22,7 @@ __pycache__/
 
 # 厂商固件（GPU）：运行时从设备 /vendor/firmware 导出，供构建脚本按 sha256 校验后生成 blob。
 # 不得入库（AGENTS.md §6）；来源与哈希登记在 proprietary-files.txt 的 gpu/device/* 行。
-/package/Gpu/firmware/
+/package/Adreno650/firmware/
 
 # 本地调试证据（厂商内核 dmesg 转储、抓取的启动日志等）：只作参考，不入库。
 /kgsl-boot.log

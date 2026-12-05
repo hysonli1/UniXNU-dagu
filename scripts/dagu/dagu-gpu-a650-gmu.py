@@ -41,7 +41,7 @@ KIT_SOURCES = ["A650Gmu.c", "A650GmuPower.c", "A650GmuRegions.c"]
 # the fix is "fetch the feed", not a hunt through feeds.toml.
 SM8250_PIN = "166235ec2480ff0992627b7aafa15c65ce6b4efa"
 
-# The GMU firmware lives in the device repository under package/Gpu/firmware (kept there on
+# The GMU firmware lives in the device repository under package/Adreno650/firmware (kept there on
 # purpose: the hardware files belong in this device's tree).  The generator below reads it
 # from there and refuses to emit a blob whose size or digest drifted from these pins.
 FIRMWARE = "a650_gmu.bin"
@@ -63,8 +63,8 @@ SMMU_SOURCES = ["ArmSmmu4K.c", "ArmSmmu4KAudit.c", "ArmSmmu4KContext.c",
 
 # Symbols the archive must expose; a rename upstream would fail here rather than at link.
 # A650GmuSetFreq is deliberately absent: it only ever existed in the vendored fork that
-# lived in package/Gpu/kit (the feed at 166235ec does not have it) and nothing under
-# package/Gpu calls it, so removing the fork must not require it to exist.
+# lived in package/Adreno650/kit (the feed at 166235ec does not have it) and nothing under
+# package/Adreno650 calls it, so removing the fork must not require it to exist.
 REQUIRED = ["A650GmuColdStart", "A650GmuLoadAndStartHfi", "A650GmuBuildStartup",
             "A650GmuPowerGx",
             "AdrenoFirmwarePlanGmu", "AdrenoHfiStartupRun", "AdrenoHfiArcVotes",
@@ -211,7 +211,7 @@ def main():
     import hashlib
     # The binary itself is committed on purpose as a user-authorised exception to AGENTS
     # 2.7, so the module is self-contained; only the C blob is generated.
-    firmware = device / "package/Gpu/firmware" / FIRMWARE
+    firmware = device / "package/Adreno650/firmware" / FIRMWARE
     if not firmware.is_file():
         raise SystemExit(f"firmware missing: {firmware}")
     blob = firmware.read_bytes()
@@ -220,7 +220,7 @@ def main():
     digest = hashlib.sha256(blob).hexdigest()
     if digest != FIRMWARE_SHA256:
         raise SystemExit(f"{FIRMWARE} sha256 {digest} != pinned {FIRMWARE_SHA256}")
-    sqe = device / "package/Gpu/firmware" / "a650_sqe.fw"
+    sqe = device / "package/Adreno650/firmware" / "a650_sqe.fw"
     if not sqe.is_file():
         raise SystemExit(f"firmware missing: {sqe}")
     sqe_blob = sqe.read_bytes()
