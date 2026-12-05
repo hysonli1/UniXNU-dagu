@@ -41,10 +41,14 @@ dagu-panic-logging.patch
 # dagu-source-storage-runtime.patch (14 行)
 #     vfsinit 之后调用 native_source_storage_start()，让手工注册的存储类在 root wait
 #     需要它们之前就位。
-# dagu-panic-logging.patch (157 行)
+# dagu-panic-logging.patch (240 行)
 #     两个补丁的合并：capture 把 panic 文本和栈回溯写进 debug_buf（不碰控制台，init 交接
 #     后往控制台写会挂总线），flush 再把缓冲交到 UFS 日志窗。原本顺序是 flush 在前、
 #     capture 扩展同一处，现在同一个文件内部保持该顺序。
+#     三个落盘出口都在 debug.c：panic_trap_to_debugger（panic）、DebuggerWithContext
+#     （非 panic 的 Debugger）、dagu_halt_flush（由 machine_routines.c 的 halt_all_cpus
+#     在 "MACH Reboot"/"CPU halted" 之后、PEHaltRestart 之前调用）。phase 递增：
+#     panic=2、SavePanicInfo=3、halt=4，后写覆盖先写。
 
 # ---- 停用 ----
 #

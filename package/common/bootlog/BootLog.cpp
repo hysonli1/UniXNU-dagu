@@ -609,6 +609,14 @@ extern "C" int boot_log_step(uint32_t id, uint64_t arg) {
   return boot_log_write_state(boot_log_live ? boot_log_live->state : 2, 0);
 }
 
+/* 存储遥测（NativeUfs.cpp 导出）。weak：host/无 UFS 构建里不存在时跳过。 */
+extern "C" volatile uint64_t native_ufs_store_rd_ops __attribute__((weak));
+extern "C" volatile uint64_t native_ufs_store_wr_ops __attribute__((weak));
+extern "C" volatile uint64_t native_ufs_store_rd_errs __attribute__((weak));
+extern "C" volatile uint64_t native_ufs_store_wr_errs __attribute__((weak));
+extern "C" volatile uint64_t native_ufs_store_param_errs __attribute__((weak));
+extern "C" volatile uint64_t native_ufs_store_max_ticks __attribute__((weak));
+
 extern "C" int boot_log_flush_now(void) {
   if (!boot_log_prepare()) return 0;
   struct boot_log_header *live = boot_log_live;
@@ -689,8 +697,23 @@ static void writer(void *arg, wait_result_t result) {
       const uint64_t seconds = ms / 1000ull;
       if (seconds >= nextBeat) {
         nextBeat = seconds + 5;
-        IOLog("[dagu] beat t=%llu rounds=%u head=%llu\n", (unsigned long long)seconds,
-              h.rounds, (unsigned long long)msg_head);
+        /* 带上存储遥测：ops 正常增长而 errs 恒为 0 ⇒ 存储健康（死机时 EIO 只是陪葬）；
+         * errs 增长或 max 明显变大 ⇒ 存储先坏（或死前已经变慢）。 */
+        if (&native_ufs_store_rd_ops) {
+          uint64_t max_ns = 0;
+          absolutetime_to_nanoseconds((uint64_t)native_ufs_store_max_ticks, &max_ns);
+          IOLog("[dagu] beat t=%llu rounds=%u head=%llu store: rd=%llu wr=%llu err=%llu/%llu/%llu max=%lluus\n",
+                (unsigned long long)seconds, h.rounds, (unsigned long long)msg_head,
+                (unsigned long long)native_ufs_store_rd_ops,
+                (unsigned long long)native_ufs_store_wr_ops,
+                (unsigned long long)native_ufs_store_rd_errs,
+                (unsigned long long)native_ufs_store_wr_errs,
+                (unsigned long long)native_ufs_store_param_errs,
+                (unsigned long long)(max_ns / 1000ull));
+        } else {
+          IOLog("[dagu] beat t=%llu rounds=%u head=%llu\n", (unsigned long long)seconds,
+                h.rounds, (unsigned long long)msg_head);
+        }
       }
     }
 

@@ -34,8 +34,35 @@ index 0a0e04f..ba7e6ce 100644
  	panicbuf_length = (unsigned int)(debug_buf_ptr - gPanicBase);
  	if (!debug_buf_ptr || !panicbuf_length) {
  		return;
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 2056712..4488f80 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -802,11 +802,20 @@ halt_all_cpus(boolean_t reboot)
+ {
+ 	if (reboot) {
+ 		printf("MACH Reboot\n");
+-		PEHaltRestart(kPERestartCPU);
+ 	} else {
+ 		printf("CPU halted\n");
+-		PEHaltRestart(kPEHaltCPU);
+ 	}
++	/* dagu: both messages are in msgbuf by now and this board has no platform reset
++	 * callback, so persist the log before the call below returns and we spin here. */
++	{
++		extern void dagu_halt_flush(int, unsigned long) __attribute__((weak_import));
++
++		if (dagu_halt_flush) {
++			dagu_halt_flush(reboot ? 1 : 0, (unsigned long)(char *)__builtin_return_address(0));
++		}
++	}
++	PEHaltRestart(reboot ? kPERestartCPU : kPEHaltCPU);
++
+ 	while (1) {
+ 		;
+ 	}
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index e9daeed..0f502e4 100644
+index e9daeed..91585b5 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
 @@ -489,6 +489,17 @@ debug_log_init(void)
@@ -56,7 +83,43 @@ index e9daeed..0f502e4 100644
  		printf("debug_log_init: Error!! gPanicBase is still not initialized\n");
  		return;
  	}
-@@ -1128,10 +1139,83 @@ panic_with_thread_context(unsigned int reason, void *ctx, uint64_t debugger_opti
+@@ -858,6 +869,11 @@ Debugger(const char *message)
+ 	DebuggerWithContext(0, NULL, message, DEBUGGER_OPTION_NONE, (unsigned long)(char *)__builtin_return_address(0));
+ }
+ 
++/* dagu: the panic/halt logging helpers live below panic_trap_to_debugger(), but
++ * DebuggerWithContext() above them needs to record its entry as well. */
++void dagu_logf(const char *fmt, ...);
++static void dagu_backtrace(void);
++
+ /*
+  *  Enter the Debugger
+  *
+@@ -887,6 +903,23 @@ DebuggerWithContext(unsigned int reason, void *ctx, const char *message,
+ 
+ 	/* emit a tracepoint as early as possible in case of hang */
+ 	SOCD_TRACE_XNU(PANIC, PACK_2X32(VALUE(cpu_number()), VALUE(CPUDEBUGGERCOUNT)), VALUE(debugger_options_mask), ADDR(message), ADDR(debugger_caller));
++	/* dagu: a plain Debugger() never reaches panic_trap_to_debugger(); persist the
++	 * log and record the entry point before anything below can hang. */
++	{
++		extern void boot_log_panic_flush(void) __attribute__((weak_import));
++		extern void boot_log_panic_flush_text(int) __attribute__((weak_import));
++
++		if (boot_log_panic_flush) {
++			boot_log_panic_flush();
++		}
++		dagu_logf("\n[dagu] DebuggerWithContext reason=%u options=0x%llx caller=0x%lx msg=%s\n",
++		    reason, (unsigned long long)debugger_options_mask, debugger_caller,
++		    message ? message : "");
++		dagu_backtrace();
++		if (boot_log_panic_flush_text) {
++			boot_log_panic_flush_text(2);
++		}
++	}
+ 
+ 	/* do max nested panic/debugger check, this will report nesting to the console and spin forever if we exceed a limit */
+ 	check_and_handle_nested_panic(debugger_options_mask, debugger_caller, message, NULL);
+@@ -1128,10 +1161,162 @@ panic_with_thread_context(unsigned int reason, void *ctx, uint64_t debugger_opti
  
  #pragma clang diagnostic push
  #pragma clang diagnostic ignored "-Wmissing-noreturn"
@@ -81,6 +144,42 @@ index e9daeed..0f502e4 100644
 +	va_end(args);
 +}
 +
++static void
++dagu_screen_putc(char c)
++{
++	console_write_unbuffered(c);
++}
++
++static void
++dagu_screenf(const char *fmt, ...)
++{
++	va_list args;
++
++	va_start(args, fmt);
++	_doprnt(fmt, &args, dagu_screen_putc, 0);
++	va_end(args);
++}
++
++static void
++dagu_screen_backtrace(void)
++{
++	uintptr_t fp = 0, lr = 0;
++
++	__asm__ volatile ("mov %0, x29" : "=r"(fp));
++	__asm__ volatile ("mov %0, x30" : "=r"(lr));
++	dagu_screenf("[dagu] bt fp=%p lr=%p\n", (void *)fp, (void *)lr);
++	for (unsigned int i = 0; i < 10 && fp && (fp & 0x7) == 0 && (fp >> 48) == 0xffff; ++i) {
++		uintptr_t const *frame = (uintptr_t const *)fp;
++		uintptr_t next = frame[0];
++		uintptr_t ret = frame[1];
++		dagu_screenf("[dagu]  #%u ret=%p\n", i, (void *)ret);
++		if (next <= fp || next - fp > 0x20000) {
++			break;
++		}
++		fp = next;
++	}
++}
++
 +/* dagu: bounded frame-pointer walk; the addresses are resolved offline against
 + * kernel.macho. */
 +static void
@@ -100,6 +199,26 @@ index e9daeed..0f502e4 100644
 +			break;
 +		}
 +		fp = next;
++	}
++}
++
++/* dagu: halt_all_cpus() and the non-panic debugger exits never reach
++ * panic_trap_to_debugger(); persist the log from the last exit before the board
++ * spins forever. reboot: 1 for MACH Reboot, 0 for CPU halted. */
++void dagu_halt_flush(int reboot, unsigned long caller);
++void
++dagu_halt_flush(int reboot, unsigned long caller)
++{
++	extern void boot_log_panic_flush(void) __attribute__((weak_import));
++	extern void boot_log_panic_flush_text(int) __attribute__((weak_import));
++
++	if (boot_log_panic_flush) {
++		boot_log_panic_flush();
++	}
++	dagu_logf("\n[dagu] halt_all_cpus reboot=%d caller=0x%lx\n", reboot, caller);
++	dagu_backtrace();
++	if (boot_log_panic_flush_text) {
++		boot_log_panic_flush_text(4);
 +	}
 +}
 +
@@ -136,11 +255,34 @@ index e9daeed..0f502e4 100644
 +		if (boot_log_panic_flush_text) {
 +			boot_log_panic_flush_text(2);
 +		}
++		if (CPUDEBUGGERCOUNT == 0) {
++			static volatile uint32_t dagu_screen_printed = 0;
++			ml_set_interrupts_enabled(FALSE);
++			if (__atomic_exchange_n(&dagu_screen_printed, 1U, __ATOMIC_ACQ_REL) == 0) {
++				dagu_screenf("\n[dagu] PANIC op=%d reason=%u opt=0x%llx caller=0x%lx\n",
++				    (int)debugger_current_op, reason,
++				    (unsigned long long)panic_options_mask, panic_caller);
++				if (panic_format_str) {
++					if (panic_args) {
++						va_list scopy;
++
++						va_copy(scopy, *panic_args);
++						dagu_screenf("[dagu] msg=");
++						_doprnt(panic_format_str, &scopy, dagu_screen_putc, 0);
++						dagu_screenf("\n");
++						va_end(scopy);
++					} else {
++						dagu_screenf("[dagu] msg=%s\n", panic_format_str);
++					}
++				}
++				dagu_screen_backtrace();
++			}
++		}
 +	}
  #pragma clang diagnostic pop
  
  #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
-@@ -1362,6 +1446,14 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+@@ -1362,6 +1547,14 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
  	if (debugger_current_op == DBOP_PANIC) {
  		paniclog_append_noflush("panic(cpu %u caller 0x%lx): ", (unsigned) cpu_number(), debugger_panic_caller);
  		if (debugger_panic_str) {
@@ -155,3 +297,19 @@ index e9daeed..0f502e4 100644
  #pragma clang diagnostic push
  #pragma clang diagnostic ignored "-Wformat-nonliteral"
  			_doprnt(debugger_panic_str, debugger_panic_args, consdebug_putc, 0);
+diff --git a/osfmk/kern/ext_paniclog.c b/osfmk/kern/ext_paniclog.c
+--- a/osfmk/kern/ext_paniclog.c
++++ b/osfmk/kern/ext_paniclog.c
+@@ -317,5 +317,12 @@ bool
+ is_debug_ptr_in_ext_paniclog(void)
+ {
++	/* dagu: debug_log_init() populates debug_buf_base/size without DT pram,
++	 * leaving panic_info and gPanicBase NULL; avoid a NULL Data Abort inside
++	 * debug_putc() that turns every real panic into pNNNNMACH Reboot. */
++	if (!panic_info || !gPanicBase) {
++		return false;
++	}
++
+ 	bool ext_paniclog_exceeds = ((panic_info->eph_ext_paniclog_offset != 0) ?
+ 	    ((uint32_t)(debug_buf_ptr - gPanicBase) >= panic_info->eph_ext_paniclog_offset) :
+ 	    false);
