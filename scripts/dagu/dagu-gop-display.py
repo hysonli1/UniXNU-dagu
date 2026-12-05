@@ -474,7 +474,7 @@ def main():
     parser.add_argument('--component', type=Path,
                         help='GopFramebuffer checkout (default tree/drivers/GopFramebuffer)')
     parser.add_argument('--glue', type=Path,
-                        help='board glue translation unit (default <device>/package/DaguDisplayGlue.cpp)')
+                        help='board glue translation unit (default <device>/package/Display/DaguDisplayGlue.cpp)')
     parser.add_argument('--with-presenter', action='store_true',
                         help='also build NativeGOPPresenter.cpp (frame hand-off, GPU paths off)')
     parser.add_argument('--audit', action='store_true', help='verify anchors and print them only')
@@ -518,8 +518,8 @@ def main():
     # has to come from the environment it sets (kernel.py:151) rather than from __file__.
     device = Path(os.environ['UNIXNU_DEVICE']).resolve() if os.environ.get('UNIXNU_DEVICE') else None
     glue = (args.glue
-            or (device / 'package/DaguDisplayGlue.cpp' if device else None)
-            or Path(__file__).resolve().parents[2] / 'package/DaguDisplayGlue.cpp')
+            or (device / 'package/Display/DaguDisplayGlue.cpp' if device else None)
+            or Path(__file__).resolve().parents[2] / 'package/Display/DaguDisplayGlue.cpp')
     if not glue.is_file():
         raise SystemExit(f'{glue} missing: the board glue defines the display hooks the component declares')
     sources = [component / 'NativeLegacyDisplay.cpp']
@@ -537,8 +537,8 @@ def main():
     keystore_source = tree / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
     if not keystore_source.is_file():
         raise SystemExit(f'{keystore_source} missing: select AppleKeyStoreState in [components] include')
-    keystore_probe = (device / 'package/DaguKeyStoreProbe.cpp' if device else
-                      Path(__file__).resolve().parents[2] / 'package/DaguKeyStoreProbe.cpp')
+    keystore_probe = (device / 'package/KeyStore/DaguKeyStoreProbe.cpp' if device else
+                      Path(__file__).resolve().parents[2] / 'package/KeyStore/DaguKeyStoreProbe.cpp')
     if not keystore_probe.is_file():
         raise SystemExit(f'{keystore_probe} missing')
     keystore_obj = out / 'NativeKeyStoreEvents.o'

@@ -169,15 +169,15 @@ def main():
         raise SystemExit("IOBlockStorageDevice compile failed:" + (result.stdout or "")[-2000:])
 
     parent_obj = out / "native_source_storage_parent.o"
-    parent_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/native_source_storage_parent.cpp"
-    # package/CrashDump.cpp: the crash-report copier (boot arg dagu-dump-crashes=1) belongs to
+    parent_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/NativeUfs-dagu/native_source_storage_parent.cpp"
+    # package/common/bootlog/CrashDump.cpp: the crash-report copier (boot arg dagu-dump-crashes=1) belongs to
     # the same window writer, so it rides in this archive next to BootLog.o. It is compiled
     # with -DDAGU_GPU_KERNEL=1 because that is the macro the device build uses to mean
     # "kernel-only"; the file also accepts -DKERNEL (always present on these command lines),
     # so the feature cannot silently compile away.
-    # package/CrashDump.cpp is compiled into libShengUfs.a (gated at runtime by dagu-dump-crashes=1).
+    # package/common/bootlog/CrashDump.cpp is compiled into libShengUfs.a (gated at runtime by dagu-dump-crashes=1).
     crashdump_obj = out / "CrashDump.o"
-    crashdump_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/CrashDump.cpp"
+    crashdump_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/common/bootlog/CrashDump.cpp"
     bootlog_obj = out / "BootLog.o"
     bootlog_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/common/bootlog/BootLog.cpp"
     if not parent_src.is_file():

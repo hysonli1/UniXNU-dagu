@@ -16,7 +16,7 @@ UniXNU（把 XNU 内核移植到非 Apple ARM64 硬件）在 **小米平板 5 Pr
 
 ## 目录
 
-- `board.toml`、`configs/`、`dts/`、`patches/`、`scripts/`、`package/` —— 设备仓主体：板级配置、内核补丁、构建脚本、`DaguPkg` / `NativeUfs-dagu` / `Gpu`。
+- `board.toml`、`configs/`、`dts/`、`patches/`、`scripts/`、`package/` —— 设备仓主体：板级配置、内核补丁、构建脚本、`Power` / `NativeUfs-dagu` / `Gpu`（板级 UEFI 驱动在 `../uefi-dagu/`）。
 - `_work/` —— **唯一知识入口**（独立 git 仓库）：`index.md` 焦点与路由、`decisions.md` 决策、`knowledge/` 现行知识、`modules/` 模块文档、`tools/` 工具。
 
 ## 相关仓库与资料

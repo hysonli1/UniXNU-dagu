@@ -32,7 +32,7 @@ def main():
 
     if device is None:
         raise SystemExit("UNIXNU_DEVICE is not set; cannot locate the shim source")
-    source = device / "package/DaguPkg/Library/DaguPmgrShim/ShengPlatformPower.cpp"
+    source = device / "package/Power/PlatformPower.cpp"
     if not source.is_file():
         raise SystemExit(f"shim source missing at {source}")
 
