@@ -30,12 +30,15 @@
 #include "DaguTouchBoard.h"
 #include "Hx83121.h"
 #include "DaguHidInput.h"
+#include "DaguButtonsCore.h"
 
 namespace {
 
 constexpr UINT32 kFingers = HX83121_MAX_POINTS;   // 10: the controller never reports more
 constexpr UINT32 kReportId = 3u;                  // input reports: 10 fingers + contact count
 constexpr UINT32 kAxisMax = 32767u;               // HID logical maximum of both axes
+/* Report 2: the Consumer collection's four one-bit buttons (Menu, Power, Volume+, Volume-). */
+constexpr UINT32 kConsumerReportId = 2u;
 
 /* Report 3: a ten-finger Touch Screen collection. Each finger carries Tip Switch, Touch Valid, Contact
  * Identifier, X and Y; the report ends with Contact Count. Touch Valid (0x47) is the finger confidence:
@@ -127,7 +130,7 @@ volatile UINT32 gTipUps;
  * wrap its dispatchEvent (IOHIDEventService vtable slot 198) in a per-instance vtable copy. */
 namespace edge {
 
-constexpr UINT32 kSlots = 256u;
+constexpr UINT32 kSlots = 224u;
 constexpr UINT32 kDispatch = 198u;
 constexpr UINT32 kGetType = 18u;
 constexpr UINT32 kGetInteger = 23u;
@@ -143,9 +146,10 @@ constexpr UINT32 kFieldTouch = 0xB0009u;
 constexpr UINT32 kMaskTouch = 2u;
 constexpr UINT32 kFromEdgeTip = 0x800u;
 
-/* 48 panel pixels along 1600 x 2560 in IOHIDEvent's 0..65536 IOFixed space. */
+/* 48 panel px on X (1600) and 64 panel px on Y (2560) in IOHIDEvent's 0..65536 IOFixed space. */
 constexpr INT32 kEdgeX = (INT32)((48ULL * 65536ULL) / DAGU_TOUCH_PANEL_W);
-constexpr INT32 kEdgeY = (INT32)((48ULL * 65536ULL) / DAGU_TOUCH_PANEL_H);
+constexpr INT32 kEdgeY = (INT32)((64ULL * 65536ULL) / DAGU_TOUCH_PANEL_H);
+constexpr UINT32 kEdgeLogLimit = 12u;
 
 UINTN gOriginalDispatch = 0;
 volatile BOOL gInstallStarted = false;
@@ -172,8 +176,13 @@ BOOL mark(void *child)
         const INT32 x = call<INT32, UINT32, IOOptionBits>(child, kGetFixed, kFieldX, 0);
         const INT32 y = call<INT32, UINT32, IOOptionBits>(child, kGetFixed, kFieldY, 0);
         gFromEdge[index] = (x < kEdgeX || x > 65536 - kEdgeX || y < kEdgeY || y > 65536 - kEdgeY);
-        gStats[1] = gStats[1] + 1u;
+        const UINT32 begun = gStats[1] + 1u;
+        gStats[1] = begun;
         if (gFromEdge[index]) gStats[2] = gStats[2] + 1u;
+        if (begun <= kEdgeLogLimit) {
+            LOG_S_INFO(TAG_TOUCH, "hid", "edge begin #%u idx=%u mask=0x%x x=%d y=%d edge=%d (edged=%u skip=%u)\n",
+                       begun, index, mask, x, y, gFromEdge[index] ? 1 : 0, gStats[2], gStats[3]);
+        }
     }
     const BOOL edged = gFromEdge[index];
     if (edged) {
@@ -241,6 +250,7 @@ void install(IORegistryEntry *driver)
 /* The digitizer service and its entry points. Declared before the class because the global functions call
  * back into it (the class names them as friends). */
 extern "C" INT32 dagu_hid_touch_send(const HxTouchFrame *frame);
+extern "C" INT32 dagu_hid_button_send(UINT32 mask);
 extern "C" BOOL dagu_hid_ready(void);
 extern "C" IOService *dagu_hid_device(void);
 
@@ -351,6 +361,36 @@ private:
         return (INT32)result;
     }
 
+    /* The button driver's thread (DaguButtonsRuntime.cpp) calls buttonSend on every change of the pressed set.
+     * Report ID 2's Consumer collection is the descriptor's second collection; its four one-bit fields make the
+     * whole payload one byte, so the report is { report id, bits } and nothing else. */
+    static IOReturn buttonAction(OSObject *owner, void *arg0, void *, void *, void *)
+    {
+        DaguHidInput *self = OSDynamicCast(DaguHidInput, owner);
+        if (self == nullptr) return kIOReturnBadArgument;
+        return (IOReturn)self->buttonSendLocked((UINT32)(uintptr_t)arg0 & DAGU_BTN_MASK);
+    }
+
+    INT32 buttonSend(UINT32 mask)
+    {
+        if (inputLoop == nullptr) return kIOReturnNotReady;
+        return (INT32)inputLoop->runAction(&DaguHidInput::buttonAction, this,
+                                           reinterpret_cast<void *>((uintptr_t)(mask & DAGU_BTN_MASK)));
+    }
+
+    /* Runs on inputLoop's gate, like touchSendLocked(). A report with no event driver behind it would sit in the
+     * interface and could be delivered later, when the keys mean something else, so it is dropped instead. */
+    INT32 buttonSendLocked(UINT32 mask)
+    {
+        if (!hasEventDriver()) return kIOReturnNotReady;
+        UINT8 report[2] = { (UINT8)kConsumerReportId, (UINT8)(mask & DAGU_BTN_MASK) };
+        IOBufferMemoryDescriptor *buffer =
+            IOBufferMemoryDescriptor::withBytes(report, sizeof report, kIODirectionNone);
+        const IOReturn result = buffer ? submitReport(buffer) : kIOReturnNoMemory;
+        OSSafeReleaseNULL(buffer);
+        return (INT32)result;
+    }
+
     bool hasEventDriver()
     {
         if (!eventDriverSeen) {
@@ -363,6 +403,7 @@ private:
     }
 
     friend INT32 dagu_hid_touch_send(const HxTouchFrame *frame);
+    friend INT32 dagu_hid_button_send(UINT32 mask);
     friend BOOL dagu_hid_ready(void);
     friend IOService *dagu_hid_device(void);
 
@@ -446,6 +487,16 @@ extern "C" BOOL dagu_hid_ready(void)
 extern "C" IOService *dagu_hid_device(void)
 {
     return gDevice;
+}
+
+/* The physical keys (DaguButtonsRuntime.cpp) reach the Consumer collection through here. Unlike the digitizer
+ * there is no frame to translate: the caller has already decoded the PMIC registers into Report ID 2 bits, and
+ * only the four Consumer bits of that report travel. */
+extern "C" INT32 dagu_hid_button_send(UINT32 mask)
+{
+    DaguHidInput *device = gDevice;
+    if (device == nullptr) return kIOReturnNotReady;
+    return device->buttonSend(mask);
 }
 
 extern "C" BOOL dagu_hid_input_start(IOService *provider)

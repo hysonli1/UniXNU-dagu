@@ -1,0 +1,28 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -2082,7 +2082,10 @@
+            !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||
+            video.v_width>16384 || video.v_height>16384 || video.v_rowBytes<video.v_width*4 ||
+            video.v_rowBytes>UINT64_MAX/video.v_height)return false;
+-        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);
++        unsigned dstWc=0;
++        PE_parse_boot_argn("gop-dst-wc",&dstWc,sizeof(dstWc));
++        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(
++            0,dstWc==1?kIOMapWriteCombineCache:kIOMapInhibitCache);
+         if(!mapping)return false;
+         bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
+                    mapping->getLength()==video.v_rowBytes*video.v_height;
+--- a/NativeGOPPresenter.cpp
++++ b/NativeGOPPresenter.cpp
+@@ -100,7 +100,10 @@
+        video.v_rowBytes<video.v_width*4 || video.v_rowBytes>UINT64_MAX/video.v_height)return false;
+     // The hand-off presenter is attached away from the display subsystem's node (the original display code enumerates that node's children),
+     // so the framebuffer memory comes from the node it names instead of its provider.
+-    mapping=(memorySource?memorySource:provider)->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);
++    unsigned dstWc=0;
++    PE_parse_boot_argn("gop-dst-wc",&dstWc,sizeof(dstWc));
++    mapping=(memorySource?memorySource:provider)->mapDeviceMemoryWithIndex(
++        0,dstWc==1?kIOMapWriteCombineCache:kIOMapInhibitCache);
+     if(!mapping || !mapping->getVirtualAddress() || mapping->getPhysicalAddress()!=video.v_baseAddr ||
+        mapping->getLength()!=video.v_rowBytes*video.v_height)return false;
+     gate=IOLockAlloc();if(!gate)return false;

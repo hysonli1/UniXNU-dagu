@@ -109,7 +109,7 @@ HID_EXPECTED_OWNED_SLOTS = [0, 1, 7, 14, 86, 87, 111, 171, 173, 180]
 # (exactly what the e5 record R388-R390 describes), the watchdog fires a stackshot, and
 # stackshot_thread_wait_owner_info data-aborts at 93 seconds. Without the soft-guard one
 # the vtable cannot resolve slots 211 and 306 and the build refuses to link.
-BOARD_PATCHES = ['dagu-display-frameinfo.patch', 'dagu-display-softguard.patch']
+BOARD_PATCHES = ['dagu-display-frameinfo.patch', 'dagu-display-softguard.patch', 'dagu-display-writecombine.patch']
 
 # The upstream display driver calls the Adreno probe/display-watch hooks through
 # __attribute__((weak_import)). This board does not select an Adreno component (the GPU
@@ -814,7 +814,9 @@ def main():
             raise SystemExit(f'{touch_dir / touch_name} missing')
     # extra already carries -I out, so DaguHidInput.cpp's <IOKit/hid/IOHIDDevice.h> is the 21H461
     # header write_hid_header() wrote; it is searched after the XNU export headers, in front of -I out.
-    touch_extra = extra + ['-I', str(touch_dir), '-I', str(common_dir), '-I', str(qcom_dir)]
+    buttons_dir = (device / 'package/Buttons' if device else
+                   Path(__file__).resolve().parents[2] / 'package/Buttons')
+    touch_extra = extra + ['-I', str(touch_dir), '-I', str(buttons_dir), '-I', str(common_dir), '-I', str(qcom_dir)]
     touch_objects = []
     for touch_src in touch_inputs:
         if touch_src.suffix == '.h':
@@ -878,7 +880,7 @@ def main():
     # to be rebuilt.
     tracked = sources + [glue, keystore_source, keystore_probe,
                          bl_geni, bl_ktz, bl_svc, bl_probe,
-                         *touch_inputs,
+                         *touch_inputs, buttons_dir / 'DaguButtonsCore.h',
                          common_dir / 'types.h', common_dir / 'DebugUtil/DebugUtil.h',
                          qcom_dir / 'Sm8250Qcom.h',
                          stub_source, hid_header,

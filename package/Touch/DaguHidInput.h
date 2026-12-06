@@ -37,6 +37,12 @@ BOOL dagu_hid_ready(void);
 /* The started digitizer service, the registry anchor of the usage-pair guard (DaguTouchProbe.cpp), or nullptr. */
 IOService *dagu_hid_device(void);
 
+/* Hands the pressed physical keys to the same owned device as input Report ID 2 (the Consumer collection:
+ * bit 1 Power, bit 2 Volume+, bit 3 Volume-; bit 0 Menu is never produced on this board). `mask` is the settled set
+ * from the PMIC debounce in DaguButtonsRuntime.cpp, so this is called on a change only and must not be called from an
+ * interrupt. Returns the IOReturn of the transfer (kIOReturnNotReady until the event driver has matched). */
+INT32 dagu_hid_button_send(UINT32 mask);
+
 /* ---- the runtime thread ---- */
 
 /* Starts the kernel thread that owns the SPI controller and the HX83121A. Idempotent; returns false only when the

@@ -783,6 +783,7 @@ extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
 extern "C" void native_keystore_probe(void);
 extern "C" void dagu_backlight_probe(void);
 extern "C" void dagu_touch_probe(void);
+extern "C" void dagu_buttons_probe(void);
 
 void native_legacy_display_late_probe(void)
 {
@@ -796,6 +797,8 @@ void native_legacy_display_late_probe(void)
 	dagu_backlight_probe();
 	// Touch: owned digitizer + SPI runtime, gated by dagu-touch=1 (package/Touch/).
 	dagu_touch_probe();
+	// Physical buttons (Power/Vol-/Vol+ via PM8150 SPMI), gated by dagu-buttons=1 (package/Buttons/).
+	dagu_buttons_probe();
 
 	unsigned phase = 4;
 	PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
