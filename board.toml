@@ -187,7 +187,7 @@ skip_setup_args = ["--no-auto-dim"]
 timeout         = 30
 # 注意：内核命令行有 **1000 字节**上限（payload.py 的注释），超出部分会被截断成碎片
 # （实测某个开关被切成前半截 "gpu-a"，内核因此解析不到）。所以关键开关一律放最前面。
-kernel_args     = ["gpu-addon=1", "-v", "serial=3",
+kernel_args     = ["dagu-touch=1", "gpu-addon=1", "-v", "serial=3",
                    # 本板无串口：serial=3 会让 XNU 初始化 serial KDP，把真正的内核 fault 静默挂起，
                    # 只剩二次 panic（实测：pmap.c not_in_kdp 断言，卡在 logo）。kdp_match_name 取非
                    # "serial" 值时 arm64 的 kdp_init 提前返回，跳过 serial KDP（kdp_udp.c:2268-2300）。
@@ -390,6 +390,22 @@ lba_bytes = 4096
 # （UniXNU/docs/.vitepress/device-records/gts7xlwifi.toml:95,97）；另有 5 块 sheng 板作为常态配置。
 # 注：Data seed 写 CAEnableDeepFramebuffer=false（fl38）**单独无效** —— 该键不决定色域，已实证。
 "artwork-display-gamut" = "sRGB"
+
+[adt.product.u32]
+# /product/thin-bezel = 1：声明全面屏形态，配合下方 home-button-type = 2 启用底部手势条与上滑解锁/回桌面。
+"thin-bezel" = 1
+
+[adt.buttons.string]
+"compatible"  = "buttons"
+"device_type" = "buttons"
+
+[adt.buttons.strings]
+"button-names" = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+# /buttons/home-button-type = 2：无实体 Home 键（全面屏手势导航），对齐 j716f/sirius/piano/peridot。
+"home-button-type" = 2
+
 [adt.defaults.u32]
 "vmm-present"    = 1
 "sleep-disabled" = 1

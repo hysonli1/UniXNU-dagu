@@ -32,6 +32,17 @@ Three departures from the catalog component, all forced by this board:
    `__GLOBAL__sub_I_*` is globalized, so the class registers between preModLoad and
    postModLoad instead of as a module initializer (same reference, :200-204).
 
+4. The same script also carries the touch digitizer's original base class:
+   iPadOS 17 / 21H461 `IOHIDDevice` (207 vtable slots, abstract slot 180, instance
+   0xd0). `IOHIDDevice` is not in any header this board's kernel compiles against,
+   so `out/IOKit/hid/IOHIDDevice.h` is generated from the audit in this board's
+   own candidate and `package/Touch/DaguHidInput.cpp` finds it through `-I out`:
+   no macOS/iPhoneOS SDK header is involved. The header declares the original
+   class as the reference board's roster does, so the compiler reproduces the
+   prelinked layout; `hid_bindings()` proves that on the compiled object (its own
+   entries land on the original's slots, the 149 slots it inherits are checked
+   against the candidate's own symbol table) and binds only what it defines.
+
 Output paths are the kernel build's hard convention: with
 `CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y` it force-loads
 `build/native-legacy-display/libNativeLegacyDisplay.late.a` and refuses to link unless
@@ -63,6 +74,26 @@ LEGACY_INSTANCE_BYTES = 0x18a0
 LEGACY_SLOTS = 358
 SERVICE_CTOR = 0xfffffff00577b510
 SERVICE_DTOR = 0xfffffff00577b55c
+
+# The exact iPadOS 17 / 21H461 IOHIDDevice, as the prelink places it (same qualified anchors the
+# reference touch stack audits, SM8150_UniXNU-j716f build-j716f-display-keystore.py). Unlike the
+# Framebuffer, this class is NOT located by content: its vtable is a fixed qualified address that
+# verify_hid() proves, slot by slot, in this board's candidate on every run.
+HID_VTABLE_PTR = 0xfffffff005d045c0
+HID_SLOTS = 207
+HID_INSTANCE_BYTES = 0xd0
+HID_CTOR = 0xfffffff004ad94f8     # C2: vptr store + OSMetaClass init, returns kIOReturnSuccess
+HID_DTOR = 0xfffffff004ad9518     # D2: vptr -> OSMetaClass base, tail-calls Service D2
+HID_METACLASS = 0xfffffff006ae6fa0  # zero-filled in the image: filled when IOHIDFamily loads
+HID_ABSTRACT_SLOTS = [180]        # newReportDescriptor: ___cxa_pure_virtual, never bound
+
+# What the compiled subclass must produce: its own vtable entries are exactly these slots, each
+# shifted entry is bound to the audited original, and the 149 slots it inherits are checked against
+# this candidate's own symbol table (the reference EXPECTED_HID_OWNED_SLOTS minus the vtable and
+# typeinfo pair, 17: this build has no pointer authentication, so the digitizer is an ordinary
+# OSObject subclass and the pair never appears).
+HID_SUBCLASS = 'DaguHidInput'
+HID_EXPECTED_OWNED_SLOTS = [0, 1, 7, 14, 86, 87, 111, 171, 173, 180]
 
 # This board's patches against the GopFramebuffer sources, applied to a copy of the
 # component before it is compiled (apply_board_patches). Keep them in the device
@@ -333,6 +364,183 @@ def roster_header(abstract):
     return '\n'.join(text) + '\n'
 
 
+def prove_layer(mangled, funcs):
+    """Prove the header put DaguHidInput's own entries exactly where the original's are.
+
+    funcs are the names vtable_names() reads out of the compiled object, so this is the compiler's
+    own answer: any deviation in the declaration above (a method that is not an override, a missing
+    const, the abstract slot not abstract) shows up here as a shifted or extra own entry, and the
+    build stops before a single address is bound.
+    """
+    own = [index for index, name in enumerate(funcs)
+           if name.startswith((f'__ZN{mangled}', f'__ZNK{mangled}'))]
+    if own != HID_EXPECTED_OWNED_SLOTS:
+        raise SystemExit(f'{HID_SUBCLASS} owns vtable slots {own}, expected '
+                         f'{HID_EXPECTED_OWNED_SLOTS}: <IOKit/hid/IOHIDDevice.h> no longer matches '
+                         'the 21H461 original class')
+    return own
+
+
+def verify_hid(image):
+    """Prove the 21H461 IOHIDDevice anchors; return the vtable pointer and its (prelink-slid) slots."""
+    vtable = HID_VTABLE_PTR - 16
+    table = image.read(HID_VTABLE_PTR, HID_SLOTS * 8)
+    slots = struct.unpack(f'<{HID_SLOTS}Q', table)
+    if not all(slots):
+        raise SystemExit(f'{HID_VTABLE_PTR:#x}: the {HID_SLOTS}-entry IOHIDDevice vtable has a null slot')
+    if image.read(HID_VTABLE_PTR + HID_SLOTS * 8, 24) != bytes(24):
+        raise SystemExit(f'{HID_VTABLE_PTR:#x}: the IOHIDDevice vtable is not followed by 24 zero bytes')
+    pure = slots[HID_ABSTRACT_SLOTS[0]]
+    abstract = [index for index, slot in enumerate(slots) if slot == pure]
+    if abstract != HID_ABSTRACT_SLOTS:
+        raise SystemExit(f'unexpected IOHIDDevice abstract slots: {abstract}')
+    # The class's own constructors sit where its vtable says they do: slot 0 is the complete-object
+    # C2, slot 1 the base-object C2 one entry later. The C2 publishes the vtable this audit reads
+    # (ADRP its page, then the STR of vtable+16), so the slots come from the class's own code and
+    # not from whatever the kernel patched afterwards.
+    if slots[0] != HID_CTOR + 0x24 or slots[1] != HID_DTOR + 0x08:
+        raise SystemExit(f'IOHIDDevice vtable slots 0/1 are not the C2 of {HID_CTOR:#x} and the D2 of '
+                         f'{HID_DTOR:#x}')
+    if image.read(HID_CTOR + 0x10, 8) != bytes.fromhex('08011791080000f9'):
+        raise SystemExit(f'{HID_CTOR:#x}: the constructor does not store {HID_VTABLE_PTR:#x}')
+    if image.read(HID_CTOR, 12)[:8] != bytes.fromhex('fd7bbfa9fd030091'):
+        raise SystemExit(f'{HID_CTOR:#x}: not the frame-headed OSMetaClass constructor (C2)')
+    if image.read(HID_DTOR + 0x18, 8) != bytes.fromhex('fd7bbfa9fd030091'):
+        raise SystemExit(f'{HID_DTOR:#x}: not the frame-headed OSMetaClass destructor (D2)')
+    if image.read(HID_CTOR + 0x20, 4) != struct.pack('<I', 0x1400d928):
+        raise SystemExit(f'{HID_CTOR:#x}: the constructor does not tail to {SERVICE_CTOR:#x}')
+    if struct.unpack('<I', image.read(HID_DTOR, 4))[0] & 0xfc000000 != 0x14000000:
+        raise SystemExit(f'{HID_DTOR:#x}: the destructor does not tail to the Service destructor')
+    # handleStart/handleReport carry the report-descriptor and report ABIs this binding assumes.
+    report = bytes.fromhex('680240f908a142f9e00313aae10314aa00013fd6680240f9603d003608d142f9'
+                           'e1630091e00313aa00013fd6a02d0035e00f40f9')
+    if image.read(HID_CTOR + 0x5f4, len(report)) != report:
+        raise SystemExit('IOHIDDevice handleStart / report-descriptor ABI mismatch')
+    handle = bytes.fromhex('680240f9081543f9e00313aae20316aae30315aae40314aa00013fd6')
+    if slots[181] != 0xfffffff004add0c4 or image.read(slots[181] + 0x4c, len(handle)) != handle:
+        raise SystemExit('IOHIDDevice handleReport ABI mismatch')
+    return vtable, slots
+
+
+def hid_roster_header():
+    """The 21H461 IOHIDDevice header, as the reference board's own audit writes it.
+
+    Faithful to the original classes' declaration rather than merely to the slot count: the
+    IOService layer is declared exactly as IOService declares it (that is what makes the compiler
+    put the same members in the same slots), and the class's own entries 168..206 are named from
+    this audit. hid_bindings() then proves it on the compiled subclass: its own entries land on the
+    original's slots and every inherited name it emits is the address this candidate exports.
+    """
+    text = [
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent',
+        '// Generated by dagu-gop-display.py from the iPadOS 17 / 21H461 IOHIDDevice audited in',
+        "// this board's kernel candidate: 207 vtable slots, abstract slot 180 (report descriptor),",
+        '// instance extent 0xd0, own entries 168..206. Declares exactly the original class, so the',
+        '// compiler reproduces the prelinked vtable layout (proved on every run).',
+        '#pragma once',
+        '#include <IOKit/IOService.h>',
+        '#include <IOKit/IOMemoryDescriptor.h>',
+        'enum IOHIDReportType : unsigned int',
+        '{',
+        ' kIOHIDReportTypeInput = 0, kIOHIDReportTypeOutput, kIOHIDReportTypeFeature,',
+        ' kIOHIDReportTypeCount',
+        '};',
+        'class IOHIDDevice : public IOService',
+        '{',
+        ' OSDeclareAbstractStructors(IOHIDDevice);',
+        ' unsigned char originalPrivate[0xd0 - sizeof(IOService)];',
+        'public:',
+        ' using IOService::setProperty;',
+        ' IOReturn Dispatch(IORPC) override;',
+        ' void free() override;',
+        ' bool init(OSDictionary *properties = nullptr) override;',
+        ' bool setProperty(const OSSymbol *, OSObject *) override;',
+        ' bool willTerminate(IOService *, IOOptionBits) override;',
+        ' IOReturn configureReport(IOReportChannelList *, IOReportConfigureAction, void *, void *) override;',
+        ' IOReturn updateReport(IOReportChannelList *, IOReportUpdateAction, void *, void *) override;',
+        ' bool start(IOService *) override;',
+        ' void stop(IOService *) override;',
+        ' bool handleOpen(IOService *, IOOptionBits, void *) override;',
+        ' void handleClose(IOService *, IOOptionBits) override;',
+        ' bool handleIsOpen(const IOService *) const override;',
+        ' bool matchPropertyTable(OSDictionary *, SInt32 *) override;',
+        ' IOReturn message(UInt32, IOService *, void *) override;',
+        ' IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) override;',
+    ]
+    for index in range(168, HID_SLOTS):
+        if index == 171:
+            text.append(' virtual OSString *newTransportString() const;')
+        elif index == 173:
+            text.append(' virtual OSString *newProductString() const;')
+        elif index in HID_ABSTRACT_SLOTS:
+            text.append(' virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const = 0;')
+        elif index == 181:
+            text.append(' virtual IOReturn handleReport(IOMemoryDescriptor *, unsigned, IOOptionBits);')
+        else:
+            text.append(f' virtual __attribute__((deprecated("Unqualified prototype: never call from'
+                        f' source"))) void opaque{index}();')
+    text += ['};',
+             f'static_assert(sizeof(IOHIDDevice) == 0x{HID_INSTANCE_BYTES:x},'
+             ' "Original device instance size");']
+    return '\n'.join(text) + '\n'
+
+
+def write_hid_header(out):
+    """Write out/IOKit/hid/IOHIDDevice.h, the header the touch compile picks up through -I out."""
+    path = out / 'IOKit/hid/IOHIDDevice.h'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(hid_roster_header(), encoding='utf-8')
+    print(f'  IOHIDDevice header: {path} (21H461 declaration, {HID_SLOTS} slots)')
+    return path
+
+
+def hid_bindings(image, slots, obj):
+    """Bind IOHIDDevice through DaguHidInput's own vtable, exactly as build_bindings does.
+
+    Only symbols of the retained original class are bound: the 149 entries the device inherits from
+    IOService/OSObject are defined by the kernel itself, so binding them would duplicate a definition
+    (the linker rejects that). Those slots are *checked* against this board's own symbol table
+    instead, which is what proves the header reproduced the original's layout: every inherited name
+    the compiler emitted has to be exactly the address the candidate exports for that slot.
+    """
+    symbols = obj.symbols()
+    mangled = f'{len(HID_SUBCLASS)}{HID_SUBCLASS}'
+    if not any(f'ZTV{mangled}' in name for name in symbols):
+        raise SystemExit(f'{HID_SUBCLASS}: no own vtable in the object (class renamed?)')
+    compiled = obj.vtable_names(symbols[f'__ZTV{mangled}'], HID_SLOTS)
+    own = prove_layer(mangled, compiled)
+    known = image.symbols()
+
+    bindings = {'__ZTV11IOHIDDevice': HID_VTABLE_PTR - 16,
+                '__ZN11IOHIDDeviceC2EPK11OSMetaClass': HID_CTOR,
+                '__ZN11IOHIDDeviceD2Ev': HID_DTOR,
+                '__ZN11IOHIDDevice10gMetaClassE': HID_METACLASS}
+    inherited, bound, mismatched, unknown = 0, 0, [], []
+    for index, name in enumerate(compiled):
+        if index in own or index in HID_ABSTRACT_SLOTS:
+            continue
+        if '11IOHIDDevice' in name:
+            bindings[name] = slots[index]
+            bound += 1
+        elif name in known:
+            if known[name] != slots[index]:
+                mismatched.append(f'{name} (slot {index})')
+            inherited += 1
+        else:
+            unknown.append(f'{name} (slot {index})')
+    if mismatched:
+        raise SystemExit('inherited slot disagrees with the kernel: ' + ', '.join(mismatched[:4]))
+    if unknown:
+        raise SystemExit('vtable slots with unknown provenance: ' + ', '.join(unknown[:4]))
+    undefined = {name for name, kind, _ in obj.table()
+                 if not kind & 0x0e and name and '11IOHIDDevice' in name}
+    unbound = sorted(undefined - set(bindings))
+    if unbound:
+        raise SystemExit('original-family imports without a verified slot: ' + ', '.join(unbound[:6]))
+    print(f'  IOHIDDevice methods bound: {bound}; inherited native slots checked: {inherited}')
+    return bindings
+
+
 def build_bindings(image, abstract, slots, obj):
     """Bind every original-family method through the compiler's own vtable.
 
@@ -490,10 +698,19 @@ def main():
 
     image = MachO(candidate)
     abstract, slots = verify(image)
+    # The original IOHIDDevice the prelinked com.apple.iokit.IOHIDFamily implements, audited in the
+    # same candidate (the touch digitizer subclasses it without any macOS/iPhoneOS SDK header).
+    hid_vtable, hid_slots = verify_hid(image)
     if args.audit:
         print(f'  metaclass object: {LEGACY_GLOBAL:#x} (zero-filled in the image: filled at boot)')
         for name, value in sorted(FIXED_BINDINGS.items()):
             print(f'    {name} = {value:#x}')
+        print(f'  IOHIDDevice vtable: {hid_vtable:#x} ({HID_SLOTS} entries, abstract '
+              f'{HID_ABSTRACT_SLOTS}), instance 0x{HID_INSTANCE_BYTES:x}')
+        print(f'    __ZN11IOHIDDeviceC2EPK11OSMetaClass = {HID_CTOR:#x}')
+        print(f'    __ZN11IOHIDDeviceD2Ev = {HID_DTOR:#x}')
+        print(f'    __ZN11IOHIDDevice10gMetaClassE = {HID_METACLASS:#x} (zero-filled, filled at load)')
+        print(f'    __ZTV11IOHIDDevice = {hid_vtable:#x}')
         return
 
     for name in ('NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGOPWire.h',
@@ -513,6 +730,8 @@ def main():
 
     header = out / 'OriginalLegacyFramebufferABI.h'
     header.write_text(roster_header(abstract))
+    # <IOKit/hid/IOHIDDevice.h> for the touch digitizer, resolved through the touch compile's -I out.
+    hid_header = write_hid_header(out)
 
     # The kernel build runs this script from tree/scripts/dagu, so the device repository
     # has to come from the environment it sets (kernel.py:151) rather than from __file__.
@@ -579,12 +798,52 @@ def main():
          '--globalize-symbol=__GLOBAL__sub_I_DaguBacklight.cpp',
          bl_svc_obj, bl_svc_late])
 
+    # The touch stack (package/Touch/): the board facts, the GENI SPI engine, the HX83121A protocol, the owned
+    # digitizer, its runtime thread and the boot-arg probe. All six objects follow DaguBacklight's staging: the
+    # service's own initializer leaves __DATA,__mod_init_func and is globalized, so the classes are registered
+    # between preModLoad and postModLoad (DaguTouchProbe.cpp) instead of by a module initializer.
+    touch_dir = (device / 'package/Touch' if device else
+                 Path(__file__).resolve().parents[2] / 'package/Touch')
+    # The whole directory is packaged: five sources, plus the board facts and interop headers they share (sorted
+    # for a stable archive). The hardware half (DaguTouchBoard.h, GeniSpi, Hx83121) is owned separately.
+    touch_inputs = sorted(path for path in touch_dir.iterdir()
+                          if path.is_file() and path.suffix in ('.c', '.cpp', '.h'))
+    for touch_name in ('GeniSpi.c', 'Hx83121.c', 'DaguHidInput.cpp', 'DaguTouchRuntime.cpp',
+                       'DaguTouchProbe.cpp', 'DaguTouchBoard.h'):
+        if not (touch_dir / touch_name).is_file():
+            raise SystemExit(f'{touch_dir / touch_name} missing')
+    # extra already carries -I out, so DaguHidInput.cpp's <IOKit/hid/IOHIDDevice.h> is the 21H461
+    # header write_hid_header() wrote; it is searched after the XNU export headers, in front of -I out.
+    touch_extra = extra + ['-I', str(touch_dir), '-I', str(common_dir), '-I', str(qcom_dir)]
+    touch_objects = []
+    for touch_src in touch_inputs:
+        if touch_src.suffix == '.h':
+            continue
+        obj = out / (touch_src.stem + '.o')
+        compile_recipe(tree, touch_src, obj, touch_extra)
+        touch_objects.append(obj)
+    touch_hid_obj = out / 'DaguHidInput.o'
+    touch_hid_late = out / 'DaguHidInput.late.o'
+    run([objcopy, '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_DaguHidInput.cpp', touch_hid_obj, touch_hid_late])
+    # The late object replaces the plain one in the archive: both define the metaclass. It is
+    # compiled by the same command line, so it must list the same IOHIDDevice imports the bindings
+    # below are derived from: anything else would resolve a slot to the wrong original method.
+    touch_link_objects = [touch_hid_late if path == touch_hid_obj else path for path in touch_objects]
+    if {name for name, kind, _ in MachO(touch_hid_late).table() if not kind & 0x0e
+        and '11IOHIDDevice' in name} != {name for name, kind, _ in MachO(touch_hid_obj).table()
+                                        if not kind & 0x0e and '11IOHIDDevice' in name}:
+        raise SystemExit('DaguHidInput.o and DaguHidInput.late.o disagree on their IOHIDDevice imports')
     stub_source = out / 'gop-adreno-stubs.cpp'
     stub_source.write_text(ADRENO_STUBS_SOURCE)
     stub_object = out / 'gop-adreno-stubs.o'
     compile_recipe(tree, stub_source, stub_object, extra)
 
     bindings = build_bindings(image, abstract, slots, MachO(objects[0]))
+    # The touch digitizer's own IOHIDDevice vtable calls the original IOHIDFamily through these: the
+    # object is compiled and audited first, and only then is original-bindings.S assembled.
+    hid_bound = hid_bindings(image, hid_slots, MachO(touch_hid_obj))
+    bindings.update(hid_bound)
     assembly = out / 'original-bindings.S'
     assembly.write_text(bindings_assembly(bindings))
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
@@ -603,20 +862,26 @@ def main():
     run(['xcrun', 'ar', 'rcs', archive, out / 'original-bindings.o', *late, glue_object,
          keystore_late, keystore_probe_obj,
          bl_geni_obj, bl_ktz_obj, bl_svc_late, bl_probe_obj,
+         *touch_link_objects,
          stub_object])
     if not args.keep_objects:
         for path in late + [out / 'original-bindings.o', *objects, glue_object,
                             keystore_obj, keystore_late, keystore_probe_obj,
                             bl_geni_obj, bl_ktz_obj, bl_svc_obj, bl_svc_late, bl_probe_obj,
+                            touch_hid_obj, touch_hid_late,
+                            *[path for path in touch_objects if path != touch_hid_obj],
                             stub_object]:
             path.unlink(missing_ok=True)
 
-    # The backlight objects also depend on package/common (types.h, DebugUtil.h).
+    # The backlight objects also depend on package/common (types.h, DebugUtil.h), and the touch
+    # digitizer on the generated 21H461 IOHIDDevice header: a rewrite of either forces this archive
+    # to be rebuilt.
     tracked = sources + [glue, keystore_source, keystore_probe,
                          bl_geni, bl_ktz, bl_svc, bl_probe,
+                         *touch_inputs,
                          common_dir / 'types.h', common_dir / 'DebugUtil/DebugUtil.h',
                          qcom_dir / 'Sm8250Qcom.h',
-                         stub_source,
+                         stub_source, hid_header,
                          component / 'NativeLegacyRequest.h', component / 'NativeGOPWire.h',
                          component / 'NativeHalfCodes.h', component / 'NativeGpuTrace.h', header]
     report = {
@@ -625,6 +890,10 @@ def main():
         'bindings': {name: hex(value) for name, value in sorted(bindings.items())},
         'virtual_entries': LEGACY_SLOTS,
         'abstract_slots': abstract,
+        'hid_virtual_entries': HID_SLOTS,
+        'hid_abstract_slots': HID_ABSTRACT_SLOTS,
+        'hid_bindings': {name: hex(value) for name, value in sorted(hid_bound.items())},
+        'hid_instance_size': HID_INSTANCE_BYTES,
         'fixed_bindings': {name: hex(value) for name, value in sorted(FIXED_BINDINGS.items())},
         'candidate': str(candidate),
         'candidate_sha256': sha256(candidate),
