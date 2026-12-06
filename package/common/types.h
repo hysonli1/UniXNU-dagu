@@ -124,9 +124,15 @@ static inline UINT64 AlignDown(UINT64 v, UINT64 align)
     return align == 0u ? v : v & ~(align - 1u);
 }
 
+#ifndef KiB
 static inline UINT64 KiB(UINT64 n) { return n * 1024ull; }
+#endif
+#ifndef MiB
 static inline UINT64 MiB(UINT64 n) { return KiB(n) * 1024ull; }
+#endif
+#ifndef GiB
 static inline UINT64 GiB(UINT64 n) { return MiB(n) * 1024ull; }
+#endif
 
 #if !defined(SYS_NO_TIME_TYPES)
 static inline NANOS MsToNs(UINT64 ms) { return ms * 1000000ull; }

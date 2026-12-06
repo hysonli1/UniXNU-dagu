@@ -550,6 +550,35 @@ def main():
          '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
          keystore_obj, keystore_late])
 
+    bl_dir = (device / 'package/Backlight' if device else
+              Path(__file__).resolve().parents[2] / 'package/Backlight')
+    common_dir = (device / 'package/common' if device else
+                  Path(__file__).resolve().parents[2] / 'package/common')
+    qcom_dir = common_dir / 'qcom'
+    bl_geni = bl_dir / 'GeniI2c.c'
+    bl_ktz = bl_dir / 'DualKtz8866.cpp'
+    bl_svc = bl_dir / 'DaguBacklight.cpp'
+    bl_probe = bl_dir / 'DaguBacklightProbe.cpp'
+    for bl_src in (bl_geni, bl_ktz, bl_svc, bl_probe):
+        if not bl_src.is_file():
+            raise SystemExit(f'{bl_src} missing')
+    # types.h and DebugUtil/DebugUtil.h are the project's shared headers (same -I
+    # the DaguGpuEntry TU and dagu-common.py compile with): types.h resolves as
+    # "types.h", the logger as "DebugUtil/DebugUtil.h".
+    bl_extra = extra + ['-I', str(bl_dir), '-I', str(common_dir), '-I', str(qcom_dir)]
+    bl_geni_obj = out / 'GeniI2c.o'
+    bl_ktz_obj = out / 'DualKtz8866.o'
+    bl_svc_obj = out / 'DaguBacklight.o'
+    bl_svc_late = out / 'DaguBacklight.late.o'
+    bl_probe_obj = out / 'DaguBacklightProbe.o'
+    compile_recipe(tree, bl_geni, bl_geni_obj, bl_extra)
+    compile_recipe(tree, bl_ktz, bl_ktz_obj, bl_extra)
+    compile_recipe(tree, bl_svc, bl_svc_obj, bl_extra)
+    compile_recipe(tree, bl_probe, bl_probe_obj, bl_extra)
+    run([objcopy, '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_DaguBacklight.cpp',
+         bl_svc_obj, bl_svc_late])
+
     stub_source = out / 'gop-adreno-stubs.cpp'
     stub_source.write_text(ADRENO_STUBS_SOURCE)
     stub_object = out / 'gop-adreno-stubs.o'
@@ -572,13 +601,22 @@ def main():
     archive = out / 'libNativeLegacyDisplay.late.a'
     archive.unlink(missing_ok=True)
     run(['xcrun', 'ar', 'rcs', archive, out / 'original-bindings.o', *late, glue_object,
-         keystore_late, keystore_probe_obj, stub_object])
+         keystore_late, keystore_probe_obj,
+         bl_geni_obj, bl_ktz_obj, bl_svc_late, bl_probe_obj,
+         stub_object])
     if not args.keep_objects:
         for path in late + [out / 'original-bindings.o', *objects, glue_object,
-                            keystore_obj, keystore_late, keystore_probe_obj, stub_object]:
+                            keystore_obj, keystore_late, keystore_probe_obj,
+                            bl_geni_obj, bl_ktz_obj, bl_svc_obj, bl_svc_late, bl_probe_obj,
+                            stub_object]:
             path.unlink(missing_ok=True)
 
-    tracked = sources + [glue, keystore_source, keystore_probe, stub_source,
+    # The backlight objects also depend on package/common (types.h, DebugUtil.h).
+    tracked = sources + [glue, keystore_source, keystore_probe,
+                         bl_geni, bl_ktz, bl_svc, bl_probe,
+                         common_dir / 'types.h', common_dir / 'DebugUtil/DebugUtil.h',
+                         qcom_dir / 'Sm8250Qcom.h',
+                         stub_source,
                          component / 'NativeLegacyRequest.h', component / 'NativeGOPWire.h',
                          component / 'NativeHalfCodes.h', component / 'NativeGpuTrace.h', header]
     report = {

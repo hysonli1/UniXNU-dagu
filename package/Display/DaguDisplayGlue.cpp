@@ -781,6 +781,7 @@ void native_legacy_display_probe(void)
 
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
 extern "C" void native_keystore_probe(void);
+extern "C" void dagu_backlight_probe(void);
 
 void native_legacy_display_late_probe(void)
 {
@@ -791,6 +792,7 @@ void native_legacy_display_late_probe(void)
 	// Register AppleKeyStoreState before userland daemons (liveactivitiesd / keybagd / securityd)
 	// query IOServiceMatching("AppleKeyStore") via MKBEventsRegister / libaks.
 	native_keystore_probe();
+	dagu_backlight_probe();
 
 	unsigned phase = 4;
 	PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));

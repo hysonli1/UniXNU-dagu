@@ -210,7 +210,7 @@ kernel_args     = ["gpu-addon=1", "-v", "serial=3",
                    "offline-legacy-gop=1",
                    "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
                    "offline-legacy-retire=1", "offline-legacy-validate=1",
-                   "offline-key-events=1", "aks=1",
+                   "offline-key-events=1", "aks=1", "backlight=1",
                    "-apfs_shared_datavolume",
   # 次要核启动（2026-11-22）：官方 UniXNU/docs/zh/xnu/boot-arguments.md:63-64 给出 smp=1 与
   # armcpu-spi-ipi=1；参考项目 sheng 的每一组 kernel_args 都带这三条。实现在
