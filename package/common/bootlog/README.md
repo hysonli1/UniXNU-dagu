@@ -8,7 +8,7 @@
 
 | 文件 | 作用 |
 |---|---|
-| `BootLog.cpp` | 全部实现：窗口打开、环形流写入、双槽提交、状态块、panic 两阶段、CrashDump slot 发布 |
+| `BootLog.cpp` | 全部实现：窗口打开、环形流写入、双槽提交、状态块、panic 两阶段 |
 
 由 `scripts/dagu/dagu-ufs-native.py` 编译进 `libShengUfs.a`（与 `NativeUfs.cpp` 同归档）。对 UFS 的依赖是 `NativeUfs.cpp` 提供的四个 weak 符号：
 
@@ -26,7 +26,7 @@ native_ufs_log_panic()                            // panic 路径专用（不走
 block 0        主 header        SHLOG001 / version=6 / 双槽提交的主槽
 block 1..256   消息区 1 MiB     正常启动：环形字节流（msg_mode=1）
                                 panic：整份线性转储（msg_mode=0）
-block 257..272 slot 区 64 KiB   CrashDump 把 *.ips 搬进来（dagu-dump-crashes=1）
+block 257..272 slot 区 64 KiB  **v6 格式保留区**，任何代码都不写（slot_count 恒为 0）
 block 273      状态块           SHLOGST1，每秒写一次，独立于消息区
 block 274      备份 header      上一次提交的那份
 ```
@@ -69,7 +69,6 @@ panic 之后 header 的 `msg_mode` 会被置为 `0`，解码器只读 `msg_bytes
 | `log=1` | **必须**；否则 writer 直接不启动 |
 | `msgbuf=1048576` | 内核消息环大小（上限 `MAX_MSG_BSIZE` 也是 1 MiB） |
 | `dagu-watch=1` | 每 5 秒打一行 `[dagu] beat t=… rounds=… head=…`，区分「内核安静」与「内核挂死」 |
-| `dagu-dump-crashes=1` | 启动约 60 秒后把 `CrashReporter/*.ips` 搬进 slot 区（当前 **未启用**，见 `package/CrashDump.cpp`） |
 
 ## 读取
 

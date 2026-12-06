@@ -170,14 +170,8 @@ def main():
 
     parent_obj = out / "native_source_storage_parent.o"
     parent_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/NativeUfs-dagu/native_source_storage_parent.cpp"
-    # package/common/bootlog/CrashDump.cpp: the crash-report copier (boot arg dagu-dump-crashes=1) belongs to
-    # the same window writer, so it rides in this archive next to BootLog.o. It is compiled
-    # with -DDAGU_GPU_KERNEL=1 because that is the macro the device build uses to mean
-    # "kernel-only"; the file also accepts -DKERNEL (always present on these command lines),
-    # so the feature cannot silently compile away.
-    # package/common/bootlog/CrashDump.cpp is compiled into libShengUfs.a (gated at runtime by dagu-dump-crashes=1).
-    crashdump_obj = out / "CrashDump.o"
-    crashdump_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/common/bootlog/CrashDump.cpp"
+    # package/common/bootlog/BootLog.cpp: the window writer rides in this archive so the
+    # UFS driver and the log window open from the same kext.
     bootlog_obj = out / "BootLog.o"
     bootlog_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/common/bootlog/BootLog.cpp"
     if not parent_src.is_file():
@@ -192,12 +186,6 @@ def main():
     (out / "bootlog-compile.log").write_text((result.stdout or "") + (result.stderr or ""))
     if result.returncode:
         raise SystemExit("bootlog compile failed:" + (result.stdout or "")[-2000:])
-    if crashdump_src.is_file():
-        result = subprocess.run(command_for(crashdump_src, crashdump_obj, ['-DDAGU_GPU_KERNEL=1']),
-                                cwd=record["directory"], capture_output=True, text=True)
-        (out / "crashdump-compile.log").write_text((result.stdout or "") + (result.stderr or ""))
-        if result.returncode:
-            raise SystemExit("crashdump compile failed:" + (result.stdout or "")[-2000:])
 
     # Remove static initialization from IOBlockStorageDevice.o and NativeUfs.o
     # so the metaclass constructors don't run before IOStorageFamily is loaded.
@@ -229,7 +217,7 @@ def main():
 
     archive = out / "libShengUfs.a"
     archive.unlink(missing_ok=True)
-    members = [str(parent_obj), str(base_obj), str(driver_obj), str(bootlog_obj), str(crashdump_obj)]
+    members = [str(parent_obj), str(base_obj), str(driver_obj), str(bootlog_obj)]
     # A source-storage board keeps the RAM transport inside this combined archive: when
     # XNU_SOURCE_STORAGE=1 the kernel build skips the standalone libRamBlock.a branch of
     # build-xnu-4k-baseline.sh and only links libShengUfs.a, so NativeRamBlock.o must ride

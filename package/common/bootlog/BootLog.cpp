@@ -53,9 +53,6 @@ extern "C" int native_ufs_log_read(uint64_t, uint32_t, void *) __attribute__((we
 extern "C" int native_ufs_log_sync(void) __attribute__((weak_import));
 extern "C" int native_ufs_log_panic(void) __attribute__((weak_import));
 
-// package/CrashDump.cpp: arms the crash-report copier when dagu-dump-crashes=1.
-// Weak: the writer must link with a kernel built without the copier.
-extern "C" void crash_dump_tick(unsigned) __attribute__((weak_import));
 // The kernel message buffer (bsd/sys/msgbuf.h); only these leading fields are read.
 struct boot_log_msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};
 extern struct boot_log_msgbuf *msgbufp;
@@ -65,7 +62,7 @@ enum {
   LogMsgFirst = 1,
   LogMsgBlocks = 256,   // 1 MiB: MAX_MSG_BSIZE (bsd/sys/msgbuf.h:68) is the kernel cap; a larger
                         // msgbuf boot-arg is rejected with EINVAL and leaves the 128 KiB default.
-  LogSlotBlocks = 16,   // slot area (CrashDump) right after the message area
+  LogSlotBlocks = 16,   // reserved slot area right after the message area (v6 layout, always unwritten)
   LogStateFirst = LogMsgFirst + LogMsgBlocks + LogSlotBlocks,   // 273: the durable state block
   LogBackupFirst = LogStateFirst + 1,                           // 274: previous committed header
   LogPeriodMs = 400,    // minimum gap between message-area commits
@@ -551,49 +548,9 @@ static void boot_log_load_prev(void) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Slot area (CrashDump)
+// Blocks 257..272 (LogSlotBlocks = 16) stay reserved: nothing writes them (slot_count = 0), so the
+// v6 on-disk layout read by read-dagu-log.py keeps its window offsets.
 
-/* Copy one caller-supplied record into the unused slot area and commit the header that
- * describes it, then sync. Called by package/CrashDump.cpp with a userspace crash report:
- * the report becomes part of the same plaintext window the message log already uses, so a
- * TWRP `dd` of the window carries it out of a boot loop the network cannot reach.
- * The message area is never touched here (slot_first = LogMsgFirst + LogMsgBlocks = 257,
- * slot_blocks = 16), and the header is written last so a reader never trusts a half write. */
-extern "C" int boot_log_slot_publish(const void *buf, uint32_t bytes, uint32_t payload_bytes,
-                                     const char *tag, uint32_t *blocks_out) {
-  if (!buf || !bytes) return 0;
-  if (!boot_log_prepare()) return 0;
-  struct boot_log_header *live = boot_log_live;
-  if (!live || !native_ufs_log_write || !native_ufs_log_sync) return 0;
-  const uint32_t slotFirst = (uint32_t)live->slot_first;
-  const uint32_t slotBlocks = live->slot_blocks ? live->slot_blocks : LogSlotBlocks;
-  uint32_t blocks = (bytes + LogBlock - 1) / LogBlock;
-  if (blocks > slotBlocks) blocks = slotBlocks;
-  const uint8_t *src = (const uint8_t *)buf;
-  int ok = 1;
-  for (uint32_t at = 0; ok && at < blocks; ++at) {
-    const uint32_t done = at * LogBlock;
-    const uint32_t left = (done < bytes) ? bytes - done : 0;
-    if (!write_block_from(slotFirst + at, src + done, left < LogBlock ? left : LogBlock)) ok = 0;
-  }
-  if (!ok) { live->write_errors++; return 0; }
-  live->slot_count = 1;
-  live->slots_written = blocks;
-  live->diag_first = slotFirst;   // the slot area is the diagnostic area for this boot
-  live->diag_bytes = payload_bytes;
-  if (tag) {
-    uint32_t at = 0;
-    for (; tag[at] && at + 1 < sizeof live->tag; ++at) live->tag[at] = tag[at];
-    live->tag[at] = 0;
-  }
-  if (!native_ufs_log_write(0, 1, live)) { live->write_errors++; return 0; }
-  if (!native_ufs_log_sync()) { live->write_errors++; return 0; }
-  if (blocks_out) *blocks_out = blocks;
-  return 1;
-}
-
-/* Commit one round from the calling thread: the pending message delta, then the header, then a
- * sync. Used by the writer and by anything that has to make progress while the writer is stuck. */
 /* 记录"即将做什么"，并立刻把状态块写到盘上（单块 + sync）。
  *
  * 为什么需要它：硬复位（总线挂死/看门狗）没有"之后"，任何"事后 flush"都追不上。
@@ -883,10 +840,6 @@ extern "C" void boot_log_tick(unsigned now) {
   (void)now;
   if (boot_log_started) return;
   boot_log_started = 1;
-  // dagu-dump-crashes=1: arm the crash-report copier before the log=1 test, because it
-  // writes the slot area (and opens the window itself) whether or not the message writer
-  // runs. package/CrashDump.cpp waits for uptime 60 s and runs once.
-  if (&crash_dump_tick && crash_dump_tick) crash_dump_tick(0);
   uint32_t mode = 0;
   if (!PE_parse_boot_argn("log", &mode, sizeof mode) || mode != 1) return;
   if (!&native_ufs_log_open || !&native_ufs_log_write || !&native_ufs_log_sync) return;
