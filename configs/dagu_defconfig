@@ -42,7 +42,7 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-
 # GPU（dagu）：GPU 目标文件不再并入 UFS 的静态库，改由内核独立 force_load。
 # 走框架既有的通用挂钩（UniXNU/scripts/build-xnu-4k-baseline.sh:793 的
 # XNU_EXTRA_LD_ARCHIVES），因此不需要修改框架仓。
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a"
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
 # Bisect 2026-11-18: off again until the owner-cache round is understood; the
 # PMGR shim (ApplePMGRNub) had never actually been compiled into this board.

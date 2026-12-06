@@ -58,6 +58,7 @@ archives  = [
   "component:AppleKeyStoreState",
   "dagu/dagu-gop-display.py --with-presenter",
   "dagu/dagu-buttons.py",
+  "dagu/dagu-usb.py",
 ]
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
 patch_series     = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
@@ -188,7 +189,7 @@ skip_setup_args = ["--no-auto-dim"]
 timeout         = 30
 # 注意：内核命令行有 **1000 字节**上限（payload.py 的注释），超出部分会被截断成碎片
 # （实测某个开关被切成前半截 "gpu-a"，内核因此解析不到）。所以关键开关一律放最前面。
-kernel_args     = ["dagu-touch=1", "dagu-buttons=1", "gpu-addon=1", "-v", "serial=3",
+kernel_args     = ["dagu-touch=1", "dagu-buttons=1", "dagu-usb=1", "gpu-addon=1", "-v", "serial=3",
                    # 本板无串口：serial=3 会让 XNU 初始化 serial KDP，把真正的内核 fault 静默挂起，
                    # 只剩二次 panic（实测：pmap.c not_in_kdp 断言，卡在 logo）。kdp_match_name 取非
                    # "serial" 值时 arm64 的 kdp_init 提前返回，跳过 serial KDP（kdp_udp.c:2268-2300）。
