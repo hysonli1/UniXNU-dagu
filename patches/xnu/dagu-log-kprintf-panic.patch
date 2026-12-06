@@ -262,7 +262,7 @@ index e9daeed..91585b5 100644
 +	__asm__ volatile ("mov %0, x29" : "=r"(fp));
 +	__asm__ volatile ("mov %0, x30" : "=r"(lr));
 +	dagu_logf("[dagu] bt fp=%p lr=%p\n", (void *)fp, (void *)lr);
-+	for (unsigned int i = 0; i < 24 && fp; ++i) {
++	for (unsigned int i = 0; i < 24 && fp && (fp & 0x7) == 0 && (fp >> 48) == 0xffff; ++i) {
 +		uintptr_t const *frame = (uintptr_t const *)fp;
 +		uintptr_t next = frame[0];
 +		uintptr_t ret = frame[1];

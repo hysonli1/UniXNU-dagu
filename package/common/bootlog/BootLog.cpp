@@ -440,7 +440,7 @@ static int commit_header(uint32_t state) {
    * that — notably the boot_log_mark_boot() call inside NativeUfs::startRoot — only writes are
    * allowed: the first v6 cut read here and the machine panicked right after
    * "NativeRamBlock: driver started". */
-  const int canRead = boot_log_prev_loaded && native_ufs_log_read;
+  const int canRead = !boot_log_panicked && boot_log_prev_loaded && native_ufs_log_read;
 
   // 1. Preserve whatever is committed right now into the backup slot.
   static struct boot_log_header backup;
