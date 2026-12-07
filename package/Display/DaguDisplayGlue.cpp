@@ -198,16 +198,24 @@ static VOID dagu_dump_surface(const VOID *surface)
 }
 
 static unsigned gValidationCalls;
+static unsigned gValidationRejected;
+static unsigned gLastRejectReason = 0xffffffffu;
 VOID native_legacy_swap_validation_observed(bool accepted, unsigned reason, const VOID *request,
                                             const VOID *surface)
 {
-	if (gValidationCalls < 6) {
+	const bool logReject = !accepted &&
+	    (gValidationRejected < 16 || reason != gLastRejectReason || (gValidationRejected % 64) == 0);
+	if (!accepted) {
+		gValidationRejected++;
+		gLastRejectReason = reason;
+	}
+	if (gValidationCalls < 6 || logReject) {
 		OSObject *slots[4] = {};
 		if (request) {
 			memcpy(slots, (const UINT8 *)request + DAGU_REQ_SURFACES, sizeof(slots));
 		}
 		/* One line per swap, the request fields included: per-frame, so VERBOSE. A rejected
-		 * swap is the interesting case and it goes to WARN.
+		 * swap is the interesting case and it goes to WARN (never silenced after the first 6).
 		 */
 		if (accepted) {
 			LOG_VERBOSE(TAG_DISPLAY, DISP_SWAP,
@@ -217,29 +225,42 @@ VOID native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
 			            (unsigned)dagu_req_word(request, DAGU_REQ_DIMS + 4));
 		} else {
 			LOG_WARN(TAG_DISPLAY, DISP_SWAP,
-			         "validate=%u accepted=0 reason=%u request=%p surface=%p display=%ux%u\n",
-			         gValidationCalls + 1, reason, request, surface, (unsigned)gBootWidth,
-			         (unsigned)gBootHeight);
+			         "validate=%u rej=#%u reason=%u surface=%p display=%ux%u reqdims=%ux%u "
+			         "rect0=%u,%u,%u,%u rect1=%u,%u,%u,%u opts=0x%x,0x%x,0x%x "
+			         "masks=0x%x,0x%x,0x%x slots=%p,%p,%p,%p\n",
+			         gValidationCalls + 1, gValidationRejected, reason, surface,
+			         (unsigned)gBootWidth, (unsigned)gBootHeight,
+			         (unsigned)dagu_req_word(request, DAGU_REQ_DIMS),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_DIMS + 4),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_RECT0),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 4),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 8),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 12),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_RECT1),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 4),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 8),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 12),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 4),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 8),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_MASKS),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 4),
+			         (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 8),
+			         slots[0], slots[1], slots[2], slots[3]);
 		}
-		LOG_VERBOSE(TAG_DISPLAY, DISP_SWAP, "reqdims=%ux%u rect0=%u,%u,%u,%u rect1=%u,%u,%u,%u\n",
-		            (unsigned)dagu_req_word(request, DAGU_REQ_DIMS),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_DIMS + 4),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_RECT0),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 4),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 8),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 12),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_RECT1),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 4),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 8),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 12));
-		LOG_VERBOSE(TAG_DISPLAY, DISP_SWAP, "opts=0x%x,0x%x,0x%x masks=0x%x,0x%x,0x%x slots=%p,%p,%p,%p\n",
-		            (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 4),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 8),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_MASKS),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 4),
-		            (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 8),
-		            slots[0], slots[1], slots[2], slots[3]);
+	}
+	if (accepted) {
+		LOG_DEBUG(TAG_DISPLAY, DISP_SWAP,
+		          "accept #%u surf=%p reqdims=%ux%u masks=0x%x,0x%x,0x%x opts=0x%x,0x%x,0x%x\n",
+		          gValidationCalls + 1, surface,
+		          (unsigned)dagu_req_word(request, DAGU_REQ_DIMS),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_DIMS + 4),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_MASKS),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 4),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 8),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 4),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 8));
 	}
 	gValidationCalls++;
 	/* 显示路径也写 step：fl22/fl23 的日志都停在 DAGU-SURF dump 附近，而 GPU 侧的 step 早就不再更新，
@@ -284,12 +305,13 @@ VOID native_legacy_surface_rejected(UINT64 width, UINT64 height, UINT32 format,
                                     UINT32 planes, UINT64 stride, UINT64 allocation,
                                     UINT64 memoryLength)
 {
-	if (gSurfaceRejected < 6) {
+	if (gSurfaceRejected < 16 || (gSurfaceRejected % 64) == 0) {
 		LOG_WARN(TAG_DISPLAY, DISP_SWAP,
-		         "surface_rejected w=%llu h=%llu fmt=0x%x planes=%u stride=%llu alloc=%llu memlen=%llu display=%ux%u\n",
-		         (unsigned long long)width, (unsigned long long)height, (unsigned)format,
-		         (unsigned)planes, (unsigned long long)stride, (unsigned long long)allocation,
-		         (unsigned long long)memoryLength, (unsigned)gBootWidth, (unsigned)gBootHeight);
+		         "surface_rejected #%u w=%llu h=%llu fmt=0x%x planes=%u stride=%llu alloc=%llu memlen=%llu display=%ux%u\n",
+		         gSurfaceRejected + 1, (unsigned long long)width, (unsigned long long)height,
+		         (unsigned)format, (unsigned)planes, (unsigned long long)stride,
+		         (unsigned long long)allocation, (unsigned long long)memoryLength,
+		         (unsigned)gBootWidth, (unsigned)gBootHeight);
 	}
 	gSurfaceRejected++;
 }
@@ -504,8 +526,8 @@ static VOID dagu_surface_fallback(const CHAR8 *what)
 {
 	/* A fallback is a real degradation of the scanout source, but it is expected when the
 	 * compositor's surface is briefly unusable, so WARN (bounded) rather than ERROR. */
-	if (gSurfaceFallbacks < 6) {
-		LOG_WARN(TAG_DISPLAY, DISP_SURF, "fallback reason=%s\n", what);
+	if (gSurfaceFallbacks < 16 || (gSurfaceFallbacks % 64) == 0) {
+		LOG_WARN(TAG_DISPLAY, DISP_SURF, "fallback #%u reason=%s\n", gSurfaceFallbacks + 1, what);
 	}
 	gSurfaceFallbacks++;
 }
@@ -732,7 +754,7 @@ bool native_legacy_prepare_scanout(void)
 	return true;
 }
 bool native_legacy_gpu_offer(VOID *, IOMemoryDescriptor *, UINT64, UINT32, UINT32, UINT32) { return false; }
-bool native_legacy_set_refresh_properties(VOID *) { return false; }
+/* native_legacy_set_refresh_properties is bound directly to IOMobileFramebufferLegacy in original-bindings.S. */
 bool native_adreno_fences(UINT32 *, UINT32 *) { return false; }
 bool native_adreno_fences_detail(UINT32 *, UINT32 *, UINT32 *) { return false; }
 
@@ -763,25 +785,8 @@ bool native_legacy_gop_mapping_observed(IOService *provider, IOMemoryMap *mappin
 
 #pragma mark refresh notifications
 
-// The reference board answers this by binding the hook straight to the original
-// IOMobileFramebufferLegacy::swap_notify_dispatch_gated, which is what puts the
-// compositor's type-5 vsync message on its port. That symbol is not in this board's
-// candidate (it is a non-virtual helper, so the prelink keeps no name for it) and the
-// address cannot be inherited from the reference build, whose layout differs. This
-// therefore counts the calls instead of forwarding them: a count that climbs while no
-// new swap arrives proves the tick runs and the compositor receives nothing, which is
-// the difference between a missing delivery and a tick that never started.
-static unsigned gVsyncNotifyCalls;
-VOID native_legacy_vsync_notify(VOID *display, UINT64 timestamp, UINT64 continuousTime,
-                                UINT64 interval)
-{
-	if (gVsyncNotifyCalls < 20) {
-		LOG_VERBOSE(TAG_DISPLAY, DISP_VSYNC, "notify call=%u display=%p ts=%llu ct=%llu interval=%llu\n",
-		            gVsyncNotifyCalls + 1, display, (unsigned long long)timestamp,
-		            (unsigned long long)continuousTime, (unsigned long long)interval);
-	}
-	gVsyncNotifyCalls++;
-}
+/* native_legacy_vsync_notify is bound directly to the verified original IOMobileFramebufferLegacy
+ * swap_notify_dispatch_gated helper in scripts/dagu/dagu-gop-display.py (original-bindings.S). */
 
 #pragma mark GPU trace ring (off)
 

@@ -74,6 +74,11 @@ LEGACY_INSTANCE_BYTES = 0x18a0
 LEGACY_SLOTS = 358
 SERVICE_CTOR = 0xfffffff00577b510
 SERVICE_DTOR = 0xfffffff00577b55c
+# Original non-virtual IOMobileFramebufferLegacy helpers verified by instruction bytes in verify():
+#   VSYNC_NOTIFY      : swap_notify_dispatch_gated(self, ts, cont, interval) -> sends type-5 vsync
+#   SET_REFRESH_PROPS : setDisplayRefreshProperties(self) -> publishes IOMFBDisplayRefresh
+VSYNC_NOTIFY = 0xfffffff005796720
+SET_REFRESH_PROPS = 0xfffffff00579ebb8
 
 # The exact iPadOS 17 / 21H461 IOHIDDevice, as the prelink places it (same qualified anchors the
 # reference touch stack audits, SM8150_UniXNU-j716f build-j716f-display-keystore.py). Unlike the
@@ -135,6 +140,8 @@ FIXED_BINDINGS = {
     '__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass': LEGACY_CTOR,
     '__ZN25IOMobileFramebufferLegacyD2Ev': LEGACY_DTOR,
     '__ZN25IOMobileFramebufferLegacy10gMetaClassE': LEGACY_GLOBAL,
+    '_native_legacy_vsync_notify': VSYNC_NOTIFY,
+    '_native_legacy_set_refresh_properties': SET_REFRESH_PROPS,
 }
 
 
@@ -257,10 +264,19 @@ def verify(image, verbose=True):
     if not abstract:
         raise SystemExit('___cxa_pure_virtual is not in the candidate symbol table: cannot '
                          'separate the abstract backend leaves from real methods')
+    if (image.read(VSYNC_NOTIFY, 16) != bytes.fromhex('ff0302d1fd7b07a9fdc30191a0831ff8')
+            or image.read(VSYNC_NOTIFY + 0x110, 4) != bytes.fromhex('08ed4af9')
+            or image.read(VSYNC_NOTIFY + 0x13c, 16) != bytes.fromhex('e2230091c3008052240080521684ff97')
+            or image.read(VSYNC_NOTIFY - 0x764, 4) != bytes.fromhex('0ab182d2')):
+        raise SystemExit(f'{VSYNC_NOTIFY:#x}: original vsync sender signature mismatch')
+    if (image.read(SET_REFRESH_PROPS, 16) != bytes.fromhex('ff0302d1fd7b07a9fdc30191a0031ff8')
+            or image.read(SET_REFRESH_PROPS + 0x19c, 16) != bytes.fromhex('086540f90173ff90218c0c9100013fd6')):
+        raise SystemExit(f'{SET_REFRESH_PROPS:#x}: original setDisplayRefreshProperties signature mismatch')
     if verbose:
         print(f'  legacy vtable: {vtable:#x} ({LEGACY_SLOTS} entries)')
         print(f'  constructor chain: {LEGACY_CTOR:#x} -> {SERVICE_CTOR:#x}')
         print(f'  destructor chain: {LEGACY_DTOR:#x} -> {SERVICE_DTOR:#x}')
+        print(f'  vsync notify: {VSYNC_NOTIFY:#x}; set refresh properties: {SET_REFRESH_PROPS:#x}')
         print(f'  abstract slots: {abstract}')
     return abstract, slots
 
