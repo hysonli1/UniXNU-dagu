@@ -24,6 +24,7 @@
 
 #include "types.h"
 #include "../amp/DaguAudioAmpProbe.h"
+#include "../dsp/DaguRpmhVote.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -81,16 +82,12 @@ typedef struct {
     UINT32 qmpChannelUp;
     UINT32 qmpOpen;
 
-    /* ---- RPMh command DB: the two level resources and the TURBO level, computed only ---- */
-    BOOL cmdDbOk;          /* header magic/version and table geometry validated */
-    UINT32 cmdDbEntries;
-    BOOL lcxFound;
-    BOOL lmxFound;
-    UINT32 lcxAddr;        /* RPMh resource address of lcx.lvl */
-    UINT32 lmxAddr;        /* RPMh resource address of lmx.lvl */
-    BOOL turboFound;       /* 384 appears in the resource data section */
-    UINT32 turboLevel;     /* the TURBO level value the board would vote (384) */
-    UINT32 turboWord;      /* its 32-bit word index in the data section */
+    /* ---- RPMh command DB: the two ARC level resources and the TURBO indices, read only ----
+     * The survey is package/Audio/dsp/DaguRpmhVote.cpp's 144-byte-header parser, the same one
+     * Phase B votes through (dagu_audio_cmddb_survey): lcx.lvl / lmx.lvl addresses, their level
+     * tables and the index of TURBO (384) that an RPMh request would carry. Nothing is voted
+     * here; `ready` only says the vote *could* run. */
+    DaguAudioCmdDbInfo cmdDb;
 
     /* ---- ADSP firmware through the UFS FAT32 volume ---- */
     BOOL ufsSymbols;       /* native_ufs_part_find/read were linked in */

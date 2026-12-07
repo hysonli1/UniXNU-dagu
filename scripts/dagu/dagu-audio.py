@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
-"""Build the M2 Audio Phase A stack for dagu (package/Audio) into build/dagu-audio/libDaguAudio.a.
+"""Build the M2 Audio stack for dagu (package/Audio) into build/dagu-audio/libDaguAudio.a.
 
-Phase A is the read-only survey: it reports what the boot loader left behind for the ADSP and
-whether the four CS35L41 answer, and changes nothing. The archive holds all of it:
+Phase A is the read-only survey; Phase B boots the ADSP on request and proves APR v2 is alive.
+The archive holds both:
 
     kernel/   DaguAudioProbe.cpp      the `dagu-audio=<mask>` gate, the one survey thread, the
-                                     SMEM/SMP2P/QMP/cmd-db/PAS/firmware reads;
-    usb/      DaguAudioCommands.cpp   the `audio.*` console family (audio.survey, audio.amp);
+                                     SMEM/SMP2P/QMP/cmd-db/PAS/firmware reads (cmd-db through
+                                     the same 144-byte parser Phase B votes with), and the
+                                     mask-bit-2 hook that runs Phase B after the survey;
+    usb/      DaguAudioCommands.cpp   the `audio.*` console family (survey/amp/boot/adsp/ping);
     amp/      DaguAudioAmpProbe.cpp   the two GENI engines and the four CS35L41 DEVID/REVID read;
               DaguCs35l41Core.c       the pure register codec/route/patch tables;
-    ipc/      QcomSmem.c QcomSmp2p.c QcomQmp.c QcomMdt.c
+    dsp/      DaguAdspLoad.cpp        PAS id 1: QMP load_state, RPMh TCS 1 proxy vote, metadata,
+                                     carveout load, AUTH_AND_RESET, SMP2P READY/HANDOVER;
+              DaguAudioLink.cpp       Phase B transport: items 478/479, GLINK VERSION/OPEN on
+                                     "apr_audio_svc", 8x512 B intents, the AFE probe and the
+                                     5 ms poll thread; apps-SMMU bypass for SID 0x1801;
+              DaguRpmhVote.cpp        the SM8250 command-db parser and the TCS 1 vote;
+    ipc/      QcomGlink.c DaguQ6Apr.c the GLINK state machine and the APR v2 / Q6AFE-Q6ADM-Q6ASM
+                                     wire format (Phase B's probe packet lives here);
+              QcomSmem.c QcomSmp2p.c QcomQmp.c QcomMdt.c
                                      the SMEM item reader, the SMP2P item layout, the AOSS QMP
                                      mailbox (read-only probe) and the ELF32 MDT parser;
     storage/  DaguFatFs.c             the zero-allocation FAT32/FAT16 reader for image/adsp.mdt.
@@ -66,6 +76,11 @@ SOURCES = [
     ("usb", "DaguAudioCommands.cpp"),
     ("amp", "DaguAudioAmpProbe.cpp"),
     ("amp", "DaguCs35l41Core.c"),
+    ("dsp", "DaguAdspLoad.cpp"),
+    ("dsp", "DaguAudioLink.cpp"),
+    ("dsp", "DaguRpmhVote.cpp"),
+    ("ipc", "QcomGlink.c"),
+    ("ipc", "DaguQ6Apr.c"),
     ("ipc", "QcomSmem.c"),
     ("ipc", "QcomSmp2p.c"),
     ("ipc", "QcomQmp.c"),
@@ -82,7 +97,19 @@ FOREIGN_SYMBOL_PREFIX = "_geni_i2c_"
 REQUIRED = ["_dagu_audio_probe", "_dagu_audio_run_survey", "_dagu_audio_last_survey",
             "_dagu_audio_handle_command", "_dagu_audio_amp_probe_run",
             "_dagu_audio_amp_last_survey", "_dagu_fat_mount", "_dagu_fat_find_path",
-            "_qcom_smem_partition", "_qcom_smp2p_in_bits", "_qcom_qmp_probe", "_qcom_mdt_parse"]
+            "_qcom_smem_partition", "_qcom_smp2p_in_bits", "_qcom_qmp_probe", "_qcom_mdt_parse",
+            # Phase B: the boot, the GLINK/APR link and the probe the console calls.
+            "_dagu_audio_adsp_boot", "_dagu_audio_adsp_booted", "_dagu_audio_adsp_last_boot",
+            "_dagu_audio_ipcc_ring", "_dagu_audio_adsp_smem_window",
+            "_dagu_audio_adsp_ipcc_window", "_dagu_audio_adsp_get_smem_glink",
+            "_dagu_audio_boot_and_ping", "_dagu_audio_apr_ping", "_dagu_audio_last_phaseb",
+            "_dagu_audio_phaseb_refresh", "_dagu_audio_link_open",
+            "_dagu_audio_smmu_bypass_adsp", "_dagu_audio_rpmh_vote_adsp",
+            "_dagu_audio_cmddb_parse", "_dagu_audio_cmddb_survey",
+            "_qcom_glink_init", "_qcom_glink_set_rx", "_qcom_glink_open_apr",
+            "_qcom_glink_poll", "_qcom_glink_send", "_qcom_glink_stats",
+            "_dagu_apr_parse", "_dagu_apr_decode_probe_rsp",
+            "_dagu_q6afe_build_probe_get_param_v2"]
 
 MOD_INIT_SECTION = "__mod_init_func"
 
@@ -190,6 +217,7 @@ def main():
                  audio / "storage",
                  audio / "amp",
                  audio / "kernel",
+                 audio / "dsp",
                  audio / "usb"):
         includes += ["-I", str(path)]
 

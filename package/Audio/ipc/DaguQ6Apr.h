@@ -1,0 +1,299 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* QDSP6 APR v2 codec and the Q6AFE/Q6ADM/Q6ASM command builders for dagu (SM8250-AC).
+ *
+ * Everything here is byte-exact little endian wire format for the "apr_audio_svc" GLINK
+ * channel (DaguAudioBoard.h: SMEM items 478/479/480, APR channel name in QcomGlink.h).
+ * Pure C: no IOKit, no MMIO, no logging, no allocation, no globals. The host test
+ * (tests/audio_glink_apr_test.cpp) pins every layout below.
+ *
+ * Source of truth for every constant and structure (verified, not copied blind):
+ *   refs/dagu/vendor_qcom_opensource_audio-kernel/include/dsp/apr_audio-v2.h
+ *   refs/dagu/vendor_qcom_opensource_audio-kernel/include/ipc/apr.h
+ *
+ * Phase B live probe
+ * ------------------
+ * dagu_q6afe_build_probe_get_param_v2() sends AFE_PORT_CMD_GET_PARAM_V2 (0x000100F0,
+ * apr_audio-v2.h:5372; struct afe_port_cmd_get_param_v2 at :5378) against the tertiary
+ * TDM RX0 port with AFE_MODULE_AUDIO_DEV_INTERFACE / AFE_PARAM_ID_TDM_CONFIG. It is a
+ * read-only query ("Maximum data size of the parameter ID/module ID combination"), so it
+ * cannot disturb the audio path, and the ADSP always answers it: with
+ * AFE_PORT_CMDRSP_GET_PARAM_V2 (0x00010106, apr_audio-v2.h:5403) on success, or with
+ * APR_BASIC_RSP_RESULT (0x000110E8) carrying our opcode when the port/parameter is not
+ * ready (q6afe.c:1139-1146 documents exactly that split). Either reply proves that APR
+ * v2, Q6AFE and the ADSP scheduler are alive; dagu_apr_decode_probe_rsp() accepts both.
+ *
+ * Phase C pre-wired commands
+ * --------------------------
+ * Q6AFE: AFE_PORT_CMD_SET_PARAM_V2 (0x000100EF) carrying AFE_PARAM_ID_TDM_CONFIG
+ * (0x0001029D, apr_audio-v2.h:3621; struct afe_param_id_tdm_cfg at :3645) and
+ * AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG (0x00010297, apr_audio-v2.h:3757; struct
+ * afe_param_id_slot_mapping_cfg at :3777) under AFE_MODULE_TDM (0x0001028A, :3752), then
+ * AFE_PORT_CMD_DEVICE_START/STOP (0x000100E5/:5164, 0x000100E6/:5181).
+ * Q6ADM: DEVICE_OPEN_V5 (0x00010326, :196; struct at :290), MATRIX_MAP_ROUTINGS_V5
+ * (0x00010325, :132; struct at :176), DEVICE_CLOSE_V5 (0x00010327, :608).
+ * Q6ASM: OPEN_WRITE_V3 (0x00010DB3, :7870), SHARED_MEM_MAP_REGIONS (0x00010D92, :7654),
+ * MEDIA_FMT_UPDATE_V2 + ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2 (0x00010D98/:5946,
+ * 0x00010DA5/:5930), SESSION_RUN_V2 (0x00010DAA, :7667), DATA_WRITE_V2 (0x00010DAB,
+ * :7245), STREAM_CLOSE (0x00010BCD, :8385).
+ *
+ * The dagu defaults for the tertiary TDM frame come from _work/modules/audio/s0-facts.md
+ * §3.1 (stock FDT fdt.dts:37235-37246): 48 kHz, 4 slots x 32 bit, 16-bit samples, sync
+ * mode 0 (short sync bit), sync source 1 (internal), inverted sync, one BCLK data delay.
+ * The per-amplifier slot mapping is still uncalibrated (s0-facts §4.2 C-1), so the offset
+ * table is an explicit argument, not a hard-coded guess. */
+#ifndef DAGU_Q6_APR_H
+#define DAGU_Q6_APR_H
+
+#include "types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---------------- APR v2 framing (include/ipc/apr.h) ---------------- */
+#define DAGU_APR_HDR_BYTES        20u
+#define DAGU_APR_HDR_WORDS        5u
+#define DAGU_APR_PKT_VER          0u
+
+#define DAGU_APR_MSG_TYPE_EVENT   0u
+#define DAGU_APR_MSG_TYPE_CMD_RSP 1u
+#define DAGU_APR_MSG_TYPE_SEQ_CMD 2u
+#define DAGU_APR_MSG_TYPE_NSEQ_CMD 3u
+
+/* hdr_field: msg type[9:8], header words[7:4], version[3:0]. */
+#define DAGU_APR_HDR_FIELD(mt, words, ver) \
+    ((UINT16)((((UINT32)(mt) & 0x3u) << 8) | (((UINT32)(words) & 0xFu) << 4) | ((UINT32)(ver) & 0xFu)))
+#define DAGU_APR_SEQ_CMD_HDR \
+    DAGU_APR_HDR_FIELD(DAGU_APR_MSG_TYPE_SEQ_CMD, DAGU_APR_HDR_WORDS, DAGU_APR_PKT_VER)
+
+/* Domains and services (apr.h:63-82). */
+#define DAGU_APR_DOMAIN_ADSP      4u
+#define DAGU_APR_DOMAIN_APPS      5u
+#define DAGU_APR_SVC_ADSP_CORE    3u
+#define DAGU_APR_SVC_AFE          4u
+#define DAGU_APR_SVC_ASM          7u
+#define DAGU_APR_SVC_ADM          8u
+
+/* Responses (apr.h:55-56). */
+#define DAGU_APR_RSP_ACCEPTED         0x000100BEu
+#define DAGU_APR_BASIC_RSP_RESULT     0x000110E8u
+/* The QDSP6 APRV2 header calls the same opcode APRV2_IBASIC_RSP_RESULT. */
+#define DAGU_APR_IBASIC_RSP_RESULT    DAGU_APR_BASIC_RSP_RESULT
+
+/* ---------------- Q6AFE (apr_audio-v2.h) ---------------- */
+#define DAGU_AFE_MODULE_AUDIO_DEV_INTERFACE 0x0001020Cu /* :2543 */
+#define DAGU_AFE_MODULE_TDM                 0x0001028Au /* :3752 */
+#define DAGU_AFE_PARAM_ID_TDM_CONFIG        0x0001029Du /* :3621 */
+#define DAGU_AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG 0x00010297u /* :3757 */
+#define DAGU_AFE_API_VERSION_TDM_CONFIG     1u
+#define DAGU_AFE_API_VERSION_SLOT_MAPPING_CONFIG 1u
+#define DAGU_AFE_MAX_SLOTS                  8u
+#define DAGU_AFE_SLOT_MAPPING_OFFSET_INVALID 0xFFFFu
+
+#define DAGU_AFE_CMD_SET_PARAM_V2   0x000100EFu /* :2025, struct :2026 */
+#define DAGU_AFE_CMD_DEVICE_START   0x000100E5u /* :5164 */
+#define DAGU_AFE_CMD_DEVICE_STOP    0x000100E6u /* :5181 */
+#define DAGU_AFE_CMD_GET_PARAM_V2   0x000100F0u /* :5372, struct :5378 */
+#define DAGU_AFE_CMDRSP_GET_PARAM_V2 0x00010106u /* :5403 */
+
+#define DAGU_AFE_PORT_TERT_TDM_RX0  0x9020u /* fdt.dts:37239 port id; == DAI 36896 */
+#define DAGU_AFE_PORT_TERT_TDM_RX1  0x9022u
+#define DAGU_AFE_PORT_SAMPLE_RATE_48K 48000u
+
+/* struct afe_param_id_tdm_cfg enums (apr_audio-v2.h:3623-3640, 2553). */
+#define DAGU_AFE_LINEAR_PCM_DATA          0u
+#define DAGU_AFE_TDM_SHORT_SYNC_BIT_MODE  0u
+#define DAGU_AFE_TDM_LONG_SYNC_MODE       1u
+#define DAGU_AFE_TDM_SHORT_SYNC_SLOT_MODE 2u
+#define DAGU_AFE_TDM_SYNC_SRC_EXTERNAL    0u
+#define DAGU_AFE_TDM_SYNC_SRC_INTERNAL    1u
+#define DAGU_AFE_TDM_CTRL_DATA_OE_DISABLE 0u
+#define DAGU_AFE_TDM_CTRL_DATA_OE_ENABLE  1u
+#define DAGU_AFE_TDM_SYNC_NORMAL          0u
+#define DAGU_AFE_TDM_SYNC_INVERT          1u
+#define DAGU_AFE_TDM_DATA_DELAY_0_BCLK    0u
+#define DAGU_AFE_TDM_DATA_DELAY_1_BCLK    1u
+#define DAGU_AFE_TDM_DATA_DELAY_2_BCLK    2u
+
+/* ---------------- Q6ADM (apr_audio-v2.h) ---------------- */
+#define DAGU_ADM_CMD_MATRIX_MAP_ROUTINGS_V5 0x00010325u /* :132, struct :176 */
+#define DAGU_ADM_CMD_DEVICE_OPEN_V5         0x00010326u /* :196, struct :290 */
+#define DAGU_ADM_CMD_DEVICE_CLOSE_V5        0x00010327u /* :608 */
+#define DAGU_ADM_CMDRSP_DEVICE_OPEN_V5      0x00010329u /* :715 */
+#define DAGU_ADM_NULL_COPP_TOPOLOGY         0x00010312u /* :5490 */
+#define DAGU_ADM_LEGACY_DEVICE_SESSION      0u
+#define DAGU_ADM_END_POINT_ID_2_IGNORE      0xFFFFu
+#define DAGU_ADM_COPP_OPEN_RX               1u /* mode_of_operation */
+#define DAGU_ADM_COPP_OPEN_TX_LIVE          2u
+#define DAGU_ADM_MATRIX_AUDIO_RX            0u
+#define DAGU_ADM_MATRIX_AUDIO_TX            1u
+
+/* ---------------- Q6ASM (apr_audio-v2.h) ---------------- */
+#define DAGU_ASM_CMD_OPEN_WRITE_V3      0x00010DB3u /* :7870 */
+#define DAGU_ASM_CMD_OPEN_READ_V3       0x00010DB4u
+#define DAGU_ASM_CMD_SHARED_MEM_MAP_REGIONS 0x00010D92u /* :7654 */
+#define DAGU_ASM_CMDRSP_SHARED_MEM_MAP  0x00010D93u /* :7655 */
+#define DAGU_ASM_CMD_SHARED_MEM_UNMAP   0x00010D94u
+#define DAGU_ASM_DATA_CMD_MEDIA_FMT_UPD_V2 0x00010D98u /* :5946 */
+#define DAGU_ASM_DATA_EVENT_WRITE_DONE_V2 0x00010D99u /* :7383 */
+#define DAGU_ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2 0x00010DA5u /* :5930 */
+#define DAGU_ASM_SESSION_CMD_RUN_V2     0x00010DAAu /* :7667 */
+#define DAGU_ASM_DATA_CMD_WRITE_V2      0x00010DABu /* :7245 */
+#define DAGU_ASM_STREAM_CMD_CLOSE       0x00010BCDu /* :8385 */
+#define DAGU_ASM_NULL_POPP_TOPOLOGY     0x00010C68u /* :5489 */
+#define DAGU_ASM_SHMEM8_4K_POOL         3u
+#define DAGU_ASM_END_POINT_DEVICE_MATRIX 0u
+
+/* PCM channel mapping ids (apr_audio-v2.h:5793-5799). */
+#define DAGU_PCM_CHANNEL_FL 1u
+#define DAGU_PCM_CHANNEL_FR 2u
+#define DAGU_PCM_CHANNEL_FC 3u
+
+/* ---------------- parsed incoming packet ---------------- */
+typedef struct {
+    UINT16 hdr_field;
+    UINT16 pkt_size;
+    UINT8  src_svc;
+    UINT8  src_domain;
+    UINT16 src_port;
+    UINT8  dest_svc;
+    UINT8  dest_domain;
+    UINT16 dest_port;
+    UINT32 token;
+    UINT32 opcode;
+    const UINT8 *payload;
+    UINT32 payload_size;
+} DaguAprMsg;
+
+typedef struct {
+    UINT32 cmd_opcode;
+    UINT32 status;
+} DaguAprBasicRsp;
+
+typedef struct {
+    UINT32 status;
+    UINT16 copp_id;
+} DaguAprAdmOpenRsp;
+
+typedef struct {
+    UINT32 mem_map_handle;
+} DaguAprAsmMapRsp;
+
+typedef struct {
+    UINT32 buf_addr_lsw;
+    UINT32 buf_addr_msw;
+    UINT32 mem_map_handle;
+    UINT32 status;
+} DaguAprAsmWriteDone;
+
+/* Phase B probe answer: either the AFE GET_PARAM response or a basic error response. */
+typedef struct {
+    UINT8  alive;    /* 1 when the packet answers the probe opcode with a real APR reply */
+    UINT32 opcode;   /* the opcode the ADSP answered with */
+    UINT32 command_opcode; /* for APR_BASIC_RSP_RESULT: the command it refers to */
+    UINT32 status;   /* 0 = success; any other value is the APR/AFE error code */
+} DaguAprProbeRsp;
+
+/* Parse and decode. All return 0 on success, negative on a malformed/foreign packet. */
+INT32 dagu_apr_parse(const UINT8 *buf, UINT32 length, DaguAprMsg *out);
+INT32 dagu_apr_decode_basic_rsp(const DaguAprMsg *msg, DaguAprBasicRsp *out);
+INT32 dagu_apr_decode_adm_open_rsp(const DaguAprMsg *msg, DaguAprAdmOpenRsp *out);
+INT32 dagu_apr_decode_asm_map_rsp(const DaguAprMsg *msg, DaguAprAsmMapRsp *out);
+INT32 dagu_apr_decode_asm_write_done(const DaguAprMsg *msg, DaguAprAsmWriteDone *out);
+INT32 dagu_apr_decode_probe_rsp(const DaguAprMsg *msg, DaguAprProbeRsp *out);
+
+/* Phase B: read-only Q6AFE liveness probe (see the file comment for the sources). The
+ * returned packet is a complete APR v2 sequence command, ready for qcom_glink_send().
+ * param_size is the largest parameter the caller can accept back (TDM config: 36). */
+UINT32 dagu_q6afe_build_probe_get_param_v2(UINT8 *dst, UINT32 cap, UINT32 token,
+                                           UINT16 port_id, UINT32 module_id,
+                                           UINT32 param_id, UINT16 param_size);
+
+/* AFE_PORT_CMD_SET_PARAM_V2 with a caller-supplied parameter block (module/param + data).
+ * The wire layout is struct afe_port_cmd_set_param_v2 (payload_size = 12 + param_bytes). */
+UINT32 dagu_q6afe_build_set_param_v2(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
+                                     UINT32 module_id, UINT32 param_id, const UINT8 *param,
+                                     UINT16 param_bytes);
+
+/* Tertiary TDM frame and per-channel slot mapping (Phase C order is TDM config -> slot
+ * mapping -> device start; s0-facts.md §3.1). */
+typedef struct {
+    UINT32 num_channels;
+    UINT32 sample_rate;
+    UINT32 bit_width;
+    UINT16 data_format;
+    UINT16 sync_mode;
+    UINT16 sync_src;
+    UINT16 nslots_per_frame;
+    UINT16 ctrl_data_out_enable;
+    UINT16 ctrl_invert_sync_pulse;
+    UINT16 ctrl_sync_data_delay;
+    UINT16 slot_width;
+    UINT32 slot_mask;
+} DaguAfeTdmCfg;
+
+typedef struct {
+    UINT16 num_channel;
+    UINT16 bit_width;
+    UINT32 data_align_type;
+    UINT16 offset[DAGU_AFE_MAX_SLOTS];
+} DaguAfeSlotMap;
+
+/* The stock-DT frame: 48 kHz, 4 x 32-bit slots, 16-bit samples, short-sync/internal/
+ * inverted/one-BCLK-delay and slot_mask selecting the active slots (0x3 for L+R). */
+VOID dagu_afe_tdm_default(UINT32 num_channels, UINT32 slot_mask, DaguAfeTdmCfg *out);
+/* offsets: per-channel byte offset inside the frame, DAGU_AFE_SLOT_MAPPING_OFFSET_INVALID
+ * for unused entries. */
+VOID dagu_afe_slot_map_default(UINT16 channels, UINT16 bit_width, const UINT16 *offsets,
+                               DaguAfeSlotMap *out);
+
+UINT32 dagu_q6afe_build_tdm_config(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
+                                   const DaguAfeTdmCfg *cfg);
+UINT32 dagu_q6afe_build_slot_mapping(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
+                                     const DaguAfeSlotMap *cfg);
+UINT32 dagu_q6afe_build_device_start(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
+                                     UINT8 start);
+
+/* Q6ADM: open a playback COPP on the TDM endpoint, map an ASM session onto it, close. */
+UINT32 dagu_q6adm_build_open_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
+                                UINT16 mode_of_operation, UINT16 channels, UINT16 bit_width,
+                                UINT32 sample_rate);
+UINT32 dagu_q6adm_build_matrix_map_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 matrix_id,
+                                      UINT16 session_id, UINT16 copp_id);
+UINT32 dagu_q6adm_build_close_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
+                                 UINT16 copp_id);
+
+/* Q6ASM: session/stream = (session_id << 8) | stream_id. */
+static inline UINT16 dagu_q6asm_port(UINT8 session_id, UINT8 stream_id)
+{
+    return (UINT16)(((UINT16)session_id << 8) | (UINT16)stream_id);
+}
+
+UINT32 dagu_q6asm_build_open_write_v3(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
+                                      UINT8 stream_id, UINT16 bits_per_sample);
+UINT32 dagu_q6asm_build_mem_map(UINT8 *dst, UINT32 cap, UINT32 token, UINT64 phys_addr,
+                                UINT32 bytes);
+UINT32 dagu_q6asm_build_mem_unmap(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 mem_map_handle);
+UINT32 dagu_q6asm_build_media_fmt_pcm_v2(UINT8 *dst, UINT32 cap, UINT32 token,
+                                         UINT8 session_id, UINT8 stream_id, UINT16 channels,
+                                         UINT16 bits_per_sample, UINT32 sample_rate);
+UINT32 dagu_q6asm_build_run_v2(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
+                               UINT8 stream_id);
+UINT32 dagu_q6asm_build_write_v2(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
+                                 UINT8 stream_id, UINT64 phys_addr, UINT32 mem_map_handle,
+                                 UINT32 bytes, UINT32 seq_id);
+UINT32 dagu_q6asm_build_close(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
+                              UINT8 stream_id);
+
+/* Phase C test tone: 16-bit LE interleaved stereo (L then R), fixed-point quarter-wave
+ * table. peak_amp is clamped to [0, 16384] (-6 dBFS) so an accidental full scale cannot
+ * clip the CS35L41 path. phase_l/phase_r are 32-bit phase accumulators carried across
+ * buffers for a glitch-free stream. */
+VOID dagu_audio_gen_tone_s16le(INT16 *dst_stereo, UINT32 frames, UINT32 sample_rate,
+                               UINT32 freq_l_hz, UINT32 freq_r_hz, INT16 peak_amp,
+                               UINT32 *phase_l, UINT32 *phase_r);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* DAGU_Q6_APR_H */

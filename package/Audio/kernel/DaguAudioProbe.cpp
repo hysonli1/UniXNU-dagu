@@ -37,6 +37,7 @@
 #include "../ipc/QcomSmp2p.h"
 #include "../ipc/QcomQmp.h"
 #include "../ipc/QcomMdt.h"
+#include "../dsp/DaguAudioLink.h"
 #include "../storage/DaguFatFs.h"
 #include "DebugUtil/DebugUtil.h"
 
@@ -80,15 +81,6 @@ constexpr UINT32 kScmResumeMax = 64u;
 constexpr UINT32 kScmBusyMax = 20u;
 constexpr UINT32 kScmBusyDelayUs = 30000u;
 
-/* RPMh command DB (drivers/soc/qcom/cmd-db.c): 28-byte header, then num_entries 20-byte
- * entries at header->offset: id[8], priority[2], addr. The resource data section follows the
- * entry table and is where the level values (TURBO = 384) live. */
-constexpr UINT32 kCmdDbMagic = 0x0c4f4d5au;
-constexpr UINT32 kCmdDbHeaderBytes = 28u;
-constexpr UINT32 kCmdDbEntryBytes = 20u;
-constexpr UINT32 kCmdDbMaxEntries = 1024u;
-constexpr UINT32 kCmdDbTurboLevel = 384u;
-
 /* image/adsp.mdt is 8220 B on this board (s0-facts.md 1.3); 32 KiB covers the headers plus a
  * much larger hash table without a runtime allocation. BSS, not stack. */
 constexpr UINT32 kMdtBufferBytes = 0x8000u;
@@ -120,11 +112,6 @@ VOID unmapWindow(Window *window)
     if (window->map) window->map->release();
     window->map = nullptr;
     window->va = nullptr;
-}
-
-UINT32 rd32(volatile UINT8 *base, UINT32 offset)
-{
-    return *(volatile UINT32 *)(base + offset);
 }
 
 /* ---- SMEM hardware mutex ------------------------------------------------------- */
@@ -214,68 +201,26 @@ ScmResult scmCall(UINT64 function, UINT64 arginfo, UINT64 arg0)
 
 /* ---- RPMh command DB ----------------------------------------------------------- */
 
-/* 8-byte NUL-padded resource id comparison ("lcx.lvl"). */
-BOOL idEquals(const volatile UINT8 *id, const CHAR8 *name)
+/* The survey is the *same* parser Phase B votes through (package/Audio/dsp/DaguRpmhVote.cpp,
+ * 144-byte header + 24-byte entries + per-resource ARC level table): running it here means
+ * `audio.survey` and the proxy vote can never disagree about lcx.lvl / lmx.lvl or about the
+ * index of TURBO (384). It maps the window read-only and writes nothing. */
+VOID probeCmdDb(DaguAudioSurvey *survey)
 {
-    UINT32 index = 0u;
-    for (; index < 8u && name[index] != 0; ++index) {
-        if (id[index] != static_cast<UINT8>(name[index])) return false;
-    }
-    if (name[index] != 0) return false;      /* the name is longer than the id field */
-    for (; index < 8u; ++index) {
-        if (id[index] != 0u) return false;   /* trailing bytes must be the NUL padding */
-    }
-    return true;
-}
-
-/* Read-only parse of the command DB. lcx.lvl / lmx.lvl give the RPMh resource addresses the
- * TCS would write to; the TURBO level value 384 is looked up in the resource data section
- * behind the entry table. Nothing here writes an RSC register or casts a vote. */
-VOID probeCmdDb(volatile UINT8 *db, UINT32 size, DaguAudioSurvey *survey)
-{
-    if (size < kCmdDbHeaderBytes) return;
-    if (rd32(db, 4u) != kCmdDbMagic) {
-        LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP, "cmd-db: no magic at 0x%llx (0x%x)\n",
-                  (unsigned long long)DAGU_CMD_DB_PHYS, (unsigned)rd32(db, 4u));
+    survey->cmdDb.rc = dagu_audio_cmddb_survey(&survey->cmdDb);
+    if (!survey->cmdDb.headerOk) {
+        LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP, "cmd-db: no header at 0x%llx rc=%d\n",
+                  (unsigned long long)DAGU_CMD_DB_PHYS, (int)survey->cmdDb.rc);
         return;
     }
-    const UINT32 entries = rd32(db, 12u);
-    const UINT32 offset = rd32(db, 16u);
-    const UINT32 length = rd32(db, 20u);
-    if (entries == 0u || entries > kCmdDbMaxEntries || offset < kCmdDbHeaderBytes ||
-        offset > size || length > size - offset || entries * kCmdDbEntryBytes > length) {
+    if (!survey->cmdDb.ready) {
         LOG_WARN(TAG_AUDIO, AUDIO_ADSP,
-                 "cmd-db: bad geometry entries=%u offset=0x%x len=0x%x size=0x%x\n",
-                 (unsigned)entries, (unsigned)offset, (unsigned)length, (unsigned)size);
-        return;
+                 "cmd-db: lcx=%u lmx=%u turbo lcx=%u@%u lmx=%u@%u exact=%u rc=%d\n",
+                 survey->cmdDb.lcxFound ? 1u : 0u, survey->cmdDb.lmxFound ? 1u : 0u,
+                 survey->cmdDb.turboLcxIndex, (unsigned)survey->cmdDb.turboLcxLevel,
+                 survey->cmdDb.turboLmxIndex, (unsigned)survey->cmdDb.turboLmxLevel,
+                 survey->cmdDb.turboExact ? 1u : 0u, (int)survey->cmdDb.rc);
     }
-    survey->cmdDbOk = true;
-    survey->cmdDbEntries = entries;
-
-    for (UINT32 index = 0; index < entries; ++index) {
-        volatile UINT8 *entry = db + offset + index * kCmdDbEntryBytes;
-        if (idEquals(entry, "lcx.lvl")) {
-            survey->lcxFound = true;
-            survey->lcxAddr = rd32(entry, 16u);
-        } else if (idEquals(entry, "lmx.lvl")) {
-            survey->lmxFound = true;
-            survey->lmxAddr = rd32(entry, 16u);
-        }
-    }
-
-    /* The level values live in the data section after the entry table: a plain array of
-     * 32-bit RPMh levels. Find 384 and remember its word index (the "TURBO index"), which is
-     * what a Phase B vote would reference. Only arithmetic follows -- no write. */
-    const UINT32 data = offset + entries * kCmdDbEntryBytes;
-    const UINT32 dataBytes = (offset + length) > data ? (offset + length) - data : 0u;
-    for (UINT32 word = 0; (word + 1u) * 4u <= dataBytes; ++word) {
-        if (rd32(db, data + word * 4u) == kCmdDbTurboLevel) {
-            survey->turboFound = true;
-            survey->turboWord = word;
-            break;
-        }
-    }
-    survey->turboLevel = kCmdDbTurboLevel;
 }
 
 /* ---- firmware ------------------------------------------------------------------ */
@@ -549,24 +494,12 @@ VOID probeSmem(DaguAudioSurvey *survey)
     unmapWindow(&smemWindow);
 }
 
-VOID probeCmdDbWindow(DaguAudioSurvey *survey)
-{
-    Window window = {nullptr, nullptr};
-    if (!mapWindow(&window, DAGU_CMD_DB_PHYS, DAGU_CMD_DB_SIZE)) {
-        LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "cmd-db window 0x%llx map failed\n",
-                 (unsigned long long)DAGU_CMD_DB_PHYS);
-        return;
-    }
-    probeCmdDb(window.va, DAGU_CMD_DB_SIZE, survey);
-    unmapWindow(&window);
-}
-
 VOID surveyAdsp(DaguAudioSurvey *survey)
 {
     probeSmem(survey);
     probePas(survey);
     probeQmp(survey);
-    probeCmdDbWindow(survey);
+    probeCmdDb(survey);
     probeFirmware(survey);
 }
 
@@ -596,13 +529,17 @@ VOID logSummary(const DaguAudioSurvey *survey)
     const DaguAudioAmpSurvey *amp = &survey->amp;
     LOG_INFO(TAG_AUDIO, AUDIO_ADSP,
              "survey mask=0x%x smem=%u part=%d/%u pas=%lld/0x%llx smp2p=0x%x crash=%u "
-             "qmp=%d/0x%x cmd-db=%u/%u fw=%s/%u seg=%u/0x%llx amp=0x%x\n",
+             "qmp=%d/0x%x cmd-db=%u/%u lcx=0x%x lmx=0x%x turbo=%u@%u/%u@%u fw=%s/%u "
+             "seg=%u/0x%llx amp=0x%x\n",
              (unsigned)survey->mask, survey->smemMapped ? 1u : 0u, (int)survey->partitionRc,
              (unsigned)survey->partitionSize, (long long)survey->pasStatus,
              (unsigned long long)survey->pasSupported, (unsigned)survey->smp2pBits,
              survey->crashPresent ? 1u : 0u, (int)survey->qmpRc,
-             (unsigned)survey->qmpMagic, survey->cmdDbOk ? 1u : 0u,
-             (unsigned)survey->cmdDbEntries, survey->firmwarePart,
+             (unsigned)survey->qmpMagic, survey->cmdDb.ready ? 1u : 0u,
+             (unsigned)survey->cmdDb.entriesSeen, (unsigned)survey->cmdDb.lcx.address,
+             (unsigned)survey->cmdDb.lmx.address, (unsigned)survey->cmdDb.turboLcxIndex,
+             (unsigned)survey->cmdDb.turboLcxLevel, (unsigned)survey->cmdDb.turboLmxIndex,
+             (unsigned)survey->cmdDb.turboLmxLevel, survey->firmwarePart,
              survey->mdtFound ? 1u : 0u, (unsigned)survey->segmentFiles,
              (unsigned long long)survey->segmentBytes, (unsigned)amp->present_mask);
     if (survey->mdtFound) {
@@ -633,6 +570,16 @@ BOOL runSurvey(UINT32 mask)
     gSurvey.ran = true;
     logSummary(&gSurvey);
     __atomic_store_n(&gSurveyBusy, 0u, __ATOMIC_RELEASE);
+
+    /* `dagu-audio=7` (bit 2, DAGU_AUDIO_MASK_ADSP_BOOT): open GLINK and probe APR on this same
+     * background thread, *after* the survey and the amplifier read. The board ships
+     * `dagu-audio=3`, so a stock boot never starts the ADSP: an ADSP that refuses to come up
+     * would otherwise sit between the user and the USB CDC console that is meant to diagnose it.
+     * `audio.boot` runs this interactively instead. */
+    if ((mask & DAGU_AUDIO_MASK_ADSP_BOOT) != 0u) {
+        DaguAudioPhaseBState phaseB = {};
+        (VOID)dagu_audio_boot_and_ping(&phaseB);
+    }
     return true;
 }
 

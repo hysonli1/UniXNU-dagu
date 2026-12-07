@@ -13,12 +13,16 @@
  *   audio.amp             the cached GENI bus diagnosis and the four CS35L41 ids
  *   audio.amp probe       re-run the amplifier probe with the active-high reset pulse
  *   audio.amp nopulse     re-run it reading DEVID/REVID without touching the reset lines
+ *   audio.boot            Phase B: boot the ADSP, open GLINK "apr_audio_svc", probe APR
+ *   audio.adsp            the cached Phase B state, refreshed against SMP2P/GLINK now
+ *   audio.ping            one more read-only AFE probe on the open APR channel
  *   audio.help            the list above
  *
  * D-019: "types.h" types only, DebugUtil v2 only (this file formats console text, it does not
  * log), no static constructor -- the only file-scope objects are constant string tables. */
 #include "types.h"
 #include "../kernel/DaguAudioProbe.h"
+#include "../dsp/DaguAudioLink.h"
 #include "../amp/DaguAudioAmpProbe.h"
 
 /* The kernel builds with -nostdlibinc, so the libc++ wrappers (<cstdarg>/<cstdio>) are not on
@@ -123,10 +127,21 @@ VOID emitSurvey(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx)
              (unsigned)survey->qmpLinkUp, (unsigned)survey->qmpChannelUp,
              (unsigned)survey->qmpOpen);
     emitLine(emit, ctx,
-             "[audio] cmd-db: ok=%u entries=%u lcx.lvl=0x%x lmx.lvl=0x%x turbo=%u@%u\r\n",
-             survey->cmdDbOk ? 1u : 0u, (unsigned)survey->cmdDbEntries,
-             (unsigned)survey->lcxAddr, (unsigned)survey->lmxAddr,
-             (unsigned)survey->turboLevel, (unsigned)survey->turboWord);
+             "[audio] cmd-db: rc=%d ok=%u entries=%u magic=0x%x v=%u exact=%u ready=%u\r\n",
+             (int)survey->cmdDb.rc, survey->cmdDb.headerOk ? 1u : 0u,
+             (unsigned)survey->cmdDb.entriesSeen, (unsigned)survey->cmdDb.magic,
+             (unsigned)survey->cmdDb.version, survey->cmdDb.turboExact ? 1u : 0u,
+             survey->cmdDb.ready ? 1u : 0u);
+    emitLine(emit, ctx,
+             "[audio] cmd-db lcx.lvl: found=%u addr=0x%x levels=%u turbo=%u@%u level=%u\r\n",
+             survey->cmdDb.lcxFound ? 1u : 0u, (unsigned)survey->cmdDb.lcx.address,
+             (unsigned)survey->cmdDb.lcx.levelCount, (unsigned)survey->cmdDb.turboLcxIndex,
+             survey->cmdDb.turboLcx ? 1u : 0u, (unsigned)survey->cmdDb.turboLcxLevel);
+    emitLine(emit, ctx,
+             "[audio] cmd-db lmx.lvl: found=%u addr=0x%x levels=%u turbo=%u@%u level=%u\r\n",
+             survey->cmdDb.lmxFound ? 1u : 0u, (unsigned)survey->cmdDb.lmx.address,
+             (unsigned)survey->cmdDb.lmx.levelCount, (unsigned)survey->cmdDb.turboLmxIndex,
+             survey->cmdDb.turboLmx ? 1u : 0u, (unsigned)survey->cmdDb.turboLmxLevel);
     if (survey->mdtFound) {
         emitLine(emit, ctx,
                  "[audio] fw: part=%s fat=%u bytes=%u pieces=%u min=0x%llx span=0x%llx "
@@ -172,6 +187,57 @@ VOID emitAmp(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const DaguAudioAmpS
     emitLine(emit, ctx, "[audio] amp mask: 0x%x\r\n", (unsigned)amp->present_mask);
 }
 
+/* ---- Phase B -------------------------------------------------------------------- */
+
+/* The multi-line report `audio.boot` and `audio.adsp` share. `live` says whether the counters
+ * were refreshed against the ADSP just now or are the ones the boot recorded. */
+VOID emitPhaseB(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const DaguAudioPhaseBState *st,
+                BOOL live)
+{
+    if (!st) return;
+    const DaguAdspBootState *boot = &st->boot;
+    emitLine(emit, ctx, "[audio] phaseb: stage=%d rc=%d elapsed=%u ms live=%u\r\n", (int)st->stage,
+             (int)st->rc, (unsigned)st->elapsedMs, live ? 1u : 0u);
+    emitLine(emit, ctx,
+             "[audio] boot: adsp_stage=%d rc=%d boot_ms=%u qmp=%u/%d magic=0x%x spi229=%u\r\n",
+             (int)boot->stage, (int)boot->rc, (unsigned)boot->bootMs, boot->qmpOk ? 1u : 0u,
+             (int)boot->qmpRc, (unsigned)boot->qmpMagic, boot->spiAttached ? 1u : 0u);
+    emitLine(emit, ctx, "[audio] rpmh: ok=%u rc=%d tcs=%u lcx=%u lmx=%u votes=%u\r\n",
+             boot->rpmhOk ? 1u : 0u, (int)boot->rpmhRc, (unsigned)DAGU_ADSP_RSC_TCS_INDEX,
+             (unsigned)boot->lcxIndex, (unsigned)boot->lmxIndex, boot->unvoted ? 0u : 1u);
+    emitLine(emit, ctx, "[audio] pas: init=%d mem=%d/0x%x auth=%d segs=%u/0x%llx\r\n",
+             (int)boot->pasInitRc, (int)boot->pasMemRc, (unsigned)boot->pasMemSetupBytes,
+             (int)boot->pasAuthRc, (unsigned)boot->segmentsLoaded,
+             (unsigned long long)boot->segmentBytes);
+    emitLine(emit, ctx, "[audio] smp2p: ready=%u handover=%u bits=0x%x polls=%u crash=%u\r\n",
+             boot->smp2pReady ? 1u : 0u, boot->smp2pHandover ? 1u : 0u,
+             (unsigned)boot->smp2pBits, (unsigned)boot->pollRounds,
+             boot->crashPresent ? 1u : 0u);
+    if (boot->crashPresent && boot->crashReason[0] != 0) {
+        emitLine(emit, ctx, "[audio] crash(423): \"%s\" (%u B)\r\n", boot->crashReason,
+                 (unsigned)boot->crashSize);
+    }
+    emitLine(emit, ctx,
+             "[audio] smmu: rc=%d mapped=%u bypass=%u reused=%u foreign=%u bank=%u slot=0x%x "
+             "s2cr=0x%x prot=%u\r\n",
+             (int)st->smmu.rc, st->smmu.mapped ? 1u : 0u, st->smmu.bypassed ? 1u : 0u,
+             st->smmu.reused ? 1u : 0u, st->smmu.foreign ? 1u : 0u, (unsigned)st->smmu.bank,
+             (unsigned)st->smmu.slot, (unsigned)st->smmu.s2cr,
+             (unsigned)st->smmu.protectedStreams);
+    emitLine(emit, ctx,
+             "[audio] glink: ver=%u local=%u remote=%u tx=%u rx=%u desc=0x%x tx_fifo=0x%x "
+             "rx_fifo=0x%x open_ms=%u link_rc=%d\r\n",
+             st->versionAcked ? 1u : 0u, st->aprLocalOpen ? 1u : 0u, st->aprRemoteOpen ? 1u : 0u,
+             (unsigned)st->txPackets, (unsigned)st->rxPackets, (unsigned)st->txDescSize,
+             (unsigned)st->txFifoSize, (unsigned)st->rxFifoSize, (unsigned)st->openMs,
+             (int)st->linkRc);
+    emitLine(emit, ctx,
+             "[audio] apr: sent=%u count=%u alive=%u opcode=0x%x status=%d ms=%u token=%u\r\n",
+             st->pingSent ? 1u : 0u, (unsigned)st->pingCount, st->pingAlive ? 1u : 0u,
+             (unsigned)st->pingRspOpcode, (int)st->pingRspStatus, (unsigned)st->pingMs,
+             (unsigned)st->pingToken);
+}
+
 }  // namespace
 
 extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
@@ -184,22 +250,77 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
     if (!nextToken(&cursor, family, sizeof(family))) return false;
     /* Only the audio family is ours: every other command falls through to the console. */
     if (!strEqNoCase(family, "audio.help") && !strEqNoCase(family, "audio.survey") &&
-        !strEqNoCase(family, "audio.amp")) {
+        !strEqNoCase(family, "audio.amp") && !strEqNoCase(family, "audio.boot") &&
+        !strEqNoCase(family, "audio.adsp") && !strEqNoCase(family, "audio.ping")) {
         return false;
     }
 
     if (strEqNoCase(family, "audio.help")) {
         emit(ctx,
-             "[audio] commands: audio.survey | audio.survey run | audio.amp |"
-             " audio.amp probe | audio.amp nopulse | audio.help\r\n");
+             "[audio] commands: audio.survey [run] | audio.amp [probe|nopulse] | audio.boot |"
+             " audio.adsp | audio.ping | audio.help\r\n");
         emit(ctx,
-             "[audio] Phase A is read-only: no QMP write, no RPMh vote, no carveout map,"
-             " no ADSP start\r\n");
+             "[audio] audio.boot starts the ADSP, opens GLINK \"apr_audio_svc\" and runs one"
+             " read-only Q6AFE probe (blocking, ~10 s)\r\n");
+        emit(ctx,
+             "[audio] audio.adsp reprints that report from live SMP2P/GLINK state;"
+             " audio.ping repeats the probe\r\n");
+        emit(ctx,
+             "[audio] the board boots with dagu-audio=3: nothing above runs unless asked"
+             " (or mask bit 2 = 0x4 is set)\r\n");
         return true;
     }
 
     CHAR8 argument[kTokenBytes];
     const BOOL hasArgument = nextToken(&cursor, argument, sizeof(argument));
+
+    if (strEqNoCase(family, "audio.boot")) {
+        if (hasArgument) {
+            emit(ctx, "[audio] usage: audio.boot\r\n");
+            return true;
+        }
+        DaguAudioPhaseBState state = {};
+        const INT32 rc = dagu_audio_boot_and_ping(&state);
+        emitLine(emit, ctx, "[audio] audio.boot rc=%d (%s)\r\n", (int)rc,
+                 rc == 0 ? "ADSP answered the probe" : "stopped, see stage below");
+        emitPhaseB(emit, ctx, &state, false);
+        return true;
+    }
+
+    if (strEqNoCase(family, "audio.adsp")) {
+        if (hasArgument) {
+            emit(ctx, "[audio] usage: audio.adsp\r\n");
+            return true;
+        }
+        const DaguAudioPhaseBState *cached = dagu_audio_last_phaseb();
+        if (!cached || cached->stage == DaguAudioPhaseBIdle) {
+            emit(ctx, "[audio] no Phase B yet: `audio.boot` starts the ADSP\r\n");
+            return true;
+        }
+        DaguAudioPhaseBState state = {};
+        dagu_audio_phaseb_refresh(&state);
+        emitPhaseB(emit, ctx, &state, true);
+        return true;
+    }
+
+    if (strEqNoCase(family, "audio.ping")) {
+        if (hasArgument) {
+            emit(ctx, "[audio] usage: audio.ping\r\n");
+            return true;
+        }
+        if (!dagu_audio_link_open()) {
+            emit(ctx, "[audio] ping: \"apr_audio_svc\" is not open: run `audio.boot`\r\n");
+            return true;
+        }
+        DaguAudioPhaseBState state = {};
+        const INT32 rc = dagu_audio_apr_ping(&state);
+        emitLine(emit, ctx,
+                 "[audio] ping rc=%d alive=%u opcode=0x%x status=%d ms=%u count=%u token=%u\r\n",
+                 (int)rc, state.pingAlive ? 1u : 0u, (unsigned)state.pingRspOpcode,
+                 (int)state.pingRspStatus, (unsigned)state.pingMs, (unsigned)state.pingCount,
+                 (unsigned)state.pingToken);
+        return true;
+    }
 
     if (strEqNoCase(family, "audio.survey")) {
         if (hasArgument && !strEqNoCase(argument, "run")) {

@@ -1,17 +1,24 @@
 #!/bin/sh
 # Host unit tests for package/Audio (no IOKit, no device).
 #
-# Two device-free suites:
-#   1. audio_ipc_fat_test.cpp  the Phase A/A2 protocol and storage cores: SMEM TOC and the
-#                              APPS<->ADSP partition, SMP2P layout, the AOSS QMP read-only
-#                              descriptor and state machine, the ELF32 MDT relocation math
-#                              against the 37 MiB carveout, and the FAT32/FAT16 reader (plus
-#                              the retail NON-HLOS image when it is present).
-#   2. audio_amp_test.cpp      the CS35L41 register core and the real package/Backlight/
-#                              GeniI2c.c against a fake serial engine: this pins the exact
-#                              frame the amplifier probe issues.
+# Four device-free suites, 757 checks in total:
+#   1. audio_ipc_fat_test.cpp    the Phase A/A2 protocol and storage cores: SMEM TOC and the
+#                                APPS<->ADSP partition, SMP2P layout, the AOSS QMP read-only
+#                                descriptor and state machine, the ELF32 MDT relocation math
+#                                against the 37 MiB carveout, and the FAT32/FAT16 reader (plus
+#                                the retail NON-HLOS image when it is present).  339 checks.
+#   2. audio_amp_test.cpp        the CS35L41 register core and the real package/Backlight/
+#                                GeniI2c.c against a fake serial engine: this pins the exact
+#                                frame the amplifier probe issues.  93 checks.
+#   3. audio_glink_apr_test.cpp  the GLINK state machine over a loopback pair of SMEM FIFOs
+#                                (VERSION/OPEN/intents/TX_DATA/RX_DONE, a corrupt stream) and
+#                                the APR v2 + Q6AFE/Q6ADM/Q6ASM wire layouts, including the
+#                                Phase B probe packet and both of its legal answers. 232 checks.
+#   4. audio_cmddb_test.cpp      the SM8250 command database (144-byte header, 24-byte
+#                                entries, per-resource ARC level table) and the level-to-index
+#                                rule the ADSP proxy vote depends on.  93 checks.
 #
-# Both suites are built with -Wall -Wextra -Werror against the host SDK, because a warning
+# Every suite is built with -Wall -Wextra -Werror against the host SDK, because a warning
 # here is a warning in the kernel build (scripts/dagu/dagu-audio.py compiles the same sources
 # with the XNU record's flags). The script returns non-zero as soon as one assertion fails.
 set -eu
@@ -90,4 +97,35 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     -o "$OUT/audio-amp-test"
 "$OUT/audio-amp-test"
 
-echo "== audio: all host tests PASS"
+echo "== audio: GLINK + APR v2 protocol cores (loopback FIFOs, APR/Q6 builders)"
+# The GLINK engine and the APR codec are pure C11 with no IOKit: the loopback test binds both
+# sides of one four-word descriptor, so the whole VERSION/OPEN/intent/TX_DATA path runs here.
+# shellcheck disable=SC2086
+$CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
+    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" \
+    -c "$AUDIO/ipc/QcomGlink.c" -o "$OUT/QcomGlink.o"
+# shellcheck disable=SC2086
+$CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
+    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" \
+    -c "$AUDIO/ipc/DaguQ6Apr.c" -o "$OUT/DaguQ6Apr.o"
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
+    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" \
+    "$AUDIO/tests/audio_glink_apr_test.cpp" \
+    "$OUT/QcomGlink.o" "$OUT/DaguQ6Apr.o" \
+    -o "$OUT/audio-glink-apr-test"
+"$OUT/audio-glink-apr-test"
+
+echo "== audio: RPMh command database (144-byte header, ARC level tables)"
+# DaguRpmhVote.cpp is compiled without DAGU_AUDIO_KERNEL, which is what keeps the survey, the
+# RPMh vote and the SMMU code out of this binary: a parser that grew an IOKit or MMIO
+# dependency would stop this translation unit from compiling.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
+    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/dsp" \
+    "$AUDIO/tests/audio_cmddb_test.cpp" \
+    "$AUDIO/dsp/DaguRpmhVote.cpp" \
+    -o "$OUT/audio-cmddb-test"
+"$OUT/audio-cmddb-test"
+
+echo "== audio: all 4 host test suites PASS (339 + 93 + 232 + 93 = 757 checks)"
