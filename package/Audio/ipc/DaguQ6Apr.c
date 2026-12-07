@@ -4,6 +4,7 @@
  * All multi-byte fields are little endian, all packets are a 20-byte APR v2 sequence
  * command header followed by the payload. Nothing here allocates, logs, or touches
  * hardware, so the same code runs in the host test and in the kernel build. */
+#include "types.h"
 #include "DaguQ6Apr.h"
 
 static VOID put16(UINT8 *p, UINT16 v)
@@ -34,6 +35,63 @@ static VOID zero(UINT8 *p, UINT32 n)
 {
     UINT32 i;
     for (i = 0; i < n; ++i) p[i] = 0;
+}
+
+/* Fills the 8-byte dev_channel_mapping block, mirroring q6adm.c:2560-2602 exact
+ * channel order. Every slot is cleared first so that unused entries stay
+ * PCM_CHANNEL_NULL (0) instead of whatever the caller left behind. */
+static VOID fill_pcm_channel_map(UINT8 map[8], UINT16 channels)
+{
+    UINT32 i;
+    for (i = 0; i < 8u; ++i) map[i] = 0u;
+    switch (channels) {
+    case 1u:
+        map[0] = (UINT8)DAGU_PCM_CHANNEL_FC;
+        break;
+    case 2u:
+        map[0] = (UINT8)DAGU_PCM_CHANNEL_FL;
+        map[1] = (UINT8)DAGU_PCM_CHANNEL_FR;
+        break;
+    case 3u:
+        map[0] = (UINT8)DAGU_PCM_CHANNEL_FL;
+        map[1] = (UINT8)DAGU_PCM_CHANNEL_FR;
+        map[2] = (UINT8)DAGU_PCM_CHANNEL_FC;
+        break;
+    case 4u:
+        map[0] = (UINT8)DAGU_PCM_CHANNEL_FL;
+        map[1] = (UINT8)DAGU_PCM_CHANNEL_FR;
+        map[2] = (UINT8)DAGU_PCM_CHANNEL_LS;
+        map[3] = (UINT8)DAGU_PCM_CHANNEL_RS;
+        break;
+    case 5u:
+        map[0] = (UINT8)DAGU_PCM_CHANNEL_FL;
+        map[1] = (UINT8)DAGU_PCM_CHANNEL_FR;
+        map[2] = (UINT8)DAGU_PCM_CHANNEL_FC;
+        map[3] = (UINT8)DAGU_PCM_CHANNEL_LS;
+        map[4] = (UINT8)DAGU_PCM_CHANNEL_RS;
+        break;
+    case 6u:
+        map[0] = (UINT8)DAGU_PCM_CHANNEL_FL;
+        map[1] = (UINT8)DAGU_PCM_CHANNEL_FR;
+        map[2] = (UINT8)DAGU_PCM_CHANNEL_LFE;
+        map[3] = (UINT8)DAGU_PCM_CHANNEL_FC;
+        map[4] = (UINT8)DAGU_PCM_CHANNEL_LS;
+        map[5] = (UINT8)DAGU_PCM_CHANNEL_RS;
+        break;
+    case 8u:
+        map[0] = (UINT8)DAGU_PCM_CHANNEL_FL;
+        map[1] = (UINT8)DAGU_PCM_CHANNEL_FR;
+        map[2] = (UINT8)DAGU_PCM_CHANNEL_LFE;
+        map[3] = (UINT8)DAGU_PCM_CHANNEL_FC;
+        map[4] = (UINT8)DAGU_PCM_CHANNEL_LS;
+        map[5] = (UINT8)DAGU_PCM_CHANNEL_RS;
+        map[6] = (UINT8)DAGU_PCM_CHANNEL_LB;
+        map[7] = (UINT8)DAGU_PCM_CHANNEL_RB;
+        break;
+    default:
+        /* 7 channels has no upstream mapping; leave the whole block NULL. */
+        break;
+    }
 }
 
 /* Fills a complete APR v2 sequence command header. */
@@ -269,6 +327,42 @@ UINT32 dagu_q6afe_build_device_start(UINT8 *dst, UINT32 cap, UINT32 token, UINT1
     return total;
 }
 
+UINT32 dagu_q6afe_build_clock_set(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 clk_id,
+                                  UINT32 freq_hz, UINT32 enable)
+{
+    /* struct afe_svc_cmd_set_param_v1 (apr_audio-v2.h:12413): hdr(20) + payload_size(4) +
+     * mem_hdr(12) + struct param_hdr_v1(12) + struct afe_clk_set(20) = 68 bytes.
+     *
+     * v1 and v2 order payload_size and mem_hdr differently (v2 puts mem_hdr first), but both
+     * put param_data at offset 36, which is why the reference board's packet (built as v1,
+     * opcode 0x000100F3, J716fQ6Apr.c:140-176) and q6afe.c's v2 path are byte-compatible here.
+     * This builder follows v1 exactly: payload_size at 20, mem_hdr zero at 24..35. */
+    const UINT32 partial = DAGU_APR_HDR_BYTES + 4u + 12u;
+    const UINT32 total = partial + 12u + 20u;
+    UINT8 *p;
+    if (!dst || cap < total) return 0u;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_AFE, 0u, 0u, token, DAGU_AFE_CMD_SVC_SET_PARAM);
+    p = dst + DAGU_APR_HDR_BYTES;
+    put32(p + 0, 12u + 20u); /* payload_size: param_hdr_v1 + afe_clk_set */
+    put32(p + 4, 0u);        /* mem_hdr.data_payload_addr_lsw: in-band */
+    put32(p + 8, 0u);        /* mem_hdr.data_payload_addr_msw */
+    put32(p + 12, 0u);       /* mem_hdr.mem_map_handle */
+    p += 16;
+    put32(p + 0, DAGU_AFE_MODULE_CLOCK_SET);
+    put32(p + 4, DAGU_AFE_PARAM_ID_CLOCK_SET);
+    put16(p + 8, 20u);
+    put16(p + 10, 0u);
+    p += 12;
+    put32(p + 0, DAGU_AFE_API_VERSION_CLOCK_SET);
+    put32(p + 4, clk_id);
+    put32(p + 8, freq_hz);
+    put16(p + 12, (UINT16)DAGU_AFE_CLK_ATTRI_COUPLE_NO);
+    put16(p + 14, (UINT16)DAGU_AFE_CLK_ROOT_DEFAULT);
+    put32(p + 16, enable != 0u ? 1u : 0u);
+    return total;
+}
+
 VOID dagu_afe_tdm_default(UINT32 num_channels, UINT32 slot_mask, DaguAfeTdmCfg *out)
 {
     if (!out) return;
@@ -323,12 +417,7 @@ UINT32 dagu_q6adm_build_open_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 por
     put16(p + 12, channels);
     put16(p + 14, bit_width);
     put32(p + 16, sample_rate);
-    if (channels == 1u) {
-        p[20] = DAGU_PCM_CHANNEL_FC;
-    } else {
-        p[20] = DAGU_PCM_CHANNEL_FL;
-        p[21] = DAGU_PCM_CHANNEL_FR;
-    }
+    fill_pcm_channel_map(p + 20, channels);
     return total;
 }
 
@@ -441,8 +530,7 @@ UINT32 dagu_q6asm_build_media_fmt_pcm_v2(UINT8 *dst, UINT32 cap, UINT32 token,
     put32(p + 8, sample_rate);
     put16(p + 12, 1u); /* is_signed */
     put16(p + 14, 0u);
-    p[16] = (UINT8)DAGU_PCM_CHANNEL_FL;
-    p[17] = (channels >= 2u) ? (UINT8)DAGU_PCM_CHANNEL_FR : (UINT8)0u;
+    fill_pcm_channel_map(p + 16, channels);
     return total;
 }
 
@@ -546,4 +634,24 @@ VOID dagu_audio_gen_tone_s16le(INT16 *dst_stereo, UINT32 frames, UINT32 sample_r
     }
     if (phase_l) *phase_l = pl;
     if (phase_r) *phase_r = pr;
+}
+
+VOID dagu_audio_gen_tone_tdm_s16le(INT16 *dst, UINT32 frames, UINT32 sample_rate, UINT32 freq_hz,
+                                   UINT32 channel_mask, INT16 peak_amp, UINT32 *phase)
+{
+    UINT32 step, ph, i, c;
+    if (!dst || frames == 0u || sample_rate == 0u) return;
+    if (peak_amp < 0) peak_amp = 0;
+    if (peak_amp > 16384) peak_amp = 16384;
+    step = (UINT32)(((UINT64)freq_hz << 32) / (UINT64)sample_rate);
+    ph = phase ? *phase : 0u;
+    for (i = 0; i < frames; ++i) {
+        const INT32 sample = ((INT32)fast_sin_q15(ph) * (INT32)peak_amp) >> 15;
+        for (c = 0; c < DAGU_AFE_TDM_MAX_CHANNELS; ++c) {
+            dst[DAGU_AFE_TDM_MAX_CHANNELS * i + c] =
+                (((channel_mask >> c) & 1u) != 0u) ? (INT16)sample : (INT16)0;
+        }
+        ph += step;
+    }
+    if (phase) *phase = ph;
 }

@@ -116,6 +116,34 @@ volatile UINT32 gPingAlive = 0u;
 volatile UINT32 gPingOpcode = 0u;
 volatile UINT32 gPingStatus = 0u;
 
+/* ---- generic APR traffic (dagu_audio_link_send_apr / send_raw / pump) ----
+ *
+ * One synchronous transaction at a time, so the token-matched reply needs exactly one slot.
+ * Tokens start above 0x10000 so they can never collide with the small pingCount sequence the
+ * probe path uses. `gSyncToken == 0` means idle. The reply payload is copied here, out of the
+ * GLINK receive callback, because the FIFO buffer is only valid during that call. */
+constexpr UINT32 kSyncTokenBase = 0x10000u;
+constexpr UINT32 kEventPayloadBytes = 64u;
+constexpr UINT32 kSendRetryMs = 500u;
+volatile UINT32 gSyncToken = 0u;
+volatile UINT32 gSyncDone = 0u;
+volatile UINT32 gSyncBusy = 0u;
+volatile UINT32 gSyncSeq = 0u;
+volatile UINT32 gWriteDone = 0u;
+UINT32 gSyncOpcode = 0u;
+UINT32 gSyncStatus = 0u;
+UINT32 gSyncBytes = 0u;
+UINT8 gSyncPayload[DAGU_AUDIO_APR_REPLY_BYTES] = {};
+
+/* Unsolicited-packet snapshot for the deferred handler. Written under gLinkLock by the receive
+ * callback, consumed by serviceLink() after the lock is dropped, so a handler may send again. */
+DaguAudioLinkEventFn gEventFn = nullptr;
+VOID *gEventCtx = nullptr;
+volatile UINT32 gEventPending = 0u;
+UINT32 gEventOpcode = 0u;
+UINT32 gEventBytes = 0u;
+UINT8 gEventPayload[kEventPayloadBytes] = {};
+
 constexpr UINT32 kMutexBit = 1u;
 constexpr UINT32 kMutexTries = 1000u;
 constexpr UINT32 kMutexDelayUs = 20u;
@@ -265,22 +293,61 @@ VOID linkState(VOID *context, QcomGlinkChannel *channel, UINT8 up)
     LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP, "glink channel '%s' %s\n", channel->name, up ? "up" : "down");
 }
 
-/* Every complete APR message the ADSP sends lands here. Only the probe reply is interesting:
- * it is matched by token, decoded, and published for the waiting caller. */
+/* Every complete APR message the ADSP sends lands here. Three kinds matter:
+ *   - the probe reply, matched by its own token and decoded for the caller (Phase B);
+ *   - the reply to the one generic transaction in flight, matched by gSyncToken;
+ *   - everything else (ASM DATA_EVENT_WRITE_DONE_V2 and friends), which carries no client
+ *     token: the write-done counter goes up and the packet is snapshotted for the handler.
+ * The FIFO buffer is only valid for the duration of this call, so nothing here keeps a pointer. */
 VOID linkReceive(VOID *context, QcomGlinkChannel *channel, const UINT8 *data, UINT32 length)
 {
     (VOID)context;
     if (!channel || !data || length < DAGU_APR_HDR_BYTES) return;
     DaguAprMsg message = {};
     if (dagu_apr_parse(data, length, &message) != 0) return;
+
+    if (message.opcode == DAGU_ASM_DATA_EVENT_WRITE_DONE_V2) {
+        __atomic_add_fetch(&gWriteDone, 1u, __ATOMIC_RELAXED);
+    }
+
+    const UINT32 syncToken = __atomic_load_n(&gSyncToken, __ATOMIC_ACQUIRE);
+    if (syncToken != 0u && message.token == syncToken) {
+        UINT32 bytes = message.payload_size;
+        if (bytes > (UINT32)sizeof(gSyncPayload)) bytes = (UINT32)sizeof(gSyncPayload);
+        for (UINT32 i = 0; i < bytes; ++i) gSyncPayload[i] = message.payload[i];
+        gSyncBytes = bytes;
+        gSyncOpcode = message.opcode;
+        gSyncStatus = 0u;
+        /* APR_BASIC_RSP_RESULT is { u32 command_opcode, u32 status }, so the status is the
+         * second word (apr.h: struct apr_basic_rsp_result); the command opcode stays in the
+         * payload for a caller that wants to check which command it refers to. */
+        if (message.opcode == DAGU_APR_BASIC_RSP_RESULT && message.payload_size >= 8u) {
+            gSyncStatus = (UINT32)message.payload[4] | ((UINT32)message.payload[5] << 8) |
+                          ((UINT32)message.payload[6] << 16) | ((UINT32)message.payload[7] << 24);
+        }
+        __atomic_store_n(&gSyncDone, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+
     const UINT32 token = __atomic_load_n(&gPingToken, __ATOMIC_ACQUIRE);
-    if (message.token != token) return;
-    DaguAprProbeRsp response = {};
-    if (dagu_apr_decode_probe_rsp(&message, &response) != 0) return;
-    __atomic_store_n(&gPingAlive, (UINT32)response.alive, __ATOMIC_RELAXED);
-    __atomic_store_n(&gPingOpcode, response.opcode, __ATOMIC_RELAXED);
-    __atomic_store_n(&gPingStatus, response.status, __ATOMIC_RELAXED);
-    __atomic_store_n(&gPingDone, 1u, __ATOMIC_RELEASE);
+    if (token != 0u && message.token == token) {
+        DaguAprProbeRsp response = {};
+        if (dagu_apr_decode_probe_rsp(&message, &response) != 0) return;
+        __atomic_store_n(&gPingAlive, (UINT32)response.alive, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPingOpcode, response.opcode, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPingStatus, response.status, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPingDone, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+
+    /* Unsolicited: keep the last one for the deferred handler. serviceLink() delivers it
+     * outside the link lock, so a handler is allowed to send the next command. */
+    UINT32 bytes = message.payload_size;
+    if (bytes > (UINT32)sizeof(gEventPayload)) bytes = (UINT32)sizeof(gEventPayload);
+    for (UINT32 i = 0; i < bytes; ++i) gEventPayload[i] = message.payload[i];
+    gEventOpcode = message.opcode;
+    gEventBytes = bytes;
+    __atomic_store_n(&gEventPending, 1u, __ATOMIC_RELEASE);
 }
 
 /* Binds the ADSP's RX FIFO (item 480) the first time it exists, then runs one poll round and
@@ -306,6 +373,9 @@ INT32 serviceLinkLocked(VOID)
     gPhaseB.aprRemoteOpen = stats.remote_open != 0u;
     gPhaseB.txPackets = stats.tx_packets;
     gPhaseB.rxPackets = stats.rx_packets;
+    /* The remote intent count is what "the ADSP is ready for our first packet" means: the
+     * channel can be open on both sides while the intent grant is still in flight. */
+    gPhaseB.remoteIntents = stats.remote_intents;
     gPhaseB.linkRc = rc;
     return rc;
 }
@@ -315,6 +385,15 @@ INT32 serviceLink(VOID)
     lockLink();
     const INT32 rc = serviceLinkLocked();
     unlockLink();
+
+    /* Deferred event delivery: the handler runs without gLinkLock, so it may send. One packet
+     * per round is enough for the periodic writer (the snapshot is overwritten otherwise). */
+    if (__atomic_load_n(&gEventPending, __ATOMIC_ACQUIRE) != 0u && gEventFn) {
+        const UINT32 opcode = gEventOpcode;
+        const UINT32 bytes = gEventBytes;
+        __atomic_store_n(&gEventPending, 0u, __ATOMIC_RELEASE);
+        gEventFn(gEventCtx, opcode, gEventPayload, bytes);
+    }
     return rc;
 }
 
@@ -368,7 +447,10 @@ INT32 sendProbe(UINT32 token)
         rc = qcom_glink_send(&gLink, gAprChannel, packet, bytes);
         unlockLink();
         if (rc != QcomGlinkAgain) break;
-        if (__atomic_load_n(&gPollerRunning, __ATOMIC_ACQUIRE) == 0u) (VOID)serviceLink();
+        /* QcomGlinkAgain here means "no remote intent yet" (or no FIFO room): keep the link
+         * turning on this thread as well, so the probe does not depend on the 5 ms poll thread
+         * having been scheduled. serviceLink() takes the same lock, so this is safe next to it. */
+        (VOID)serviceLink();
         IOSleep(DAGU_AUDIO_LINK_POLL_MS);
     }
     if (rc != QcomGlinkOk) return rc == QcomGlinkAgain ? DaguAudioLinkTimeout : rc;
@@ -392,6 +474,18 @@ BOOL waitReply(UINT32 start, UINT32 *milliseconds)
 INT32 pingLocked(DaguAudioPhaseBState *state)
 {
     if (!gAprChannel || !gPhaseB.aprRemoteOpen) return DaguAudioLinkNotOpen;
+
+    /* A probe sent before the ADSP granted its first RX intent cannot be queued at all
+     * (QcomGlinkAgain from qcom_glink_send). Wait for the grant here too, so `audio.ping` right
+     * after `audio.boot` is not the one call that has to race the grant. */
+    if (gPhaseB.remoteIntents == 0u) {
+        const UINT32 intentStart = nowMs();
+        while (gPhaseB.remoteIntents == 0u &&
+               (UINT32)(nowMs() - intentStart) < DAGU_AUDIO_INTENT_WAIT_MS) {
+            (VOID)serviceLink();
+            if (gPhaseB.remoteIntents == 0u) IOSleep(DAGU_AUDIO_LINK_POLL_MS);
+        }
+    }
 
     const UINT32 token = ++gPhaseB.pingCount;
     __atomic_store_n(&gPingDone, 0u, __ATOMIC_RELEASE);
@@ -608,6 +702,22 @@ INT32 bootAndPingLocked(DaguAudioPhaseBState *state)
              (unsigned)state->openMs, (unsigned)state->txPackets, (unsigned)state->rxPackets,
              (unsigned)state->txFifoSize, (unsigned)state->rxFifoSize);
 
+    /* ---- 3b. the first remote RX intent ----
+     *
+     * Phase B live run: OPEN completed after 6 ms and the probe that went out immediately got
+     * QcomGlinkAgain (-2) because the ADSP grants the channel's RX intents a few ms later; the
+     * next probe 6 ms after that succeeded. boot_and_ping() therefore waits for the grant before
+     * it returns, so the first packet of a caller (audio.boot, the Phase C tone) goes straight
+     * out. A link that never grants one still returns: the probe below then reports the truth. */
+    const UINT32 intentStart = nowMs();
+    while (state->remoteIntents == 0u &&
+           (UINT32)(nowMs() - intentStart) < DAGU_AUDIO_INTENT_WAIT_MS) {
+        (VOID)serviceLink();
+        if (state->remoteIntents == 0u) IOSleep(DAGU_AUDIO_LINK_POLL_MS);
+    }
+    LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP, "phase B: remote intents=%u after %u ms\n",
+              (unsigned)state->remoteIntents, (unsigned)(nowMs() - intentStart));
+
     /* From here on the background poll thread owns the periodic work. */
     (VOID)startPoller();
 
@@ -703,6 +813,7 @@ VOID dagu_audio_phaseb_refresh(DaguAudioPhaseBState *out)
         out->aprRemoteOpen = stats.remote_open != 0u;
         out->txPackets = stats.tx_packets;
         out->rxPackets = stats.rx_packets;
+        out->remoteIntents = stats.remote_intents;
     }
     out->rxFifoSize = gPhaseB.rxFifoSize;
 }
@@ -715,6 +826,122 @@ BOOL dagu_audio_link_open(VOID)
     qcom_glink_stats(&gLink, gAprChannel, &stats);
     unlockLink();
     return stats.local_open != 0u && stats.remote_open != 0u;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Generic APR traffic (DaguAudioTone.cpp's command channel)
+ * ------------------------------------------------------------------------------------------- */
+
+/* Queues one packet, retrying while GLINK says "not now". Returns QcomGlinkOk or a
+ * QcomGlink* error; the caller maps it to a DaguAudioLink* code so the two enums never mix. */
+static INT32 sendWithRetry(const UINT8 *packet, UINT32 length, UINT32 timeout_ms)
+{
+    const UINT32 start = nowMs();
+    INT32 rc = QcomGlinkAgain;
+    while ((UINT32)(nowMs() - start) < timeout_ms) {
+        lockLink();
+        rc = qcom_glink_send(&gLink, gAprChannel, packet, length);
+        unlockLink();
+        if (rc != QcomGlinkAgain) break;
+        (VOID)serviceLink();
+        IOSleep(DAGU_AUDIO_LINK_POLL_MS);
+    }
+    return rc;
+}
+
+VOID dagu_audio_link_set_event_handler(DaguAudioLinkEventFn handler, VOID *context)
+{
+    gEventFn = handler;
+    gEventCtx = context;
+}
+
+UINT32 dagu_audio_link_write_done_count(VOID)
+{
+    return __atomic_load_n(&gWriteDone, __ATOMIC_ACQUIRE);
+}
+
+INT32 dagu_audio_link_pump(VOID)
+{
+    if (!gAprChannel) return DaguAudioLinkNotOpen;
+    (VOID)drainIpcc();
+    const INT32 rc = serviceLink();
+    return rc == QcomGlinkOk ? DaguAudioLinkOk : DaguAudioLinkSendFailed;
+}
+
+INT32 dagu_audio_link_send_raw(const UINT8 *packet, UINTN length, UINT32 timeout_ms)
+{
+    if (!packet || length < DAGU_APR_HDR_BYTES || length > 0xFFFFu) return DaguAudioLinkArgument;
+    if (!gAprChannel || !dagu_audio_link_open()) return DaguAudioLinkNotOpen;
+
+    const UINT32 budget = timeout_ms ? timeout_ms : kSendRetryMs;
+    const INT32 rc = sendWithRetry(packet, (UINT32)length, budget);
+    if (rc == QcomGlinkOk) return DaguAudioLinkOk;
+    return rc == QcomGlinkAgain ? DaguAudioLinkTimeout : DaguAudioLinkSendFailed;
+}
+
+INT32 dagu_audio_link_send_apr(const UINT8 *packet, UINTN length, UINT32 token,
+                               UINT32 timeout_ms, UINT32 *rsp_opcode, UINT32 *rsp_status,
+                               UINT8 *rsp_buf, UINTN rsp_cap, UINTN *rsp_len)
+{
+    if (rsp_opcode) *rsp_opcode = 0u;
+    if (rsp_status) *rsp_status = 0u;
+    if (rsp_len) *rsp_len = 0u;
+    if (!packet || length < DAGU_APR_HDR_BYTES || length > 0xFFFFu) return DaguAudioLinkArgument;
+    if (!gAprChannel || !dagu_audio_link_open()) return DaguAudioLinkNotOpen;
+    if (__atomic_exchange_n(&gSyncBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return DaguAudioLinkBusy;
+
+    /* The token to match: the caller's, else the one already in the APR header, else one of
+     * ours from the high range so it can never collide with the probe's pingCount sequence. */
+    UINT32 want = token;
+    if (want == 0u) {
+        want = (UINT32)packet[12] | ((UINT32)packet[13] << 8) | ((UINT32)packet[14] << 16) |
+               ((UINT32)packet[15] << 24);
+    }
+    if (want == 0u) {
+        /* Plain read + write: C++20 deprecates ++/+= on a volatile-qualified object, and the
+         * increment is already serialised by gSyncBusy, so nothing is lost here. */
+        gSyncSeq = gSyncSeq + 1u;
+        want = kSyncTokenBase + gSyncSeq;
+    }
+
+    gSyncOpcode = 0u;
+    gSyncStatus = 0u;
+    gSyncBytes = 0u;
+    __atomic_store_n(&gSyncDone, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSyncToken, want, __ATOMIC_RELEASE);
+
+    const UINT32 budget = timeout_ms ? timeout_ms : 1000u;
+    const UINT32 sendBudget = (budget < kSendRetryMs) ? budget : kSendRetryMs;
+    INT32 result = DaguAudioLinkOk;
+    const INT32 sent = sendWithRetry(packet, (UINT32)length, sendBudget);
+    if (sent != QcomGlinkOk) {
+        result = sent == QcomGlinkAgain ? DaguAudioLinkTimeout : DaguAudioLinkSendFailed;
+    } else {
+        const UINT32 start = nowMs();
+        while (__atomic_load_n(&gSyncDone, __ATOMIC_ACQUIRE) == 0u &&
+               (UINT32)(nowMs() - start) < budget) {
+            (VOID)drainIpcc();
+            (VOID)serviceLink();
+            if (__atomic_load_n(&gSyncDone, __ATOMIC_ACQUIRE) != 0u) break;
+            IOSleep(DAGU_AUDIO_LINK_POLL_MS);
+        }
+        if (__atomic_load_n(&gSyncDone, __ATOMIC_ACQUIRE) == 0u) {
+            result = DaguAudioLinkTimeout;
+        } else {
+            if (rsp_opcode) *rsp_opcode = gSyncOpcode;
+            if (rsp_status) *rsp_status = gSyncStatus;
+            UINTN copied = gSyncBytes;
+            if (copied > rsp_cap) copied = rsp_cap;
+            if (rsp_buf && copied != 0u) {
+                for (UINTN i = 0; i < copied; ++i) rsp_buf[i] = gSyncPayload[i];
+            }
+            if (rsp_len) *rsp_len = copied;
+        }
+    }
+
+    __atomic_store_n(&gSyncToken, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSyncBusy, 0u, __ATOMIC_RELEASE);
+    return result;
 }
 
 #endif /* DAGU_AUDIO_KERNEL */

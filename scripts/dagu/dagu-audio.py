@@ -15,7 +15,12 @@ The archive holds both:
                                      carveout load, AUTH_AND_RESET, SMP2P READY/HANDOVER;
               DaguAudioLink.cpp       Phase B transport: items 478/479, GLINK VERSION/OPEN on
                                      "apr_audio_svc", 8x512 B intents, the AFE probe and the
-                                     5 ms poll thread; apps-SMMU bypass for SID 0x1801;
+                                     5 ms poll thread; apps-SMMU bypass for SID 0x1801; the
+                                     generic send_apr/send_raw/pump API Phase C rides on;
+              DaguAudioTone.cpp       Phase C: TLMM WEST 133/134/135/137, LPASS TDM clock 0x204
+                                     at 6.144 MHz, the 4x32-bit TDM frame, ADM/ASM and the
+                                     64 KiB DMA sine loop, with the "BCLK first, then the
+                                     amplifier" callbacks;
               DaguRpmhVote.cpp        the SM8250 command-db parser and the TCS 1 vote;
     ipc/      QcomGlink.c DaguQ6Apr.c the GLINK state machine and the APR v2 / Q6AFE-Q6ADM-Q6ASM
                                      wire format (Phase B's probe packet lives here);
@@ -78,6 +83,7 @@ SOURCES = [
     ("amp", "DaguCs35l41Core.c"),
     ("dsp", "DaguAdspLoad.cpp"),
     ("dsp", "DaguAudioLink.cpp"),
+    ("dsp", "DaguAudioTone.cpp"),
     ("dsp", "DaguRpmhVote.cpp"),
     ("ipc", "QcomGlink.c"),
     ("ipc", "DaguQ6Apr.c"),
@@ -109,7 +115,20 @@ REQUIRED = ["_dagu_audio_probe", "_dagu_audio_run_survey", "_dagu_audio_last_sur
             "_qcom_glink_init", "_qcom_glink_set_rx", "_qcom_glink_open_apr",
             "_qcom_glink_poll", "_qcom_glink_send", "_qcom_glink_stats",
             "_dagu_apr_parse", "_dagu_apr_decode_probe_rsp",
-            "_dagu_q6afe_build_probe_get_param_v2"]
+            "_dagu_q6afe_build_probe_get_param_v2",
+            # Phase C: the TDM tone engine, the generic APR transport it rides on, and the two
+            # pure builders its packets come from.
+            "_dagu_audio_tone_play", "_dagu_audio_tone_play_with_amp",
+            "_dagu_audio_tone_last_result", "_dagu_audio_tone_default_params",
+            "_dagu_q6afe_build_clock_set", "_dagu_audio_gen_tone_tdm_s16le",
+    # Phase C amplifier side: the console's `audio.tone` powers the four CS35L41 up through
+    # the BCLK-ready callback and down through the before-stop one, and `audio.amp regs/off`
+    # uses the dump and the forced power-down.
+    "_dagu_audio_amp_power_up", "_dagu_audio_amp_power_down",
+    "_dagu_audio_amp_dump_regs",
+            "_dagu_audio_link_send_apr", "_dagu_audio_link_send_raw",
+            "_dagu_audio_link_pump", "_dagu_audio_link_write_done_count",
+            "_dagu_audio_link_set_event_handler"]
 
 MOD_INIT_SECTION = "__mod_init_func"
 

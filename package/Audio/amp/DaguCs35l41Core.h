@@ -38,6 +38,7 @@ extern "C" {
 #define DAGU_CS35L41_REG_BSTCVRT_COEFF 0x00003810u
 #define DAGU_CS35L41_REG_BSTCVRT_SLOPE_LBST 0x00003814u
 #define DAGU_CS35L41_REG_SP_ENABLES 0x00004800u
+#define DAGU_CS35L41_REG_SP_RATE_CTRL 0x00004804u
 #define DAGU_CS35L41_REG_SP_FORMAT 0x00004808u
 #define DAGU_CS35L41_REG_SP_HIZ_CTRL 0x0000480Cu
 #define DAGU_CS35L41_REG_SP_FRAME_RX_SLOT 0x00004820u
@@ -45,6 +46,7 @@ extern "C" {
 #define DAGU_CS35L41_REG_DAC_PCM1_SRC 0x00004C00u
 #define DAGU_CS35L41_REG_AMP_DIG_VOL_CTRL 0x00006000u
 #define DAGU_CS35L41_REG_AMP_GAIN_CTRL 0x00006C04u
+#define DAGU_CS35L41_REG_AMP_OUT_MUTE 0x00002024u
 #define DAGU_CS35L41_REG_IRQ1_STATUS1 0x00010010u
 #define DAGU_CS35L41_REG_IRQ1_MASK1 0x00010020u
 #define DAGU_CS35L41_REG_IRQ1_MASK2 0x00010024u
@@ -94,8 +96,8 @@ extern "C" {
 #define DAGU_CS35L41_PUP_PATCH_STEPS 5u
 #define DAGU_CS35L41_PDN_PATCH_STEPS 5u
 
-/* A register program is short by construction; init is the longest at 25 steps. */
-#define DAGU_CS35L41_MAX_STEPS 32u
+/* A register program is short by construction; the TDM init is the longest at 27 steps. */
+#define DAGU_CS35L41_MAX_STEPS 48u
 
 /* One program step. UPDATE is read-modify-write of (value & mask); WRITE ignores mask;
  * READ stores the register (no value); DELAY_MS sleeps value milliseconds. */
@@ -130,6 +132,123 @@ UINT32 dagu_cs35l41_pdn_patch_program(DaguCs35l41Step *out, UINT32 capacity);
 UINT32 dagu_cs35l41_pup_program(DaguCs35l41Step *out, UINT32 capacity);
 UINT32 dagu_cs35l41_pdn_program(DaguCs35l41Step *out, UINT32 capacity);
 UINT32 dagu_cs35l41_status_program(DaguCs35l41Step *out, UINT32 capacity);
+
+/* ---- Tertiary TDM: 48 kHz, 4 slots x 32-bit slots = 6.144 MHz BCLK, DSP_A, 16-bit words.
+ *
+ * Every constant below was read out of the dagu stock vendor driver
+ * (asoc/codecs/cs35l41/cs35l41.c + cs35l41.h) and its tables, not guessed:
+ *   PLL refclk table      6144000 -> 0x28, 3072000 -> 0x21, 1536000 -> 0x1B
+ *   PLL_CLK_CTRL (0x2C04) REFCLK_FREQ = code << 5, CLK_SEL = 0 (SCLK/BCLK), CLK_EN = bit 4,
+ *                         OPENLOOP = bit 11 (pulse 1 then 0), FORCE_EN = bit 16
+ *   SP_RATE_CTRL (0x4804) bits 5:0 carry the same refclk code (the k81 driver restores
+ *                         exactly `update_bits(SP_RATE_CTRL, 0x3F, extclk_cfg)`)
+ *   SP_FORMAT (0x4808)    RX/TX slot width 0x20 (32 bit) << 24 / << 16, ASP_FMT 0 = DSP_A
+ *                         (its 1-bit data delay is what the DTB's `data-delay = <1>` asks for),
+ *                         LRCLK_INV bit 2 (`invert-sync = <1>`), SCLK/LRCLK master = 0 (slave)
+ *   AMP_DIG_VOL (0x6000)  11-bit two's complement at bits 13:3, 0.125 dB/LSB, 0 dB = 0x000;
+ *                         bits 2:0 are the soft-ramp enum (4 = 4 ms, 7 = 30 ms).
+ *                         ALSA confirms it: SOC_SINGLE_SX_TLV(reg, shift 3, min 0x4CF, max 0x391)
+ *                         writes (value + 0x4CF) & 0x7FF, so -18 dB becomes field 0x770. */
+
+#define DAGU_CS35L41_TDM_RATE_HZ 48000u
+#define DAGU_CS35L41_TDM_SLOTS 4u
+#define DAGU_CS35L41_TDM_SLOT_BITS 32u
+#define DAGU_CS35L41_TDM_WORD_BITS 16u
+
+#define DAGU_CS35L41_BCLK_6144K 6144000u
+#define DAGU_CS35L41_BCLK_3072K 3072000u
+#define DAGU_CS35L41_BCLK_1536K 1536000u
+
+#define DAGU_CS35L41_REFCLK_6144K 0x28u
+#define DAGU_CS35L41_REFCLK_3072K 0x21u
+#define DAGU_CS35L41_REFCLK_1536K 0x1Bu
+
+#define DAGU_CS35L41_PLL_REFCLK_FREQ_MASK 0x000007E0u
+#define DAGU_CS35L41_PLL_REFCLK_FREQ_SHIFT 5u
+#define DAGU_CS35L41_PLL_CLK_SEL_MASK 0x00000007u
+#define DAGU_CS35L41_PLL_CLK_SEL_SCLK 0u
+#define DAGU_CS35L41_PLL_CLK_EN 0x00000010u
+#define DAGU_CS35L41_PLL_OPENLOOP 0x00000800u
+#define DAGU_CS35L41_PLL_FORCE_EN 0x00010000u
+#define DAGU_CS35L41_PLL_CLK_CTRL_MASK 0x000107F7u
+
+#define DAGU_CS35L41_SP_FORMAT_RX_WIDTH_SHIFT 24u
+#define DAGU_CS35L41_SP_FORMAT_TX_WIDTH_SHIFT 16u
+#define DAGU_CS35L41_SP_FORMAT_ASP_FMT_SHIFT 8u
+#define DAGU_CS35L41_SP_FORMAT_ASP_FMT_MASK 0x00000700u
+#define DAGU_CS35L41_ASP_WIDTH_32 0x20u
+#define DAGU_CS35L41_ASP_FMT_DSP_A 0x0u
+#define DAGU_CS35L41_SP_FORMAT_SCLK_INV 0x00000040u
+#define DAGU_CS35L41_SP_FORMAT_SCLK_FRC 0x00000020u
+#define DAGU_CS35L41_SP_FORMAT_SCLK_MSTR 0x00000010u
+#define DAGU_CS35L41_SP_FORMAT_LRCLK_INV 0x00000004u
+#define DAGU_CS35L41_SP_FORMAT_LRCLK_FRC 0x00000002u
+#define DAGU_CS35L41_SP_FORMAT_LRCLK_MSTR 0x00000001u
+#define DAGU_CS35L41_SP_FORMAT_TDM_MASK 0xFFFF0777u
+/* DSP_A, 32-bit slot width in both directions; only the FSYNC polarity is board-specific. */
+#define DAGU_CS35L41_SP_FORMAT_TDM \
+    (((UINT32)DAGU_CS35L41_ASP_WIDTH_32 << DAGU_CS35L41_SP_FORMAT_RX_WIDTH_SHIFT) | \
+     ((UINT32)DAGU_CS35L41_ASP_WIDTH_32 << DAGU_CS35L41_SP_FORMAT_TX_WIDTH_SHIFT) | \
+     ((UINT32)DAGU_CS35L41_ASP_FMT_DSP_A << DAGU_CS35L41_SP_FORMAT_ASP_FMT_SHIFT))
+#define DAGU_CS35L41_SP_FRAME_RX_SLOT_MASK 0x0000003Fu
+
+#define DAGU_CS35L41_AMP_OUT_MUTE_EN BIT(0)
+
+#define DAGU_CS35L41_AMP_DIG_VOL_MASK 0x00003FFFu
+#define DAGU_CS35L41_AMP_DIG_VOL_SHIFT 3u
+#define DAGU_CS35L41_AMP_DIG_VOL_FIELD_MASK 0x000007FFu
+#define DAGU_CS35L41_AMP_DIG_VOL_FIELD_WRAP 2048u /* 11-bit two's complement */
+#define DAGU_CS35L41_AMP_DIG_VOL_STEPS_PER_DB 8u  /* 0.125 dB per LSB */
+#define DAGU_CS35L41_AMP_DIG_VOL_MUTE_FIELD 0x4CFu /* one step below -102 dB */
+#define DAGU_CS35L41_AMP_DIG_VOL_RAMP_4MS 0x4u
+#define DAGU_CS35L41_AMP_DIG_VOL_RAMP_30MS 0x7u
+#define DAGU_CS35L41_GAIN_MIN_DB (-60)
+#define DAGU_CS35L41_GAIN_MAX_DB 0
+#define DAGU_CS35L41_SAFE_GAIN_DB (-18)
+
+/* IRQ1_STATUS1 (0x10010) protection flags: an amp that raises one of these was never made
+ * audible on this board before, so the caller reports them instead of retrying blindly. */
+#define DAGU_CS35L41_IRQ1_BST_SHORT_ERR 0x00000100u
+#define DAGU_CS35L41_IRQ1_BST_OVP_ERR 0x00000040u
+#define DAGU_CS35L41_IRQ1_BST_DCM_UVP_ERR 0x00000080u
+#define DAGU_CS35L41_IRQ1_TEMP_WARN 0x00008000u
+#define DAGU_CS35L41_IRQ1_TEMP_ERR 0x00020000u
+#define DAGU_CS35L41_IRQ1_AMP_SHORT_ERR 0x80000000u
+#define DAGU_CS35L41_IRQ1_ERR_MASK                                        \
+    (DAGU_CS35L41_IRQ1_BST_SHORT_ERR | DAGU_CS35L41_IRQ1_BST_OVP_ERR |    \
+     DAGU_CS35L41_IRQ1_BST_DCM_UVP_ERR | DAGU_CS35L41_IRQ1_TEMP_WARN |    \
+     DAGU_CS35L41_IRQ1_TEMP_ERR | DAGU_CS35L41_IRQ1_AMP_SHORT_ERR)
+
+/* One amplifier's TDM position. gain_db is clamped to -60..0 dB, never boosted: a positive
+ * value would add gain to an already hot speaker path. */
+typedef struct {
+    UINT8 rx_slot;      /* 0..3 (Tertiary TDM slot); values above 3 clamp to 3 */
+    INT32 gain_db;      /* digital PCM volume, DAGU_CS35L41_GAIN_MIN_DB..MAX, default -18 */
+    BOOL invert_fsync;  /* TRUE for `qcom,msm-cpudai-tdm-invert-sync = <1>` (board default) */
+    UINT32 bclk_hz;     /* 6144000 (board), 3072000 and 1536000 also accepted */
+} DaguCs35l41TdmConfig;
+
+/* PLL_CLK_CTRL / SP_RATE_CTRL encodings for one BCLK rate; an unknown rate falls back to the
+ * board's 6.144 MHz so a typo cannot leave the PLL tuned to nothing. */
+UINT32 dagu_cs35l41_pll_clk_ctrl(UINT32 bclk_hz);
+UINT32 dagu_cs35l41_sp_rate_code(UINT32 bclk_hz);
+/* SP_FORMAT for DSP_A / 32-bit slots / slave, with the FSYNC polarity applied. */
+UINT32 dagu_cs35l41_sp_format(BOOL invert_fsync);
+/* AMP_DIG_VOL_CTRL for gain_db, clamped to -60..0 dB; 0.125 dB/LSB, 4 ms soft ramp. */
+UINT32 dagu_cs35l41_vol_reg_from_db(INT32 gain_db);
+/* AMP_DIG_VOL_CTRL's mute code (fade, 30 ms ramp). */
+UINT32 dagu_cs35l41_vol_reg_mute(VOID);
+
+/* Tertiary TDM programs, same "capacity is a hard bound" contract as the Phase A builders.
+ * init  : identity, mute, boost, ASP format/rate/slot, PLL, DAC source, volume, unmute.
+ * power_up  : ASP RX1 enable, pup patch, AMP_EN, GLOBAL_EN (the caller polls PUP_DONE).
+ * power_down: mute, fade, GLOBAL_EN off, AMP_EN off, pdn patch, ASP RX1 off (then PDN_DONE). */
+UINT32 dagu_cs35l41_build_tdm_init(const DaguCs35l41TdmConfig *cfg, DaguCs35l41Step *steps,
+                                   UINTN cap);
+UINT32 dagu_cs35l41_build_power_up(const DaguCs35l41TdmConfig *cfg, DaguCs35l41Step *steps,
+                                   UINTN cap);
+UINT32 dagu_cs35l41_build_power_down(const DaguCs35l41TdmConfig *cfg, DaguCs35l41Step *steps,
+                                     UINTN cap);
 
 #ifdef __cplusplus
 }

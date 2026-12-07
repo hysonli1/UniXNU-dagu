@@ -100,6 +100,42 @@ extern "C" {
 #define DAGU_AFE_PORT_TERT_TDM_RX1  0x9022u
 #define DAGU_AFE_PORT_SAMPLE_RATE_48K 48000u
 
+/* ---- Q6AFE clock set (AFE_SVC_CMD_SET_PARAM): the bit clock behind DEVICE_START ----
+ *
+ * A TDM port does not clock itself: DEVICE_START only routes data once the LPASS clock for the
+ * block is enabled, so Phase C sends AFE_MODULE_CLOCK_SET / AFE_PARAM_ID_CLOCK_SET with
+ * struct afe_clk_set first. Sources:
+ *   apr_audio-v2.h:12078  Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT = 0x204
+ *   apr_audio-v2.h:12149  struct afe_clk_set: u32 minor, u32 clk_id, u32 clk_freq_in_hz,
+ *                         u16 clk_attri, u16 clk_root, u32 enable (20 packed bytes)
+ *   apr_audio-v2.h:12239  AFE_PARAM_ID_CLOCK_SET = 0x00010290, module 0x0001028F (:12238)
+ *   apr_audio-v2.h:12139  Q6AFE_LPASS_CLK_ATTRIBUTE_COUPLE_NO = 0x1 (NOT 0x5: 0x4 is
+ *                         INVERT_COUPLE_NO, there is no 0x5 for this field)
+ *   q6afe.c:8957 afe_set_lpass_clk_cfg() -> q6afe_svc_pack_and_set_param_in_band(), i.e. the
+ *                         *service* SET_PARAM (0x000100F3), not AFE_PORT_CMD_SET_PARAM_V2.
+ *
+ * The 6.144 MHz is the TDM frame's own bit clock: 48 kHz x 4 slots x 32-bit slots. It is not
+ * 48 kHz x 4 x 16: the slot width, not the sample width, sets the BCLK the amplifiers lock to. */
+#define DAGU_AFE_CMD_SVC_SET_PARAM   0x000100F3u /* :11808 */
+#define DAGU_AFE_MODULE_CLOCK_SET    0x0001028Fu /* :12238 */
+#define DAGU_AFE_PARAM_ID_CLOCK_SET  0x00010290u /* :12239 */
+#define DAGU_AFE_API_VERSION_CLOCK_SET 1u         /* Q6AFE_LPASS_CLK_CONFIG_API_VERSION */
+#define DAGU_AFE_CLK_ATTRI_COUPLE_NO 1u
+#define DAGU_AFE_CLK_ROOT_DEFAULT    0u
+#define DAGU_AFE_LPASS_CLK_ID_TER_TDM_IBIT 0x204u
+#define DAGU_AFE_LPASS_CLK_ID_TER_TDM_EBIT 0x205u
+
+/* The tertiary TDM frame this board runs: four 32-bit slots at 48 kHz, 16-bit samples inside
+ * them (so slot_width / bit_width are the two different numbers that matter). */
+#define DAGU_AFE_TDM_SLOTS          4u
+#define DAGU_AFE_TDM_SLOT_WIDTH     32u
+#define DAGU_AFE_TDM_MAX_CHANNELS   4u
+#define DAGU_AFE_TDM_BCLK_HZ        (DAGU_AFE_PORT_SAMPLE_RATE_48K * DAGU_AFE_TDM_SLOTS * \
+                                     DAGU_AFE_TDM_SLOT_WIDTH) /* 6,144,000 Hz */
+#define DAGU_AFE_TDM_SLOT_MASK_ALL  0xFu
+/* Byte offset of each slot inside one frame, and the SLOT_MAPPING_CONFIG offsets built from
+ * them (msm-dai-q6-v2.c:9552 tdm_param_set_slot_mask: slot = offset / (slot_width / 8)). */
+#define DAGU_AFE_TDM_SLOT_BYTES     (DAGU_AFE_TDM_SLOT_WIDTH / 8u)
 /* struct afe_param_id_tdm_cfg enums (apr_audio-v2.h:3623-3640, 2553). */
 #define DAGU_AFE_LINEAR_PCM_DATA          0u
 #define DAGU_AFE_TDM_SHORT_SYNC_BIT_MODE  0u
@@ -144,11 +180,15 @@ extern "C" {
 #define DAGU_ASM_SHMEM8_4K_POOL         3u
 #define DAGU_ASM_END_POINT_DEVICE_MATRIX 0u
 
-/* PCM channel mapping ids (apr_audio-v2.h:5793-5799). */
+/* PCM channel mapping ids (apr_audio-v2.h:5793-5817). */
 #define DAGU_PCM_CHANNEL_FL 1u
 #define DAGU_PCM_CHANNEL_FR 2u
 #define DAGU_PCM_CHANNEL_FC 3u
-
+#define DAGU_PCM_CHANNEL_LS 4u
+#define DAGU_PCM_CHANNEL_RS 5u
+#define DAGU_PCM_CHANNEL_LFE 6u
+#define DAGU_PCM_CHANNEL_LB 8u
+#define DAGU_PCM_CHANNEL_RB 9u
 /* ---------------- parsed incoming packet ---------------- */
 typedef struct {
     UINT16 hdr_field;
@@ -284,6 +324,21 @@ UINT32 dagu_q6asm_build_write_v2(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 ses
                                  UINT32 bytes, UINT32 seq_id);
 UINT32 dagu_q6asm_build_close(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
                               UINT8 stream_id);
+/* AFE_SVC_CMD_SET_PARAM carrying struct afe_clk_set: the TDM bit clock, enable = 1 before
+ * DEVICE_START and enable = 0 after DEVICE_STOP (clk_freq_in_hz / clk_attri / clk_root are
+ * ignored by the ADSP when enable = 0, but the builder writes what the caller passed so the
+ * teardown packet is byte-identical to the reference board's). 68 bytes total. */
+UINT32 dagu_q6afe_build_clock_set(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 clk_id,
+                                  UINT32 freq_hz, UINT32 enable);
+
+/* Phase C 4-channel TDM filler: DAGU_AFE_TDM_MAX_CHANNELS interleaved 16-bit channels per
+ * frame, one sine of freq_hz on every channel whose bit is set in channel_mask (bit 0 = slot 0
+ * = the first TDM slot) and digital silence on the others, so a single speaker can be tested by
+ * masking the rest. peak_amp is clamped to [0, 16384] (-6 dBFS). `phase` is the 32-bit
+ * accumulator carried across buffers (one per frame, so switching channel_mask mid-stream
+ * never causes a phase jump). */
+VOID dagu_audio_gen_tone_tdm_s16le(INT16 *dst, UINT32 frames, UINT32 sample_rate, UINT32 freq_hz,
+                                   UINT32 channel_mask, INT16 peak_amp, UINT32 *phase);
 
 /* Phase C test tone: 16-bit LE interleaved stereo (L then R), fixed-point quarter-wave
  * table. peak_amp is clamped to [0, 16384] (-6 dBFS) so an accidental full scale cannot
@@ -292,7 +347,6 @@ UINT32 dagu_q6asm_build_close(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 sessio
 VOID dagu_audio_gen_tone_s16le(INT16 *dst_stereo, UINT32 frames, UINT32 sample_rate,
                                UINT32 freq_l_hz, UINT32 freq_r_hz, INT16 peak_amp,
                                UINT32 *phase_l, UINT32 *phase_r);
-
 #ifdef __cplusplus
 }
 #endif

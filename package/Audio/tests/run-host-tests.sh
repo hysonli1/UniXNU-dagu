@@ -1,7 +1,7 @@
 #!/bin/sh
 # Host unit tests for package/Audio (no IOKit, no device).
 #
-# Four device-free suites, 757 checks in total:
+# Five device-free suites, 1252 checks in total:
 #   1. audio_ipc_fat_test.cpp    the Phase A/A2 protocol and storage cores: SMEM TOC and the
 #                                APPS<->ADSP partition, SMP2P layout, the AOSS QMP read-only
 #                                descriptor and state machine, the ELF32 MDT relocation math
@@ -9,7 +9,9 @@
 #                                the retail NON-HLOS image when it is present).  339 checks.
 #   2. audio_amp_test.cpp        the CS35L41 register core and the real package/Backlight/
 #                                GeniI2c.c against a fake serial engine: this pins the exact
-#                                frame the amplifier probe issues.  93 checks.
+#                                frame the amplifier probe issues, plus the Tertiary TDM
+#                                (6.144 MHz BCLK / DSP_A) init, power-up and power-down
+#                                programs and their encodings.  267 checks.
 #   3. audio_glink_apr_test.cpp  the GLINK state machine over a loopback pair of SMEM FIFOs
 #                                (VERSION/OPEN/intents/TX_DATA/RX_DONE, a corrupt stream) and
 #                                the APR v2 + Q6AFE/Q6ADM/Q6ASM wire layouts, including the
@@ -17,6 +19,12 @@
 #   4. audio_cmddb_test.cpp      the SM8250 command database (144-byte header, 24-byte
 #                                entries, per-resource ARC level table) and the level-to-index
 #                                rule the ADSP proxy vote depends on.  93 checks.
+#   5. audio_tone_test.cpp       the Phase C playback path: the AFE_SVC_CMD_SET_PARAM clock
+#                                set (0x204, 6,144,000 Hz), the 4-channel / 4-slot / 32-bit
+#                                tertiary TDM frame and its {0,4,8,12} slot mapping, the ADM/ASM
+#                                frames at 4 channels (including the 36-bit DMA address), the
+#                                channel_mask 4-channel generator, and the engine's published
+#                                geometry/ABI.  321 checks.
 #
 # Every suite is built with -Wall -Wextra -Werror against the host SDK, because a warning
 # here is a warning in the kernel build (scripts/dagu/dagu-audio.py compiles the same sources
@@ -128,4 +136,21 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     -o "$OUT/audio-cmddb-test"
 "$OUT/audio-cmddb-test"
 
-echo "== audio: all 4 host test suites PASS (339 + 93 + 232 + 93 = 757 checks)"
+echo "== audio: Phase C tone engine (TDM frame, clock set, 4-channel generator)"
+# DaguQ6Apr.c again, this time with the Phase C half: AFE_SVC_CMD_SET_PARAM clock set,
+# the 4-channel TDM frame and the channel_mask generator. DaguAudioTone.cpp itself is the
+# IOKit half (MMIO + IOBufferMemoryDescriptor) and only its header is compiled here, which is
+# what pins the engine's published geometry and ABI without pulling in the kernel.
+# shellcheck disable=SC2086
+$CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
+    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" \
+    -c "$AUDIO/ipc/DaguQ6Apr.c" -o "$OUT/DaguQ6Apr-tone.o"
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
+    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" -I"$AUDIO/dsp" \
+    "$AUDIO/tests/audio_tone_test.cpp" \
+    "$OUT/DaguQ6Apr-tone.o" \
+    -o "$OUT/audio-tone-test"
+"$OUT/audio-tone-test"
+
+echo "== audio: all 5 host test suites PASS (339 + 267 + 232 + 93 + 321 = 1252 checks)"

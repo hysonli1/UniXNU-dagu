@@ -51,6 +51,14 @@ extern "C" {
 #define DAGU_AUDIO_GLINK_OPEN_MS      3000u
 #define DAGU_AUDIO_APR_PING_MS        2000u
 #define DAGU_AUDIO_LINK_POLL_MS       5u
+/* The ADSP grants the channel's RX intents a few ms *after* the OPEN handshake
+ * completes. Phase B sent its first packet 6 ms after "open" and got QcomGlinkAgain,
+ * which the retry path reported as a probe failure even though the ADSP was healthy; the
+ * open path now waits for the first remote intent (5 ms rounds) before it declares the
+ * link usable, so the very first audio.boot packet goes out. */
+#define DAGU_AUDIO_INTENT_WAIT_MS     500u
+/* Reply payload buffer of dagu_audio_link_send_apr(): one 512-byte APR intent. */
+#define DAGU_AUDIO_APR_REPLY_BYTES    512u
 /* The TDM config parameter we ask GET_PARAM_V2 for (struct afe_param_id_tdm_cfg + header). */
 #define DAGU_AUDIO_APR_PROBE_PARAM    36u
 
@@ -115,6 +123,8 @@ typedef struct {
     UINT32 pingMs;               /* round trip of the last probe */
     UINT32 pingCount;            /* probes sent (audio.ping adds to this) */
     UINT32 pingToken;            /* APR token of the last probe */
+    UINT32 remoteIntents;        /* remote RX intents we may send into (0 = the ADSP has not
+                                  * granted one yet; see DAGU_AUDIO_INTENT_WAIT_MS) */
 } DaguAudioPhaseBState;
 
 /* Steps 1-4 of the header comment. Runs on the calling thread (the boot thread when bit 2 of
@@ -138,6 +148,36 @@ VOID dagu_audio_phaseb_refresh(DaguAudioPhaseBState *out);
  * with a clear message instead of a timeout). */
 BOOL dagu_audio_link_open(VOID);
 
+/* ---- generic APR traffic for the Phase C playback engine (package/Audio/dsp/DaguAudioTone.cpp)
+ *
+ * boot_and_ping()/apr_ping() keep the token-matched probe path they always had; these four
+ * entry points are the same transport with the payload handed to the caller:
+ *
+ *   send_apr()      one packet out, block until the reply carrying `token` comes back (or the
+ *                   timeout). Reports the reply opcode, the APR status for a basic response, and
+ *                   copies the reply payload. rsp_status is 0 for a non-basic reply; those carry
+ *                   their own status inside the payload (ADM DEVICE_OPEN_V5, ASM MEM_MAP).
+ *   send_raw()      one packet out, no reply slot: used for ASM DATA_WRITE_V2, whose completion
+ *                   arrives as an unsolicited WRITE_DONE_V2 event.
+ *   write_done_count()  cumulative WRITE_DONE_V2 events (the poll helper for a periodic writer).
+ *   pump()          one synchronous link service round (IPCC drain + GLINK poll); returns the
+ *                   link rc or DaguAudioLinkNotOpen. The 5 ms poll thread does the same thing,
+ *                   so a caller that holds its own DMA lock can pace itself with this instead.
+ *   set_event_handler()  optional deferred callback for every unsolicited packet (opcode and
+ *                   payload snapshot, rsp_buf-sized). It runs from pump()/serviceLink(), never
+ *                   from the GLINK receive callback, so the handler may send without deadlocking
+ *                   -- except a *synchronous* send issued while one is already waiting, which
+ *                   returns DaguAudioLinkBusy instead of recursing. */
+typedef VOID (*DaguAudioLinkEventFn)(VOID *context, UINT32 opcode, const UINT8 *payload,
+                                    UINT32 length);
+
+VOID dagu_audio_link_set_event_handler(DaguAudioLinkEventFn handler, VOID *context);
+UINT32 dagu_audio_link_write_done_count(VOID);
+INT32 dagu_audio_link_pump(VOID);
+INT32 dagu_audio_link_send_raw(const UINT8 *packet, UINTN length, UINT32 timeout_ms);
+INT32 dagu_audio_link_send_apr(const UINT8 *packet, UINTN length, UINT32 token,
+                               UINT32 timeout_ms, UINT32 *rsp_opcode, UINT32 *rsp_status,
+                               UINT8 *rsp_buf, UINTN rsp_cap, UINTN *rsp_len);
 #ifdef __cplusplus
 }
 #endif

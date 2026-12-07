@@ -134,6 +134,11 @@ INT32 dagu_audio_cmddb_level_index(const DaguAudioCmdDbResource *resource, UINT3
  * because a TYPE = BYPASS S2CR reads back as FAULT on this firmware). S2CR is always written
  * before SMR: the reverse order briefly points a live stream at a context bank it does not own.
  *
+ * SMR.SID is written pre-masked (SID & ~mask = 0x1800 for SID 0x1801 / mask 0x0f) because the
+ * hardware clears the SID bits the mask field declares don't-care. The read-back check requires
+ * the slot to be enabled and every significant SID bit to match (either spelling), which is why
+ * Phase B's "rc=-6" on a written S2CR is gone. DaguRpmhVote.cpp step 5 has the register view.
+ *
  * The rules that are not stylistic: never write a stream-match slot that belongs to another
  * device (the protected list is this board's: UFS, SDC, the QUP/touch group incl. 0x05a3, and
  * the display/MDP group), skip slots 2/3/4 by number as well (their SMRs carry masks that make

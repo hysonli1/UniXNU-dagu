@@ -251,14 +251,19 @@ INT32 mdtRead(void *context, UINT64 offset, void *to, BYTES length)
     return 0;
 }
 
-/* "image/adsp.bXY": the digits are the two hex nibbles of the segment index. */
-VOID segmentPath(UINT32 index, CHAR8 *path)
+/* "image/adsp.bXY": the two digits are the DECIMAL program-header index, matching what the
+ * firmware ships on the FAT volume (image/adsp.b00..adsp.b18 on this board) and the split-image
+ * convention qcom_mdt_load uses (mdt_loader.c sprintf(fw_name + len - 3, "b%02d", i)). Hex
+ * nibbles here asked for image/adsp.b0a at index 10 and the read failed as "missing"; keep this
+ * in step with DaguAdspLoad.cpp, which performs the real load. */
+BOOL segmentPath(UINT32 index, CHAR8 *path)
 {
-    static const CHAR8 kHex[] = "0123456789abcdef";
     const CHAR8 prefix[] = "image/adsp.b00";
-    for (UINT32 i = 0; i < sizeof(prefix); ++i) path[i] = prefix[i];
-    path[12] = kHex[(index >> 4) & 0xfu];
-    path[13] = kHex[index & 0xfu];
+    if (index >= 100u) return false; /* only two digits fit; never truncate to a wrong file */
+    for (UINT32 i = 0; i < (UINT32)sizeof(prefix); ++i) path[i] = prefix[i];
+    path[12] = (CHAR8)('0' + (index / 10u) % 10u);
+    path[13] = (CHAR8)('0' + index % 10u);
+    return true;
 }
 
 /* One partition: mount it, find the index file, parse it and count the pieces next to it. */
@@ -346,7 +351,7 @@ VOID probeFirmware(DaguAudioSurvey *survey)
     for (UINT32 index = 0; index < kSegmentFilesMax; ++index) {
         CHAR8 path[20];
         DaguFatFile segment;
-        segmentPath(index, path);
+        if (!segmentPath(index, path)) continue;
         if (dagu_fat_find_path(&volume, path, &segment) == DaguFatOk) {
             survey->segmentFiles++;
             survey->segmentBytes += segment.size;

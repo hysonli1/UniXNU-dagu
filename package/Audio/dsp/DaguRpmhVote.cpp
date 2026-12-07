@@ -592,11 +592,11 @@ INT32 dagu_audio_smmu_bypass_adsp(DaguAudioSmmuInfo *out)
         if (rc != DaguAudioSmmuOk) {
             info.rc = rc;
         } else {
-            /* The SMR mask field is the set of SID bits to ignore: mask 0x0f maps the whole
-             * 0x1800..0x180f LPASS group the ADSP's TBU streams come from. */
-            const UINT32 smr = kSmmuSmrEnable |
-                               ((DAGU_ADSP_SMMU_SID_MASK & kSmmuSidBits) << 16u) |
-                               (DAGU_ADSP_SMMU_SID & 0xFFFFu);
+            /* SMR must name the exact SID with MASK = 0. The TZ-virtualised apps_smmu on
+             * SM8250 silently drops any SMR write whose MASK field is non-zero (Phase C saw
+             * slot=7 bank=73 smr=0x0 s2cr=0x49), so a 0x0f "don't care" group is not writable
+             * here; a precise stream match is what J716fSmmuBypass.h:76 uses as well. */
+            const UINT32 smr = kSmmuSmrEnable | (DAGU_ADSP_SMMU_SID & kSmmuSidBits);
             info.slot = freeSlot;
             windowWr32(smmu, kSmmuS2cr + 4u * freeSlot, info.bank);
             if (windowRd32(smmu, kSmmuS2cr + 4u * freeSlot) != info.bank) {
@@ -605,7 +605,17 @@ INT32 dagu_audio_smmu_bypass_adsp(DaguAudioSmmuInfo *out)
                 windowWr32(smmu, kSmmuSmr + 4u * freeSlot, smr);
                 info.smr = windowRd32(smmu, kSmmuSmr + 4u * freeSlot);
                 info.s2cr = windowRd32(smmu, kSmmuS2cr + 4u * freeSlot);
-                if (info.smr != smr) {
+                /* Enabled, and the SID read back equals the SID asked for (MASK is 0, so
+                 * smrMask is 0 and the comparison degenerates to the exact SID). */
+                const UINT32 smrMask = (info.smr >> 16u) & kSmmuSidBits;
+                const BOOL smrEnabled = (info.smr & kSmmuSmrEnable) != 0u;
+                const BOOL smrMatches =
+                    (((info.smr ^ DAGU_ADSP_SMMU_SID) & kSmmuSidBits & ~smrMask) == 0u);
+                LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP,
+                          "apps_smmu slot=%u bank=%u smr want=0x%x got=0x%x s2cr=0x%x\n",
+                          (unsigned)freeSlot, (unsigned)info.bank, (unsigned)smr,
+                          (unsigned)info.smr, (unsigned)info.s2cr);
+                if (!smrEnabled || !smrMatches) {
                     info.rc = DaguAudioSmmuReadback;
                 } else {
                     info.bypassed = true;
@@ -625,8 +635,13 @@ INT32 dagu_audio_smmu_bypass_adsp(DaguAudioSmmuInfo *out)
                   (unsigned)info.bank, info.bypassed ? 1u : 0u, info.reused ? 1u : 0u,
                   info.foreign ? 1u : 0u, (unsigned)info.smr, (unsigned)info.s2cr);
     } else {
-        LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "apps_smmu sid=0x%x rc=%d slot=%u bank=%u\n",
-                 (unsigned)info.sid, (int)info.rc, (unsigned)info.slot, (unsigned)info.bank);
+        /* smr/s2cr are printed on the failure path too: the Phase B report of
+         * "rc=-6 slot=7 bank=73 s2cr=0x49" needed the read-back SMR to see that the only
+         * mismatch was the mask-cleared SID bit. */
+        LOG_WARN(TAG_AUDIO, AUDIO_ADSP,
+                 "apps_smmu sid=0x%x rc=%d slot=%u bank=%u smr=0x%x s2cr=0x%x\n",
+                 (unsigned)info.sid, (int)info.rc, (unsigned)info.slot, (unsigned)info.bank,
+                 (unsigned)info.smr, (unsigned)info.s2cr);
     }
     return info.rc;
 }

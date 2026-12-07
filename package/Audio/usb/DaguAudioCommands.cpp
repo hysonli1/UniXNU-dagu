@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* `audio.*` console family for the dagu USB-CDC debug console (M2 Audio Phase A).
+/* `audio.*` console family for the dagu USB-CDC debug console (M2 Audio Phase A/B/C).
  *
  * The dispatcher in package/UsbDagu/DaguUsbCdc.cpp calls this next to
  * dagu_sensors_handle_command(), through a weak import, so a kernel built without
  * package/Audio still answers every command it already owned. This file owns no hardware and
- * no thread: it prints the cached survey and, for the two `run` forms, asks the probe in
- * package/Audio/kernel to take another read-only snapshot on the calling (USB) thread.
+ * no thread of its own: read-only forms print the cached survey, the `run` forms ask the probe
+ * in package/Audio/kernel for another snapshot, and `audio.tone` drives the Phase C engine
+ * (package/Audio/dsp/DaguAudioTone.cpp) and the amplifier power state synchronously on the
+ * calling (USB) thread.
  *
  * Commands:
  *   audio.survey          the cached ADSP read-only survey
@@ -13,9 +15,12 @@
  *   audio.amp             the cached GENI bus diagnosis and the four CS35L41 ids
  *   audio.amp probe       re-run the amplifier probe with the active-high reset pulse
  *   audio.amp nopulse     re-run it reading DEVID/REVID without touching the reset lines
+ *   audio.amp regs        read the four chips' live PWR/IRQ/PLL/FORMAT/VOL registers
+ *   audio.amp off         force all four amplifiers down (mute, GLOBAL_EN clear)
  *   audio.boot            Phase B: boot the ADSP, open GLINK "apr_audio_svc", probe APR
  *   audio.adsp            the cached Phase B state, refreshed against SMP2P/GLINK now
  *   audio.ping            one more read-only AFE probe on the open APR channel
+ *   audio.tone [...]      Phase C: 4-slot tertiary TDM sine, amplified and unamplified forms
  *   audio.help            the list above
  *
  * D-019: "types.h" types only, DebugUtil v2 only (this file formats console text, it does not
@@ -23,6 +28,7 @@
 #include "types.h"
 #include "../kernel/DaguAudioProbe.h"
 #include "../dsp/DaguAudioLink.h"
+#include "../dsp/DaguAudioTone.h"
 #include "../amp/DaguAudioAmpProbe.h"
 
 /* The kernel builds with -nostdlibinc, so the libc++ wrappers (<cstdarg>/<cstdio>) are not on
@@ -238,6 +244,241 @@ VOID emitPhaseB(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const DaguAudioP
              (unsigned)st->pingToken);
 }
 
+/* ---- Phase C: `audio.tone` and the amplifier's live state ----------------------- */
+
+/* Callback context of one tone. The engine calls on_bclk_ready right after AFE DEVICE_START,
+ * when the 6.144 MHz TDM BCLK is already on the pads, so the CS35L41 PLL locks immediately;
+ * on_before_stop runs after the last DMA buffer drained, which is where the chips are muted
+ * and powered down (no transition lands on a running amplifier and nothing clicks). */
+struct ToneAmpContext {
+    UINT32 mask;
+    UINT8 slots[4];
+    INT32 gain_db;
+    BOOL invert_fsync;
+    BOOL attempted; /* the engine reached DEVICE_START and called into the amplifier */
+    INT32 rc;
+    DaguAudioAmpPlayState state;
+};
+
+INT32 toneAmpPowerUp(VOID *context)
+{
+    ToneAmpContext *amp = static_cast<ToneAmpContext *>(context);
+    if (!amp) return DAGU_AUDIO_AMP_ERR_ARGS;
+    amp->attempted = true;
+    amp->rc = dagu_audio_amp_power_up(amp->mask, amp->slots, amp->gain_db, amp->invert_fsync,
+                                      &amp->state);
+    /* A chip that refused is reported line by line and the DMA still runs so the rest of the
+     * path can be judged; only when nothing came up at all does the play stop here. */
+    if (amp->rc != 0 && amp->state.active_mask == 0u) return amp->rc;
+    return 0;
+}
+
+VOID toneAmpPowerDown(VOID *context)
+{
+    ToneAmpContext *amp = static_cast<ToneAmpContext *>(context);
+    if (!amp) return;
+    (VOID)dagu_audio_amp_power_down(amp->mask);
+}
+
+/* Unsigned decimal token, or hexadecimal with a 0x prefix (the amplifier mask). */
+BOOL parseCount(const CHAR8 *text, UINT32 *out)
+{
+    if (!text || !*text || !out) return false;
+    UINT32 base = 10u;
+    if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        base = 16u;
+        text += 2;
+        if (!*text) return false;
+    }
+    UINT32 value = 0u;
+    for (; *text; ++text) {
+        UINT32 digit;
+        if (*text >= '0' && *text <= '9') {
+            digit = (UINT32)(*text - '0');
+        } else if (base == 16u && *text >= 'a' && *text <= 'f') {
+            digit = (UINT32)(*text - 'a') + 10u;
+        } else if (base == 16u && *text >= 'A' && *text <= 'F') {
+            digit = (UINT32)(*text - 'A') + 10u;
+        } else {
+            return false;
+        }
+        if (value > (0xFFFFFFFFu - digit) / base) return false;
+        value = value * base + digit;
+    }
+    *out = value;
+    return true;
+}
+
+BOOL parseSignedCount(const CHAR8 *text, INT32 *out)
+{
+    if (!text || !*text || !out) return false;
+    BOOL negative = false;
+    if (*text == '-' || *text == '+') {
+        negative = (*text == '-');
+        ++text;
+    }
+    UINT32 magnitude = 0u;
+    if (!parseCount(text, &magnitude)) return false;
+    if (magnitude > 0x7FFFFFFFu) return false;
+    *out = negative ? -(INT32)magnitude : (INT32)magnitude;
+    return true;
+}
+
+/* Four TDM rx_slot digits in BR/BL/TL/TR order, each 0..3 (e.g. 0123, 0101, 0000). */
+BOOL parseSlots(const CHAR8 *text, UINT8 slots[4])
+{
+    if (!text) return false;
+    for (UINT32 index = 0; index < 4u; ++index) {
+        if (text[index] < '0' || text[index] > '3') return false;
+        slots[index] = (UINT8)(text[index] - '0');
+    }
+    return text[4] == 0;
+}
+
+/* The four per-chip lines `audio.tone` and `audio.amp regs` share. */
+VOID emitAmpChipStates(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx,
+                       const DaguAudioAmpPlayState *state)
+{
+    if (!state) return;
+    for (UINT32 index = 0; index < DAGU_AUDIO_AMP_COUNT; ++index) {
+        const DaguAudioAmpChipState *chip = &state->chip[index];
+        emitLine(emit, ctx,
+                 "[audio] %s: en=%u pup=%u rc=%d slot=%u pwr=0x%08x irq1=0x%08x pll=0x%08x "
+                 "fmt=0x%08x vol=0x%08x\r\n",
+                 chip->name ? chip->name : "?", chip->enabled ? 1u : 0u,
+                 chip->pup_done ? 1u : 0u, (int)chip->rc, (unsigned)chip->rx_slot,
+                 (unsigned)chip->pwr_ctrl1, (unsigned)chip->irq1_st1, (unsigned)chip->pll_ctrl,
+                 (unsigned)chip->sp_fmt, (unsigned)chip->vol_reg);
+    }
+}
+
+VOID emitToneReport(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx,
+                    const DaguAudioToneResult *res, const ToneAmpContext *amp)
+{
+    if (!res) return;
+    emitLine(emit, ctx,
+             "[audio] tone: rc=%d stage=%d elapsed=%u ms dma=0x%llx handle=0x%x wr=%u/%u\r\n",
+             (int)res->rc, (int)res->stage, (unsigned)res->elapsed_ms,
+             (unsigned long long)res->dma_pa, (unsigned)res->mem_handle,
+             (unsigned)res->writes_sent, (unsigned)res->writes_done);
+    emitLine(emit, ctx,
+             "[audio] afe: clk=%u tdm=%u slot=%u start=%u adm: open=%u map=%u asm: open=%u "
+             "mmap=%u fmt=%u run=%u\r\n",
+             (unsigned)res->afe_clk_st, (unsigned)res->afe_tdm_st, (unsigned)res->afe_slot_st,
+             (unsigned)res->afe_start_st, (unsigned)res->adm_open_st,
+             (unsigned)res->adm_map_st, (unsigned)res->asm_open_st,
+             (unsigned)res->asm_mmap_st, (unsigned)res->asm_fmt_st,
+             (unsigned)res->asm_run_st);
+    if (!amp) return;
+    if (!amp->attempted) {
+        emit(ctx, "[audio] amp: not powered (the play stopped before the BCLK-ready hook)\r\n");
+        return;
+    }
+    emitLine(emit, ctx,
+             "[audio] amp: rc=%d mask=0x%x active=0x%x gain=%d db inv=%u bclk=%u\r\n",
+             (int)amp->rc, (unsigned)amp->state.requested_mask,
+             (unsigned)amp->state.active_mask, (int)amp->state.gain_db,
+             amp->state.invert_fsync ? 1u : 0u, (unsigned)amp->state.bclk_hz);
+    emitAmpChipStates(emit, ctx, &amp->state);
+}
+
+/* `audio.tone [mask] [hz] [ms] [gain_db] [slots] [inv]`, every field optional. */
+BOOL runTone(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor)
+{
+    static const CHAR8 kUsage[] =
+        "[audio] usage: audio.tone [mask] [hz] [ms] [gain_db] [slots] [inv]\r\n";
+    static const CHAR8 kDefaults[] =
+        "[audio] defaults: mask=0xf hz=440 ms=800 gain_db=-18 slots=0123 inv=1 "
+        "(slot digits are BR BL TL TR)\r\n";
+
+    UINT32 mask = 0xFu;
+    UINT32 freq = DAGU_AUDIO_TONE_DEFAULT_FREQ_HZ;
+    UINT32 durationMs = 800u;
+    INT32 gainDb = -18;
+    UINT8 slots[DAGU_AUDIO_AMP_COUNT] = {0u, 1u, 2u, 3u};
+    UINT32 invert = 1u;
+
+    CHAR8 token[kTokenBytes];
+    UINT32 field = 0u;
+    while (nextToken(&cursor, token, sizeof(token))) {
+        BOOL ok = false;
+        switch (field) {
+        case 0u: /* amp mask: 0x1..0xf or 1..15 */
+            ok = parseCount(token, &mask) && mask != 0u && mask < 16u;
+            break;
+        case 1u: /* 100..4000 Hz */
+            ok = parseCount(token, &freq) && freq >= 100u && freq <= 4000u;
+            break;
+        case 2u: /* 100..5000 ms */
+            ok = parseCount(token, &durationMs) && durationMs >= 100u && durationMs <= 5000u;
+            break;
+        case 3u: /* -60..0 dB */
+            ok = parseSignedCount(token, &gainDb) && gainDb >= -60 && gainDb <= 0;
+            break;
+        case 4u: /* four TDM rx_slot digits */
+            ok = parseSlots(token, slots);
+            break;
+        case 5u: /* FSYNC polarity: 0 | 1 */
+            ok = parseCount(token, &invert) && invert <= 1u;
+            break;
+        default:
+            ok = false;
+            break;
+        }
+        if (!ok) {
+            emit(ctx, "[audio] tone: bad or extra argument: ");
+            emitLine(emit, ctx, "%s\r\n", token);
+            emit(ctx, kUsage);
+            emit(ctx, kDefaults);
+            return true;
+        }
+        ++field;
+    }
+
+    /* Phase C needs the APR channel: boot on demand, and never start a play without it. */
+    if (!dagu_audio_link_open()) {
+        emit(ctx, "[audio] tone: \"apr_audio_svc\" is closed: running audio.boot first\r\n");
+        DaguAudioPhaseBState phaseB = {};
+        const INT32 bootRc = dagu_audio_boot_and_ping(&phaseB);
+        if (bootRc != 0) {
+            emitLine(emit, ctx,
+                     "[audio] tone: boot failed rc=%d stage=%d ping=0x%x/%d; nothing played\r\n",
+                     (int)bootRc, (int)phaseB.stage, (unsigned)phaseB.pingRspOpcode,
+                     (int)phaseB.pingRspStatus);
+            return true;
+        }
+        emitLine(emit, ctx, "[audio] tone: ADSP ready after %u ms\r\n",
+                 (unsigned)phaseB.elapsedMs);
+    }
+
+    DaguAudioToneParams params = {};
+    params.freq_hz = freq;
+    params.duration_ms = durationMs;
+    params.channel_mask = 0u;
+    for (UINT32 index = 0; index < DAGU_AUDIO_AMP_COUNT; ++index) {
+        if ((mask & BIT(index)) != 0u) params.channel_mask |= BIT(slots[index]);
+    }
+    params.peak = DAGU_AUDIO_TONE_DEFAULT_PEAK; /* 8192: the -6 dBFS ceiling, safe at -18 dB */
+    params.invert_sync = (invert != 0u);
+
+    ToneAmpContext amp = {};
+    amp.mask = mask;
+    amp.gain_db = gainDb;
+    amp.invert_fsync = params.invert_sync;
+    for (UINT32 index = 0; index < DAGU_AUDIO_AMP_COUNT; ++index) amp.slots[index] = slots[index];
+
+    DaguAudioToneResult result = {};
+    const INT32 rc = dagu_audio_tone_play_with_amp(&params, toneAmpPowerUp, toneAmpPowerDown,
+                                                   &amp, &result);
+    emitLine(emit, ctx,
+             "[audio] tone: %u Hz %u ms ch=0x%x slots=%u%u%u%u peak=%u -> %s\r\n",
+             (unsigned)freq, (unsigned)durationMs, (unsigned)params.channel_mask,
+             (unsigned)slots[0], (unsigned)slots[1], (unsigned)slots[2], (unsigned)slots[3],
+             (unsigned)params.peak, rc == 0 ? "played" : "failed");
+    emitToneReport(emit, ctx, &result, &amp);
+    return true;
+}
+
 }  // namespace
 
 extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
@@ -251,13 +492,15 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
     /* Only the audio family is ours: every other command falls through to the console. */
     if (!strEqNoCase(family, "audio.help") && !strEqNoCase(family, "audio.survey") &&
         !strEqNoCase(family, "audio.amp") && !strEqNoCase(family, "audio.boot") &&
-        !strEqNoCase(family, "audio.adsp") && !strEqNoCase(family, "audio.ping")) {
+        !strEqNoCase(family, "audio.adsp") && !strEqNoCase(family, "audio.ping") &&
+        !strEqNoCase(family, "audio.tone")) {
         return false;
     }
 
     if (strEqNoCase(family, "audio.help")) {
         emit(ctx,
-             "[audio] commands: audio.survey [run] | audio.amp [probe|nopulse] | audio.boot |"
+             "[audio] commands: audio.survey [run] | audio.amp [probe|nopulse|regs|off] |"
+             " audio.tone [mask] [hz] [ms] [gain_db] [slots] [inv] | audio.boot |"
              " audio.adsp | audio.ping | audio.help\r\n");
         emit(ctx,
              "[audio] audio.boot starts the ADSP, opens GLINK \"apr_audio_svc\" and runs one"
@@ -266,10 +509,16 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
              "[audio] audio.adsp reprints that report from live SMP2P/GLINK state;"
              " audio.ping repeats the probe\r\n");
         emit(ctx,
-             "[audio] the board boots with dagu-audio=3: nothing above runs unless asked"
-             " (or mask bit 2 = 0x4 is set)\r\n");
+             "[audio] audio.tone plays the 4-slot 6.144 MHz TDM sine through the CS35L41s;"
+             " defaults 0xf 440 800 -18 0123 1 (mask hz ms gain_db slots inv)\r\n");
+        emit(ctx,
+             "[audio] audio.amp regs reads the live registers, audio.amp off forces all four"
+             " down; the board boots with dagu-audio=3, so nothing above runs unless asked\r\n");
         return true;
     }
+
+    /* audio.tone consumes the whole remaining line itself (six optional fields). */
+    if (strEqNoCase(family, "audio.tone")) return runTone(emit, ctx, cursor);
 
     CHAR8 argument[kTokenBytes];
     const BOOL hasArgument = nextToken(&cursor, argument, sizeof(argument));
@@ -334,11 +583,25 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
 
     /* audio.amp: the bare form prints what the boot survey recorded. */
     if (hasArgument) {
+        if (strEqNoCase(argument, "regs")) {
+            DaguAudioAmpPlayState state = {};
+            const INT32 rc = dagu_audio_amp_dump_regs(&state);
+            emitLine(emit, ctx, "[audio] amp regs: rc=%d active=0x%x gain=%d db bclk=%u\r\n",
+                     (int)rc, (unsigned)state.active_mask, (int)state.gain_db,
+                     (unsigned)state.bclk_hz);
+            emitAmpChipStates(emit, ctx, &state);
+            return true;
+        }
+        if (strEqNoCase(argument, "off")) {
+            const INT32 rc = dagu_audio_amp_power_down(0xFu);
+            emitLine(emit, ctx, "[audio] amp off: rc=%d mask=0xf\r\n", (int)rc);
+            return true;
+        }
         BOOL pulse = false;
         if (strEqNoCase(argument, "probe")) {
             pulse = true;
         } else if (!strEqNoCase(argument, "nopulse")) {
-            emit(ctx, "[audio] usage: audio.amp [probe|nopulse]\r\n");
+            emit(ctx, "[audio] usage: audio.amp [probe|nopulse|regs|off]\r\n");
             return true;
         }
         dagu_audio_amp_probe_run(pulse, nullptr);
