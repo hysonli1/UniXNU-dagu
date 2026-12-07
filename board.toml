@@ -110,7 +110,7 @@ kernel_args     = [
   "dagu-touch=1",
   "dagu-buttons=1",
   "dagu-usb=1",
-  "dagu-sensors=7",
+  "dagu-sensors=15",
   "gpu-addon=1",
   "-v",
   "serial=3",
@@ -155,7 +155,7 @@ confirm_args   = ["", "data-reset=1"]
 chip_id                = "0x164"
 unique_chip_id         = "required"
 packed_data_ramdisk    = true
-owned_memory_size      = 0x100000000
+owned_memory_size      = 0x180000000
 root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 
 [package]
