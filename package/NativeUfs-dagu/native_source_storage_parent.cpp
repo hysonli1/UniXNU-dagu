@@ -1,9 +1,10 @@
+#include "types.h"
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/OSKextLib.h>
 
-extern "C" const OSMetaClass *native_source_storage_parent(void)
+extern "C" const OSMetaClass *native_source_storage_parent(VOID)
 {
     // Ensure IOStorageFamily is loaded before looking up the parent metaclass.
     // Without this, the lookup runs during static init and returns nullptr,
@@ -19,13 +20,13 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
 // Weak no-op: the driver uses a strong reference (NATIVE_UFS_SOURCE_API path)
 // which would otherwise be an unresolved pointer-auth import. The real
 // implementation is provided by the boot progress infrastructure when present.
-extern "C" void boot_progress_poll(void) __attribute__((weak));
-extern "C" void boot_progress_poll(void) { }
+extern "C" VOID boot_progress_poll(VOID) __attribute__((weak));
+extern "C" VOID boot_progress_poll(VOID) { }
 
 // Weak definition: ArmCpu.cpp declares arm64_platform_sleep_hook as weak_import
 // but assigns to it. Fresh UniXNU/ checkouts lack a definition. This provides
 // storage so the kernel link succeeds.
-extern "C" void (*arm64_platform_sleep_hook)(int) __attribute__((weak)) = nullptr;
+extern "C" VOID (*arm64_platform_sleep_hook)(int) __attribute__((weak)) = nullptr;
 
 // Weak stub: drivers/RamBlock/NativeRamBlock.cpp declares ml_static_mfree_prepare as
 // weak_import because XNU only provides it with payload-addon-release.patch (the macOS

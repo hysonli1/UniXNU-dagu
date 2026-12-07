@@ -17,6 +17,8 @@ import zlib
 
 
 def build_library(source, out, verified_root, openssl):
+    # RootPathBridge.cpp pulls in the production headers, which include package/common/types.h.
+    common = source.parents[1] / 'common'
     objects = []
     for name in ('src/verified_root.c', 'tests/openssl_provider.c'):
         target = out / (Path(name).stem + '.o')
@@ -26,7 +28,7 @@ def build_library(source, out, verified_root, openssl):
         objects.append(str(target))
     library = out / 'root-path.dylib'
     subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-dynamiclib',
-        '-I', str(verified_root / 'include'), '-I', str(openssl / 'include'),
+        '-I', str(verified_root / 'include'), '-I', str(openssl / 'include'), '-I', str(common),
         str(source / 'RootPathBridge.cpp'), *objects, '-L', str(openssl / 'lib'), '-lcrypto',
         '-o', str(library)], check=True)
     return library

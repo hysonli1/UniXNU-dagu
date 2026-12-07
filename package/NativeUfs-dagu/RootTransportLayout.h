@@ -7,7 +7,8 @@
 // list in region A, slot s uses entry 2s (the CPU's clean of one entry must not write a stale copy over the controller's completion of
 // another). A list page mapped write-combined (not cached, as Linux's coherent DMA memory on this stream) lets slot s use entry s, so
 // all 32 entries serve; region B then holds slots kRegionSlots..kSlots-1 with descriptors first and data after.
-enum : uint32_t {
+#include "types.h"
+enum : UINT32 {
   kUcdOffset = 4096,
   kRspOffset = 512,
   kPrdtOffset = 1024,
@@ -25,10 +26,10 @@ enum : uint32_t {
   kRegionBBytes = kRegionBDataOffset + kRegionSlots * kDataMax,
 };
 // Region A offsets of slot s < kRegionSlots.
-static constexpr uint32_t ufsSlotUcdOffset (unsigned slot) { return slot ? kExtraUcdOffset + (slot - 1) * kUcdStride : kUcdOffset; }
-static constexpr uint32_t ufsSlotDataOffset (unsigned slot) { return slot ? kExtraDataOffset + (slot - 1) * kDataMax : kDataOffset; }
+static constexpr UINT32 ufsSlotUcdOffset (unsigned slot) { return slot ? kExtraUcdOffset + (slot - 1) * kUcdStride : kUcdOffset; }
+static constexpr UINT32 ufsSlotDataOffset (unsigned slot) { return slot ? kExtraDataOffset + (slot - 1) * kDataMax : kDataOffset; }
 // The request list entry of slot s with the list in region A.
-static constexpr uint32_t ufsSlotEntry (unsigned slot) { return 2 * slot; }
-static constexpr uint32_t ufsSlotUtrdOffset (unsigned slot) { return 32 * ufsSlotEntry (slot); }
+static constexpr UINT32 ufsSlotEntry (unsigned slot) { return 2 * slot; }
+static constexpr UINT32 ufsSlotUtrdOffset (unsigned slot) { return 32 * ufsSlotEntry (slot); }
 static_assert (ufsSlotUcdOffset (kRegionSlots - 1) + kPrdtOffset + 16 <= kExtraDataOffset, "slot descriptors overlap data");
 static_assert (ufsSlotUtrdOffset (kRegionSlots - 1) + 32 <= kUcdOffset, "request list overlaps slot 0's descriptor");

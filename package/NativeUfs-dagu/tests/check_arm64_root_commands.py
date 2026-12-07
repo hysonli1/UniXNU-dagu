@@ -15,7 +15,7 @@ import subprocess
 
 
 def extract(text, name):
-    matches=list(re.finditer(r'^static (?:uint32_t|void) '+name+r' \(',text,re.M))
+    matches=list(re.finditer(r'^static (?:UINT32|VOID) '+name+r' \(',text,re.M))
     assert len(matches)==1, f'ambiguous/missing production function {name}'
     start=matches[0].start(); brace=text.index('{',start); depth=1; end=brace+1
     while depth:
@@ -60,7 +60,8 @@ SECTIONS {
     common=[compiler,'--target=aarch64-none-elf','-O2','-ffreestanding','-fno-builtin','-nostdinc++',
             '-fno-exceptions','-fno-rtti','-fno-stack-protector','-mgeneral-regs-only',
             '-fno-strict-aliasing','-Wall','-Wextra','-Werror','-Wno-unused-function',
-            '-I',str(out)]
+            # package/common/types.h: the production headers use UINT*/UINTN/CHAR8.
+            '-I',str(out),'-I',str(source.parents[1]/'common')]
     subprocess.run([compiler,'--target=aarch64-none-elf','-c',str(source/'RootCommandsArm64.S'),
                     '-o',str(out/'entry.o')],check=True)
     results=[]

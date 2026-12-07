@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Single-slot completion policy. Port supplies ordered MMIO, invalidate-only
 // descriptor reads, a monotonic deadline and bounded pacing. No resubmission.
+#include "types.h"
 enum class UfsTransferEnd { Completed, Fatal, Timeout };
 struct UfsTransferPoll {
-  uint32_t polls = 0, doorbellSeen = 0, interruptSeen = 0, ocs = 15;
+  UINT32 polls = 0, doorbellSeen = 0, interruptSeen = 0, ocs = 15;
 };
-static constexpr uint32_t kUfsFatalStatus = 0x71880U;
+static constexpr UINT32 kUfsFatalStatus = 0x71880U;
 
 template <class Port>
 static UfsTransferEnd pollUfsTransfer(Port &port, UfsTransferPoll &state)
 {
   for (;;) {
     ++state.polls;
-    uint32_t doorbell = port.doorbell();
+    UINT32 doorbell = port.doorbell();
     state.doorbellSeen |= doorbell;
     state.interruptSeen |= port.interrupt();
     if (state.interruptSeen & kUfsFatalStatus) return UfsTransferEnd::Fatal;
@@ -25,7 +26,7 @@ static UfsTransferEnd pollUfsTransfer(Port &port, UfsTransferPoll &state)
     if (port.expired()) {
       // Re-check once after expiry: preemption between doorbell() and expired()
       // can leave a stale doorbell=1 even though the controller already completed.
-      uint32_t finalDb = port.doorbell();
+      UINT32 finalDb = port.doorbell();
       state.doorbellSeen |= finalDb;
       state.interruptSeen |= port.interrupt();
       if (state.interruptSeen & kUfsFatalStatus) return UfsTransferEnd::Fatal;

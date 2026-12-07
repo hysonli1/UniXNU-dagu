@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Plan before any SMMU write. Interface register facts: ARM SMMUv2.
+#include "types.h"
 struct UfsSmmuPlan {
   unsigned slot = 0xffffffffU, bank = 0, pages = 0;
-  uint32_t smr = 0, s2cr = 0;
+  UINT32 smr = 0, s2cr = 0;
   bool reuse = false;
-  const char *error = nullptr;
+  const CHAR8 *error = nullptr;
 };
 // ARM IHI 0062D.c sections 1.6 and 3.7: VA64=0 still rejects inputs above
 // 32 bits with SCTLR.M=0. With VA64=1 the bypass range is bounded by all
@@ -19,10 +20,10 @@ static unsigned ufsSmmuAddressBits(unsigned code)
 }
 // One attempt with a given context bank (counted from the top). The caller falls back to lower banks when this one is held by another stream.
 template <class Read>
-static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned bankFromTop)
+static UfsSmmuPlan planUfsSmmuBank(UINT16 stream, UINT64 dma, UINT64 bytes, Read read, unsigned bankFromTop)
 {
   UfsSmmuPlan p;
-  uint32_t idr0 = read(0x20), idr2 = read(0x28);
+  UINT32 idr0 = read(0x20), idr2 = read(0x28);
   unsigned count = idr0 & 255;
   if (!(idr0 & (1U << 30)) || !(idr2 & (1U << 12))) {
     p.error = "SMMU AArch64 stage 1 unsupported"; return p;
@@ -33,7 +34,7 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
       p.error = "DMA exceeds SMMU address width"; return p;
     }
   }
-  uint32_t idr1 = read(0x24);
+  UINT32 idr1 = read(0x24);
   unsigned banks = idr1 & 255;
   p.pages = 1U << (((idr1 >> 28) & 7) + 1);
   if ((idr1 >> 31) || !count || p.pages > 128 || banks < 2 || banks > 128 ||
@@ -45,13 +46,13 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
   p.bank = banks - 1 - bankFromTop;
   unsigned matches = 0;
   for (unsigned i = 0; i < count; ++i) {
-    uint32_t smr = read(0x800 + 4 * i);
+    UINT32 smr = read(0x800 + 4 * i);
     if (!(smr & 0x80000000U)) {
       if (!p.reuse) p.slot = i;
       continue;
     }
-    uint32_t s2cr = read(0xc00 + 4 * i);
-    uint32_t mask = (smr >> 16) & 0x7fff;
+    UINT32 s2cr = read(0xc00 + 4 * i);
+    UINT32 mask = (smr >> 16) & 0x7fff;
     bool match = ((smr ^ stream) & 0xffff & ~mask) == 0;
     bool ourBank = ((s2cr >> 16) & 3) == 0 && (s2cr & 255) == p.bank;
     if (match) {
@@ -66,7 +67,7 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
       p.error = "reserved context bank already used"; return p;
     }
   }
-  uint32_t sctlr = read((p.pages + p.bank) * 4096);
+  UINT32 sctlr = read((p.pages + p.bank) * 4096);
   if ((sctlr & 1) || (p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 ||
                                 (read(0x1800 + 4 * p.bank) & ~1U)))) {
     p.error = "reserved context bank not bypass"; return p;
@@ -80,7 +81,7 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
 // (no other valid stream maps it, translation off). Any other refusal (a conflicting mapping of our own stream, no free group, unsupported geometry)
 // is final and is reported as the first attempt saw it.
 template <class Read>
-static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Read read)
+static UfsSmmuPlan planUfsSmmu(UINT16 stream, UINT64 dma, UINT64 bytes, Read read)
 {
   //
   // dagu: eight attempts were enough for a part with a handful of context banks. This
@@ -91,7 +92,7 @@ static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Re
   UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, 0);
   if (!first.error) return first;
   // "conflicting" is retried too: our own stream may already sit on a lower bank from an earlier run that had to fall back.
-  auto retryable = [](const char *e) {
+  auto retryable = [](const CHAR8 *e) {
     return !__builtin_strcmp(e, "reserved context bank already used") || !__builtin_strcmp(e, "reserved context bank not bypass") ||
            !__builtin_strcmp(e, "conflicting UFS stream mapping");
   };
@@ -108,7 +109,7 @@ static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Re
 // streams sharing this bank and enabled translation; no live context is
 // disabled here. Write callbacks must complete an MMIO barrier before return.
 template <class Read, class Write>
-static const char *configureUfsSmmu(const UfsSmmuPlan &p, uint16_t stream, Read read, Write write)
+static const CHAR8 *configureUfsSmmu(const UfsSmmuPlan &p, UINT16 stream, Read read, Write write)
 {
   if (p.error) return p.error;
   unsigned cb = (p.pages + p.bank) * 4096;

@@ -19,7 +19,7 @@ def main():
     source=Path(__file__).resolve().parent
     out=args.output.resolve(); out.mkdir(parents=True,exist_ok=True)
     production=(source.parent/'NativeUfs.cpp').read_text()
-    legacy=production[production.index('void NativeUfs::adoptAndRead ('):]
+    legacy=production[production.index('VOID NativeUfs::adoptAndRead ('):]
     prefixes=[]
     for name in ('query','command'):
         start=legacy.index('auto '+name+' = [&]')
@@ -78,9 +78,10 @@ int main() {
 }
 '''.replace('// PREFIXES','\n'.join(prefixes))
     (out/'compare.cpp').write_text(fixture)
+    # compare.cpp includes the production headers, which include package/common/types.h.
     subprocess.run([args.compiler,'-std=c++17','-O2','-fsanitize=address,undefined',
-                    '-fno-omit-frame-pointer','-I',str(source),str(out/'compare.cpp'),
-                    '-o',str(out/'compare')],check=True)
+                    '-fno-omit-frame-pointer','-I',str(source),'-I',str(source.parents[1]/'common'),
+                    str(out/'compare.cpp'),'-o',str(out/'compare')],check=True)
     log=subprocess.check_output([str(out/'compare')],text=True,timeout=10)
     (out/'result.log').write_text(log); print(log,end='')
     report={'cases':14,'passed':True,'scope':'UTRD 32 bytes and UCD/response/PRDT 1040 bytes before doorbell; '

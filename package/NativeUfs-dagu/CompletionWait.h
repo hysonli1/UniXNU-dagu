@@ -3,6 +3,7 @@
 // whether the completion interrupt serves the host, whether this thread may block, and whether the scheduler wants this CPU.
 //
 // Modes (boot-arg native-ufs-wait):
+#include "types.h"
 //   Spin (1, default)  poll without blocking for the spin budget, then sleep until the completion interrupt. A pause between two polls
 //                      is one WFE, which the counter's event stream ends within about a microsecond, as XNU's own spun delays. The
 //                      spin ends early, and the wait sleeps, when a preemption is pending on this CPU.
@@ -12,10 +13,10 @@
 // Without the interrupt, with interrupts masked or with preemption disabled the wait cannot sleep and pauses with IODelay, which
 // spins in those contexts.
 enum class UfsWaitStep { Pause, Spin, Sleep };
-static constexpr uint32_t kUfsWaitPaced = 0, kUfsWaitSpin = 1, kUfsWaitSleep = 2;
+static constexpr UINT32 kUfsWaitPaced = 0, kUfsWaitSpin = 1, kUfsWaitSleep = 2;
 
-static inline UfsWaitStep ufsWaitStep (uint32_t mode, bool interruptMode, bool canBlock, bool preemptPending, uint64_t elapsed,
-                                       uint64_t spinTicks)
+static inline UfsWaitStep ufsWaitStep (UINT32 mode, bool interruptMode, bool canBlock, bool preemptPending, UINT64 elapsed,
+                                       UINT64 spinTicks)
 {
   if (!interruptMode || !canBlock) return UfsWaitStep::Pause;
   if (mode == kUfsWaitSleep || elapsed >= spinTicks) return UfsWaitStep::Sleep;
@@ -25,7 +26,7 @@ static inline UfsWaitStep ufsWaitStep (uint32_t mode, bool interruptMode, bool c
 
 // Completion time ranges of the log's wait histogram: under 50, 100, 200, 400 us, longer.
 static constexpr unsigned kUfsWaitRanges = 5;
-static inline unsigned ufsWaitRange (uint64_t us)
+static inline unsigned ufsWaitRange (UINT64 us)
 {
   return us < 50 ? 0 : us < 100 ? 1 : us < 200 ? 2 : us < 400 ? 3 : 4;
 }

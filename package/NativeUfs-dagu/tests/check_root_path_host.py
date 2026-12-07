@@ -12,11 +12,14 @@ parser.add_argument('--root-image',type=Path,help='Optional existing image: read
 parser.add_argument('--verified-root',type=Path,help='UniXNU kits/VerifiedRoot checkout for the table cache check')
 args=parser.parse_args()
 source=Path(__file__).resolve().parent
+# The production headers include package/common/types.h (UINT*/UINTN/CHAR8/...), so the
+# host builds need the same include path scripts/dagu/dagu-ufs-native.py passes (-I package/common).
+common=source.parents[1]/'common'
 out=args.output.resolve();out.mkdir(parents=True,exist_ok=True)
 openssl=args.openssl_prefix or Path(subprocess.check_output(['brew','--prefix','openssl@3'],text=True).strip())
 for name in ('RootLayout','RootWindowRead','RootDiagnostics','RootPublication'):
     binary=out/name
-    command=['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-g',str(source/(name+'.cpp')),'-o',str(binary)]
+    command=['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-g','-I',str(common),str(source/(name+'.cpp')),'-o',str(binary)]
     if name=='RootLayout':command+=['-I',str(openssl/'include'),'-L',str(openssl/'lib'),'-lcrypto']
     subprocess.run(command,check=True,timeout=60)
     command=[str(binary)]
@@ -30,7 +33,7 @@ if args.verified_root:
     kit=args.verified_root.resolve();binary=out/'VerifiedTableCache'
     subprocess.run(['clang','-c','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-g','-I',str(kit/'include'),
                     str(kit/'src'/'verified_root.c'),'-o',str(out/'verified_root.o')],check=True,timeout=60)
-    subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-g','-I',str(kit/'include'),
+    subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-g','-I',str(kit/'include'),'-I',str(common),
                     '-I',str(openssl/'include'),str(source/'VerifiedTableCache.cpp'),str(out/'verified_root.o'),
                     '-L',str(openssl/'lib'),'-lcrypto','-o',str(binary)],check=True,timeout=60)
     with (out/'VerifiedTableCache.log').open('w') as log:subprocess.run([str(binary)],check=True,timeout=60,stdout=log,stderr=subprocess.STDOUT)

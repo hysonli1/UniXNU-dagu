@@ -1,28 +1,29 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Passive snapshot formatter; caller supplies integer types and snprintf.
 // No hardware access or decision about trust, transport or publication here.
+#include "types.h"
 struct UfsRootDiagnostics {
-  const char *stage = "not started";
-  uint64_t dma = 0, list = 0, lba = 0, first = 0, last = 0;
-  uint64_t windowBytes = 0, policyCount = 0, reads = 0, failures = 0;
-  uint32_t cap = 0, version = 0, hcs = 0, hce = 0, doorbell = 0, interrupt = 0;
-  uint32_t smr = 0, s2cr = 0, cbar = 0, sctlr = 0;
-  uint32_t type = 0, opcode = 0, lun = 0, command = 0, ocs = 0xff, scsi = 0xffff;
-  uint32_t response = 0, result = 0, power = 0, manifest = 0xffffffff;
-  uint32_t magic0 = 0, magic1 = 0, windows = 0, prepared = 0, published = 0;
-  uint32_t verify = 0xffffffff;
-  uint32_t protocol = 0, residual = 0, sense = 0;
-  uint64_t far = 0, contiguous = 0;
-  uint32_t runStop = 0, ahit = 0, polls = 0, dbSeen = 0, isSeen = 0, isBefore = 0;
-  uint32_t gfsrBefore = 0, gfsr = 0, gsyn = 0, fsrBefore = 0, fsr = 0, fsyn = 0;
-  uint32_t smmuId2 = 0, cba2r = 0, uic[5] = {};
-  uint32_t smmuId1 = 0, smmuSlot = 0xffffffff;
-  uint32_t publicationPhase = 0, publicationWindow = 0xffffffff;
+  const CHAR8 *stage = "not started";
+  UINT64 dma = 0, list = 0, lba = 0, first = 0, last = 0;
+  UINT64 windowBytes = 0, policyCount = 0, reads = 0, failures = 0;
+  UINT32 cap = 0, version = 0, hcs = 0, hce = 0, doorbell = 0, interrupt = 0;
+  UINT32 smr = 0, s2cr = 0, cbar = 0, sctlr = 0;
+  UINT32 type = 0, opcode = 0, lun = 0, command = 0, ocs = 0xff, scsi = 0xffff;
+  UINT32 response = 0, result = 0, power = 0, manifest = 0xffffffff;
+  UINT32 magic0 = 0, magic1 = 0, windows = 0, prepared = 0, published = 0;
+  UINT32 verify = 0xffffffff;
+  UINT32 protocol = 0, residual = 0, sense = 0;
+  UINT64 far = 0, contiguous = 0;
+  UINT32 runStop = 0, ahit = 0, polls = 0, dbSeen = 0, isSeen = 0, isBefore = 0;
+  UINT32 gfsrBefore = 0, gfsr = 0, gsyn = 0, fsrBefore = 0, fsr = 0, fsyn = 0;
+  UINT32 smmuId2 = 0, cba2r = 0, uic[5] = {};
+  UINT32 smmuId1 = 0, smmuSlot = 0xffffffff;
+  UINT32 publicationPhase = 0, publicationWindow = 0xffffffff;
 };
 
-static inline int formatUfsRootDiagnostics(char *buffer, size_t capacity,
-                                          const UfsRootDiagnostics &d, const char *reason,
-                                          const char *title = "UFS ROOT FAILURE")
+static inline int formatUfsRootDiagnostics(CHAR8 *buffer, UINTN capacity,
+                                          const UfsRootDiagnostics &d, const CHAR8 *reason,
+                                          const CHAR8 *title = "UFS ROOT FAILURE")
 {
   return snprintf(buffer, capacity,
     "%s: %s\nstage=%s result=%08x\n"
