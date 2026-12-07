@@ -875,6 +875,9 @@ extern "C" VOID native_keystore_probe(void);
 extern "C" VOID dagu_backlight_probe(void);
 extern "C" VOID dagu_touch_probe(void);
 extern "C" VOID dagu_buttons_probe(void);
+/* M1 Sensors Hub P0-2 (package/Sensors, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): weak so this
+ * glue still links if the archive is ever dropped, and gated by `dagu-sensors=<mask>` inside the probe. */
+extern "C" VOID dagu_sensors_probe(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_usb_debug_probe(void);
 extern "C" VOID dagu_power_halt_restart_init(void);
 
@@ -910,6 +913,9 @@ VOID native_legacy_display_late_probe(void)
 	dagu_touch_probe();
 	// Physical buttons (Power/Vol-/Vol+ via PM8150 SPMI), gated by dagu-buttons=1 (package/Buttons/).
 	dagu_buttons_probe();
+	// Sensors hub P0 (hall/lid, BQ27Z561 pair, PM8150B charger), gated by dagu-sensors=<mask>
+	// (package/Sensors/). The probe stages DaguPowerSource and starts one poll thread, then returns.
+	if (dagu_sensors_probe) dagu_sensors_probe();
 	// Platform shutdown/restart via SM8250 PSCI 1.1 (package/Power/DaguPlatformReset.cpp).
 	dagu_power_halt_restart_init();
 

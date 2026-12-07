@@ -29,8 +29,25 @@ extern "C" volatile INT32 dagu_backlight_stats[8];
 namespace {
 constexpr UINT32 kMaxLevel = 2047;
 constexpr UINT32 kFadeStepMs = 16;
+
+/* pendingRequest / pendingLid words: bit 63 marks a live request, the rest is the
+ * payload. A brightness request carries {level:16, fade_ms:16} as before; a lid
+ * request carries only the closed flag. */
+constexpr UINT64 kRequestValid = (UINT64)1u << 63;
+constexpr UINT64 kRequestLidClosed = (UINT64)1u << 61;
+
+/* Set from the sensors' lid poller thread, read and cleared on this service's
+ * workLoop, next to every KTZ8866 transfer. */
+volatile UINT32 gLidClosed = 0;
 } // namespace
 
+class DaguBacklight;
+
+/* The one service instance, so dagu_backlight_lid() (called from the sensors'
+ * lid poller thread) can reach its workLoop. Set once at start; drivers are
+ * never torn down on this platform, so it is never cleared. Declared before the
+ * class because startBacklight() installs it. */
+static DaguBacklight *volatile gService = nullptr;
 class DaguBacklight : public IOService {
     OSDeclareDefaultStructors(DaguBacklight)
 private:
@@ -45,6 +62,9 @@ private:
     UINT32 fadeDurationMs = 0;
 
     volatile UINT64 pendingRequest = 0;
+    /* Lid changes get their own word: a brightness write must not swallow a lid
+     * close, and a lid close must not swallow a brightness write. */
+    volatile UINT64 pendingLid = 0;
 
     static inline const OSMetaClass *gAppleClass = nullptr;
     static inline bool gImpersonating = false;
@@ -98,15 +118,27 @@ private:
         OSSafeReleaseNULL(parameters);
     }
 
-    void applyLevel(UINT32 lvl) {
+    /* One KTZ8866 write, on this service's workLoop only. */
+    bool program(UINT32 lvl) {
         if (lvl > kMaxLevel) lvl = kMaxLevel;
         if (dagu_bl_set_brightness(lvl)) {
-            currentLevel = lvl;
             dagu_backlight_stats[2] = (INT32)lvl;
             __atomic_fetch_add(&dagu_backlight_stats[4], 1, __ATOMIC_RELAXED);
-        } else {
-            __atomic_fetch_add(&dagu_backlight_stats[5], 1, __ATOMIC_RELAXED);
+            return true;
         }
+        __atomic_fetch_add(&dagu_backlight_stats[5], 1, __ATOMIC_RELAXED);
+        return false;
+    }
+
+    /* A system level change. While the lid is shut the panel stays dark; the
+     * request is still remembered so opening the lid restores the newest level. */
+    void applyLevel(UINT32 lvl) {
+        if (lvl > kMaxLevel) lvl = kMaxLevel;
+        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) {
+            currentLevel = lvl;
+            return;
+        }
+        if (program(lvl)) currentLevel = lvl;
     }
 
     static void requestFired(OSObject *owner, IOTimerEventSource *) {
@@ -118,11 +150,22 @@ private:
     }
 
     void handleRequest() {
+        /* Lid state first: it decides whether the brightness request below may
+         * reach the panel. Both words are drained in one workLoop turn. */
+        const UINT64 lid = __atomic_exchange_n(&pendingLid, 0ull, __ATOMIC_ACQ_REL);
+        if (lid & kRequestValid) applyLid((lid & kRequestLidClosed) != 0ull);
+
         const UINT64 req = __atomic_exchange_n(&pendingRequest, 0ull, __ATOMIC_ACQ_REL);
-        if (!(req & (1ull << 63))) return;
+        if (!(req & kRequestValid)) return;
         const UINT32 goal = (UINT32)((req >> 16) & 0xffffu);
         const UINT32 ms = (UINT32)(req & 0xffffu);
         fadeTimer->cancelTimeout();
+        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) {
+            /* The panel is dark behind a shut lid: remember the newest system
+             * level, touch no hardware, and let the open transition restore it. */
+            currentLevel = goal;
+            return;
+        }
         if (ms < kFadeStepMs || goal == currentLevel) {
             applyLevel(goal);
             return;
@@ -135,6 +178,11 @@ private:
     }
 
     void handleFadeStep() {
+        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) {
+            /* The lid shut mid-fade: the fade target is the level to restore. */
+            currentLevel = fadeTo;
+            return;
+        }
         fadeElapsedMs += kFadeStepMs;
         if (fadeElapsedMs >= fadeDurationMs) {
             applyLevel(fadeTo);
@@ -147,6 +195,30 @@ private:
     }
 
 public:
+    /* Posts a lid change to the workLoop. Called from the hall poller's thread;
+     * the KTZ8866 transfer itself only ever happens on the workLoop. */
+    void postLid(bool closed) {
+        if (requestTimer == nullptr) return;
+        __atomic_store_n(&pendingLid, kRequestValid | (closed ? kRequestLidClosed : (UINT64)0u),
+                         __ATOMIC_RELEASE);
+        requestTimer->setTimeoutUS(1);
+    }
+
+    /* Runs on the workLoop only, so SE1/SE3 never race between the lid and the
+     * CoreBrightness writes. */
+    void applyLid(bool closed) {
+        __atomic_store_n(&gLidClosed, closed ? 1u : 0u, __ATOMIC_RELEASE);
+        fadeTimer->cancelTimeout();
+        if (closed) {
+            /* Panel dark now; currentLevel keeps the user's level untouched. */
+            program(0u);
+            LOG_DEBUG(TAG_DISPLAY, DISP_BL, "lid closed: panel off, level kept %u\n", currentLevel);
+        } else {
+            program(currentLevel);
+            LOG_DEBUG(TAG_DISPLAY, DISP_BL, "lid open: level restored %u\n", currentLevel);
+        }
+    }
+
     bool startBacklight() {
         loop = IOWorkLoop::workLoop();
         requestTimer = IOTimerEventSource::timerEventSource(this, &DaguBacklight::requestFired);
@@ -172,6 +244,9 @@ public:
         dagu_backlight_stats[2] = (INT32)currentLevel;
         LOG_INFO(TAG_DISPLAY, DISP_BL, "service published (stage=%d level=%u)\n",
                  (INT32)dagu_backlight_stats[0], currentLevel);
+        gService = this;
+        /* A lid that shut while the service was starting must not light up. */
+        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) program(0u);
         return true;
     }
 
@@ -221,6 +296,25 @@ OSDefineDefaultStructors(DaguBacklight, IOService)
 #else
 OSDefineMetaClassAndStructors(DaguBacklight, IOService)
 #endif
+
+/* Lid hook for the sensors hub (package/Sensors/hub/DaguLidClamshell.cpp).
+ * Called from the hall poller's thread: only a flag and a one-shot workLoop wake
+ * happen here, the KTZ8866 writes stay on this service's workLoop, so the lid and
+ * CoreBrightness can never race on SE1/SE3. Closing is effective immediately (a
+ * 1 us timer), the panel must go dark before the lid finishes travelling. */
+extern "C" VOID dagu_backlight_lid(BOOL closed)
+{
+    const UINT32 want = closed ? 1u : 0u;
+    DaguBacklight *service = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
+    if (service != nullptr) {
+        service->postLid(want != 0u);
+        return;
+    }
+    /* No service yet (backlight=0, or its init failed): still remember the state,
+     * so a later start cannot light the panel behind a shut lid. */
+    __atomic_store_n(&gLidClosed, want, __ATOMIC_RELEASE);
+    LOG_DEBUG(TAG_DISPLAY, DISP_BL, "lid %s before the service started\n", closed ? "closed" : "opened");
+}
 
 extern "C" void dagu_backlight_start(void) {
     /* Backlight is TAG_DISPLAY::DISP_BL. Only this module's sub-bit is turned on for I/W/E, by

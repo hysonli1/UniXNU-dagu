@@ -1650,6 +1650,14 @@ static VOID usbLogCmdOut(VOID *ctx, const CHAR8 *str)
     (void)reply->write(str, n);
 }
 
+// M1 Sensors Hub P0-3: the `sensor.*` family from package/Sensors (scripts/dagu/dagu-sensors.py,
+// force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES). Weak on purpose: the sensors archive also has to
+// link on a build where the boot arg leaves them inert, and this console must still answer `help` the
+// same way when it is absent altogether.
+extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
+                                            VOID (*emit)(VOID *ctx, const CHAR8 *str),
+                                            VOID *ctx) __attribute__((weak_import));
+
 static VOID daguHandleCommand(CHAR8 *raw)
 {
     DaguSession *sp = gSession;
@@ -1668,6 +1676,11 @@ static VOID daguHandleCommand(CHAR8 *raw)
     if (dagu_hud_handle_command(raw, usbLogCmdOut, &s.reply)) {
         return;
     }
+    // Sensors: sensor.status / sensor.lid / sensor.help. The hub only claims that family, so every
+    // command this console already owns falls through to the dispatcher below unchanged.
+    if (dagu_sensors_handle_command && dagu_sensors_handle_command(raw, usbLogCmdOut, &s.reply)) {
+        return;
+    }
     if (daguStrEq(raw, "ping")) {
         s.reply.writeStr("[usb] PONG dagu\r\n");
     } else if (daguStrEq(raw, "features")) {
@@ -1676,6 +1689,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "log replay log.on log.off log.help log.level log.status log.list log.enable log.screen "
             "trace.on trace.off trace.clear trace.status trace.dump trace.help "
             "hud.on hud.off hud.pos hud.status hud.help "
+            "sensor.status sensor.lid sensor.help "
             "screen.snapshot screen.start screen.stop screen.configure reboot.probe "
             "reboot reboot.fastboot reboot.bootloader poweroff\r\n");
     } else if (daguStrEq(raw, "help")) {
@@ -1685,6 +1699,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "log.help / log.level <mod> <v|d|i|w|e> <mask> / log.status / log.list / log.enable / log.screen "
             "trace.on trace.off trace.clear trace.status trace.dump [N] trace.help "
             "hud.on hud.off hud.pos <tl|tr|bl|br> hud.status hud.help "
+            "sensor.status sensor.lid <open|close|auto> sensor.help "
             "screen.snapshot screen.start screen.stop screen.configure EDGE FPS "
             "reboot.probe reboot [normal|bootloader|fastboot] reboot.fastboot reboot.bootloader poweroff\r\n");
     } else if (daguStrEq(raw, "stats")) {

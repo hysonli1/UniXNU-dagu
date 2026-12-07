@@ -58,6 +58,7 @@ archives         = [
   "dagu/dagu-gop-display.py --with-presenter",
   "dagu/dagu-buttons.py",
   "dagu/dagu-usb.py",
+  "dagu/dagu-sensors.py",
 ]
 
 [kernel.embedded_components]
@@ -109,6 +110,7 @@ kernel_args     = [
   "dagu-touch=1",
   "dagu-buttons=1",
   "dagu-usb=1",
+  "dagu-sensors=7",
   "gpu-addon=1",
   "-v",
   "serial=3",
