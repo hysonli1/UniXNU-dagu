@@ -47,10 +47,17 @@
 #define DAGU_VOTE_WRAP0_CORE BIT(8)
 #define DAGU_VOTE_WRAP0_CORE_2X BIT(9)
 #define DAGU_VOTE_WRAP0_S0 BIT(10)
+#define DAGU_VOTE_WRAP0_S1 BIT(11)
+#define DAGU_VOTE_WRAP0_S3 BIT(13)
 #define DAGU_VOTE_WRAP0_S4 BIT(14)
 #define DAGU_VOTE_WRAP0_ALL                                                                        \
     (DAGU_VOTE_WRAP0_M_AHB | DAGU_VOTE_WRAP0_S_AHB | DAGU_VOTE_WRAP0_CORE | DAGU_VOTE_WRAP0_CORE_2X | \
      DAGU_VOTE_WRAP0_S4)
+/* The four CS35L41 speakers hang off SE1 (i2c@984000) and SE3 (i2c@98c000), so the audio
+ * probe needs the wrap0 fabric branches plus those two SE clocks and nothing else. */
+#define DAGU_VOTE_WRAP0_AUDIO                                                                      \
+    (DAGU_VOTE_WRAP0_M_AHB | DAGU_VOTE_WRAP0_S_AHB | DAGU_VOTE_WRAP0_CORE |                        \
+     DAGU_VOTE_WRAP0_CORE_2X | DAGU_VOTE_WRAP0_S1 | DAGU_VOTE_WRAP0_S3)
 /* Just enough for the fuel-gauge probe: the fabric branches SE0 sits behind. */
 #define DAGU_VOTE_WRAP0_FG                                                                         \
     (DAGU_VOTE_WRAP0_M_AHB | DAGU_VOTE_WRAP0_S_AHB | DAGU_VOTE_WRAP0_CORE | DAGU_VOTE_WRAP0_CORE_2X | \

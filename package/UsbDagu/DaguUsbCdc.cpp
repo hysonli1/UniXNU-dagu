@@ -1658,6 +1658,14 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
                                             VOID (*emit)(VOID *ctx, const CHAR8 *str),
                                             VOID *ctx) __attribute__((weak_import));
 
+// M2 Audio Phase A: the `audio.*` family from package/Audio (scripts/dagu/dagu-audio.py, force-loaded
+// through CONFIG_XNU_EXTRA_LD_ARCHIVES). Weak for the same reason as the sensors family above: the
+// console must answer every command it already owns when the audio archive is absent, and the audio
+// survey is only ever a read of what the boot loader left behind.
+extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
+                                          VOID (*emit)(VOID *ctx, const CHAR8 *str),
+                                          VOID *ctx) __attribute__((weak_import));
+
 static VOID daguHandleCommand(CHAR8 *raw)
 {
     DaguSession *sp = gSession;
@@ -1681,6 +1689,11 @@ static VOID daguHandleCommand(CHAR8 *raw)
     if (dagu_sensors_handle_command && dagu_sensors_handle_command(raw, usbLogCmdOut, &s.reply)) {
         return;
     }
+    // Audio Phase A: audio.survey / audio.amp / audio.help. This handler only claims the `audio.`
+    // family, so every command above and below is untouched.
+    if (dagu_audio_handle_command && dagu_audio_handle_command(raw, usbLogCmdOut, &s.reply)) {
+        return;
+    }
     if (daguStrEq(raw, "ping")) {
         s.reply.writeStr("[usb] PONG dagu\r\n");
     } else if (daguStrEq(raw, "features")) {
@@ -1690,6 +1703,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "trace.on trace.off trace.clear trace.status trace.dump trace.help "
             "hud.on hud.off hud.pos hud.status hud.help "
             "sensor.status sensor.lid sensor.orient sensor.motion sensor.help "
+            "audio.survey audio.amp audio.help "
             "screen.snapshot screen.start screen.stop screen.configure reboot.probe "
             "reboot reboot.fastboot reboot.bootloader poweroff\r\n");
     } else if (daguStrEq(raw, "help")) {
@@ -1701,6 +1715,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "hud.on hud.off hud.pos <tl|tr|bl|br> hud.status hud.help "
             "sensor.status sensor.lid <open|close|auto> "
             "sensor.orient <p|ll|lr|ud|raw X Y Z> sensor.motion <on|off|ts 0|1|2> sensor.help "
+            "audio.survey [run] audio.amp [probe|nopulse] audio.help "
             "screen.snapshot screen.start screen.stop screen.configure EDGE FPS "
             "reboot.probe reboot [normal|bootloader|fastboot] reboot.fastboot reboot.bootloader poweroff\r\n");
     } else if (daguStrEq(raw, "stats")) {

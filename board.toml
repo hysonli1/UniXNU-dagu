@@ -59,6 +59,7 @@ archives         = [
   "dagu/dagu-buttons.py",
   "dagu/dagu-usb.py",
   "dagu/dagu-sensors.py",
+  "dagu/dagu-audio.py",
 ]
 
 [kernel.embedded_components]
@@ -111,6 +112,7 @@ kernel_args     = [
   "dagu-buttons=1",
   "dagu-usb=1",
   "dagu-sensors=15",
+  "dagu-audio=3",
   "gpu-addon=1",
   "-v",
   "serial=3",

@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Build the M2 Audio Phase A stack for dagu (package/Audio) into build/dagu-audio/libDaguAudio.a.
+
+Phase A is the read-only survey: it reports what the boot loader left behind for the ADSP and
+whether the four CS35L41 answer, and changes nothing. The archive holds all of it:
+
+    kernel/   DaguAudioProbe.cpp      the `dagu-audio=<mask>` gate, the one survey thread, the
+                                     SMEM/SMP2P/QMP/cmd-db/PAS/firmware reads;
+    usb/      DaguAudioCommands.cpp   the `audio.*` console family (audio.survey, audio.amp);
+    amp/      DaguAudioAmpProbe.cpp   the two GENI engines and the four CS35L41 DEVID/REVID read;
+              DaguCs35l41Core.c       the pure register codec/route/patch tables;
+    ipc/      QcomSmem.c QcomSmp2p.c QcomQmp.c QcomMdt.c
+                                     the SMEM item reader, the SMP2P item layout, the AOSS QMP
+                                     mailbox (read-only probe) and the ELF32 MDT parser;
+    storage/  DaguFatFs.c             the zero-allocation FAT32/FAT16 reader for image/adsp.mdt.
+
+Three things this script decides, all of them deliberate:
+
+1. GeniI2c.c is NOT compiled here. package/Backlight/GeniI2c.c is already built into
+   libNativeLegacyDisplay.late.a (scripts/dagu/dagu-gop-display.py compiles it for the
+   backlight and defines _geni_i2c_* globally, and those symbols are in kernel.macho today).
+   Archiving a second copy would put two definitions of the same ten functions into the link;
+   DaguAudioAmpProbe.o therefore only *imports* geni_i2c_prepare/start_read_buffer/poll/...,
+   and the gate below fails the build if a member ever defines one of them again.
+
+2. Every object must carry no __DATA,__mod_init_func entry and no defined
+   __GLOBAL__sub_I_* symbol. This archive has no OSMetaClass and no IOKit class at all: the
+   probe only runs on a kernel thread and the console commands only print, so a static
+   initializer would mean a global constructor at kext load with nothing to gain.
+   scripts/dagu/dagu-sensors.py's docstring explains the one object there that legitimately
+   needs a slot; nothing here does.
+
+3. The archive is force-loaded by the board. Its only callers are the board glue
+   (dagu_audio_probe next to dagu_sensors_probe in Display/DaguDisplayGlue.cpp) and the USB
+   console (dagu_audio_handle_command through a weak import), so without -force_load no member
+   would ever be pulled in:
+       CONFIG_XNU_EXTRA_LD_ARCHIVES += -Wl,-force_load,<tree>/build/dagu-audio/libDaguAudio.a
+
+Archive scripts run with the build tree as cwd, which has no package/ directory, so the
+checkout is found through UNIXNU_DEVICE -- the variable the build exports for exactly this --
+as dagu-sensors.py and dagu-buttons.py do. Compile flags, defines and include paths come from
+one XNU compile record, so these objects are built exactly as the kernel builds them.
+"""
+import argparse
+import json
+import os
+import subprocess
+from pathlib import Path
+
+CXX_RECORD = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
+FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+         "-fno-exceptions", "-fno-rtti",
+         # The XNU record carries a C++ record's -std=gnu++2b; the four .c units in ipc/storage
+         # are C but compile cleanly as C++ (verified by hand and by the host tests), and the
+         # record's -xc++ forces that. Keep the two C++-only diagnostics the record implies.
+         "-Wno-c99-designator", "-Wno-reorder-init-list"]
+
+ARCHIVE_NAME = "libDaguAudio.a"
+OUTPUT_DIR = "build/dagu-audio"
+
+# (package/Audio subdirectory, file) -- compiled in place, staged never. Every one of them is a
+# plain TU: no OSMetaClass, no IOKit subclass, and all file-scope objects are constant- or
+# zero-initialised.
+SOURCES = [
+    ("kernel", "DaguAudioProbe.cpp"),
+    ("usb", "DaguAudioCommands.cpp"),
+    ("amp", "DaguAudioAmpProbe.cpp"),
+    ("amp", "DaguCs35l41Core.c"),
+    ("ipc", "QcomSmem.c"),
+    ("ipc", "QcomSmp2p.c"),
+    ("ipc", "QcomQmp.c"),
+    ("ipc", "QcomMdt.c"),
+    ("storage", "DaguFatFs.c"),
+]
+
+# The GENI I2C engine stays in libNativeLegacyDisplay.late.a (docstring rule 1): this archive
+# must only import these.
+FOREIGN_PROVIDER = "GeniI2c.c"
+FOREIGN_SYMBOL_PREFIX = "_geni_i2c_"
+
+# What the board glue and the console link against once the archive is built.
+REQUIRED = ["_dagu_audio_probe", "_dagu_audio_run_survey", "_dagu_audio_last_survey",
+            "_dagu_audio_handle_command", "_dagu_audio_amp_probe_run",
+            "_dagu_audio_amp_last_survey", "_dagu_fat_mount", "_dagu_fat_find_path",
+            "_qcom_smem_partition", "_qcom_smp2p_in_bits", "_qcom_qmp_probe", "_qcom_mdt_parse"]
+
+MOD_INIT_SECTION = "__mod_init_func"
+
+
+def command_for(record, source, destination, extra):
+    """Reuse one XNU compile record: same flags, defines and include paths as the kernel build."""
+    values = record["arguments"]
+    command, index = [], 0
+    while index < len(values):
+        value = values[index]
+        if value == record["file"]:
+            command.append(str(source))
+        elif value == "-o":
+            command += ["-o", str(destination)]
+            index += 1
+        elif value in ("-MF", "-MJ"):
+            index += 1
+        elif value == "-Xclang" and values[index + 1].startswith("-W"):
+            index += 1
+        elif not value.startswith("-W") and value not in ("-MD", "-MP"):
+            command.append(value)
+        index += 1
+    return command + list(extra)
+
+
+def run(command, cwd=None, log_path=None):
+    result = subprocess.run([str(part) for part in command], cwd=cwd, capture_output=True, text=True)
+    if log_path is not None:
+        log_path.write_text((result.stdout or "") + (result.stderr or ""))
+    return result
+
+
+def section_sizes(obj):
+    """Map every section name otool reports for the object to its size in bytes.
+
+    The section table is the only reliable statement about __DATA,__mod_init_func: nm does not
+    print section names for an object, so a stray initializer slot would be invisible to a
+    symbol-only check. Sizes matter, not names: one slot is one 8-byte function pointer.
+    """
+    result = subprocess.run(["xcrun", "otool", "-l", str(obj)], capture_output=True, text=True)
+    sizes, current = {}, None
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == "sectname":
+            current = fields[1]
+            sizes.setdefault(current, 0)
+        elif len(fields) == 2 and fields[0] == "size" and current is not None:
+            sizes[current] = int(fields[1], 16)
+            current = None
+    return sizes
+
+
+def symbols(target, global_only=True):
+    command = ["xcrun", "nm"] + (["-g"] if global_only else []) + [str(target)]
+    return subprocess.run(command, capture_output=True, text=True).stdout
+
+
+def defines_initializer(listing):
+    """True when the object *defines* a __GLOBAL__sub_I_* symbol (an undefined reference does not
+    count): every object in this archive must answer False."""
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and "__GLOBAL__sub_I" in fields[-1] and fields[-2] != "U":
+            return True
+    return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkout", type=Path,
+                        help="device repository root (default: $UNIXNU_DEVICE)")
+    parser.add_argument("--directory", type=Path, help=f"output directory (default: {OUTPUT_DIR})")
+    args = parser.parse_args()
+
+    tree = Path.cwd()
+    if not (tree / "build/xnu").is_dir():
+        raise SystemExit("run from the build tree (needs build/xnu)")
+
+    device = args.checkout or (Path(os.environ["UNIXNU_DEVICE"]).resolve()
+                               if os.environ.get("UNIXNU_DEVICE") else None)
+    if device is None:
+        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/Audio")
+    audio = device / "package/Audio"
+    for subdir, name in SOURCES:
+        if not (audio / subdir / name).is_file():
+            raise SystemExit(f"Audio source missing: {audio / subdir / name}")
+
+    record_path = tree / CXX_RECORD
+    if not record_path.is_file():
+        raise SystemExit(f"compile record missing: {record_path} (build the kernel once)")
+    record = json.loads(record_path.read_text().strip().rstrip(","))
+
+    out = (args.directory or tree / OUTPUT_DIR).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h".
+    # The subdirectories are added even though every source includes its neighbours relatively,
+    # so the archive also survives a future staging of these sources elsewhere.
+    includes = []
+    for path in (device / "package",
+                 device / "package/common",
+                 device / "package/common/qcom",
+                 device / "package/Backlight",
+                 audio / "board",
+                 audio / "ipc",
+                 audio / "storage",
+                 audio / "amp",
+                 audio / "kernel",
+                 audio / "usb"):
+        includes += ["-I", str(path)]
+
+    objects = []
+    for subdir, name in SOURCES:
+        obj = out / (Path(name).stem + ".o")
+        source = audio / subdir / name
+        result = run(command_for(record, source, obj, FLAGS + includes),
+                     cwd=record["directory"], log_path=out / (Path(name).stem + "-compile.log"))
+        if result.returncode:
+            raise SystemExit(f"{name} compile failed:\n" + (result.stdout or "")[-4000:]
+                             + (result.stderr or "")[-4000:])
+        objects.append(obj)
+
+    # ---- gates -----------------------------------------------------------------------------------
+    # No static constructor anywhere: nothing here owns a metaclass or a C++ global with a
+    # non-trivial initializer, so an initializer slot would be a bug (docstring rule 2).
+    for obj in objects:
+        entries = section_sizes(obj).get(MOD_INIT_SECTION, 0)
+        if entries:
+            raise SystemExit(f"{obj.name}: unexpected __DATA,{MOD_INIT_SECTION} ({entries} bytes); "
+                             "package/Audio has no class to register")
+        listing = symbols(obj, global_only=False)
+        if defines_initializer(listing):
+            raise SystemExit(f"{obj.name}: unexpected static initializer (__GLOBAL__sub_I_*)")
+        # The GENI I2C engine must not be duplicated (docstring rule 1): only imports allowed.
+        for line in listing.splitlines():
+            fields = line.split()
+            if (len(fields) >= 2 and fields[-2] not in ("U", "u")
+                    and fields[-1].startswith(FOREIGN_SYMBOL_PREFIX)):
+                raise SystemExit(f"{obj.name}: defines {fields[-1]}; {FOREIGN_PROVIDER} already "
+                                 "provides it through libNativeLegacyDisplay.late.a -- do not "
+                                 "archive a second copy")
+
+    archive = out / ARCHIVE_NAME
+    archive.unlink(missing_ok=True)
+    subprocess.run(["xcrun", "ar", "rcs", str(archive)] + [str(obj) for obj in objects], check=True)
+
+    listing = symbols(archive)
+    missing = [name for name in REQUIRED if name not in listing]
+    if missing:
+        raise SystemExit(f"{ARCHIVE_NAME} missing: " + ", ".join(missing))
+
+    print(f"DaguAudio: {archive} ({len(objects)} objects; force-load it, dagu_audio_probe is only "
+          "called from the board glue and dagu_audio_handle_command through a weak import)")
+
+
+if __name__ == "__main__":
+    main()
