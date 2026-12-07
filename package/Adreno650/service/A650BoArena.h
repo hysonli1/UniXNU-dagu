@@ -150,6 +150,16 @@ public:
     static constexpr UINT64 WindowStart() { return kBoWindowIova; }
     static constexpr UINT64 WindowBytes() { return kBoWindowBytes; }
 
+#ifndef DAGU_GPU_KERNEL
+    /* ---- host 单测专用入口（设备构建不编译）----
+     * host 上没有 IOKit，Alloc/ImportTask 都不存在，entries_ 永远是空的，于是
+     * Map/Unmap/Free 的 busy 占位与重叠判定在 host 上“无条目可跑”。这个入口只登记
+     * 一条**纯元数据** BO（pa/raw/extents 全 0，不分配任何物理内存），让并发 Map
+     * 的真时序能被真实驱动（见 tests/gpu_host_tests.cpp 的 A650BoArenaConcurrentMap）。
+     * 产品代码不得调用；名字里带 HostTest 就是为了让误用一眼可见。 */
+    Result SeedHostTestEntry(BYTES bytes, const VOID *owner, UINT64 *handle);
+#endif
+
 private:
     /* ---- GAP-09：BO 不再要求物理连续 ----
      * 快路径仍是一次 `IOMallocContiguous(bytes, 1 << align_log2)` 的**一整块**连续物理
@@ -197,9 +207,22 @@ private:
         bool   needs_cache_maint = false;
         /* ---- F3：两段式 Map 的占位标记 ----
          * Map 现在是“锁内校验 + 置位 → 锁外调 SMMU → 锁内回写结果”。`busy` 就是
-         * 这个中间态的占用标记：它挡住另一个线程同时 map 同一笔 BO，也挡住
-         * 同一区间的并发 map（重叠检查会把 busy 条目一并当已占区间看待）。 */
+         * 这个中间态的占用标记：它挡住另一个线程同时 map 同一笔 BO。
+         * `pending_iova` 是这个中间态里**真正的目标区间起点**：锁内通过全部校验、
+         * 置 busy 的同一处写入，回写 iova（成功）或撤销 busy（失败）的同一处清 0。
+         * 重叠检查**必须**读它：拿“当前请求的 iova”去顶替兄弟 BO 的起点，会让
+         * `iova < iova + other_bytes && iova < req_end` 数学恒真 —— 任何并发 Map
+         * （哪怕地址毫不相干）都被拒成 BadArgument，真机后果是 backboardd /
+         * SpringBoard 在 13–64 ms 内 SIGSEGV (xstat=0xb)。
+         * `busy` 有两个置位点，都**在同一处**写 `pending_iova`、在各自收尾时清 0：
+         *   ① Map 在锁内置位（pending_iova = 本次目标 iova），锁外 SMMU 映射后回写；
+         *   ② Unmap 在锁内把 iova 摘走的同时置位（pending_iova = 被拆的那段，因为它
+         *      已经不在 `iova` 字段上了），锁外 SMMU 拆除后清 0。
+         * Free 只**检查** busy（见 busy 直接返回 Busy），自己不解占；回收时整条 Entry
+         * 清零，两个字段自然归零。因此“busy 但 pending_iova == 0”今天不可能出现，
+         * Map 里的取值式仍保留了按 `iova` 回退的防御分支。 */
         bool   busy = false;
+        UINT64 pending_iova = 0;   /* busy 期间占用的区间起点（Map 目标 / Unmap 拆的那段）；0 = 无在途操作 */
         /* 客户端请求的叶子属性（GAP-10）：只要诊断用，映射失败时能直接看出
          * 是哪一组属性建的叶子。iova 提交后不再变化。 */
         UINT32 writeback = 0;

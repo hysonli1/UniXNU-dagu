@@ -521,6 +521,140 @@ static VOID A650BoArenaContract()
           "ImportTask rejected while arena not ready");
 }
 
+/* ---- 并发 BoMap 的重叠判定（2026-12-08 真机缺陷）----
+ * 同一连接两个线程并发 BoMap 时，忙态兄弟 BO 的 iova 还是 0，而旧代码用**本次请求的**
+ * iova 顶替它的区间起点 ⇒ `iova < iova + other_bytes && iova < req_end` 恒真，地址
+ * 毫不相干的并发 Map 也被拒成 kIOReturnBadArgument；真机 6 次 `other_busy=1` 中有
+ * 3 次在 13–64 ms 内直接把 backboardd / SpringBoard 打崩（SIGSEGV xstat=0xb）。
+ * 修复后忙态条目读它自己的 `pending_iova`。
+ *
+ * host 上没有 IOKit（Alloc/ImportTask 不可用），所以用 SeedHostTestEntry 只登记元数据
+ * 条目；时序用“SMMU 回调里重入 arena.Map”复现：外层 Map 已在锁内置好 busy +
+ * pending_iova 并释放了锁，此刻才调 MapUnprivAttrs —— 这正是真机里第二个线程看到
+ * 的那个窗口，不需要真线程就能把判据钉死。 */
+class ReentrantSmmu final : public GpuSmmu {
+public:
+    using Hook = VOID (*)(VOID *cookie);
+    Result Probe(const GpuPlatformData &) override { return Result::Ok; }
+    Result Start() override { return Result::Ok; }
+    Result InitContext() override { return Result::Ok; }
+    Result Map(UINT64, UINT64, BYTES) override
+    {
+        ++maps;
+        return Result::Ok;
+    }
+    Result MapUnprivAttrs(UINT64, UINT64, BYTES, UINT32, UINT32) override
+    {
+        ++maps;
+        /* 只重入一次：内层 Map 也会走到这里，再重入就是无限递归。 */
+        if (Hook h = hook) {
+            hook = nullptr;
+            h(cookie);
+        }
+        return Result::Ok;   /* 外层自己的映射永远成功：判定只看重入进去那次的结果 */
+    }
+    /* 与 Map 同一个钩子语义，但挂在 Unmap 上：此时 iova 已被摘走、busy +
+     * pending_iova 仍占着那段 VA（页表还没拆完），任何重入 Map 都不该拿到同一区间。 */
+    VOID Unmap(UINT64, BYTES) override
+    {
+        ++unmaps;
+        if (Hook h = uhook) {
+            uhook = nullptr;
+            h(ucookie);
+        }
+    }
+    VOID Reset() override {}
+
+    Hook hook = nullptr;
+    VOID *cookie = nullptr;
+    Hook uhook = nullptr;
+    VOID *ucookie = nullptr;
+    UINT32 maps = 0;
+    UINT32 unmaps = 0;
+};
+
+struct ConcurrentMapCtx {
+    A650BoArena *arena;
+    UINT64 handle;      /* 在 SMMU 回调里重入 Map 的那笔 BO */
+    UINT64 iova;
+    const VOID *owner;
+    Result inner = Result::Argument;
+    BOOL ran = false;
+};
+
+static VOID ConcurrentMapHook(VOID *cookie)
+{
+    ConcurrentMapCtx *ctx = static_cast<ConcurrentMapCtx *>(cookie);
+    ctx->ran = true;
+    ctx->inner = ctx->arena->Map(ctx->handle, ctx->iova, 1, 1, 3, ctx->owner);
+}
+
+static VOID A650BoArenaConcurrentMap()
+{
+    static int owner;   /* 同一个“连接实例”：真机上并发 BoMap 就发生在同一连接内 */
+    const UINT64 va_a = A650BoArena::kBoWindowIova + 0x10000;
+    const UINT64 va_b = A650BoArena::kBoWindowIova + 0x40000;   /* 与 va_a 不重叠 */
+    ReentrantSmmu smmu;
+    A650BoArena arena;
+    Check(arena.Init(&smmu) == Result::Ok, "concurrent-map arena ready");
+    UINT64 a = 0, b = 0;
+    Check(arena.SeedHostTestEntry(0x2000, &owner, &a) == Result::Ok, "seed BO A (8 KiB)");
+    Check(arena.SeedHostTestEntry(0x1000, &owner, &b) == Result::Ok, "seed BO B (4 KiB)");
+    Check(a && b && a != b, "seeded handles are distinct");
+
+    /* (a) 兄弟 BO 正在 Map 到 va_a（busy，pending_iova = va_a）时，并发 Map 一段
+     * **不重叠**的 va_b 必须成功 —— 旧代码在这里必拒（恒真判据）。 */
+    ConcurrentMapCtx disjoint{&arena, b, va_b, &owner};
+    smmu.hook = ConcurrentMapHook;
+    smmu.cookie = &disjoint;
+    Check(arena.Map(a, va_a, 1, 1, 3, &owner) == Result::Ok, "outer map to va_a succeeds");
+    Check(disjoint.ran, "concurrent map ran inside the SMMU callback");
+    Check(disjoint.inner == Result::Ok, "concurrent disjoint map is accepted (no false reject)");
+    Check(smmu.maps == 2, "both maps reached the SMMU (inner one was not rejected early)");
+    UINT64 got = 0;
+    Check(arena.Lookup(a, &got, nullptr, &owner) == Result::Ok && got == va_a,
+          "BO A is mapped at va_a");
+    Check(arena.Lookup(b, &got, nullptr, &owner) == Result::Ok && got == va_b,
+          "BO B is mapped at va_b");
+
+    /* 回到“两张 BO 都未映射”的状态，重叠用例才走 pending_iova 分支（否则已提交的
+     * iova 也会命中，测不到修复点）。 */
+    Check(arena.Unmap(a, &owner) == Result::Ok, "unmap A");
+    Check(arena.Unmap(b, &owner) == Result::Ok, "unmap B");
+    Check(arena.Lookup(a, &got, nullptr, &owner) == Result::Ok && got == 0, "A is unmapped");
+
+    /* (b) 同一个忙态窗口里，并发 Map 与 va_a 重叠的区间必须拒绝 —— 真重叠不能漏。 */
+    ConcurrentMapCtx overlap{&arena, b, va_a + 0x1000, &owner};
+    smmu.hook = ConcurrentMapHook;
+    smmu.cookie = &overlap;
+    Check(arena.Map(a, va_a, 1, 1, 3, &owner) == Result::Ok, "outer map to va_a retried");
+    Check(overlap.ran, "overlapping concurrent map ran inside the SMMU callback");
+    Check(overlap.inner == Result::Argument,
+          "concurrent map overlapping the in-flight va_a is refused");
+    Check(arena.Lookup(b, &got, nullptr, &owner) == Result::Ok && got == 0,
+          "refused BO B stays unmapped");
+
+    /* (c) 正在 Unmap 的那段区间也不能被并发 Map 抢走：Unmap 在锁内把 iova 摘走，
+     * busy + pending_iova 继续占位，直到锁外 smmu_->Unmap 返回。旧实现这段窗口里
+     * iova 已变成“空闲”，并发 Map 会把新 PTE 写进正在被拆的页表。 */
+    ConcurrentMapCtx during_unmap{&arena, b, va_a, &owner};
+    smmu.uhook = ConcurrentMapHook;
+    smmu.ucookie = &during_unmap;
+    Check(arena.Unmap(a, &owner) == Result::Ok, "unmap A runs to completion");
+    Check(during_unmap.ran, "concurrent map ran inside the SMMU unmap callback");
+    Check(during_unmap.inner == Result::Argument,
+          "concurrent map of the range being unmapped is refused");
+    Check(arena.Lookup(b, &got, nullptr, &owner) == Result::Ok && got == 0,
+          "BO B is still unmapped after the refused remap");
+    /* 拆除真的完成后占位要收尾：同一个 VA 现在可以映射成功。 */
+    Check(arena.Map(b, va_a, 1, 1, 3, &owner) == Result::Ok,
+          "the range is free again once the unmap has finished");
+
+    /* 收尾：连接关闭回收路径也要跑一遍（host Free 只 Unmap + 清槽，不碰 IOKit）。 */
+    Check(arena.ReleaseAllFor(&owner) == 2, "both BOs released for the owner");
+    Check(arena.Live() == 0, "arena is empty after release");
+}
+
 static VOID A650LayoutContract()
 {
     using namespace dagu_gpu;
@@ -975,6 +1109,7 @@ INT32 main()
     A650MemoryRegions();
     A650LayoutContract();
     A650BoArenaContract();
+    A650BoArenaConcurrentMap();
     A650PageTableContract();
     VtcrEncoding();
     A650CpPoisonLatch();

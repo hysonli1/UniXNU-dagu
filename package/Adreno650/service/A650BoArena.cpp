@@ -266,6 +266,7 @@ Result A650BoArena::Alloc(BYTES size, UINT32 align_log2, BOOL contiguous, UINT64
     e.owner_client = owner;             /* F2：归属在分配时就定下，客户端无法改写 */
     e.owner_pid    = pid;               /* 仅日志诊断 */
     e.busy         = false;
+    e.pending_iova = 0;                 /* 未映射、也不在 Map 中：没有在途区间 */
     ++live_;
     LockRelease();
 
@@ -283,6 +284,38 @@ Result A650BoArena::Alloc(BYTES size, UINT32 align_log2, BOOL contiguous, UINT64
     return Result::Unsupported;   /* host 构建不分配物理内存 */
 #endif
 }
+
+#ifndef DAGU_GPU_KERNEL
+/* host 单测入口（设备构建不编译）：见头文件注释。故意不复用 Alloc —— 它在 host 上
+ * 整段是 IOKit 代码，直接返回 Unsupported，测试就没有条目去驱动 Map 的并发判据了。
+ * 这里只登记元数据：pa/raw/extents 全 0，不分配任何物理内存，也不假装能当 BO 用
+ * 做 IOFree（host 的 Free 本身就不碰 IOKit）。 */
+Result A650BoArena::SeedHostTestEntry(BYTES bytes, const VOID *owner, UINT64 *handle)
+{
+    if (!smmu_ || !handle) return Result::Argument;
+    if (ValidateAlloc(bytes, kMinAlignLog2) != Result::Ok) return Result::Argument;
+    LockAcquire();
+    UINT32 slot = kMaxBo;
+    for (UINT32 i = 0; i < kMaxBo; i++) {
+        if (!entries_[i].handle) { slot = i; break; }
+    }
+    if (slot == kMaxBo) { LockRelease(); return Result::MemoryFailed; }
+    if (!generations_[slot]) generations_[slot] = 1;
+    Entry &e = entries_[slot];
+    e = Entry{};
+    const UINT64 h = MakeHandle(slot, generations_[slot]);
+    e.handle       = h;
+    e.token        = slot + 1;   /* 与 Alloc 一致：CPU 映射 token = slot + 1 */
+    e.bytes        = bytes;
+    e.owner_client = owner;
+    e.busy         = false;
+    e.pending_iova = 0;
+    ++live_;
+    LockRelease();
+    *handle = h;
+    return Result::Ok;
+}
+#endif
 
 #ifdef DAGU_GPU_KERNEL
 namespace {
@@ -437,6 +470,7 @@ Result A650BoArena::ImportTask(void *task, UINT64 address, UINT64 bytes, const V
     e.owner_client = owner;
     e.owner_pid    = pid;
     e.busy         = false;
+    e.pending_iova = 0;                  /* 同上：导入 BO 同样从“不忙 / 无在途区间”开始 */
     ++live_;
     const UINT32 live_now = live_;
     LockRelease();
@@ -710,7 +744,10 @@ Result A650BoArena::HandleForToken(UINT32 token, UINT64 *handle, const VOID *own
  *
  * 为什么必须有 busy：重叠检查读的是 entries_[i].iova，而 iova 要等 SMMU 映射成功
  * 才写回。两个线程同时 map 同一区间时，第二个线程在第一个还没写回 iova 之前看到
- * 的是"空区间"，于是两张 BO 的 PTE 互相覆盖。busy 把这段空窗填上。 */
+ * 的是"空区间"，于是两张 BO 的 PTE 互相覆盖。busy 把这段空窗填上。
+ * 光有 busy 不够：那个中间态的区间**起点**必须另存 —— 就是 `pending_iova`。
+ * 旧实现用“当前请求的 iova”去顶替忙态兄弟的起点，使重叠判据退化成恒真式
+ * （`iova < iova + other_bytes` 永远成立），任何并发 Map 都被拒（真机 xstat=0xb）。 */
 Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 writeback,
                         UINT32 shareability, const VOID *owner,
                         UINT64 window_iova, BYTES window_bytes)
@@ -786,15 +823,28 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
     /* C6（crash-path-audit 首次真机证据）：两笔 BO 的 iova 区间在屏幕上出现重叠
      * （[0x70800000,+0x8000) 与 [0x70805000,+0x20000) 重叠 0x3000）。PTE 写入是直接
      * 覆写，重叠会让后者的 PTE 覆盖前者，前者随后 Free 时又清掉后者的 PTE。
-     * 这里做**重叠拒绝**：任一已映射（或正在映射，busy）的 BO 与请求区间相交即拒绝。 */
+     * 这里做**重叠拒绝**：任一已映射（或正在映射，busy）的 BO 与请求区间相交即拒绝。
+     *
+     * 忙态条目必须读它**自己**的 `pending_iova`，绝不能读本次请求的 `iova`：
+     * 后者会让判据对任何请求恒真（`iova < iova + other_bytes` 永远成立），把地址
+     * 毫不相干的并发 Map 也拒成 BadArgument（真机 backboardd/SIGSEGV xstat=0xb）。
+     * 这不会回绕：`iova` 刚被上面的减法校验过；忙态条目的 `pending_iova` 走的是同一套
+     * 校验（窗口 + bo_bytes），已映射条目的 `iova + bytes` 在它自己 Map 时也同样校验过。
+     * 仍然留一道防御：条目被写坏到 `other + bytes` 溢出时跳过它，不让判据恒真/恒假。 */
     {
         const UINT64 req_end = iova + bo_bytes;         /* 上面已用减法校验过，不会回绕 */
         for (UINT32 i = 0; i < kMaxBo; i++) {
             const Entry &other_e = entries_[i];
             if (&other_e == &me || (!other_e.handle)) continue;
-            const UINT64 other = (other_e.busy && other_e.owner_client == owner) ? iova : other_e.iova;
+            /* 忙态（正在 Map）读它的目标起点，否则读已提交的 iova。
+             * 不再按 owner 过滤：VA 空间是全设备共享的一张页表，别人连接的忙态
+             * 照样可能撞上这次请求。旧代码对“别人的忙态”直接跳过（other = 0），
+             * 那是一处漏判。 */
+            const UINT64 other = (other_e.busy && other_e.pending_iova) ? other_e.pending_iova
+                                                                       : other_e.iova;
             if (!other) continue;
-            const UINT64 other_end = (other_e.busy && other_e.owner_client == owner) ? iova + other_e.bytes : other + other_e.bytes;
+            if (other_e.bytes > ~0ull - other) continue;   /* 记账损坏：跳过，不让判据溢出 */
+            const UINT64 other_end = other + other_e.bytes;
             if (iova < other_end && other < req_end) {
                 /* 拒绝，并且**永远**拒绝。
                  *
@@ -835,9 +885,12 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
             }
         }
     }
-    /* 登记属性并占位（**所有**拒绝分支都已在上面返回，这里之后必须走到收尾）。 */
+    /* 登记属性并占位（**所有**拒绝分支都已在上面返回，这里之后必须走到收尾）。
+     * `pending_iova` 与 `busy` 必须**同一处**置位：重叠检查靠它看这段在途区间，
+     * 否则中间态的区间起点就丢了（旧实现只能拿本次请求的 iova 顶替 ⇒ 恒真误拒）。 */
     const bool needs_maint = me.imported && !me.read_only && ((permissions & 2u) != 0) && (writeback == 0);
     me.busy              = true;
+    me.pending_iova      = iova;
     me.writeback         = writeback;
     me.shareability      = shareability;
     me.needs_cache_maint = needs_maint;
@@ -903,14 +956,18 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
 #ifdef DAGU_GPU_KERNEL
     if (segs && segs != segs_local) IOFree(segs, (vm_size_t)(seg_count * sizeof(Extent)));
 #endif
-    /* ---- 第三段：锁内回写结果 ---- */
+    /* ---- 第三段：锁内回写结果 ----
+     * `pending_iova` 与 `busy` 必须**同一处**清除：成功时区间已经落到 iova（之后的
+     * 重叠检查读 iova 就够了），失败时这张 BO 回到“未映射”态、区间也不再占用。
+     * 漏清会让下一次 Map 的重叠检查把一段已释放的 VA 当成在途区间，把别人误拒。 */
     LockAcquire();
     if (r == Result::Ok) {
         me.iova = iova;
     } else {
         me.needs_cache_maint = false;
     }
-    me.busy = false;
+    me.busy         = false;
+    me.pending_iova = 0;
     const UINT32 extents = me.extent_count;
     const UINT64 bytes_now = me.bytes;
     const UINT64 pa_now = me.pa;
@@ -937,7 +994,11 @@ Result A650BoArena::Unmap(UINT64 handle, const VOID *owner)
 {
     if (!smmu_ || !handle) return Result::Argument;
     /* 两段式：锁内校验并把 iova 摘出来（同时清零，防止另一个线程在 SMMU 还没
-     * 解除映射时把它当成“已解除”并复用该区间），锁外才调 smmu_->Unmap。 */
+     * 解除映射时把它当成“已解除”并复用该区间），锁外才调 smmu_->Unmap。
+     * 注意“清 iova”不等于“区间已空闲”：PTE 也还在，直到锁外那次 Unmap 做完。
+     * 所以这段时间必须继续占用区间：iova 置 0，起点挂在 `pending_iova` 上并置
+     * `busy`，让并发 Map 的重叠检查把这段 VA 当成已占（否则它会往正在被拆的
+     * 页表里建新 PTE，留下一半的假映射）。收尾在锁外 Unmap 完成后统一清。 */
     UINT64 iova = 0;
     BYTES bytes = 0;
     BOOL mismatch = false;
@@ -956,6 +1017,8 @@ Result A650BoArena::Unmap(UINT64 handle, const VOID *owner)
             iova = ep->iova;
             bytes = ep->bytes;
             ep->iova = 0;
+            ep->busy         = true;        /* 区间仍占用，直到锁外的 smmu_->Unmap 返回 */
+            ep->pending_iova = iova;
         }
     }
     LockRelease();
@@ -967,6 +1030,14 @@ Result A650BoArena::Unmap(UINT64 handle, const VOID *owner)
     }
     if (!iova) return Result::Argument;
     smmu_->Unmap(iova, bytes);
+    /* 收尾：PTE 已拆完，区间真正释放。busy 期间 Free 会直接返回 Busy（ReleaseAllFor
+     * 也会跳过它），所以槽位不可能被回收/复用，按句柄重查是安全的。 */
+    LockAcquire();
+    if (Entry *done = SlotLocked(handle)) {
+        done->busy         = false;
+        done->pending_iova = 0;
+    }
+    LockRelease();
     LOG_VERBOSE(TAG_GPU, GPU_BO, "unmap handle=0x%llx iova=0x%llx\n",
                 (unsigned long long)handle, (unsigned long long)iova);
     return Result::Ok;
@@ -1160,6 +1231,8 @@ Result A650BoArena::Free(UINT64 handle, const VOID *owner)
         taken = *ep;
         const UINT32 slot = (UINT32)(ep - entries_);
         if (++generations_[slot] == 0) generations_[slot] = 1;   /* generation 0 保留给"空槽" */
+        /* 整条清空：handle/iova/bytes 以外，`busy` 与 `pending_iova` 也一并归零
+         * （Entry{} 的默认成员初始化）——否则下一个抢占该槽的 BO 会带着“在途区间”。 */
         *ep = Entry{};
         if (live_) --live_;
     }
