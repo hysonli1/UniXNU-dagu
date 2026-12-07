@@ -127,7 +127,14 @@ volatile UINT32 gTipUps;
  * SpringBoard's bottom/edge gesture recognizers (unlock, Home, App Switcher) require contacts
  * starting within ~48 panel pixels of any screen edge to carry kIOHIDDigitizerEventFromEdgeTip
  * (0x800) for their entire lifetime (including lift). Stock IOHIDEventDriver never sets this bit;
- * wrap its dispatchEvent (IOHIDEventService vtable slot 198) in a per-instance vtable copy. */
+ * wrap its dispatchEvent (IOHIDEventService vtable slot 198) in a per-instance vtable copy.
+ *
+ * TOUCH ONLY -- do not reuse, move or generalise this namespace. `gInstallStarted` below is a single
+ * global latch: the first IOHIDEventDriver found wins, so calling install() from any other owned device
+ * (M1 P0-4's three DaguSensorHid instances are keyboard-first too, and look identical from here) would
+ * latch onto that device's driver and silently leave the digitizer without edge gestures. The motion
+ * stack therefore carries its own copy of this technique in package/Sensors/hub/DaguSensorHid.cpp
+ * (per-driver, three slots, no shared latch). Touch keeps this one; motion never touches it. */
 namespace edge {
 
 constexpr UINT32 kSlots = 224u;

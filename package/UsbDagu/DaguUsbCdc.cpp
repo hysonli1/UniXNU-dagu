@@ -1689,7 +1689,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "log replay log.on log.off log.help log.level log.status log.list log.enable log.screen "
             "trace.on trace.off trace.clear trace.status trace.dump trace.help "
             "hud.on hud.off hud.pos hud.status hud.help "
-            "sensor.status sensor.lid sensor.help "
+            "sensor.status sensor.lid sensor.orient sensor.motion sensor.help "
             "screen.snapshot screen.start screen.stop screen.configure reboot.probe "
             "reboot reboot.fastboot reboot.bootloader poweroff\r\n");
     } else if (daguStrEq(raw, "help")) {
@@ -1699,7 +1699,8 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "log.help / log.level <mod> <v|d|i|w|e> <mask> / log.status / log.list / log.enable / log.screen "
             "trace.on trace.off trace.clear trace.status trace.dump [N] trace.help "
             "hud.on hud.off hud.pos <tl|tr|bl|br> hud.status hud.help "
-            "sensor.status sensor.lid <open|close|auto> sensor.help "
+            "sensor.status sensor.lid <open|close|auto> "
+            "sensor.orient <p|ll|lr|ud|raw X Y Z> sensor.motion <on|off|ts 0|1|2> sensor.help "
             "screen.snapshot screen.start screen.stop screen.configure EDGE FPS "
             "reboot.probe reboot [normal|bootloader|fastboot] reboot.fastboot reboot.bootloader poweroff\r\n");
     } else if (daguStrEq(raw, "stats")) {

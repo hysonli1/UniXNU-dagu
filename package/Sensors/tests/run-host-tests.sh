@@ -18,6 +18,19 @@ if [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1; then
     fi
 fi
 
+# ld64 refuses an undefined *weak* function reference that ELF links happily and evaluates to
+# 0, so on Darwin the hub's optional hook groups (hall, power source, motion) would force every
+# test to define all of them. -U marks exactly those symbols as allowed-undefined: they still
+# read as address 0, which is what makes the hub's `!= nullptr` guards answer "not loaded", and
+# every other symbol stays link-checked. Empty on ELF, where no help is needed.
+WEAK_FLAG=
+if [ "$(uname -s)" = "Darwin" ]; then
+    WEAK_FLAG="-Wl,-U,_dagu_hall_set_override -Wl,-U,_dagu_power_source_match_status"
+    WEAK_FLAG="$WEAK_FLAG -Wl,-U,_dagu_sensor_motion_set_orient -Wl,-U,_dagu_sensor_motion_set_raw"
+    WEAK_FLAG="$WEAK_FLAG -Wl,-U,_dagu_sensor_motion_set_enabled -Wl,-U,_dagu_sensor_motion_set_ts_mode"
+    WEAK_FLAG="$WEAK_FLAG -Wl,-U,_dagu_sensor_motion_get_status"
+fi
+
 # 1. Pure hardware core tests (Hall debounce, dual BQ27Z561 1S2P, SMB5 decode).
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG -std=c++17 -Wall -Wextra -Werror \
@@ -31,7 +44,7 @@ $CXX $SYSROOT_FLAG -std=c++17 -Wall -Wextra -Werror \
 
 # 2. Sensor Hub hosted tests (snapshot/USB commands/weak hooks).
 # shellcheck disable=SC2086
-$CXX $SYSROOT_FLAG -std=c++17 -Wall -Wextra -Werror \
+$CXX $SYSROOT_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
     -DDAGU_SENSORS_HOSTED -DDEBUGUTIL_HOSTED -include cstdlib \
     -I"$REPO/package/common" \
     -I"$REPO/package/common/DebugUtil" \
@@ -43,3 +56,21 @@ $CXX $SYSROOT_FLAG -std=c++17 -Wall -Wextra -Werror \
     "$REPO/package/common/DebugUtil/DebugTrace.cpp" \
     -o "$OUT/sensors-hub-test"
 "$OUT/sensors-hub-test"
+
+# 3. Motion persona (P0-4): the pure gravity/report core plus the `sensor.orient` /
+#    `sensor.motion` dispatch. Links DaguSensorHub.cpp a second time, with the motion hooks
+#    strongly defined by the test, so the "driver linked" branch is exercised too (section 2
+#    covers the opposite case, where the hooks are absent).
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
+    -DDAGU_SENSORS_HOSTED -DDEBUGUTIL_HOSTED -include cstdlib \
+    -I"$REPO/package/common" \
+    -I"$REPO/package/common/DebugUtil" \
+    -I"$SENSORS/hub" \
+    "$SENSORS/tests/sensors_motion_test.cpp" \
+    "$SENSORS/hub/DaguSensorHub.cpp" \
+    "$REPO/package/common/DebugUtil/DebugUtil.cpp" \
+    "$REPO/package/common/DebugUtil/DebugConsole.cpp" \
+    "$REPO/package/common/DebugUtil/DebugTrace.cpp" \
+    -o "$OUT/sensors-motion-test"
+"$OUT/sensors-motion-test"

@@ -200,6 +200,47 @@ static BOOL NextToken(const CHAR8 **cursor, CHAR8 *dst, UINTN cap)
     return true;
 }
 
+/* Signed decimal for `sensor.orient raw X Y Z`. Deliberately strict: a partial or out-of-range
+ * token ("12ab", "99999") must fail instead of clamping, because a silently clamped axis looks
+ * like a working bench override and would send a wrong gravity vector to the HID stack. */
+static BOOL ParseInt16(const CHAR8 *s, INT16 *out)
+{
+    if ((s == nullptr) || (out == nullptr) || (*s == '\0')) {
+        return false;
+    }
+
+    const CHAR8 *p = s;
+    BOOL negative = false;
+    if ((*p == '-') || (*p == '+')) {
+        negative = (*p == '-');
+        ++p;
+    }
+    if ((*p < '0') || (*p > '9')) {
+        return false;
+    }
+
+    INT32 acc = 0;
+    while ((*p >= '0') && (*p <= '9')) {
+        acc = (acc * 10) + (INT32)(*p - '0');
+        if (acc > 32768) {
+            return false; /* only -32768 is a legal 5-digit magnitude */
+        }
+        ++p;
+    }
+    if (*p != '\0') {
+        return false; /* trailing garbage */
+    }
+
+    if (negative) {
+        acc = -acc;
+    }
+    if ((acc < -32768) || (acc > 32767)) {
+        return false;
+    }
+    *out = (INT16)acc;
+    return true;
+}
+
 /* Cheap ownership check before the exact-name compares: only lines whose first seven bytes
  * are "sensor." can be ours, so `hud.status`, `log.list` and the rest are rejected with a
  * handful of compares and can never be swallowed by this handler. */
@@ -277,6 +318,22 @@ static VOID EmitStatus(EmitFn emit, VOID *ctx)
                    (UINT32)snap.pmic.qcStatus, (UINT32)snap.pmic.powerPath,
                    (UINT32)snap.pmic.jeitaTemp);
     emit(ctx, buf);
+
+    /* P0-4: the motion persona is a separate, optional link (DaguSensorHid.cpp), so this line
+     * exists only when that driver answers. No hook = no line: an all-zero motion row would
+     * read as "accelerometer present but stuck" and send a debugging session the wrong way. */
+    DaguMotionStatus motion = {};
+    if ((dagu_sensor_motion_get_status != nullptr) && dagu_sensor_motion_get_status(&motion)) {
+        (VOID)snprintf(buf, sizeof(buf),
+                       "[sensor] motion on=%u st=%u ori=%s ts=%u gv=(%d,%d,%d) rep=%u err=%u"
+                       " tsi=%u\r\n",
+                       (UINT32)motion.enabled, (UINT32)motion.stamped,
+                       dagu_motion_orient_name(motion.orient), (UINT32)motion.tsMode,
+                       (INT32)motion.gx, (INT32)motion.gy, (INT32)motion.gz,
+                       (UINT32)motion.reports, (UINT32)motion.errors,
+                       (UINT32)motion.tsInjected);
+        emit(ctx, buf);
+    }
 }
 
 } /* namespace */
@@ -416,7 +473,9 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
 
     if (StrEqNoCase(token, "sensor.help")) {
         emit(ctx,
-             "[sensor] commands: sensor.status | sensor.lid <open|close|auto> | sensor.help\r\n");
+             "[sensor] commands: sensor.status | sensor.lid <open|close|auto> |"
+             " sensor.orient <p|ll|lr|ud> | sensor.orient raw <x> <y> <z> |"
+             " sensor.motion <on|off> | sensor.motion ts <0|1|2> | sensor.help\r\n");
         return true;
     }
 
@@ -446,6 +505,125 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
         CHAR8 buf[64];
         (VOID)snprintf(buf, sizeof(buf), "[sensor] lid override=%u (%s)\r\n",
                        (UINT32)mode, LidModeName(mode));
+        emit(ctx, buf);
+        return true;
+    }
+
+    if (StrEqNoCase(token, "sensor.orient")) {
+        CHAR8 arg[16];
+        if (!NextToken(&cursor, arg, sizeof(arg))) {
+            emit(ctx, "[sensor] usage: sensor.orient <p|ll|lr|ud|raw X Y Z>\r\n");
+            return true;
+        }
+
+        CHAR8 buf[80];
+
+        /* `raw` bypasses the four buckets: the bench supplies a literal gravity vector, e.g.
+         * to replay a dump captured elsewhere or to park the pointer at a known spot. */
+        if (StrEqNoCase(arg, "raw")) {
+            CHAR8 xs[12];
+            CHAR8 ys[12];
+            CHAR8 zs[12];
+            INT16 x = 0;
+            INT16 y = 0;
+            INT16 z = 0;
+            if (!NextToken(&cursor, xs, sizeof(xs)) || !NextToken(&cursor, ys, sizeof(ys)) ||
+                !NextToken(&cursor, zs, sizeof(zs)) ||
+                !ParseInt16(xs, &x) || !ParseInt16(ys, &y) || !ParseInt16(zs, &z)) {
+                emit(ctx, "[sensor] usage: sensor.orient raw <x> <y> <z> (signed INT16)\r\n");
+                return true;
+            }
+            if (dagu_sensor_motion_set_raw == nullptr) {
+                emit(ctx, "[sensor] motion driver not loaded, raw vector not applied\r\n");
+                return true;
+            }
+            dagu_sensor_motion_set_raw(x, y, z);
+            (VOID)snprintf(buf, sizeof(buf), "[sensor] orient=%s gv=(%d,%d,%d)\r\n",
+                           dagu_motion_orient_name(DAGU_ORIENT_CUSTOM),
+                           (INT32)x, (INT32)y, (INT32)z);
+            emit(ctx, buf);
+            return true;
+        }
+
+        UINT8 orient = DAGU_ORIENT_PORTRAIT;
+        if (StrEqNoCase(arg, "p") || StrEqNoCase(arg, "portrait") || StrEqNoCase(arg, "0")) {
+            orient = DAGU_ORIENT_PORTRAIT;
+        } else if (StrEqNoCase(arg, "ll") || StrEqNoCase(arg, "left") || StrEqNoCase(arg, "1")) {
+            orient = DAGU_ORIENT_LANDSCAPE_LEFT;
+        } else if (StrEqNoCase(arg, "lr") || StrEqNoCase(arg, "right") || StrEqNoCase(arg, "2")) {
+            orient = DAGU_ORIENT_LANDSCAPE_RIGHT;
+        } else if (StrEqNoCase(arg, "ud") || StrEqNoCase(arg, "upside") || StrEqNoCase(arg, "3")) {
+            orient = DAGU_ORIENT_UPSIDE_DOWN;
+        } else {
+            emit(ctx, "[sensor] invalid orient (expected p|ll|lr|ud|raw X Y Z)\r\n");
+            return true;
+        }
+
+        if (dagu_sensor_motion_set_orient == nullptr) {
+            emit(ctx, "[sensor] motion driver not loaded, orient not applied\r\n");
+            return true;
+        }
+        dagu_sensor_motion_set_orient(orient);
+
+        /* Echo the vector the driver will publish, straight from the pure helper: it proves
+         * the console and the HID path agree on the mapping without waiting for a report. */
+        const DaguMotionVec3 gv = dagu_motion_gravity_for_orient(orient);
+        (VOID)snprintf(buf, sizeof(buf), "[sensor] orient=%s gv=(%d,%d,%d)\r\n",
+                       dagu_motion_orient_name(orient),
+                       (INT32)gv.x, (INT32)gv.y, (INT32)gv.z);
+        emit(ctx, buf);
+        return true;
+    }
+
+    if (StrEqNoCase(token, "sensor.motion")) {
+        CHAR8 arg[16];
+        if (!NextToken(&cursor, arg, sizeof(arg))) {
+            emit(ctx, "[sensor] usage: sensor.motion <on|off> | sensor.motion ts <0|1|2>\r\n");
+            return true;
+        }
+
+        CHAR8 buf[96];
+
+        if (StrEqNoCase(arg, "ts")) {
+            CHAR8 modeArg[8];
+            INT16 parsed = 0;
+            if (!NextToken(&cursor, modeArg, sizeof(modeArg)) ||
+                !ParseInt16(modeArg, &parsed) || (parsed < 0) || (parsed > 2)) {
+                emit(ctx, "[sensor] usage: sensor.motion ts <0|1|2>\r\n");
+                return true;
+            }
+            const UINT8 tsMode = (UINT8)parsed;
+            if (dagu_sensor_motion_set_ts_mode == nullptr) {
+                emit(ctx, "[sensor] motion driver not loaded, ts mode not applied\r\n");
+                return true;
+            }
+            dagu_sensor_motion_set_ts_mode(tsMode);
+
+            /* Print the usage the mode maps to (0 = no timestamp field at all), so the
+             * descriptor side can be checked against the report side from one console line. */
+            (VOID)snprintf(buf, sizeof(buf), "[sensor] motion ts=%u usage=0x%x/%u\r\n",
+                           (UINT32)tsMode, (UINT32)DAGU_MOTION_TS_USAGE_PAGE,
+                           (UINT32)dagu_motion_ts_usage_for_mode(tsMode));
+            emit(ctx, buf);
+            return true;
+        }
+
+        BOOL enable;
+        if (StrEqNoCase(arg, "on") || StrEqNoCase(arg, "1")) {
+            enable = true;
+        } else if (StrEqNoCase(arg, "off") || StrEqNoCase(arg, "0")) {
+            enable = false;
+        } else {
+            emit(ctx, "[sensor] invalid motion state (expected on|off|ts 0|1|2)\r\n");
+            return true;
+        }
+
+        if (dagu_sensor_motion_set_enabled == nullptr) {
+            emit(ctx, "[sensor] motion driver not loaded, state not applied\r\n");
+            return true;
+        }
+        dagu_sensor_motion_set_enabled(enable);
+        (VOID)snprintf(buf, sizeof(buf), "[sensor] motion enabled=%u\r\n", (UINT32)enable);
         emit(ctx, buf);
         return true;
     }

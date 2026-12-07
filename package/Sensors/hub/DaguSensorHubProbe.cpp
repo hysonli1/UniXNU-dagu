@@ -30,6 +30,7 @@
 #include "DaguSensorHub.h"
 #include "DaguLidClamshell.h"
 #include "DaguPowerSource.h"
+#include "DaguSensorHid.h"
 #include "../dagu/DaguHall.h"
 #include "../dagu/DaguFuelGauge.h"
 #include "../qcom/DaguPmicPower.h"
@@ -50,6 +51,8 @@ static volatile UINT32 gProbeStarted = 0;
  * "capacity moves in the status bar" and "a poll thread that never stops touching the bus". */
 static constexpr UINT32 kSlowTicks = 200u;
 static constexpr UINT32 kTickMs = 10u;
+/* The motion HID reports at 25 Hz: four 10 ms ticks, matching the reference gts7xlwifi cadence. */
+static constexpr UINT32 kMotionTicks = 4u;
 
 static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
 {
@@ -69,13 +72,20 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
     /* One power source for both halves of the battery picture; it publishes nothing until the first real
      * fuel sample arrives, so starting it here is not the same as telling the UI anything. */
     const BOOL powerStarted = (fuelOk || pmicOk) && dagu_power_source_start();
+    /* The synthetic motion persona is the only IOKit class here besides DaguPowerSource, and it is by far
+     * the slowest to come up: it loads IOHIDFamily + IOHIDEventDriver, stages its metaclass between
+     * preModLoad/postModLoad and waits up to 5 s for IOHIDResource. So it starts after the collectors --
+     * that wait must not delay the hall heartbeat or the first battery publish -- and a false result is
+     * exactly as non-fatal as a dead gauge: the rest of the hub keeps running. */
+    const BOOL motionOk = ((mask & DAGU_SENS_MOTION) != 0u) && dagu_sensor_hid_start();
 
-    LOG_INFO(TAG_SENSOR, SENSOR_HUB, "probe started mask=0x%x hall=%u fuel=%u pmic=%u ps=%u\n", (UINT32)mask,
-             (UINT32)hallOk, (UINT32)fuelOk, (UINT32)pmicOk, (UINT32)powerStarted);
+    LOG_INFO(TAG_SENSOR, SENSOR_HUB, "probe started mask=0x%x hall=%u fuel=%u pmic=%u ps=%u motion=%u\n",
+             (UINT32)mask, (UINT32)hallOk, (UINT32)fuelOk, (UINT32)pmicOk, (UINT32)powerStarted,
+             (UINT32)motionOk);
 
     /* Nothing came up: do not hold a kernel thread for the whole boot, and do not let `sensor.status` claim
      * samples that will never arrive. */
-    if (!hallOk && !fuelOk && !pmicOk) {
+    if (!hallOk && !fuelOk && !pmicOk && !motionOk) {
         return;
     }
 
@@ -114,6 +124,13 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
             }
         }
 
+        /* Motion feeds the owned HID devices on every other tick: the gravity vector only has to be
+         * re-stated, never changed, so 50 Hz keeps every rotation consumer happy at half the cost of
+         * running it on the hall heartbeat. */
+        if (motionOk && (tick % kMotionTicks) == 0u) {
+            dagu_sensor_hid_tick();
+        }
+
         IOSleep(kTickMs);
     }
 }
@@ -122,9 +139,9 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
 
 extern "C" VOID dagu_sensors_probe(VOID)
 {
-    /* `dagu-sensors=<mask>`: 1 hall, 2 fuel, 4 PMIC (DaguSensorTypes.h), 7 = P0 default. Absent or zero
-     * means the sensors are not part of this boot; nothing below runs, and the archive stays inert even
-     * though the board glue force-loads it. */
+    /* `dagu-sensors=<mask>`: 1 hall, 2 fuel, 4 PMIC, 8 motion (DaguSensorTypes.h), 15 = P0 default.
+     * Absent or zero means the sensors are not part of this boot; nothing below runs, and the archive
+     * stays inert even though the board glue force-loads it. */
     UINT32 mask = 0;
     if (!PE_parse_boot_argn("dagu-sensors", &mask, sizeof(mask))) {
         return;
@@ -138,11 +155,13 @@ extern "C" VOID dagu_sensors_probe(VOID)
         return;
     }
 
-    /* Default log mask for this module: the four sub-bits the sensors print (hub/hall/fuel/pmic) get I/W/E,
-     * read back and OR-ed so no earlier module's mask is dropped. `dagu-log-sensor-{v,d,i,w,e}` overrides. */
+    /* Default log mask for this module: the five sub-bits the sensors print (hub/hall/fuel/pmic/motion) get
+     * I/W/E, read back and OR-ed so no earlier module's mask is dropped. `dagu-log-sensor-{v,d,i,w,e}`
+     * overrides; motion's 50 Hz stream is VERBOSE, so it stays quiet unless asked for. */
     {
         const UINT64 ownSubs = DEBUGUTIL_SUB_BIT(SENSOR_HUB) | DEBUGUTIL_SUB_BIT(SENSOR_HALL) |
-                               DEBUGUTIL_SUB_BIT(SENSOR_FUEL) | DEBUGUTIL_SUB_BIT(SENSOR_PMIC);
+                               DEBUGUTIL_SUB_BIT(SENSOR_FUEL) | DEBUGUTIL_SUB_BIT(SENSOR_PMIC) |
+                               DEBUGUTIL_SUB_BIT(SENSOR_MOTION);
         constexpr UINT32 levels = MASK_I | MASK_W | MASK_E;
         for (UINT32 lvl = LVL_V; lvl < LVL_COUNT; lvl++) {
             if ((levels & (1u << lvl)) == 0u) continue;

@@ -20,6 +20,7 @@
 #ifndef DAGU_SENSOR_HUB_H
 #define DAGU_SENSOR_HUB_H
 
+#include "DaguMotionCore.h"
 #include "DaguSensorTypes.h"
 #include "types.h"
 
@@ -46,7 +47,10 @@ VOID dagu_sensor_hub_update_pmic(const DaguPmicSample *s, BOOL ok);
 VOID dagu_sensor_hub_snapshot(DaguSensorSnapshot *out);
 
 /* Console command handler for the `sensor.*` family:
- *   sensor.status | sensor.lid <open|close|auto> | sensor.help
+ *   sensor.status | sensor.lid <open|close|auto>
+ *   sensor.orient <p|ll|lr|ud> | sensor.orient raw <x> <y> <z>
+ *   sensor.motion <on|off> | sensor.motion ts <0|1|2>
+ *   sensor.help
  * Returns true only for those commands. Any other line -- including a `sensor.` command
  * this revision does not know -- returns false, so the caller's dispatcher keeps ownership
  * of everything it normally handles. */
@@ -59,5 +63,25 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
  * must still answer (with "not loaded" / -1) on a build that has neither. */
 extern "C" VOID dagu_hall_set_override(UINT8 mode) __attribute__((weak));
 extern "C" INT32 dagu_power_source_match_status(VOID) __attribute__((weak));
+
+/* ---- M1 P0-4: the synthetic motion persona -------------------------------- */
+
+/* dagu has no readable accelerometer, so motion here is a scenario driver: the orientation
+ * the bench selects becomes a gravity vector published through a HID device
+ * (DaguSensorHid.cpp). The hub only routes console commands into it, which is why these are
+ * weak like the hooks above -- that driver may simply not be linked in.
+ *
+ * The four setters mirror the four things `sensor.orient` / `sensor.motion` can change; each
+ * is also reachable through the boot args the driver itself parses, so the console is a
+ * debug affordance, not the only way in. */
+extern "C" VOID dagu_sensor_motion_set_orient(UINT8 orient) __attribute__((weak));
+extern "C" VOID dagu_sensor_motion_set_raw(INT16 x, INT16 y, INT16 z) __attribute__((weak));
+extern "C" VOID dagu_sensor_motion_set_enabled(BOOL enabled) __attribute__((weak));
+extern "C" VOID dagu_sensor_motion_set_ts_mode(UINT8 tsMode) __attribute__((weak));
+
+/* Fill `out` with the driver's live state; true only when the driver answers. A null hook or
+ * a false return makes `sensor.status` print no motion line at all, rather than a row of
+ * zeroes that would read as "device present but dead". */
+extern "C" BOOL dagu_sensor_motion_get_status(DaguMotionStatus *out) __attribute__((weak));
 
 #endif /* DAGU_SENSOR_HUB_H */
