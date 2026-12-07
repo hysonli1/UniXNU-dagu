@@ -157,12 +157,12 @@ BOOL gFromEdge[kContacts] = {};
 volatile UINT32 gStats[4] = {};   // [0] installed, [1] contacts begun, [2] edge contacts, [3] skipped
 
 template <typename R, typename... A>
-R call(void *object, UINT32 slot, A... args)
+R call(VOID *object, UINT32 slot, A... args)
 {
-    return reinterpret_cast<R (*)(void *, A...)>((*reinterpret_cast<UINTN **>(object))[slot])(object, args...);
+    return reinterpret_cast<R (*)(VOID *, A...)>((*reinterpret_cast<UINTN **>(object))[slot])(object, args...);
 }
 
-BOOL mark(void *child)
+BOOL mark(VOID *child)
 {
     if (call<UINT32, IOOptionBits>(child, kGetType, 0) != kDigitizer) return false;
     const UINT32 index = (UINT32)call<INT32, UINT32, IOOptionBits>(child, kGetInteger, kFieldIndex, 0);
@@ -180,19 +180,20 @@ BOOL mark(void *child)
         gStats[1] = begun;
         if (gFromEdge[index]) gStats[2] = gStats[2] + 1u;
         if (begun <= kEdgeLogLimit) {
-            LOG_S_INFO(TAG_TOUCH, "hid", "edge begin #%u idx=%u mask=0x%x x=%d y=%d edge=%d (edged=%u skip=%u)\n",
-                       begun, index, mask, x, y, gFromEdge[index] ? 1 : 0, gStats[2], gStats[3]);
+            LOG_DEBUG(TAG_TOUCH, TOUCH_HID,
+                      "edge begin #%u idx=%u mask=0x%x x=%d y=%d edge=%d (edged=%u skip=%u)\n", begun,
+                      index, mask, x, y, gFromEdge[index] ? 1 : 0, gStats[2], gStats[3]);
         }
     }
     const BOOL edged = gFromEdge[index];
     if (edged) {
-        call<void, UINT32, INT32, IOOptionBits>(child, kSetInteger, kFieldMask, (INT32)(mask | kFromEdgeTip), 0);
+        call<VOID, UINT32, INT32, IOOptionBits>(child, kSetInteger, kFieldMask, (INT32)(mask | kFromEdgeTip), 0);
     }
     if (!touch && (mask & kMaskTouch) != 0u) gFromEdge[index] = false;
     return edged;
 }
 
-void dispatch(IOService *self, OSObject *event, IOOptionBits options)
+VOID dispatch(IOService *self, OSObject *event, IOOptionBits options)
 {
     if (event != nullptr && call<UINT32, IOOptionBits>(event, kGetType, 0) == kDigitizer) {
         /* IOHIDEvent::_children sits at +24 in IOHIDFamily-2031.120.4. */
@@ -209,21 +210,21 @@ void dispatch(IOService *self, OSObject *event, IOOptionBits options)
             }
             if (any) {
                 const UINT32 mask = (UINT32)call<INT32, UINT32, IOOptionBits>(event, kGetInteger, kFieldMask, 0);
-                call<void, UINT32, INT32, IOOptionBits>(event, kSetInteger, kFieldMask, (INT32)(mask | kFromEdgeTip),
+                call<VOID, UINT32, INT32, IOOptionBits>(event, kSetInteger, kFieldMask, (INT32)(mask | kFromEdgeTip),
                                                         0);
             }
         } else if (children == nullptr) {
             (void)mark(event);
         }
     }
-    reinterpret_cast<void (*)(IOService *, OSObject *, IOOptionBits)>(gOriginalDispatch)(self, event, options);
+    reinterpret_cast<VOID (*)(IOService *, OSObject *, IOOptionBits)>(gOriginalDispatch)(self, event, options);
 }
 
-void install(IORegistryEntry *driver)
+VOID install(IORegistryEntry *driver)
 {
     if (driver == nullptr) return;
     const OSMetaClass *meta = driver->getMetaClass();
-    const char *name = meta != nullptr ? meta->getClassName() : nullptr;
+    const CHAR8 *name = meta != nullptr ? meta->getClassName() : nullptr;
     if (name == nullptr || strcmp(name, "IOHIDEventDriver") != 0) return;
     if (__atomic_exchange_n(&gInstallStarted, true, __ATOMIC_ACQ_REL)) return;
 
@@ -239,8 +240,8 @@ void install(IORegistryEntry *driver)
     __asm__ volatile("dmb ish" ::: "memory");
     *reinterpret_cast<UINTN **>(driver) = copy;
     gStats[0] = 1u;
-    LOG_S_INFO(TAG_TOUCH, "hid", "edge wrapper installed on %s (slot=%u edge=%d/%d)\n", name, kDispatch, kEdgeX,
-               kEdgeY);
+    LOG_DEBUG(TAG_TOUCH, TOUCH_HID, "edge wrapper installed on %s (slot=%u edge=%d/%d)\n", name, kDispatch,
+              kEdgeX, kEdgeY);
 }
 
 }  // namespace edge
@@ -266,7 +267,7 @@ private:
         return handleReport(report, kIOHIDReportTypeInput, 0);
     }
 
-    static IOReturn touchAction(OSObject *owner, void *arg0, void *, void *, void *)
+    static IOReturn touchAction(OSObject *owner, VOID *arg0, VOID *, VOID *, VOID *)
     {
         DaguHidInput *self = OSDynamicCast(DaguHidInput, owner);
         const HxTouchFrame *frame = static_cast<const HxTouchFrame *>(arg0);
@@ -364,18 +365,18 @@ private:
     /* The button driver's thread (DaguButtonsRuntime.cpp) calls buttonSend on every change of the pressed set.
      * Report ID 2's Consumer collection is the descriptor's second collection; its four one-bit fields make the
      * whole payload one byte, so the report is { report id, bits } and nothing else. */
-    static IOReturn buttonAction(OSObject *owner, void *arg0, void *, void *, void *)
+    static IOReturn buttonAction(OSObject *owner, VOID *arg0, VOID *, VOID *, VOID *)
     {
         DaguHidInput *self = OSDynamicCast(DaguHidInput, owner);
         if (self == nullptr) return kIOReturnBadArgument;
-        return (IOReturn)self->buttonSendLocked((UINT32)(uintptr_t)arg0 & DAGU_BTN_MASK);
+        return (IOReturn)self->buttonSendLocked((UINT32)(UINTPTR)arg0 & DAGU_BTN_MASK);
     }
 
     INT32 buttonSend(UINT32 mask)
     {
         if (inputLoop == nullptr) return kIOReturnNotReady;
         return (INT32)inputLoop->runAction(&DaguHidInput::buttonAction, this,
-                                           reinterpret_cast<void *>((uintptr_t)(mask & DAGU_BTN_MASK)));
+                                           reinterpret_cast<VOID *>((UINTPTR)(mask & DAGU_BTN_MASK)));
     }
 
     /* Runs on inputLoop's gate, like touchSendLocked(). A report with no event driver behind it would sit in the
@@ -446,18 +447,18 @@ public:
          * fingers are ever down together for UIKit (no pinch, no system gestures). */
         setProperty("DigitizerCollectionDispatch", true);
         if (!IOHIDDevice::start(provider)) return false;
-        LOG_S_INFO(TAG_TOUCH, "hid", "digitizer service started (report %u, %u fingers)\n", kReportId,
-                   kFingers);
+        LOG_DEBUG(TAG_TOUCH, TOUCH_HID, "digitizer service started (report %u, %u fingers)\n", kReportId,
+                  kFingers);
         return true;
     }
 
-    void stop(IOService *provider) override
+    VOID stop(IOService *provider) override
     {
         OSSafeReleaseNULL(inputLoop);
         IOHIDDevice::stop(provider);
     }
 
-    void free() override
+    VOID free() override
     {
         OSSafeReleaseNULL(inputLoop);
         IOHIDDevice::free();
@@ -504,7 +505,7 @@ extern "C" BOOL dagu_hid_input_start(IOService *provider)
     if (__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE)) return gDevice != nullptr;
     __atomic_store_n(&gStarted, true, __ATOMIC_RELEASE);
     if (provider == nullptr) {
-        LOG_S_ERROR(TAG_TOUCH, "hid", "no provider; digitizer not created\n");
+        LOG_ERROR(TAG_TOUCH, TOUCH_HID, "no provider; digitizer not created\n");
         return false;
     }
 
@@ -515,8 +516,8 @@ extern "C" BOOL dagu_hid_input_start(IOService *provider)
     BOOL attached = valid && device->attach(provider);
     BOOL started = attached && device->start(provider);
     if (!started) {
-        LOG_S_ERROR(TAG_TOUCH, "hid", "digitizer start failed (init=%u attach=%u)\n", (UINT32)valid,
-                    (UINT32)attached);
+        LOG_ERROR(TAG_TOUCH, TOUCH_HID, "digitizer start failed (init=%u attach=%u)\n", (UINT32)valid,
+                  (UINT32)attached);
         if (attached) device->detach(provider);
         OSSafeReleaseNULL(device);
         return false;
@@ -524,6 +525,7 @@ extern "C" BOOL dagu_hid_input_start(IOService *provider)
     /* The device lives for the boot: it stays attached, so the probe's provider reference is not needed; the
      * class' own free() releases the work loop with it. */
     gDevice = device;
-    LOG_S_INFO(TAG_TOUCH, "hid", "digitizer started on %s\n", provider->getName());
+    LOG_INFO(TAG_TOUCH, TOUCH_HID, "digitizer published on %s (report %u, %u fingers)\n",
+             provider->getName(), kReportId, kFingers);
     return true;
 }

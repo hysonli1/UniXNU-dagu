@@ -78,7 +78,7 @@ public:
     /* ---- 并发（F3 / C2）----
      * 这把锁只保护**元数据**（entries_ / generations_ / live_ / next_kernel_iova_）。
      * 严格两段式纪律：任何 IOFreeContiguous / descriptor->release() /
-     * smmu_->Map|Unmap / LOG_S_* 都必须在**锁外**执行 —— 它们会阻塞或重新进入
+     * smmu_->Map|Unmap / LOG_* 都必须在**锁外**执行 —— 它们会阻塞或重新进入
      * 本类。做法一律是“持锁把槽位摘出到局部副本，解完锁再释放”。
      * 不在内核构建时 lock_ 为 nullptr，所以 host 单线程测试与之前行为一致。 */
     VOID LockAcquire();
@@ -216,7 +216,7 @@ private:
     Entry *SlotLocked(UINT64 handle);
     /* 导入 / 拒绝归属：`owner == nullptr` 只用于内核自检。与条目比 3 种情况：
      *   条目无主（内核内部缓冲，AllocMapped 建的） → 任何 owner 都不许碰；
-     *   条目有主但不等                             → 拒绝并记 LOG_S_ERROR（F2）；
+     *   条目有主但不等                             → 拒绝并记 LOG_ERROR(TAG_GPU, GPU_BO)（F2）；
      *   相等或 owner==nullptr                      → 放行。 */
     static BOOL OwnedByLocked(const Entry &e, const void *owner);
 

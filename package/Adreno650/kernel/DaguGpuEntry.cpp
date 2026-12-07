@@ -16,7 +16,7 @@ using namespace dagu_gpu;
 
 VOID KernelSink(VOID *, const CHAR8 *line)
 {
-    LOG_S_DEBUG(TAG_GPU, "trace", "%s\n", line);
+    LOG_VERBOSE(TAG_GPU, GPU_TRACE, "%s\n", line);
 }
 
 VOID KernelSpin(VOID *)
@@ -49,11 +49,14 @@ GpuTraceFlags MakeFlags(const EntryArgs &a)
 
 DaguTrace MakeTrace(const EntryArgs &a)
 {
-    DebugUtil::InitFromBootArgs();
-    UINT32 explicitGpuMask = 0;
-    if (a.diag == 1 && !PE_parse_boot_argn("dagu-log-gpu", &explicitGpuMask, sizeof(explicitGpuMask))) {
-        DebugUtil::SetLevel(TAG_GPU, MASK_ALL);
+    /* 模块默认掩码：I/W/E 常开，V/D 由 boot-arg 单独打开（全 0 起步是通用约定）。 */
+    DebugUtil::SetMasks(TAG_GPU, MASK_I | MASK_W | MASK_E, MASK_SUB_ALL);
+    if (a.diag == 1) {
+        /* dagu-gpu-diag=1 等价于旧的“全开”：诊断时把 V/D 也打开。 */
+        DebugUtil::SetMasks(TAG_GPU, MASK_V | MASK_D | MASK_I | MASK_W | MASK_E, MASK_SUB_ALL);
     }
+    /* 逐级 boot-arg 覆写（dagu-log-gpu-{v,d,i,w,e}）必须放在默认掩码之后。 */
+    DebugUtil::ApplyBootArgs(TAG_GPU, MASK_ALL);
     return DaguTrace(KernelSink, nullptr, MakeFlags(a), KernelSpin, nullptr);
 }
 
@@ -70,21 +73,26 @@ extern "C" INT32 dagu_gpu_start_run(void)
     GpuDevice *device = new GpuDevice(*board, *trace);
     if (!trace || !board || !device) return (INT32)Result::MemoryFailed;
 
+    LOG_INFO(TAG_GPU, GPU_START, "GPU bring-up start (probe -> init -> gmu -> engine)\n");
+    const CHAR8 *stage = "probe";
     Result r = device->ProbeDevices();
-    LOG_S_INFO(TAG_GPU, "start", "probe: %s\n", ResultName(r));
     if (r == Result::Ok) {
+        stage = "init";
         r = device->Init();
-        LOG_S_INFO(TAG_GPU, "start", "init: %s\n", ResultName(r));
     }
     if (r == Result::Ok) {
+        stage = "gmu";
         r = device->StartGmu();
-        LOG_S_INFO(TAG_GPU, "start", "gmu: %s\n", ResultName(r));
     }
     if (r == Result::Ok) {
+        stage = "engine";
         r = device->StartEngine();
-        LOG_S_INFO(TAG_GPU, "start", "engine: %s\n", ResultName(r));
     }
-    LOG_S_INFO(TAG_GPU, "start", "result=%s (device kept for the user client)\n", ResultName(r));
+    if (r == Result::Ok) {
+        LOG_INFO(TAG_GPU, GPU_START, "GPU bring-up ready: engine up, device kept for the user client\n");
+    } else {
+        LOG_ERROR(TAG_GPU, GPU_START, "GPU bring-up failed at %s: %s\n", stage, ResultName(r));
+    }
     return (INT32)r;
 }
 

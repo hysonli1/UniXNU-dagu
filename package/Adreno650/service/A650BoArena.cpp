@@ -79,7 +79,7 @@ void MaintainPhysicalRange(UINT64 physical, BYTES bytes)
  * 只在内核构建里有实体；host 构建是空实现（单线程单测，且不能链接 IOKit）。
  * 铁律：持锁区间内**只**碰 entries_/generations_/live_/next_kernel_iova_。
  * IOMallocContiguous、IODeviceMemory::map、descriptor->release()、
- * smmu_->Map/Unmap（会做 MMIO 并且自己带锁）、LOG_S_* 一律放到锁外。 */
+ * smmu_->Map/Unmap（会做 MMIO 并且自己带锁）、LOG_* 一律放到锁外。 */
 VOID A650BoArena::LockAcquire()
 {
 #ifdef DAGU_GPU_KERNEL
@@ -104,7 +104,7 @@ Result A650BoArena::Init(GpuSmmu *smmu)
     if (!lock_) {
         lock_ = IOLockAlloc();
         if (!lock_) {
-            LOG_S_ERROR(TAG_GPU, "bo", "arena Init: IOLockAlloc failed (no mutex)\n");
+            LOG_ERROR(TAG_GPU, GPU_BO, "arena Init: IOLockAlloc failed (no mutex)\n");
             return Result::MemoryFailed;
         }
     }
@@ -253,7 +253,7 @@ Result A650BoArena::Alloc(BYTES size, UINT32 align_log2, BOOL contiguous, UINT64
         if (tmp.descriptor) reinterpret_cast<IOMemoryDescriptor *>(tmp.descriptor)->release();
         if (map) map->release();
         if (tmp.raw) IOFreeContiguous(tmp.raw, (vm_size_t)bytes);
-        LOG_S_ERROR(TAG_GPU, "bo", "alloc refused: all %u slots are in use (live=%u)\n",
+        LOG_ERROR(TAG_GPU, GPU_BO, "alloc refused: all %u slots are in use (live=%u)\n",
                     kMaxBo, (UINT32)live_);
         return Result::MemoryFailed;   /* 槽位用完，明确失败不覆盖 */
     }
@@ -270,7 +270,7 @@ Result A650BoArena::Alloc(BYTES size, UINT32 align_log2, BOOL contiguous, UINT64
     LockRelease();
 
     *handle = h;
-    LOG_S_DEBUG(TAG_GPU, "bo", "alloc handle=0x%llx pa=0x%llx bytes=0x%llx %s owner=%p pid=%d live=%u\n",
+    LOG_VERBOSE(TAG_GPU, GPU_BO, "alloc handle=0x%llx pa=0x%llx bytes=0x%llx %s owner=%p pid=%d live=%u\n",
                (unsigned long long)e.handle, (unsigned long long)e.pa,
                (unsigned long long)e.bytes, fragmented ? "fragmented" : "contiguous",
                owner, pid, (UINT32)live_);
@@ -372,7 +372,7 @@ Result A650BoArena::ImportTask(void *task, UINT64 address, UINT64 bytes, const V
             (IOByteCount)offset, &segLen, kIOMemoryMapperNone);
         if (!physical || (physical & (kPageSize - 1)) || segLen < kPageSize ||
             physical >= pa_limit || kPageSize > pa_limit - physical) {
-            LOG_S_ERROR(TAG_GPU, "bo",
+            LOG_ERROR(TAG_GPU, GPU_BO,
                         "import bad phys: offset=0x%llx pa=0x%llx segLen=0x%llx limit=0x%llx\n",
                         (unsigned long long)offset, (unsigned long long)physical,
                         (unsigned long long)segLen, (unsigned long long)pa_limit);
@@ -443,7 +443,7 @@ Result A650BoArena::ImportTask(void *task, UINT64 address, UINT64 bytes, const V
 
     *outHandle = h;
     setDiag(19, kIOReturnSuccess);
-    LOG_S_DEBUG(TAG_GPU, "bo",
+    LOG_VERBOSE(TAG_GPU, GPU_BO,
                 "import handle=0x%llx bytes=0x%llx extents=%u ro=%u owner=%p pid=%d live=%u\n",
                 (unsigned long long)h, (unsigned long long)bytes, n, read_only ? 1u : 0u,
                 owner, pid, live_now);
@@ -526,7 +526,7 @@ Result A650BoArena::AllocFragmented(BYTES bytes, Entry *e, UINT64 handle)
     const UINT32 table_bytes = cap * (UINT32)sizeof(Extent);
     Extent *ext = reinterpret_cast<Extent *>(IOMalloc((vm_size_t)table_bytes));
     if (!ext) {
-        LOG_S_ERROR(TAG_GPU, "bo", "fragmented alloc: extent table IOMalloc(0x%x) failed\n",
+        LOG_ERROR(TAG_GPU, GPU_BO, "fragmented alloc: extent table IOMalloc(0x%x) failed\n",
                     table_bytes);
         return Result::MemoryFailed;
     }
@@ -547,7 +547,7 @@ Result A650BoArena::AllocFragmented(BYTES bytes, Entry *e, UINT64 handle)
         void *raw = IOMallocContiguous((vm_size_t)kChunkBytes[pick], kPageSize, &phys);
         if (!raw) {
             if (pick + 1 >= kChunkLevels) break;      /* 4 KiB 也拿不到：只能放弃 */
-            LOG_S_DEBUG(TAG_GPU, "bo",
+            LOG_VERBOSE(TAG_GPU, GPU_BO,
                         "fragmented alloc: chunk 0x%llx unavailable (have 0x%llx/0x%llx), "
                         "degrade to 0x%llx\n",
                         (unsigned long long)kChunkBytes[pick], (unsigned long long)got,
@@ -570,7 +570,7 @@ Result A650BoArena::AllocFragmented(BYTES bytes, Entry *e, UINT64 handle)
             if (ext[i].raw) IOFreeContiguous(ext[i].raw, (vm_size_t)ext[i].bytes);
         }
         IOFree(ext, (vm_size_t)table_bytes);
-        LOG_S_ERROR(TAG_GPU, "bo",
+        LOG_ERROR(TAG_GPU, GPU_BO,
                     "fragmented alloc failed: got 0x%llx of 0x%llx in %u extents (cap=%u)\n",
                     (unsigned long long)got, (unsigned long long)bytes, n, cap);
         return Result::MemoryFailed;
@@ -583,7 +583,7 @@ Result A650BoArena::AllocFragmented(BYTES bytes, Entry *e, UINT64 handle)
     e->raw          = nullptr;     /* 慢路径没有“一整块”，释放走 FreeExtents */
 
     if (BuildDescriptor(e) != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "bo", "fragmented alloc: descriptor for %u extents failed\n", n);
+        LOG_ERROR(TAG_GPU, GPU_BO, "fragmented alloc: descriptor for %u extents failed\n", n);
         FreeExtents(e);
         return Result::MemoryFailed;
     }
@@ -597,13 +597,13 @@ Result A650BoArena::AllocFragmented(BYTES bytes, Entry *e, UINT64 handle)
         if (ext[i].bytes > largest) largest = ext[i].bytes;
     }
     /* 真机判据：出现这行就是慢路径命中（快路径打的是“alloc ... pa=... bytes=...”）。 */
-    LOG_S_DEBUG(TAG_GPU, "bo",
+    LOG_VERBOSE(TAG_GPU, GPU_BO,
                 "alloc handle=0x%llx bytes=0x%llx fragmented: %u extents (largest=0x%x)\n",
                 (unsigned long long)handle, (unsigned long long)bytes, n, largest);
     /* 段数少时把每段打出来（判读用）；最碎的情况（上千段）会刷屏，不打印。 */
     if (n <= 8) {
         for (UINT32 i = 0; i < n; i++) {
-            LOG_S_DEBUG(TAG_GPU, "bo", "  extent[%u] handle=0x%llx pa=0x%llx bytes=0x%x\n",
+            LOG_VERBOSE(TAG_GPU, GPU_BO, "  extent[%u] handle=0x%llx pa=0x%llx bytes=0x%x\n",
                        i, (unsigned long long)handle, (unsigned long long)ext[i].pa, ext[i].bytes);
         }
     }
@@ -627,7 +627,7 @@ Result A650BoArena::MapExtents(const Extent *segs, UINT32 count, UINT64 iova,
              * [iova+off, iova+off+seg.bytes) 里，只回滚 [iova, iova+off) 会留下指向
              * 已释放物理页的有效叶子（页表级 UAF）。所以整段区间一起清。 */
             if (off + seg.bytes) smmu_->Unmap(iova, off + seg.bytes);
-            LOG_S_ERROR(TAG_GPU, "bo",
+            LOG_ERROR(TAG_GPU, GPU_BO,
                         "map refused by smmu (r=%d, fragmented): iova=0x%llx "
                         "extent=%u/%u pa=0x%llx seg=0x%x mapped=0x%llx (rolled back)\n",
                         (int)r, (unsigned long long)iova,
@@ -677,7 +677,7 @@ Result A650BoArena::HandleForToken(UINT32 token, UINT64 *handle, const VOID *own
     LockRelease();
     if (!found) {
         if (found_owner) {
-            LOG_S_ERROR(TAG_GPU, "bo",
+            LOG_ERROR(TAG_GPU, GPU_BO,
                         "token %u belongs to another connection (owner=%p caller=%p): refused\n",
                         token, found_owner, owner);
         }
@@ -692,7 +692,7 @@ Result A650BoArena::HandleForToken(UINT32 token, UINT64 *handle, const VOID *own
  * 注意：宏只在**锁外**使用（日志会拿 console 锁，不能在本类的临界区里调）。 */
 #define DAGU_MAP_REFUSE(why)                                                                     \
     do {                                                                                         \
-        LOG_S_ERROR(TAG_GPU, "bo",                                                               \
+        LOG_ERROR(TAG_GPU, GPU_BO,                                                               \
                     "map refused (%s): handle=0x%llx iova=0x%llx perms=%u wb=%u share=%u "       \
                     "bytes=0x%llx window=[0x%llx,0x%llx)\n",                                    \
                     why, (unsigned long long)handle, (unsigned long long)iova, permissions,       \
@@ -745,7 +745,7 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
     if (!OwnedByLocked(me, owner)) {
         const VOID *holder = me.owner_client;
         LockRelease();
-        LOG_S_ERROR(TAG_GPU, "bo",
+        LOG_ERROR(TAG_GPU, GPU_BO,
                     "map refused (F2: handle=0x%llx belongs to another connection owner=%p caller=%p)\n",
                     (unsigned long long)handle, holder, owner);
         return Result::Argument;
@@ -754,7 +754,7 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
     if (me.iova) {
         const UINT64 at = me.iova;
         LockRelease();
-        LOG_S_ERROR(TAG_GPU, "bo", "map refused (already mapped at 0x%llx): handle=0x%llx "
+        LOG_ERROR(TAG_GPU, GPU_BO, "map refused (already mapped at 0x%llx): handle=0x%llx "
                     "requested iova=0x%llx\n", (unsigned long long)at,
                     (unsigned long long)handle, (unsigned long long)iova);
         return Result::Argument;
@@ -822,7 +822,7 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
                     }
                 }
                 LockRelease();
-                LOG_S_ERROR(TAG_GPU, "bo",
+                LOG_ERROR(TAG_GPU, GPU_BO,
                             "map refused (overlaps BO handle=0x%llx: [0x%llx,+0x%llx) vs requested "
                             "[0x%llx,+0x%llx); overlap=0x%llx bytes, same_pages=%u, other_%s=%u)\n",
                             (unsigned long long)other_e.handle,
@@ -880,7 +880,7 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
              * 锁内读 arena 元数据，与 Free 的 arena→SMMU 顺序形成反向锁）。 */
             r = MapExtents(segs, seg_count, iova, writeback, shareability);
         } else {
-            LOG_S_ERROR(TAG_GPU, "bo",
+            LOG_ERROR(TAG_GPU, GPU_BO,
                         "map refused (extent copy OOM): handle=0x%llx extents=%u\n",
                         (unsigned long long)handle, seg_count);
             r = Result::MemoryFailed;
@@ -892,7 +892,7 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
         if (r != Result::Ok) {
             /* 页表映射失败是这条链上最后一次"静默返回"：大 BO 会跨 2 MiB 块，
              * 而页表只预先分配了固定的 L3 槽位（A650SmmuPageTable::kL3Slots）。 */
-            LOG_S_ERROR(TAG_GPU, "bo",
+            LOG_ERROR(TAG_GPU, GPU_BO,
                         "map refused by smmu (r=%d): handle=0x%llx iova=0x%llx pa=0x%llx "
                         "bytes=0x%llx wb=%u share=%u\n", (int)r, (unsigned long long)handle,
                         (unsigned long long)iova, (unsigned long long)map_pa,
@@ -918,12 +918,12 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
 
     if (r != Result::Ok) return r;
     if (extents > 1) {
-        LOG_S_DEBUG(TAG_GPU, "bo",
+        LOG_VERBOSE(TAG_GPU, GPU_BO,
                     "map handle=0x%llx bytes=0x%llx extents=%u iova=0x%llx wb=%u share=%u\n",
                     (unsigned long long)handle, (unsigned long long)bytes_now,
                     extents, (unsigned long long)iova, writeback, shareability);
     } else {
-        LOG_S_DEBUG(TAG_GPU, "bo",
+        LOG_VERBOSE(TAG_GPU, GPU_BO,
                     "map handle=0x%llx iova=0x%llx bytes=0x%llx blank=0x%x wb=%u share=%u leaf=0x%llx\n",
                     (unsigned long long)handle, (unsigned long long)iova,
                     (unsigned long long)bytes_now, (unsigned)(pa_now & 0xfffull),
@@ -960,14 +960,14 @@ Result A650BoArena::Unmap(UINT64 handle, const VOID *owner)
     }
     LockRelease();
     if (mismatch) {
-        LOG_S_ERROR(TAG_GPU, "bo",
+        LOG_ERROR(TAG_GPU, GPU_BO,
                     "unmap refused (F2/busy): handle=0x%llx owner=%p caller=%p\n",
                     (unsigned long long)handle, holder, owner);
         return Result::Argument;
     }
     if (!iova) return Result::Argument;
     smmu_->Unmap(iova, bytes);
-    LOG_S_DEBUG(TAG_GPU, "bo", "unmap handle=0x%llx iova=0x%llx\n",
+    LOG_VERBOSE(TAG_GPU, GPU_BO, "unmap handle=0x%llx iova=0x%llx\n",
                 (unsigned long long)handle, (unsigned long long)iova);
     return Result::Ok;
 }
@@ -1061,7 +1061,7 @@ UINT32 A650BoArena::ReleaseAllFor(const void *client, int pid)
     live_now = live_;
     LockRelease();
     if (released || deferred) {
-        LOG_S_INFO(TAG_GPU, "bo",
+        LOG_DEBUG(TAG_GPU, GPU_BO,
                    "clientClose client=%p pid=%d released %u BO(s), deferred %u (user mapping alive), arena live=%u\n",
                    (const void *)client, pid, released, deferred, live_now);
     }
@@ -1098,7 +1098,7 @@ UINT32 A650BoArena::ReapOrphans()
         LockAcquire();
         live_now = live_;
         LockRelease();
-        LOG_S_INFO(TAG_GPU, "bo", "reaped %u orphaned BO(s), arena live=%u\n", reaped, live_now);
+        LOG_DEBUG(TAG_GPU, GPU_BO, "reaped %u orphaned BO(s), arena live=%u\n", reaped, live_now);
     }
     return reaped;
 }
@@ -1108,7 +1108,7 @@ UINT32 A650BoArena::ReapOrphans()
  *       槽位清空（同时推进 generation）—— 这一步保证任何并发路径立刻看不到它，
  *       也保证**不会双释放**（旧实现是在释放**之后**才清槽，两次 Free 一模一样
  *       的句柄会各跑一遒 IOFreeContiguous → panic）。
- * 锁外：smmu_->Unmap / descriptor->release / IOFreeContiguous / LOG_S_*。 */
+ * 锁外：smmu_->Unmap / descriptor->release / IOFreeContiguous / LOG_*。 */
 Result A650BoArena::Free(UINT64 handle, const VOID *owner)
 {
     if (!handle) return Result::Argument;
@@ -1147,7 +1147,7 @@ Result A650BoArena::Free(UINT64 handle, const VOID *owner)
                 LockRelease();
                 if (unmapped_iova) {
                     smmu_->Unmap(unmapped_iova, unmapped_bytes);
-                    LOG_S_DEBUG(TAG_GPU, "bo",
+                    LOG_DEBUG(TAG_GPU, GPU_BO,
                                 "free deferred (user mapping alive): released iova=0x%llx of "
                                 "handle=0x%llx, memory kept\n",
                                 (unsigned long long)unmapped_iova, (unsigned long long)handle);
@@ -1167,13 +1167,13 @@ Result A650BoArena::Free(UINT64 handle, const VOID *owner)
     LockRelease();
 
     if (mismatch) {
-        LOG_S_ERROR(TAG_GPU, "bo",
+        LOG_ERROR(TAG_GPU, GPU_BO,
                     "free refused (F2: handle=0x%llx belongs to another connection owner=%p caller=%p)\n",
                     (unsigned long long)handle, holder, owner);
         return Result::Argument;
     }
     if (busy) {
-        LOG_S_ERROR(TAG_GPU, "bo", "free refused (concurrent map in flight): handle=0x%llx\n",
+        LOG_ERROR(TAG_GPU, GPU_BO, "free refused (concurrent map in flight): handle=0x%llx\n",
                     (unsigned long long)handle);
         return Result::Busy;
     }
@@ -1195,7 +1195,7 @@ Result A650BoArena::Free(UINT64 handle, const VOID *owner)
     FreeExtents(&taken);   /* GAP-09 / BoImport：自有段释放页+段表；导入段 raw=null 只释段表 */
     if (taken.raw) IOFreeContiguous(taken.raw, (vm_size_t)taken.bytes);
 #endif
-    LOG_S_DEBUG(TAG_GPU, "bo", "free handle=0x%llx iova=0x%llx bytes=0x%llx live=%u\n",
+    LOG_VERBOSE(TAG_GPU, GPU_BO, "free handle=0x%llx iova=0x%llx bytes=0x%llx live=%u\n",
                (unsigned long long)handle, (unsigned long long)taken.iova,
                (unsigned long long)taken.bytes, live_now);
     return Result::Ok;
@@ -1222,7 +1222,7 @@ Result A650BoArena::Lookup(UINT64 handle, UINT64 *iova, BYTES *bytes, const VOID
     LockRelease();
     if (r != Result::Ok) {
         if (owner) {
-            LOG_S_ERROR(TAG_GPU, "bo", "lookup refused (unknown handle or F2 owner mismatch): "
+            LOG_ERROR(TAG_GPU, GPU_BO, "lookup refused (unknown handle or F2 owner mismatch): "
                         "handle=0x%llx caller=%p\n", (unsigned long long)handle, owner);
         }
         return r;
@@ -1273,7 +1273,7 @@ Result A650BoArena::CpuToken(UINT64 handle, UINT32 *token, const VOID *owner)
     if (is_imported) return Result::Unsupported;
     if (!ok) {
         if (owner) {
-            LOG_S_ERROR(TAG_GPU, "bo", "cpu token refused (F2/unmatched): handle=0x%llx caller=%p\n",
+            LOG_ERROR(TAG_GPU, GPU_BO, "cpu token refused (F2/unmatched): handle=0x%llx caller=%p\n",
                         (unsigned long long)handle, owner);
         }
         return Result::Argument;
@@ -1342,7 +1342,7 @@ Result A650BoArena::Descriptor(UINT64 handle, IOMemoryDescriptor **md, const VOI
     LockRelease();
     if (is_imported) return Result::Unsupported;
     if (denied) {
-        LOG_S_ERROR(TAG_GPU, "bo", "descriptor refused (F2): handle=0x%llx caller=%p\n",
+        LOG_ERROR(TAG_GPU, GPU_BO, "descriptor refused (F2): handle=0x%llx caller=%p\n",
                     (unsigned long long)handle, owner);
         return Result::Argument;
     }
@@ -1392,7 +1392,7 @@ Result A650BoArena::SetMetadata(UINT64 handle, const char *text, UINT32 bytes, c
     }
     LockRelease();
     if (!ok && holder) {
-        LOG_S_ERROR(TAG_GPU, "bo", "set metadata refused (F2): handle=0x%llx owner=%p caller=%p\n",
+        LOG_ERROR(TAG_GPU, GPU_BO, "set metadata refused (F2): handle=0x%llx owner=%p caller=%p\n",
                     (unsigned long long)handle, holder, owner);
     }
     return ok ? Result::Ok : Result::Argument;
@@ -1418,7 +1418,7 @@ Result A650BoArena::GetMetadata(UINT64 handle, char *text, UINT32 capacity, UINT
     LockRelease();
     if (!ok) {
         if (holder) {
-            LOG_S_ERROR(TAG_GPU, "bo", "get metadata refused (F2): handle=0x%llx owner=%p caller=%p\n",
+            LOG_ERROR(TAG_GPU, GPU_BO, "get metadata refused (F2): handle=0x%llx owner=%p caller=%p\n",
                         (unsigned long long)handle, holder, owner);
         }
         return Result::Argument;

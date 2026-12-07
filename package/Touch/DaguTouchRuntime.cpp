@@ -68,7 +68,7 @@ UINT32 rd(const Window &window, UINT32 reg)
     return window.va[reg / 4u];
 }
 
-void wr(const Window &window, UINT32 reg, UINT32 value)
+VOID wr(const Window &window, UINT32 reg, UINT32 value)
 {
     window.va[reg / 4u] = value;
     /* Device registers: the engine must not see the next access before this one landed. */
@@ -91,12 +91,12 @@ BOOL mapPin(Pin &pin, UINT32 tile, UINT32 gpio)
 }
 
 /* ctl word: function slot, pull (0 none / 1 down / 2 up), drive code (mA/2-1), output enable. */
-void configure(Pin &pin, UINT32 func, UINT32 pull, UINT32 drive, BOOL output)
+VOID configure(Pin &pin, UINT32 func, UINT32 pull, UINT32 drive, BOOL output)
 {
     wr(pin.block, DAGU_TLMM_CTL, dagu_tlmm_pin_cfg(func, pull, drive, output ? 1 : 0));
 }
 
-void drive(Pin &pin, BOOL high)
+VOID drive(Pin &pin, BOOL high)
 {
     wr(pin.block, DAGU_TLMM_IO, high ? DAGU_TLMM_IO_OUT : 0u);
 }
@@ -113,17 +113,17 @@ struct Session {
     UINT32 idValue;
 };
 
-UINT32 ioRead(void *context, UINT32 reg)
+UINT32 ioRead(VOID *context, UINT32 reg)
 {
     return rd(*static_cast<const Window *>(context), reg);
 }
 
-void ioWrite(void *context, UINT32 reg, UINT32 value)
+VOID ioWrite(VOID *context, UINT32 reg, UINT32 value)
 {
     wr(*static_cast<const Window *>(context), reg, value);
 }
 
-void ioDelay(void *, UINTN us)
+VOID ioDelay(VOID *, UINTN us)
 {
     IODelay((UINT32)us);
 }
@@ -138,7 +138,7 @@ BOOL enableClocks(Session &session)
     const UINT32 before = *vote;
     *vote = before | DAGU_TOUCH_GCC_VOTE;
     __asm__ volatile("dsb sy" ::: "memory");
-    LOG_S_INFO(TAG_TOUCH, "rt", "wrap0 vote 0x%08x -> 0x%08x\n", before, before | DAGU_TOUCH_GCC_VOTE);
+    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "wrap0 vote 0x%08x -> 0x%08x\n", before, before | DAGU_TOUCH_GCC_VOTE);
     return true;
 }
 
@@ -146,7 +146,7 @@ BOOL preparePins(Session &session)
 {
     for (UINT32 index = 0; index < DAGU_TOUCH_SPI_GPIO_COUNT; index++) {
         if (!mapPin(session.spiPins[index], DAGU_TOUCH_SPI_TILE, DAGU_TOUCH_SPI_GPIO_FIRST + index)) {
-            LOG_S_ERROR(TAG_TOUCH, "rt", "GPIO %u window missing\n", DAGU_TOUCH_SPI_GPIO_FIRST + index);
+            LOG_ERROR(TAG_TOUCH, TOUCH_RT, "GPIO %u window missing\n", DAGU_TOUCH_SPI_GPIO_FIRST + index);
             return false;
         }
         /* Peripheral-muxed QUP4 pins: let the QUP engine own line direction (OE=0). */
@@ -161,9 +161,10 @@ BOOL preparePins(Session &session)
     const BOOL level = (rd(session.rstPin.block, DAGU_TLMM_IO) & DAGU_TLMM_IO_OUT) != 0;
     drive(session.rstPin, level);
     configure(session.rstPin, DAGU_TOUCH_GPIO_FUNC_GPIO, DAGU_TOUCH_PULL_UP, DAGU_TOUCH_DRIVE_6MA, true);
-    LOG_S_INFO(TAG_TOUCH, "rt", "pins: qup4 on %u..%u, irq %u in, rst %u out (%s)\n", DAGU_TOUCH_SPI_GPIO_FIRST,
-               DAGU_TOUCH_SPI_GPIO_FIRST + DAGU_TOUCH_SPI_GPIO_COUNT - 1, DAGU_TOUCH_IRQ_GPIO, DAGU_TOUCH_RST_GPIO,
-               level ? "high" : "low");
+    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "pins: qup4 on %u..%u, irq %u in, rst %u out (%s)\n",
+              DAGU_TOUCH_SPI_GPIO_FIRST,
+              DAGU_TOUCH_SPI_GPIO_FIRST + DAGU_TOUCH_SPI_GPIO_COUNT - 1, DAGU_TOUCH_IRQ_GPIO,
+              DAGU_TOUCH_RST_GPIO, level ? "high" : "low");
     return true;
 }
 
@@ -171,7 +172,7 @@ BOOL initEngine(Session &session)
 {
     if (!mapWindow(session.wrapper, DAGU_TOUCH_QUP_BASE, DAGU_TOUCH_QUP_SIZE) ||
         !mapWindow(session.engine, DAGU_TOUCH_SE_BASE, DAGU_TOUCH_SE_SIZE)) {
-        LOG_S_ERROR(TAG_TOUCH, "rt", "QUP/SE windows missing\n");
+        LOG_ERROR(TAG_TOUCH, TOUCH_RT, "QUP/SE windows missing\n");
         return false;
     }
     for (UINTN index = 0; index < sizeof session.spi; index++) reinterpret_cast<UINT8 *>(&session.spi)[index] = 0;
@@ -192,10 +193,10 @@ BOOL initEngine(Session &session)
     INT32 result = geni_spi_init(&session.spi);
     if (result == 0) result = geni_spi_set_clock(&session.spi, DAGU_TOUCH_SPI_MAX_HZ, kSeRefClockHz, 0);
     if (result == 0) result = geni_spi_setup(&session.spi, (UINTN)SPI_MODE_3, (UINTN)DAGU_TOUCH_SPI_CS);
-    LOG_S_INFO(TAG_TOUCH, "rt", "spi init proto=%u fifoDis=%u depth=%u width=%u rc=%d\n",
-               session.spi.info.protocol, (UINT32)session.spi.info.fifo_disabled,
-               (UINT32)session.spi.info.tx_fifo_depth, (UINT32)session.spi.info.fifo_width_bits,
-               result);
+    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "spi init proto=%u fifoDis=%u depth=%u width=%u rc=%d\n",
+              session.spi.info.protocol, (UINT32)session.spi.info.fifo_disabled,
+              (UINT32)session.spi.info.tx_fifo_depth, (UINT32)session.spi.info.fifo_width_bits,
+              result);
     return result == 0;
 }
 
@@ -209,13 +210,14 @@ INT32 probe(Session &session)
 }
 
 /* Pulse the reset line because the controller did not answer: low, then high, then let it boot. */
-void pulseReset(Session &session)
+VOID pulseReset(Session &session)
 {
     drive(session.rstPin, false);
     IOSleep(kResetLowMs);
     drive(session.rstPin, true);
     IOSleep(kResetHighMs);
-    LOG_S_INFO(TAG_TOUCH, "rt", "controller reset pulsed (%u ms low, %u ms high)\n", kResetLowMs, kResetHighMs);
+    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "controller reset pulsed (%u ms low, %u ms high)\n", kResetLowMs,
+              kResetHighMs);
 }
 
 BOOL attention(Pin &irqPin)
@@ -224,7 +226,7 @@ BOOL attention(Pin &irqPin)
     return (rd(irqPin.block, DAGU_TLMM_IO) & DAGU_TLMM_IO_IN) == 0u;
 }
 
-void poll(Session &session)
+VOID poll(Session &session)
 {
     UINT32 reads = 0;
     UINT32 frames = 0;
@@ -238,11 +240,11 @@ void poll(Session &session)
         if (result < 0) {
             errors++;
             if (errors == 1 || (errors % 100u) == 0) {
-                LOG_S_ERROR(TAG_TOUCH, "rt", "read failed rc=%d errors=%u irq=%08x status=%08x\n", result, errors,
-                            session.spi.snap_irq, session.spi.snap_status);
+                LOG_ERROR(TAG_TOUCH, TOUCH_RT, "read failed rc=%d errors=%u irq=%08x status=%08x\n", result,
+                          errors, session.spi.snap_irq, session.spi.snap_status);
             }
             if (errors >= kMaxReadErrors) {
-                LOG_S_ERROR(TAG_TOUCH, "rt", "bus dead after %u errors; runtime stopped\n", errors);
+                LOG_ERROR(TAG_TOUCH, TOUCH_RT, "bus dead after %u errors; runtime stopped\n", errors);
                 return;
             }
             continue;
@@ -265,17 +267,17 @@ void poll(Session &session)
                     break;
                 }
             }
-            LOG_S_INFO(TAG_TOUCH, "rt", "frame #%u count=%u sel=%u first=(%u,%u) hid rc=%d reads=%u bad=%u\n",
-                       frames, frame.count, frame.rawSel, x, y, sent, reads, invalid);
+            LOG_VERBOSE(TAG_TOUCH, TOUCH_HID, "frame #%u count=%u sel=%u first=(%u,%u) hid rc=%d reads=%u bad=%u\n",
+                        frames, frame.count, frame.rawSel, x, y, sent, reads, invalid);
         }
     }
 }
 
-void run(void *, wait_result_t)
+VOID run(VOID *, wait_result_t)
 {
     Session *session = new Session();
     if (session == nullptr) {
-        LOG_S_ERROR(TAG_TOUCH, "rt", "no session\n");
+        LOG_ERROR(TAG_TOUCH, TOUCH_RT, "no session (allocation failed)\n");
         return;
     }
     if (!enableClocks(*session) || !preparePins(*session)) return;
@@ -283,27 +285,28 @@ void run(void *, wait_result_t)
 
     INT32 result = probe(*session);
     if (result != 0) {
-        LOG_S_WARN(TAG_TOUCH, "rt", "no answer from the running controller (rc=%d id=%02x%02x%02x%02x); "
-                                    "pulsing reset and retrying\n", result, session->idValue & 0xffu,
-                   (session->idValue >> 8) & 0xffu, (session->idValue >> 16) & 0xffu,
-                   (session->idValue >> 24) & 0xffu);
+        LOG_WARN(TAG_TOUCH, TOUCH_RT, "no answer from the running controller (rc=%d id=%02x%02x%02x%02x); "
+                                      "pulsing reset and retrying\n", result, session->idValue & 0xffu,
+                 (session->idValue >> 8) & 0xffu, (session->idValue >> 16) & 0xffu,
+                 (session->idValue >> 24) & 0xffu);
         pulseReset(*session);
         result = probe(*session);
         if (result != 0) {
-            LOG_S_ERROR(TAG_TOUCH, "rt", "controller absent after reset (rc=%d id=%02x%02x%02x%02x)\n", result,
-                        session->idValue & 0xffu, (session->idValue >> 8) & 0xffu,
-                        (session->idValue >> 16) & 0xffu, (session->idValue >> 24) & 0xffu);
+            LOG_ERROR(TAG_TOUCH, TOUCH_RT, "controller absent after reset (rc=%d id=%02x%02x%02x%02x)\n", result,
+                      session->idValue & 0xffu, (session->idValue >> 8) & 0xffu,
+                      (session->idValue >> 16) & 0xffu, (session->idValue >> 24) & 0xffu);
             return;
         }
     }
-    LOG_S_INFO(TAG_TOUCH, "rt", "controller ready id=%02x%02x%02x%02x; resetting to run flash fw\n",
-               session->idValue & 0xffu, (session->idValue >> 8) & 0xffu, (session->idValue >> 16) & 0xffu,
-               (session->idValue >> 24) & 0xffu);
+    LOG_INFO(TAG_TOUCH, TOUCH_RT, "HX83121A ready id=%02x%02x%02x%02x\n",
+             session->idValue & 0xffu, (session->idValue >> 8) & 0xffu,
+             (session->idValue >> 16) & 0xffu, (session->idValue >> 24) & 0xffu);
+    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "resetting to run flash fw\n");
     /* Ensure the IC exits safe mode and reloads its 255 KiB NOR flash firmware cleanly. */
     pulseReset(*session);
     IOSleep(200u);
-    LOG_S_INFO(TAG_TOUCH, "rt", "polling every %u ms (irq=%u)\n", kPollMs,
-               (rd(session->irqPin.block, DAGU_TLMM_IO) & DAGU_TLMM_IO_IN) ? 1u : 0u);
+    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "polling every %u ms (irq=%u)\n", kPollMs,
+              (rd(session->irqPin.block, DAGU_TLMM_IO) & DAGU_TLMM_IO_IN) ? 1u : 0u);
     poll(*session);
 }
 
@@ -314,15 +317,19 @@ volatile bool gStarted;
 extern "C" BOOL dagu_touch_runtime_start(void)
 {
     if (__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE)) return true;
+    /* Touch is TAG_TOUCH; this TU owns TOUCH_RT, the probe and the HID device set the rest. */
+    DebugUtil::SetMasks(TAG_TOUCH, MASK_I | MASK_W | MASK_E, MASK_SUB_ALL);
+    DebugUtil::ApplyBootArgs(TAG_TOUCH, MASK_ALL);
+
     __atomic_store_n(&gStarted, true, __ATOMIC_RELEASE);
     thread_t worker = THREAD_NULL;
     const kern_return_t created = kernel_thread_start(run, nullptr, &worker);
     if (created != KERN_SUCCESS) {
-        LOG_S_ERROR(TAG_TOUCH, "rt", "kernel_thread_start failed rc=%d\n", (INT32)created);
+        LOG_ERROR(TAG_TOUCH, TOUCH_RT, "kernel_thread_start failed rc=%d\n", (INT32)created);
         __atomic_store_n(&gStarted, false, __ATOMIC_RELEASE);
         return false;
     }
     thread_deallocate(worker);
-    LOG_S_INFO(TAG_TOUCH, "rt", "runtime thread started\n");
+    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "runtime thread started\n");
     return true;
 }

@@ -10,13 +10,12 @@
 #ifndef DAGU_USB_WIRE_H
 #define DAGU_USB_WIRE_H
 
-#include <stddef.h>
-#include <stdint.h>
+#include "types.h"
 
 // USB VID/PID 0x1209:0x0001 (pid.codes test pool).
 // Class 0x02 / subclass 0x02 at the *device* level is what makes Windows 10/11 bind
 // usbser.sys with no INF file, and Linux bind cdc_acm with no quirks.
-static const uint8_t daguUsbDeviceDesc[18] = {
+static const UINT8 daguUsbDeviceDesc[18] = {
     18, 0x01, 0x00, 0x02,        // bLength, DEVICE, bcdUSB 2.00
     0x02, 0x02, 0x00, 64,        // CDC class, ACM subclass, protocol 0, bMaxPacketSize0 64
     0x09, 0x12, 0x01, 0x00,      // idVendor 0x1209, idProduct 0x0001 (little-endian)
@@ -38,7 +37,7 @@ static const uint8_t daguUsbDeviceDesc[18] = {
 #else
 #define DAGU_USB_CFG_TABLE const
 #endif
-static DAGU_USB_CFG_TABLE uint8_t kUsbCdcConfigTpl[67] = {
+static DAGU_USB_CFG_TABLE UINT8 kUsbCdcConfigTpl[67] = {
     9, 0x02, 67, 0, 2, 1, 0, 0x80, 0xFA,        // config 1, 2 interfaces, bus-powered 500 mA
     9, 0x04, 0, 0, 1, 0x02, 0x02, 0x01, 0,      // interface 0: CDC control, ACM, AT
     5, 0x24, 0x00, 0x10, 0x01,                  // CDC header, spec 1.10
@@ -76,11 +75,11 @@ static_assert(kUsbCdcConfigTpl[DAGU_USB_CFG_EP_IN_MPS_OFF - 4u] == 7u &&
 static_assert(sizeof(kUsbCdcConfigTpl) == 67u, "CDC configuration descriptor must be 67 bytes");
 #endif  // __cplusplus
 
-static inline unsigned daguUsbBuildConfigDesc(uint8_t *out, uint16_t bulkMps)
+static inline UINT32 daguUsbBuildConfigDesc(UINT8 *out, UINT16 bulkMps)
 {
-    const uint8_t mpsLo = (uint8_t)(bulkMps & 0xFFu);
-    const uint8_t mpsHi = (uint8_t)((bulkMps >> 8) & 0xFFu);
-    for (unsigned i = 0; i < 67; ++i) out[i] = kUsbCdcConfigTpl[i];
+    const UINT8 mpsLo = (UINT8)(bulkMps & 0xFFu);
+    const UINT8 mpsHi = (UINT8)((bulkMps >> 8) & 0xFFu);
+    for (UINT32 i = 0; i < 67; ++i) out[i] = kUsbCdcConfigTpl[i];
     out[DAGU_USB_CFG_EP_OUT_MPS_OFF] = mpsLo;
     out[DAGU_USB_CFG_EP_OUT_MPS_OFF + 1u] = mpsHi;
     out[DAGU_USB_CFG_EP_IN_MPS_OFF] = mpsLo;
@@ -90,35 +89,35 @@ static inline unsigned daguUsbBuildConfigDesc(uint8_t *out, uint16_t bulkMps)
 
 // IEEE 802.3 CRC-32, bit-for-bit what Python's binascii.crc32() returns, because the host
 // decoders validate every chunk and the whole frame with it.
-static inline uint32_t daguUsbCrc32Update(uint32_t crc, const uint8_t *data, size_t len)
+static inline UINT32 daguUsbCrc32Update(UINT32 crc, const UINT8 *data, UINTN len)
 {
-    uint32_t c = ~crc;
-    for (size_t i = 0; i < len; ++i) {
+    UINT32 c = ~crc;
+    for (UINTN i = 0; i < len; ++i) {
         c ^= data[i];
-        for (unsigned b = 0; b < 8; ++b) {
+        for (UINT32 b = 0; b < 8; ++b) {
             c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
         }
     }
     return ~c;
 }
 
-static inline uint32_t daguUsbCrc32(const uint8_t *data, size_t len)
+static inline UINT32 daguUsbCrc32(const UINT8 *data, UINTN len)
 {
     return daguUsbCrc32Update(0u, data, len);
 }
 
-static inline void daguUsbPutLe16(uint8_t *p, uint16_t v)
+static inline VOID daguUsbPutLe16(UINT8 *p, UINT16 v)
 {
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[0] = (UINT8)(v & 0xFFu);
+    p[1] = (UINT8)((v >> 8) & 0xFFu);
 }
 
-static inline void daguUsbPutLe32(uint8_t *p, uint32_t v)
+static inline VOID daguUsbPutLe32(UINT8 *p, UINT32 v)
 {
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-    p[2] = (uint8_t)((v >> 16) & 0xFFu);
-    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+    p[0] = (UINT8)(v & 0xFFu);
+    p[1] = (UINT8)((v >> 8) & 0xFFu);
+    p[2] = (UINT8)((v >> 16) & 0xFFu);
+    p[3] = (UINT8)((v >> 24) & 0xFFu);
 }
 
 // GSC1 flags, from debug_screen.py. A stop packet (flags == 2 with every other field zero)
@@ -127,16 +126,16 @@ static inline void daguUsbPutLe32(uint8_t *p, uint32_t v)
 #define GSC1_FLAG_STOP 2u
 
 // The GSC1 magic, spelled once: MAGIC in debug_screen.py.
-static const uint8_t kGsc1Magic[8] = {0x00, 'G', 'S', 'C', '1', '\r', '\n', 0x1A};
+static const UINT8 kGsc1Magic[8] = {0x00, 'G', 'S', 'C', '1', '\r', '\n', 0x1A};
 
 // GSC1 header, 44 bytes: magic[8] then '<IIHHIIIIII' then the CRC of the preceding 32 bytes.
 // The magic is exactly MAGIC in debug_screen.py: 0x00 'G' 'S' 'C' '1' CR LF 0x1A.
-static inline void daguUsbGsc1Header(uint8_t out[44], uint32_t frameId, uint32_t flags,
-                                     uint16_t width, uint16_t height, uint32_t total,
-                                     uint32_t offset, uint32_t size, uint32_t chunkCrc,
-                                     uint32_t frameCrc)
+static inline VOID daguUsbGsc1Header(UINT8 out[44], UINT32 frameId, UINT32 flags,
+                                     UINT16 width, UINT16 height, UINT32 total,
+                                     UINT32 offset, UINT32 size, UINT32 chunkCrc,
+                                     UINT32 frameCrc)
 {
-    for (unsigned i = 0; i < 8; ++i) out[i] = kGsc1Magic[i];
+    for (UINT32 i = 0; i < 8; ++i) out[i] = kGsc1Magic[i];
     daguUsbPutLe32(out + 8, frameId);
     daguUsbPutLe32(out + 12, flags);
     daguUsbPutLe16(out + 16, width);

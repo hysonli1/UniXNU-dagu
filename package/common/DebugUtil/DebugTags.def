@@ -1,0 +1,112 @@
+/*
+ * DebugTags.def — 模块与子模块唯一真源（X-Macro 清单）
+ *
+ * 格式：
+ *   MODULE_TAG(模块枚举, 日志打印名, bootarg/USB短名)
+ *       MODULE_SUB(子模块枚举, 子模块打印名, 位号 0..63)
+ *   MODULE_TAG_END()
+ *
+ * 规则：
+ *   1. 每个模块内部的子模块位号独立从 0 起编，最多 64 个（bit 0..63）。
+ *   2. 模块枚举与子模块枚举均在编译期强绑定：
+ *      LOG_INFO(TAG_GPU, DISP_GOP, ...) 会直接触发编译错误。
+ *   3. 新增模块或子模块只需改本文件，枚举、名称表、boot-arg 拼接、
+ *      USB 串口 log.list / log.status / log.level 自动同步。
+ */
+
+MODULE_TAG(TAG_CORE, "CORE", "core")
+    MODULE_SUB(CORE_INIT,    "init",    0)
+    MODULE_SUB(CORE_PROBE,   "probe",   1)
+    MODULE_SUB(CORE_BTN,     "btn",     2)
+    MODULE_SUB(CORE_AKS,     "aks",     3)
+    MODULE_SUB(CORE_POWER,   "power",   4)
+    MODULE_SUB(CORE_MONITOR, "monitor", 5)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_UFS, "UFS", "ufs")
+    MODULE_SUB(UFS_CORE,     "core",    0)
+    MODULE_SUB(UFS_IO,       "io",      1)
+    MODULE_SUB(UFS_SMMU,     "smmu",    2)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_GPU, "GPU", "gpu")
+    MODULE_SUB(GPU_INIT,     "init",     0)
+    MODULE_SUB(GPU_PROBE,    "probe",    1)
+    MODULE_SUB(GPU_START,    "start",    2)
+    MODULE_SUB(GPU_LIFE,     "life",     3)
+    MODULE_SUB(GPU_RUN,      "run",      4)
+    MODULE_SUB(GPU_GMU,      "gmu",      5)
+    MODULE_SUB(GPU_HFI,      "hfi",      6)
+    MODULE_SUB(GPU_CP,       "cp",       7)
+    MODULE_SUB(GPU_ZAP,      "zap",      8)
+    MODULE_SUB(GPU_SMMU,     "smmu",     9)
+    MODULE_SUB(GPU_BO,       "bo",       10)
+    MODULE_SUB(GPU_CLIENT,   "client",   11)
+    MODULE_SUB(GPU_PUBLISH,  "publish",  12)
+    MODULE_SUB(GPU_UM,       "um",       13)
+    MODULE_SUB(GPU_CLK,      "clk",      14)
+    MODULE_SUB(GPU_HWCG,     "hwcg",     15)
+    MODULE_SUB(GPU_IO,       "io",       16)
+    MODULE_SUB(GPU_IRQ,      "irq",      17)
+    MODULE_SUB(GPU_PDATA,    "pdata",    18)
+    MODULE_SUB(GPU_SELFTEST, "selftest", 19)
+    MODULE_SUB(GPU_TRACE,    "trace",    20)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_CPU, "CPU", "cpu")
+    MODULE_SUB(CPU_CORE,     "core",    0)
+    MODULE_SUB(CPU_FREQ,     "freq",    1)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_DISPLAY, "DISPLAY", "display")
+    MODULE_SUB(DISP_GOP,     "gop",     0)
+    MODULE_SUB(DISP_SWAP,    "swap",    1)
+    MODULE_SUB(DISP_VSYNC,   "vsync",   2)
+    MODULE_SUB(DISP_SURF,    "surf",    3)
+    MODULE_SUB(DISP_PAINT,   "paint",   4)
+    MODULE_SUB(DISP_BL,      "bl",      5)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_TOUCH, "Touch", "touch")
+    MODULE_SUB(TOUCH_PROBE,  "probe",   0)
+    MODULE_SUB(TOUCH_HID,    "hid",     1)
+    MODULE_SUB(TOUCH_RT,     "rt",      2)
+    MODULE_SUB(TOUCH_CORE,   "touch",   3)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_USB, "USB", "usb")
+    MODULE_SUB(USB_CORE,     "core",    0)
+    MODULE_SUB(USB_CDC,      "cdc",     1)
+    MODULE_SUB(USB_CMD,      "cmd",     2)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_SENSOR, "Sensor", "sensor")
+    MODULE_SUB(SENSOR_HUB,   "hub",     0)
+    MODULE_SUB(SENSOR_HALL,  "hall",    1)
+    MODULE_SUB(SENSOR_FUEL,  "fuel",    2)
+    MODULE_SUB(SENSOR_TEMP,  "temp",    3)
+    MODULE_SUB(SENSOR_SLPI,  "slpi",    4)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_AUDIO, "Audio", "audio")
+    MODULE_SUB(AUDIO_ADSP,   "adsp",    0)
+    MODULE_SUB(AUDIO_AMP,    "amp",     1)
+    MODULE_SUB(AUDIO_HAL,    "hal",     2)
+    MODULE_SUB(AUDIO_DMIC,   "dmic",    3)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_BLUETOOTH, "Bluetooth", "bt")
+    MODULE_SUB(BT_CORE,      "core",    0)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_WIFI, "WIFI", "wifi")
+    MODULE_SUB(WIFI_CORE,    "core",    0)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_TOOL, "Tool", "tool")
+    MODULE_SUB(TOOL_CORE,    "core",    0)
+MODULE_TAG_END()
+
+MODULE_TAG(TAG_DEBUG, "DEBUG", "debug")
+    MODULE_SUB(DEBUG_CORE,   "core",    0)
+MODULE_TAG_END()

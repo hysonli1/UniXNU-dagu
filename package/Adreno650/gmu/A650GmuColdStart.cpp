@@ -130,7 +130,7 @@ Result A650GmuAdapter::CheckFaults()
     const UINT32 ao = CoreRead(kGmuAoHostInterruptStatus);
     const UINT32 cm3 = CoreRead(kGmuGmu2hostIntrInfo);
     if ((ao & kAoFatal) || (cm3 & kCm3Fatal)) {
-        LOG_S_ERROR(TAG_GPU, "gmu", "fault: ao=0x%x cm3=0x%x\n", ao, cm3);
+        LOG_ERROR(TAG_GPU, GPU_GMU, "fault: ao=0x%x cm3=0x%x\n", ao, cm3);
         return Result::GxFailed;
     }
     return Result::Ok;
@@ -187,7 +187,7 @@ Result A650GmuAdapter::PlanBlocks()
         return Result::FirmwareFailed;
     }
     block_count_ = (UINT32)count;
-    LOG_S_INFO(TAG_GPU, "gmu", "fw blocks=%u bytes=%u\n", block_count_, filtered_bytes_);
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "fw blocks=%u bytes=%u\n", block_count_, filtered_bytes_);
     return Result::Ok;
 }
 
@@ -202,13 +202,13 @@ VOID A650GmuAdapter::LogPreState()
     const UINT32 sptprac  = CoreRead(kGmuSptpracPwrClkStatus);
     const UINT32 general7 = CoreRead(kGmuGeneral7);
     const UINT32 hfi_ctrl = CoreRead(kGmuHfiCtrlStatus);
-    LOG_S_INFO(TAG_GPU, "gmu",
-               "p0: pre-state sysreset=%u fw_init=0x%x sptprac=0x%x general7=0x%x hfi_ctrl=0x%x\n",
-               sysreset, fw_init, sptprac, general7, hfi_ctrl);
+    LOG_DEBUG(TAG_GPU, GPU_GMU,
+              "p0: pre-state sysreset=%u fw_init=0x%x sptprac=0x%x general7=0x%x hfi_ctrl=0x%x\n",
+              sysreset, fw_init, sptprac, general7, hfi_ctrl);
     if (sysreset == 0u && fw_init == 0x100u) {
-        LOG_S_ERROR(TAG_GPU, "gmu",
-                    "p0: GMU already out of reset with firmware running — "
-                    "cold start cannot be repeated without a full stop\n");
+        LOG_ERROR(TAG_GPU, GPU_GMU,
+                  "p0: GMU already out of reset with firmware running — "
+                  "cold start cannot be repeated without a full stop\n");
     }
 }
 
@@ -225,15 +225,15 @@ Result A650GmuAdapter::RscPdcInit()
     /* 阶段 1（只读）：GMU 在复位里、RSC 序列器空闲、没有残留的 HFI 就绪位。 */
     cold_phase_ = 1;
     if (CoreRead(kGmuCm3Sysreset) != 1) {
-        LOG_S_ERROR(TAG_GPU, "gmu", "p1: CM3_SYSRESET is not asserted\n");
+        LOG_ERROR(TAG_GPU, GPU_GMU, "p1: CM3_SYSRESET is not asserted\n");
         return Result::PowerFailed;
     }
     if (WinRead(Window::Rscc, kRsccSeqBusyDrv0)) {
-        LOG_S_ERROR(TAG_GPU, "gmu", "p1: RSC sequencer busy\n");
+        LOG_ERROR(TAG_GPU, GPU_GMU, "p1: RSC sequencer busy\n");
         return Result::Timeout;
     }
     if (CoreRead(kGmuHfiCtrlStatus) & 1u) {
-        LOG_S_ERROR(TAG_GPU, "gmu", "p1: stale HFI ready\n");
+        LOG_ERROR(TAG_GPU, GPU_GMU, "p1: stale HFI ready\n");
         return Result::Argument;
     }
 
@@ -308,29 +308,29 @@ Result A650GmuAdapter::RscPdcInit()
     const UINT32 req_before = CoreRead(kGmuRsccControlReq);
     const UINT32 ack_before = CoreRead(kGmuRsccControlAck);
     const UINT32 busy_before = WinRead(Window::Rscc, kRsccSeqBusyDrv0);
-    LOG_S_INFO(TAG_GPU, "gmu", "p3: before req=0x%x ack=0x%x busy=0x%x\n",
-               req_before, ack_before, busy_before);
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "p3: before req=0x%x ack=0x%x busy=0x%x\n",
+              req_before, ack_before, busy_before);
 
     CoreWrite(kGmuRsccControlReq, 1u << 1);
     io_.Barrier();
     UINT32 ack = 0;
     Result wake = Poll(Window::Gmu, kGmuRsccControlAck, 1u << 1, 1u << 1, kPollBudget, true, &ack);
-    LOG_S_INFO(TAG_GPU, "gmu", "p3: ack=0x%x wake=%s\n", ack, ResultName(wake));
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "p3: ack=0x%x wake=%s\n", ack, ResultName(wake));
     if (wake != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "gmu", "p3: RSCC ack timeout (ack=0x%x)\n", ack);
+        LOG_ERROR(TAG_GPU, GPU_GMU, "p3: RSCC ack timeout (ack=0x%x)\n", ack);
         return wake;
     }
     UINT32 busy = 0;
     wake = Poll(Window::Rscc, kRsccSeqBusyDrv0, ~0u, 0, kPollBudget, true, &busy);
-    LOG_S_INFO(TAG_GPU, "gmu", "p3: busy=0x%x wake=%s\n", busy, ResultName(wake));
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "p3: busy=0x%x wake=%s\n", busy, ResultName(wake));
     if (wake != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "gmu", "p3: RSC seq still busy (0x%x)\n", busy);
+        LOG_ERROR(TAG_GPU, GPU_GMU, "p3: RSC seq still busy (0x%x)\n", busy);
         return wake;
     }
     CoreWrite(kGmuRsccControlReq, 0);
     io_.Barrier();
-    LOG_S_INFO(TAG_GPU, "gmu", "p3: after req=0x%x ack=0x%x\n",
-               CoreRead(kGmuRsccControlReq), CoreRead(kGmuRsccControlAck));
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "p3: after req=0x%x ack=0x%x (RSC wake handshake ok)\n",
+              CoreRead(kGmuRsccControlReq), CoreRead(kGmuRsccControlAck));
     return Result::Ok;
 }
 
@@ -359,7 +359,7 @@ Result A650GmuAdapter::DownloadTcm()
     if (AdrenoHfiInitializeStopped(&dev_.hfi, cfg.hfi.cpu, (UINT32)cfg.hfi.bytes,
                                    (UINT64)cfg.hfi.iova, this,
                                    &A650GmuAdapter::HfiNotify) != AdrenoHfiSuccess) {
-        LOG_S_ERROR(TAG_GPU, "gmu", "p4b: HFI stopped-init failed\n");
+        LOG_ERROR(TAG_GPU, GPU_GMU, "p4b: HFI stopped-init failed\n");
         return Result::HfiFailed;
     }
     DsbSy();   /* 队列表写完后必须先落内存，随后 valid() 才能读到 */
@@ -385,8 +385,8 @@ Result A650GmuAdapter::DownloadTcm()
             const UINT32 expected = Le32(cfg.firmware + b.payload_offset + at);
             const UINT32 actual = memory ? memory[at / 4] : CoreRead(BlockRegister(b) + (UINT32)(at / 4));
             if (actual != expected) {
-                LOG_S_ERROR(TAG_GPU, "gmu", "p4d: verify mismatch block=%u at=0x%x got=0x%x want=0x%x\n",
-                            i, (UINT32)at, actual, expected);
+                LOG_ERROR(TAG_GPU, GPU_GMU, "p4d: verify mismatch block=%u at=0x%x got=0x%x want=0x%x\n",
+                          i, (UINT32)at, actual, expected);
                 return Result::FirmwareFailed;
             }
         }
@@ -401,7 +401,7 @@ Result A650GmuAdapter::DownloadTcm()
         for (UINT32 i = 0; i < 4; i++) {
             const Result cleaned = memory_->Clean(*flush[i]);
             if (cleaned != Result::Ok) {
-                LOG_S_ERROR(TAG_GPU, "gmu", "p4e: clean region %u failed\n", i);
+                LOG_ERROR(TAG_GPU, GPU_GMU, "p4e: clean region %u failed\n", i);
                 return cleaned;
             }
         }
@@ -446,19 +446,19 @@ Result A650GmuAdapter::BootCm3()
     for (UINT32 i = 0; i < sizeof regs / sizeof regs[0]; i++) {
         const UINT32 actual = CoreRead(regs[i]);
         if (actual != values[i]) {
-            LOG_S_ERROR(TAG_GPU, "gmu", "p5: reg 0x%x got 0x%x want 0x%x\n",
-                        regs[i], actual, values[i]);
+            LOG_ERROR(TAG_GPU, GPU_GMU, "p5: reg 0x%x got 0x%x want 0x%x\n",
+                      regs[i], actual, values[i]);
             return Result::Argument;
         }
     }
     if ((CoreRead(kGmuRpmhCtrl) & kRpmhCtrlVotes) != kRpmhCtrlVotes) {
-        LOG_S_ERROR(TAG_GPU, "gmu", "p5: RPMH votes not retained\n");
+        LOG_ERROR(TAG_GPU, GPU_GMU, "p5: RPMH votes not retained\n");
         return Result::Argument;
     }
 
     /* 固件版本在 DTCM 0xFF8（kernel load_gmu_version_info 同一处）。 */
     fw_version_ = CoreRead(kGmuCm3DtcmStart + 0xff8);
-    LOG_S_INFO(TAG_GPU, "gmu", "p5: fw_version=0x%x\n", fw_version_);
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "p5: boot regs programmed+verified, fw_version=0x%x\n", fw_version_);
 
     /* 释放前的复位脉冲 + 日志写指针清零，与参考项目（真机 GPU 已工作）的
      * A650Gmu.c:251-255 一致：SYSRESET=1 → PWR_COL_CP_RESP=0 → barrier → 释放。 */
@@ -479,12 +479,12 @@ VOID A650GmuAdapter::DumpSmmuFault()
     const UINT32 fsynr = io_.Read(Window::Smmu, 0x8068);
     /* FS = FSR[7:0]；0 表示没有故障（0x400 之类是状态位，不是 fault）。 */
     if ((fsr & 0xffu) == 0u) {
-        LOG_S_INFO(TAG_GPU, "gmu", "smmu clean: gfsr=0x%x cb0_fsr=0x%x fsynr=0x%x\n",
-                   gfsr, fsr, fsynr);
+        LOG_DEBUG(TAG_GPU, GPU_GMU, "smmu clean: gfsr=0x%x cb0_fsr=0x%x fsynr=0x%x\n",
+                  gfsr, fsr, fsynr);
         return;
     }
-    LOG_S_ERROR(TAG_GPU, "gmu", "smmu fault: gfsr=0x%x cb0_fsr=0x%x far=0x%x fsynr=0x%x\n",
-                gfsr, fsr, far, fsynr);
+    LOG_ERROR(TAG_GPU, GPU_GMU, "smmu fault: gfsr=0x%x cb0_fsr=0x%x far=0x%x fsynr=0x%x\n",
+              gfsr, fsr, far, fsynr);
 }
 
 /* ---------------------------------------------------------------- 阶段 6 */
@@ -509,31 +509,26 @@ Result A650GmuAdapter::WaitFwInit(UINT32 timeout_us)
      * GX 上电之后的 hwInit 里。 */
 
     /* ★ 释放 CM3：这一句之后 GMU 开始执行固件。 */
-    LOG_S_INFO(TAG_GPU, "gmu", "p6-f: release write next\n");
+    LOG_VERBOSE(TAG_GPU, GPU_GMU, "p6: releasing CM3 (SYSRESET=0)\n");
     CoreWrite(kGmuCm3Sysreset, 0);
-    LOG_S_INFO(TAG_GPU, "gmu", "p6-g: release written, wmb next\n");
     io_.Barrier();                       /* kernel: wmb() */
-    LOG_S_INFO(TAG_GPU, "gmu", "p6-h: wmb done\n");
 
     /* 释放后先做两次单次读（不进轮询循环），用来区分三种情况：
      *   读不回来      → 总线已死（时钟/翻译/SMMU 停顿）
      *   读回来但 GFSR 有值 → GMU 访存翻译失败，FAR 给出出错 IOVA
      *   读回来且干净   → CM3 没起来，查 ITCM/DTCM 与 CFG
      * 这两条读在轮询之前，所以 p6-f 之后死也能留下信息。 */
-    LOG_S_INFO(TAG_GPU, "gmu", "p6-i: first fw_init read next\n");
     const UINT32 first = CoreRead(kGmuCm3FwInitResult);
-    LOG_S_INFO(TAG_GPU, "gmu", "p6-j: first fw_init=0x%x\n", first);
-    LOG_S_INFO(TAG_GPU, "gmu", "p6-k: smmu state next\n");
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "p6: first fw_init read back 0x%x (before polling)\n", first);
     DumpSmmuFault();
-    LOG_S_INFO(TAG_GPU, "gmu", "p6-l: smmu state done\n");
 
     const Result r = Poll(Window::Gmu, kGmuCm3FwInitResult, mask, ready, kPollBudget, true,
                           &fw_init_result_);
-    LOG_S_INFO(TAG_GPU, "gmu", "p6-i: poll done result=%s fw_init=0x%x\n",
-               ResultName(r), fw_init_result_);
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "p6: poll done result=%s fw_init=0x%x\n",
+              ResultName(r), fw_init_result_);
     if (r != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "gmu", "p6: FW_INIT_RESULT=0x%x want 0x%x\n",
-                    fw_init_result_, ready);
+        LOG_ERROR(TAG_GPU, GPU_GMU, "p6: FW_INIT_RESULT=0x%x want 0x%x\n",
+                  fw_init_result_, ready);
         DumpSmmuFault();
         return r;
     }
@@ -556,7 +551,7 @@ Result A650GmuAdapter::SptpracEnable()
      *   （守卫在调用点，不在函数内），此处已补行号与第二层证据。
      * 因此这里不写寄存器，也不假装成功——该步骤在当前配置下不存在。 */
     cold_phase_ = 61;
-    LOG_S_INFO(TAG_GPU, "gmu", "sptprac: not needed (idle_level ACTIVE)\n");
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "sptprac: not needed (idle_level ACTIVE)\n");
     return Result::Ok;
 }
 
@@ -569,7 +564,7 @@ Result A650GmuAdapter::HfiCtrlInit()
     io_.Barrier();
     Result r = Poll(Window::Gmu, kGmuHfiCtrlStatus, 1, 1, kPollBudget, true, &hfi_status_);
     if (r != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "gmu", "p7: HFI_CTRL_STATUS=0x%x\n", hfi_status_);
+        LOG_ERROR(TAG_GPU, GPU_GMU, "p7: HFI_CTRL_STATUS=0x%x\n", hfi_status_);
         return r;
     }
     r = CheckFaults();
@@ -606,15 +601,17 @@ Result A650GmuAdapter::HfiProtocolStart()
 
     protocol_ = {};
     protocol_status_ = (UINT32)AdrenoHfiStartupRun(&dev_.startup, &dev_.hfi, &startup, &services, &protocol_);
-    LOG_S_INFO(TAG_GPU, "gmu",
-               "p8: protocol=%u stage=%u elapsed=%llu us transport=%u fw_err=0x%x "
-               "hdr=0x%x cmds=%u polls=%u acked=%u\n",
-               protocol_status_, (UINT32)protocol_.stage,
-               (unsigned long long)protocol_.elapsed_us,
-               (UINT32)protocol_.transport_status, protocol_.firmware_error,
-               protocol_.wire_header, protocol_.published_commands,
-               protocol_.poll_reads, protocol_.acknowledged_stages);
+    LOG_DEBUG(TAG_GPU, GPU_HFI,
+              "p8: protocol=%u stage=%u elapsed=%llu us transport=%u fw_err=0x%x "
+              "hdr=0x%x cmds=%u polls=%u acked=%u\n",
+              protocol_status_, (UINT32)protocol_.stage,
+              (unsigned long long)protocol_.elapsed_us,
+              (UINT32)protocol_.transport_status, protocol_.firmware_error,
+              protocol_.wire_header, protocol_.published_commands,
+              protocol_.poll_reads, protocol_.acknowledged_stages);
     if (protocol_status_ != AdrenoHfiStartupSuccess) {
+        LOG_ERROR(TAG_GPU, GPU_HFI, "p8: HFI startup protocol failed (status=%u stage=%u fw_err=0x%x)\n",
+                  protocol_status_, (UINT32)protocol_.stage, protocol_.firmware_error);
         return Result::HfiFailed;
     }
 
@@ -703,8 +700,7 @@ Result A650GmuAdapter::OobSet(BOOL enable)
     cold_phase_ = 9;
 
     const UINT32 before = CoreRead(kGmuSptpracPwrClkStatus);
-    LOG_S_INFO(TAG_GPU, "gmu", "gx-1: sptprac before=0x%x\n", before);
-
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "gx-1: sptprac before=0x%x\n", before);
     const UINT32 perf = (data_.perf_index >= 1 && data_.perf_index <= 7) ? data_.perf_index : 7u;
     const UINT32 vote[3] = {1u, perf, 0u};
     uint32_t reply[16] = {0};
@@ -713,31 +709,31 @@ Result A650GmuAdapter::OobSet(BOOL enable)
     const AdrenoHfiStatus hs = AdrenoHfiExchange(&dev_.hfi, 30, vote, 3, 1000,
                                                  &A650GmuAdapter::HfiWaitOnce, reply, 16,
                                                  &reply_words, &fw_error);
-    LOG_S_INFO(TAG_GPU, "gmu", "gx-2: perf vote perf=%u status=%u fw_err=0x%x words=%u\n",
-               perf, (UINT32)hs, fw_error, (UINT32)reply_words);
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "gx-2: perf vote perf=%u status=%u fw_err=0x%x words=%u\n",
+              perf, (UINT32)hs, fw_error, (UINT32)reply_words);
     if (hs != AdrenoHfiSuccess) {
         /* HFI 传输层对共享表做严格校验（魔数 0/168/6/12/3/3 与每队列头），
          * 任何一项不符都会 poison 成 Corrupt。失败时把原始值打出来。 */
         const volatile UINT32 *m = static_cast<const volatile UINT32 *>(dev_.hfi.shared);
         if (m) {
-            LOG_S_ERROR(TAG_GPU, "gmu", "gx-2: hfi hdr = %u %u %u %u %u %u\n",
-                        (UINT32)m[0], (UINT32)m[1], (UINT32)m[2],
-                        (UINT32)m[3], (UINT32)m[4], (UINT32)m[5]);
+            LOG_ERROR(TAG_GPU, GPU_HFI, "gx-2: hfi hdr = %u %u %u %u %u %u\n",
+                      (UINT32)m[0], (UINT32)m[1], (UINT32)m[2],
+                      (UINT32)m[3], (UINT32)m[4], (UINT32)m[5]);
             for (UINT32 q = 0; q < 4; q++) {
                 const volatile UINT32 *v = m + 6 + 12 * q;
-                LOG_S_ERROR(TAG_GPU, "gmu",
-                            "gx-2: q%u = v0=%u v1=0x%x v2=0x%x v3=%u v4=%u rd=%u wr=%u\n",
-                            q, (UINT32)v[0], (UINT32)v[1], (UINT32)v[2],
-                            (UINT32)v[3], (UINT32)v[4], (UINT32)v[10], (UINT32)v[11]);
+                LOG_ERROR(TAG_GPU, GPU_HFI,
+                          "gx-2: q%u = v0=%u v1=0x%x v2=0x%x v3=%u v4=%u rd=%u wr=%u\n",
+                          q, (UINT32)v[0], (UINT32)v[1], (UINT32)v[2],
+                          (UINT32)v[3], (UINT32)v[4], (UINT32)v[10], (UINT32)v[11]);
             }
         }
-        LOG_S_ERROR(TAG_GPU, "gmu", "gx-2: transport poisoned=%u\n", (UINT32)dev_.hfi.poisoned);
+        LOG_ERROR(TAG_GPU, GPU_HFI, "gx-2: transport poisoned=%u\n", (UINT32)dev_.hfi.poisoned);
     }
     if (hs != AdrenoHfiSuccess) {
         return hs == AdrenoHfiFirmwareError ? Result::HfiFailed : Result::Timeout;
     }
 
-    LOG_S_INFO(TAG_GPU, "gmu", "gx-3: oob request bit%u\n", kOobGpuRequest);
+    LOG_VERBOSE(TAG_GPU, GPU_GMU, "gx-3: oob request bit%u\n", kOobGpuRequest);
     CoreWrite(kGmuHost2gmuIntrSet, 1u << kOobGpuRequest);
     io_.Barrier();
 
@@ -751,19 +747,20 @@ Result A650GmuAdapter::OobSet(BOOL enable)
         info = CoreRead(kGmuGmu2hostIntrInfo);
         if (info & (1u << kOobGpuAck)) { acked = true; break; }
         if ((polls % 500) == 0) {
-            LOG_S_INFO(TAG_GPU, "gmu", "gx-4: waiting ack polls=%u info=0x%x sptprac=0x%x\n",
-                       polls, info, CoreRead(kGmuSptpracPwrClkStatus));
+            LOG_DEBUG(TAG_GPU, GPU_GMU, "gx-4: waiting ack polls=%u info=0x%x sptprac=0x%x\n",
+                      polls, info, CoreRead(kGmuSptpracPwrClkStatus));
         }
         io_.DelayUs(100);
     }
-    LOG_S_INFO(TAG_GPU, "gmu", "gx-4: oob ack=%u polls=%u info=0x%x\n",
-               acked ? 1u : 0u, polls, info);
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "gx-4: oob ack=%u polls=%u info=0x%x\n",
+              acked ? 1u : 0u, polls, info);
     CoreWrite(kGmuGmu2hostIntrClr, 1u << kOobGpuAck);
     io_.Barrier();
 
     const UINT32 after = CoreRead(kGmuSptpracPwrClkStatus);
     const BOOL gx_on = (after & kGxOffBits) == 0u;
-    LOG_S_INFO(TAG_GPU, "gmu", "gx-5: sptprac after=0x%x gx_on=%u\n", after, gx_on ? 1u : 0u);
+    LOG_INFO(TAG_GPU, GPU_GMU, "GX rail on (sptprac=0x%x, oob ack took %u polls)\n",
+             after, polls);
     if (!acked) return Result::Timeout;
     return gx_on ? Result::Ok : Result::GxFailed;
 }

@@ -13,29 +13,29 @@
 // The producer is the USB thread itself (a command handler or the log pump), so no lock is
 // needed: nothing else ever touches it.
 struct DaguUsbReplyRing {
-    uint8_t *buf;
-    uint32_t cap;
-    uint32_t head;
-    uint32_t tail;
-    uint32_t used;
+    UINT8 *buf;
+    UINT32 cap;
+    UINT32 head;
+    UINT32 tail;
+    UINT32 used;
 
-    void reset()
+    VOID reset()
     {
         head = tail = used = 0;
     }
 
-    uint32_t freeBytes() const
+    UINT32 freeBytes() const
     {
         return cap - used;
     }
 
     // All-or-nothing: a partial write would leave a half command reply on the wire, so the
     // caller is expected to check freeBytes() first and either shrink the payload or wait.
-    bool write(const void *src, uint32_t len)
+    bool write(const VOID *src, UINT32 len)
     {
         if (len > freeBytes()) return false;
-        const uint8_t *p = static_cast<const uint8_t *>(src);
-        for (uint32_t i = 0; i < len; ++i) {
+        const UINT8 *p = static_cast<const UINT8 *>(src);
+        for (UINT32 i = 0; i < len; ++i) {
             buf[head] = p[i];
             head = (head + 1u == cap) ? 0u : (head + 1u);
         }
@@ -43,18 +43,18 @@ struct DaguUsbReplyRing {
         return true;
     }
 
-    void writeStr(const char *s)
+    VOID writeStr(const CHAR8 *s)
     {
         if (!s) return;
-        uint32_t n = 0;
+        UINT32 n = 0;
         while (s[n]) ++n;
         (void)write(s, n);
     }
 
-    uint32_t pop(uint8_t *dst, uint32_t maxLen)
+    UINT32 pop(UINT8 *dst, UINT32 maxLen)
     {
-        uint32_t n = used < maxLen ? used : maxLen;
-        for (uint32_t i = 0; i < n; ++i) {
+        UINT32 n = used < maxLen ? used : maxLen;
+        for (UINT32 i = 0; i < n; ++i) {
             dst[i] = buf[tail];
             tail = (tail + 1u == cap) ? 0u : (tail + 1u);
         }
@@ -63,7 +63,7 @@ struct DaguUsbReplyRing {
     }
 };
 
-static bool daguStrEq(const char *a, const char *b)
+static bool daguStrEq(const CHAR8 *a, const CHAR8 *b)
 {
     while (*a && *b) {
         if (*a != *b) return false;
@@ -73,7 +73,7 @@ static bool daguStrEq(const char *a, const char *b)
     return *a == *b;
 }
 
-static bool daguStrStarts(const char *s, const char *prefix)
+static bool daguStrStarts(const CHAR8 *s, const CHAR8 *prefix)
 {
     while (*prefix) {
         if (*s != *prefix) return false;
@@ -85,16 +85,16 @@ static bool daguStrStarts(const char *s, const char *prefix)
 
 // Parse one unsigned decimal run and advance the cursor past it. `ok` is false when the
 // cursor is not on a digit; a command that needs two numbers checks both.
-static uint32_t daguParseUint(const char *&p, bool *ok)
+static UINT32 daguParseUint(const CHAR8 *&p, bool *ok)
 {
     while (*p == ' ' || *p == '\t') ++p;
     if (*p < '0' || *p > '9') {
         *ok = false;
         return 0;
     }
-    uint32_t v = 0;
+    UINT32 v = 0;
     while (*p >= '0' && *p <= '9') {
-        v = v * 10u + static_cast<uint32_t>(*p - '0');
+        v = v * 10u + static_cast<UINT32>(*p - '0');
         ++p;
     }
     *ok = true;
@@ -104,20 +104,20 @@ static uint32_t daguParseUint(const char *&p, bool *ok)
 // The framebuffer as GSC1 needs it: the mapped base, the *source* geometry, and the
 // downscale/rate knobs a client can set with screen.configure.
 struct DaguUsbScreenState {
-    uint32_t frameId;
-    uint32_t maxEdge;
-    uint32_t maxFps;
+    UINT32 frameId;
+    UINT32 maxEdge;
+    UINT32 maxFps;
     bool streaming;
-    uint64_t nextFrameTick;
-    uint8_t *rgbBuf;
-    uint32_t rgbCap;
+    UINT64 nextFrameTick;
+    UINT8 *rgbBuf;
+    UINT32 rgbCap;
     IOMemoryMap *fbMap;
-    volatile const uint32_t *fbVirt;
-    uint32_t fbWidth;
-    uint32_t fbHeight;
-    uint32_t fbRowPixels;
+    volatile const UINT32 *fbVirt;
+    UINT32 fbWidth;
+    UINT32 fbHeight;
+    UINT32 fbRowPixels;
 
-    void init(uint8_t *buf, uint32_t cap)
+    VOID init(UINT8 *buf, UINT32 cap)
     {
         frameId = 0;
         // 1600x2560 is this panel; an 800-pixel long edge keeps one frame near 1 MiB of
@@ -149,7 +149,7 @@ struct DaguUsbScreenState {
             video.v_rowBytes < video.v_width * 4u) {
             return false;
         }
-        const uint64_t bytes = static_cast<uint64_t>(video.v_rowBytes) * video.v_height;
+        const UINT64 bytes = static_cast<UINT64>(video.v_rowBytes) * video.v_height;
         if (!bytes) return false;
         IODeviceMemory *mem = IODeviceMemory::withRange(video.v_baseAddr, bytes);
         if (!mem) return false;
@@ -158,10 +158,10 @@ struct DaguUsbScreenState {
         fbMap = mem->map(kIOMapAnywhere | kIOMapWriteCombineCache);
         mem->release();
         if (!fbMap) return false;
-        fbVirt = reinterpret_cast<volatile const uint32_t *>(fbMap->getVirtualAddress());
-        fbWidth = static_cast<uint32_t>(video.v_width);
-        fbHeight = static_cast<uint32_t>(video.v_height);
-        fbRowPixels = static_cast<uint32_t>(video.v_rowBytes / 4u);
+        fbVirt = reinterpret_cast<volatile const UINT32 *>(fbMap->getVirtualAddress());
+        fbWidth = static_cast<UINT32>(video.v_width);
+        fbHeight = static_cast<UINT32>(video.v_height);
+        fbRowPixels = static_cast<UINT32>(video.v_rowBytes / 4u);
         return fbVirt != nullptr;
     }
 };
@@ -179,17 +179,17 @@ static bool daguUsbCaptureAndQueueGsc1(DaguUsbScreenState &sc, DaguUsbReplyRing 
         if (isSnapshot) reply.writeStr("[usb] SCREEN: unavailable (framebuffer not mapped)\r\n");
         return false;
     }
-    const uint32_t srcW = sc.fbWidth;
-    const uint32_t srcH = sc.fbHeight;
-    const uint32_t rowPixels = sc.fbRowPixels;
-    volatile const uint32_t *fb = sc.fbVirt;
+    const UINT32 srcW = sc.fbWidth;
+    const UINT32 srcH = sc.fbHeight;
+    const UINT32 rowPixels = sc.fbRowPixels;
+    volatile const UINT32 *fb = sc.fbVirt;
 
-    uint32_t edge = sc.maxEdge;
+    UINT32 edge = sc.maxEdge;
     if (edge < GSC1_MIN_EDGE) edge = GSC1_MIN_EDGE;
     if (edge > GSC1_MAX_WIDTH) edge = GSC1_MAX_WIDTH;
 
-    uint32_t outW = srcW >= srcH ? edge : (edge * srcW) / srcH;
-    uint32_t outH = srcW >= srcH ? (edge * srcH) / srcW : edge;
+    UINT32 outW = srcW >= srcH ? edge : (edge * srcW) / srcH;
+    UINT32 outH = srcW >= srcH ? (edge * srcH) / srcW : edge;
     if (outW < 1u) outW = 1u;
     if (outW > GSC1_MAX_WIDTH) {
         outW = GSC1_MAX_WIDTH;
@@ -198,7 +198,7 @@ static bool daguUsbCaptureAndQueueGsc1(DaguUsbScreenState &sc, DaguUsbReplyRing 
     if (outH < 1u) outH = 1u;
     if (outH > GSC1_MAX_HEIGHT) outH = GSC1_MAX_HEIGHT;
 
-    uint32_t total = outW * outH * 2u;
+    UINT32 total = outW * outH * 2u;
     // Shrink until the frame fits the scratch buffer. Both dimensions shrink by 3/4 so the
     // aspect ratio is preserved and the PNG the host writes is not distorted.
     while (total > sc.rgbCap && outW > GSC1_MIN_EDGE && outH > 100u) {
@@ -208,43 +208,43 @@ static bool daguUsbCaptureAndQueueGsc1(DaguUsbScreenState &sc, DaguUsbReplyRing 
     }
     // One 44-byte header per chunk plus the payload; the slack keeps a snapshot's trailing
     // status line from being dropped by a perfectly full ring.
-    const uint32_t chunks = (total + GSC1_MAX_CHUNK - 1u) / GSC1_MAX_CHUNK;
-    const uint32_t wireNeeded = total + chunks * 44u + 128u;
+    const UINT32 chunks = (total + GSC1_MAX_CHUNK - 1u) / GSC1_MAX_CHUNK;
+    const UINT32 wireNeeded = total + chunks * 44u + 128u;
     if (total > sc.rgbCap || reply.freeBytes() < wireNeeded) return false;
 
-    for (uint32_t y = 0; y < outH; ++y) {
-        const uint32_t sy = (y * srcH) / outH;
-        volatile const uint32_t *row = fb + static_cast<size_t>(sy) * rowPixels;
-        uint8_t *dst = sc.rgbBuf + static_cast<size_t>(y) * outW * 2u;
-        for (uint32_t x = 0; x < outW; ++x) {
-            const uint32_t sx = (x * srcW) / outW;
-            const uint32_t px = row[sx];
+    for (UINT32 y = 0; y < outH; ++y) {
+        const UINT32 sy = (y * srcH) / outH;
+        volatile const UINT32 *row = fb + static_cast<UINTN>(sy) * rowPixels;
+        UINT8 *dst = sc.rgbBuf + static_cast<UINTN>(y) * outW * 2u;
+        for (UINT32 x = 0; x < outW; ++x) {
+            const UINT32 sx = (x * srcW) / outW;
+            const UINT32 px = row[sx];
             // The panel is BGRA8888 (XRGB in a 32-bit word): byte 0 blue, 1 green, 2 red.
-            const uint32_t b = (px >> 0) & 0xFFu;
-            const uint32_t g = (px >> 8) & 0xFFu;
-            const uint32_t r = (px >> 16) & 0xFFu;
-            const uint16_t rgb565 = static_cast<uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-            dst[2u * x] = static_cast<uint8_t>(rgb565 & 0xFFu);
-            dst[2u * x + 1] = static_cast<uint8_t>((rgb565 >> 8) & 0xFFu);
+            const UINT32 b = (px >> 0) & 0xFFu;
+            const UINT32 g = (px >> 8) & 0xFFu;
+            const UINT32 r = (px >> 16) & 0xFFu;
+            const UINT16 rgb565 = static_cast<UINT16>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            dst[2u * x] = static_cast<UINT8>(rgb565 & 0xFFu);
+            dst[2u * x + 1] = static_cast<UINT8>((rgb565 >> 8) & 0xFFu);
         }
     }
 
     ++sc.frameId;
     if (sc.frameId == 0u) sc.frameId = 1u;
-    const uint32_t frameCrc = daguUsbCrc32(sc.rgbBuf, total);
-    const uint32_t flags = isSnapshot ? GSC1_FLAG_SNAPSHOT : 0u;
+    const UINT32 frameCrc = daguUsbCrc32(sc.rgbBuf, total);
+    const UINT32 flags = isSnapshot ? GSC1_FLAG_SNAPSHOT : 0u;
 
-    for (uint32_t off = 0; off < total; off += GSC1_MAX_CHUNK) {
-        const uint32_t sz = (total - off > GSC1_MAX_CHUNK) ? GSC1_MAX_CHUNK : (total - off);
-        const uint32_t chunkCrc = daguUsbCrc32(sc.rgbBuf + off, sz);
-        uint8_t hdr[44];
-        daguUsbGsc1Header(hdr, sc.frameId, flags, static_cast<uint16_t>(outW),
-                          static_cast<uint16_t>(outH), total, off, sz, chunkCrc, frameCrc);
+    for (UINT32 off = 0; off < total; off += GSC1_MAX_CHUNK) {
+        const UINT32 sz = (total - off > GSC1_MAX_CHUNK) ? GSC1_MAX_CHUNK : (total - off);
+        const UINT32 chunkCrc = daguUsbCrc32(sc.rgbBuf + off, sz);
+        UINT8 hdr[44];
+        daguUsbGsc1Header(hdr, sc.frameId, flags, static_cast<UINT16>(outW),
+                          static_cast<UINT16>(outH), total, off, sz, chunkCrc, frameCrc);
         (void)reply.write(hdr, 44u);
         (void)reply.write(sc.rgbBuf + off, sz);
     }
     if (isSnapshot) {
-        char msg[128];
+        CHAR8 msg[128];
         snprintf(msg, sizeof(msg), "[usb] SCREEN: snapshot id=%u %ux%u bytes=%u\r\n",
                  sc.frameId, outW, outH, total);
         reply.writeStr(msg);
@@ -254,13 +254,44 @@ static bool daguUsbCaptureAndQueueGsc1(DaguUsbScreenState &sc, DaguUsbReplyRing 
 
 // A stop packet is a GSC1 header with flags == 2 and every other field zero, exactly the
 // shape debug_screen.py accepts as `control`.
-static void daguUsbQueueGsc1Stop(DaguUsbScreenState &sc, DaguUsbReplyRing &reply)
+static VOID daguUsbQueueGsc1Stop(DaguUsbScreenState &sc, DaguUsbReplyRing &reply)
 {
     ++sc.frameId;
     if (sc.frameId == 0u) sc.frameId = 1u;
-    uint8_t hdr[44];
+    UINT8 hdr[44];
     daguUsbGsc1Header(hdr, sc.frameId, GSC1_FLAG_STOP, 0, 0, 0, 0, 0, 0, 0);
     (void)reply.write(hdr, 44u);
+}
+
+// Periodic kernel telemetry streaming state (`stats` / `stats.on [ms]` / `stats.off`).
+struct DaguUsbStatsState {
+    static constexpr UINT32 kMinIntervalMs     = 200u;
+    static constexpr UINT32 kDefaultIntervalMs = 1000u;
+    static constexpr UINT32 kMaxIntervalMs     = 60000u;
+
+    bool streaming = false;
+    UINT32 intervalMs = kDefaultIntervalMs;
+    UINT64 nextTick = 0;
+
+    static UINT32 clampInterval(UINT32 ms)
+    {
+        if (ms < kMinIntervalMs) return kMinIntervalMs;
+        if (ms > kMaxIntervalMs) return kMaxIntervalMs;
+        return ms;
+    }
+};
+
+static VOID daguUsbQueueStats(DaguUsbReplyRing &reply, bool withSummary)
+{
+    DaguMonitorSnapshot snap;
+    dagu_monitor_sample(&snap);
+    CHAR8 line[512];
+    if (withSummary) {
+        const UINTN n = dagu_monitor_format_summary(&snap, line, sizeof(line));
+        if (n > 0u) (void)reply.write(line, static_cast<UINT32>(n));
+    }
+    const UINTN kv = dagu_monitor_format_kv(&snap, line, sizeof(line));
+    if (kv > 0u) (void)reply.write(line, static_cast<UINT32>(kv));
 }
 
 #endif  // DAGU_USB_COMMANDS_H

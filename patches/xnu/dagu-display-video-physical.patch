@@ -1,44 +1,71 @@
+# dagu: map the frame buffer the firmware hands over, and make the kernel console
+#       switch a single atomic flag instead of a per-character boot-arg parse
+#
+# Two independent fixes, both in osfmk/console/video_console.c:
+#
+# 1. initialize_screen() mapped the frame buffer only when kernel_map was not up
+#    yet or when the low bit of v_baseAddr marked the address physical. The
+#    firmware on this board hands over a physical frame buffer base without that
+#    marker (the same value feeds the entry probe's aligned 8-byte stores), so the
+#    physical address was dereferenced as a virtual one. Force the mapping.
+#
+# 2. vcputc_options() is the per-character console hot path. It used to decide
+#    whether to paint at all by calling PE_parse_boot_argn("dagu-video-console",
+#    ...) through a lazy dagu_video_console_enabled() guard - that is a full scan
+#    of the boot command line for *every printed character*.
+#
+#    The flag is now parsed once, early, in pexpert/arm/pe_kprintf.c
+#    (PE_init_kprintf_config(), STARTUP(TUNABLES)) - see
+#    dagu-log-kprintf-panic.patch, which also gates kprintf() on the same value so
+#    kernel and Apple kext logging fall through to os_log_with_args() together.
+#    This patch owns the symbol itself:
+#
+#      int dagu_video_console_active   (exported, read/written across files)
+#        1 = kernel console may paint into the frame buffer
+#        0 = compositor owns the panel, or dagu-video-console=0 from second 0
+#
+#    Writers: pexpert/arm/pe_kprintf.c at STARTUP(TUNABLES), and
+#    package/Display/DaguDisplayGlue.cpp on the first desktop frame
+#    (console released to the compositor). The hot path here is one relaxed
+#    atomic load, which the branch predictor eats for free.
+#
+# series order matters: this patch must stay *before* dagu-log-kprintf-panic.patch
+# (see patches/xnu/series), because the latter's comment refers to this file's
+# definition of the symbol.
 diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
-index 40efc69..5616f2d 100644
+index e62ece1..1167cf3 100644
 --- a/osfmk/console/video_console.c
 +++ b/osfmk/console/video_console.c
-@@ -1228,9 +1228,35 @@ gc_update_color(int color, boolean_t fore)
+@@ -1228,9 +1228,28 @@ gc_update_color(int color, boolean_t fore)
  	gc_ops.update_color(color, fore);
  }
  
 +/*
-+ * dagu: once the display is published the compositor owns the panel, and the kernel
-+ * console stops drawing into the same frame buffer; serial and msgbuf keep their
-+ * output. dagu-video-console=0 keeps the console off the frame buffer from boot.
++ * dagu: 1 while the kernel console owns (part of) the frame buffer, 0 once the
++ * display is published and the compositor takes the panel over - and, with
++ * dagu-video-console=0, from the very first second of boot.
++ *
++ * This symbol is the single source of truth for the whole switch. It is written
++ * by pexpert/arm/pe_kprintf.c, where PE_init_kprintf_config() parses the boot
++ * argument once at STARTUP(TUNABLES) and gates kprintf() on the same value, and
++ * by DaguDisplayGlue.cpp when it releases the console on the first desktop frame.
++ * The per-character hot path below therefore does one relaxed load; parsing the
++ * boot command line here re-scanned the whole command line for every character.
++ *
++ * serial and msgbuf output are unaffected by this switch.
 + */
 +int dagu_video_console_active = 1;
-+static int dagu_video_console_checked;
-+
-+static bool
-+dagu_video_console_enabled(void)
-+{
-+	if (!dagu_video_console_checked) {
-+		unsigned enabled = 1;
-+
-+		dagu_video_console_checked = 1;
-+		if (PE_parse_boot_argn("dagu-video-console", &enabled, sizeof(enabled)) &&
-+		    enabled == 0) {
-+			dagu_video_console_active = 0;
-+		}
-+	}
-+	return dagu_video_console_active != 0;
-+}
 +
  void
  vcputc_options(char c, __unused bool poll)
  {
-+	if (!dagu_video_console_enabled()) {
++	if (__atomic_load_n(&dagu_video_console_active, __ATOMIC_RELAXED) == 0) {
 +		return;
 +	}
  	if (boot_progress_active()) { boot_progress_putc(c); return; }
  	if (gc_initialized && gc_enabled) {
  		VCPUTC_LOCK_LOCK();
-@@ -2842,7 +2868,14 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2842,7 +2861,14 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  		 *  If VM is up, we are given a virtual address, unless b0 is set to indicate physical.
  		 */
  		newVideoVirt = boot_vinfo->v_baseAddr;

@@ -340,18 +340,19 @@ bool prepareChip(Chip &chip, UINT64 base)
 
 BOOL dagu_bl_init(void)
 {
-    DebugUtil::InitFromBootArgs();
     if (gReady) return true;
 
     if (!mapWindow(gGcc, kGccBase, kGccSize)) {
-        LOG_S_ERROR(TAG_DISPLAY, "bl", "init A=0 B=0 gcc map failed\n");
+        LOG_ERROR(TAG_DISPLAY, DISP_BL, "gcc window map failed; both chips stay dark\n");
         return false;
     }
     /* Vote the two engines' branches on again (they may have been gated off by
      * whatever owned them before), leaving any other bit alone. */
     wr(gGcc.va, kGccVote, rd(gGcc.va, kGccVote) | kVoteBits);
 
-    if (!hwenRaise()) LOG_S_WARN(TAG_DISPLAY, "bl", "hwen gpio %u map failed\n", kHwenGpio);
+    if (!hwenRaise()) {
+        LOG_ERROR(TAG_DISPLAY, DISP_BL, "hwen gpio %u map failed; boost stays off\n", kHwenGpio);
+    }
 
     const bool a = prepareChip(gChip[0], kChipBase[0]);
     const bool b = prepareChip(gChip[1], kChipBase[1]);
@@ -374,18 +375,24 @@ BOOL dagu_bl_init(void)
         (void)readReg(gChip[1], kRegFlags, &flags[1]);
     }
 
-    LOG_S_INFO(TAG_DISPLAY, "bl", "init A=%d B=%d cfgA=0x%x cfgB=0x%x "
-               "A[lsb=0x%x msb=0x%x en=0x%x flags=0x%x] "
-               "B[lsb=0x%x msb=0x%x en=0x%x flags=0x%x] errors=%u\n",
-               a ? 1 : 0, b ? 1 : 0, gChip[0].config, gChip[1].config,
-               lsb[0], msb[0], enable[0], flags[0],
-               lsb[1], msb[1], enable[1], flags[1], gErrors);
-    LOG_S_INFO(TAG_DISPLAY, "bl", "se A[ifDis=0x%x scl=0x%x st=0x%x dma=0x%x gsi=0x%x ios=0x%x err=%u/0x%x] "
-               "B[ifDis=0x%x scl=0x%x st=0x%x dma=0x%x gsi=0x%x ios=0x%x err=%u/0x%x]\n",
-               gChip[0].ifDis, gChip[0].sclRaw, gChip[0].status, gChip[0].dmaMode,
-               gChip[0].gsiEn, gChip[0].ios, (unsigned)gChip[0].bus.error, gChip[0].bus.error_status,
-               gChip[1].ifDis, gChip[1].sclRaw, gChip[1].status, gChip[1].dmaMode,
-               gChip[1].gsiEn, gChip[1].ios, (unsigned)gChip[1].bus.error, gChip[1].bus.error_status);
+    LOG_INFO(TAG_DISPLAY, DISP_BL, "dual KTZ8866 ready: A=%d B=%d level=%u errors=%u\n",
+             a ? 1 : 0, b ? 1 : 0, gLevel, gErrors);
+    if (!a || !b) {
+        LOG_WARN(TAG_DISPLAY, DISP_BL, "one KTZ8866 did not come up (A=%d B=%d); the other string drives the panel\n",
+                 a ? 1 : 0, b ? 1 : 0);
+    }
+    LOG_DEBUG(TAG_DISPLAY, DISP_BL, "init A=%d B=%d cfgA=0x%x cfgB=0x%x "
+              "A[lsb=0x%x msb=0x%x en=0x%x flags=0x%x] "
+              "B[lsb=0x%x msb=0x%x en=0x%x flags=0x%x]\n",
+              a ? 1 : 0, b ? 1 : 0, gChip[0].config, gChip[1].config,
+              lsb[0], msb[0], enable[0], flags[0],
+              lsb[1], msb[1], enable[1], flags[1]);
+    LOG_DEBUG(TAG_DISPLAY, DISP_BL, "se A[ifDis=0x%x scl=0x%x st=0x%x dma=0x%x gsi=0x%x ios=0x%x err=%u/0x%x] "
+              "B[ifDis=0x%x scl=0x%x st=0x%x dma=0x%x gsi=0x%x ios=0x%x err=%u/0x%x]\n",
+              gChip[0].ifDis, gChip[0].sclRaw, gChip[0].status, gChip[0].dmaMode,
+              gChip[0].gsiEn, gChip[0].ios, (unsigned)gChip[0].bus.error, gChip[0].bus.error_status,
+              gChip[1].ifDis, gChip[1].sclRaw, gChip[1].status, gChip[1].dmaMode,
+              gChip[1].gsiEn, gChip[1].ios, (unsigned)gChip[1].bus.error, gChip[1].bus.error_status);
 
     gReady = a || b;
     return gReady;
@@ -411,9 +418,9 @@ bool dagu_bl_set_brightness(UINT32 level_0_to_2047)
         wrote = true;
         if (!thisOk) {
             failed = true;
-            LOG_S_ERROR(TAG_DISPLAY, "bl", "chip %c write failed level=%u errors=%u err=%u/0x%x\n",
-                        i ? 'B' : 'A', level_0_to_2047, gErrors,
-                        (unsigned)chip.bus.error, chip.bus.error_status);
+            LOG_ERROR(TAG_DISPLAY, DISP_BL, "chip %c write failed level=%u errors=%u err=%u/0x%x\n",
+                      i ? 'B' : 'A', level_0_to_2047, gErrors,
+                      (unsigned)chip.bus.error, chip.bus.error_status);
         }
     }
 

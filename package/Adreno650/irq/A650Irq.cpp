@@ -63,8 +63,8 @@ Result A650Irq::Configure(const GpuPlatformData &data, BOOL request_only)
      * 申请，因此只把 GPU 侧掩码配好；等平台 GIC 就位后再补真正的 enable。 */
     io_.Write(Window::Gpu, kRbbmInt0Mask * 4, kA6xxIntMask);
     io_.Barrier();
-    LOG_S_INFO(TAG_GPU, "irq", "rbbm int mask=0x%x (request_only=%u, gic=absent)\n",
-               (UINT32)io_.Read(Window::Gpu, kRbbmInt0Mask * 4), (UINT32)request_only);
+    LOG_DEBUG(TAG_GPU, GPU_IRQ, "rbbm int mask=0x%x (request_only=%u, gic=absent)\n",
+              (UINT32)io_.Read(Window::Gpu, kRbbmInt0Mask * 4), (UINT32)request_only);
     return Result::Ok;
 }
 
@@ -80,15 +80,15 @@ Result A650Irq::FaultDetectInit()
      * GpuDevice::Init 阶段调用，**早于** StartGmu 上电（DaguGpuEntry.cpp:97-106），
      * 与"时钟未开时读寄存器会挂总线"（GpuDevice.cpp:26-27）自相矛盾。
      * 因此本函数不再碰任何 GPU 寄存器。 */
-    LOG_S_INFO(TAG_GPU, "irq",
-               "fault detect: no pre-power register access; hang threshold is set in cp hw_init\n");
+    LOG_DEBUG(TAG_GPU, GPU_IRQ,
+              "fault detect: no pre-power register access; hang threshold is set in cp hw_init\n");
     return Result::Ok;
 }
 
 Result A650Irq::Enable()
 {
     enabled_ = true;
-    LOG_S_INFO(TAG_GPU, "irq", "enabled (status-polled; SPI 300 waits for platform GIC)\n");
+    LOG_DEBUG(TAG_GPU, GPU_IRQ, "irq enabled (status-polled; SPI 300 waits for platform GIC)\n");
     return Result::Ok;
 }
 
@@ -110,17 +110,17 @@ Result A650Irq::Poll(UINT32 *status_out)
     if (errs) {
         const UINT32 cp_int = io_.Read(Window::Gpu, kCpIntStatus * 4);
         const UINT32 cp_fault = io_.Read(Window::Gpu, kCpHwFault * 4);
-        LOG_S_ERROR(TAG_GPU, "irq",
-                    "fault: rbbm_status=0x%x errs=0x%x cp_int_status=0x%x cp_hw_fault=0x%x "
-                    "(opcode=%u ucode=%u hw=%u protect=%u ahb=%u parity=%u illegal=%u)\n",
-                    status, errs, cp_int, cp_fault,
-                    (UINT32)((cp_int >> kCpOpcodeError) & 1u),
-                    (UINT32)((cp_int >> kCpUcodeError) & 1u),
-                    (UINT32)((cp_int >> kCpCpHwFaultError) & 1u),
-                    (UINT32)((cp_int >> kCpRegProtectError) & 1u),
-                    (UINT32)((cp_int >> kCpAhbErrorBit) & 1u),
-                    (UINT32)((cp_int >> kCpVsdParityError) & 1u),
-                    (UINT32)((cp_int >> kCpIllegalInstr) & 1u));
+        LOG_ERROR(TAG_GPU, GPU_IRQ,
+                  "fault: rbbm_status=0x%x errs=0x%x cp_int_status=0x%x cp_hw_fault=0x%x "
+                  "(opcode=%u ucode=%u hw=%u protect=%u ahb=%u parity=%u illegal=%u)\n",
+                  status, errs, cp_int, cp_fault,
+                  (UINT32)((cp_int >> kCpOpcodeError) & 1u),
+                  (UINT32)((cp_int >> kCpUcodeError) & 1u),
+                  (UINT32)((cp_int >> kCpCpHwFaultError) & 1u),
+                  (UINT32)((cp_int >> kCpRegProtectError) & 1u),
+                  (UINT32)((cp_int >> kCpAhbErrorBit) & 1u),
+                  (UINT32)((cp_int >> kCpVsdParityError) & 1u),
+                  (UINT32)((cp_int >> kCpIllegalInstr) & 1u));
         /* ack 走唯一的清位口 0x37（adreno.c:710-711、NativeAdrenoIrq.cpp:112-113）。
          * Linux 对 AHB 位(bit1)单独延后清（adreno.c:734-737），因为它要等对应的
          * AHB 从设备错误源先被清掉；我们没有那套逐位 handler，只清不全清就会让

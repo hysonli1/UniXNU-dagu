@@ -9,7 +9,7 @@
 #ifndef DAGU_USB_CDC_H
 #define DAGU_USB_CDC_H
 
-#include <stdint.h>
+#include "types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,7 +18,7 @@ extern "C" {
 // Called once during display bring-up (the same place the reference board calls its own
 // probe). Gated by "dagu-usb=1"; idempotent; returns after the thread is started, never
 // blocks the caller.
-void dagu_usb_debug_probe(void);
+VOID dagu_usb_debug_probe(void);
 
 #ifdef __cplusplus
 }

@@ -48,14 +48,15 @@ struct Window {
         IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
             (IOPhysicalAddress)physical, (IOByteCount)bytes, kIODirectionNone);
         if (memory == nullptr) {
-            LOG_S_ERROR(TAG_CORE, "btn", "window phys=0x%llx bytes=0x%llx: descriptor failed\n", physical, bytes);
+            LOG_ERROR(TAG_CORE, CORE_BTN, "window phys=0x%llx bytes=0x%llx: descriptor failed\n", physical,
+                      bytes);
             return false;
         }
         mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
         memory->release();
         va = mapping != nullptr ? (volatile UINT8 *)mapping->getVirtualAddress() : nullptr;
         if (va == nullptr) {
-            LOG_S_ERROR(TAG_CORE, "btn", "window phys=0x%llx bytes=0x%llx: map failed\n", physical, bytes);
+            LOG_ERROR(TAG_CORE, CORE_BTN, "window phys=0x%llx bytes=0x%llx: map failed\n", physical, bytes);
             return false;
         }
         return true;
@@ -133,8 +134,8 @@ VOID fail(UINT32 stage, INT32 error)
 {
     gButtonStats[0] = -(INT32)stage;
     gButtonStats[7] = error;
-    LOG_S_ERROR(TAG_CORE, "btn", "stopped at stage %u error=%d (version=0x%08x apids=%d pon=%d gpio6=%d)\n", stage,
-                error, (UINT32)gButtonStats[3], gButtonStats[4], gButtonStats[1], gButtonStats[2]);
+    LOG_ERROR(TAG_CORE, CORE_BTN, "stopped at stage %u error=%d (version=0x%08x apids=%d pon=%d gpio6=%d)\n",
+              stage, error, (UINT32)gButtonStats[3], gButtonStats[4], gButtonStats[1], gButtonStats[2]);
 }
 
 /* Tell the HID device what is held. Only the Consumer bits of Report ID 2 travel; a nullptr sink means the
@@ -146,15 +147,15 @@ VOID publish(UINT32 mask)
      * the same shape the real call returns when its device is not up yet. */
     INT32 result = -101;
     if (&dagu_hid_button_send != nullptr) result = dagu_hid_button_send(mask);
-    /* The first few transitions are logged for the bench; after that only failures are. */
-    if ((UINT32)gButtonStats[5] < 8u) {
-        LOG_S_INFO(TAG_CORE, "btn", "mask=0x%x (%s%s%s) changed=%d hid rc=%d\n", mask,
-                   (mask & DAGU_BTN_POWER) != 0u ? "power " : "",
-                   (mask & DAGU_BTN_VOLUME_UP) != 0u ? "vol+ " : "",
-                   (mask & DAGU_BTN_VOLUME_DOWN) != 0u ? "vol- " : "",
-                   gButtonStats[5], result);
-    } else if (result != 0) {
-        LOG_S_WARN(TAG_CORE, "btn", "mask=0x%x hid rc=%d\n", mask, result);
+    /* Press/release detail is DEBUG; a delivery failure is the only thing worth a WARN. */
+    if (result != 0) {
+        LOG_WARN(TAG_CORE, CORE_BTN, "mask=0x%x hid rc=%d\n", mask, result);
+    } else {
+        LOG_DEBUG(TAG_CORE, CORE_BTN, "mask=0x%x (%s%s%s) changed=%d hid rc=%d\n", mask,
+                  (mask & DAGU_BTN_POWER) != 0u ? "power " : "",
+                  (mask & DAGU_BTN_VOLUME_UP) != 0u ? "vol+ " : "",
+                  (mask & DAGU_BTN_VOLUME_DOWN) != 0u ? "vol- " : "",
+                  gButtonStats[5], result);
     }
 }
 
@@ -169,7 +170,7 @@ VOID run(VOID *, wait_result_t)
     }
     /* Optional: only sharpens the APID choice, and a board whose cnfg window is absent still gets its keys. */
     if (!cnfg.map(DAGU_SPMI_CNFG, DAGU_SPMI_CNFG_BYTES)) {
-        LOG_S_WARN(TAG_CORE, "btn", "no ownership table; first APID match wins\n");
+        LOG_WARN(TAG_CORE, CORE_BTN, "no ownership table; first APID match wins\n");
     }
     gButtonStats[0] = 1;
 
@@ -178,12 +179,14 @@ VOID run(VOID *, wait_result_t)
     gButtonStats[3] = (INT32)version;
     gButtonStats[4] = (INT32)count;
     if (version < DAGU_SPMI_VERSION_V5_MIN || version >= DAGU_SPMI_VERSION_V6_MIN) {
-        LOG_S_ERROR(TAG_CORE, "btn", "arbiter version 0x%08x is not v5; observer layout unknown\n", version);
+        LOG_ERROR(TAG_CORE, CORE_BTN, "arbiter version 0x%08x is not v5; observer layout unknown\n",
+                  version);
         fail(2, -19);
         return;
     }
     if (count == 0u || count > DAGU_SPMI_MAX_APIDS) {
-        LOG_S_ERROR(TAG_CORE, "btn", "arbiter reports %u APIDs (limit %u)\n", count, DAGU_SPMI_MAX_APIDS);
+        LOG_ERROR(TAG_CORE, CORE_BTN, "arbiter reports %u APIDs (limit %u)\n", count,
+                  DAGU_SPMI_MAX_APIDS);
         fail(2, -19);
         return;
     }
@@ -193,10 +196,11 @@ VOID run(VOID *, wait_result_t)
     const INT32 gpioApid = findApid(core, cnfg.va != nullptr ? &cnfg : nullptr, count, DAGU_PMIC_GPIO6_PPID);
     gButtonStats[1] = ponApid;
     gButtonStats[2] = gpioApid;
-    LOG_S_INFO(TAG_CORE, "btn", "arbiter=0x%08x ee=%u apids=%u pon_apid=%d gpio6_apid=%d\n", version,
-               DAGU_SPMI_EE, count, ponApid, gpioApid);
+    LOG_DEBUG(TAG_CORE, CORE_BTN, "arbiter=0x%08x ee=%u apids=%u pon_apid=%d gpio6_apid=%d\n", version,
+              DAGU_SPMI_EE, count, ponApid, gpioApid);
     if (ponApid < 0 || gpioApid < 0) {
-        LOG_S_ERROR(TAG_CORE, "btn", "missing observer channel (pon=%d gpio6=%d)\n", ponApid, gpioApid);
+        LOG_ERROR(TAG_CORE, CORE_BTN, "missing observer channel (pon=%d gpio6=%d)\n", ponApid,
+                  gpioApid);
         fail(3, -19);
         return;
     }
@@ -215,32 +219,33 @@ VOID run(VOID *, wait_result_t)
     if (result == 0) result = read8(gpio, DAGU_GPIO_EN_CTL, enable);
     const UINT32 direction = dagu_buttons_gpio_direction(subtype, mode);
     const UINT32 pull_field = dagu_buttons_gpio_pull(pull);
-    LOG_S_INFO(TAG_CORE, "btn", "gpio6 type=0x%02x subtype=0x%02x mode=0x%02x dir=%u pull=0x%02x en=0x%02x rc=%d\n",
-               type, subtype, mode, direction, pull, enable, result);
+    LOG_DEBUG(TAG_CORE, CORE_BTN,
+              "gpio6 type=0x%02x subtype=0x%02x mode=0x%02x dir=%u pull=0x%02x en=0x%02x rc=%d\n", type,
+              subtype, mode, direction, pull, enable, result);
     if (result != 0) {
         fail(4, result);
         return;
     }
     if (type != DAGU_GPIO_TYPE_GPIO) {
-        LOG_S_ERROR(TAG_CORE, "btn", "gpio6 is not a GPIO (type=0x%02x)\n", type);
+        LOG_ERROR(TAG_CORE, CORE_BTN, "gpio6 is not a GPIO (type=0x%02x)\n", type);
         fail(4, -22);
         return;
     }
     if ((enable & DAGU_GPIO_EN_ENABLED) == 0u) {
-        LOG_S_ERROR(TAG_CORE, "btn", "gpio6 pad disabled (en=0x%02x)\n", enable);
+        LOG_ERROR(TAG_CORE, CORE_BTN, "gpio6 pad disabled (en=0x%02x)\n", enable);
         fail(4, -22);
         return;
     }
     if (direction != DAGU_GPIO_MODE_DIGITAL_INPUT) {
-        LOG_S_ERROR(TAG_CORE, "btn", "gpio6 is not an input (dir=%u mode=0x%02x)\n", direction, mode);
+        LOG_ERROR(TAG_CORE, CORE_BTN, "gpio6 is not an input (dir=%u mode=0x%02x)\n", direction, mode);
         fail(4, -22);
         return;
     }
     /* The pull is the reference design's business, not a precondition: report it and go on. A pad with no pull-up
      * still reads as a key, it just floats when the key is open. */
     if (pull_field != DAGU_GPIO_PULL_UP_30UA) {
-        LOG_S_WARN(TAG_CORE, "btn", "gpio6 pull=0x%x (expected 0x%x = 30 uA pull-up); volume+ may float\n",
-                   pull_field, (UINT32)DAGU_GPIO_PULL_UP_30UA);
+        LOG_WARN(TAG_CORE, CORE_BTN, "gpio6 pull=0x%x (expected 0x%x = 30 uA pull-up); volume+ may float\n",
+                 pull_field, (UINT32)DAGU_GPIO_PULL_UP_30UA);
     }
     gButtonStats[0] = 4;
 
@@ -248,8 +253,8 @@ VOID run(VOID *, wait_result_t)
     dagu_buttons_debounce_init(&debounce);
     UINT32 errors = 0;
 
-    LOG_S_INFO(TAG_CORE, "btn", "power/volume producer started; read-only PMIC, poll=%u ms, %u samples\n",
-               DAGU_BUTTONS_POLL_MS, DAGU_BUTTONS_SAMPLES);
+    LOG_INFO(TAG_CORE, CORE_BTN, "SPMI buttons ready: arbiter=0x%08x pon_apid=%d gpio6_apid=%d poll=%u ms\n",
+             version, ponApid, gpioApid, DAGU_BUTTONS_POLL_MS);
     gButtonStats[0] = 5;
     for (;;) {
         IOSleep(DAGU_BUTTONS_POLL_MS);
@@ -261,7 +266,7 @@ VOID run(VOID *, wait_result_t)
             dagu_buttons_debounce_restart(&debounce);
             gButtonStats[6] = gButtonStats[6] + 1;
             if (++errors < DAGU_BUTTONS_MAX_READ_ERRORS) {
-                LOG_S_DEBUG(TAG_CORE, "btn", "read failed rc=%d errors=%u\n", result, errors);
+                LOG_DEBUG(TAG_CORE, CORE_BTN, "read failed rc=%d errors=%u\n", result, errors);
                 continue;
             }
             /* Never leave a held key on a dead bus. publish() is reached even when no key is held, so the HID
@@ -269,8 +274,8 @@ VOID run(VOID *, wait_result_t)
             debounce.stable = 0u;
             debounce.candidate = 0u;
             publish(0u);
-            LOG_S_ERROR(TAG_CORE, "btn", "bus dead after %u read errors (rc=%d); producer stopped\n", errors,
-                        result);
+            LOG_ERROR(TAG_CORE, CORE_BTN, "bus dead after %u read errors (rc=%d); producer stopped\n",
+                      errors, result);
             fail(5, result);
             return;
         }
@@ -279,8 +284,8 @@ VOID run(VOID *, wait_result_t)
         const UINT32 mask = dagu_buttons_decode(ponStatus, gpioStatus);
         if (!dagu_buttons_step(&debounce, mask)) continue;
         if (gButtonStats[5] < 2) {
-            LOG_S_INFO(TAG_CORE, "btn", "raw pon=0x%02x gpio6=0x%02x -> mask=0x%x\n", ponStatus, gpioStatus,
-                       debounce.stable);
+            LOG_VERBOSE(TAG_CORE, CORE_BTN, "raw pon=0x%02x gpio6=0x%02x -> mask=0x%x\n", ponStatus,
+                        gpioStatus, debounce.stable);
         }
         publish(debounce.stable);
         gButtonStats[5] = gButtonStats[5] + 1;
@@ -303,5 +308,5 @@ extern "C" void dagu_buttons_runtime_start(void)
         return;
     }
     thread_deallocate(worker);
-    LOG_S_INFO(TAG_CORE, "btn", "runtime thread started\n");
+    LOG_DEBUG(TAG_CORE, CORE_BTN, "runtime thread started\n");
 }

@@ -75,7 +75,7 @@ A650Smmu::A650Smmu(GpuIo &io, const GpuPlatformData &data) : io_(io), data_(data
      * 可能失败分配的懒初始化（失败的锁 = 静默无互斥）。 */
     lock_ = IOLockAlloc();
     if (!lock_) {
-        LOG_S_ERROR(TAG_GPU, "smmu", "IOLockAlloc failed: smmu maps will not be serialized\n");
+        LOG_ERROR(TAG_GPU, GPU_SMMU, "IOLockAlloc failed: smmu maps will not be serialized\n");
     }
 #endif
 }
@@ -118,19 +118,19 @@ Result A650Smmu::Start()
     const UINT32 id0 = io_.Read(Window::Smmu, kId0);
     const UINT32 id1 = io_.Read(Window::Smmu, kId1);
     const UINT32 id2 = io_.Read(Window::Smmu, kId2);
-    LOG_S_INFO(TAG_GPU, "smmu", "ID0=0x%x ID1=0x%x ID2=0x%x\n", id0, id1, id2);
+    LOG_DEBUG(TAG_GPU, GPU_SMMU, "ID0=0x%x ID1=0x%x ID2=0x%x\n", id0, id1, id2);
 
     UINT32 acr = io_.Read(Window::Smmu, kSAcr);
     acr &= ~kAcrCacheLock;
     io_.Write(Window::Smmu, kSAcr, acr);
-    LOG_S_INFO(TAG_GPU, "smmu", "sACR=0x%x (CACHE_LOCK cleared)\n", acr);
+    LOG_DEBUG(TAG_GPU, GPU_SMMU, "sACR=0x%x (CACHE_LOCK cleared)\n", acr);
 
     /* Linux arm_smmu_device_reset: clear GFSR, TLBIALLH/NSNH before sCR0. */
     const UINT32 gfsr = io_.Read(Window::Smmu, 0x48);
     io_.Write(Window::Smmu, 0x48, gfsr);
     io_.Write(Window::Smmu, 0x6c, 1);
     io_.Write(Window::Smmu, 0x68, 1);
-    LOG_S_INFO(TAG_GPU, "smmu", "reset gfsr=0x%x tlbiall\n", gfsr);
+    LOG_DEBUG(TAG_GPU, GPU_SMMU, "reset gfsr=0x%x tlbiall\n", gfsr);
 
     UINT32 scr0 = io_.Read(Window::Smmu, kSCr0);
     scr0 |= (kScr0Gfre | kScr0Gfie | kScr0Gcfgfre | kScr0GcfgFie);
@@ -141,7 +141,7 @@ Result A650Smmu::Start()
     scr0 &= ~kScr0ShcfgMask;
     scr0 |= kScr0ShcfgNsh;
     io_.Write(Window::Smmu, kSCr0, scr0);
-    LOG_S_INFO(TAG_GPU, "smmu", "sCR0 wrote=0x%x read=0x%x\n", scr0, io_.Read(Window::Smmu, kSCr0));
+    LOG_DEBUG(TAG_GPU, GPU_SMMU, "sCR0 wrote=0x%x read=0x%x\n", scr0, io_.Read(Window::Smmu, kSCr0));
 
     started_ = true;
     return Result::Ok;
@@ -210,7 +210,7 @@ Result A650Smmu::MapWithBits(UINT64 iova, UINT64 pa, BYTES bytes, UINT64 leaf_bi
     const UINT64 root0 = root ? root[0] : 0;
     (void)vm_.Describe(iova, &dl1, &dl2, &dl3);
     unlock();
-    LOG_S_DEBUG(TAG_GPU, "smmu",
+    LOG_VERBOSE(TAG_GPU, GPU_SMMU,
                 "map iova=0x%llx leaf=0x%llx root_pa=0x%llx root[0]=0x%llx l1=0x%llx l2=0x%llx l3=0x%llx\n",
                 (unsigned long long)iova, (unsigned long long)leaf_bits,
                 (unsigned long long)root_pa,
@@ -242,7 +242,7 @@ VOID A650Smmu::Unmap(UINT64 iova, BYTES bytes)
         }
     }
     unlock();
-    LOG_S_DEBUG(TAG_GPU, "smmu", "unmap iova=0x%llx bytes=0x%llx\n",
+    LOG_VERBOSE(TAG_GPU, GPU_SMMU, "unmap iova=0x%llx bytes=0x%llx\n",
                 (unsigned long long)iova, (unsigned long long)bytes);
 }
 
@@ -251,7 +251,7 @@ VOID A650Smmu::Stop()
     if (!started_) return;
     io_.Write(Window::Smmu, 0x8000, 0);   /* CB0 SCTLR.M=0 */
     started_ = false;
-    LOG_S_INFO(TAG_GPU, "smmu", "CB0 translation disabled\n");
+    LOG_DEBUG(TAG_GPU, GPU_SMMU, "CB0 translation disabled\n");
 }
 
 Result A650Smmu::Describe(UINT64 iova, UINT64 *leaf)
@@ -261,28 +261,28 @@ Result A650Smmu::Describe(UINT64 iova, UINT64 *leaf)
     const Result r = vm_.Describe(iova, &l1, &l2, &l3);
     *leaf = l3;
     /* 把三级链路一起打出来：哪一级是 0，就是哪一级没写/没挂接。 */
-    LOG_S_INFO(TAG_GPU, "smmu", "describe 0x%llx: root_pa=0x%llx l1=0x%llx l2=0x%llx l3=0x%llx\n",
-               (unsigned long long)iova, (unsigned long long)vm_.RootPa(),
-               (unsigned long long)l1, (unsigned long long)l2, (unsigned long long)l3);
+    LOG_DEBUG(TAG_GPU, GPU_SMMU, "describe 0x%llx: root_pa=0x%llx l1=0x%llx l2=0x%llx l3=0x%llx\n",
+              (unsigned long long)iova, (unsigned long long)vm_.RootPa(),
+              (unsigned long long)l1, (unsigned long long)l2, (unsigned long long)l3);
     {
         UINT64 w[9] = {0};
         const UINT64 base = (iova & ~0xfffull) & ~0x1ff000ull;   /* 该 L3 覆盖的 2MB 基址 */
         (void)vm_.DumpL3Range(iova, 0, 9, w);
         const UINT64 *rp = vm_.Root();
-        LOG_S_INFO(TAG_GPU, "smmu", "root ptr=%p pa=0x%llx [0]=0x%llx [1]=0x%llx [2]=0x%llx [0x1fe]=0x%llx\n",
-                   (const void *)rp, (unsigned long long)vm_.RootPa(),
-                   (unsigned long long)(rp ? rp[0] : 0),
-                   (unsigned long long)(rp ? rp[1] : 0),
-                   (unsigned long long)(rp ? rp[2] : 0),
-                   (unsigned long long)(rp ? rp[0x1fe] : 0));
-        LOG_S_INFO(TAG_GPU, "smmu",
-                   "l3[0..8] of %llx: %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
-                   (unsigned long long)base,
-                   (unsigned long long)w[0], (unsigned long long)w[1],
-                   (unsigned long long)w[2], (unsigned long long)w[3],
-                   (unsigned long long)w[4], (unsigned long long)w[5],
-                   (unsigned long long)w[6], (unsigned long long)w[7],
-                   (unsigned long long)w[8]);
+        LOG_DEBUG(TAG_GPU, GPU_SMMU, "root ptr=%p pa=0x%llx [0]=0x%llx [1]=0x%llx [2]=0x%llx [0x1fe]=0x%llx\n",
+                  (const void *)rp, (unsigned long long)vm_.RootPa(),
+                  (unsigned long long)(rp ? rp[0] : 0),
+                  (unsigned long long)(rp ? rp[1] : 0),
+                  (unsigned long long)(rp ? rp[2] : 0),
+                  (unsigned long long)(rp ? rp[0x1fe] : 0));
+        LOG_DEBUG(TAG_GPU, GPU_SMMU,
+                  "l3[0..8] of %llx: %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                  (unsigned long long)base,
+                  (unsigned long long)w[0], (unsigned long long)w[1],
+                  (unsigned long long)w[2], (unsigned long long)w[3],
+                  (unsigned long long)w[4], (unsigned long long)w[5],
+                  (unsigned long long)w[6], (unsigned long long)w[7],
+                  (unsigned long long)w[8]);
     }
     return r;
 }
@@ -370,9 +370,8 @@ Result A650Smmu::InitContext()
         io_.Write(Window::Smmu, 0x800 + i * 4, smr);
         io_.Write(Window::Smmu, 0xc00 + i * 4, trans_cb0);
     }
-    LOG_S_INFO(TAG_GPU, "smmu", "routes: GPU 0/400/1/401 + GMU 5/405 -> CB0 (%u of %u slots)\n",
-               route_count, num_smr);
-
+    LOG_DEBUG(TAG_GPU, GPU_SMMU, "routes: GPU 0/400/1/401 + GMU 5/405 -> CB0 (%u of %u slots)\n",
+              route_count, num_smr);
     /* CBAR/CBA2R：CB0 用 Type=1（stage-1 翻译 + stage-2 bypass），
      * 与 ArmSmmu4K kit 的 0x1f300 一致（BPSHCFG=NSH、S1_MEMATTR=0xF）。 */
     io_.Write(Window::Smmu, 0x1000 + 0 * 4, 0x0001f300u);
@@ -413,7 +412,7 @@ Result A650Smmu::InitContext()
     {
         const Result flushed = vm_.Flush();
         if (flushed != Result::Ok) {
-            LOG_S_ERROR(TAG_GPU, "smmu", "page table flush failed\n");
+            LOG_ERROR(TAG_GPU, GPU_SMMU, "page table flush failed\n");
             return flushed;
         }
     }
@@ -441,26 +440,28 @@ Result A650Smmu::InitContext()
         io_.Write(Window::Smmu, cb + kCbActlr, actlr & ~kCbActlrCpre);
         io_.Barrier();
         const UINT32 after = io_.Read(Window::Smmu, cb + kCbActlr);
-        LOG_S_INFO(TAG_GPU, "smmu", "CB0 ACTLR 0x%x -> 0x%x (CPRE bit1 cleared)\n", actlr, after);
+        LOG_DEBUG(TAG_GPU, GPU_SMMU, "CB0 ACTLR 0x%x -> 0x%x (CPRE bit1 cleared)\n", actlr, after);
         if (after & kCbActlrCpre) {
             /* 不致命（同型机上也有写不进去的情形），但必须可见：WB 叶子一致性
              * 再出问题时，这里就是第一个要看的现场。 */
-            LOG_S_ERROR(TAG_GPU, "smmu", "CB0 ACTLR.CPRE still set after write: 0x%x\n", after);
+            LOG_ERROR(TAG_GPU, GPU_SMMU, "CB0 ACTLR.CPRE still set after write: 0x%x\n", after);
         }
     }
     /* CB0 局部 TLBIALL + TLBSYNC：换表 / 改 ACTLR 后必须失效旧 TLB。 */
     {
         UINT32 st = 0;
         TlbiAllCb0(&st);
-        LOG_S_INFO(TAG_GPU, "smmu", "tlbi sync status=0x%x\n", st);
+        LOG_DEBUG(TAG_GPU, GPU_SMMU, "tlbi sync status=0x%x\n", st);
     }
     context_ready_ = true;
+    LOG_INFO(TAG_GPU, GPU_SMMU, "SMMU CB0 context ready: %u stream routes live, TTBR0=0x%llx\n",
+             route_count, (unsigned long long)vm_.RootPa());
 
-    LOG_S_INFO(TAG_GPU, "smmu", "ctx: cbar=0x%x tcr=0x%x ttbr0=0x%llx sctlr=0x%x\n",
-               io_.Read(Window::Smmu, 0x1000), io_.Read(Window::Smmu, cb + 0x30),
-               (unsigned long long)(((UINT64)io_.Read(Window::Smmu, cb + 0x24) << 32) |
-                                    io_.Read(Window::Smmu, cb + 0x20)),
-               io_.Read(Window::Smmu, cb + 0x00));
+    LOG_DEBUG(TAG_GPU, GPU_SMMU, "ctx: cbar=0x%x tcr=0x%x ttbr0=0x%llx sctlr=0x%x\n",
+              io_.Read(Window::Smmu, 0x1000), io_.Read(Window::Smmu, cb + 0x30),
+              (unsigned long long)(((UINT64)io_.Read(Window::Smmu, cb + 0x24) << 32) |
+                                   io_.Read(Window::Smmu, cb + 0x20)),
+              io_.Read(Window::Smmu, cb + 0x00));
     return Result::Ok;
 }
 

@@ -103,8 +103,8 @@ Result A650HwcgApply(GpuIo &io, BOOL enable)
      * 不早退（GpuProbe.cpp:616 只把读回值留作诊断）。读回值照记，便于对照真机日志。 */
     const UINT32 cntl_found = io.Read(Window::Gpu, Byte(kRbbmClockCntl));
     const UINT32 sptprac_found = io.Read(Window::Gmu, Byte(kSptpracClockControl));
-    LOG_S_INFO(TAG_GPU, "hwcg", "found: rbbm_clock_cntl=0x%x sptprac=0x%x enable=%u gmu_side=%u\n",
-               cntl_found, sptprac_found, enable ? 1u : 0u, kEnableGmuSide ? 1u : 0u);
+    LOG_DEBUG(TAG_GPU, GPU_HWCG, "found: rbbm_clock_cntl=0x%x sptprac=0x%x enable=%u gmu_side=%u\n",
+              cntl_found, sptprac_found, enable ? 1u : 0u, kEnableGmuSide ? 1u : 0u);
 
     ApplyGmuSide(io);
 
@@ -131,31 +131,31 @@ Result A650HwcgApply(GpuIo &io, BOOL enable)
 
     const UINT32 cntl_after = io.Read(Window::Gpu, Byte(kRbbmClockCntl));
     const UINT32 sptprac_after = io.Read(Window::Gmu, Byte(kSptpracClockControl));
-    LOG_S_INFO(TAG_GPU, "hwcg", "after: rbbm_clock_cntl=0x%x sptprac=0x%x table=%u\n",
-               cntl_after, sptprac_after, kTableCount);
+    LOG_DEBUG(TAG_GPU, GPU_HWCG, "after: rbbm_clock_cntl=0x%x sptprac=0x%x table=%u\n",
+              cntl_after, sptprac_after, kTableCount);
 
     /* 只有“访问本身失败”（窗口没映射/越界）才算失败：A650Io 会把这类访问记进
      * LastError 并让读回返回 0（board/A650Io.cpp:47-63）。 */
     const Result access = io.LastError();
     io.ClearError();
     if (access != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "hwcg", "register access failed: %s (window unmapped or out of range)\n",
-                    ResultName(access));
+        LOG_ERROR(TAG_GPU, GPU_HWCG, "register access failed: %s (window unmapped or out of range)\n",
+                  ResultName(access));
         return Result::Argument;
     }
 
     /* 读回只作诊断，不据此判失败：见 A650Hwcg.h 末尾的说明。 */
     if (enable && cntl_after != kRbbmClockCntlOn) {
-        LOG_S_WARN(TAG_GPU, "hwcg", "RBBM_CLOCK_CNTL read back 0x%x, wrote 0x%x\n",
-                   cntl_after, kRbbmClockCntlOn);
+        LOG_WARN(TAG_GPU, GPU_HWCG, "RBBM_CLOCK_CNTL read back 0x%x, wrote 0x%x\n",
+                 cntl_after, kRbbmClockCntlOn);
     }
     if (enable && (sptprac_after & kSptpracClockOn) == 0) {
         /* msm 写完这两次 regrmw 后**从不回读**该寄存器（adreno_a6xx.c:314-337），
          * 参考实现同样只写不读。因此"读回 bit0=0"不能判为失败，只作为现场记录：
          * 该位反映的是 GX 域内 SP 时钟的内部状态，写入后是否可见取决于硬件。 */
-        LOG_S_INFO(TAG_GPU, "hwcg",
-                   "SPTPRAC_CLOCK_CONTROL read back 0x%x (bit0 not visible; msm never reads it)\n",
-                   sptprac_after);
+        LOG_DEBUG(TAG_GPU, GPU_HWCG,
+                  "SPTPRAC_CLOCK_CONTROL read back 0x%x (bit0 not visible; msm never reads it)\n",
+                  sptprac_after);
     }
     return Result::Ok;
 }

@@ -18,21 +18,22 @@ extern "C" void dagu_backlight_start(void);
 extern "C" volatile INT32 dagu_backlight_stats[8] = {0};
 
 extern "C" void dagu_backlight_probe(void) {
-    /* Idempotent: parses dagu-log-* once, so a probe that never reaches
-     * dagu_bl_init() still honours the display tag's mask. */
-    DebugUtil::InitFromBootArgs();
+    /* Backlight is TAG_DISPLAY::DISP_BL; DaguBacklight.cpp opens the sub-bit and applies the
+     * boot args once dagu_backlight_start() runs. Nothing to parse here before the gate. */
     UINT32 enabled = 0;
     if (!PE_parse_boot_argn("backlight", &enabled, sizeof enabled) || enabled != 1) return;
     if (dagu_backlight_stats[0] != 0) return;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
         dagu_backlight_stats[0] = -5;
+        LOG_ERROR(TAG_DISPLAY, DISP_BL, "preModLoad failed; class not registered\n");
         return;
     }
     dagu_backlight_static_init();
     const OSReturn status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess) {
         dagu_backlight_stats[0] = -6;
+        LOG_ERROR(TAG_DISPLAY, DISP_BL, "postModLoad failed rc=%d\n", (INT32)status);
         return;
     }
     dagu_backlight_start();

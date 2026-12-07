@@ -36,24 +36,24 @@ Result A650Cp::SelfTest()
         kMagic,
     };
 
-    LOG_S_INFO(TAG_GPU, "cp", "selftest: pkt=%08x %08x %08x %08x (scratch iova=0x%llx pa=0x%llx)\n",
-               pkt[0], pkt[1], pkt[2], pkt[3],
-               (unsigned long long)kScratchIova, (unsigned long long)scratch_.pa);
+    LOG_DEBUG(TAG_GPU, GPU_SELFTEST, "selftest: pkt=%08x %08x %08x %08x (scratch iova=0x%llx pa=0x%llx)\n",
+              pkt[0], pkt[1], pkt[2], pkt[3],
+              (unsigned long long)kScratchIova, (unsigned long long)scratch_.pa);
     Result r = RingSubmit(pkt, 4);
     if (r != Result::Ok) return r;
 
     for (UINT32 i = 0; i < kPollCount; i++) {
         if (scr[0] == kMagic) {
-            LOG_S_INFO(TAG_GPU, "cp", "=== CP self-test: CP_MEM_WRITE landed 0x%08x (polls=%u) ===\n",
-                       kMagic, i + 1);
+            LOG_INFO(TAG_GPU, GPU_SELFTEST, "CP self-test: CP_MEM_WRITE landed 0x%08x (polls=%u)\n",
+                     kMagic, i + 1);
             /* 第二段：fence 时序（CP_EVENT_WRITE/CACHE_FLUSH_TS 写 memptrs.fence）。
              * 这是所有异步提交与 IOKit 完成通知的基础。 */
             return SelfTestFence();
         }
         io_.DelayUs(kPollDelayUs);
     }
-    LOG_S_ERROR(TAG_GPU, "cp", "CP self-test: CP_MEM_WRITE did not land, scratch[0]=0x%08x\n",
-                (UINT32)scr[0]);
+    LOG_ERROR(TAG_GPU, GPU_SELFTEST, "CP self-test: CP_MEM_WRITE did not land, scratch[0]=0x%08x\n",
+              (UINT32)scr[0]);
     return Result::Timeout;
 }
 
@@ -63,8 +63,8 @@ Result A650Cp::SelfTestFence()
     const UINT32 seq = 0xF00D0001u;
     Result r = SubmitFence(seq);
     if (r != Result::Ok) return r;
-    LOG_S_INFO(TAG_GPU, "cp", "=== CP self-test: fence 0x%08x landed at memptrs+%u ===\n",
-               seq, kFenceOffset);
+    LOG_DEBUG(TAG_GPU, GPU_SELFTEST, "fence 0x%08x landed at memptrs+%u\n",
+              seq, kFenceOffset);
     /* P0-2：自检用的是**魔数** fence（0xF00D0001）。它留在 memptrs.fence 里，
      * 客户端 seq 从 1 单调递增，`≥ seq` 比较会让之后每个客户端 fence 都变成
      * “早已完成”的伪成功。只有启动自检用这个魔数，所以**在这里**清掉：
@@ -72,7 +72,7 @@ Result A650Cp::SelfTestFence()
     auto *mp = static_cast<volatile UINT32 *>(memptrs_.cpu);
     mp[kFenceOffset / 4] = 0;
     io_.Barrier();
-    LOG_S_INFO(TAG_GPU, "cp", "self-test fence cleared: memptrs.fence=0, next client seq starts at 1\n");
+    LOG_DEBUG(TAG_GPU, GPU_SELFTEST, "self-test fence cleared: memptrs.fence=0, next client seq starts at 1\n");
     return Result::Ok;
 }
 
@@ -107,13 +107,13 @@ Result A650Cp::WaitFence(UINT32 seq)
     auto *mp = static_cast<volatile UINT32 *>(memptrs_.cpu);
     for (UINT32 i = 0; i < kPollCount; i++) {
         if (mp[kFenceOffset / 4] >= seq) {
-            LOG_S_DEBUG(TAG_GPU, "cp", "fence %u seen after %u polls\n", seq, i + 1);
+            LOG_VERBOSE(TAG_GPU, GPU_CP, "fence %u seen after %u polls\n", seq, i + 1);
             return Result::Ok;
         }
         io_.DelayUs(kPollDelayUs);
     }
-    LOG_S_ERROR(TAG_GPU, "cp", "fence %u not written (memptrs.fence=0x%x)\n",
-                seq, (UINT32)mp[kFenceOffset / 4]);
+    LOG_ERROR(TAG_GPU, GPU_CP, "fence %u not written (memptrs.fence=0x%x)\n",
+              seq, (UINT32)mp[kFenceOffset / 4]);
     return Result::Timeout;
 }
 
@@ -206,8 +206,8 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
         if (!bytes[i] || (bytes[i] & 3u)) return Result::Argument;   /* 必须 4 字节对齐 */
         /* 明确打出每个 IB 的长度：IB 传大了会把后面的 0 当 type-0 执行，CP 只报
          * opcode error 且 rptr 不推进，很难从症状反推回"长度写错了"。 */
-        LOG_S_DEBUG(TAG_GPU, "cp", "ib[%u] iova=0x%llx bytes=%u dwords=%u\n",
-                    i, (unsigned long long)iovas[i], bytes[i], bytes[i] / 4);
+        LOG_DEBUG(TAG_GPU, GPU_CP, "ib[%u] iova=0x%llx bytes=%u dwords=%u\n",
+                  i, (unsigned long long)iovas[i], bytes[i], bytes[i] / 4);
         pkt[n++] = Pm4Type7(kCpIndirectBuffer, kIndirectPayload);
         pkt[n++] = (UINT32)(iovas[i] & 0xffffffffull);
         pkt[n++] = (UINT32)(iovas[i] >> 32);

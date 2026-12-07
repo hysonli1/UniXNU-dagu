@@ -3,6 +3,9 @@
 // Registers the owned AppleKeyStore IOKit service so MobileKeyBag's MKBEventsRegister() succeeds
 // (unblocking liveactivitiesd -> chronod -> SpringBoard) and, when aks=1 is set, answers libaks
 // state queries + software key wrapping keyed from /chosen/unique-chip-id.
+/* A kernel TU: the IOKit/XNU headers first (they declare kmod_info_t, IOService and OSData with
+ * their own width types), then the board headers. types.h reuses those names: BOOL is the C++
+ * builtin and UINT8..UINT64 / INT8..INT64 are the same fixed-width types. */
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSData.h>
@@ -10,53 +13,58 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 
+#include "types.h"
+// DebugUtil v2: the masks start at zero, so the probe opens only its own CORE_AKS bits
+// (see native_keystore_probe) and leaves the other TAG_CORE sub-modules' bits alone.
+#include "DebugUtil/DebugUtil.h"
+
 extern kmod_info_t g_kernel_kmod_info;
-extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
+extern "C" VOID native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
 
 extern "C" {
-volatile uint32_t native_keyevents_stage = 0;
-volatile uint32_t native_keyevents_refused_opens = 0;
-volatile int native_keyevents_status = -1;
-volatile uint64_t native_keyevents_service = 0;
-volatile uint32_t native_aks_opens = 0;
-volatile uint32_t native_aks_calls = 0;
+volatile UINT32 native_keyevents_stage = 0;
+volatile UINT32 native_keyevents_refused_opens = 0;
+volatile INT32 native_keyevents_status = -1;
+volatile UINT64 native_keyevents_service = 0;
+volatile UINT32 native_aks_opens = 0;
+volatile UINT32 native_aks_calls = 0;
 
-void native_keyevents_open_refused(void) {
+VOID native_keyevents_open_refused(void) {
     native_keyevents_refused_opens = native_keyevents_refused_opens + 1;
 }
 
-bool native_aks_state_enabled(void) {
-    static int cached = -1;
+BOOL native_aks_state_enabled(void) {
+    static INT32 cached = -1;
     if (cached < 0) {
-        unsigned value = 0;
+        UINT32 value = 0;
         cached = PE_parse_boot_argn("aks", &value, sizeof(value)) && value == 1;
     }
     return cached == 1;
 }
 
 // aks-sls=<n> overrides the reported lock state (default 0 = unlocked; 3 = "no passcode").
-uint32_t native_aks_lock_state(void) {
-    static int cached = -1;
+UINT32 native_aks_lock_state(void) {
+    static INT32 cached = -1;
     if (cached < 0) {
-        unsigned value = 0;
+        UINT32 value = 0;
         if (!PE_parse_boot_argn("aks-sls", &value, sizeof(value)) || value > 7) {
             value = 0;
         }
-        cached = (int)value;
+        cached = (INT32)value;
     }
-    return (uint32_t)cached;
+    return (UINT32)cached;
 }
 
 // The identity that keys software wrapping. Zero when the platform has none, which fails wrapping.
-size_t native_aks_device_id(uint8_t *out, size_t capacity) {
+UINTN native_aks_device_id(UINT8 *out, UINTN capacity) {
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
     OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
-    size_t n = 0;
+    UINTN n = 0;
     if (id && id->getLength() >= 8 && id->getLength() <= capacity) {
-        const uint8_t *bytes = static_cast<const uint8_t *>(id->getBytesNoCopy());
-        bool nonzero = false;
-        for (unsigned i = 0; i < id->getLength(); ++i) {
+        const UINT8 *bytes = static_cast<const UINT8 *>(id->getBytesNoCopy());
+        BOOL nonzero = false;
+        for (UINT32 i = 0; i < id->getLength(); ++i) {
             out[i] = bytes[i];
             nonzero |= (bytes[i] != 0);
         }
@@ -70,113 +78,130 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
     return n;
 }
 
-static bool native_aks_debug_enabled(void) {
-    static int cached = -1;
+static BOOL native_aks_debug_enabled(void) {
+    static INT32 cached = -1;
     if (cached < 0) {
-        unsigned value = 0;
+        UINT32 value = 0;
         cached = PE_parse_boot_argn("aks-debug", &value, sizeof(value)) && value == 1;
     }
     return cached == 1;
 }
 
-void native_aks_opened(void) {
-    uint32_t count = native_aks_opens + 1;
+VOID native_aks_opened(void) {
+    UINT32 count = native_aks_opens + 1;
     native_aks_opens = count;
+    // Per-open detail: high frequency, so it only ever runs under LOG_VERBOSE, and the
+    // pre-existing aks-debug sampling stays as the second gate.
     if (native_aks_debug_enabled() && (count <= 8 || (count % 32) == 0)) {
-        kprintf("DAGU-AKS: open #%u (calls=%u)\n", count, native_aks_calls);
+        LOG_VERBOSE(TAG_CORE, CORE_AKS, "open #%u (calls=%u)\n", count, native_aks_calls);
     }
 }
 
-void native_aks_call(uint32_t selector, int32_t result) {
-    uint32_t count = native_aks_calls + 1;
+VOID native_aks_call(UINT32 selector, INT32 result) {
+    UINT32 count = native_aks_calls + 1;
     native_aks_calls = count;
     if (result != 0) {
-        static uint32_t errLogs = 0;
+        // A non-zero rc is a real failure but can repeat every call: keep the existing cap
+        // and demote it to DEBUG, so the operator opts in with dagu-log-core-d=<mask>.
+        static UINT32 errLogs = 0;
         if (++errLogs <= 16) {
-            kprintf("DAGU-AKS: call #%u sel=%u rc=0x%x\n", count, selector, (uint32_t)result);
+            LOG_DEBUG(TAG_CORE, CORE_AKS, "call #%u sel=%u rc=0x%x\n", count, selector,
+                      (UINT32)result);
         }
     } else if (native_aks_debug_enabled() && count <= 16) {
-        kprintf("DAGU-AKS: call #%u sel=%u rc=0\n", count, selector);
+        LOG_VERBOSE(TAG_CORE, CORE_AKS, "call #%u sel=%u rc=0\n", count, selector);
     }
 }
 } // extern "C"
 
-extern "C" void native_keystore_probe(void) {
-    unsigned enabled = 0;
+extern "C" VOID native_keystore_probe(void) {
+    // DebugUtil v2 starts every mask at zero. TAG_CORE is shared with package/Buttons (CORE_BTN)
+    // and the GPU-side probes, so enable only this module's AKS bit per level instead of
+    // overwriting the whole TAG_CORE mask. Idempotent: OR-ing the same bit twice is a no-op.
+    DebugUtil::SetMask(TAG_CORE, LVL_I, DebugUtil::GetMask(TAG_CORE, LVL_I) | DEBUGUTIL_SUB_BIT(CORE_AKS));
+    DebugUtil::SetMask(TAG_CORE, LVL_W, DebugUtil::GetMask(TAG_CORE, LVL_W) | DEBUGUTIL_SUB_BIT(CORE_AKS));
+    DebugUtil::SetMask(TAG_CORE, LVL_E, DebugUtil::GetMask(TAG_CORE, LVL_E) | DEBUGUTIL_SUB_BIT(CORE_AKS));
+    DebugUtil::ApplyBootArgs(TAG_CORE, MASK_ALL);
+
+    UINT32 enabled = 0;
     if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled)) || enabled != 1 ||
         native_keyevents_stage) {
         return;
     }
     native_keyevents_stage = 1;
     native_keyevents_status = kIOReturnNotPermitted;
-
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
     if (!chosen) {
         native_keyevents_status = kIOReturnNoDevice;
-        kprintf("DAGU-AKS: /chosen missing\n");
+        LOG_ERROR(TAG_CORE, CORE_AKS, "/chosen missing\n");
         return;
     }
     OSData *data = OSDynamicCast(OSData, chosen->getProperty("ephemeral-storage"));
-    uint32_t ephemeral = 0;
+    UINT32 ephemeral = 0;
     if (data && data->getLength() == sizeof(ephemeral)) {
         memcpy(&ephemeral, data->getBytesNoCopy(), sizeof(ephemeral));
     }
     OSSafeReleaseNULL(chosen);
 
     // A persistent Data store (no ephemeral-storage) still has no SEP: aks=1 keeps the owned service.
-    const bool aksEnabled = native_aks_state_enabled();
+    const BOOL aksEnabled = native_aks_state_enabled();
     if (ephemeral != 1 && !aksEnabled) {
-        kprintf("DAGU-AKS: skipped (ephemeral=%u aks=%u)\n", ephemeral, aksEnabled ? 1u : 0u);
+        // Expected on a board without SEP: a normal skip, not a failure.
+        LOG_INFO(TAG_CORE, CORE_AKS, "skipped (ephemeral=%u aks=%u)\n", ephemeral,
+                 aksEnabled ? 1u : 0u);
         return;
     }
 
     const OSSymbol *name = OSSymbol::withCString("AppleKeyStore");
-    bool absent = name && !OSMetaClass::getMetaClassWithName(name);
+    BOOL absent = name && !OSMetaClass::getMetaClassWithName(name);
     OSSafeReleaseNULL(name);
     if (!absent) {
-        kprintf("DAGU-AKS: AppleKeyStore already registered\n");
+        LOG_INFO(TAG_CORE, CORE_AKS, "AppleKeyStore already registered\n");
         return;
     }
 
     IOService *provider = IOService::getResourceService();
     if (!provider) {
-        kprintf("DAGU-AKS: resource service missing\n");
+        LOG_ERROR(TAG_CORE, CORE_AKS, "resource service missing\n");
         return;
     }
 
-    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    VOID *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
-        kprintf("DAGU-AKS: preModLoad failed\n");
+        LOG_ERROR(TAG_CORE, CORE_AKS, "preModLoad failed\n");
         return;
     }
     native_keyevents_static_init();
     native_keyevents_status = OSMetaClass::postModLoad(handle);
     if (native_keyevents_status) {
-        kprintf("DAGU-AKS: postModLoad failed rc=0x%x\n", (uint32_t)native_keyevents_status);
+        LOG_ERROR(TAG_CORE, CORE_AKS, "postModLoad failed rc=0x%x\n", (UINT32)native_keyevents_status);
         return;
     }
     native_keyevents_stage = 2;
 
     IOService *service = native_keyevents_allocate();
-    bool initialized = service && service->init();
-    bool attached = initialized && service->attach(provider);
-    bool started = attached && service->start(provider);
+    BOOL initialized = service && service->init();
+    BOOL attached = initialized && service->attach(provider);
+    BOOL started = attached && service->start(provider);
     if (!started) {
         if (attached) {
             service->detach(provider);
         }
         OSSafeReleaseNULL(service);
         native_keyevents_status = kIOReturnError;
-        kprintf("DAGU-AKS: start failed (init=%u attach=%u)\n", initialized ? 1u : 0u, attached ? 1u : 0u);
+        LOG_ERROR(TAG_CORE, CORE_AKS, "start failed (init=%u attach=%u)\n", initialized ? 1u : 0u,
+                  attached ? 1u : 0u);
         return;
     }
 
-    native_keyevents_service = (uintptr_t)service;
+    native_keyevents_service = (UINTPTR)service;
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;
 
-    uint8_t id[32];
-    size_t idLen = native_aks_device_id(id, sizeof(id));
-    kprintf("DAGU-AKS: published AppleKeyStore service=%p aks=%u sls=%u devid=%zu\n",
-            service, aksEnabled ? 1u : 0u, native_aks_lock_state(), idLen);
+    UINT8 id[32];
+    UINTN idLen = native_aks_device_id(id, sizeof(id));
+    // Module milestone: the one INFO line that says the service is up. Everything else in
+    // this file is a failure path or per-call detail.
+    LOG_INFO(TAG_CORE, CORE_AKS, "published AppleKeyStore service=%p aks=%u sls=%u devid=%zu\n",
+             service, aksEnabled ? 1u : 0u, native_aks_lock_state(), idLen);
 }

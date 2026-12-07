@@ -59,11 +59,14 @@ def main():
         elif not value.startswith("-W") and value not in ("-MD", "-MP"):
             command.append(value)
         index += 1
+    # PlatformPower.cpp includes package/common/types.h, which is the only extra -I this shim
+    # needs (the other board archives carry the same one).
     command += ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                 "-Wno-c99-designator", "-Wno-reorder-init-list",
                 "-Wno-deprecated-declarations",
                 "-fno-sanitize=signed-integer-overflow",
                 "-I", str(tree / ".cache/xnu-work/osfmk"),
+                "-I", str(device / "package/common"),
                 "-mgeneral-regs-only"]
 
     result = subprocess.run(command, cwd=record["directory"], capture_output=True, text=True)

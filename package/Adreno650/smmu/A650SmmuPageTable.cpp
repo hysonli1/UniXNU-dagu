@@ -67,8 +67,8 @@ Result A650SmmuPageTable::AllocTable(Table *out)
          * "SQE 校验在某个偏移漂移失败"。所以分配后立刻按物理地址做一次
          * clean+invalidate，把脏行清干净，之后只走非缓存别名。 */
         flush_dcache64((addr64_t)phys, (unsigned)kPoolBytes, 1);
-        LOG_S_INFO(TAG_GPU, "smmu", "page table pool: pa=0x%llx bytes=0x%llx tables=%u\n",
-                   (unsigned long long)pool_pa_, (unsigned long long)kPoolBytes, kPoolTables);
+        LOG_DEBUG(TAG_GPU, GPU_SMMU, "page table pool: pa=0x%llx bytes=0x%llx tables=%u\n",
+                  (unsigned long long)pool_pa_, (unsigned long long)kPoolBytes, kPoolTables);
     }
     if (pool_used_ >= kPoolTables) return Result::MemoryFailed;
     const UINT32 off = pool_used_++ * 0x1000;
@@ -171,12 +171,12 @@ A650SmmuPageTable::Table *A650SmmuPageTable::GetL3(UINT32 key)
     if (l3_count_ >= kL3Slots) {
         /* 槽位耗尽是最可能的失败原因：映射窗口 128 MiB 需要 64 个 2 MiB 块，
          * 而这里固定 16 个槽位（=32 MiB）。把当前槽位表打出来便于一次看清。 */
-        LOG_S_ERROR(TAG_GPU, "bo", "GetL3 slots exhausted: want key=0x%x l3_count=%u keys=[%x %x %x %x %x %x %x %x]\n",
-                    key, l3_count_,
-                    l3_count_ > 0 ? l3_key_[0] : 0, l3_count_ > 1 ? l3_key_[1] : 0,
-                    l3_count_ > 2 ? l3_key_[2] : 0, l3_count_ > 3 ? l3_key_[3] : 0,
-                    l3_count_ > 4 ? l3_key_[4] : 0, l3_count_ > 5 ? l3_key_[5] : 0,
-                    l3_count_ > 6 ? l3_key_[6] : 0, l3_count_ > 7 ? l3_key_[7] : 0);
+        LOG_ERROR(TAG_GPU, GPU_BO, "GetL3 slots exhausted: want key=0x%x l3_count=%u keys=[%x %x %x %x %x %x %x %x]\n",
+                  key, l3_count_,
+                  l3_count_ > 0 ? l3_key_[0] : 0, l3_count_ > 1 ? l3_key_[1] : 0,
+                  l3_count_ > 2 ? l3_key_[2] : 0, l3_count_ > 3 ? l3_key_[3] : 0,
+                  l3_count_ > 4 ? l3_key_[4] : 0, l3_count_ > 5 ? l3_key_[5] : 0,
+                  l3_count_ > 6 ? l3_key_[6] : 0, l3_count_ > 7 ? l3_key_[7] : 0);
         return nullptr;
     }
     /* Allocate/insert the parent L2 first: if that fails, nothing has been
@@ -185,8 +185,8 @@ A650SmmuPageTable::Table *A650SmmuPageTable::GetL3(UINT32 key)
     Table *l2 = GetL2((key >> 9) & 0x1ff);
     if (!l2) return nullptr;
     if (AllocTable(&l3_[l3_count_]) != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "bo", "GetL3 alloc failed: key=0x%x l3_count=%u (table memory)\n",
-                    key, l3_count_);
+        LOG_ERROR(TAG_GPU, GPU_BO, "GetL3 alloc failed: key=0x%x l3_count=%u (table memory)\n",
+                  key, l3_count_);
         return nullptr;
     }
     l3_key_[l3_count_] = key;
@@ -197,10 +197,10 @@ A650SmmuPageTable::Table *A650SmmuPageTable::GetL3(UINT32 key)
 Result A650SmmuPageTable::Map(UINT64 iova, UINT64 pa, BYTES bytes, UINT64 leaf_bits)
 {
     if (!root_.virt || (iova & kPageMask) || (pa & kPageMask) || !bytes) {
-        LOG_S_ERROR(TAG_GPU, "bo", "page table Map refused: root=%p iova=0x%llx pa=0x%llx bytes=0x%llx "
-                    "mask=0x%llx\n", (void *)root_.virt, (unsigned long long)iova,
-                    (unsigned long long)pa, (unsigned long long)bytes,
-                    (unsigned long long)kPageMask);
+        LOG_ERROR(TAG_GPU, GPU_BO, "page table Map refused: root=%p iova=0x%llx pa=0x%llx bytes=0x%llx "
+                  "mask=0x%llx\n", (void *)root_.virt, (unsigned long long)iova,
+                  (unsigned long long)pa, (unsigned long long)bytes,
+                  (unsigned long long)kPageMask);
         return Result::Argument;
     }
     /* 纯内存操作（表已在 Alloc() 里一次分配好）：持锁写即可，不需要在锁内分配。 */

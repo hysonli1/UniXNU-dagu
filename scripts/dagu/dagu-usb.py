@@ -51,6 +51,8 @@ FLAGS = [
 
 SOURCES = ["DaguUsbCdc.cpp"]
 HEADERS = ["DaguUsbCdc.h", "DaguUsbHw.h", "DaguUsbWire.h", "DaguUsbCommands.h"]
+MONITOR_SOURCES = ["DaguMonitor.cpp"]
+MONITOR_HEADERS = ["DaguMonitor.h"]
 
 
 def sha256(path):
@@ -121,10 +123,19 @@ def main():
     if device is None:
         raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/UsbDagu")
     usb_dir = device / "package/UsbDagu"
+    monitor_dir = device / "package/Monitor"
+    common_dir = device / "package/common"
 
     missing = [name for name in SOURCES + HEADERS if not (usb_dir / name).is_file()]
     if missing:
         raise SystemExit(f"package/UsbDagu missing: {', '.join(missing)}")
+    if not (common_dir / "DebugUtil/DebugUtil.h").is_file():
+        raise SystemExit(f"{common_dir / 'DebugUtil/DebugUtil.h'} missing: the console logs"
+                         " through DebugUtil")
+    missing_mon = [name for name in MONITOR_SOURCES + MONITOR_HEADERS
+                   if not (monitor_dir / name).is_file()]
+    if missing_mon:
+        raise SystemExit(f"package/Monitor missing: {', '.join(missing_mon)}")
 
     record_path = tree / CXX_RECORD
     if not record_path.is_file():
@@ -142,16 +153,27 @@ def main():
     if not objcopy:
         raise SystemExit("llvm-objcopy not found (brew install llvm / MacPorts llvm-20)")
 
-    # -I the driver's own directory: DaguUsbCdc.cpp includes its three private headers by name.
-    includes = ["-I", str(usb_dir)]
+    # -I the driver's own directory, package/Monitor for DaguMonitor.h, and package/common
+    # for "DebugUtil/DebugUtil.h" (the logger lives at package/common/DebugUtil/DebugUtil.h).
+    includes = ["-I", str(usb_dir), "-I", str(monitor_dir), "-I", str(common_dir)]
+    compile_sources = [usb_dir / name for name in SOURCES] + [
+        monitor_dir / name for name in MONITOR_SOURCES
+    ]
+    all_tracked = (
+        [usb_dir / name for name in SOURCES + HEADERS]
+        + [monitor_dir / name for name in MONITOR_SOURCES + MONITOR_HEADERS]
+        # DebugUtil.h includes DebugTags.def; both are the console's log contract, so a change
+        # to either must show up in the report's source hashes.
+        + [common_dir / "DebugUtil/DebugUtil.h", common_dir / "DebugUtil/DebugTags.def"]
+    )
 
     objects = []
-    for name in SOURCES:
-        obj = out / (Path(name).stem + ".o")
-        result = run(command_for(record, usb_dir / name, obj, FLAGS + includes),
-                     cwd=record["directory"], log_path=out / (Path(name).stem + "-compile.log"))
+    for src in compile_sources:
+        obj = out / (src.stem + ".o")
+        result = run(command_for(record, src, obj, FLAGS + includes),
+                     cwd=record["directory"], log_path=out / (src.stem + "-compile.log"))
         if result.returncode:
-            raise SystemExit(f"{name} compile failed:\n"
+            raise SystemExit(f"{src.name} compile failed:\n"
                              + (result.stdout or "")[-4000:] + (result.stderr or "")[-4000:])
         objects.append(obj)
 
@@ -169,13 +191,12 @@ def main():
 
     report = {
         "component": "UsbDagu",
-        "description": "Phase 1 bare-metal DWC3 CDC-ACM debug console (boot-arg dagu-usb=1)",
+        "description": "Phase 1 bare-metal DWC3 CDC-ACM debug console + read-only monitor (boot-arg dagu-usb=1)",
         "archive": str(archive.relative_to(tree)) if archive.is_relative_to(tree) else str(archive),
         "archive_sha256": sha256(archive),
         "objects": [o.name for o in objects],
-        "sources": [str(usb_dir / name) for name in SOURCES],
-        "source_sha256": {str((usb_dir / name)): sha256(usb_dir / name)
-                          for name in SOURCES + HEADERS},
+        "sources": [str(p) for p in compile_sources],
+        "source_sha256": {str(p): sha256(p) for p in all_tracked},
         "entry_point": "dagu_usb_debug_probe",
         "boot_argument": "dagu-usb=1",
         "mod_init_func_removed": True,

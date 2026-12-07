@@ -171,7 +171,7 @@ A650Cp::A650Cp(GpuIo &io, GpuSmmu &smmu, const GpuPlatformData &data)
      * 毫秒级等待，也不能在 DiagnoseTimeout 里读总线）。分配失败不致命：退化成
      * 无锁（只会在并发提交时回到 P1-7 之前的老行为），但要大声报出来。 */
     ring_lock_ = IOLockAlloc();
-    if (!ring_lock_) LOG_S_ERROR(TAG_GPU, "cp", "IOLockAlloc(ring) failed; submit path is unlocked\n");
+    if (!ring_lock_) LOG_ERROR(TAG_GPU, GPU_CP, "IOLockAlloc(ring) failed; submit path is unlocked\n");
 #endif
 }
 
@@ -250,7 +250,7 @@ VOID A650Cp::FreeBuffer(Buffer *b)
 Result A650Cp::LoadSqe()
 {
     if (!data_.sqe_firmware || data_.sqe_firmware_bytes <= 4) {
-        LOG_S_ERROR(TAG_GPU, "cp", "no SQE firmware\n");
+        LOG_ERROR(TAG_GPU, GPU_CP, "no SQE firmware\n");
         return Result::Unsupported;
     }
     /* The first dword of a650_sqe.fw is a header; the ucode starts at +4
@@ -274,12 +274,12 @@ Result A650Cp::LoadSqe()
         const UINT8 *p = src + i * 4;
         const UINT32 want = (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) | ((UINT32)p[3] << 24);
         if (dst[i] != want) {
-            LOG_S_ERROR(TAG_GPU, "cp", "sqe verify failed at %u: got=0x%x want=0x%x\n",
-                        i, dst[i], want);
+            LOG_ERROR(TAG_GPU, GPU_CP, "sqe verify failed at %u: got=0x%x want=0x%x\n",
+                      i, dst[i], want);
             return Result::MemoryFailed;
         }
     }
-    LOG_S_INFO(TAG_GPU, "cp", "sqe loaded: %u words (%u bytes)\n", words, words * 4);
+    LOG_DEBUG(TAG_GPU, GPU_CP, "sqe loaded: %u words (%u bytes)\n", words, words * 4);
     return Result::Ok;
 }
 
@@ -374,20 +374,20 @@ Result A650Cp::HwInit()
     io_.Barrier();
 
     /* hwcg 的读回/核对/恢复由 A650HwcgApply 自己完成；这里不能再写 RBBM_CLOCK_CNTL。 */
-    LOG_S_INFO(TAG_GPU, "cp", "hw_init done: gbif_halt=0x%x int_mask=0x%x apriv=0x%x\n",
-               gbif_halt, kRbbmIntMaskA650, kCpAprivA650);
+    LOG_DEBUG(TAG_GPU, GPU_CP, "hw_init done: gbif_halt=0x%x int_mask=0x%x apriv=0x%x\n",
+              gbif_halt, kRbbmIntMaskA650, kCpAprivA650);
     /* 回读校验（写后读是唯一能证明"寄存器真的落了"的证据；此时 GX 已开，读安全）。
      * 挑的是“错位/被覆盖”最容易暴露的几项：int_mask、hang 门限、UBWC(SP)、
      * CP_PROTECT 第 39 项、UCHE 地址上限。 */
-    LOG_S_INFO(TAG_GPU, "cp", "hw_init readback: int_mask=0x%x hang_int_cntl=0x%x sp_nc=0x%x \\\n"
-                             "protect_cntl=0x%x protect[47]=0x%x uche_wrmax=0x%llx\n",
-               (UINT32)io_.Read(Window::Gpu, kRbbmInt0Mask * 4),
-               (UINT32)io_.Read(Window::Gpu, kRbbmInterfaceHangIntCntl * 4),
-               (UINT32)io_.Read(Window::Gpu, kSpNcModeCntl * 4),
-               (UINT32)io_.Read(Window::Gpu, kCpProtectCntl * 4),
-               (UINT32)io_.Read(Window::Gpu, (kCpProtectBase + 47) * 4),
-               (unsigned long long)(((UINT64)io_.Read(Window::Gpu, (kUcheWriteRangeMax + 1) * 4) << 32) |
-                                    io_.Read(Window::Gpu, kUcheWriteRangeMax * 4)));
+    LOG_DEBUG(TAG_GPU, GPU_CP, "hw_init readback: int_mask=0x%x hang_int_cntl=0x%x sp_nc=0x%x "
+                               "protect_cntl=0x%x protect[47]=0x%x uche_wrmax=0x%llx\n",
+              (UINT32)io_.Read(Window::Gpu, kRbbmInt0Mask * 4),
+              (UINT32)io_.Read(Window::Gpu, kRbbmInterfaceHangIntCntl * 4),
+              (UINT32)io_.Read(Window::Gpu, kSpNcModeCntl * 4),
+              (UINT32)io_.Read(Window::Gpu, kCpProtectCntl * 4),
+              (UINT32)io_.Read(Window::Gpu, (kCpProtectBase + 47) * 4),
+              (unsigned long long)(((UINT64)io_.Read(Window::Gpu, (kUcheWriteRangeMax + 1) * 4) << 32) |
+                                   io_.Read(Window::Gpu, kUcheWriteRangeMax * 4)));
     return Result::Ok;
 }
 
@@ -411,8 +411,8 @@ Result A650Cp::RingProgram()
     mp[1] = 0;
     mp[2] = 0;
     mp[3] = 0;
-    LOG_S_INFO(TAG_GPU, "cp", "ring programmed: base=0x%llx cntl=0x%x rptr_addr=0x%x\n",
-               (unsigned long long)kRingIova, kCpRbCntlA650, memptrs_lo);
+    LOG_DEBUG(TAG_GPU, GPU_CP, "ring programmed: base=0x%llx cntl=0x%x rptr_addr=0x%x\n",
+              (unsigned long long)kRingIova, kCpRbCntlA650, memptrs_lo);
     return Result::Ok;
 }
 
@@ -441,7 +441,7 @@ Result A650Cp::SubmitMeInit()
     }
     RingUnlock();
     if (r != Result::Ok) return r;
-    LOG_S_INFO(TAG_GPU, "cp", "me_init submitted: %u dwords, wptr=%u\n", dwords, end_wptr);
+    LOG_DEBUG(TAG_GPU, GPU_CP, "me_init submitted: %u dwords, wptr=%u\n", dwords, end_wptr);
 
     /* 存活判据：CP 必须把 ring 消费掉。读指针有两个可能去向——
      * 寄存器 CP_RB_RPTR，以及 memptrs[1]（APRIV/NO_UPDATE 会影响回写路径），
@@ -453,32 +453,32 @@ Result A650Cp::SubmitMeInit()
         rptr_mem = mp2[0];            /* +0 是 CP 写的 rptr shadow，不是 wptr */
         if (rptr_ == wptr_ || rptr_mem == wptr_) {
             consumed_ = true;
-            LOG_S_INFO(TAG_GPU, "cp", "cp consumed the ring: rptr_reg=%u rptr_mem=%u wptr=%u (polls=%u)\n",
-                       rptr_, rptr_mem, wptr_, i + 1);
+            LOG_DEBUG(TAG_GPU, GPU_CP, "cp consumed the ring: rptr_reg=%u rptr_mem=%u wptr=%u (polls=%u)\n",
+                      rptr_, rptr_mem, wptr_, i + 1);
             return Result::Ok;
         }
         io_.DelayUs(kPollDelayUs);
     }
-    LOG_S_ERROR(TAG_GPU, "cp",
-                "cp did not consume the ring: wptr=%u rptr_reg=%u rptr_mem=%u memptrs[0..3]=%u/%u/%u/%u\n",
-                wptr_, rptr_, rptr_mem, (UINT32)mp2[0], (UINT32)mp2[1], (UINT32)mp2[2], (UINT32)mp2[3]);
+    LOG_ERROR(TAG_GPU, GPU_CP,
+              "cp did not consume the ring: wptr=%u rptr_reg=%u rptr_mem=%u memptrs[0..3]=%u/%u/%u/%u\n",
+              wptr_, rptr_, rptr_mem, (UINT32)mp2[0], (UINT32)mp2[1], (UINT32)mp2[2], (UINT32)mp2[3]);
 
     /* 三种可能，靠下面的回读区分：
      *   A SQE 微码取指失败  → SMMU CB0 FSR 非零、FAR ≈ 0x2000000（SQE IOVA）
      *   B 寄存器没落         → 回读与写入不一致
      *   C CP 起来了但没看环  → 回读全对且 SMMU 干净，那就是启动顺序/使能位问题 */
-    LOG_S_ERROR(TAG_GPU, "cp", "diag: sqe_base=0x%llx sqe_cntl=%u rb_base=0x%llx rb_cntl=0x%x wptr=%u\n",
-                (unsigned long long)(((UINT64)io_.Read(Window::Gpu, kCpSqeInstrBaseHi * 4) << 32) |
-                                     io_.Read(Window::Gpu, kCpSqeInstrBase * 4)),
-                (UINT32)io_.Read(Window::Gpu, kCpSqeCntl * 4),
-                (unsigned long long)(((UINT64)io_.Read(Window::Gpu, kCpRbBaseHi * 4) << 32) |
-                                     io_.Read(Window::Gpu, kCpRbBase * 4)),
-                (UINT32)io_.Read(Window::Gpu, kCpRbCntl * 4),
-                (UINT32)io_.Read(Window::Gpu, kCpRbWptr * 4));
-    LOG_S_ERROR(TAG_GPU, "cp", "diag: cp_int_status(0x823)=0x%x cp_hw_fault(0x821)=0x%x rbbm_status(0x210)=0x%x\n",
-                (UINT32)io_.Read(Window::Gpu, 0x823 * 4),
-                (UINT32)io_.Read(Window::Gpu, 0x821 * 4),
-                (UINT32)io_.Read(Window::Gpu, 0x210 * 4));
+    LOG_ERROR(TAG_GPU, GPU_CP, "diag: sqe_base=0x%llx sqe_cntl=%u rb_base=0x%llx rb_cntl=0x%x wptr=%u\n",
+              (unsigned long long)(((UINT64)io_.Read(Window::Gpu, kCpSqeInstrBaseHi * 4) << 32) |
+                                   io_.Read(Window::Gpu, kCpSqeInstrBase * 4)),
+              (UINT32)io_.Read(Window::Gpu, kCpSqeCntl * 4),
+              (unsigned long long)(((UINT64)io_.Read(Window::Gpu, kCpRbBaseHi * 4) << 32) |
+                                   io_.Read(Window::Gpu, kCpRbBase * 4)),
+              (UINT32)io_.Read(Window::Gpu, kCpRbCntl * 4),
+              (UINT32)io_.Read(Window::Gpu, kCpRbWptr * 4));
+    LOG_ERROR(TAG_GPU, GPU_CP, "diag: cp_int_status(0x823)=0x%x cp_hw_fault(0x821)=0x%x rbbm_status(0x210)=0x%x\n",
+              (UINT32)io_.Read(Window::Gpu, 0x823 * 4),
+              (UINT32)io_.Read(Window::Gpu, 0x821 * 4),
+              (UINT32)io_.Read(Window::Gpu, 0x210 * 4));
     const UINT32 cbfsr = io_.Read(Window::Smmu, 0x8058);
     const UINT32 cbfar_lo = io_.Read(Window::Smmu, 0x8060);
     const UINT32 cbfar_hi = io_.Read(Window::Smmu, 0x8064);
@@ -487,16 +487,16 @@ Result A650Cp::SubmitMeInit()
     const UINT64 fault_va = ((UINT64)cbfar_hi << 32) | cbfar_lo;
     /* CBn_FSR 是位标志（TF=1/AFF=2/PF=3/EF=4/TLBMCF=5/TLBLKF=6/ASF=7/UUT=8/MULTI=31），
      * 不是 ARMv8 DFSR 的 FS 码。FSYNR0：IND=bit6(取指)、PNU=bit5(1=特权)、WNR=bit4(写)。 */
-    LOG_S_ERROR(TAG_GPU, "cp",
-                "diag: smmu gfsr=0x%x cb0_fsr=0x%x(TF=%u AFF=%u PF=%u EF=%u MULTI=%u) far=0x%llx "
-                "fsynr0=0x%x(IND=%u PNU=%u WNR=%u)\n",
-                gfsr, cbfsr,
-                (UINT32)((cbfsr >> 1) & 1u), (UINT32)((cbfsr >> 2) & 1u),
-                (UINT32)((cbfsr >> 3) & 1u), (UINT32)((cbfsr >> 4) & 1u),
-                (UINT32)((cbfsr >> 31) & 1u),
-                (unsigned long long)fault_va, fsynr0,
-                (UINT32)((fsynr0 >> 6) & 1u), (UINT32)((fsynr0 >> 5) & 1u),
-                (UINT32)((fsynr0 >> 4) & 1u));
+    LOG_ERROR(TAG_GPU, GPU_CP,
+              "diag: smmu gfsr=0x%x cb0_fsr=0x%x(TF=%u AFF=%u PF=%u EF=%u MULTI=%u) far=0x%llx "
+              "fsynr0=0x%x(IND=%u PNU=%u WNR=%u)\n",
+              gfsr, cbfsr,
+              (UINT32)((cbfsr >> 1) & 1u), (UINT32)((cbfsr >> 2) & 1u),
+              (UINT32)((cbfsr >> 3) & 1u), (UINT32)((cbfsr >> 4) & 1u),
+              (UINT32)((cbfsr >> 31) & 1u),
+              (unsigned long long)fault_va, fsynr0,
+              (UINT32)((fsynr0 >> 6) & 1u), (UINT32)((fsynr0 >> 5) & 1u),
+              (UINT32)((fsynr0 >> 4) & 1u));
     io_.Write(Window::Smmu, 0x8058, 0xffffffffu);   /* FSR 是 W1C，读完清掉 */
     io_.Barrier();
 
@@ -504,13 +504,13 @@ Result A650Cp::SubmitMeInit()
      * 若这里 AF(bit10) 是 1 而硬件报 AF fault，说明硬件读到的不是这份内存。 */
     UINT64 leaf = 0;
     if (smmu_.Describe(fault_va, &leaf) == Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "cp", "diag: ours pte=0x%llx valid=%u af=%u ap=%u attr=%u sh=%u\n",
-                    (unsigned long long)leaf, (UINT32)(leaf & 3ull),
-                    (UINT32)((leaf >> 10) & 1u), (UINT32)((leaf >> 6) & 3u),
-                    (UINT32)((leaf >> 2) & 7u), (UINT32)((leaf >> 8) & 3u));
+        LOG_ERROR(TAG_GPU, GPU_CP, "diag: ours pte=0x%llx valid=%u af=%u ap=%u attr=%u sh=%u\n",
+                  (unsigned long long)leaf, (UINT32)(leaf & 3ull),
+                  (UINT32)((leaf >> 10) & 1u), (UINT32)((leaf >> 6) & 3u),
+                  (UINT32)((leaf >> 2) & 7u), (UINT32)((leaf >> 8) & 3u));
     } else {
-        LOG_S_ERROR(TAG_GPU, "cp", "diag: Describe(0x%llx) unsupported\n",
-                    (unsigned long long)fault_va);
+        LOG_ERROR(TAG_GPU, GPU_CP, "diag: Describe(0x%llx) unsupported\n",
+                  (unsigned long long)fault_va);
     }
     return Result::Timeout;
 }
@@ -522,25 +522,23 @@ Result A650Cp::Init()
         !AllocBuffer(&ring_, kRingBytes, kRingIova) ||
         !AllocBuffer(&memptrs_, kMemptrsBytes, kMemptrsIova) ||
         !AllocBuffer(&scratch_, kScratchBytes, kScratchIova)) {
-        LOG_S_ERROR(TAG_GPU, "cp", "buffer allocation failed\n");
+        LOG_ERROR(TAG_GPU, GPU_CP, "buffer allocation failed\n");
         return Result::MemoryFailed;
     }
     if (smmu_.MapUnpriv(kSqeIova, sqe_.pa, kSqeBytes) != Result::Ok ||
         smmu_.MapUnpriv(kRingIova, ring_.pa, kRingBytes) != Result::Ok ||
         smmu_.MapUnpriv(kMemptrsIova, memptrs_.pa, kMemptrsBytes) != Result::Ok ||
         smmu_.MapUnpriv(kScratchIova, scratch_.pa, kScratchBytes) != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "cp", "smmu map failed\n");
+        LOG_ERROR(TAG_GPU, GPU_CP, "smmu map failed\n");
         return Result::SmmuFailed;
     }
-    LOG_S_INFO(TAG_GPU, "cp",
-               "buffers: sqe pa=0x%llx(0x%llx) ring pa=0x%llx(0x%llx) memptrs pa=0x%llx(0x%llx) "
-               "scratch pa=0x%llx(0x%llx)\n",
-               (unsigned long long)sqe_.pa, (unsigned long long)kSqeBytes,
-               (unsigned long long)ring_.pa, (unsigned long long)kRingBytes,
-               (unsigned long long)memptrs_.pa, (unsigned long long)kMemptrsBytes,
-               (unsigned long long)scratch_.pa, (unsigned long long)kScratchBytes);
-    LOG_S_INFO(TAG_GPU, "cp", "mapped sqe/ring/memptrs/scratch\n");
-
+    LOG_DEBUG(TAG_GPU, GPU_CP,
+              "buffers: sqe pa=0x%llx(0x%llx) ring pa=0x%llx(0x%llx) memptrs pa=0x%llx(0x%llx) "
+              "scratch pa=0x%llx(0x%llx)\n",
+              (unsigned long long)sqe_.pa, (unsigned long long)kSqeBytes,
+              (unsigned long long)ring_.pa, (unsigned long long)kRingBytes,
+              (unsigned long long)memptrs_.pa, (unsigned long long)kMemptrsBytes,
+              (unsigned long long)scratch_.pa, (unsigned long long)kScratchBytes);
     Result r = LoadSqe();
     if (r != Result::Ok) return r;
     r = HwInit();
@@ -554,7 +552,7 @@ Result A650Cp::Init()
     io_.Barrier();
     io_.Write(Window::Gpu, kCpSqeCntl * 4, 1);
     io_.Barrier();
-    LOG_S_INFO(TAG_GPU, "cp", "sqe base=0x%llx cntl=1\n", (unsigned long long)kSqeIova);
+    LOG_DEBUG(TAG_GPU, GPU_CP, "sqe base=0x%llx cntl=1\n", (unsigned long long)kSqeIova);
 
     r = SubmitMeInit();
     if (r != Result::Ok) return r;
@@ -566,9 +564,9 @@ Result A650Cp::Init()
     last_ib0_iova_ = 0;
     last_ib0_bytes_ = 0;
     ready_ = true;
-    LOG_S_INFO(TAG_GPU, "cp", "=== CP ready: sqe=%lluB ring=%lluB rptr=%u wptr=%u consumed=%u ===\n",
-               (unsigned long long)kSqeBytes, (unsigned long long)kRingBytes,
-               rptr_, wptr_, consumed_ ? 1u : 0u);
+    LOG_INFO(TAG_GPU, GPU_CP, "CP ready: sqe=%lluB ring=%lluB rptr=%u wptr=%u consumed=%u\n",
+             (unsigned long long)kSqeBytes, (unsigned long long)kRingBytes,
+             rptr_, wptr_, consumed_ ? 1u : 0u);
     return Result::Ok;
 }
 

@@ -9,13 +9,20 @@
 // what the boot does next. The provider object AMFI dereferences at nub+0x88, and the two
 // register methods it dispatches through it (vtable slots 321 and 324), are not modelled yet.
 //
+/* A kernel TU: <IOKit/IOService.h> first (it defines IOService, APPLE_KEXT_OVERRIDE and its own
+ * BOOL), then package/common/types.h for the width types. */
 #include <IOKit/IOService.h>
 
-// Weak definition: ArmCpu.cpp declares this as weak_import but assigns to it,
-// which requires a definition with storage. Without this the kernel link fails
-// with undefined symbol on fresh UniXNU/ checkouts.
-extern "C" void (*arm64_platform_sleep_hook)(int) __attribute__((weak)) = nullptr;
+#include "types.h"
 
+/* ArmCpu.cpp declares this as `void (*)(boolean_t)` and weak-imports it, but also assigns to it,
+ * which requires a definition with storage. boolean_t is int on arm64, so this keeps the kernel's
+ * own spelling. NativeUfs-dagu/native_source_storage_parent.cpp carries the identical definition
+ * for the same reason: the symbol is one weak slot, and both TUs must agree on the pointee. */
+extern "C" void (*arm64_platform_sleep_hook)(boolean_t) __attribute__((weak)) = nullptr;
+
+/* The two virtual overrides keep the exact IOService signature (bool / void): Apple's header
+ * declares them, and a differently-spelled override would fail to bind. */
 class ApplePMGRNub : public IOService {
     OSDeclareDefaultStructors(ApplePMGRNub)
 public:

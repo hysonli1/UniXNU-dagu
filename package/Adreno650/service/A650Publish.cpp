@@ -154,7 +154,7 @@ static void NotePropertyRead(const char *key)
     if (!key) return;
     const UINT32 n = ++gPropertyReads;
     if (n <= 8 || (n % 256) == 0) {
-        LOG_S_DEBUG(TAG_GPU, "probe", "registry property read[%u]: %s\n", n, key);
+        LOG_VERBOSE(TAG_GPU, GPU_PROBE, "registry property read[%u]: %s\n", n, key);
     }
 }
 
@@ -191,17 +191,14 @@ static IOReturn MakeUserClient(IOService *provider, task_t owningTask, void *sec
      * 驱动侧永远看不到——那种情况只能靠 dmesg 的 "deny(1) iokit-open-service" 区分。 */
     const int attemptPid = task_pid(owningTask);
     OpenRecord *attemptRec = OpenRecordFor(attemptPid, true);
-    if (type == abi::kPluginOpenType) {
-        LOG_S_INFO(TAG_GPU, "life", "ATTEMPT#%u pid=%d type=0x%x provider=%s pidOpensSoFar=%u\n",
-                   ++gOpenAttempts, attemptPid, type,
-                   (provider && provider->getName()) ? provider->getName() : "-",
-                   attemptRec ? attemptRec->opens : 0u);
-    } else {
-        LOG_S_DEBUG(TAG_GPU, "life", "ATTEMPT#%u pid=%d type=0x%x provider=%s pidOpensSoFar=%u\n",
-                    ++gOpenAttempts, attemptPid, type,
-                    (provider && provider->getName()) ? provider->getName() : "-",
-                    attemptRec ? attemptRec->opens : 0u);
-    }
+    (void)attemptRec;   /* 仅用于 ATTEMPT 日志，DEBUG 被编译掉时避免 unused */
+    /* 计数器在宏外自增：LOG_VERBOSE/DEBUG 在 Release 下会被编译掉，不能被副作用依赖。 */
+    const UINT32 attemptNo = ++gOpenAttempts;
+    (void)attemptNo;
+    LOG_DEBUG(TAG_GPU, GPU_LIFE, "ATTEMPT#%u pid=%d type=0x%x provider=%s pidOpensSoFar=%u\n",
+        attemptNo, attemptPid, type,
+        (provider && provider->getName()) ? provider->getName() : "-",
+        attemptRec ? attemptRec->opens : 0u);
 
     /* 只接受"我们自己的插件"这一种 open type。
      *
@@ -233,10 +230,10 @@ static IOReturn MakeUserClient(IOService *provider, task_t owningTask, void *sec
      * 它按自己的 ABI 调 selector 2（in=0/out=536），我们没实现、也不该实现。 */
     const bool agxFamily = (type == abi::kPluginOpenType) || ((type >> 16) == abi::kPluginOpenType);
     if (!agxFamily) {
-        LOG_S_ERROR(TAG_GPU, "publish",
-                    "refusing open type=0x%x pid=%d: not an 'AG' family open "
-                    "(native IOGPU uses type 1; its ABI is not implemented)\n",
-                    type, attemptPid);
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+            "refusing open type=0x%x pid=%d: not an 'AG' family open "
+            "(native IOGPU uses type 1; its ABI is not implemented)\n",
+            type, attemptPid);
         return kIOReturnUnsupported;
     }
 
@@ -245,8 +242,8 @@ static IOReturn MakeUserClient(IOService *provider, task_t owningTask, void *sec
     if (!client->initWithTask(owningTask, securityID, type, properties) ||
         !client->attach(provider) || !client->start(provider)) {
         client->release();
-        LOG_S_ERROR(TAG_GPU, "publish", "user client attach/start failed (type=0x%x pid=%d)\n", type,
-                    attemptPid);
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH, "user client attach/start failed (type=0x%x pid=%d)\n",
+            type, attemptPid);
         return kIOReturnNoMemory;
     }
     if (type == abi::kPluginOpenType) {
@@ -256,19 +253,19 @@ static IOReturn MakeUserClient(IOService *provider, task_t owningTask, void *sec
         UINT64 vaStart = 0, vaSize = 0;
         if (!PluginSlotAcquire(comm, &slot, &vaStart, &vaSize)) {
             client->release();
-            LOG_S_ERROR(TAG_GPU, "publish",
-                        "refusing plugin client (pid=%d comm=%s): all %u slots busy\n",
-                        attemptPid, comm[0] ? comm : "-", kMaxPluginClients);
+            LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+                "refusing plugin client (pid=%d comm=%s): all %u slots busy\n",
+                attemptPid, comm[0] ? comm : "-", kMaxPluginClients);
             return kIOReturnBusy;
         }
         client->setPluginSlot(slot, vaStart, vaSize);
-        LOG_S_INFO(TAG_GPU, "publish",
-                   "=== IOServiceOpen: AGXDeviceUserClient (type=0x%x pid=%d comm=%s slot=%u va=0x%llx+0x%llx) ===\n",
-                   type, attemptPid, comm[0] ? comm : "-", slot,
-                   (unsigned long long)vaStart, (unsigned long long)vaSize);
+        LOG_DEBUG(TAG_GPU, GPU_PUBLISH,
+            "=== IOServiceOpen: AGXDeviceUserClient (type=0x%x pid=%d comm=%s slot=%u va=0x%llx+0x%llx) ===\n",
+            type, attemptPid, comm[0] ? comm : "-", slot,
+            (unsigned long long)vaStart, (unsigned long long)vaSize);
     } else {
-        LOG_S_DEBUG(TAG_GPU, "publish", "=== IOServiceOpen: AGXDeviceUserClient (type=0x%x pid=%d) ===\n",
-                    type, attemptPid);
+        LOG_DEBUG(TAG_GPU, GPU_PUBLISH, "=== IOServiceOpen: AGXDeviceUserClient (type=0x%x pid=%d) ===\n",
+            type, attemptPid);
     }
     *handler = client;
     return kIOReturnSuccess;
@@ -312,7 +309,7 @@ Result SelfTestSubmitPath()
     UINT64 ib_handle = 0, out_handle = 0;
     UINT64 ib_va = 0, out_va = 0;
     Result r = gArena.AllocMapped(kBoBytes, &ib_handle, &ib_va);
-    if (r != Result::Ok) { LOG_S_ERROR(TAG_GPU, "selftest", "submit: IB alloc %s\n", ResultName(r)); return r; }
+    if (r != Result::Ok) { LOG_ERROR(TAG_GPU, GPU_SELFTEST, "submit: IB alloc %s\n", ResultName(r)); return r; }
     r = gArena.AllocMapped(kBoBytes, &out_handle, &out_va);
     if (r != Result::Ok) { (void)gArena.Free(ib_handle); return r; }
 
@@ -321,7 +318,7 @@ Result SelfTestSubmitPath()
     if (gArena.Mapping(ib_handle, &ib_cpu, &sz) != Result::Ok ||
         gArena.Mapping(out_handle, &out_cpu, &sz) != Result::Ok || !ib_cpu || !out_cpu) {
         (void)gArena.Free(ib_handle); (void)gArena.Free(out_handle);
-        LOG_S_ERROR(TAG_GPU, "selftest", "submit: BO CPU view unavailable\n");
+        LOG_ERROR(TAG_GPU, GPU_SELFTEST, "submit: BO CPU view unavailable\n");
         return Result::MemoryFailed;
     }
 
@@ -354,12 +351,12 @@ Result SelfTestSubmitPath()
 #endif
             }
         }
-        LOG_S_INFO(TAG_GPU, "selftest",
-                   "submit: ring-direct CP_MEM_WRITE -> bo: %s bo_result=0x%x (want 0x%x)\n",
-                   ResultName(dr), seen, kProbeMagic);
+        LOG_DEBUG(TAG_GPU, GPU_SELFTEST,
+            "submit: ring-direct CP_MEM_WRITE -> bo: %s bo_result=0x%x (want 0x%x)\n",
+            ResultName(dr), seen, kProbeMagic);
         if (dr != Result::Ok || seen != kProbeMagic) {
-            LOG_S_ERROR(TAG_GPU, "selftest",
-                        "submit: BO memory path failed -> IB test skipped\n");
+            LOG_ERROR(TAG_GPU, GPU_SELFTEST,
+                "submit: BO memory path failed -> IB test skipped\n");
             (void)gArena.Free(ib_handle);
             (void)gArena.Free(out_handle);
             return dr != Result::Ok ? dr : Result::Timeout;
@@ -386,9 +383,9 @@ Result SelfTestSubmitPath()
      * 解成 type-0 包 → CP_OPCODE_ERROR（cp_int bit0）且不推进 rptr。
      * 这条已经在 "IB 长度" 上踩过一次，又被一次编辑覆盖回去，故在 SubmitIbs 里加日志。 */
     const UINT32 ib_bytes = 4 * 4;
-    LOG_S_INFO(TAG_GPU, "selftest",
-               "submit: IB words in memory = %08x %08x %08x %08x (bytes=%u)\n",
-               (UINT32)ib[0], (UINT32)ib[1], (UINT32)ib[2], (UINT32)ib[3], ib_bytes);
+    LOG_DEBUG(TAG_GPU, GPU_SELFTEST,
+        "submit: IB words in memory = %08x %08x %08x %08x (bytes=%u)\n",
+        (UINT32)ib[0], (UINT32)ib[1], (UINT32)ib[2], (UINT32)ib[3], ib_bytes);
     const UINT32 seq = ++gFenceSeq;
     UINT32 done = 0;
     r = gDevice->Cp()->SubmitIbs(&ib_va, &ib_bytes, 1, seq, &done);
@@ -404,18 +401,18 @@ Result SelfTestSubmitPath()
                 __asm__ __volatile__("yield" ::: "memory");
             }
         }
-        LOG_S_INFO(TAG_GPU, "selftest",
-                   "submit: ib iova=0x%llx out iova=0x%llx fence=%u ib_result=0x%x\n",
-                   (unsigned long long)ib_va, (unsigned long long)out_va, seq, seen);
+        LOG_DEBUG(TAG_GPU, GPU_SELFTEST,
+            "submit: ib iova=0x%llx out iova=0x%llx fence=%u ib_result=0x%x\n",
+            (unsigned long long)ib_va, (unsigned long long)out_va, seq, seen);
         if (seen != kMagic) r = Result::Timeout;
     } else {
-        LOG_S_ERROR(TAG_GPU, "selftest", "submit: SubmitIbs %s\n", ResultName(r));
+        LOG_ERROR(TAG_GPU, GPU_SELFTEST, "submit: SubmitIbs %s\n", ResultName(r));
     }
     (void)gArena.Free(ib_handle);
     (void)gArena.Free(out_handle);
     if (r == Result::Ok) {
-        LOG_S_INFO(TAG_GPU, "selftest",
-                   "=== IOKit submit path: BoAlloc -> IB execute -> WaitFence all Ok ===\n");
+        LOG_INFO(TAG_GPU, GPU_SELFTEST,
+            "=== IOKit submit path: BoAlloc -> IB execute -> WaitFence all Ok ===\n");
     }
     return r;
 #else
@@ -433,7 +430,7 @@ Result PublishAccelerator(GpuDevice *device)
     if (!service) return Result::MemoryFailed;
     if (!service->init() || !service->attach(IOService::getPlatform())) {
         service->release();
-        LOG_S_ERROR(TAG_GPU, "publish", "service init/attach failed\n");
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH, "service init/attach failed\n");
         return Result::PublishFailed;
     }
     /* 名字与属性：userland 靠 `NativeAdrenoGpu` 找到服务，靠这些属性判断 ABI 版本。 */
@@ -461,9 +458,9 @@ Result PublishAccelerator(GpuDevice *device)
         const OSSymbol *sym = OSSymbol::withCStringNoCopy("IOAcceleratorES");
         const OSMetaClass *mc = sym ? OSMetaClass::getMetaClassWithName(sym) : nullptr;
         const unsigned size = mc ? mc->getClassSize() : 0u;
-        LOG_S_INFO(TAG_GPU, "probe",
-                   "IOGPUFamily load=0x%x IOAcceleratorES metaclass=%p classSize=%u (expect 136)\n",
-                   (UINT32)kr, (const void *)mc, size);
+        LOG_DEBUG(TAG_GPU, GPU_PROBE,
+            "IOGPUFamily load=0x%x IOAcceleratorES metaclass=%p classSize=%u (expect 136)\n",
+            (UINT32)kr, (const void *)mc, size);
 
         /* 真继承路径：AGXAccelerator 由 scripts/dagu/dagu-gpu-accelerator.py 预编译成
          * 一个 staging 过的对象（静态初始化器已从 __DATA,__mod_init_func 移出），
@@ -485,8 +482,8 @@ Result PublishAccelerator(GpuDevice *device)
                 agx->setProperty("AGXAccelerator", kOSBooleanTrue);
                 agx->registerService();
                 gAgxService = agx;
-                LOG_S_INFO(TAG_GPU, "probe",
-                           "=== published AGXAccelerator (real IOAcceleratorES subclass) ===\n");
+                LOG_DEBUG(TAG_GPU, GPU_PROBE,
+                    "=== published AGXAccelerator (real IOAcceleratorES subclass) ===\n");
 
                 /* 一次性判据：用**与 Metal 相同的匹配字典**查一次注册表，确认我们的实例
                  * 会被 IOServiceMatching("IOAcceleratorES") 命中。这样即使本轮没有进程
@@ -514,17 +511,17 @@ Result PublishAccelerator(GpuDevice *device)
                     {
                         const OSMetaClass *mine = agx->getMetaClass();
                         const OSMetaClass *super = mine ? mine->getSuperClass() : nullptr;
-                        LOG_S_INFO(TAG_GPU, "probe",
-                                   "accelerator metaclass=%p class=%s super=%p superClass=%s\n",
-                                   (const void *)mine,
-                                   (mine && mine->getClassName()) ? mine->getClassName() : "-",
-                                   (const void *)super,
-                                   (super && super->getClassName()) ? super->getClassName() : "-");
+                        LOG_DEBUG(TAG_GPU, GPU_PROBE,
+                            "accelerator metaclass=%p class=%s super=%p superClass=%s\n",
+                            (const void *)mine,
+                            (mine && mine->getClassName()) ? mine->getClassName() : "-",
+                            (const void *)super,
+                            (super && super->getClassName()) ? super->getClassName() : "-");
                     }
                     if (!tracked) {
                         agx->getMetaClass()->addInstance(agx);
-                        LOG_S_INFO(TAG_GPU, "probe",
-                                   "accelerator instance registered manually (no driver would)\n");
+                        LOG_DEBUG(TAG_GPU, GPU_PROBE,
+                            "accelerator instance registered manually (no driver would)\n");
                     }
 
                     /* 让 IOKit 真正"驱动"一个加速器实例。
@@ -559,12 +556,12 @@ Result PublishAccelerator(GpuDevice *device)
                             }
                             drivers->setObject(personality);
                             if (gIOCatalogue && gIOCatalogue->addDrivers(drivers, true)) {
-                                LOG_S_INFO(TAG_GPU, "probe",
-                                           "accelerator personality registered (IOClass=AGXAccelerator "
-                                           "provider=IOResources) -> IOKit will drive one instance\n");
+                                LOG_DEBUG(TAG_GPU, GPU_PROBE,
+                                    "accelerator personality registered (IOClass=AGXAccelerator "
+                                    "provider=IOResources) -> IOKit will drive one instance\n");
                             } else {
-                                LOG_S_ERROR(TAG_GPU, "probe",
-                                            "accelerator personality registration failed\n");
+                                LOG_ERROR(TAG_GPU, GPU_PROBE,
+                                    "accelerator personality registration failed\n");
                             }
                         }
                         if (drivers) drivers->release();
@@ -573,13 +570,13 @@ Result PublishAccelerator(GpuDevice *device)
                     if (self) self->release();
                 }
             } else {
-                LOG_S_ERROR(TAG_GPU, "probe",
-                            "AGXAccelerator staging failed (kept plain IOService)\n");
+                LOG_ERROR(TAG_GPU, GPU_PROBE,
+                    "AGXAccelerator staging failed (kept plain IOService)\n");
                 if (agx) agx->release();
             }
         } else if (mc && size == 136) {
-            LOG_S_ERROR(TAG_GPU, "probe",
-                        "accelerator TU not linked; plain IOService only (Metal cannot discover us)\n");
+            LOG_ERROR(TAG_GPU, GPU_PROBE,
+                "accelerator TU not linked; plain IOService only (Metal cannot discover us)\n");
         }
         if (sym) sym->release();
     }
@@ -591,7 +588,7 @@ Result PublishAccelerator(GpuDevice *device)
 
     gDevice = device;
     if (device->Smmu() && gArena.Init(device->Smmu()) != Result::Ok) {
-        LOG_S_ERROR(TAG_GPU, "publish", "bo arena init failed\n");
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH, "bo arena init failed\n");
     }
 
     gInfo.params.abi_version = abi::kVersion;
@@ -657,24 +654,70 @@ Result PublishAccelerator(GpuDevice *device)
      *   addon2_stage/status = daemons（→ /System/Library/LaunchDaemons）挂载
      *   files/written/failed/error = native_gpu_addon_install 的写入结果
      * 0 = 成功，负数/-1 = 尚未执行或失败。 */
-    LOG_S_INFO(TAG_GPU, "publish",
-               "gpu addon: extensions stage=%d status=%d, daemons stage=%d status=%d, "
-               "files=%d written=%d failed=%d error=%d\n",
-               native_gpu_addon_stage, native_gpu_addon_status,
-               native_gpu_addon2_stage, native_gpu_addon2_status,
-               native_gpu_addon_files, native_gpu_addon_written,
-               native_gpu_addon_failed, native_gpu_addon_error);
-    LOG_S_INFO(TAG_GPU, "publish",
-               "=== published: NativeAdrenoGpu (abi=%u, open type=0x%x, bo arena: %s) ===\n",
-               (UINT32)abi::kVersion, (UINT32)abi::kPluginOpenType,
-               gArena.Ready() ? "ready" : "absent");
+    LOG_DEBUG(TAG_GPU, GPU_PUBLISH,
+        "gpu addon: extensions stage=%d status=%d, daemons stage=%d status=%d, "
+        "files=%d written=%d failed=%d error=%d\n",
+        native_gpu_addon_stage, native_gpu_addon_status,
+        native_gpu_addon2_stage, native_gpu_addon2_status,
+        native_gpu_addon_files, native_gpu_addon_written,
+        native_gpu_addon_failed, native_gpu_addon_error);
+    LOG_INFO(TAG_GPU, GPU_PUBLISH,
+        "=== published: NativeAdrenoGpu (abi=%u, open type=0x%x, bo arena: %s) ===\n",
+        (UINT32)abi::kVersion, (UINT32)abi::kPluginOpenType,
+        gArena.Ready() ? "ready" : "absent");
     return Result::Ok;
 #else
     (void)device;
     gHostPublished = true;
-    LOG_S_INFO(TAG_GPU, "publish", "host build: publish recorded (no IOKit)\n");
+    LOG_INFO(TAG_GPU, GPU_PUBLISH, "host build: publish recorded (no IOKit)\n");
     return Result::Ok;
 #endif
 }
 
 } // namespace dagu_gpu
+
+extern "C" void dagu_gpu_get_monitor_stats(uint32_t *active, uint32_t *req_mhz,
+                                           uint64_t *busy_ticks, uint32_t *fences)
+{
+    if (active) *active = 0;
+    if (req_mhz) *req_mhz = 0;
+    if (busy_ticks) *busy_ticks = 0;
+    if (fences) *fences = 0;
+#ifdef DAGU_GPU_KERNEL
+    /* Only touch state after PublishAccelerator() finished (StartGmu + StartEngine +
+     * registerService all completed). Before that, GPU clocks/power may be off and
+     * any MMIO read could SError. */
+    void *svc = __atomic_load_n(&dagu_gpu::gService, __ATOMIC_ACQUIRE);
+    dagu_gpu::GpuDevice *dev = __atomic_load_n(&dagu_gpu::gDevice, __ATOMIC_ACQUIRE);
+    if (!svc || !dev) return;
+
+    if (active) *active = 1u;
+    if (fences) *fences = __atomic_load_n(&dagu_gpu::gFenceSeq, __ATOMIC_RELAXED);
+
+    const dagu_gpu::GpuPlatformData &d = dev->Data();
+    const UINT32 perf = (d.perf_index >= 1u && d.perf_index <= 7u) ? d.perf_index : 7u;
+    if (req_mhz && perf < d.gfx_count) {
+        *req_mhz = d.gfx[perf].freq_khz / 1000u;
+    }
+
+    /* A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_0_L/H (a6xx_reg.h:1016-1017: 0x1F844/0x1F845).
+     * Enabled in A650Cp::HwInit() (kGmuPwrCntEnable=1, kGmuPwrCntSel0 low byte=0x20).
+     * Lives in GMU CX window (gmu2gpu_offset=0x1A800 -> dword 0x5044/0x5045); counts
+     * GPU busy cycles on the 19.2 MHz XO clock. Pure read-only, hi-lo-hi tear guard. */
+    if (busy_ticks) {
+        dagu_gpu::GpuIo *io = dev->Io();
+        if (io) {
+            constexpr UINT32 kXoClk0Lo = 0x5044u;
+            constexpr UINT32 kXoClk0Hi = 0x5045u;
+            UINT32 hi1 = 0, lo = 0, hi2 = 0;
+            for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+                hi1 = io->Read(dagu_gpu::Window::Gmu, kXoClk0Hi * 4u);
+                lo  = io->Read(dagu_gpu::Window::Gmu, kXoClk0Lo * 4u);
+                hi2 = io->Read(dagu_gpu::Window::Gmu, kXoClk0Hi * 4u);
+                if (hi1 == hi2) break;
+            }
+            *busy_ticks = ((uint64_t)hi2 << 32) | (uint64_t)lo;
+        }
+    }
+#endif
+}

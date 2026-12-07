@@ -22,6 +22,11 @@
 
 #include "IOAcceleratorESBase.h"
 
+/* DebugUtil v2：日志统一走模块/子模块枚举，本 TU 用 TAG_GPU + GPU_PROBE。
+ * 放在 IOKit 头之后，与 A650Publish.cpp / A650UserClient.cpp 的包含顺序一致
+ * （内核 IOKit 头不 typedef BOOL，types.h 的 BOOL 不冲突，无需 SYS_NO_BOOL）。 */
+#include "DebugUtil/DebugUtil.h"
+
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSDictionary.h>
@@ -82,7 +87,7 @@ bool AGXAccelerator::start(IOService *provider)
 	    "UnityPosterExtension,GradientPosterExtension,EmojiPosterExtension,"
 	    "WidgetRenderer_Default,iconservicesagent,Preferences,MobileSlideShow");
 	setProperty("AGXAccelerator", kOSBooleanTrue);
-	IOLog("GPU::probe AGXAccelerator::start(provider=%s)\n",
+	LOG_INFO(TAG_GPU, GPU_PROBE, "AGXAccelerator::start(provider=%s)\n",
 	    provider && provider->getName() ? provider->getName() : "-");
 	return true;
 }
@@ -137,23 +142,23 @@ extern "C" IOService *dagu_accelerator_create(void)
 {
 	void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
 	if (!handle) {
-		IOLog("GPU::probe accelerator staging: preModLoad failed\n");
+		LOG_ERROR(TAG_GPU, GPU_PROBE, "accelerator staging: preModLoad failed\n");
 		return nullptr;
 	}
 	dagu_accelerator_static_init();
 	const IOReturn loaded = OSMetaClass::postModLoad(handle);
 	if (loaded != kIOReturnSuccess) {
-		IOLog("GPU::probe accelerator staging: postModLoad=0x%x\n", (unsigned)loaded);
+		LOG_DEBUG(TAG_GPU, GPU_PROBE, "accelerator staging: postModLoad=0x%x\n", (unsigned)loaded);
 		return nullptr;
 	}
 	const unsigned size = dagu_accelerator_instance_size();
 	if (size != 136) {
-		IOLog("GPU::probe accelerator staging: instance size=%u (expect 136)\n", size);
+		LOG_DEBUG(TAG_GPU, GPU_PROBE, "accelerator staging: instance size=%u (expect 136)\n", size);
 		return nullptr;
 	}
 	IOService *acc = dagu_accelerator_allocate();
 	if (!acc) {
-		IOLog("GPU::probe accelerator staging: allocate failed\n");
+		LOG_ERROR(TAG_GPU, GPU_PROBE, "accelerator staging: allocate failed\n");
 	}
 	return acc;
 }

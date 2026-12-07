@@ -32,7 +32,7 @@
 #ifndef DAGU_USB_HW_H
 #define DAGU_USB_HW_H
 
-#include <stdint.h>
+#include "types.h"
 
 // ---------------------------------------------------------------------------------------------
 // USB0 / SMMU / HS PHY / EUD geometry (stock dagu FDT, see the file header for the nodes).
@@ -129,8 +129,8 @@
 #define DAGU_PSCI_SYSTEM_RESET 0x84000009ULL
 #define DAGU_PSCI_FEATURES 0x8400000AULL
 // SMC32 return codes worth reporting: NOT_SUPPORTED and INVALID_PARAMETERS.
-#define DAGU_PSCI_NOT_SUPPORTED ((int64_t)-1)
-#define DAGU_PSCI_INVALID_PARAM ((int64_t)-2)
+#define DAGU_PSCI_NOT_SUPPORTED ((INT64)-1)
+#define DAGU_PSCI_INVALID_PARAM ((INT64)-2)
 
 // ---------------------------------------------------------------------------------------------
 // Reboot-into-fastboot. Two independent stores must both be written: IMEM is what the

@@ -74,9 +74,9 @@ Result A650Power::EnableGpuMemBranches()
             io_.DelayUs(10);
             polls++;
         }
-        LOG_S_INFO(TAG_GPU, "clk", "%s cbcr=0x%x polls=%u\n", b.name, value, polls);
+        LOG_DEBUG(TAG_GPU, GPU_CLK, "%s cbcr=0x%x polls=%u\n", b.name, value, polls);
         if (value & A650_CBCR_CLK_OFF) {
-            LOG_S_ERROR(TAG_GPU, "clk", "%s stuck off cbcr=0x%x\n", b.name, value);
+            LOG_ERROR(TAG_GPU, GPU_CLK, "%s stuck off cbcr=0x%x\n", b.name, value);
             return Result::ClockFailed;
         }
     }

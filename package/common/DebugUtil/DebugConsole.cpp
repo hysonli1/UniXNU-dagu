@@ -1,0 +1,336 @@
+/*
+ * DebugConsole.cpp — DebugUtil 运行期热控命令解析器
+ *
+ * 设计要点：
+ *   - 与 USB CDC 完全解耦：只通过 OutFn 回调写回文本，不依赖任何 USB 头文件；
+ *   - 零 libc 字符串依赖（自备轻量解析），内核 freestanding 与 host 测试均可直接编译；
+ *   - 命令与 boot-arg 风格完全一致：
+ *       log.level <module> <v|d|i|w|e> <mask>
+ *       log.status [module]
+ *       log.list <module>
+ *       log.enable <0|1>
+ *       log.screen <0|1>
+ *       log.help
+ */
+#include "DebugUtil/DebugUtil.h"
+
+#if defined(DEBUGUTIL_HOSTED)
+#include <cstdio>
+#else
+extern "C" int snprintf(char *str, size_t size, const char *fmt, ...)
+    DEBUGUTIL_PRINTFLIKE(3, 4);
+#endif
+
+namespace {
+
+static CHAR8 ToLowerAscii(CHAR8 c)
+{
+    if (c >= 'A' && c <= 'Z') {
+        return static_cast<CHAR8>(c - 'A' + 'a');
+    }
+    return c;
+}
+
+static bool IsSpace(CHAR8 c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static bool StrEqNoCase(const CHAR8 *a, const CHAR8 *b)
+{
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (ToLowerAscii(*a) != ToLowerAscii(*b)) {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+/* 从 *cursor 提取下一个以空白分隔的 token，写入 dst[dstCap] */
+static bool NextToken(const CHAR8 **cursor, CHAR8 *dst, UINTN dstCap)
+{
+    const CHAR8 *p = *cursor;
+    while (*p != '\0' && IsSpace(*p)) {
+        ++p;
+    }
+    if (*p == '\0') {
+        *cursor = p;
+        return false;
+    }
+    UINTN n = 0;
+    while (*p != '\0' && !IsSpace(*p)) {
+        if (n + 1 < dstCap) {
+            dst[n++] = *p;
+        }
+        ++p;
+    }
+    if (dstCap > 0) {
+        dst[n] = '\0';
+    }
+    *cursor = p;
+    return true;
+}
+
+static bool ParseModule(const CHAR8 *name, ModuleTag *outMod)
+{
+    for (UINT32 m = 0; m < static_cast<UINT32>(MODULE_MAX); ++m) {
+        const ModuleTag mod = static_cast<ModuleTag>(m);
+        const DebugUtil::ModuleMeta *meta = DebugUtil::GetModuleMeta(mod);
+        if (meta == NULL) {
+            continue;
+        }
+        if (StrEqNoCase(name, meta->argName) || StrEqNoCase(name, meta->name)) {
+            *outMod = mod;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ParseLevel(const CHAR8 *tok, LevelIdx *outLvl)
+{
+    if (tok == NULL || tok[0] == '\0' || tok[1] != '\0') {
+        return false;
+    }
+    switch (ToLowerAscii(tok[0])) {
+        case 'v': *outLvl = LVL_V; return true;
+        case 'd': *outLvl = LVL_D; return true;
+        case 'i': *outLvl = LVL_I; return true;
+        case 'w': *outLvl = LVL_W; return true;
+        case 'e': *outLvl = LVL_E; return true;
+        default:  return false;
+    }
+}
+
+static CHAR8 LevelChar(LevelIdx lvl)
+{
+    static const CHAR8 kChars[LVL_COUNT] = { 'v', 'd', 'i', 'w', 'e' };
+    return (static_cast<UINT32>(lvl) < static_cast<UINT32>(LVL_COUNT)) ? kChars[lvl] : '?';
+}
+
+/* 支持 0x... 十六进制、十进制，以及便捷别名 all / none */
+static bool ParseMask64(const CHAR8 *tok, UINT64 *outVal)
+{
+    if (tok == NULL || tok[0] == '\0') {
+        return false;
+    }
+    if (StrEqNoCase(tok, "all")) {
+        *outVal = MASK_SUB_ALL;
+        return true;
+    }
+    if (StrEqNoCase(tok, "none")) {
+        *outVal = MASK_SUB_NONE;
+        return true;
+    }
+
+    UINT32 base = 10u;
+    const CHAR8 *p = tok;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        base = 16u;
+        p += 2;
+    }
+    if (*p == '\0') {
+        return false;
+    }
+
+    UINT64 val = 0ULL;
+    while (*p != '\0') {
+        UINT32 digit = 0;
+        const CHAR8 c = *p++;
+        if (c >= '0' && c <= '9') {
+            digit = static_cast<UINT32>(c - '0');
+        } else if (base == 16u && c >= 'a' && c <= 'f') {
+            digit = static_cast<UINT32>(c - 'a' + 10);
+        } else if (base == 16u && c >= 'A' && c <= 'F') {
+            digit = static_cast<UINT32>(c - 'A' + 10);
+        } else {
+            return false;
+        }
+        val = val * base + digit;
+    }
+    *outVal = val;
+    return true;
+}
+
+static VOID Emit(DebugUtil::OutFn out, VOID *ctx, const CHAR8 *s)
+{
+    if (out != NULL && s != NULL) {
+        out(ctx, s);
+    }
+}
+
+static VOID PrintModuleStatus(DebugUtil::OutFn out, VOID *ctx, ModuleTag mod)
+{
+    const DebugUtil::ModuleMeta *meta = DebugUtil::GetModuleMeta(mod);
+    if (meta == NULL) {
+        return;
+    }
+    CHAR8 buf[256];
+    snprintf(buf, sizeof(buf),
+             "  %-8s v=0x%llx d=0x%llx i=0x%llx w=0x%llx e=0x%llx\n",
+             meta->argName,
+             static_cast<unsigned long long>(DebugUtil::GetMask(mod, LVL_V)),
+             static_cast<unsigned long long>(DebugUtil::GetMask(mod, LVL_D)),
+             static_cast<unsigned long long>(DebugUtil::GetMask(mod, LVL_I)),
+             static_cast<unsigned long long>(DebugUtil::GetMask(mod, LVL_W)),
+             static_cast<unsigned long long>(DebugUtil::GetMask(mod, LVL_E)));
+    Emit(out, ctx, buf);
+}
+
+static VOID PrintHelp(DebugUtil::OutFn out, VOID *ctx)
+{
+    Emit(out, ctx,
+         "log commands:\n"
+         "  log.level <module> <v|d|i|w|e> <hex64|all|none>\n"
+         "  log.status [module]\n"
+         "  log.list <module>\n"
+         "  log.enable <0|1>\n"
+         "  log.screen <0|1>\n");
+}
+
+} /* namespace */
+
+bool DebugUtil::HandleCommand(const CHAR8 *line, OutFn out, VOID *ctx)
+{
+    if (line == NULL) {
+        return false;
+    }
+
+    const CHAR8 *cur = line;
+    CHAR8 cmd[64];
+    if (!NextToken(&cur, cmd, sizeof(cmd))) {
+        return false;
+    }
+
+    /* 只接管 log.* 命令，其它命令交回调用方（如 USB 的 stats / shot / reboot） */
+    if (!(ToLowerAscii(cmd[0]) == 'l' &&
+          ToLowerAscii(cmd[1]) == 'o' &&
+          ToLowerAscii(cmd[2]) == 'g' &&
+          cmd[3] == '.')) {
+        return false;
+    }
+
+    if (StrEqNoCase(cmd, "log.help")) {
+        PrintHelp(out, ctx);
+        return true;
+    }
+
+    if (StrEqNoCase(cmd, "log.status")) {
+        CHAR8 modTok[64];
+        CHAR8 buf[128];
+        snprintf(buf, sizeof(buf),
+                 "[log] enabled=%u screen=%u\n",
+                 IsEnabled() ? 1u : 0u,
+                 IsVideoConsoleActive() ? 1u : 0u);
+        Emit(out, ctx, buf);
+
+        if (NextToken(&cur, modTok, sizeof(modTok))) {
+            ModuleTag mod = TAG_CORE;
+            if (!ParseModule(modTok, &mod)) {
+                Emit(out, ctx, "[log] err: unknown module\n");
+                return true;
+            }
+            PrintModuleStatus(out, ctx, mod);
+        } else {
+            for (UINT32 m = 0; m < static_cast<UINT32>(MODULE_MAX); ++m) {
+                PrintModuleStatus(out, ctx, static_cast<ModuleTag>(m));
+            }
+        }
+        return true;
+    }
+
+    if (StrEqNoCase(cmd, "log.list")) {
+        CHAR8 modTok[64];
+        if (!NextToken(&cur, modTok, sizeof(modTok))) {
+            Emit(out, ctx, "[log] usage: log.list <module>\n");
+            return true;
+        }
+        ModuleTag mod = TAG_CORE;
+        if (!ParseModule(modTok, &mod)) {
+            Emit(out, ctx, "[log] err: unknown module\n");
+            return true;
+        }
+        const ModuleMeta *meta = GetModuleMeta(mod);
+        CHAR8 buf[160];
+        snprintf(buf, sizeof(buf), "[log] %s (%s) sub-modules (%u):\n",
+                 meta->name, meta->argName, meta->subCount);
+        Emit(out, ctx, buf);
+        for (UINT32 i = 0; i < meta->subCount; ++i) {
+            const UINT32 bit = meta->subs[i].bit;
+            snprintf(buf, sizeof(buf), "  [%2u] %-10s mask=0x%llx\n",
+                     bit, meta->subs[i].name,
+                     static_cast<unsigned long long>(1ULL << bit));
+            Emit(out, ctx, buf);
+        }
+        return true;
+    }
+
+    if (StrEqNoCase(cmd, "log.level")) {
+        CHAR8 modTok[64];
+        CHAR8 lvlTok[16];
+        CHAR8 maskTok[64];
+        if (!NextToken(&cur, modTok, sizeof(modTok)) ||
+            !NextToken(&cur, lvlTok, sizeof(lvlTok)) ||
+            !NextToken(&cur, maskTok, sizeof(maskTok))) {
+            Emit(out, ctx, "[log] usage: log.level <module> <v|d|i|w|e> <hex64|all|none>\n");
+            return true;
+        }
+
+        ModuleTag mod = TAG_CORE;
+        LevelIdx  lvl = LVL_I;
+        UINT64    mask = 0ULL;
+        if (!ParseModule(modTok, &mod)) {
+            Emit(out, ctx, "[log] err: unknown module\n");
+            return true;
+        }
+        if (!ParseLevel(lvlTok, &lvl)) {
+            Emit(out, ctx, "[log] err: level must be v|d|i|w|e\n");
+            return true;
+        }
+        if (!ParseMask64(maskTok, &mask)) {
+            Emit(out, ctx, "[log] err: invalid mask\n");
+            return true;
+        }
+
+        SetMask(mod, lvl, mask);
+        CHAR8 buf[160];
+        snprintf(buf, sizeof(buf), "[log] ok: %s.%c = 0x%llx\n",
+                 GetModuleMeta(mod)->argName,
+                 LevelChar(lvl),
+                 static_cast<unsigned long long>(mask));
+        Emit(out, ctx, buf);
+        return true;
+    }
+
+    if (StrEqNoCase(cmd, "log.enable")) {
+        CHAR8 valTok[32];
+        UINT64 val = 0;
+        if (!NextToken(&cur, valTok, sizeof(valTok)) || !ParseMask64(valTok, &val)) {
+            Emit(out, ctx, "[log] usage: log.enable <0|1>\n");
+            return true;
+        }
+        Enable(val != 0ULL);
+        Emit(out, ctx, IsEnabled() ? "[log] ok: enabled=1\n" : "[log] ok: enabled=0\n");
+        return true;
+    }
+
+    if (StrEqNoCase(cmd, "log.screen")) {
+        CHAR8 valTok[32];
+        UINT64 val = 0;
+        if (!NextToken(&cur, valTok, sizeof(valTok)) || !ParseMask64(valTok, &val)) {
+            Emit(out, ctx, "[log] usage: log.screen <0|1>\n");
+            return true;
+        }
+        SetVideoConsole(val != 0ULL);
+        Emit(out, ctx, IsVideoConsoleActive() ? "[log] ok: screen=1\n" : "[log] ok: screen=0\n");
+        return true;
+    }
+
+    /* 未知的 log.* 子命令（例如 USB 自己的 log.on / log.off）交回调用方处理 */
+    return false;
+}

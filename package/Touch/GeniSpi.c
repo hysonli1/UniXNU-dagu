@@ -6,10 +6,10 @@
 #include "GeniSpi.h"
 
 static UINT32 rd(struct geni_spi *s, UINT32 reg) { return s->se.rd(s->se.ctx, reg); }
-static void wr(struct geni_spi *s, UINT32 reg, UINT32 v) { s->se.wr(s->se.ctx, reg, v); }
-static void rmw_set(struct geni_spi *s, UINT32 reg, UINT32 bits) { wr(s, reg, rd(s, reg) | bits); }
+static VOID wr(struct geni_spi *s, UINT32 reg, UINT32 v) { s->se.wr(s->se.ctx, reg, v); }
+static VOID rmw_set(struct geni_spi *s, UINT32 reg, UINT32 bits) { wr(s, reg, rd(s, reg) | bits); }
 
-static void irq_clear(struct geni_spi *s) {
+static VOID irq_clear(struct geni_spi *s) {
     wr(s, SE_GSI_EVENT_EN, 0);
     wr(s, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
     wr(s, SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
@@ -39,7 +39,7 @@ INT32 geni_spi_read_info(struct geni_spi *s) {
 }
 
 // Packing for 8-bit words, 4 per FIFO word, MSB first inside each byte; same values the vendor sequence programs.
-static void config_packing(struct geni_spi *s, UINTN bpw, UINTN pack_words, INT32 msb_first) {
+static VOID config_packing(struct geni_spi *s, UINTN bpw, UINTN pack_words, INT32 msb_first) {
     UINT32 cfg[GENI_PACK_VECTORS] = {0};
     INT32 idx_start = msb_first ? (INT32)bpw - 1 : 0, idx = idx_start;
     INT32 idx_delta = msb_first ? -8 : 8;
@@ -69,7 +69,7 @@ static void config_packing(struct geni_spi *s, UINTN bpw, UINTN pack_words, INT3
     if (pack_words || bpw == 32) wr(s, SE_GENI_BYTE_GRAN, (UINT32)(bpw / 16));
 }
 
-static void set_word_len(struct geni_spi *s, UINTN bpw, INT32 msb_first) {
+static VOID set_word_len(struct geni_spi *s, UINTN bpw, INT32 msb_first) {
     UINTN pack = (s->info.fifo_width_bits % bpw) ? 1 : s->info.fifo_width_bits / bpw;
     config_packing(s, bpw, pack, msb_first);
     wr(s, SE_SPI_WORD_LEN, (bpw - GENI_WORD_LEN_MIN) & 0x3ff);
@@ -177,7 +177,7 @@ static INT32 handle_tx(struct geni_spi *s, struct xfer *x) {
     return 1;
 }
 
-static void handle_rx(struct geni_spi *s, struct xfer *x) {
+static VOID handle_rx(struct geni_spi *s, struct xfer *x) {
     UINTN bpw = bytes_per_word(s);
     UINT32 st = rd(s, SE_GENI_RX_FIFO_STATUS);
     UINTN bytes = (UINTN)(st & GENI_RX_WC_MASK) * bpw;
@@ -212,7 +212,7 @@ static INT32 wait_bit(struct geni_spi *s, UINT32 bit) {
     return GENI_ERR_TIMEOUT;
 }
 
-static void recover(struct geni_spi *s) {
+static VOID recover(struct geni_spi *s) {
     wr(s, SE_GENI_TX_WATERMARK_REG, 0);
     wr(s, SE_GENI_M_CMD_CTRL_REG, GENI_M_CMD_CANCEL);
     if (wait_bit(s, GENI_M_CMD_CANCEL_DONE | GENI_M_CMD_DONE) == 0) return;

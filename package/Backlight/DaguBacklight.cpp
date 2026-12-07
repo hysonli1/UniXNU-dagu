@@ -170,8 +170,8 @@ public:
         registerService();
         dagu_backlight_stats[0] = impersonated ? 4 : 3;
         dagu_backlight_stats[2] = (INT32)currentLevel;
-        LOG_S_INFO(TAG_DISPLAY, "bl", "service published (stage=%d level=%u)\n",
-                   (INT32)dagu_backlight_stats[0], currentLevel);
+        LOG_INFO(TAG_DISPLAY, DISP_BL, "service published (stage=%d level=%u)\n",
+                 (INT32)dagu_backlight_stats[0], currentLevel);
         return true;
     }
 
@@ -195,8 +195,8 @@ public:
 
         const INT32 reqCount = __atomic_add_fetch(&dagu_backlight_stats[1], 1, __ATOMIC_RELAXED);
         if (reqCount <= 8 || (reqCount % 64) == 0) {
-            LOG_S_INFO(TAG_DISPLAY, "bl", "setProperties #%d goal=%u fade_ms=%llu\n",
-                       (INT32)reqCount, goal, (unsigned long long)milliseconds);
+            LOG_DEBUG(TAG_DISPLAY, DISP_BL, "setProperties #%d goal=%u fade_ms=%llu\n",
+                      (INT32)reqCount, goal, (unsigned long long)milliseconds);
         }
         __atomic_store_n(&pendingRequest,
                          (1ull << 63) | ((UINT64)goal << 16) | (milliseconds & 0xffffu),
@@ -223,9 +223,22 @@ OSDefineMetaClassAndStructors(DaguBacklight, IOService)
 #endif
 
 extern "C" void dagu_backlight_start(void) {
+    /* Backlight is TAG_DISPLAY::DISP_BL. Only this module's sub-bit is turned on for I/W/E, by
+     * reading GetMask back first: DaguDisplayGlue sets the DISP_GOP/SWAP/VSYNC/SURF/PAINT bits
+     * and whichever runs first must not clobber the other's mask. */
+    {
+        constexpr UINT64 kOwn = DEBUGUTIL_SUB_BIT(DISP_BL);
+        constexpr UINT32 kLevels = MASK_I | MASK_W | MASK_E;
+        for (UINT32 lvl = LVL_V; lvl < LVL_COUNT; lvl++) {
+            if ((kLevels & (1u << lvl)) == 0u) continue;
+            const LevelIdx level = static_cast<LevelIdx>(lvl);
+            DebugUtil::SetMask(TAG_DISPLAY, level, DebugUtil::GetMask(TAG_DISPLAY, level) | kOwn);
+        }
+        DebugUtil::ApplyBootArgs(TAG_DISPLAY, MASK_ALL);
+    }
     if (!dagu_bl_init()) {
         dagu_backlight_stats[0] = -2;
-        LOG_S_ERROR(TAG_DISPLAY, "bl", "dagu_bl_init failed; service not published\n");
+        LOG_ERROR(TAG_DISPLAY, DISP_BL, "dagu_bl_init failed; service not published\n");
         return;
     }
     dagu_backlight_stats[0] = 2;
@@ -233,7 +246,8 @@ extern "C" void dagu_backlight_start(void) {
     if (!backlight || !backlight->init() || !backlight->attach(IOService::getPlatform()) || !backlight->startBacklight()) {
         if (backlight) backlight->release();
         dagu_backlight_stats[0] = -3;
-        LOG_S_ERROR(TAG_DISPLAY, "bl", "service start failed\n");
+        LOG_ERROR(TAG_DISPLAY, DISP_BL, "service start failed (init=%u attach=1 start=0)\n",
+                  (UINT32)(backlight != nullptr));
         return;
     }
     backlight->release();

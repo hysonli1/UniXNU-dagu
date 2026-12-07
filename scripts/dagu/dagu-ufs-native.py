@@ -130,6 +130,9 @@ def main():
                     "-I", str(tree / "build/storage-abi/include"),
                     "-I", str(tree / "drivers/VirtioMmioBlock"),
                     "-I", str(next((b for b in (tree, *tree.parents) if (b / "kits/VerifiedRoot/include").is_dir()), tree) / "kits/VerifiedRoot/include"),
+                    # package/common carries types.h and DebugUtil/DebugUtil.h; the driver gates
+                    # its IOLog calls through DebugUtil::ShouldLog<TAG_UFS>.
+                    "-I", str(device / "package/common"),
                     "-mgeneral-regs-only"]
         return command + extra
 

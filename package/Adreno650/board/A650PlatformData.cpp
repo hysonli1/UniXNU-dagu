@@ -90,9 +90,9 @@ Result LoadA650PlatformData(GpuPlatformData *out)
 
     /* M1: 固件在 kernel build 中内嵌；host build 不链接，字段保持 NULL。 */
     *out = d;
-    LOG_S_DEBUG(TAG_GPU, "pdata", "windows=%u gfx=%u mx=%u cx=%u bcm=0x%x/0x%x/0x%x/0x%x\n",
-                (UINT32)Window::Count, d.gfx_count, d.mx_count, d.cx_count,
-                d.bcm[0], d.bcm[1], d.bcm[2], d.bcm[3]);
+    LOG_DEBUG(TAG_GPU, GPU_PDATA, "windows=%u gfx=%u mx=%u cx=%u bcm=0x%x/0x%x/0x%x/0x%x\n",
+              (UINT32)Window::Count, d.gfx_count, d.mx_count, d.cx_count,
+              d.bcm[0], d.bcm[1], d.bcm[2], d.bcm[3]);
     return Result::Ok;
 }
 

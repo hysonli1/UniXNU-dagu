@@ -43,26 +43,8 @@ extern "C" int boot_log_step(uint32_t id, uint64_t arg) __attribute__((weak_impo
 
 namespace dagu_gpu {
 
-/* 逐调用日志（enter/exit 每方法一行）默认**关闭**。
- *
- * 为什么：真机日志量太大，内核 msgbuf 环形缓冲只能保存约 95 秒的内容
- * （1956 行 / 30s→125s，2026-12-04 实测），导致"插件在 149s 才开始工作"这种
- * 关键窗口根本抓不到——日志过密反而妨碍诊断。
- * 打开方式：boot arg `dagu-gpu-verbose=1`（board.toml 的 kernel_args）。
- * 保留不节流的：OPEN/ATTEMPT/CLOSE（含方法集）、错误、以及每条方法里的关键事件。 */
-static bool VerboseCalls()
-{
-#ifdef DAGU_GPU_KERNEL
-    static int cached = -1;
-    if (cached < 0) {
-        int enabled = 0;
-        cached = (PE_parse_boot_argn("dagu-gpu-verbose", &enabled, sizeof(enabled)) && enabled == 1) ? 1 : 0;
-    }
-    return cached == 1;
-#else
-    return false;
-#endif
-}
+/* 逐调用日志（enter/exit、每次 Submit 等）统一走 LOG_VERBOSE / LOG_DEBUG 的编译期与运行期门控；
+ * 旧 `dagu-gpu-verbose` boot arg 已由 DebugUtil v2 的 `dagu-log-gpu-v|d` 取代，无需再自己解析。 */
 
 static IOLock *QueueLock();
 static UINT32 QueueReleaseAllOf(const void *owner);
@@ -109,27 +91,27 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
         }
         if (lock) IOLockUnlock(lock);
         if (type == abi::kPluginOpenType) {
-            LOG_S_INFO(TAG_GPU, "life",
-                       "OPEN pid=%d type=0x%x plugin=1 this-pid-open#%u prevType=0x%x prevMethods=[%s]\n",
-                       pid_, type_, prevOpenIndex, prevType,
-                       BuildMethodSet(prevMethods, prev, (UINT32)sizeof prev));
+            LOG_DEBUG(TAG_GPU, GPU_LIFE,
+                "OPEN pid=%d type=0x%x plugin=1 this-pid-open#%u prevType=0x%x prevMethods=[%s]\n",
+                pid_, type_, prevOpenIndex, prevType,
+                BuildMethodSet(prevMethods, prev, (UINT32)sizeof prev));
         } else {
-            LOG_S_DEBUG(TAG_GPU, "life",
-                        "OPEN pid=%d type=0x%x plugin=0 this-pid-open#%u prevType=0x%x prevMethods=[%s]\n",
-                        pid_, type_, prevOpenIndex, prevType,
-                        BuildMethodSet(prevMethods, prev, (UINT32)sizeof prev));
+            LOG_VERBOSE(TAG_GPU, GPU_LIFE,
+                "OPEN pid=%d type=0x%x plugin=0 this-pid-open#%u prevType=0x%x prevMethods=[%s]\n",
+                pid_, type_, prevOpenIndex, prevType,
+                BuildMethodSet(prevMethods, prev, (UINT32)sizeof prev));
         }
         /* 只对"真实插件连接"打横幅：进度打点也是 open（type 高位 0x4147xxxx），
          * 若不加这个条件，一次启动会刷出 60+ 条假"第二次 open"信号。 */
         if (prevOpenIndex >= 2 && type == abi::kPluginOpenType) {
-            LOG_S_WARN(TAG_GPU, "life",
-                       "##### OPEN #%u pid=%d: previous type=0x%x methods=[%s]; now type=0x%x -> %s #####\n",
-                       prevOpenIndex, pid_, prevType, BuildMethodSet(prevMethods, prev, (UINT32)sizeof prev),
-                       type_, (prevType != type_) ? "DIFFERENT TYPE (device create)" : "SAME TYPE (enumeration/reopen)");
+            LOG_WARN(TAG_GPU, GPU_LIFE,
+                "##### OPEN #%u pid=%d: previous type=0x%x methods=[%s]; now type=0x%x -> %s #####\n",
+                prevOpenIndex, pid_, prevType, BuildMethodSet(prevMethods, prev, (UINT32)sizeof prev),
+                type_, (prevType != type_) ? "DIFFERENT TYPE (device create)" : "SAME TYPE (enumeration/reopen)");
         }
     }
     if (type != abi::kPluginOpenType) {
-        LOG_S_DEBUG(TAG_GPU, "publish", "user client opened with non-plugin type=0x%x (pid=%d)\n", type, pid_);
+        LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "user client opened with non-plugin type=0x%x (pid=%d)\n", type, pid_);
     }
     live_ = true;
     ++opens_;
@@ -138,13 +120,13 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
     static bool loggedAddon = false;
     if (!loggedAddon) {
         loggedAddon = true;
-        LOG_S_INFO(TAG_GPU, "publish",
-                   "[after mount] gpu addon: extensions stage=%d status=%d, daemons stage=%d status=%d, "
-                   "files=%d written=%d failed=%d error=%d\n",
-                   native_gpu_addon_stage, native_gpu_addon_status,
-                   native_gpu_addon2_stage, native_gpu_addon2_status,
-                   native_gpu_addon_files, native_gpu_addon_written,
-                   native_gpu_addon_failed, native_gpu_addon_error);
+        LOG_DEBUG(TAG_GPU, GPU_PUBLISH,
+            "[after mount] gpu addon: extensions stage=%d status=%d, daemons stage=%d status=%d, "
+            "files=%d written=%d failed=%d error=%d\n",
+            native_gpu_addon_stage, native_gpu_addon_status,
+            native_gpu_addon2_stage, native_gpu_addon2_status,
+            native_gpu_addon_files, native_gpu_addon_written,
+            native_gpu_addon_failed, native_gpu_addon_error);
     }
 #endif
     return true;
@@ -174,7 +156,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
         if (options) *options |= kIOMapInhibitCache;
         mailbox->retain();
         *memory = mailbox;
-        LOG_S_DEBUG(TAG_GPU, "publish", "clientMemoryForType: mailbox page handed out\n");
+        LOG_VERBOSE(TAG_GPU, GPU_PUBLISH, "clientMemoryForType: mailbox page handed out\n");
         return kIOReturnSuccess;
     }
 
@@ -188,9 +170,9 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
     UINT64 handle = 0;
     if (gArena.HandleForToken(type, &handle, this) != Result::Ok ||
         gArena.Descriptor(handle, &md, this) != Result::Ok || !md) {
-        LOG_S_ERROR(TAG_GPU, "publish",
-                    "clientMemoryForType type=%u: no such BO for this connection (owner=%p)\n",
-                    type, (const void *)this);
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+            "clientMemoryForType type=%u: no such BO for this connection (owner=%p)\n",
+            type, (const void *)this);
         return kIOReturnBadArgument;
     }
 
@@ -217,12 +199,12 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
         want != (IOOptionBits)kIOMapWriteCombineCache &&
         want != (IOOptionBits)kIOMapCopybackCache &&
         want != (IOOptionBits)kIOMapInhibitCache) {
-        LOG_S_ERROR(TAG_GPU, "publish",
-                    "clientMemoryForType: bo token=%u refused, illegal cache mode 0x%x "
-                    "(allowed: 0x%x/0x%x/0x%x/0x%x)\n",
-                    type, (UINT32)want, (UINT32)kIOMapDefaultCache,
-                    (UINT32)kIOMapWriteCombineCache, (UINT32)kIOMapCopybackCache,
-                    (UINT32)kIOMapInhibitCache);
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+            "clientMemoryForType: bo token=%u refused, illegal cache mode 0x%x "
+            "(allowed: 0x%x/0x%x/0x%x/0x%x)\n",
+            type, (UINT32)want, (UINT32)kIOMapDefaultCache,
+            (UINT32)kIOMapWriteCombineCache, (UINT32)kIOMapCopybackCache,
+            (UINT32)kIOMapInhibitCache);
         return kIOReturnBadArgument;
     }
     if (options) {
@@ -231,10 +213,10 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
     }
     md->retain();
     *memory = md;
-    LOG_S_DEBUG(TAG_GPU, "publish",
-                "clientMemoryForType: bo token=%u asked=0x%x cacheMode=0x%x bytes=%llu\n",
-                type, (UINT32)asked, (UINT32)(*options & kIOMapCacheMask),
-                (unsigned long long)md->getLength());
+    LOG_VERBOSE(TAG_GPU, GPU_PUBLISH,
+        "clientMemoryForType: bo token=%u asked=0x%x cacheMode=0x%x bytes=%llu\n",
+        type, (UINT32)asked, (UINT32)(*options & kIOMapCacheMask),
+        (unsigned long long)md->getLength());
     return kIOReturnSuccess;
 }
 
@@ -251,7 +233,7 @@ void AGXDeviceUserClient::logExitReason(const CHAR8 *how)
     if (pid_ <= 0) return;
     proc_t p = proc_find(pid_);
     if (p == nullptr) {
-        LOG_S_INFO(TAG_GPU, "life", "EXIT how=%s pid=%d proc=gone (already reaped)\n", how, pid_);
+        LOG_DEBUG(TAG_GPU, GPU_LIFE, "EXIT how=%s pid=%d proc=gone (already reaped)\n", how, pid_);
         return;
     }
     const int stat = (int)p->p_stat;
@@ -262,14 +244,17 @@ void AGXDeviceUserClient::logExitReason(const CHAR8 *how)
     for (; i + 1 < sizeof comm && p->p_comm[i] != '\0'; ++i) comm[i] = p->p_comm[i];
     comm[i] = '\0';
     proc_rele(p);
-    if (type_ == abi::kPluginOpenType) {
-        LOG_S_INFO(TAG_GPU, "life",
-                   "EXIT how=%s pid=%d comm=%s stat=%d xstat=0x%x wexit=%d\n",
-                   how, pid_, comm, stat, xstat, (int)wexit);
+    /* 正常收尾（clientClose/free）降为 DEBUG；异常退出（非 0 exit status 或 clientDied）留 WARN。 */
+    const bool abnormal = (xstat != 0) ||
+                          (how != nullptr && __builtin_strcmp(how, "clientDied") == 0);
+    if (type_ == abi::kPluginOpenType && abnormal) {
+        LOG_WARN(TAG_GPU, GPU_LIFE,
+            "EXIT how=%s pid=%d comm=%s stat=%d xstat=0x%x wexit=%d\n",
+            how, pid_, comm, stat, xstat, (int)wexit);
     } else {
-        LOG_S_DEBUG(TAG_GPU, "life",
-                    "EXIT how=%s pid=%d comm=%s stat=%d xstat=0x%x wexit=%d\n",
-                    how, pid_, comm, stat, xstat, (int)wexit);
+        LOG_DEBUG(TAG_GPU, GPU_LIFE,
+            "EXIT how=%s pid=%d comm=%s stat=%d xstat=0x%x wexit=%d\n",
+            how, pid_, comm, stat, xstat, (int)wexit);
     }
 #else
     (void)how;
@@ -305,10 +290,13 @@ IOReturn AGXDeviceUserClient::clientClose()
     gArena.ReleaseAllFor(this, pid_);
     task_ = nullptr;
     if (const UINT32 queues = QueueReleaseAllOf(this)) {
-        LOG_S_DEBUG(TAG_GPU, "client", "clientClose released %u queue id(s)\n", queues);
+        LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "clientClose released %u queue id(s)\n", queues);
     }
     terminate();
-    LOG_S_DEBUG(TAG_GPU, "life", "clientClose #%u (this object opened %u time(s))\n", ++closes, opens_);
+    /* 计数器在宏外自增：LOG_DEBUG 在 Release 下会被编译掉，不能依赖宏内副作用。 */
+    const UINT32 closeNo = ++closes;
+    (void)closeNo;
+    LOG_DEBUG(TAG_GPU, GPU_LIFE, "clientClose #%u (this object opened %u time(s))\n", closeNo, opens_);
     return kIOReturnSuccess;
 }
 
@@ -455,13 +443,13 @@ IOReturn AGXDeviceUserClient::run(UINT32 method, IOExternalMethodArguments *args
         static UINT32 sRunBusyLogs = 0;
         const UINT32 n = __sync_add_and_fetch(&sRunBusyLogs, 1u);
         if (n <= 3u || (n % 1024u) == 0u) {
-            LOG_S_DEBUG(TAG_GPU, "run", "exit  %s depth=%u pid=%d -> 0x%x %s (busy#%u)\n",
-                        MethodName(method), depth, pid_, (UINT32)r, ReturnName(r), n);
+            LOG_VERBOSE(TAG_GPU, GPU_RUN, "exit  %s depth=%u pid=%d -> 0x%x %s (busy#%u)\n",
+                MethodName(method), depth, pid_, (UINT32)r, ReturnName(r), n);
         }
-    } else if (VerboseCalls() || r != kIOReturnSuccess) {
-        /* 失败一律打印（返回码是判据）；成功只在 verbose 下打印。 */
-        LOG_S_INFO(TAG_GPU, "run", "exit  %s depth=%u pid=%d -> 0x%x %s\n",
-                   MethodName(method), depth, pid_, (UINT32)r, ReturnName(r));
+    } else if (r != kIOReturnSuccess) {
+        /* 失败一律打印（返回码是判据）；成功路径只在 LOG_VERBOSE 下可见。 */
+        LOG_WARN(TAG_GPU, GPU_RUN, "exit  %s depth=%u pid=%d -> 0x%x %s\n",
+            MethodName(method), depth, pid_, (UINT32)r, ReturnName(r));
     }
     return r;
 }
@@ -490,6 +478,7 @@ void AGXDeviceUserClient::noteClose(const CHAR8 *how)
     if (closed_ || pid_ <= 0) return;
     closed_ = true;
     const UINT32 releasedSlot = pluginSlot_;
+    (void)releasedSlot;   /* 仅用于 CLOSE 日志，DEBUG 被编译掉时避免 unused */
     if (pluginSlot_ != kNoPluginSlot) {
         PluginSlotRelease(pluginSlot_);
         pluginSlot_ = kNoPluginSlot;
@@ -498,19 +487,19 @@ void AGXDeviceUserClient::noteClose(const CHAR8 *how)
     absolutetime_to_nanoseconds(mach_absolute_time() - openedAt_, &nsec);
     CHAR8 set[192];
     if (type_ == abi::kPluginOpenType) {
-        LOG_S_INFO(TAG_GPU, "life",
-                   "CLOSE how=%s pid=%d type=0x%x slot=%u this-pid-open#%u life=%llu.%03llums calls=%u methods=[%s]\n",
-                   how, pid_, type_, releasedSlot, openIndex_,
-                   (unsigned long long)(nsec / 1000000ull),
-                   (unsigned long long)((nsec / 1000ull) % 1000ull),
-                   calls_, BuildMethodSet(methods_, set, (UINT32)sizeof set));
+        LOG_DEBUG(TAG_GPU, GPU_LIFE,
+            "CLOSE how=%s pid=%d type=0x%x slot=%u this-pid-open#%u life=%llu.%03llums calls=%u methods=[%s]\n",
+            how, pid_, type_, releasedSlot, openIndex_,
+            (unsigned long long)(nsec / 1000000ull),
+            (unsigned long long)((nsec / 1000ull) % 1000ull),
+            calls_, BuildMethodSet(methods_, set, (UINT32)sizeof set));
     } else {
-        LOG_S_DEBUG(TAG_GPU, "life",
-                    "CLOSE how=%s pid=%d type=0x%x this-pid-open#%u life=%llu.%03llums calls=%u methods=[%s]\n",
-                    how, pid_, type_, openIndex_,
-                    (unsigned long long)(nsec / 1000000ull),
-                    (unsigned long long)((nsec / 1000ull) % 1000ull),
-                    calls_, BuildMethodSet(methods_, set, (UINT32)sizeof set));
+        LOG_VERBOSE(TAG_GPU, GPU_LIFE,
+            "CLOSE how=%s pid=%d type=0x%x this-pid-open#%u life=%llu.%03llums calls=%u methods=[%s]\n",
+            how, pid_, type_, openIndex_,
+            (unsigned long long)(nsec / 1000000ull),
+            (unsigned long long)((nsec / 1000ull) % 1000ull),
+            calls_, BuildMethodSet(methods_, set, (UINT32)sizeof set));
     }
     UINT32 opens = 0, closes = 0;
     IOLock *const lock = QueueLock();
@@ -523,8 +512,8 @@ void AGXDeviceUserClient::noteClose(const CHAR8 *how)
     }
     if (lock) IOLockUnlock(lock);
     if (rec && type_ == abi::kPluginOpenType) {
-        LOG_S_INFO(TAG_GPU, "life", "pid=%d totals: opens=%u closes=%u calls(last open)=%u\n",
-                   pid_, opens, closes, calls_);
+        LOG_DEBUG(TAG_GPU, GPU_LIFE, "pid=%d totals: opens=%u closes=%u calls(last open)=%u\n",
+            pid_, opens, closes, calls_);
     }
 }
 
@@ -588,18 +577,18 @@ IOReturn AGXDeviceUserClient::SubmitCore(IOExternalMethodArguments *args, const 
          */
         if (r != Result::Ok) {
             if (r == Result::Argument) {
-                LOG_S_ERROR(TAG_GPU, "client", "Submit failed: %s -> BadArgument\n", ResultName(r));
+                LOG_ERROR(TAG_GPU, GPU_CLIENT, "Submit failed: %s -> BadArgument\n", ResultName(r));
                 return kIOReturnBadArgument;
             }
             if (r == Result::Busy) {
                 static UINT32 sSubmitBusyLogs = 0;
                 const UINT32 n = __sync_add_and_fetch(&sSubmitBusyLogs, 1u);
                 if (n <= 3u || (n % 1024u) == 0u) {
-                    LOG_S_ERROR(TAG_GPU, "client", "Submit failed: Busy -> Busy(retryable) (count=%u)\n", n);
+                    LOG_ERROR(TAG_GPU, GPU_CLIENT, "Submit failed: Busy -> Busy(retryable) (count=%u)\n", n);
                 }
                 return kIOReturnBusy;
             }
-            LOG_S_ERROR(TAG_GPU, "client", "Submit failed: %s -> Error\n", ResultName(r));
+            LOG_ERROR(TAG_GPU, GPU_CLIENT, "Submit failed: %s -> Error\n", ResultName(r));
             return kIOReturnError;
         }
         /* SubmitIbs 同步等待 GPU fence 完成后，立即对本连接的可写非一致导入 BO
@@ -609,8 +598,8 @@ IOReturn AGXDeviceUserClient::SubmitCore(IOExternalMethodArguments *args, const 
         lastFence_ = done;
         const UINT32 sc = ++submits_;
         if (sc == 1 || sc == 2 || sc == 4 || sc == 8 || sc == 16 || sc == 32 || (sc % 64u) == 0u) {
-            LOG_S_INFO(TAG_GPU, "client", "Submit pid=%d slot=%u count=%u ibs=%u fence=%u\n",
-                       pid_, pluginSlot_, sc, in->buffer_count, done);
+            LOG_DEBUG(TAG_GPU, GPU_CLIENT, "Submit pid=%d slot=%u count=%u ibs=%u fence=%u\n",
+                pid_, pluginSlot_, sc, in->buffer_count, done);
         }
         out->fence = done;
         return kIOReturnSuccess;
@@ -621,10 +610,8 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
     /* 每次分派都留一行：真机 panic 时，日志里最后一条就是崩在哪个方法。
      * （只打方法号与长度，不打内容，够定位且不淹没日志。） */
     recordMethod(method);
-    if (VerboseCalls()) {
-        LOG_S_INFO(TAG_GPU, "run", "enter %s depth=%u pid=%d in=%u out=%u call#%u\n", MethodName(method),
-                   depth, pid_, (UINT32)args->structureInputSize, (UINT32)args->structureOutputSize, calls_);
-    }
+    LOG_VERBOSE(TAG_GPU, GPU_RUN, "enter %s depth=%u pid=%d in=%u out=%u call#%u\n", MethodName(method),
+        depth, pid_, (UINT32)args->structureInputSize, (UINT32)args->structureOutputSize, calls_);
 
     /* ---- 隧道协议（官方 AdrenoMetal 客户端与 Turnip 后端都用它）----
      * 每次方法调用的 structureInput 前 8 字节是 {kTunnelMagic, 方法号}，真正的方法记录
@@ -658,9 +645,9 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         DAGU_ABI_OUT(0, abi::Params, out);
         out = gInfo.params;
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
-        LOG_S_INFO(TAG_GPU, "client", "Query -> abi=%u in=%u out=%u flags=0x%x max_bo=0x%llx\n",
-                   out.abi_version, out.input_bits, out.output_bits, out.flags,
-                   (unsigned long long)out.max_bo_bytes);
+        LOG_DEBUG(TAG_GPU, GPU_CLIENT, "Query -> abi=%u in=%u out=%u flags=0x%x max_bo=0x%llx\n",
+            out.abi_version, out.input_bits, out.output_bits, out.flags,
+            (unsigned long long)out.max_bo_bytes);
         return kIOReturnSuccess;
     }
     case abi::kMethodGetDeviceInfo: {
@@ -671,10 +658,10 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
             out.va_size = vaSize_;
         }
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
-        LOG_S_INFO(TAG_GPU, "client",
-                   "DeviceInfo(pid=%d slot=%u) -> chip=0x%x gmem=%u va=0x%llx+0x%llx ubwc=%u flags=0x%x\n",
-                   pid_, pluginSlot_, out.chip_id, out.gmem_bytes, (unsigned long long)out.va_start,
-                   (unsigned long long)out.va_size, out.ubwc_version, out.flags);
+        LOG_DEBUG(TAG_GPU, GPU_CLIENT,
+            "DeviceInfo(pid=%d slot=%u) -> chip=0x%x gmem=%u va=0x%llx+0x%llx ubwc=%u flags=0x%x\n",
+            pid_, pluginSlot_, out.chip_id, out.gmem_bytes, (unsigned long long)out.va_start,
+            (unsigned long long)out.va_size, out.ubwc_version, out.flags);
         return kIOReturnSuccess;
     }
     case abi::kMethodBoAlloc: {
@@ -686,9 +673,9 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
          * 把一个参数错误变成了运行期的 iova 重叠（fl34 的 overlap=0x3000）。失败必须可见。 */
         if (!in->bytes || (in->bytes & 0xfffull) || in->contiguous > 1 ||
             in->align_log2 < A650BoArena::kMinAlignLog2 || in->align_log2 > A650BoArena::kMaxAlignLog2) {
-            LOG_S_ERROR(TAG_GPU, "bo",
-                        "BoAlloc refused (args): req_bytes=0x%llx align_log2=%u contiguous=%u\n",
-                        (unsigned long long)in->bytes, in->align_log2, in->contiguous);
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                "BoAlloc refused (args): req_bytes=0x%llx align_log2=%u contiguous=%u\n",
+                (unsigned long long)in->bytes, in->align_log2, in->contiguous);
             return kIOReturnBadArgument;
         }
         UINT64 handle = 0;
@@ -697,10 +684,10 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
                                       this, pid_);
         if (r != Result::Ok) {
             /* 分配失败也是参数/资源错误，不打印的话现场只能看到一个 NoMemory。 */
-            LOG_S_ERROR(TAG_GPU, "bo",
-                        "BoAlloc failed (%s): req_bytes=0x%llx align_log2=%u contiguous=%u live=%u\n",
-                        ResultName(r), (unsigned long long)in->bytes, in->align_log2,
-                        in->contiguous, gArena.Live());
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                "BoAlloc failed (%s): req_bytes=0x%llx align_log2=%u contiguous=%u live=%u\n",
+                ResultName(r), (unsigned long long)in->bytes, in->align_log2,
+                in->contiguous, gArena.Live());
             return kIOReturnNoMemory;
         }
         gArena.SetOwner(handle, this, pid_);   /* GAP-07/G2：按连接实例记归属（Alloc 已记过，这里幂等） */
@@ -712,30 +699,30 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         /* 这里的两个长度校验以前用宏（静默返回），结果只能看到一个 BadArgument：
          * 到底是"输入长度不对"还是"输出缓冲没给"，现场分不出来。显式检查 + 日志。 */
         if (!args->structureInput || args->structureInputSize != sizeof(abi::BoMap)) {
-            LOG_S_ERROR(TAG_GPU, "bo",
-                        "BoMap refused (input): ptr=%p size=%u want=%u\n",
-                        args->structureInput, (UINT32)args->structureInputSize,
-                        (UINT32)sizeof(abi::BoMap));
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                "BoMap refused (input): ptr=%p size=%u want=%u\n",
+                args->structureInput, (UINT32)args->structureInputSize,
+                (UINT32)sizeof(abi::BoMap));
             return kIOReturnBadArgument;
         }
         const abi::BoMap *in = static_cast<const abi::BoMap *>(args->structureInput);
         if (!args->structureOutput || args->structureOutputSize != sizeof(abi::BoMapReply)) {
-            LOG_S_ERROR(TAG_GPU, "bo",
-                        "BoMap refused (output): ptr=%p size=%u want=%u handle=0x%llx iova=0x%llx\n",
-                        args->structureOutput, (UINT32)args->structureOutputSize,
-                        (UINT32)sizeof(abi::BoMapReply), (unsigned long long)in->handle,
-                        (unsigned long long)in->iova);
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                "BoMap refused (output): ptr=%p size=%u want=%u handle=0x%llx iova=0x%llx\n",
+                args->structureOutput, (UINT32)args->structureOutputSize,
+                (UINT32)sizeof(abi::BoMapReply), (unsigned long long)in->handle,
+                (unsigned long long)in->iova);
             return kIOReturnBadArgument;
         }
         abi::BoMapReply out{};
         if (in->reserved) {
             /* 客户端在 reserved 里放了非零值就等于"这版 ABI 它不同意"；静默返回会让
              * 现场只剩一个 BadArgument，必须把四个属性 + reserved 打出来。 */
-            LOG_S_ERROR(TAG_GPU, "bo",
-                        "BoMap refused (reserved=0x%x): handle=0x%llx iova=0x%llx perms=%u wb=%u "
-                        "share=%u\n", in->reserved, (unsigned long long)in->handle,
-                        (unsigned long long)in->iova, in->permissions, in->writeback,
-                        in->shareability);
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                "BoMap refused (reserved=0x%x): handle=0x%llx iova=0x%llx perms=%u wb=%u "
+                "share=%u\n", in->reserved, (unsigned long long)in->handle,
+                (unsigned long long)in->iova, in->permissions, in->writeback,
+                in->shareability);
             return kIOReturnBadArgument;
         }
         /* F2：Map/Unmap 都带 `this`，跨连接 map 别人 BO 被拒。
@@ -750,10 +737,10 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
          * （leaf=0xF47，WB-RWA Inner-Shareable）。 */
         if (!(in->permissions & 1u) || (in->permissions & ~3u) ||
             in->writeback > 1u || (in->shareability != 2u && in->shareability != 3u)) {
-            LOG_S_ERROR(TAG_GPU, "bo",
-                        "BoMap refused (attrs): handle=0x%llx perms=%u wb=%u share=%u\n",
-                        (unsigned long long)in->handle, in->permissions, in->writeback,
-                        in->shareability);
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                "BoMap refused (attrs): handle=0x%llx perms=%u wb=%u share=%u\n",
+                (unsigned long long)in->handle, in->permissions, in->writeback,
+                in->shareability);
             return kIOReturnBadArgument;
         }
         const bool imported = gArena.IsImported(in->handle, this);
@@ -830,9 +817,9 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         const IOReturn sr = SubmitCore(args, &in->base, &out);
         if (sr != kIOReturnSuccess) return sr;
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
-        LOG_S_DEBUG(TAG_GPU, "client", "SubmitManifest -> fence=%llu accesses=%u flags=0x%x seq=%llu\n",
-                   (unsigned long long)out.fence, in->access_count, in->manifest_flags,
-                   (unsigned long long)in->manifest_seq);
+        LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "SubmitManifest -> fence=%llu accesses=%u flags=0x%x seq=%llu\n",
+            (unsigned long long)out.fence, in->access_count, in->manifest_flags,
+            (unsigned long long)in->manifest_seq);
         return kIOReturnSuccess;
     }
     case abi::kMethodWaitFence: {
@@ -847,8 +834,8 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         GpuCp *c = ServiceCp();
         if (!c || c->Timestamp(&out.ticks) != Result::Ok) return kIOReturnNotReady;
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
-        LOG_S_DEBUG(TAG_GPU, "client", "GetTimestamp -> ticks=0x%llx\n",
-                   (unsigned long long)out.ticks);
+        LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "GetTimestamp -> ticks=0x%llx\n",
+            (unsigned long long)out.ticks);
         return kIOReturnSuccess;
     }
     case abi::kMethodGetStatus: {
@@ -857,8 +844,8 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         if (!c) return kIOReturnNotReady;
         c->Status(&out.faults, &out.suspends);
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
-        LOG_S_DEBUG(TAG_GPU, "client", "GetStatus -> faults=%llu suspends=%llu\n",
-                   (unsigned long long)out.faults, (unsigned long long)out.suspends);
+        LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "GetStatus -> faults=%llu suspends=%llu\n",
+            (unsigned long long)out.faults, (unsigned long long)out.suspends);
         return kIOReturnSuccess;
     }
     case abi::kMethodSetMetadata: {
@@ -872,7 +859,7 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
             const UINT32 n = in->bytes < abi::kMetadataBytes ? in->bytes : abi::kMetadataBytes;
             for (UINT32 i = 0; i < n; i++) text[i] = in->text[i];
             text[n] = 0;
-            LOG_S_DEBUG(TAG_GPU, "client", "text: %s\n", text);
+            LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "text: %s\n", text);
         }
         return gArena.SetMetadata(in->handle, in->text, in->bytes, this) == Result::Ok
                    ? kIOReturnSuccess : kIOReturnBadArgument;
@@ -898,7 +885,7 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         if (!id) return kIOReturnNoSpace;
         out.queue = id;
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
-        LOG_S_DEBUG(TAG_GPU, "client", "CreateQueue -> id=%llu\n", (unsigned long long)out.queue);
+        LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "CreateQueue -> id=%llu\n", (unsigned long long)out.queue);
         return kIOReturnSuccess;
     }
     case abi::kMethodCloseQueue: {
@@ -924,8 +911,8 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         out.token = token;      /* IOConnectMapMemory64 的 type 就是它 */
         out.bytes = bytes;
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
-        LOG_S_DEBUG(TAG_GPU, "publish", "BoCpuMap handle=0x%llx token=%u bytes=0x%llx\n",
-                    (unsigned long long)in->handle, token, (unsigned long long)bytes);
+        LOG_VERBOSE(TAG_GPU, GPU_BO, "BoCpuMap handle=0x%llx token=%u bytes=0x%llx\n",
+            (unsigned long long)in->handle, token, (unsigned long long)bytes);
         return kIOReturnSuccess;
     }
     case abi::kMethodBoCpuUnmap: {
@@ -933,40 +920,40 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
          * 否则会出现"unmap 静默失效"（用户 PTE 越过 BoFree 存活）。 */
         DAGU_ABI_IN(0, abi::BoCpuUnmap, in);
         if (in->reserved) return kIOReturnBadArgument;
-        LOG_S_DEBUG(TAG_GPU, "publish", "BoCpuUnmap handle=0x%llx token=%u\n",
-                    (unsigned long long)in->handle, in->token);
+        LOG_VERBOSE(TAG_GPU, GPU_BO, "BoCpuUnmap handle=0x%llx token=%u\n",
+            (unsigned long long)in->handle, in->token);
         return kIOReturnSuccess;
     }
     case abi::kMethodSetPriority: {
         DAGU_ABI_IN(0, abi::Priority, in);
         /* 注意：真机上**绝不能**无条件返回成功——客户端的隧道探测会把它当隧道 selector。
          * 上面的隧道分支已经在处理 probe；这里只接收真实的优先级记录（我们还没有 DVFS 投票）。 */
-        LOG_S_DEBUG(TAG_GPU, "publish", "SetPriority foreground=%u background=%u\n",
-                    in->foreground, in->background);
+        LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "SetPriority foreground=%u background=%u\n",
+            in->foreground, in->background);
         return kIOReturnSuccess;
     }
     case abi::kMethodNote: {
         DAGU_ABI_IN(0, abi::Note, in);
         if (in->count > abi::kNoteWords) return kIOReturnBadArgument;
-        LOG_S_DEBUG(TAG_GPU, "publish", "Note kind=%u count=%u first=0x%x\n",
-                    in->kind, in->count, in->count ? in->words[0] : 0);
+        LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "Note kind=%u count=%u first=0x%x\n",
+            in->kind, in->count, in->count ? in->words[0] : 0);
         return kIOReturnSuccess;
     }
     case abi::kMethodBoImport: {
         DAGU_ABI_IN(0, abi::BoImport, in);
         DAGU_ABI_OUT(0, abi::BoAllocReply, out);
         if (!task_) {
-            LOG_S_ERROR(TAG_GPU, "bo",
-                        "BoImport failed (no task): stage=1 status=0x%x pid=%d slot=%u addr=0x%llx bytes=0x%llx\n",
-                        (UINT32)kIOReturnNotReady, pid_, pluginSlot_,
-                        (unsigned long long)in->address, (unsigned long long)in->bytes);
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                "BoImport failed (no task): stage=1 status=0x%x pid=%d slot=%u addr=0x%llx bytes=0x%llx\n",
+                (UINT32)kIOReturnNotReady, pid_, pluginSlot_,
+                (unsigned long long)in->address, (unsigned long long)in->bytes);
             return kIOReturnNotReady;
         }
         if (A650BoArena::ValidateImport(in->address, (BYTES)in->bytes) != Result::Ok) {
-            LOG_S_ERROR(TAG_GPU, "bo",
-                        "BoImport failed (args): stage=1 status=0x%x pid=%d slot=%u addr=0x%llx bytes=0x%llx\n",
-                        (UINT32)kIOReturnBadArgument, pid_, pluginSlot_,
-                        (unsigned long long)in->address, (unsigned long long)in->bytes);
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                "BoImport failed (args): stage=1 status=0x%x pid=%d slot=%u addr=0x%llx bytes=0x%llx\n",
+                (UINT32)kIOReturnBadArgument, pid_, pluginSlot_,
+                (unsigned long long)in->address, (unsigned long long)in->bytes);
             return kIOReturnBadArgument;
         }
         UINT64 handle = 0;
@@ -980,21 +967,22 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
                                : (r == Result::Unsupported) ? kIOReturnUnsupported
                                : (r == Result::Busy) ? kIOReturnBusy
                                : kIOReturnNoMemory;
-            LOG_S_ERROR(TAG_GPU, "bo",
-                        "BoImport failed (%s): stage=%u status=0x%x pid=%d slot=%u addr=0x%llx bytes=0x%llx live=%u\n",
-                        ResultName(r), stage, (UINT32)ret, pid_, pluginSlot_,
-                        (unsigned long long)in->address, (unsigned long long)in->bytes,
-                        gArena.Live());
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                "BoImport failed (%s): stage=%u status=0x%x pid=%d slot=%u addr=0x%llx bytes=0x%llx live=%u\n",
+                ResultName(r), stage, (UINT32)ret, pid_, pluginSlot_,
+                (unsigned long long)in->address, (unsigned long long)in->bytes,
+                gArena.Live());
             return ret;
         }
         const bool ro = gArena.IsReadOnly(handle, this);
+        (void)ro;   /* 仅用于 BoImport 日志，DEBUG 被编译掉时避免 unused */
         const UINT32 count = ++imports_;
         if (count == 1 || count == 2 || count == 4 || count == 8 ||
             count == 16 || count == 32 || (count % 64) == 0) {
-            LOG_S_INFO(TAG_GPU, "bo",
-                       "BoImport pid=%d slot=%u count=%u bytes=0x%llx ro=%u handle=0x%llx\n",
-                       pid_, pluginSlot_, count, (unsigned long long)in->bytes,
-                       ro ? 1u : 0u, (unsigned long long)handle);
+            LOG_DEBUG(TAG_GPU, GPU_BO,
+                "BoImport pid=%d slot=%u count=%u bytes=0x%llx ro=%u handle=0x%llx\n",
+                pid_, pluginSlot_, count, (unsigned long long)in->bytes,
+                ro ? 1u : 0u, (unsigned long long)handle);
         }
         out.handle = handle;
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
@@ -1002,8 +990,8 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
     }
     case abi::kMethodGetSurfaceGen:
     default:
-        LOG_S_ERROR(TAG_GPU, "publish",
-                    "externalMethod %u (%s) not implemented yet\n", method, MethodName(method));
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+            "externalMethod %u (%s) not implemented yet\n", method, MethodName(method));
         return kIOReturnUnsupported;
     }
 }
@@ -1036,21 +1024,12 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
      * 所以方法号在**第二个** u32 里，第一个是魔数；这里取错就会把 0x4e544e4c 当成方法号。 */
     UINT32 innerMethod = 0xffffffffu;
     if (selector == 0 && inPtr && inWords >= 2 && inPtr[0] == 0x4e544e4cu) innerMethod = inPtr[1];
-    /* 逐调用日志默认关闭：真机 fl31 里它占 64 行、加上我们自己的其它日志共 731/2641 行（28%），
-     * 当时每次调用后还做一次**同步 UFS 写**（`dagu-log-sync`，已删除），把启动时序整体拖慢，
-     * 直接制造"同一镜像有时 120s 复位、有时 200s 不死"的假象。
-     * 需要时用 boot arg `dagu-gpu-trace=1` 打开；失败路径的日志始终保留。 */
-    static int traceOn = -1;
-    if (traceOn < 0) {
-        uint32_t v = 0;
-        traceOn = (PE_parse_boot_argn("dagu-gpu-trace", &v, sizeof v) && v) ? 1 : 0;
-    }
-    if (traceOn) {
-        LOG_S_INFO(TAG_GPU, "um", "SELECTOR %u (%s) in=%u inner=%u open#%u\n", selector,
-                   MethodName(selector),
-                   (UINT32)(arguments && arguments->structureInput ? arguments->structureInputSize : 0),
-                   innerMethod, openIndex_);
-    }
+    /* 逐调用轨迹（SELECTOR in/done）属于高频日志，统一由 LOG_VERBOSE 的编译期/运行期门控管理；
+     * 失败路径的 ERROR 始终保留。 */
+    LOG_VERBOSE(TAG_GPU, GPU_UM, "SELECTOR %u (%s) in=%u inner=%u open#%u\n", selector,
+        MethodName(selector),
+        (UINT32)(arguments && arguments->structureInput ? arguments->structureInputSize : 0),
+        innerMethod, openIndex_);
     /* 硬复位没有"之后"：动手前先把"即将进入哪个 selector / 哪个 inner 方法"写进状态块。
      * id: 0x01<<16 | selector；arg: 低 32 位=inner，高 32 位=输入长度。 */
     if (boot_log_step) {
@@ -1059,27 +1038,25 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
                             ((uint64_t)inWords << 32));
     }
     const IOReturn r = run(selector, arguments);
-    if (traceOn) {
-        LOG_S_INFO(TAG_GPU, "um", "SELECTOR %u done=0x%x calls=%u\n", selector, (UINT32)r, calls_);
-    }
+    LOG_VERBOSE(TAG_GPU, GPU_UM, "SELECTOR %u done=0x%x calls=%u\n", selector, (UINT32)r, calls_);
     if (r == kIOReturnBusy) {
         static UINT32 sExtBusyLogs = 0;
         const UINT32 n = __sync_add_and_fetch(&sExtBusyLogs, 1u);
         if (n <= 3u || (n % 1024u) == 0u) {
-            LOG_S_ERROR(TAG_GPU, "publish",
-                        "raw: selector=%u in=%u out=%u words=[%s]\n",
-                        selector, (UINT32)(arguments ? arguments->structureInputSize : 0),
-                        (UINT32)(arguments ? arguments->structureOutputSize : 0), dump);
-            LOG_S_ERROR(TAG_GPU, "publish", "externalMethod %u (%s) -> 0x%x (busy#%u)\n",
-                        selector, MethodName(selector), (UINT32)r, n);
+            LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+                "raw: selector=%u in=%u out=%u words=[%s]\n",
+                selector, (UINT32)(arguments ? arguments->structureInputSize : 0),
+                (UINT32)(arguments ? arguments->structureOutputSize : 0), dump);
+            LOG_ERROR(TAG_GPU, GPU_PUBLISH, "externalMethod %u (%s) -> 0x%x (busy#%u)\n",
+                selector, MethodName(selector), (UINT32)r, n);
         }
     } else if (r != kIOReturnSuccess && r != kIOReturnUnsupported) {
-        LOG_S_ERROR(TAG_GPU, "publish",
-                    "raw: selector=%u in=%u out=%u words=[%s]\n",
-                    selector, (UINT32)(arguments ? arguments->structureInputSize : 0),
-                    (UINT32)(arguments ? arguments->structureOutputSize : 0), dump);
-        LOG_S_ERROR(TAG_GPU, "publish", "externalMethod %u (%s) -> 0x%x\n",
-                    selector, MethodName(selector), (UINT32)r);
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+            "raw: selector=%u in=%u out=%u words=[%s]\n",
+            selector, (UINT32)(arguments ? arguments->structureInputSize : 0),
+            (UINT32)(arguments ? arguments->structureOutputSize : 0), dump);
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH, "externalMethod %u (%s) -> 0x%x\n",
+            selector, MethodName(selector), (UINT32)r);
     }
     return r;
 }

@@ -21,15 +21,15 @@ Result A650KernelIo::MapOne(VOID *cookie, Window window, ADDRESS phys, BYTES byt
     IODeviceMemory *memory = IODeviceMemory::withRange((IOPhysicalAddress)phys,
                                                        (IOByteCount)bytes);
     if (!memory) {
-        LOG_S_ERROR(TAG_GPU, "io", "window=%u phys=0x%llx bytes=0x%llx: device memory failed\n",
-                    index, (UINT64)phys, (UINT64)bytes);
+        LOG_ERROR(TAG_GPU, GPU_IO, "window=%u phys=0x%llx bytes=0x%llx: device memory failed\n",
+                  index, (UINT64)phys, (UINT64)bytes);
         return Result::MapFailed;
     }
 
     IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
     if (!map) {
-        LOG_S_ERROR(TAG_GPU, "io", "window=%u phys=0x%llx bytes=0x%llx: map failed\n",
-                    index, (UINT64)phys, (UINT64)bytes);
+        LOG_ERROR(TAG_GPU, GPU_IO, "window=%u phys=0x%llx bytes=0x%llx: map failed\n",
+                  index, (UINT64)phys, (UINT64)bytes);
         memory->release();
         return Result::MapFailed;
     }

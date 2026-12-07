@@ -125,6 +125,7 @@ def main():
 
     obj = out / "AGXAccelerator.o"
     includes = ["-I", str(gpu / "service"), "-I", str(gpu / "include"),
+                "-I", str(device / "package/common"),
                 "-DDAGU_GPU_KERNEL=1"]
     result = run(command_for(record, source, obj, FLAGS + includes),
                  cwd=record["directory"], log_path=out / "AGXAccelerator-compile.log")

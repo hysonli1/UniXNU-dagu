@@ -6,7 +6,7 @@
  * are always given the same one.
  *
  * This header is the whole contract: DualKtz8866.cpp owns the MMIO, the GENI
- * transfers and the LOG_S_*(TAG_DISPLAY, "bl", ...) lines. Transfers are polled (no
+ * transfers and the LOG_*(TAG_DISPLAY, DISP_BL, ...) lines. Transfers are polled (no
  * work loop, no interrupts), so a call makes the caller wait for at most a few
  * milliseconds and may be made from any kernel context. */
 #pragma once

@@ -744,14 +744,21 @@ def main():
     sources = [component / 'NativeLegacyDisplay.cpp']
     if args.with_presenter:
         sources.append(component / 'NativeGOPPresenter.cpp')
+    common_dir = (device / 'package/common' if device else
+                  Path(__file__).resolve().parents[2] / 'package/common')
+    qcom_dir = common_dir / 'qcom'
     extra = ['-I', str(out), '-I', str(component), '-I', str(tree / '.cache/xnu-work/osfmk')]
+    # The board glue and the KeyStore probe log through DebugUtil (package/common/DebugUtil /
+    # package/common/types.h), exactly like the backlight and touch objects below. The shared
+    # component objects keep the plain list: they are not ours to change.
+    common_extra = extra + ['-I', str(common_dir)]
     objects = []
     for source in sources:
         obj = out / (source.stem + '.o')
         compile_recipe(tree, source, obj, extra)
         objects.append(obj)
     glue_object = out / (glue.stem + '.o')
-    compile_recipe(tree, glue, glue_object, extra)
+    compile_recipe(tree, glue, glue_object, common_extra)
 
     keystore_source = tree / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
     if not keystore_source.is_file():
@@ -764,16 +771,15 @@ def main():
     keystore_late = out / 'NativeKeyStoreEvents.late.o'
     keystore_probe_obj = out / 'DaguKeyStoreProbe.o'
     compile_recipe(tree, keystore_source, keystore_obj, extra)
-    compile_recipe(tree, keystore_probe, keystore_probe_obj, extra)
+    compile_recipe(tree, keystore_probe, keystore_probe_obj, common_extra)
     run([objcopy, '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
          keystore_obj, keystore_late])
 
     bl_dir = (device / 'package/Backlight' if device else
               Path(__file__).resolve().parents[2] / 'package/Backlight')
-    common_dir = (device / 'package/common' if device else
-                  Path(__file__).resolve().parents[2] / 'package/common')
-    qcom_dir = common_dir / 'qcom'
+    # common_dir / qcom_dir are defined next to `extra` above: the board glue and the KeyStore
+    # probe already carry -I package/common, the backlight/touch objects take their own copy.
     bl_geni = bl_dir / 'GeniI2c.c'
     bl_ktz = bl_dir / 'DualKtz8866.cpp'
     bl_svc = bl_dir / 'DaguBacklight.cpp'
@@ -882,6 +888,7 @@ def main():
                          bl_geni, bl_ktz, bl_svc, bl_probe,
                          *touch_inputs, buttons_dir / 'DaguButtonsCore.h',
                          common_dir / 'types.h', common_dir / 'DebugUtil/DebugUtil.h',
+                         common_dir / 'DebugUtil/DebugTags.def',
                          qcom_dir / 'Sm8250Qcom.h',
                          stub_source, hid_header,
                          component / 'NativeLegacyRequest.h', component / 'NativeGOPWire.h',

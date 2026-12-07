@@ -12,8 +12,32 @@
 #   3. The same gc_enable(FALSE) also clears gc_enabled, and vcputc_options() only
 #      paints when gc_initialized && gc_enabled.
 #   4. bsd_init.c hard-codes DEBUG_BSDINIT 0, so bsd_init_kprintf() is an empty macro.
-#   Clear all four. This board has no serial console, so the framebuffer is the only
-#   output, and cons_ops_index already defaults to the video console.
+#
+#   Clear all four. This board does carry a hardware UART, but it is not broken out
+#   to an accessible connector, so the frame buffer console is the only kprintf sink
+#   a human can actually read; cons_ops_index already defaults to the video console.
+#
+#   Part 1 also wires the *other* half of the switch: PE_init_kprintf_config() is
+#   now the one and only place that parses dagu-video-console (default 1), and
+#   kprintf() consults dagu_video_console_active on top of the two pre-existing
+#   flags:
+#
+#     dagu-video-console=1   disable_serial_output = false
+#                            disable_kprintf_output = false
+#                            -> boot progress and kernel log paint the panel until
+#                               DaguDisplayGlue.cpp releases it to the compositor
+#     dagu-video-console=0   disable_serial_output = false
+#                            disable_kprintf_output = true (kept on purpose)
+#                            dagu_video_console_active = 0
+#                            -> from second 0 every kprintf() in the kernel *and in
+#                               Apple kexts* takes the native os_log_with_args()
+#                               branch: no interrupt masking, no kprintf_lock spin,
+#                               no formatting into a sink that is then discarded.
+#
+#   Because both flags and the symbol are decided before the first character is
+#   printed, vcputc_options() no longer needs its per-character boot-arg scan; it
+#   just tests the symbol - see dagu-display-video-physical.patch, which owns the
+#   definition of dagu_video_console_active.
 #
 # Part 2 - panic / Debugger / halt all persist to the UFS log window:
 #   debug_log_init() takes over the 64 KiB kernel buffer when there is no DT pram
@@ -21,48 +45,14 @@
 #   console: writing it after the init hand-off hangs the bus); the three exits in
 #   debug.c (panic_trap_to_debugger, DebuggerWithContext, dagu_halt_flush from
 #   halt_all_cpus) hand the buffer to UFS with a rising phase 2/3/4.
-
-diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
---- a/pexpert/arm/pe_kprintf.c
-+++ b/pexpert/arm/pe_kprintf.c
-@@ -41,6 +41,13 @@
- 	if (debug_boot_arg & DB_KPRT) {
- 		disable_serial_output = false;
- 	}
- 
-+/*
-+ * dagu: no serial console here, and the RELEASE build would otherwise leave kprintf
-+ * and unbuffered panic output off. Route both to the framebuffer console.
-+ */
-+	disable_serial_output = false;
-+	disable_kprintf_output = false;
-+
- #if DEBUG
- 	disable_kprintf_output = false;
- #elif DEVELOPMENT
-diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
---- a/osfmk/console/video_console.c
-+++ b/osfmk/console/video_console.c
-@@ -2966,7 +2966,14 @@
- #if !defined(XNU_TARGET_OS_BRIDGE)
- 		vc_progress_set( graphics_now, delay );
- #endif /* !defined(XNU_TARGET_OS_BRIDGE) */
- 		gc_enable( !graphics_now );
-+/*
-+ * dagu: gc_enable(FALSE) also clears the character ring (gc_buffer_size = 0), and
-+ * gc_scroll_up returns immediately while that ring is empty. Setting gc_enabled by
-+ * hand therefore painted characters but never scrolled: every new line simply
-+ * overwrote the last one. Enable the text console properly so the ring exists.
-+ */
-+		gc_enable( TRUE );
- 		gc_acquired = TRUE;
- 		gc_desire_text = FALSE;
- 		break;
+#
+# series order matters: this patch must stay *after*
+# dagu-display-video-physical.patch, which defines the symbol it gates on.
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index f394e74..e87eb53 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -496,7 +496,7 @@
- #if (DEVELOPMENT || DEBUG)
+@@ -582,7 +582,7 @@ bsd_init(void)
  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_BSD_INIT);
  #endif
  
@@ -70,6 +60,7 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 +#define DEBUG_BSDINIT 1
  
  #if DEBUG_BSDINIT
+ #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
 diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
 index 0a0e04f..ba7e6ce 100644
 --- a/osfmk/arm/model_dep.c
@@ -133,8 +124,26 @@ index 2056712..4488f80 100644
  	while (1) {
  		;
  	}
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 1167cf3..e3bcea3 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2998,6 +2998,13 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 		vc_progress_set( graphics_now, delay );
+ #endif /* !defined(XNU_TARGET_OS_BRIDGE) */
+ 		gc_enable( !graphics_now );
++/*
++ * dagu: gc_enable(FALSE) also clears the character ring (gc_buffer_size = 0), and
++ * gc_scroll_up returns immediately while that ring is empty. Setting gc_enabled by
++ * hand therefore painted characters but never scrolled: every new line simply
++ * overwrote the last one. Enable the text console properly so the ring exists.
++ */
++		gc_enable( TRUE );
+ 		gc_acquired = TRUE;
+ 		gc_desire_text = FALSE;
+ 		break;
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index e9daeed..91585b5 100644
+index e9daeed..e53d365 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
 @@ -489,6 +489,17 @@ debug_log_init(void)
@@ -370,9 +379,11 @@ index e9daeed..91585b5 100644
  #pragma clang diagnostic ignored "-Wformat-nonliteral"
  			_doprnt(debugger_panic_str, debugger_panic_args, consdebug_putc, 0);
 diff --git a/osfmk/kern/ext_paniclog.c b/osfmk/kern/ext_paniclog.c
+index c27243a..6907e91 100644
 --- a/osfmk/kern/ext_paniclog.c
 +++ b/osfmk/kern/ext_paniclog.c
-@@ -317,5 +317,12 @@ bool
+@@ -316,6 +316,13 @@ ext_paniclog_get_size_required(void)
+ bool
  is_debug_ptr_in_ext_paniclog(void)
  {
 +	/* dagu: debug_log_init() populates debug_buf_base/size without DT pram,
@@ -385,3 +396,76 @@ diff --git a/osfmk/kern/ext_paniclog.c b/osfmk/kern/ext_paniclog.c
  	bool ext_paniclog_exceeds = ((panic_info->eph_ext_paniclog_offset != 0) ?
  	    ((uint32_t)(debug_buf_ptr - gPanicBase) >= panic_info->eph_ext_paniclog_offset) :
  	    false);
+diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
+index 3c440ec..77deb5c 100644
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -27,6 +27,13 @@ SECURITY_READ_ONLY_LATE(bool) disable_kprintf_output = true;
+ SECURITY_READ_ONLY_LATE(bool) disable_iolog_serial_output = false;
+ SECURITY_READ_ONLY_LATE(bool) enable_dklog_serial_output = false;
+ 
++/*
++ * dagu: exported by osfmk/console/video_console.c. 1 while the kernel console
++ * owns (part of) the frame buffer, 0 once the compositor takes the panel over
++ * and, with dagu-video-console=0, from the very first second of boot.
++ */
++extern int dagu_video_console_active;
++
+ static SIMPLE_LOCK_DECLARE(kprintf_lock, 0);
+ 
+ static void serial_putc_crlf(char c);
+@@ -43,6 +50,44 @@ PE_init_kprintf_config(void)
+ 		disable_serial_output = false;
+ 	}
+ 
++/*
++ * dagu: this board carries a hardware UART, but it is not broken out to an
++ * accessible connector, so the frame buffer console is the only kprintf sink a
++ * human can actually read. A RELEASE build would otherwise leave kprintf() and
++ * unbuffered panic output off entirely, so open both here.
++ *
++ * Two boot modes share this one switch:
++ *
++ *   dagu-video-console=1 (default)
++ *     Paint boot progress on the panel and keep painting until DaguDisplayGlue
++ *     hands the frame buffer over to the compositor, which clears
++ *     dagu_video_console_active (osfmk/console/video_console.c).
++ *
++ *   dagu-video-console=0
++ *     Pin dagu_video_console_active to 0 right here, so every kprintf() in the
++ *     kernel and in Apple kexts takes the native os_log_with_args() branch from
++ *     the first second of boot: no interrupt masking, no kprintf_lock spinning,
++ *     no formatting into a sink that is then thrown away. disable_kprintf_output
++ *     deliberately stays TRUE; the gate below is decided purely by
++ *     dagu_video_console_active.
++ *
++ * Parsing the argument here (STARTUP/TUNABLES, once) is also what lets
++ * vcputc_options() drop its per-character PE_parse_boot_argn() scan.
++ */
++	unsigned dagu_video_console = 1;
++
++	(void)PE_parse_boot_argn("dagu-video-console", &dagu_video_console,
++	    sizeof(dagu_video_console));
++
++	if (dagu_video_console == 0) {
++		dagu_video_console_active = 0;
++		disable_serial_output = false;
++	} else {
++		dagu_video_console_active = 1;
++		disable_serial_output = false;
++		disable_kprintf_output = false;
++	}
++
+ #if DEBUG
+ 	disable_kprintf_output = false;
+ #elif DEVELOPMENT
+@@ -104,7 +149,8 @@ kprintf(const char *fmt, ...)
+ 	boolean_t       state;
+ 	void           *caller = __builtin_return_address(0);
+ 
+-	if (!disable_serial_output && !disable_kprintf_output) {
++	if (!disable_serial_output && !disable_kprintf_output &&
++	    __atomic_load_n(&dagu_video_console_active, __ATOMIC_RELAXED) != 0) {
+ 		va_start(listp, fmt);
+ 		va_copy(listp2, listp);
+ 		/*

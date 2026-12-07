@@ -67,8 +67,8 @@ Result A650Cp::RingEnqueue(const UINT32 *pkt, UINT32 dwords, UINT32 *end_wptr)
         /* 包放不下：这不是我们该悄悄吞掉的情形（调用方永远会在 fence 之前等消费）。 */
         const UINT32 c = ++ring_full_logs_;
         if (c <= 3u || (c % 1024u) == 0u) {
-            LOG_S_ERROR(TAG_GPU, "cp", "ring full: wptr=%u rptr=%u need=%u (count=%u)\n",
-                        wptr_, rptr_now, dwords, c);
+            LOG_ERROR(TAG_GPU, GPU_CP, "ring full: wptr=%u rptr=%u need=%u (count=%u)\n",
+                      wptr_, rptr_now, dwords, c);
         }
         return Result::Busy;
     }
@@ -93,22 +93,22 @@ Result A650Cp::WriteWptrFenced(UINT32 value)
          * 语义，继续重写也修不好；退回“按参考实现的宽容路径”并记一次 -1。 */
         if (status == 0xffffffffu) {
             wptr_retries_ = -1;
-            LOG_S_WARN(TAG_GPU, "cp", "GMU AHB_FENCE_STATUS reads 0xffffffff; WPTR fenced-write unknown\n");
+            LOG_WARN(TAG_GPU, GPU_CP, "GMU AHB_FENCE_STATUS reads 0xffffffff; WPTR fenced-write unknown\n");
             io_.Barrier();
             return Result::Ok;
         }
         if (!(status & kAhbFenced)) {
             wptr_retries_ += (INT32)tries;
             if (tries) {
-                LOG_S_INFO(TAG_GPU, "cp", "wptr %u fenced-write took %u retries\n", value, tries);
+                LOG_DEBUG(TAG_GPU, GPU_CP, "wptr %u fenced-write took %u retries\n", value, tries);
             }
             io_.Barrier();
             return Result::Ok;
         }
         if (tries == kFenceRetryLimit) {
             wptr_retries_ += (INT32)tries;
-            LOG_S_WARN(TAG_GPU, "cp", "wptr %u still fenced after %u retries (status=0x%x)\n",
-                       value, kFenceRetryLimit, status);
+            LOG_WARN(TAG_GPU, GPU_CP, "wptr %u still fenced after %u retries (status=0x%x)\n",
+                     value, kFenceRetryLimit, status);
             io_.Barrier();
             return Result::Ok;
         }
@@ -139,14 +139,15 @@ Result A650Cp::RingKick(UINT32 want)
                 constexpr UINT32 kNormalCompletionBits =
                     (1u << 20) | (1u << 15) | (1u << 14) | (1u << 13);
                 if (rbbm_st & ~kNormalCompletionBits) {
-                    LOG_S_WARN(TAG_GPU, "cp",
-                               "ring submit: rbbm_int=0x%x (non-completion bits set)\n",
-                               rbbm_st);
+                    LOG_WARN(TAG_GPU, GPU_CP,
+                             "ring submit: rbbm_int=0x%x (non-completion bits set)\n",
+                             rbbm_st);
                 }
                 io_.Write(Window::Gpu, kRbbmIntClearCmd * 4, rbbm_st);
                 io_.Barrier();
             }
-            LOG_S_DEBUG(TAG_GPU, "cp", "ring submit: consumed (rptr=%u polls=%u wptr_retries=%d rbbm_int=0x%x)\n",
+            LOG_VERBOSE(TAG_GPU, GPU_CP,
+                        "ring submit: consumed (rptr=%u polls=%u wptr_retries=%d rbbm_int=0x%x)\n",
                         want, i + 1, wptr_retries_, rbbm_st);
             return Result::Ok;
         }
@@ -181,18 +182,18 @@ VOID A650Cp::RingTimeoutDiag(UINT32 want)
     /* CP_SCRATCH(2) 是 fence 包前面那条 TYPE4 写的 seq：它等于本次 seq 说明 CP
      * 已经走过 IB 段、停在 fence 上（多半是 CACHE_FLUSH_TS 等内存写没回来）；
      * 它是上一次的 seq 说明 CP 卡在更早的地方（IB 取指/解码）。 */
-    LOG_S_ERROR(TAG_GPU, "cp",
-                "ring timeout: want=%u mp0=%u wptr_reg=%u rptr_reg=%u scratch2=0x%x "
-                "cp_int=0x%x cp_fault=0x%x cp_protect=0x%x\n",
-                want, (UINT32)mp[0], wptr_reg, rptr_reg, cp_scratch,
-                cp_int, cp_fault, cp_protect);
-    LOG_S_ERROR(TAG_GPU, "cp",
-                "ring timeout: last_seq=%u ib_count=%u ib0=0x%llx bytes=%u\n",
-                last_seq_, last_ib_count_, (unsigned long long)last_ib0_iova_, last_ib0_bytes_);
-    LOG_S_ERROR(TAG_GPU, "cp",
-                "ring timeout: ib1=0x%llx rem=%u ib2=0x%x rem=%u rbbm_int=0x%x rbbm_status=0x%x\n",
-                (unsigned long long)(((UINT64)ib1_base_hi << 32) | ib1_base_lo),
-                ib1_rem, ib2_base, ib2_rem, rbbm_st, rbbm_status);
+    LOG_ERROR(TAG_GPU, GPU_CP,
+              "ring timeout: want=%u mp0=%u wptr_reg=%u rptr_reg=%u scratch2=0x%x "
+              "cp_int=0x%x cp_fault=0x%x cp_protect=0x%x\n",
+              want, (UINT32)mp[0], wptr_reg, rptr_reg, cp_scratch,
+              cp_int, cp_fault, cp_protect);
+    LOG_ERROR(TAG_GPU, GPU_CP,
+              "ring timeout: last_seq=%u ib_count=%u ib0=0x%llx bytes=%u\n",
+              last_seq_, last_ib_count_, (unsigned long long)last_ib0_iova_, last_ib0_bytes_);
+    LOG_ERROR(TAG_GPU, GPU_CP,
+              "ring timeout: ib1=0x%llx rem=%u ib2=0x%x rem=%u rbbm_int=0x%x rbbm_status=0x%x\n",
+              (unsigned long long)(((UINT64)ib1_base_hi << 32) | ib1_base_lo),
+              ib1_rem, ib2_base, ib2_rem, rbbm_st, rbbm_status);
 
     /* SMMU CB0 的故障状态：判断 CP 取 IB 时是否发生了翻译/权限故障。
      * CBn_FSR 是 W1C 粘滞位，读完要清掉，否则下次会误以为还有故障。 */
@@ -200,15 +201,15 @@ VOID A650Cp::RingTimeoutDiag(UINT32 want)
     const UINT32 cb_far_lo = io_.Read(Window::Smmu, 0x8060);
     const UINT32 cb_far_hi = io_.Read(Window::Smmu, 0x8064);
     const UINT32 cb_fsynr0 = io_.Read(Window::Smmu, 0x8068);
-    LOG_S_ERROR(TAG_GPU, "cp",
-                "ring timeout: cb0_fsr=0x%x(TF=%u AFF=%u PF=%u EF=%u) cb0_far=0x%llx "
-                "fsynr0=0x%x(IND=%u PNU=%u WNR=%u)\n",
-                cb_fsr,
-                (UINT32)((cb_fsr >> 1) & 1u), (UINT32)((cb_fsr >> 2) & 1u),
-                (UINT32)((cb_fsr >> 3) & 1u), (UINT32)((cb_fsr >> 4) & 1u),
-                (unsigned long long)(((UINT64)cb_far_hi << 32) | cb_far_lo), cb_fsynr0,
-                (UINT32)((cb_fsynr0 >> 6) & 1u), (UINT32)((cb_fsynr0 >> 5) & 1u),
-                (UINT32)((cb_fsynr0 >> 4) & 1u));
+    LOG_ERROR(TAG_GPU, GPU_CP,
+              "ring timeout: cb0_fsr=0x%x(TF=%u AFF=%u PF=%u EF=%u) cb0_far=0x%llx "
+              "fsynr0=0x%x(IND=%u PNU=%u WNR=%u)\n",
+              cb_fsr,
+              (UINT32)((cb_fsr >> 1) & 1u), (UINT32)((cb_fsr >> 2) & 1u),
+              (UINT32)((cb_fsr >> 3) & 1u), (UINT32)((cb_fsr >> 4) & 1u),
+              (unsigned long long)(((UINT64)cb_far_hi << 32) | cb_far_lo), cb_fsynr0,
+              (UINT32)((cb_fsynr0 >> 6) & 1u), (UINT32)((cb_fsynr0 >> 5) & 1u),
+              (UINT32)((cb_fsynr0 >> 4) & 1u));
     io_.Write(Window::Smmu, 0x8058, 0xffffffffu);   /* FSR 是 W1C */
     /* RBBM_INT_0_STATUS(0x201) 不能用写清，唯一清位口是 RBBM_INT_CLEAR_CMD(0x37)。
      * 不在这里清，每个 fence 包带的 IRQ 位（kEventIrq）会永久粘在状态寄存器里，
@@ -232,7 +233,7 @@ Result A650Cp::SubmitGate(const UINT32 *pkt, UINT32 dwords,
         const UINT32 rejects = ++poison_rejects_;
         RingUnlock();
         if (rejects <= 3u || (rejects % 1024u) == 0u) {
-            LOG_S_ERROR(TAG_GPU, "cp", "submit rejected: CP poisoned (rejects=%u)\n", rejects);
+            LOG_ERROR(TAG_GPU, GPU_CP, "submit rejected: CP poisoned (rejects=%u)\n", rejects);
         }
         return Result::Fault;
     }
@@ -275,8 +276,8 @@ Result A650Cp::RingStart()
     RingUnlock();
     io_.Barrier();
     const UINT32 rptr = io_.Read(Window::Gpu, kCpRbRptr * 4);
-    LOG_S_INFO(TAG_GPU, "cp", "ring start: wptr=%u rptr=%u wptr_retries=%d\n",
-               wptr_, rptr, wptr_retries_);
+    LOG_DEBUG(TAG_GPU, GPU_CP, "ring start: wptr=%u rptr=%u wptr_retries=%d\n",
+              wptr_, rptr, wptr_retries_);
     return rptr == wptr_ ? Result::Ok : Result::Timeout;
 }
 

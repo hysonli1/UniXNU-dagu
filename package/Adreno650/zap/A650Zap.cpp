@@ -126,17 +126,17 @@ bool ZapLoadPil(void **meta_desc_out)
 {
     /* The PIL region must not overlap XNU-managed RAM: TrustZone locks it after auth. */
     if (kZapPhys + kZapBytes > vm_first_phys && kZapPhys < vm_last_phys) {
-        LOG_S_ERROR(TAG_GPU, "zap",
-                    "pil region 0x%llx+0x%llx overlaps XNU RAM [0x%llx..0x%llx]\n",
-                    (unsigned long long)kZapPhys, (unsigned long long)kZapBytes,
-                    (unsigned long long)vm_first_phys, (unsigned long long)vm_last_phys);
+        LOG_ERROR(TAG_GPU, GPU_ZAP,
+                  "pil region 0x%llx+0x%llx overlaps XNU RAM [0x%llx..0x%llx]\n",
+                  (unsigned long long)kZapPhys, (unsigned long long)kZapBytes,
+                  (unsigned long long)vm_first_phys, (unsigned long long)vm_last_phys);
         return false;
     }
 
     const uint8_t *fw = dagu_a650_zap_firmware;
     const uint64_t size = static_cast<uint64_t>(dagu_a650_zap_firmware_bytes);
     if (!fw || size < 52 || fw[0] != 0x7f || fw[1] != 'E' || fw[2] != 'L' || fw[3] != 'F' || fw[4] != 1) {
-        LOG_S_ERROR(TAG_GPU, "zap", "invalid ELF header (size=%llu)\n", (unsigned long long)size);
+        LOG_ERROR(TAG_GPU, GPU_ZAP, "invalid ELF header (size=%llu)\n", (unsigned long long)size);
         return false;
     }
 
@@ -144,8 +144,8 @@ bool ZapLoadPil(void **meta_desc_out)
     const unsigned phent = Le16(fw + 42);
     const unsigned phnum = Le16(fw + 44);
     if (phent != 32 || phnum < 2 || phnum > 16 || phoff + uint64_t(phnum) * 32 > size) {
-        LOG_S_ERROR(TAG_GPU, "zap", "invalid ELF phdr table (phoff=%u phent=%u phnum=%u)\n",
-                    phoff, phent, phnum);
+        LOG_ERROR(TAG_GPU, GPU_ZAP, "invalid ELF phdr table (phoff=%u phent=%u phnum=%u)\n",
+                  phoff, phent, phnum);
         return false;
     }
 
@@ -153,7 +153,7 @@ bool ZapLoadPil(void **meta_desc_out)
         return Le32(fw + phoff + i * 32 + field * 4); /* type off va pa filesz memsz flags */
     };
     if (ph(0, 0) == 1) {
-        LOG_S_ERROR(TAG_GPU, "zap", "unexpected PT_LOAD at phdr[0]\n");
+        LOG_ERROR(TAG_GPU, GPU_ZAP, "unexpected PT_LOAD at phdr[0]\n");
         return false;
     }
 
@@ -162,7 +162,7 @@ bool ZapLoadPil(void **meta_desc_out)
         if (((ph(i, 6) >> 24) & 7u) == 2u) hash = i;
     }
     if (!hash) {
-        LOG_S_ERROR(TAG_GPU, "zap", "hash segment not found in ELF\n");
+        LOG_ERROR(TAG_GPU, GPU_ZAP, "hash segment not found in ELF\n");
         return false;
     }
 
@@ -178,8 +178,8 @@ bool ZapLoadPil(void **meta_desc_out)
         hi = hi > end ? hi : end;
     }
     if (lo >= hi || (hi - lo) > kZapBytes) {
-        LOG_S_ERROR(TAG_GPU, "zap", "loadable span invalid (lo=0x%llx hi=0x%llx max=0x%llx)\n",
-                    (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)kZapBytes);
+        LOG_ERROR(TAG_GPU, GPU_ZAP, "loadable span invalid (lo=0x%llx hi=0x%llx max=0x%llx)\n",
+                  (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)kZapBytes);
         return false;
     }
 
@@ -187,8 +187,8 @@ bool ZapLoadPil(void **meta_desc_out)
     const uint64_t hashBytes = ph(hash, 4);
     const uint64_t hashOff = ph(hash, 1);
     if (ehdr > size || hashOff + hashBytes > size || ehdr + hashBytes > 0x4000) {
-        LOG_S_ERROR(TAG_GPU, "zap", "metadata bounds invalid (ehdr=%llu hashOff=%llu hashBytes=%llu)\n",
-                    (unsigned long long)ehdr, (unsigned long long)hashOff, (unsigned long long)hashBytes);
+        LOG_ERROR(TAG_GPU, GPU_ZAP, "metadata bounds invalid (ehdr=%llu hashOff=%llu hashBytes=%llu)\n",
+                  (unsigned long long)ehdr, (unsigned long long)hashOff, (unsigned long long)hashBytes);
         return false;
     }
 
@@ -200,7 +200,7 @@ bool ZapLoadPil(void **meta_desc_out)
         metaBytes, 0xFFFFFFF000ULL);
     if (!metaDesc || metaDesc->prepare() != kIOReturnSuccess) {
         if (metaDesc) metaDesc->release();
-        LOG_S_ERROR(TAG_GPU, "zap", "metadata buffer alloc/prepare failed (bytes=%zu)\n", metaBytes);
+        LOG_ERROR(TAG_GPU, GPU_ZAP, "metadata buffer alloc/prepare failed (bytes=%zu)\n", metaBytes);
         return false;
     }
     if (*meta_desc_out) {
@@ -213,7 +213,7 @@ bool ZapLoadPil(void **meta_desc_out)
     auto *meta = static_cast<uint8_t *>(metaDesc->getBytesNoCopy());
     const uint64_t metaPhys = metaDesc->getPhysicalSegment(0, nullptr);
     if (!meta || !metaPhys) {
-        LOG_S_ERROR(TAG_GPU, "zap", "metadata VA/PA missing\n");
+        LOG_ERROR(TAG_GPU, GPU_ZAP, "metadata VA/PA missing\n");
         return false;
     }
 
@@ -222,17 +222,17 @@ bool ZapLoadPil(void **meta_desc_out)
     for (size_t i = static_cast<size_t>(ehdr + hashBytes); i < metaBytes; ++i) meta[i] = 0;
     CleanToPoc(meta, metaBytes);
 
-    LOG_S_INFO(TAG_GPU, "zap",
-               "parsed a650_zap.elf: size=%llu phdrs=%u reloc=%u span=0x%llx meta=0x%llx(%zuB)\n",
-               (unsigned long long)size, phnum, relocate ? 1u : 0u,
-               (unsigned long long)(hi - lo), (unsigned long long)metaPhys, metaBytes);
+    LOG_DEBUG(TAG_GPU, GPU_ZAP,
+              "parsed a650_zap.elf: size=%llu phdrs=%u reloc=%u span=0x%llx meta=0x%llx(%zuB)\n",
+              (unsigned long long)size, phnum, relocate ? 1u : 0u,
+              (unsigned long long)(hi - lo), (unsigned long long)metaPhys, metaBytes);
 
     /* 1. qcom_scm_pas_init_image: ARGS(2, VAL, RW). */
     uint64_t start = mach_absolute_time();
     ScmRes r = ScmCall(kScmPil(0x01u), 2u | (2u << 6), kGpuPasId, metaPhys, 0);
     const uint32_t initMs = MsSince(start);
-    LOG_S_INFO(TAG_GPU, "zap", "PAS_INIT_IMAGE(pas=%u): a0=%lld a1=0x%llx resumes=%u ms=%u\n",
-               kGpuPasId, (long long)r.a0, (unsigned long long)r.a1, r.resumes, initMs);
+    LOG_DEBUG(TAG_GPU, GPU_ZAP, "PAS_INIT_IMAGE(pas=%u): a0=%lld a1=0x%llx resumes=%u ms=%u\n",
+              kGpuPasId, (long long)r.a0, (unsigned long long)r.a1, r.resumes, initMs);
     if (r.a0 || r.a1) return false;
 
     /* 2. qcom_scm_pas_mem_setup: ARGS(3) (for relocatable image). */
@@ -240,9 +240,10 @@ bool ZapLoadPil(void **meta_desc_out)
         start = mach_absolute_time();
         r = ScmCall(kScmPil(0x02u), 3u, kGpuPasId, kZapPhys, hi - lo);
         const uint32_t memMs = MsSince(start);
-        LOG_S_INFO(TAG_GPU, "zap", "PAS_MEM_SETUP(pas=%u pa=0x%llx len=0x%llx): a0=%lld a1=0x%llx resumes=%u ms=%u\n",
-                   kGpuPasId, (unsigned long long)kZapPhys, (unsigned long long)(hi - lo),
-                   (long long)r.a0, (unsigned long long)r.a1, r.resumes, memMs);
+        LOG_DEBUG(TAG_GPU, GPU_ZAP,
+                  "PAS_MEM_SETUP(pas=%u pa=0x%llx len=0x%llx): a0=%lld a1=0x%llx resumes=%u ms=%u\n",
+                  kGpuPasId, (unsigned long long)kZapPhys, (unsigned long long)(hi - lo),
+                  (long long)r.a0, (unsigned long long)r.a1, r.resumes, memMs);
         if (r.a0 || r.a1) return false;
     }
 
@@ -256,8 +257,8 @@ bool ZapLoadPil(void **meta_desc_out)
             m->release();
         }
         if (!map) {
-            LOG_S_ERROR(TAG_GPU, "zap", "failed to map pil_gpu_region 0x%llx+0x%llx\n",
-                        (unsigned long long)kZapPhys, (unsigned long long)kZapBytes);
+            LOG_ERROR(TAG_GPU, GPU_ZAP, "failed to map pil_gpu_region 0x%llx+0x%llx\n",
+                      (unsigned long long)kZapPhys, (unsigned long long)kZapBytes);
             return false;
         }
         auto *region = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
@@ -270,8 +271,8 @@ bool ZapLoadPil(void **meta_desc_out)
             const uint64_t mem = ph(i, 5);
             const uint64_t off = ph(i, 1);
             if (pa < base || at + mem > kZapBytes || file > mem || off + file > size) {
-                LOG_S_ERROR(TAG_GPU, "zap", "segment[%u] out of range (pa=0x%llx mem=0x%llx)\n",
-                            i, (unsigned long long)pa, (unsigned long long)mem);
+                LOG_ERROR(TAG_GPU, GPU_ZAP, "segment[%u] out of range (pa=0x%llx mem=0x%llx)\n",
+                          i, (unsigned long long)pa, (unsigned long long)mem);
                 return false;
             }
             for (uint64_t b = 0; b < file; ++b) region[at + b] = fw[off + b];
@@ -284,8 +285,8 @@ bool ZapLoadPil(void **meta_desc_out)
     start = mach_absolute_time();
     r = ScmCall(kScmPil(0x05u), 1u, kGpuPasId, 0, 0);
     const uint32_t authMs = MsSince(start);
-    LOG_S_INFO(TAG_GPU, "zap", "PAS_AUTH_AND_RESET(pas=%u): a0=%lld a1=0x%llx resumes=%u ms=%u\n",
-               kGpuPasId, (long long)r.a0, (unsigned long long)r.a1, r.resumes, authMs);
+    LOG_DEBUG(TAG_GPU, GPU_ZAP, "PAS_AUTH_AND_RESET(pas=%u): a0=%lld a1=0x%llx resumes=%u ms=%u\n",
+              kGpuPasId, (long long)r.a0, (unsigned long long)r.a1, r.resumes, authMs);
     if (r.a0 || r.a1) return false;
 
     return true;
@@ -314,12 +315,12 @@ Result A650Zap::Load()
     (void)io_;
     (void)cp_;
     (void)meta_desc_;
-    LOG_S_INFO(TAG_GPU, "zap", "host build: zap unsupported\n");
+    LOG_DEBUG(TAG_GPU, GPU_ZAP, "host build: zap unsupported\n");
     return Result::Unsupported;
 #else
     const UINT32 trust_before = io_.Read(Window::Gpu, regs::kRbbmSecvidTrustCntl * 4);
-    LOG_S_INFO(TAG_GPU, "zap", "before leaveSecure: RBBM_SECVID_TRUST_CNTL(0x%x)=0x%x\n",
-               regs::kRbbmSecvidTrustCntl, trust_before);
+    LOG_DEBUG(TAG_GPU, GPU_ZAP, "before leaveSecure: RBBM_SECVID_TRUST_CNTL(0x%x)=0x%x\n",
+              regs::kRbbmSecvidTrustCntl, trust_before);
 
     if (ZapLoadPil(&meta_desc_)) {
         /* CP_SET_SECURE_MODE(0): PM4 TYPE7 opcode 0x66, payload 1 dword = 0 (GpuProbe.cpp:999-1003). */
@@ -327,22 +328,22 @@ Result A650Zap::Load()
         const Result sr = cp_.SubmitDirect(words, 2u);
         io_.Barrier();
         const UINT32 trust_after = io_.Read(Window::Gpu, regs::kRbbmSecvidTrustCntl * 4);
-        LOG_S_INFO(TAG_GPU, "zap",
-                   "after leaveSecure: CP_SET_SECURE_MODE(0)=%s RBBM_SECVID_TRUST_CNTL=0x%x (was 0x%x)\n",
-                   ResultName(sr), trust_after, trust_before);
+        LOG_INFO(TAG_GPU, GPU_ZAP,
+                 "ZAP exit secure mode Ok: CP_SET_SECURE_MODE(0)=%s RBBM_SECVID_TRUST_CNTL=0x%x (was 0x%x)\n",
+                 ResultName(sr), trust_after, trust_before);
         return sr;
     }
 
     /* Fallback if SCM PAS 13 fails: try direct write RBBM_SECVID_TRUST_CNTL(0xF400)=0. */
-    LOG_S_WARN(TAG_GPU, "zap",
-               "SCM PAS 13 failed; attempting direct fallback write RBBM_SECVID_TRUST_CNTL(0x%x)=0\n",
-               regs::kRbbmSecvidTrustCntl);
+    LOG_WARN(TAG_GPU, GPU_ZAP,
+             "SCM PAS 13 failed; attempting direct fallback write RBBM_SECVID_TRUST_CNTL(0x%x)=0\n",
+             regs::kRbbmSecvidTrustCntl);
     io_.Write(Window::Gpu, regs::kRbbmSecvidTrustCntl * 4, 0u);
     io_.Barrier();
     const UINT32 trust_after = io_.Read(Window::Gpu, regs::kRbbmSecvidTrustCntl * 4);
-    LOG_S_INFO(TAG_GPU, "zap",
-               "after direct fallback: RBBM_SECVID_TRUST_CNTL=0x%x (was 0x%x)\n",
-               trust_after, trust_before);
+    LOG_WARN(TAG_GPU, GPU_ZAP,
+             "after direct fallback: RBBM_SECVID_TRUST_CNTL=0x%x (was 0x%x)\n",
+             trust_after, trust_before);
     return trust_after == 0 ? Result::Ok : Result::Unsupported;
 #endif
 }

@@ -147,8 +147,8 @@ Result A650GmuAdapter::BuildFilteredFirmware()
         off += 16 + len;
     }
     filtered_bytes_ = out;
-    LOG_S_INFO(TAG_GPU, "gmu", "filtered firmware: %u bytes (raw %llu)\n",
-               filtered_bytes_, (unsigned long long)bytes);
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "filtered firmware: %u bytes (raw %llu)\n",
+              filtered_bytes_, (unsigned long long)bytes);
     return out ? Result::Ok : Result::FirmwareFailed;
 }
 
@@ -215,37 +215,38 @@ Result A650GmuAdapter::StartColdBoot()
     if (r != Result::Ok) return r;
 
     r = RscPdcInit();
-    LOG_S_INFO(TAG_GPU, "gmu", "cold p1-p3 (rsc/pdc/wake): %s\n", ResultName(r));
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "cold p1-p3 (rsc/pdc/wake): %s\n", ResultName(r));
     if (r != Result::Ok) { ResetAfterFailure(); return r; }
 
     r = DownloadTcm();
-    LOG_S_INFO(TAG_GPU, "gmu", "cold p4 (download+verify): %s\n", ResultName(r));
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "cold p4 (download+verify): %s\n", ResultName(r));
     if (r != Result::Ok) { ResetAfterFailure(); return r; }
 
     r = BootCm3();
-    LOG_S_INFO(TAG_GPU, "gmu", "cold p5 (boot regs): %s\n", ResultName(r));
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "cold p5 (boot regs): %s\n", ResultName(r));
     if (r != Result::Ok) { ResetAfterFailure(); return r; }
 
     r = WaitFwInit(100000);
-    LOG_S_INFO(TAG_GPU, "gmu", "cold p6 (release, fw_init=0x%x): %s\n",
-               fw_init_result_, ResultName(r));
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "cold p6 (release, fw_init=0x%x): %s\n",
+              fw_init_result_, ResultName(r));
     if (r != Result::Ok) { ResetAfterFailure(); return r; }
 
     r = SptpracEnable();
-    LOG_S_INFO(TAG_GPU, "gmu", "cold sptprac: %s\n", ResultName(r));
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "cold sptprac: %s\n", ResultName(r));
     if (r != Result::Ok) { ResetAfterFailure(); return r; }
 
     r = HfiCtrlInit();
-    LOG_S_INFO(TAG_GPU, "gmu", "cold p7 (hfi ctrl): %s\n", ResultName(r));
+    LOG_DEBUG(TAG_GPU, GPU_GMU, "cold p7 (hfi ctrl): %s\n", ResultName(r));
     if (r != Result::Ok) { ResetAfterFailure(); return r; }
 
     r = HfiProtocolStart();
-    LOG_S_INFO(TAG_GPU, "gmu", "cold p8 (hfi protocol): %s\n", ResultName(r));
-    LOG_S_INFO(TAG_GPU, "gmu",
-               "=== cold boot done: fw=%s init=0x%x hfi=%s (phase=%u) ===\n",
-               ResultName(r), fw_init_result_, hfi_ready_ ? "ready" : "not-ready",
-               (UINT32)cold_phase_);
-    if (r != Result::Ok) { ResetAfterFailure(); return r; }
+    if (r != Result::Ok) {
+        LOG_ERROR(TAG_GPU, GPU_GMU, "cold p8 (hfi protocol) failed: %s\n", ResultName(r));
+        ResetAfterFailure();
+        return r;
+    }
+    LOG_INFO(TAG_GPU, GPU_GMU, "GMU cold boot done: fw init=0x%x hfi ready (phase=%u)\n",
+             fw_init_result_, (UINT32)cold_phase_);
 
     return Result::Ok;
 }

@@ -30,8 +30,14 @@
 
 #include "DaguUsbCdc.h"
 
+#include "DaguMonitor.h"
 #include "DaguUsbHw.h"
 #include "DaguUsbWire.h"
+
+// DebugUtil v2: the module's log masks default to all-zero, so this driver opens its own
+// I/W/E bits for every USB sub-module at the probe entry (dagu_usb_debug_probe) and then
+// lets dagu-log-usb-{v,d,i,w,e} override them.
+#include "DebugUtil/DebugUtil.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -47,14 +53,13 @@
 // BootLog.cpp:34-46 takes exactly this route on this same board, and its list is reused here
 // with the three additions this file needs (IODelay, and the two device-memory allocators).
 extern "C" {
-int snprintf(char *, unsigned long, const char *, ...) __printflike(3, 4);
-typedef int kern_return_t;
+INT32 snprintf(CHAR8 *, UINTN, const CHAR8 *, ...) __printflike(3, 4);
+typedef INT32 kern_return_t;
 typedef struct thread *thread_t;
-kern_return_t kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *);
-void thread_deallocate(thread_t);
-void IOSleep(unsigned milliseconds);
-void IODelay(unsigned microseconds);
-void IOLog(const char *format, ...) __printflike(1, 2);
+kern_return_t kernel_thread_start(VOID (*)(VOID *, wait_result_t), VOID *, thread_t *);
+VOID thread_deallocate(thread_t);
+VOID IOSleep(UINT32 milliseconds);
+VOID IODelay(UINT32 microseconds);
 }
 
 // XNU's kernel message ring (bsd/sys/msgbuf.h). Only these five leading fields are read, and
@@ -66,11 +71,11 @@ void IOLog(const char *format, ...) __printflike(1, 2);
 // msg_bufr belongs to the kernel's own dmesg reader and is declared only to keep the offsets.
 #define DAGU_KLOG_MSG_MAGIC 0x063061
 struct daguKlogMsgbuf {
-    int msg_magic;
-    int msg_size;
-    int msg_bufx;
-    int msg_bufr;
-    char *msg_bufc;
+    INT32 msg_magic;
+    INT32 msg_size;
+    INT32 msg_bufx;
+    INT32 msg_bufr;
+    CHAR8 *msg_bufc;
 };
 extern "C" struct daguKlogMsgbuf *msgbufp;
 
@@ -79,16 +84,16 @@ namespace {
 // ---------------------------------------------------------------------------------------------
 // Small utilities.
 
-static const char *const kUsbStrings[4] = {
+static const CHAR8 *const kUsbStrings[4] = {
     nullptr,
     "Xiaomi",
     "dagu Debug CDC",
     "DAGUDBG01",
 };
 
-static uint64_t nowMs()
+static UINT64 nowMs()
 {
-    uint64_t ns = 0;
+    UINT64 ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000000ULL;
 }
@@ -97,14 +102,14 @@ static uint64_t nowMs()
 // bringUpController), so every buffer the controller reads must be cleaned to the point of
 // coherency first, and every buffer it writes must be invalidated before the CPU reads it.
 //   op 0 = clean (dc cvac), 1 = clean+invalidate (dc civac), 2 = invalidate (dc ivac)
-static inline void daguUsbCacheRange(const void *p, size_t len, int op)
+static inline VOID daguUsbCacheRange(const VOID *p, UINTN len, INT32 op)
 {
     if (!len) return;
-    uint64_t ctr = 0;
+    UINT64 ctr = 0;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    const size_t line = 4u << ((ctr >> 16) & 15u);
-    uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~(line - 1u);
-    const uintptr_t end = reinterpret_cast<uintptr_t>(p) + len;
+    const UINTN line = 4u << ((ctr >> 16) & 15u);
+    UINTPTR a = reinterpret_cast<UINTPTR>(p) & ~(line - 1u);
+    const UINTPTR end = reinterpret_cast<UINTPTR>(p) + len;
     __asm__ volatile("dsb sy" ::: "memory");
     for (; a < end; a += line) {
         if (op == 0) __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
@@ -114,13 +119,13 @@ static inline void daguUsbCacheRange(const void *p, size_t len, int op)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-static uintptr_t mapRangeUncached(uint64_t phys, uint64_t len, IOMemoryMap *&keep)
+static UINTPTR mapRangeUncached(UINT64 phys, UINT64 len, IOMemoryMap *&keep)
 {
     IODeviceMemory *mem = IODeviceMemory::withRange(phys, len);
     if (!mem) return 0;
     keep = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
     mem->release();
-    return keep ? static_cast<uintptr_t>(keep->getVirtualAddress()) : 0;
+    return keep ? static_cast<UINTPTR>(keep->getVirtualAddress()) : 0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -133,52 +138,52 @@ struct DaguUsbHw {
     IOMemoryMap *smmuMap = nullptr;
     IOBufferMemoryDescriptor *dmaDesc = nullptr;
 
-    volatile uint32_t *core = nullptr;
-    volatile uint32_t *gcc = nullptr;
-    volatile uint32_t *phy = nullptr;
-    volatile uint32_t *smmu = nullptr;
+    volatile UINT32 *core = nullptr;
+    volatile UINT32 *gcc = nullptr;
+    volatile UINT32 *phy = nullptr;
+    volatile UINT32 *smmu = nullptr;
 
-    uint8_t *dmaVirt = nullptr;
-    uint64_t dmaPhys = 0;
+    UINT8 *dmaVirt = nullptr;
+    UINT64 dmaPhys = 0;
 
-    uint32_t evtOff = 0;
-    uint16_t bulkMps = 512;
+    UINT32 evtOff = 0;
+    UINT16 bulkMps = 512;
 
     // EP0 control-transfer staging. Stage 0 decodes the SETUP packet, 1 is the data stage,
     // 2 the "no data" hand-off, 3 the status stage. `ep0Three` records that the request asked
     // for a data stage at all, which decides whether a status stage is needed.
-    int ep0Stage = 0;
+    INT32 ep0Stage = 0;
     bool ep0Three = false;
     bool ep0In = false;
     bool ep0Zlp = false;
-    unsigned ep0Armed = 0;
-    unsigned ep0Trbs = 0;
+    UINT32 ep0Armed = 0;
+    UINT32 ep0Trbs = 0;
 
-    uint8_t configured = 0;
-    uint16_t lineState = 0;
+    UINT8 configured = 0;
+    UINT16 lineState = 0;
     bool hostReady = false;
     bool needReplay = true;
 
     bool ep2Armed = false;
     bool ep3Busy = false;
-    uint32_t ep2RscIdx = 0;
-    uint32_t ep3RscIdx = 0;
-    uint64_t ep3ArmTick = 0;
+    UINT32 ep2RscIdx = 0;
+    UINT32 ep3RscIdx = 0;
+    UINT64 ep3ArmTick = 0;
 
-    uint32_t usbEvents = 0;
-    uint32_t usbResets = 0;
-    uint32_t usbCfgCount = 0;
-    int lastCmdSt = 0;
+    UINT32 usbEvents = 0;
+    UINT32 usbResets = 0;
+    UINT32 usbCfgCount = 0;
+    INT32 lastCmdSt = 0;
 
-    uint32_t smmuBank = 0;
-    uint32_t smmuOrigSmr = 0;
-    uint32_t smmuOrigS2cr = 0;
-    uint32_t phyInitMode = 0;
+    UINT32 smmuBank = 0;
+    UINT32 smmuOrigSmr = 0;
+    UINT32 smmuOrigS2cr = 0;
+    UINT32 phyInitMode = 0;
 
     // CDC ACM line coding, default 115200 8N1 — what a terminal opens with.
-    uint8_t lineCoding[7] = {0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08};
+    UINT8 lineCoding[7] = {0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08};
 
-    void initDefaults()
+    VOID initDefaults()
     {
         bulkMps = 512u;
         needReplay = true;
@@ -191,34 +196,34 @@ struct DaguUsbHw {
         lineCoding[6] = 0x08;
     }
 
-    uint32_t rd(uint32_t off) const
+    UINT32 rd(UINT32 off) const
     {
         return core[off / 4u];
     }
-    void wr(uint32_t off, uint32_t v) const
+    VOID wr(UINT32 off, UINT32 v) const
     {
         core[off / 4u] = v;
         __asm__ volatile("dsb sy" ::: "memory");
     }
-    uint32_t grd(uint32_t off) const
+    UINT32 grd(UINT32 off) const
     {
         return gcc[off / 4u];
     }
-    void gwr(uint32_t off, uint32_t v) const
+    VOID gwr(UINT32 off, UINT32 v) const
     {
         gcc[off / 4u] = v;
         __asm__ volatile("dsb sy" ::: "memory");
     }
-    uint32_t prd(uint32_t off) const
+    UINT32 prd(UINT32 off) const
     {
         return phy[off / 4u];
     }
-    void pwr(uint32_t off, uint32_t v) const
+    VOID pwr(UINT32 off, UINT32 v) const
     {
         phy[off / 4u] = v;
         __asm__ volatile("dsb sy" ::: "memory");
     }
-    void pmask(uint32_t off, uint32_t mask, uint32_t val) const
+    VOID pmask(UINT32 off, UINT32 mask, UINT32 val) const
     {
         pwr(off, (prd(off) & ~mask) | (val & mask));
     }
@@ -249,10 +254,10 @@ struct DaguUsbHw {
 //   * Reading is lock-free and read-only. A racing kprintf can only make one line's tail show
 //     up in the next read; it can never corrupt either party, because nothing here writes.
 struct DaguKlogState {
-    int lastBufx;        // msg_bufx at the previous read, -1 before the first
-    int lastSize;        // msg_size at the previous read, so a resize resynchronizes
-    uint64_t lastHead;   // ring write total at the previous read
-    uint64_t lostBytes;  // bytes this reader had to skip because it fell behind
+    INT32 lastBufx;        // msg_bufx at the previous read, -1 before the first
+    INT32 lastSize;        // msg_size at the previous read, so a resize resynchronizes
+    UINT64 lastHead;   // ring write total at the previous read
+    UINT64 lostBytes;  // bytes this reader had to skip because it fell behind
     bool firstReadDone;  // the zero-hole skip below only ever applies to the very first read
 };
 
@@ -263,7 +268,7 @@ static DaguKlogState gKlog = {-1, 0, 0, 0, false};
 //
 // The first call (cursor 0) hands back the whole resident transcript, which is what a `replay`
 // wants. A short destination does not lose the remainder: only the copied bytes are consumed.
-static uint32_t daguKlogRead(uint64_t *cursor, char *dst, uint32_t maxLen, uint64_t *outNext)
+static UINT32 daguKlogRead(UINT64 *cursor, CHAR8 *dst, UINT32 maxLen, UINT64 *outNext)
 {
     if (!cursor || !dst || !maxLen || !outNext) return 0;
     *outNext = *cursor;
@@ -272,33 +277,33 @@ static uint32_t daguKlogRead(uint64_t *cursor, char *dst, uint32_t maxLen, uint6
     // is XNU's msgbuf and not whatever a stale or hostile pointer happens to address.
     if (!m || m->msg_magic != DAGU_KLOG_MSG_MAGIC || !m->msg_bufc || m->msg_size <= 0) return 0;
 
-    const uint32_t size = static_cast<uint32_t>(m->msg_size);
-    const int bufx = m->msg_bufx;
+    const UINT32 size = static_cast<UINT32>(m->msg_size);
+    const INT32 bufx = m->msg_bufx;
     // A ring that has never been written, or one whose pointer is out of range (a resize in
     // flight), has nothing trustworthy to hand out.
-    if (bufx < 0 || static_cast<uint32_t>(bufx) > size) return 0;
+    if (bufx < 0 || static_cast<UINT32>(bufx) > size) return 0;
 
     // Total bytes ever written, reconstructed from the write pointer: the ring only knows
     // bufx, and a reader that remembers (bufx, size, head) can count forward across wraps. On
     // the first call, or after a resize, what is currently in the ring is all there is, so
     // bufx is the total for the resident part.
-    uint64_t head;
-    if (gKlog.lastBufx < 0 || gKlog.lastSize != static_cast<int>(size)) {
-        head = static_cast<uint64_t>(bufx);
+    UINT64 head;
+    if (gKlog.lastBufx < 0 || gKlog.lastSize != static_cast<INT32>(size)) {
+        head = static_cast<UINT64>(bufx);
     } else {
-        const int delta = bufx - gKlog.lastBufx;
+        const INT32 delta = bufx - gKlog.lastBufx;
         head = gKlog.lastHead +
-               static_cast<uint64_t>(delta >= 0 ? delta : delta + static_cast<int>(size));
+               static_cast<UINT64>(delta >= 0 ? delta : delta + static_cast<INT32>(size));
     }
     gKlog.lastBufx = bufx;
-    gKlog.lastSize = static_cast<int>(size);
+    gKlog.lastSize = static_cast<INT32>(size);
     gKlog.lastHead = head;
 
     // `want` is what the caller has not seen. It cannot exceed the ring: everything older than
     // `size` bytes has been overwritten, and that excess is this reader's loss.
-    uint64_t from = *cursor;
+    UINT64 from = *cursor;
     if (from > head) from = head;   // caller reset its cursor
-    uint64_t want = head - from;
+    UINT64 want = head - from;
     if (want > size) {
         gKlog.lostBytes += want - size;
         from = head - size;
@@ -309,9 +314,9 @@ static uint32_t daguKlogRead(uint64_t *cursor, char *dst, uint32_t maxLen, uint6
         return 0;
     }
 
-    uint32_t n = want > maxLen ? maxLen : static_cast<uint32_t>(want);
+    UINT32 n = want > maxLen ? maxLen : static_cast<UINT32>(want);
     // The newest `want` bytes end at bufx, so they begin here.
-    uint32_t pos = static_cast<uint32_t>((static_cast<uint64_t>(bufx) + size - want) % size);
+    UINT32 pos = static_cast<UINT32>((static_cast<UINT64>(bufx) + size - want) % size);
     // The first read of a boot can start inside the zero hole log_setsize() creates when it
     // grows the ring: it rotates the old empty tail to the front, leaving a run of NUL bytes
     // that is not log text (BootLog.cpp:363-380 measured 126,861 of them on this board).
@@ -320,14 +325,14 @@ static uint32_t daguKlogRead(uint64_t *cursor, char *dst, uint32_t maxLen, uint6
     // it would silently drop bytes.
     if (!gKlog.firstReadDone) {
         gKlog.firstReadDone = true;
-        uint32_t skip = 0;
+        UINT32 skip = 0;
         while (skip < n && m->msg_bufc[(pos + skip) % size] == 0) ++skip;
         if (skip && skip < n) {
-            pos = static_cast<uint32_t>((pos + skip) % size);
+            pos = static_cast<UINT32>((pos + skip) % size);
             n -= skip;
         }
     }
-    for (uint32_t i = 0; i < n; ++i) {
+    for (UINT32 i = 0; i < n; ++i) {
         dst[i] = m->msg_bufc[pos];
         pos = (pos + 1u == size) ? 0u : (pos + 1u);
     }
@@ -383,55 +388,55 @@ namespace {
 #define DAGU_RPMH_MAX_LEVELS 16u
 
 struct DaguRpmhResource {
-    uint32_t address;
-    uint16_t levels[DAGU_RPMH_MAX_LEVELS];
-    unsigned levelCount;
+    UINT32 address;
+    UINT16 levels[DAGU_RPMH_MAX_LEVELS];
+    UINT32 levelCount;
 };
 
-static uint16_t daguLe16(const uint8_t *p)
+static UINT16 daguLe16(const UINT8 *p)
 {
-    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+    return static_cast<UINT16>(p[0] | (static_cast<UINT16>(p[1]) << 8));
 }
 
-static uint32_t daguLe32(const uint8_t *p)
+static UINT32 daguLe32(const UINT8 *p)
 {
-    return static_cast<uint32_t>(daguLe16(p)) | (static_cast<uint32_t>(daguLe16(p + 2)) << 16);
+    return static_cast<UINT32>(daguLe16(p)) | (static_cast<UINT32>(daguLe16(p + 2)) << 16);
 }
 
-static bool daguFits(size_t at, size_t length, size_t size)
+static bool daguFits(UINTN at, UINTN length, UINTN size)
 {
     return at <= size && length <= size - at;
 }
 
 // Look up an 8-character resource name. Returns 0 on success and writes the RPMh register
 // address plus the ARC level table when the resource has one.
-static int daguCmdDbFind(const uint8_t *db, size_t bytes, const char *name, DaguRpmhResource *out)
+static INT32 daguCmdDbFind(const UINT8 *db, UINTN bytes, const CHAR8 *name, DaguRpmhResource *out)
 {
     if (!db || !name || !out) return -5;
     if (bytes < DAGU_CMD_DB_HEADER || daguLe32(db + 4) != DAGU_CMD_DB_MAGIC) return -1;
 
-    char id[8] = {0};
-    for (unsigned i = 0; i < 8 && name[i]; ++i) id[i] = name[i];
+    CHAR8 id[8] = {0};
+    for (UINT32 i = 0; i < 8 && name[i]; ++i) id[i] = name[i];
 
-    for (unsigned s = 0; s < DAGU_CMD_DB_SLAVES; ++s) {
-        const uint8_t *slave = db + 8 + 16 * s;
+    for (UINT32 s = 0; s < DAGU_CMD_DB_SLAVES; ++s) {
+        const UINT8 *slave = db + 8 + 16 * s;
         if (!daguLe16(slave)) break;
-        const size_t heads = DAGU_CMD_DB_HEADER + daguLe16(slave + 2);
-        const size_t data = DAGU_CMD_DB_HEADER + daguLe16(slave + 4);
-        const size_t count = daguLe16(slave + 6);
+        const UINTN heads = DAGU_CMD_DB_HEADER + daguLe16(slave + 2);
+        const UINTN data = DAGU_CMD_DB_HEADER + daguLe16(slave + 4);
+        const UINTN count = daguLe16(slave + 6);
         if (!daguFits(heads, count * DAGU_CMD_DB_ENTRY_BYTES, bytes)) return -3;
-        for (size_t e = 0; e < count; ++e) {
-            const uint8_t *entry = db + heads + DAGU_CMD_DB_ENTRY_BYTES * e;
-            unsigned same = 1;
-            for (unsigned i = 0; i < 8 && same; ++i) same = entry[i] == static_cast<uint8_t>(id[i]);
+        for (UINTN e = 0; e < count; ++e) {
+            const UINT8 *entry = db + heads + DAGU_CMD_DB_ENTRY_BYTES * e;
+            UINT32 same = 1;
+            for (UINT32 i = 0; i < 8 && same; ++i) same = entry[i] == static_cast<UINT8>(id[i]);
             if (!same) continue;
             DaguRpmhResource r = {};
             r.address = daguLe32(entry + 16);
-            const size_t length = daguLe16(entry + 20);
-            const size_t at = data + daguLe16(entry + 22);
+            const UINTN length = daguLe16(entry + 20);
+            const UINTN at = data + daguLe16(entry + 22);
             if (!r.address || !daguFits(at, length, bytes)) return -3;
-            for (size_t l = 0; l + 1 < length && r.levelCount < DAGU_RPMH_MAX_LEVELS; l += 2) {
-                const uint16_t level = daguLe16(db + at + l);
+            for (UINTN l = 0; l + 1 < length && r.levelCount < DAGU_RPMH_MAX_LEVELS; l += 2) {
+                const UINT16 level = daguLe16(db + at + l);
                 if (r.levelCount && !level) break;   // the list is zero padded
                 r.levels[r.levelCount++] = level;
             }
@@ -444,14 +449,14 @@ static int daguCmdDbFind(const uint8_t *db, size_t bytes, const char *name, Dagu
 
 // The ARC level index for a request of at least `level` (highest index when above all of
 // them; index 0 turns the vote off). Mirrors rpmh_regulator_level_index.
-static int daguRpmhLevelIndex(const DaguRpmhResource *r, uint32_t level, uint32_t *index)
+static INT32 daguRpmhLevelIndex(const DaguRpmhResource *r, UINT32 level, UINT32 *index)
 {
     if (!r->levelCount) return -4;
     if (!level) {
         *index = 0;
         return 0;
     }
-    for (unsigned i = 0; i < r->levelCount; ++i) {
+    for (UINT32 i = 0; i < r->levelCount; ++i) {
         if (r->levels[i] >= level) {
             *index = i;
             return 0;
@@ -472,47 +477,47 @@ static int daguRpmhLevelIndex(const DaguRpmhResource *r, uint32_t level, uint32_
 // Neither is needed or wanted here: this console is polled, so it never arms the DRV's
 // interrupt, and touching IRQ_ENABLE risks disarming the kernel's own completion interrupt for
 // a TCS it legitimately owns.
-static int daguRpmhSendActive(volatile uint32_t *rsc, unsigned tcs, const uint32_t *addrs,
-                              const uint32_t *vals, unsigned count)
+static INT32 daguRpmhSendActive(volatile UINT32 *rsc, UINT32 tcs, const UINT32 *addrs,
+                                const UINT32 *vals, UINT32 count)
 {
     if (!rsc || !addrs || !vals || !count || count > 4) return -22;
-    volatile uint8_t *tcsVa =
-        reinterpret_cast<volatile uint8_t *>(rsc) + DAGU_RSC_TCS_OFFSET + DAGU_RSC_TCS_STRIDE * tcs;
+    volatile UINT8 *tcsVa =
+        reinterpret_cast<volatile UINT8 *>(rsc) + DAGU_RSC_TCS_OFFSET + DAGU_RSC_TCS_STRIDE * tcs;
 
-    uint32_t cmdEnable = 0;
-    uint32_t cmdComplete = 0;
-    const uint32_t cmdMsgId = DAGU_CMD_MSGID_LEN | DAGU_CMD_MSGID_RESP_REQ | DAGU_CMD_MSGID_WRITE;
-    for (unsigned c = 0; c < count; ++c) {
-        volatile uint8_t *cmd = tcsVa + DAGU_RSC_CMD_STRIDE * c;
-        *reinterpret_cast<volatile uint32_t *>(cmd + DAGU_RSC_CMD_MSGID) = cmdMsgId;
-        *reinterpret_cast<volatile uint32_t *>(cmd + DAGU_RSC_CMD_ADDR) = addrs[c];
-        *reinterpret_cast<volatile uint32_t *>(cmd + DAGU_RSC_CMD_DATA) = vals[c];
+    UINT32 cmdEnable = 0;
+    UINT32 cmdComplete = 0;
+    const UINT32 cmdMsgId = DAGU_CMD_MSGID_LEN | DAGU_CMD_MSGID_RESP_REQ | DAGU_CMD_MSGID_WRITE;
+    for (UINT32 c = 0; c < count; ++c) {
+        volatile UINT8 *cmd = tcsVa + DAGU_RSC_CMD_STRIDE * c;
+        *reinterpret_cast<volatile UINT32 *>(cmd + DAGU_RSC_CMD_MSGID) = cmdMsgId;
+        *reinterpret_cast<volatile UINT32 *>(cmd + DAGU_RSC_CMD_ADDR) = addrs[c];
+        *reinterpret_cast<volatile UINT32 *>(cmd + DAGU_RSC_CMD_DATA) = vals[c];
         cmdEnable |= 1u << c;
         cmdComplete |= 1u << c;
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    *reinterpret_cast<volatile uint32_t *>(tcsVa + DAGU_RSC_CMD_WAIT_FOR_CMPL) = cmdComplete;
-    *reinterpret_cast<volatile uint32_t *>(tcsVa + DAGU_RSC_CMD_ENABLE) = cmdEnable;
+    *reinterpret_cast<volatile UINT32 *>(tcsVa + DAGU_RSC_CMD_WAIT_FOR_CMPL) = cmdComplete;
+    *reinterpret_cast<volatile UINT32 *>(tcsVa + DAGU_RSC_CMD_ENABLE) = cmdEnable;
     __asm__ volatile("dsb sy" ::: "memory");
 
     // Clear the completion latch for this TCS before arming it, exactly as the kernel does, so
     // a stale bit cannot make the poll below return immediately.
-    *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<volatile uint8_t *>(rsc) +
+    *reinterpret_cast<volatile UINT32 *>(reinterpret_cast<volatile UINT8 *>(rsc) +
                                            DAGU_RSC_IRQ_CLEAR) = 1u << tcs;
     __asm__ volatile("dsb sy" ::: "memory");
 
     // AMC mode enable, then enable+trigger (the two writes must not be merged).
-    volatile uint8_t *control = tcsVa + DAGU_RSC_CONTROL;
-    *reinterpret_cast<volatile uint32_t *>(control) = DAGU_TCS_AMC_MODE_ENABLE;
+    volatile UINT8 *control = tcsVa + DAGU_RSC_CONTROL;
+    *reinterpret_cast<volatile UINT32 *>(control) = DAGU_TCS_AMC_MODE_ENABLE;
     __asm__ volatile("dsb sy" ::: "memory");
-    *reinterpret_cast<volatile uint32_t *>(control) = DAGU_TCS_AMC_MODE_ENABLE | DAGU_TCS_AMC_MODE_TRIGGER;
+    *reinterpret_cast<volatile UINT32 *>(control) = DAGU_TCS_AMC_MODE_ENABLE | DAGU_TCS_AMC_MODE_TRIGGER;
     __asm__ volatile("dsb sy" ::: "memory");
 
     // Wait for the completion latch. The reference used 10 000 iterations of 5 us; the same
     // bound is kept (50 ms) because a rail vote is not on any critical path here.
     bool done = false;
-    for (unsigned i = 0; i < 10000; ++i) {
-        if (*reinterpret_cast<volatile uint32_t *>(reinterpret_cast<volatile uint8_t *>(rsc) +
+    for (UINT32 i = 0; i < 10000; ++i) {
+        if (*reinterpret_cast<volatile UINT32 *>(reinterpret_cast<volatile UINT8 *>(rsc) +
                                                    DAGU_RSC_IRQ_STATUS) & (1u << tcs)) {
             done = true;
             break;
@@ -522,11 +527,11 @@ static int daguRpmhSendActive(volatile uint32_t *rsc, unsigned tcs, const uint32
 
     // Reclaim the TCS whether or not it completed: leaving CMD_ENABLE set would make the
     // kernel's own request on this TCS report "incomplete" later.
-    *reinterpret_cast<volatile uint32_t *>(tcsVa + DAGU_RSC_CMD_ENABLE) = 0;
-    *reinterpret_cast<volatile uint32_t *>(tcsVa + DAGU_RSC_CMD_WAIT_FOR_CMPL) = 0;
-    *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<volatile uint8_t *>(rsc) +
+    *reinterpret_cast<volatile UINT32 *>(tcsVa + DAGU_RSC_CMD_ENABLE) = 0;
+    *reinterpret_cast<volatile UINT32 *>(tcsVa + DAGU_RSC_CMD_WAIT_FOR_CMPL) = 0;
+    *reinterpret_cast<volatile UINT32 *>(reinterpret_cast<volatile UINT8 *>(rsc) +
                                            DAGU_RSC_IRQ_CLEAR) = 1u << tcs;
-    *reinterpret_cast<volatile uint32_t *>(control) = 0;
+    *reinterpret_cast<volatile UINT32 *>(control) = 0;
     __asm__ volatile("dsb sy" ::: "memory");
     return done ? 0 : -110;
 }
@@ -534,8 +539,8 @@ static int daguRpmhSendActive(volatile uint32_t *rsc, unsigned tcs, const uint32
 // The five USB rails, from this board's own DT (see DaguUsbHw.h for the derivation).
 // Voltages are millivolts because that is what an RPMh VRM voltage vote carries.
 struct DaguLdoSpec {
-    const char *name;
-    uint32_t mv;
+    const CHAR8 *name;
+    UINT32 mv;
 };
 
 static const DaguLdoSpec kUsbLdos[] = {
@@ -551,17 +556,18 @@ static const DaguLdoSpec kUsbLdos[] = {
 // This is intentionally the first thing the probe thread does and it is synchronous: the
 // reference board's comment explains why (its touch probe shares TCS 0), and on this board the
 // same hazard exists because the kernel's own RPMh clients keep using TCS 0 while we run.
-static void daguUsbVoteRailsOnce()
+static VOID daguUsbVoteRailsOnce()
 {
     IOMemoryMap *cmdDbMap = nullptr;
     IOMemoryMap *rscMap = nullptr;
-    const uint8_t *db = reinterpret_cast<const uint8_t *>(
+    const UINT8 *db = reinterpret_cast<const UINT8 *>(
         mapRangeUncached(DAGU_CMD_DB_BASE, DAGU_CMD_DB_SIZE, cmdDbMap));
-    volatile uint32_t *rsc = reinterpret_cast<volatile uint32_t *>(
+    volatile UINT32 *rsc = reinterpret_cast<volatile UINT32 *>(
         mapRangeUncached(DAGU_RSC_DRV_BASE, DAGU_RSC_DRV_SIZE, rscMap));
     if (!db || !rsc) {
-        IOLog("[dagu usb] RPMh windows unavailable (cmd-db=%p rsc=%p); PHY power is UEFI-preconditioned\n",
-              db, rsc);
+        LOG_WARN(TAG_USB, USB_CORE,
+                 "RPMh windows unavailable (cmd-db=%p rsc=%p); PHY power is UEFI-preconditioned\n",
+                 db, rsc);
         if (cmdDbMap) cmdDbMap->release();
         if (rscMap) rscMap->release();
         return;
@@ -572,35 +578,37 @@ static void daguUsbVoteRailsOnce()
     // and the index whose level covers 192 MHz. Both are best-effort — a missing resource is
     // reported, not fatal.
     if (daguCmdDbFind(db, DAGU_CMD_DB_SIZE, "xo.lvl", &res) == 0 && res.address) {
-        const uint32_t a = res.address;
-        const uint32_t v = 0x3u;
+        const UINT32 a = res.address;
+        const UINT32 v = 0x3u;
         (void)daguRpmhSendActive(rsc, DAGU_RSC_ACTIVE_TCS, &a, &v, 1);
     }
     if (daguCmdDbFind(db, DAGU_CMD_DB_SIZE, "cx.lvl", &res) == 0 && res.address) {
-        uint32_t idx = 0;
+        UINT32 idx = 0;
         if (daguRpmhLevelIndex(&res, 192u, &idx) == 0) {
-            const uint32_t a = res.address;
+            const UINT32 a = res.address;
             (void)daguRpmhSendActive(rsc, DAGU_RSC_ACTIVE_TCS, &a, &idx, 1);
         }
     }
 
-    for (unsigned i = 0; i < sizeof(kUsbLdos) / sizeof(kUsbLdos[0]); ++i) {
+    for (UINT32 i = 0; i < sizeof(kUsbLdos) / sizeof(kUsbLdos[0]); ++i) {
         if (daguCmdDbFind(db, DAGU_CMD_DB_SIZE, kUsbLdos[i].name, &res) != 0 || !res.address) {
-            IOLog("[dagu usb] RPMh resource %s not found\n", kUsbLdos[i].name);
+            LOG_DEBUG(TAG_USB, USB_CORE, "RPMh resource %s not found\n", kUsbLdos[i].name);
             continue;
         }
         // One TCS carries all three VRM registers for this rail: mode, voltage, enable.
         // The addresses are the resource address plus 4 * the register index.
-        const uint32_t addrs[3] = {
+        const UINT32 addrs[3] = {
             res.address + DAGU_VRM_REG_MODE,
             res.address + DAGU_VRM_REG_VOLTAGE,
             res.address + DAGU_VRM_REG_ENABLE,
         };
-        const uint32_t vals[3] = {DAGU_USB_LDO_MODE, kUsbLdos[i].mv, DAGU_VRM_ENABLE_ON};
-        const int rc = daguRpmhSendActive(rsc, DAGU_RSC_ACTIVE_TCS, addrs, vals, 3);
+        const UINT32 vals[3] = {DAGU_USB_LDO_MODE, kUsbLdos[i].mv, DAGU_VRM_ENABLE_ON};
+        const INT32 rc = daguRpmhSendActive(rsc, DAGU_RSC_ACTIVE_TCS, addrs, vals, 3);
         if (rc != 0) {
-            IOLog("[dagu usb] RPMh vote %s=%umV mode=%u rc=%d\n", kUsbLdos[i].name,
-                  kUsbLdos[i].mv, DAGU_USB_LDO_MODE, rc);
+            // Only reaches the log when the vote itself failed: the five rails are voted once,
+            // so this is a hardware error, not per-call detail. The routine votes are silent.
+            LOG_WARN(TAG_USB, USB_CORE, "RPMh vote %s=%umV mode=%u rc=%d\n", kUsbLdos[i].name,
+                     kUsbLdos[i].mv, DAGU_USB_LDO_MODE, rc);
         }
     }
     // The PHY supply needs its rails settled before the first register write.
@@ -625,30 +633,30 @@ static void daguUsbVoteRailsOnce()
 //     one of those takes the boot device or the panel away.
 //   * Never enable a context bank that is currently translating for someone else.
 //   * If the firmware already mapped USB0's stream, leave it exactly as it is.
-static uint32_t daguSmmuIoRd(void *ctx, unsigned off)
+static UINT32 daguSmmuIoRd(VOID *ctx, UINT32 off)
 {
-    return static_cast<volatile uint32_t *>(ctx)[off / 4u];
+    return static_cast<volatile UINT32 *>(ctx)[off / 4u];
 }
 
-static void daguSmmuIoWr(void *ctx, unsigned off, uint32_t val)
+static VOID daguSmmuIoWr(VOID *ctx, UINT32 off, UINT32 val)
 {
-    static_cast<volatile uint32_t *>(ctx)[off / 4u] = val;
+    static_cast<volatile UINT32 *>(ctx)[off / 4u] = val;
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
 struct daguSmmuIo {
-    void *ctx;
-    uint32_t (*rd)(void *ctx, unsigned off);
-    void (*wr)(void *ctx, unsigned off, uint32_t val);
+    VOID *ctx;
+    UINT32 (*rd)(VOID *ctx, UINT32 off);
+    VOID (*wr)(VOID *ctx, UINT32 off, UINT32 val);
 };
 
 static bool daguUsbConfigureSmmuBypass(DaguUsbHw &hw)
 {
     if (!hw.smmu) {
-        hw.smmu = reinterpret_cast<volatile uint32_t *>(
+        hw.smmu = reinterpret_cast<volatile UINT32 *>(
             mapRangeUncached(DAGU_APPS_SMMU_BASE, DAGU_APPS_SMMU_SIZE, hw.smmuMap));
     }
-    daguSmmuIo io = {const_cast<uint32_t *>(hw.smmu), daguSmmuIoRd, daguSmmuIoWr};
+    daguSmmuIo io = {const_cast<UINT32 *>(hw.smmu), daguSmmuIoRd, daguSmmuIoWr};
     if (!hw.smmu) {
         // No SMMU window: either the firmware left it bypassed or the DMA will fault later.
         // Report it and let the controller attempt the transfer rather than refusing to start.
@@ -657,19 +665,19 @@ static bool daguUsbConfigureSmmuBypass(DaguUsbHw &hw)
         return true;
     }
 
-    const uint32_t idr0 = io.rd(io.ctx, 0x20u);
-    const uint32_t idr1 = io.rd(io.ctx, 0x24u);
-    unsigned count = idr0 & 0xFFu;
+    const UINT32 idr0 = io.rd(io.ctx, 0x20u);
+    const UINT32 idr1 = io.rd(io.ctx, 0x24u);
+    UINT32 count = idr0 & 0xFFu;
     if (count > 128u) count = 128u;
-    const unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
-    const unsigned banks = idr1 & 0xFFu;
-    const unsigned bypassBank = (banks >= 2u) ? (banks - 1u) : 73u;
+    const UINT32 pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+    const UINT32 banks = idr1 & 0xFFu;
+    const UINT32 bypassBank = (banks >= 2u) ? (banks - 1u) : 73u;
     hw.smmuBank = bypassBank;
 
     // Leave the shared bypass bank in bypass state (SCTLR=0, CBA2R.VA64=1, CBAR.S1_TRANS_
     // S2_BYPASS). This is the bank every bypass stream shares, so writing it is only safe
     // because it is the bank the firmware reserves for exactly this.
-    const unsigned cbOff = (pages + bypassBank) * 4096u;
+    const UINT32 cbOff = (pages + bypassBank) * 4096u;
     if (io.rd(io.ctx, cbOff) != 0u || io.rd(io.ctx, 0x1800u + 4u * bypassBank) != 1u ||
         io.rd(io.ctx, 0x1000u + 4u * bypassBank) != 0x10000u) {
         io.wr(io.ctx, cbOff, 0u);
@@ -679,7 +687,7 @@ static bool daguUsbConfigureSmmuBypass(DaguUsbHw &hw)
 
     // Stream-match slots this console must never write. The UFS group first: losing it loses
     // the boot device. Then SDC, the QUP/touch group and the display/MDP group.
-    static const uint16_t kProtectedSids[] = {
+    static const UINT16 kProtectedSids[] = {
         0x0060u, 0x00E0u, 0x04E0u,                          // UFS
         0x00C0u, 0x04A0u,                                   // SDC1
         0x0043u, 0x0056u, 0x0076u, 0x05A3u, 0x05B6u,        // QUP group
@@ -687,17 +695,17 @@ static bool daguUsbConfigureSmmuBypass(DaguUsbHw &hw)
     };
 
     bool foundUsb0Smr = false;
-    for (unsigned i = 0; i < count; ++i) {
+    for (UINT32 i = 0; i < count; ++i) {
         // UFS (2, 3) and display (4) are skipped by slot as well as by SID, because their SMRs
         // carry masks that make the SID comparison below unreliable in a partial boot.
         if (i == 2u || i == 3u || i == 4u) continue;
-        const uint32_t smr = io.rd(io.ctx, 0x800u + 4u * i);
+        const UINT32 smr = io.rd(io.ctx, 0x800u + 4u * i);
         if (!(smr & 0x80000000u)) continue;
-        const uint32_t s2cr = io.rd(io.ctx, 0xC00u + 4u * i);
-        const uint32_t mask = (smr >> 16) & 0x7FFFu;
+        const UINT32 s2cr = io.rd(io.ctx, 0xC00u + 4u * i);
+        const UINT32 mask = (smr >> 16) & 0x7FFFu;
 
         bool hitsProtected = false;
-        for (unsigned p = 0; p < sizeof(kProtectedSids) / sizeof(kProtectedSids[0]); ++p) {
+        for (UINT32 p = 0; p < sizeof(kProtectedSids) / sizeof(kProtectedSids[0]); ++p) {
             if (((smr ^ kProtectedSids[p]) & 0x7FFFu & ~mask) == 0u) {
                 hitsProtected = true;
                 break;
@@ -712,10 +720,10 @@ static bool daguUsbConfigureSmmuBypass(DaguUsbHw &hw)
             // Already translating into a real context bank: the firmware owns this mapping, so
             // leave it alone. Only a stream pointed at a non-bypass bank is rewritten.
             if ((s2cr & 0x00030000u) == 0u) {
-                const unsigned cb = s2cr & 0xFFu;
+                const UINT32 cb = s2cr & 0xFFu;
                 if (cb < banks) {
-                    const unsigned usbCbOff = (pages + cb) * 4096u;
-                    const uint32_t sctlr = io.rd(io.ctx, usbCbOff);
+                    const UINT32 usbCbOff = (pages + cb) * 4096u;
+                    const UINT32 sctlr = io.rd(io.ctx, usbCbOff);
                     if ((sctlr & 1u) != 0u) {
                         io.wr(io.ctx, usbCbOff, 0u);
                         io.wr(io.ctx, 0x1800u + 4u * cb, 1u);
@@ -729,8 +737,8 @@ static bool daguUsbConfigureSmmuBypass(DaguUsbHw &hw)
     if (!foundUsb0Smr) {
         // No slot maps stream 0 yet. Claim the first free (disabled) slot, skipping the same
         // three reserved slot numbers, and point it at the shared bypass bank.
-        unsigned slot = 0xFFFFFFFFu;
-        for (unsigned i = 0; i < count; ++i) {
+        UINT32 slot = 0xFFFFFFFFu;
+        for (UINT32 i = 0; i < count; ++i) {
             if (i == 2u || i == 3u || i == 4u) continue;
             if (!(io.rd(io.ctx, 0x800u + 4u * i) & 0x80000000u)) {
                 slot = i;
@@ -762,7 +770,7 @@ static bool daguUsbConfigureSmmuBypass(DaguUsbHw &hw)
 
 static bool daguUsbEnableGccBranches(const DaguUsbHw &hw)
 {
-    static const uint32_t kBranches[] = {
+    static const UINT32 kBranches[] = {
         GCC_USB30_PRIM_MASTER_CLK,
         GCC_USB30_PRIM_SLEEP_CLK,
         GCC_USB30_PRIM_MOCK_UTMI_CLK,
@@ -772,16 +780,16 @@ static bool daguUsbEnableGccBranches(const DaguUsbHw &hw)
         GCC_CFG_NOC_USB3_PRIM_AXI_CLK,
         GCC_AGGRE_USB3_PRIM_AXI_CLK,
     };
-    for (unsigned i = 0; i < sizeof(kBranches) / sizeof(kBranches[0]); ++i) {
+    for (UINT32 i = 0; i < sizeof(kBranches) / sizeof(kBranches[0]); ++i) {
         hw.gwr(kBranches[i], hw.grd(kBranches[i]) | GCC_BRANCH_ENABLE_BIT);
     }
     // The PIPE clock comes from the SS PHY's PLL rather than the GCC, so its halt bit can stay
     // asserted on a board that only ever brings up HS. The other seven must settle.
     bool allOn = true;
-    for (unsigned i = 0; i < sizeof(kBranches) / sizeof(kBranches[0]); ++i) {
+    for (UINT32 i = 0; i < sizeof(kBranches) / sizeof(kBranches[0]); ++i) {
         if (kBranches[i] == GCC_USB3_PRIM_PHY_PIPE_CLK) continue;
         bool on = false;
-        for (unsigned w = 0; w < 2000; ++w) {
+        for (UINT32 w = 0; w < 2000; ++w) {
             if ((hw.grd(kBranches[i]) & GCC_BRANCH_CLK_OFF) == 0u) {
                 on = true;
                 break;
@@ -793,20 +801,20 @@ static bool daguUsbEnableGccBranches(const DaguUsbHw &hw)
     return allOn;
 }
 
-static void daguUsbUpdateRcg(const DaguUsbHw &hw, uint32_t cmdOff, uint32_t cfgOff, uint32_t cfgVal)
+static VOID daguUsbUpdateRcg(const DaguUsbHw &hw, UINT32 cmdOff, UINT32 cfgOff, UINT32 cfgVal)
 {
     hw.gwr(cfgOff, cfgVal);
     hw.gwr(cmdOff, hw.grd(cmdOff) | 1u);
-    for (unsigned i = 0; i < 1000; ++i) {
+    for (UINT32 i = 0; i < 1000; ++i) {
         if ((hw.grd(cmdOff) & 1u) == 0u) break;
         IODelay(2);
     }
 }
 
-static void daguUsbEnsureGccRcg(const DaguUsbHw &hw)
+static VOID daguUsbEnsureGccRcg(const DaguUsbHw &hw)
 {
     hw.gwr(GCC_GPLL0_ENABLE, hw.grd(GCC_GPLL0_ENABLE) | 1u);
-    for (unsigned i = 0; i < 1000; ++i) {
+    for (UINT32 i = 0; i < 1000; ++i) {
         if (hw.grd(GCC_GPLL0_MODE) & GCC_GPLL0_LOCK) break;
         IODelay(2);
     }
@@ -822,20 +830,20 @@ static void daguUsbEnsureGccRcg(const DaguUsbHw &hw)
 // them: value then register offset. The global SKU differs only in X0 (0xFB vs 0x67), and the
 // reference board's stock values (0x61/0x43/0x2E/0x03) are NOT this board's — using them here
 // would override the eye tuning this panel's DTS was measured with.
-static void daguUsbWriteParamOverrides(const DaguUsbHw &hw)
+static VOID daguUsbWriteParamOverrides(const DaguUsbHw &hw)
 {
-    static const uint32_t kSeq[][2] = {
+    static const UINT32 kSeq[][2] = {
         {DAGU_HSLPHY_PARAM_OVRD_X0, FEMTO_PARAM_OVERRIDE_X0},
         {DAGU_HSLPHY_PARAM_OVRD_X1, FEMTO_PARAM_OVERRIDE_X1},
         {DAGU_HSLPHY_PARAM_OVRD_X2, FEMTO_PARAM_OVERRIDE_X2},
         {DAGU_HSLPHY_PARAM_OVRD_X3, FEMTO_PARAM_OVERRIDE_X3},
     };
-    for (unsigned i = 0; i < sizeof(kSeq) / sizeof(kSeq[0]); ++i) {
+    for (UINT32 i = 0; i < sizeof(kSeq) / sizeof(kSeq[0]); ++i) {
         hw.pwr(kSeq[i][1], kSeq[i][0]);
     }
 }
 
-static void daguUsbInitFemtoHsPhy(DaguUsbHw &hw)
+static VOID daguUsbInitFemtoHsPhy(DaguUsbHw &hw)
 {
     hw.phyInitMode = 1u;
 
@@ -870,11 +878,11 @@ static void daguUsbInitFemtoHsPhy(DaguUsbHw &hw)
 static bool daguUsbGccAndPhyInit(DaguUsbHw &hw)
 {
     if (!hw.gcc) {
-        hw.gcc = reinterpret_cast<volatile uint32_t *>(
+        hw.gcc = reinterpret_cast<volatile UINT32 *>(
             mapRangeUncached(DAGU_GCC_BASE, DAGU_GCC_SIZE, hw.gccMap));
     }
     if (!hw.phy) {
-        hw.phy = reinterpret_cast<volatile uint32_t *>(
+        hw.phy = reinterpret_cast<volatile UINT32 *>(
             mapRangeUncached(DAGU_HSPHY_BASE, DAGU_HSPHY_SIZE, hw.phyMap));
     }
     if (!hw.gcc || !hw.phy) return false;
@@ -882,7 +890,7 @@ static bool daguUsbGccAndPhyInit(DaguUsbHw &hw)
     // If UEFI collapsed the USB30_PRIM power domain, un-collapse it and wait for PWR_ON.
     if (hw.grd(GCC_USB30_PRIM_GDSCR) & GCC_GDSCR_SW_COLLAPSE) {
         hw.gwr(GCC_USB30_PRIM_GDSCR, hw.grd(GCC_USB30_PRIM_GDSCR) & ~GCC_GDSCR_SW_COLLAPSE);
-        for (unsigned i = 0; i < 5000; ++i) {
+        for (UINT32 i = 0; i < 5000; ++i) {
             if (hw.grd(GCC_USB30_PRIM_GDSCR) & GCC_GDSCR_PWR_ON) break;
             IODelay(5);
         }
@@ -915,13 +923,13 @@ static bool daguUsbGccAndPhyInit(DaguUsbHw &hw)
 // ---------------------------------------------------------------------------------------------
 // DWC3 device commands and TRB helpers.
 
-static int daguEpCmd(DaguUsbHw &hw, unsigned dep, uint32_t cmd, uint32_t p0, uint32_t p1,
-                     uint32_t p2, uint32_t *rawOut = nullptr)
+static INT32 daguEpCmd(DaguUsbHw &hw, UINT32 dep, UINT32 cmd, UINT32 p0, UINT32 p1,
+                       UINT32 p2, UINT32 *rawOut = nullptr)
 {
     // Program a command with SUSPHY cleared, then restore it: an endpoint command issued while
     // the PHY is allowed to suspend can be dropped on SM8250 (dwc3 errata seen by the reference
     // board too).
-    const uint32_t cfg = hw.rd(DWC3_GUSB2PHYCFG(0));
+    const UINT32 cfg = hw.rd(DWC3_GUSB2PHYCFG(0));
     const bool drop = (cfg & DWC3_GUSB2PHYCFG_SUSPHY) != 0u;
     if (drop) hw.wr(DWC3_GUSB2PHYCFG(0), cfg & ~DWC3_GUSB2PHYCFG_SUSPHY);
 
@@ -930,12 +938,12 @@ static int daguEpCmd(DaguUsbHw &hw, unsigned dep, uint32_t cmd, uint32_t p0, uin
     hw.wr(DWC3_DEPCMDPAR2(dep), p2);
     hw.wr(DWC3_DEPCMD(dep), cmd | DWC3_DEPCMD_CMDACT);
 
-    int st = -1;
-    for (unsigned i = 0; i < 20000; ++i) {
-        const uint32_t v = hw.rd(DWC3_DEPCMD(dep));
+    INT32 st = -1;
+    for (UINT32 i = 0; i < 20000; ++i) {
+        const UINT32 v = hw.rd(DWC3_DEPCMD(dep));
         if (!(v & DWC3_DEPCMD_CMDACT)) {
             if (rawOut) *rawOut = v;
-            st = static_cast<int>(DWC3_DEPCMD_STATUS(v));
+            st = static_cast<INT32>(DWC3_DEPCMD_STATUS(v));
             break;
         }
         IODelay(1);
@@ -945,7 +953,7 @@ static int daguEpCmd(DaguUsbHw &hw, unsigned dep, uint32_t cmd, uint32_t p0, uin
     return st;
 }
 
-static void daguEndDepTransfer(DaguUsbHw &hw, unsigned dep, uint32_t &rscIdx, bool &busyFlag)
+static VOID daguEndDepTransfer(DaguUsbHw &hw, UINT32 dep, UINT32 &rscIdx, bool &busyFlag)
 {
     if (rscIdx != 0u) {
         (void)daguEpCmd(hw, dep,
@@ -958,17 +966,17 @@ static void daguEndDepTransfer(DaguUsbHw &hw, unsigned dep, uint32_t &rscIdx, bo
     busyFlag = false;
 }
 
-static volatile uint32_t *daguEp0TrbPtr(DaguUsbHw &hw, unsigned slot = 0)
+static volatile UINT32 *daguEp0TrbPtr(DaguUsbHw &hw, UINT32 slot = 0)
 {
-    return reinterpret_cast<volatile uint32_t *>(hw.dmaVirt + DAGU_USB_DMA_EP0_TRB_OFF + slot * 16u);
+    return reinterpret_cast<volatile UINT32 *>(hw.dmaVirt + DAGU_USB_DMA_EP0_TRB_OFF + slot * 16u);
 }
 
-static void daguEp0SetTrb(DaguUsbHw &hw, unsigned slot, uint64_t pa, uint32_t sz, uint32_t type,
+static VOID daguEp0SetTrb(DaguUsbHw &hw, UINT32 slot, UINT64 pa, UINT32 sz, UINT32 type,
                           bool last)
 {
-    volatile uint32_t *t = daguEp0TrbPtr(hw, slot);
-    t[0] = static_cast<uint32_t>(pa);
-    t[1] = static_cast<uint32_t>(pa >> 32);
+    volatile UINT32 *t = daguEp0TrbPtr(hw, slot);
+    t[0] = static_cast<UINT32>(pa);
+    t[1] = static_cast<UINT32>(pa >> 32);
     t[2] = sz;
     // ISP_IMI on every TRB: the controller updates the TRB in place, so the CPU must not rely on
     // its cached copy (this is why every read of a TRB is preceded by an invalidate).
@@ -976,22 +984,22 @@ static void daguEp0SetTrb(DaguUsbHw &hw, unsigned slot, uint64_t pa, uint32_t sz
            (last ? (DWC3_TRB_CTRL_IOC | DWC3_TRB_CTRL_LST) : DWC3_TRB_CTRL_CHN);
 }
 
-static void daguEp0CommitHead(DaguUsbHw &hw)
+static VOID daguEp0CommitHead(DaguUsbHw &hw)
 {
     __asm__ volatile("dsb sy" ::: "memory");
-    volatile uint32_t *t = daguEp0TrbPtr(hw, 0);
+    volatile UINT32 *t = daguEp0TrbPtr(hw, 0);
     t[3] = t[3] | DWC3_TRB_CTRL_HWO;
     daguUsbCacheRange(hw.dmaVirt + DAGU_USB_DMA_EP0_TRB_OFF, 64u, 1);
 }
 
-static void daguEp0Start(DaguUsbHw &hw, unsigned dep)
+static VOID daguEp0Start(DaguUsbHw &hw, UINT32 dep)
 {
-    const uint64_t pa = hw.dmaPhys + DAGU_USB_DMA_EP0_TRB_OFF;
-    (void)daguEpCmd(hw, dep, DWC3_DEPCMD_STARTTRANSFER, static_cast<uint32_t>(pa >> 32),
-                    static_cast<uint32_t>(pa), 0);
+    const UINT64 pa = hw.dmaPhys + DAGU_USB_DMA_EP0_TRB_OFF;
+    (void)daguEpCmd(hw, dep, DWC3_DEPCMD_STARTTRANSFER, static_cast<UINT32>(pa >> 32),
+                    static_cast<UINT32>(pa), 0);
 }
 
-static void daguEp0ArmSetup(DaguUsbHw &hw)
+static VOID daguEp0ArmSetup(DaguUsbHw &hw)
 {
     hw.ep0Stage = 0;
     hw.ep0Armed = 0;
@@ -1002,18 +1010,18 @@ static void daguEp0ArmSetup(DaguUsbHw &hw)
     daguEp0Start(hw, 0);
 }
 
-static void daguEp0Restart(DaguUsbHw &hw)
+static VOID daguEp0Restart(DaguUsbHw &hw)
 {
     (void)daguEpCmd(hw, 0, DWC3_DEPCMD_SETSTALL, 0, 0, 0);
     (void)daguEpCmd(hw, 0, DWC3_DEPCMD_CLEARSTALL, 0, 0, 0);
     daguEp0ArmSetup(hw);
 }
 
-static void daguEp0StartData(DaguUsbHw &hw, unsigned dep, uint32_t len)
+static VOID daguEp0StartData(DaguUsbHw &hw, UINT32 dep, UINT32 len)
 {
     hw.ep0Stage = 1;
     hw.ep0Armed = len;
-    const uint64_t bufPa = hw.dmaPhys + DAGU_USB_DMA_EP0_BUF_OFF;
+    const UINT64 bufPa = hw.dmaPhys + DAGU_USB_DMA_EP0_BUF_OFF;
     if (dep == 1u) {
         // IN data stage: clean what the controller will read.
         daguUsbCacheRange(hw.dmaVirt + DAGU_USB_DMA_EP0_BUF_OFF, len ? len : 64u, 0);
@@ -1040,7 +1048,7 @@ static void daguEp0StartData(DaguUsbHw &hw, unsigned dep, uint32_t len)
     daguEp0Start(hw, dep);
 }
 
-static void daguEp0StartStatus(DaguUsbHw &hw, unsigned dep)
+static VOID daguEp0StartStatus(DaguUsbHw &hw, UINT32 dep)
 {
     hw.ep0Stage = 3;
     hw.ep0Trbs = 1;
@@ -1053,15 +1061,15 @@ static void daguEp0StartStatus(DaguUsbHw &hw, unsigned dep)
 // ---------------------------------------------------------------------------------------------
 // Bulk endpoints (dep2 OUT = commands, dep3 IN = everything we send).
 
-static void daguArmBulkOut(DaguUsbHw &hw)
+static VOID daguArmBulkOut(DaguUsbHw &hw)
 {
     if (!hw.configured || hw.ep2Armed) return;
     daguUsbCacheRange(hw.dmaVirt + DAGU_USB_DMA_EP2_BUF_OFF, hw.bulkMps, 1);
-    volatile uint32_t *t = reinterpret_cast<volatile uint32_t *>(hw.dmaVirt + DAGU_USB_DMA_EP2_TRB_OFF);
-    const uint64_t bufPa = hw.dmaPhys + DAGU_USB_DMA_EP2_BUF_OFF;
-    const uint64_t trbPa = hw.dmaPhys + DAGU_USB_DMA_EP2_TRB_OFF;
-    t[0] = static_cast<uint32_t>(bufPa);
-    t[1] = static_cast<uint32_t>(bufPa >> 32);
+    volatile UINT32 *t = reinterpret_cast<volatile UINT32 *>(hw.dmaVirt + DAGU_USB_DMA_EP2_TRB_OFF);
+    const UINT64 bufPa = hw.dmaPhys + DAGU_USB_DMA_EP2_BUF_OFF;
+    const UINT64 trbPa = hw.dmaPhys + DAGU_USB_DMA_EP2_TRB_OFF;
+    t[0] = static_cast<UINT32>(bufPa);
+    t[1] = static_cast<UINT32>(bufPa >> 32);
     t[2] = hw.bulkMps;
     // CSP: the controller writes the actual transfer size into the size field, which is how the
     // completion handler learns how many bytes the host sent.
@@ -1070,49 +1078,49 @@ static void daguArmBulkOut(DaguUsbHw &hw)
     __asm__ volatile("dsb sy" ::: "memory");
     t[3] |= DWC3_TRB_CTRL_HWO;
     daguUsbCacheRange(hw.dmaVirt + DAGU_USB_DMA_EP2_TRB_OFF, 64u, 1);
-    uint32_t raw = 0;
-    if (daguEpCmd(hw, 2, DWC3_DEPCMD_STARTTRANSFER, static_cast<uint32_t>(trbPa >> 32),
-                  static_cast<uint32_t>(trbPa), 0, &raw) == 0) {
+    UINT32 raw = 0;
+    if (daguEpCmd(hw, 2, DWC3_DEPCMD_STARTTRANSFER, static_cast<UINT32>(trbPa >> 32),
+                  static_cast<UINT32>(trbPa), 0, &raw) == 0) {
         hw.ep2RscIdx = DWC3_DEPCMD_RSC_IDX(raw);
         hw.ep2Armed = true;
     }
 }
 
-static bool daguStartBulkIn(DaguUsbHw &hw, const uint8_t *data, uint32_t len)
+static bool daguStartBulkIn(DaguUsbHw &hw, const UINT8 *data, UINT32 len)
 {
     if (!hw.configured || hw.ep3Busy || len == 0 || len > DAGU_USB_TX_CHUNK) return false;
     memcpy(hw.dmaVirt + DAGU_USB_DMA_EP3_BUF_OFF, data, len);
     daguUsbCacheRange(hw.dmaVirt + DAGU_USB_DMA_EP3_BUF_OFF, len, 0);
-    volatile uint32_t *t0 = reinterpret_cast<volatile uint32_t *>(hw.dmaVirt + DAGU_USB_DMA_EP3_TRB_OFF);
-    const uint64_t bufPa = hw.dmaPhys + DAGU_USB_DMA_EP3_BUF_OFF;
-    const uint64_t trbPa = hw.dmaPhys + DAGU_USB_DMA_EP3_TRB_OFF;
+    volatile UINT32 *t0 = reinterpret_cast<volatile UINT32 *>(hw.dmaVirt + DAGU_USB_DMA_EP3_TRB_OFF);
+    const UINT64 bufPa = hw.dmaPhys + DAGU_USB_DMA_EP3_BUF_OFF;
+    const UINT64 trbPa = hw.dmaPhys + DAGU_USB_DMA_EP3_TRB_OFF;
     // A transfer whose length is an exact multiple of the max packet size has to be terminated
     // with a zero-length TRB, or the host keeps waiting for the end of the packet.
     const bool needZlp = (len % hw.bulkMps) == 0u;
     if (needZlp) {
-        volatile uint32_t *t1 = t0 + 4;
-        t1[0] = static_cast<uint32_t>(bufPa);
-        t1[1] = static_cast<uint32_t>(bufPa >> 32);
+        volatile UINT32 *t1 = t0 + 4;
+        t1[0] = static_cast<UINT32>(bufPa);
+        t1[1] = static_cast<UINT32>(bufPa >> 32);
         t1[2] = 0u;
         t1[3] = DWC3_TRBCTL_NORMAL | DWC3_TRB_CTRL_ISP_IMI | DWC3_TRB_CTRL_IOC | DWC3_TRB_CTRL_LST |
                 DWC3_TRB_CTRL_HWO;
         __asm__ volatile("dsb sy" ::: "memory");
-        t0[0] = static_cast<uint32_t>(bufPa);
-        t0[1] = static_cast<uint32_t>(bufPa >> 32);
+        t0[0] = static_cast<UINT32>(bufPa);
+        t0[1] = static_cast<UINT32>(bufPa >> 32);
         t0[2] = len;
         t0[3] = DWC3_TRBCTL_NORMAL | DWC3_TRB_CTRL_ISP_IMI | DWC3_TRB_CTRL_CHN;
     } else {
-        t0[0] = static_cast<uint32_t>(bufPa);
-        t0[1] = static_cast<uint32_t>(bufPa >> 32);
+        t0[0] = static_cast<UINT32>(bufPa);
+        t0[1] = static_cast<UINT32>(bufPa >> 32);
         t0[2] = len;
         t0[3] = DWC3_TRBCTL_NORMAL | DWC3_TRB_CTRL_ISP_IMI | DWC3_TRB_CTRL_IOC | DWC3_TRB_CTRL_LST;
     }
     __asm__ volatile("dsb sy" ::: "memory");
     t0[3] |= DWC3_TRB_CTRL_HWO;
     daguUsbCacheRange(hw.dmaVirt + DAGU_USB_DMA_EP3_TRB_OFF, 64u, 1);
-    uint32_t raw = 0;
-    if (daguEpCmd(hw, 3, DWC3_DEPCMD_STARTTRANSFER, static_cast<uint32_t>(trbPa >> 32),
-                  static_cast<uint32_t>(trbPa), 0, &raw) == 0) {
+    UINT32 raw = 0;
+    if (daguEpCmd(hw, 3, DWC3_DEPCMD_STARTTRANSFER, static_cast<UINT32>(trbPa >> 32),
+                  static_cast<UINT32>(trbPa), 0, &raw) == 0) {
         hw.ep3RscIdx = DWC3_DEPCMD_RSC_IDX(raw);
         hw.ep3Busy = true;
         hw.ep3ArmTick = nowMs();
@@ -1124,12 +1132,12 @@ static bool daguStartBulkIn(DaguUsbHw &hw, const uint8_t *data, uint32_t len)
 // ---------------------------------------------------------------------------------------------
 // Endpoint programming.
 
-static void daguProgramEp0(DaguUsbHw &hw)
+static VOID daguProgramEp0(DaguUsbHw &hw)
 {
     (void)daguEpCmd(hw, 0, DWC3_DEPCMD_DEPSTARTCFG, 0, 0, 0);
     // Control endpoint: 64-byte max packet, FIFO 0, transfer-complete and not-ready events on.
-    const uint32_t cfg = DWC3_DEPCFG_EP_TYPE(0) | DWC3_DEPCFG_MAX_PACKET_SIZE(64) | DWC3_DEPCFG_FIFO_NUMBER(0);
-    const uint32_t ev = DWC3_DEPCFG_XFER_COMPLETE_EN | DWC3_DEPCFG_XFER_NOT_READY_EN;
+    const UINT32 cfg = DWC3_DEPCFG_EP_TYPE(0) | DWC3_DEPCFG_MAX_PACKET_SIZE(64) | DWC3_DEPCFG_FIFO_NUMBER(0);
+    const UINT32 ev = DWC3_DEPCFG_XFER_COMPLETE_EN | DWC3_DEPCFG_XFER_NOT_READY_EN;
     (void)daguEpCmd(hw, 0, DWC3_DEPCMD_SETEPCONFIG, cfg, ev | DWC3_DEPCFG_EP_NUMBER(0), 0);
     (void)daguEpCmd(hw, 0, DWC3_DEPCMD_SETTRANSFRESOURCE, DWC3_DEPXFERCFG_NUM_XFER_RES(1), 0, 0);
     (void)daguEpCmd(hw, 1, DWC3_DEPCMD_SETEPCONFIG, cfg, ev | DWC3_DEPCFG_EP_NUMBER(1), 0);
@@ -1138,14 +1146,14 @@ static void daguProgramEp0(DaguUsbHw &hw)
     daguEp0ArmSetup(hw);
 }
 
-static void daguEnableDataEndpoints(DaguUsbHw &hw)
+static VOID daguEnableDataEndpoints(DaguUsbHw &hw)
 {
     daguEndDepTransfer(hw, 2, hw.ep2RscIdx, hw.ep2Armed);
     daguEndDepTransfer(hw, 3, hw.ep3RscIdx, hw.ep3Busy);
     // DEPSTARTCFG with the starting endpoint number as its parameter, then one SETEPCONFIG per
     // endpoint. FIFO numbers are fixed: dep2=0, dep3=1, dep5=2 (see DaguUsbWire.h).
     (void)daguEpCmd(hw, 0, DWC3_DEPCMD_DEPSTARTCFG | DWC3_DEPCMD_PARAM(2), 0, 0, 0);
-    const uint32_t ev = DWC3_DEPCFG_XFER_COMPLETE_EN | DWC3_DEPCFG_XFER_IN_PROGRESS_EN;
+    const UINT32 ev = DWC3_DEPCFG_XFER_COMPLETE_EN | DWC3_DEPCFG_XFER_IN_PROGRESS_EN;
     (void)daguEpCmd(hw, 2, DWC3_DEPCMD_SETEPCONFIG,
                     DWC3_DEPCFG_EP_TYPE(2) | DWC3_DEPCFG_MAX_PACKET_SIZE(hw.bulkMps) |
                         DWC3_DEPCFG_FIFO_NUMBER(0),
@@ -1171,7 +1179,7 @@ static void daguEnableDataEndpoints(DaguUsbHw &hw)
 // ---------------------------------------------------------------------------------------------
 // Standard control requests.
 
-static unsigned daguBuildStringDesc(unsigned idx, uint8_t *out)
+static UINT32 daguBuildStringDesc(UINT32 idx, UINT8 *out)
 {
     if (idx == 0) {
         // Language ID descriptor: one entry, 0x0409 = US English.
@@ -1182,14 +1190,14 @@ static unsigned daguBuildStringDesc(unsigned idx, uint8_t *out)
         return 4;
     }
     if (idx >= 4) return 0;
-    const char *s = kUsbStrings[idx];
+    const CHAR8 *s = kUsbStrings[idx];
     if (!s) return 0;
-    unsigned n = 0;
+    UINT32 n = 0;
     while (s[n] && n < 60) ++n;
-    out[0] = static_cast<uint8_t>(2 + 2 * n);
+    out[0] = static_cast<UINT8>(2 + 2 * n);
     out[1] = 3;
-    for (unsigned i = 0; i < n; ++i) {
-        out[2 + 2 * i] = static_cast<uint8_t>(s[i]);
+    for (UINT32 i = 0; i < n; ++i) {
+        out[2 + 2 * i] = static_cast<UINT8>(s[i]);
         out[3 + 2 * i] = 0;   // UTF-16LE: ASCII characters get a zero high byte
     }
     return 2 + 2 * n;
@@ -1202,8 +1210,8 @@ static unsigned daguBuildStringDesc(unsigned idx, uint8_t *out)
 #define DAGU_CDC_SET_CONTROL_LINE_STATE 0x22u
 #define DAGU_CDC_SEND_BREAK 0x23u
 
-static void daguHandleEp0Setup(struct DaguUsbHw &hw);
-static void daguHandleCommand(char *line);
+static VOID daguHandleEp0Setup(struct DaguUsbHw &hw);
+static VOID daguHandleCommand(CHAR8 *line);
 
 // Per-connection console state, kept in one object because the SETUP handler, the event poller
 // and the command dispatch all need to see the same view of it.
@@ -1211,26 +1219,27 @@ struct DaguSession {
     DaguUsbHw hw;
     DaguUsbReplyRing reply;
     DaguUsbScreenState screen;
+    DaguUsbStatsState stats;
     IOBufferMemoryDescriptor *replyMem = nullptr;
     IOBufferMemoryDescriptor *rgbMem = nullptr;
-    uint64_t klogCursor = 0;
-    uint64_t lastEnumTick = 0;
+    UINT64 klogCursor = 0;
+    UINT64 lastEnumTick = 0;
     bool logStreamEnabled = true;
     bool pendingReboot = false;
     bool pendingRebootPoweroff = false;
-    char cmdLine[256] = {};
-    unsigned cmdLen = 0;
+    CHAR8 cmdLine[256] = {};
+    UINT32 cmdLen = 0;
 };
 
 static DaguSession *gSession = nullptr;
 
-static void daguHandleEp0Setup(struct DaguUsbHw &hw)
+static VOID daguHandleEp0Setup(struct DaguUsbHw &hw)
 {
-    const uint8_t *setup = hw.dmaVirt + DAGU_USB_DMA_EP0_BUF_OFF;
-    const uint8_t rt = setup[0];
-    const uint8_t req = setup[1];
-    const uint16_t val = static_cast<uint16_t>(setup[2] | (setup[3] << 8));
-    const uint16_t len = static_cast<uint16_t>(setup[6] | (setup[7] << 8));
+    const UINT8 *setup = hw.dmaVirt + DAGU_USB_DMA_EP0_BUF_OFF;
+    const UINT8 rt = setup[0];
+    const UINT8 req = setup[1];
+    const UINT16 val = static_cast<UINT16>(setup[2] | (setup[3] << 8));
+    const UINT16 len = static_cast<UINT16>(setup[6] | (setup[7] << 8));
 
     // A request with wLength != 0 has a data stage (IN when bit 7 of bmRequestType is set), and
     // then the status stage runs on the *other* direction's endpoint.
@@ -1240,8 +1249,8 @@ static void daguHandleEp0Setup(struct DaguUsbHw &hw)
     // The status stage always runs on the direction the data stage did not use; the callers
     // below pass the endpoint the completion event named, which is exactly that one.
 
-    uint8_t *out = hw.dmaVirt + DAGU_USB_DMA_EP0_BUF_OFF;
-    unsigned resp = 0;
+    UINT8 *out = hw.dmaVirt + DAGU_USB_DMA_EP0_BUF_OFF;
+    UINT32 resp = 0;
     bool stall = false;
 
     if ((rt & 0x60u) == 0u) {
@@ -1260,7 +1269,7 @@ static void daguHandleEp0Setup(struct DaguUsbHw &hw)
             hw.wr(DWC3_DCFG, (hw.rd(DWC3_DCFG) & ~DWC3_DCFG_DEVADDR_MASK) | DWC3_DCFG_DEVADDR(val & 0x7Fu));
             break;
         case 0x06: {  // GET_DESCRIPTOR
-            const unsigned dtype = val >> 8;
+            const UINT32 dtype = val >> 8;
             if (dtype == 1u) {
                 memcpy(out, daguUsbDeviceDesc, sizeof(daguUsbDeviceDesc));
                 resp = sizeof(daguUsbDeviceDesc);
@@ -1272,7 +1281,7 @@ static void daguHandleEp0Setup(struct DaguUsbHw &hw)
             } else if (dtype == 6u) {
                 // Device qualifier: a USB 2.0 device that is only ever high-speed still has to
                 // answer this, or Windows re-enumerates it.
-                static const uint8_t kQual[10] = {10, 6, 0x00, 0x02, 0x02, 0x02, 0x00, 64, 1, 0};
+                static const UINT8 kQual[10] = {10, 6, 0x00, 0x02, 0x02, 0x02, 0x00, 64, 1, 0};
                 memcpy(out, kQual, 10);
                 resp = 10;
             } else {
@@ -1285,11 +1294,16 @@ static void daguHandleEp0Setup(struct DaguUsbHw &hw)
             resp = 1;
             break;
         case 0x09:   // SET_CONFIGURATION
-            hw.configured = static_cast<uint8_t>(val & 0xFFu);
+            hw.configured = static_cast<UINT8>(val & 0xFFu);
             if (hw.configured) {
                 ++hw.usbCfgCount;
+                // One-shot: the first configuration is the enumeration milestone (INFO).
+                // A re-enumeration after a bus reset is only DEBUG detail.
                 if (hw.usbCfgCount == 1u) {
-                    IOLog("[dagu usb] host SET_CONFIGURATION=1 (mps=%u)\n", hw.bulkMps);
+                    LOG_INFO(TAG_USB, USB_CDC, "host SET_CONFIGURATION=1 (mps=%u)\n", hw.bulkMps);
+                } else {
+                    LOG_DEBUG(TAG_USB, USB_CDC, "host re-SET_CONFIGURATION #%u (mps=%u)\n",
+                              hw.usbCfgCount, hw.bulkMps);
                 }
                 daguEnableDataEndpoints(hw);
             }
@@ -1349,14 +1363,14 @@ static void daguHandleEp0Setup(struct DaguUsbHw &hw)
 // SPMI: reach the PM8150 PON block through the PMIC arbiter's observer (read) and channel
 // (write) windows, so the reboot reason lands in the PMIC as well as in IMEM.
 
-static uint64_t daguPsciCall(uint64_t fid, uint64_t a1)
+static UINT64 daguPsciCall(UINT64 fid, UINT64 a1)
 {
     // SMC32: the function id and arguments are 32-bit, the return value is 32-bit. The extra
     // registers are listed as clobbers because SMCCC permits the callee to use x4..x17.
-    register uint64_t x0 __asm__("x0") = fid;
-    register uint64_t x1 __asm__("x1") = a1;
-    register uint64_t x2 __asm__("x2") = 0;
-    register uint64_t x3 __asm__("x3") = 0;
+    register UINT64 x0 __asm__("x0") = fid;
+    register UINT64 x1 __asm__("x1") = a1;
+    register UINT64 x2 __asm__("x2") = 0;
+    register UINT64 x3 __asm__("x3") = 0;
     __asm__ volatile("smc #0"
                      : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
                      :
@@ -1367,10 +1381,10 @@ static uint64_t daguPsciCall(uint64_t fid, uint64_t a1)
 
 // Poll PMIC_ARB_STATUS until the arbiter reports done. Returns 0 done, 2 failure/denied/
 // dropped, 1 timeout.
-static int daguSpmiWaitDone(volatile uint32_t *engine)
+static INT32 daguSpmiWaitDone(volatile UINT32 *engine)
 {
-    for (uint32_t i = 0; i < DAGU_SPMI_MAX_POLLS; ++i) {
-        const uint32_t st = engine[DAGU_SPMI_CH_STATUS / 4u];
+    for (UINT32 i = 0; i < DAGU_SPMI_MAX_POLLS; ++i) {
+        const UINT32 st = engine[DAGU_SPMI_CH_STATUS / 4u];
         if (st & DAGU_SPMI_STATUS_DONE) return (st & DAGU_SPMI_STATUS_ERR) ? 2 : 0;
     }
     return 1;
@@ -1378,24 +1392,24 @@ static int daguSpmiWaitDone(volatile uint32_t *engine)
 
 // One SPMI extended read of 1 byte from peripheral `reg` of the PMIC behind APID `apid`.
 // fmt_cmd_v2 (the v5 arbiter's): (opc << 27) | ((addr & 0xff) << 4) | (bc & 7).
-static int daguSpmiRead8(volatile uint32_t *obs, uint8_t reg, uint8_t *out)
+static INT32 daguSpmiRead8(volatile UINT32 *obs, UINT8 reg, UINT8 *out)
 {
     if (!obs || !out) return 3;
     obs[DAGU_SPMI_CH_CMD / 4u] =
         (DAGU_SPMI_OP_EXT_READL << DAGU_SPMI_CMD_OPCODE_SHIFT) |
-        (static_cast<uint32_t>(reg) << DAGU_SPMI_CMD_ADDR_SHIFT);
-    const int rc = daguSpmiWaitDone(obs);
-    if (!rc) *out = static_cast<uint8_t>(obs[DAGU_SPMI_CH_RDATA0 / 4u]);
+        (static_cast<UINT32>(reg) << DAGU_SPMI_CMD_ADDR_SHIFT);
+    const INT32 rc = daguSpmiWaitDone(obs);
+    if (!rc) *out = static_cast<UINT8>(obs[DAGU_SPMI_CH_RDATA0 / 4u]);
     return rc;
 }
 
-static int daguSpmiWrite8(volatile uint32_t *chnl, uint8_t reg, uint8_t val)
+static INT32 daguSpmiWrite8(volatile UINT32 *chnl, UINT8 reg, UINT8 val)
 {
     if (!chnl) return 3;
     chnl[DAGU_SPMI_CH_WDATA0 / 4u] = val;
     chnl[DAGU_SPMI_CH_CMD / 4u] =
         (DAGU_SPMI_OP_EXT_WRITEL << DAGU_SPMI_CMD_OPCODE_SHIFT) |
-        (static_cast<uint32_t>(reg) << DAGU_SPMI_CMD_ADDR_SHIFT);
+        (static_cast<UINT32>(reg) << DAGU_SPMI_CMD_ADDR_SHIFT);
     return daguSpmiWaitDone(chnl);
 }
 
@@ -1403,22 +1417,22 @@ static int daguSpmiWrite8(volatile uint32_t *chnl, uint8_t reg, uint8_t val)
 // PSCI version and SYSTEM_RESET support, the SPMI arbiter's version and APID count, PM8150
 // PON's APID and owner, the PON spare's current value and IMEM 0x65c's current value.
 struct DaguRebootFacts {
-    uint32_t psciVersion;
-    int64_t featReset;
-    int64_t featOff;
-    uint32_t spmiVersion;
-    uint32_t apidCount;
-    int ponApid;
-    int ponOwner;
-    int ponReadRc;
-    int imemReadRc;
-    uint8_t ponBefore;
-    uint8_t ponAfter;
-    uint32_t imemBefore;
-    uint32_t imemAfter;
+    UINT32 psciVersion;
+    INT64 featReset;
+    INT64 featOff;
+    UINT32 spmiVersion;
+    UINT32 apidCount;
+    INT32 ponApid;
+    INT32 ponOwner;
+    INT32 ponReadRc;
+    INT32 imemReadRc;
+    UINT8 ponBefore;
+    UINT8 ponAfter;
+    UINT32 imemBefore;
+    UINT32 imemAfter;
 };
 
-static void daguRebootFactsRead(DaguRebootFacts &f)
+static VOID daguRebootFactsRead(DaguRebootFacts &f)
 {
     f = {};
     f.ponApid = -1;
@@ -1430,15 +1444,15 @@ static void daguRebootFactsRead(DaguRebootFacts &f)
     f.imemBefore = 0xFFFFFFFFu;
     f.imemAfter = 0xFFFFFFFFu;
 
-    f.psciVersion = static_cast<uint32_t>(daguPsciCall(DAGU_PSCI_VERSION, 0));
-    f.featReset = static_cast<int64_t>(daguPsciCall(DAGU_PSCI_FEATURES, DAGU_PSCI_SYSTEM_RESET));
-    f.featOff = static_cast<int64_t>(daguPsciCall(DAGU_PSCI_FEATURES, DAGU_PSCI_SYSTEM_OFF));
+    f.psciVersion = static_cast<UINT32>(daguPsciCall(DAGU_PSCI_VERSION, 0));
+    f.featReset = static_cast<INT64>(daguPsciCall(DAGU_PSCI_FEATURES, DAGU_PSCI_SYSTEM_RESET));
+    f.featOff = static_cast<INT64>(daguPsciCall(DAGU_PSCI_FEATURES, DAGU_PSCI_SYSTEM_OFF));
 
     IOMemoryMap *coreMap = nullptr;
     IOMemoryMap *cnfgMap = nullptr;
-    volatile uint32_t *core = reinterpret_cast<volatile uint32_t *>(
+    volatile UINT32 *core = reinterpret_cast<volatile UINT32 *>(
         mapRangeUncached(DAGU_SPMI_CORE_BASE, DAGU_SPMI_CORE_SIZE, coreMap));
-    volatile uint32_t *cnfg = reinterpret_cast<volatile uint32_t *>(
+    volatile UINT32 *cnfg = reinterpret_cast<volatile UINT32 *>(
         mapRangeUncached(DAGU_SPMI_CNFG_BASE, DAGU_SPMI_CNFG_SIZE, cnfgMap));
     if (core && cnfg) {
         f.spmiVersion = core[0];
@@ -1447,27 +1461,27 @@ static void daguRebootFactsRead(DaguRebootFacts &f)
         // reading a different map, so refuse rather than write somewhere undefined.
         if (f.spmiVersion >= DAGU_SPMI_VERSION_V5_MIN && f.spmiVersion < DAGU_SPMI_VERSION_V6_MIN &&
             f.apidCount > 0u && f.apidCount <= DAGU_SPMI_MAX_APIDS) {
-            for (uint32_t i = 0; i < f.apidCount; ++i) {
-                const uint32_t m = core[(DAGU_SPMI_APID_MAP_OFF + 4u * i) / 4u];
+            for (UINT32 i = 0; i < f.apidCount; ++i) {
+                const UINT32 m = core[(DAGU_SPMI_APID_MAP_OFF + 4u * i) / 4u];
                 if (!m) continue;
                 if (((m >> DAGU_SPMI_PPID_SHIFT) & DAGU_SPMI_PPID_MASK) != DAGU_PM8150_PON_PPID) continue;
-                const int own = static_cast<int>(cnfg[(DAGU_SPMI_CNFG_OWNER_OFF + 4u * i) / 4u] & 7u);
+                const INT32 own = static_cast<INT32>(cnfg[(DAGU_SPMI_CNFG_OWNER_OFF + 4u * i) / 4u] & 7u);
                 // Several APIDs can carry the same PPID on v5; prefer the one this EE owns,
                 // because only that APID may be written.
-                if (f.ponApid < 0 || own == static_cast<int>(DAGU_SPMI_EE)) {
-                    f.ponApid = static_cast<int>(i);
+                if (f.ponApid < 0 || own == static_cast<INT32>(DAGU_SPMI_EE)) {
+                    f.ponApid = static_cast<INT32>(i);
                     f.ponOwner = own;
                 }
             }
         }
     }
     if (f.ponApid >= 0) {
-        const uint64_t obsPhys =
-            DAGU_SPMI_OBSRVR_BASE + DAGU_SPMI_OBS_APID_STRIDE * static_cast<uint64_t>(f.ponApid);
+        const UINT64 obsPhys =
+            DAGU_SPMI_OBSRVR_BASE + DAGU_SPMI_OBS_APID_STRIDE * static_cast<UINT64>(f.ponApid);
         IOMemoryMap *obsMap = nullptr;
-        const uintptr_t obsPage = mapRangeUncached(obsPhys & ~0xFFFULL, 0x1000u, obsMap);
-        volatile uint32_t *obs =
-            obsPage ? reinterpret_cast<volatile uint32_t *>(obsPage + (obsPhys & 0xFFFu)) : nullptr;
+        const UINTPTR obsPage = mapRangeUncached(obsPhys & ~0xFFFULL, 0x1000u, obsMap);
+        volatile UINT32 *obs =
+            obsPage ? reinterpret_cast<volatile UINT32 *>(obsPage + (obsPhys & 0xFFFu)) : nullptr;
         if (obs) {
             f.ponReadRc = daguSpmiRead8(obs, DAGU_PON_SOFT_RB_SPARE, &f.ponBefore);
             f.ponAfter = f.ponBefore;
@@ -1478,10 +1492,10 @@ static void daguRebootFactsRead(DaguRebootFacts &f)
     if (cnfgMap) cnfgMap->release();
 
     IOMemoryMap *imemMap = nullptr;
-    const uintptr_t imemVa = mapRangeUncached(DAGU_IMEM_BASE, DAGU_IMEM_SIZE, imemMap);
+    const UINTPTR imemVa = mapRangeUncached(DAGU_IMEM_BASE, DAGU_IMEM_SIZE, imemMap);
     if (imemVa) {
-        volatile uint32_t *rr =
-            reinterpret_cast<volatile uint32_t *>(imemVa + DAGU_IMEM_RESTART_REASON_OFF);
+        volatile UINT32 *rr =
+            reinterpret_cast<volatile UINT32 *>(imemVa + DAGU_IMEM_RESTART_REASON_OFF);
         f.imemBefore = *rr;
         f.imemAfter = f.imemBefore;
         f.imemReadRc = 0;
@@ -1493,45 +1507,45 @@ static void daguRebootFactsRead(DaguRebootFacts &f)
 // Both are verified by reading back; a mismatch is reported, not ignored, because a silent
 // failure here means the tablet reboots to iOS instead of fastboot and the operator has no way
 // to tell why.
-static void daguRebootFactsWrite(DaguRebootFacts &f, uint8_t ponReason, uint32_t imemReason)
+static VOID daguRebootFactsWrite(DaguRebootFacts &f, UINT8 ponReason, UINT32 imemReason)
 {
     IOMemoryMap *coreMap = nullptr;
     IOMemoryMap *cnfgMap = nullptr;
-    volatile uint32_t *core = reinterpret_cast<volatile uint32_t *>(
+    volatile UINT32 *core = reinterpret_cast<volatile UINT32 *>(
         mapRangeUncached(DAGU_SPMI_CORE_BASE, DAGU_SPMI_CORE_SIZE, coreMap));
-    volatile uint32_t *cnfg = reinterpret_cast<volatile uint32_t *>(
+    volatile UINT32 *cnfg = reinterpret_cast<volatile UINT32 *>(
         mapRangeUncached(DAGU_SPMI_CNFG_BASE, DAGU_SPMI_CNFG_SIZE, cnfgMap));
     if (core && cnfg && f.ponApid >= 0) {
         // Re-check the owner immediately before writing: between the probe and the write another
         // agent could have taken the APID, and writing it then would be an arbiter violation.
-        const int own = static_cast<int>(
-            cnfg[(DAGU_SPMI_CNFG_OWNER_OFF + 4u * static_cast<uint32_t>(f.ponApid)) / 4u] & 7u);
+        const INT32 own = static_cast<INT32>(
+            cnfg[(DAGU_SPMI_CNFG_OWNER_OFF + 4u * static_cast<UINT32>(f.ponApid)) / 4u] & 7u);
         f.ponOwner = own;
-        if (own != static_cast<int>(DAGU_SPMI_EE)) {
+        if (own != static_cast<INT32>(DAGU_SPMI_EE)) {
             f.ponReadRc = -2;   // this EE does not own the APID
         } else {
-            const uint8_t next = static_cast<uint8_t>(
+            const UINT8 next = static_cast<UINT8>(
                 (f.ponBefore & ~DAGU_PON_REASON_MASK) |
-                ((static_cast<uint32_t>(ponReason) << DAGU_PON_REASON_SHIFT) & DAGU_PON_REASON_MASK));
-            const uint64_t chPhys = DAGU_SPMI_CHNLS_BASE +
-                                    DAGU_SPMI_CHNL_APID_STRIDE * static_cast<uint64_t>(f.ponApid);
+                ((static_cast<UINT32>(ponReason) << DAGU_PON_REASON_SHIFT) & DAGU_PON_REASON_MASK));
+            const UINT64 chPhys = DAGU_SPMI_CHNLS_BASE +
+                                    DAGU_SPMI_CHNL_APID_STRIDE * static_cast<UINT64>(f.ponApid);
             IOMemoryMap *chMap = nullptr;
-            volatile uint32_t *ch = reinterpret_cast<volatile uint32_t *>(
+            volatile UINT32 *ch = reinterpret_cast<volatile UINT32 *>(
                 mapRangeUncached(chPhys, 0x1000u, chMap));
             if (ch) {
                 f.ponReadRc = daguSpmiWrite8(ch, DAGU_PON_SOFT_RB_SPARE, next);
                 if (f.ponReadRc == 0) {
                     // Read back through the observer, which is the only path that reflects what
                     // the PMIC actually latched.
-                    const uint64_t obsPhys = DAGU_SPMI_OBSRVR_BASE +
-                                             DAGU_SPMI_OBS_APID_STRIDE * static_cast<uint64_t>(f.ponApid);
+                    const UINT64 obsPhys = DAGU_SPMI_OBSRVR_BASE +
+                                             DAGU_SPMI_OBS_APID_STRIDE * static_cast<UINT64>(f.ponApid);
                     IOMemoryMap *obsMap = nullptr;
-                    const uintptr_t obsPage = mapRangeUncached(obsPhys & ~0xFFFULL, 0x1000u, obsMap);
-                    volatile uint32_t *obs =
-                        obsPage ? reinterpret_cast<volatile uint32_t *>(obsPage + (obsPhys & 0xFFFu))
+                    const UINTPTR obsPage = mapRangeUncached(obsPhys & ~0xFFFULL, 0x1000u, obsMap);
+                    volatile UINT32 *obs =
+                        obsPage ? reinterpret_cast<volatile UINT32 *>(obsPage + (obsPhys & 0xFFFu))
                                 : nullptr;
                     if (obs) {
-                        const int rc = daguSpmiRead8(obs, DAGU_PON_SOFT_RB_SPARE, &f.ponAfter);
+                        const INT32 rc = daguSpmiRead8(obs, DAGU_PON_SOFT_RB_SPARE, &f.ponAfter);
                         if (rc == 0 && f.ponAfter != next) f.ponReadRc = -3;
                     }
                     if (obsMap) obsMap->release();
@@ -1546,10 +1560,10 @@ static void daguRebootFactsWrite(DaguRebootFacts &f, uint8_t ponReason, uint32_t
     if (cnfgMap) cnfgMap->release();
 
     IOMemoryMap *imemMap = nullptr;
-    const uintptr_t imemVa = mapRangeUncached(DAGU_IMEM_BASE, DAGU_IMEM_SIZE, imemMap);
+    const UINTPTR imemVa = mapRangeUncached(DAGU_IMEM_BASE, DAGU_IMEM_SIZE, imemMap);
     if (imemVa) {
-        volatile uint32_t *rr =
-            reinterpret_cast<volatile uint32_t *>(imemVa + DAGU_IMEM_RESTART_REASON_OFF);
+        volatile UINT32 *rr =
+            reinterpret_cast<volatile UINT32 *>(imemVa + DAGU_IMEM_RESTART_REASON_OFF);
         *rr = imemReason;
         __asm__ volatile("dsb sy" ::: "memory");
         f.imemAfter = *rr;
@@ -1560,14 +1574,14 @@ static void daguRebootFactsWrite(DaguRebootFacts &f, uint8_t ponReason, uint32_t
 
 // Stop the controller before resetting: leaving RUN_STOP set through a PSCI reset makes some
 // SM8250 bootloaders come up with the PHY still trained and fastboot never sees a connect.
-static void daguStopControllerForReboot(DaguUsbHw &hw)
+static VOID daguStopControllerForReboot(DaguUsbHw &hw)
 {
     if (!hw.core) return;
     hw.wr(DWC3_DCTL, hw.rd(DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
     IOSleep(50);
 }
 
-__attribute__((noreturn)) static void daguExecuteReset(DaguUsbHw &hw, bool poweroff)
+__attribute__((noreturn)) static VOID daguExecuteReset(DaguUsbHw &hw, bool poweroff)
 {
     daguStopControllerForReboot(hw);
     // IRQs and FIQs off: the SMC must not be interrupted, and nothing after this returns.
@@ -1585,7 +1599,7 @@ __attribute__((noreturn)) static void daguExecuteReset(DaguUsbHw &hw, bool power
 // Replay the whole resident kernel log into the reply ring. This is the `log` / `replay`
 // command and also the automatic first thing a client sees after it raises DTR, which is what
 // makes `dagu-usb.py monitor` output useful the moment the port opens.
-static void daguReplayKernelLog(DaguSession &s)
+static VOID daguReplayKernelLog(DaguSession &s)
 {
     if (!msgbufp) {
         s.reply.writeStr("[usb] kernel log ring unavailable (msgbufp is null)\r\n");
@@ -1594,12 +1608,12 @@ static void daguReplayKernelLog(DaguSession &s)
     s.reply.writeStr("\r\n[usb] === kernel log begin ===\r\n");
     // Deliberately read from cursor 0: `log` means "give me everything you still have", and the
     // ring is the only history there is.
-    uint64_t seq = 0;
-    char chunk[1024];
-    for (unsigned iter = 0; iter < 2048; ++iter) {
+    UINT64 seq = 0;
+    CHAR8 chunk[1024];
+    for (UINT32 iter = 0; iter < 2048; ++iter) {
         if (s.reply.freeBytes() < sizeof(chunk) + 256u) break;
-        uint64_t nextSeq = seq;
-        const uint32_t got = daguKlogRead(&seq, chunk, sizeof(chunk), &nextSeq);
+        UINT64 nextSeq = seq;
+        const UINT32 got = daguKlogRead(&seq, chunk, sizeof(chunk), &nextSeq);
         seq = nextSeq;
         if (got == 0u) break;
         (void)s.reply.write(chunk, got);
@@ -1609,29 +1623,69 @@ static void daguReplayKernelLog(DaguSession &s)
     s.reply.writeStr("\r\n[usb] === kernel log end ===\r\n");
 }
 
-static void daguHandleCommand(char *raw)
+// DebugUtil v2 runtime controls (`log.*`) write their replies into the same ring the built-in
+// commands use. DaguUsbReplyRing::write is all-or-nothing, so a line that does not fit is
+// dropped instead of being left half-written in the middle of the console reply.
+static VOID usbLogCmdOut(VOID *ctx, const CHAR8 *str)
+{
+    DaguUsbReplyRing *reply = static_cast<DaguUsbReplyRing *>(ctx);
+    if (!reply || !str) return;
+    UINT32 n = 0;
+    while (str[n]) ++n;
+    if (reply->freeBytes() < n) return;
+    (void)reply->write(str, n);
+}
+
+static VOID daguHandleCommand(CHAR8 *raw)
 {
     DaguSession *sp = gSession;
     if (!sp) return;
     DaguSession &s = *sp;
     while (*raw == ' ' || *raw == '\t') ++raw;
     if (!*raw) return;
-    char buf[512];
+    CHAR8 buf[512];
 
+    // DebugUtil's own runtime controls (log.level / log.status / log.list / log.enable /
+    // log.screen / log.help). HandleCommand only claims `log.`-prefixed commands, so the
+    // bare `log` / `replay` console commands below are untouched.
+    if (DebugUtil::HandleCommand(raw, usbLogCmdOut, &s.reply)) {
+        return;
+    }
     if (daguStrEq(raw, "ping")) {
         s.reply.writeStr("[usb] PONG dagu\r\n");
     } else if (daguStrEq(raw, "features")) {
         s.reply.writeStr(
-            "FEATURES: ping help status info uptime usb log replay log.on log.off "
+            "FEATURES: ping help status info uptime usb stats stats.on stats.off "
+            "log replay log.on log.off log.help log.level log.status log.list log.enable log.screen "
             "screen.snapshot screen.start screen.stop screen.configure reboot.probe "
             "reboot reboot.fastboot reboot.bootloader poweroff\r\n");
     } else if (daguStrEq(raw, "help")) {
         s.reply.writeStr(
-            "Commands: ping status info uptime usb log|replay log.on log.off "
+            "Commands: ping status info uptime usb stats stats.on [ms] stats.off "
+            "log|replay log.on log.off "
+            "log.help / log.level <mod> <v|d|i|w|e> <mask> / log.status / log.list / log.enable / log.screen "
             "screen.snapshot screen.start screen.stop screen.configure EDGE FPS "
-            "reboot.probe reboot [normal|bootloader|fastboot] poweroff\r\n");
+            "reboot.probe reboot [normal|bootloader|fastboot] reboot.fastboot reboot.bootloader poweroff\r\n");
+    } else if (daguStrEq(raw, "stats")) {
+        daguUsbQueueStats(s.reply, true);
+    } else if (daguStrEq(raw, "stats.on") || daguStrStarts(raw, "stats.on ")) {
+        UINT32 interval = DaguUsbStatsState::kDefaultIntervalMs;
+        if (daguStrStarts(raw, "stats.on ")) {
+            const CHAR8 *p = raw + 9;
+            bool ok = false;
+            const UINT32 parsed = daguParseUint(p, &ok);
+            if (ok) interval = DaguUsbStatsState::clampInterval(parsed);
+        }
+        s.stats.intervalMs = interval;
+        s.stats.streaming = true;
+        s.stats.nextTick = 0;
+        snprintf(buf, sizeof(buf), "[usb] STATS: streaming enabled interval=%ums\r\n", interval);
+        s.reply.writeStr(buf);
+    } else if (daguStrEq(raw, "stats.off")) {
+        s.stats.streaming = false;
+        s.reply.writeStr("[usb] STATS: streaming disabled\r\n");
     } else if (daguStrEq(raw, "info") || daguStrEq(raw, "uptime") || daguStrEq(raw, "status")) {
-        const uint64_t ms = nowMs();
+        const UINT64 ms = nowMs();
         snprintf(buf, sizeof(buf),
                  "[usb] board=dagu soc=SM8250-AC uptime=%llu.%03llus usb_ev=%u rst=%u cfg=%u "
                  "mps=%u dtr=%u klog_lost=%llu\r\n",
@@ -1677,11 +1731,11 @@ static void daguHandleCommand(char *raw)
         daguUsbQueueGsc1Stop(s.screen, s.reply);
         s.reply.writeStr("[usb] SCREEN: streaming stopped\r\n");
     } else if (daguStrStarts(raw, "screen.configure")) {
-        const char *p = raw + 16;
+        const CHAR8 *p = raw + 16;
         bool ok1 = false;
         bool ok2 = false;
-        const uint32_t edge = daguParseUint(p, &ok1);
-        const uint32_t fps = daguParseUint(p, &ok2);
+        const UINT32 edge = daguParseUint(p, &ok1);
+        const UINT32 fps = daguParseUint(p, &ok2);
         // The bounds are the decoder's, so a client cannot ask for a frame it will reject.
         if (ok1 && edge >= GSC1_MIN_EDGE && edge <= GSC1_MAX_HEIGHT) s.screen.maxEdge = edge;
         if (ok2 && fps >= 1u && fps <= 30u) s.screen.maxFps = fps;
@@ -1699,13 +1753,16 @@ static void daguHandleCommand(char *raw)
                  f.ponOwner, f.ponBefore, f.ponReadRc, f.imemBefore, f.imemReadRc);
         s.reply.writeStr(buf);
     } else if (daguStrEq(raw, "reboot") || daguStrEq(raw, "reboot normal") ||
-               daguStrEq(raw, "reboot bootloader") || daguStrEq(raw, "reboot fastboot") ||
+               daguStrEq(raw, "reboot.normal") ||
+               daguStrEq(raw, "reboot bootloader") || daguStrEq(raw, "reboot.bootloader") ||
+               daguStrEq(raw, "reboot fastboot") || daguStrEq(raw, "reboot.fastboot") ||
                daguStrEq(raw, "poweroff") || daguStrEq(raw, "shutdown")) {
-        uint8_t ponReason = DAGU_PON_REASON_NORMAL;
-        uint32_t imemReason = DAGU_IMEM_REASON_NORMAL;
-        const char *modeName = "normal";
+        UINT8 ponReason = DAGU_PON_REASON_NORMAL;
+        UINT32 imemReason = DAGU_IMEM_REASON_NORMAL;
+        const CHAR8 *modeName = "normal";
         bool poweroff = false;
-        if (daguStrEq(raw, "reboot bootloader") || daguStrEq(raw, "reboot fastboot")) {
+        if (daguStrEq(raw, "reboot bootloader") || daguStrEq(raw, "reboot.bootloader") ||
+            daguStrEq(raw, "reboot fastboot") || daguStrEq(raw, "reboot.fastboot")) {
             ponReason = DAGU_PON_REASON_BOOTLOADER;
             imemReason = DAGU_IMEM_REASON_BOOTLOADER;
             modeName = "bootloader";
@@ -1716,11 +1773,13 @@ static void daguHandleCommand(char *raw)
         // Drop the stream and the pending reply: both are about to become meaningless, and a
         // half-sent GSC1 frame in the pipe would leave the host decoder resynchronizing.
         s.screen.streaming = false;
+        s.stats.streaming = false;
         s.hw.needReplay = false;
         s.reply.reset();
-        char diag[256] = {};
+        CHAR8 diag[256] = {};
         if (poweroff) {
             snprintf(buf, sizeof(buf), "[usb] REBOOT: mode=poweroff executing PSCI_SYSTEM_OFF\r\n");
+            LOG_WARN(TAG_USB, USB_CMD, "reboot request: mode=poweroff, executing PSCI_SYSTEM_OFF\n");
         } else {
             DaguRebootFacts f;
             daguRebootFactsRead(f);
@@ -1731,10 +1790,11 @@ static void daguHandleCommand(char *raw)
                      f.imemReadRc);
             snprintf(buf, sizeof(buf), "[usb] REBOOT: mode=%s %s executing PSCI_SYSTEM_RESET\r\n",
                      modeName, diag);
+            LOG_WARN(TAG_USB, USB_CMD, "reboot request: mode=%s %s, executing PSCI_SYSTEM_RESET\n",
+                     modeName, diag);
         }
         s.pendingReboot = true;
         s.pendingRebootPoweroff = poweroff;
-        IOLog("[dagu usb] %s", buf);
         s.reply.writeStr(buf);
     } else {
         snprintf(buf, sizeof(buf), "[usb] unknown command: %s (try 'help')\r\n", raw);
@@ -1745,12 +1805,12 @@ static void daguHandleCommand(char *raw)
 // ---------------------------------------------------------------------------------------------
 // Event handling.
 
-static void daguHandleDepEvent(DaguSession &s, uint32_t ev)
+static VOID daguHandleDepEvent(DaguSession &s, UINT32 ev)
 {
     DaguUsbHw &hw = s.hw;
-    const unsigned dep = (ev >> 1) & 0x1Fu;
-    const unsigned kind = (ev >> 6) & 0x0Fu;
-    const unsigned status = (ev >> 12) & 0x0Fu;
+    const UINT32 dep = (ev >> 1) & 0x1Fu;
+    const UINT32 kind = (ev >> 6) & 0x0Fu;
+    const UINT32 status = (ev >> 12) & 0x0Fu;
 
     if (dep <= 1u) {
         if (kind == DWC3_DEPEVT_XFERNOTREADY) {
@@ -1769,7 +1829,7 @@ static void daguHandleDepEvent(DaguSession &s, uint32_t ev)
         } else if (hw.ep0Stage == 1) {
             daguUsbCacheRange(hw.dmaVirt + DAGU_USB_DMA_EP0_TRB_OFF, 64u, 2);
             bool setupPending = false;
-            for (unsigned i = 0; i < hw.ep0Trbs; ++i) {
+            for (UINT32 i = 0; i < hw.ep0Trbs; ++i) {
                 if (DWC3_TRB_SIZE_TRBSTS(daguEp0TrbPtr(hw, i)[2]) == DWC3_TRBSTS_SETUP_PENDING) {
                     setupPending = true;
                 }
@@ -1795,14 +1855,14 @@ static void daguHandleDepEvent(DaguSession &s, uint32_t ev)
         hw.ep2RscIdx = 0u;
         daguUsbCacheRange(hw.dmaVirt + DAGU_USB_DMA_EP2_TRB_OFF, 64u, 2);
         daguUsbCacheRange(hw.dmaVirt + DAGU_USB_DMA_EP2_BUF_OFF, hw.bulkMps, 2);
-        volatile uint32_t *t = reinterpret_cast<volatile uint32_t *>(hw.dmaVirt + DAGU_USB_DMA_EP2_TRB_OFF);
+        volatile UINT32 *t = reinterpret_cast<volatile UINT32 *>(hw.dmaVirt + DAGU_USB_DMA_EP2_TRB_OFF);
         // CSP made the controller write the residual length into the TRB's size field.
-        const uint32_t rem = t[2] & DWC3_TRB_SIZE_MASK;
-        const uint32_t got = (rem <= hw.bulkMps) ? (hw.bulkMps - rem) : 0u;
-        const uint8_t *rx = hw.dmaVirt + DAGU_USB_DMA_EP2_BUF_OFF;
+        const UINT32 rem = t[2] & DWC3_TRB_SIZE_MASK;
+        const UINT32 got = (rem <= hw.bulkMps) ? (hw.bulkMps - rem) : 0u;
+        const UINT8 *rx = hw.dmaVirt + DAGU_USB_DMA_EP2_BUF_OFF;
         hw.hostReady = true;
-        for (uint32_t i = 0; i < got; ++i) {
-            const char c = static_cast<char>(rx[i]);
+        for (UINT32 i = 0; i < got; ++i) {
+            const CHAR8 c = static_cast<CHAR8>(rx[i]);
             if (c == '\r' || c == '\n') {
                 if (s.cmdLen > 0) {
                     s.cmdLine[s.cmdLen] = '\0';
@@ -1824,13 +1884,13 @@ static void daguHandleDepEvent(DaguSession &s, uint32_t ev)
     }
 }
 
-static void daguPollUsbEvents(DaguSession &s)
+static VOID daguPollUsbEvents(DaguSession &s)
 {
     DaguUsbHw &hw = s.hw;
-    volatile uint32_t *ring = reinterpret_cast<volatile uint32_t *>(hw.dmaVirt + DAGU_USB_DMA_EVT_OFF);
+    volatile UINT32 *ring = reinterpret_cast<volatile UINT32 *>(hw.dmaVirt + DAGU_USB_DMA_EVT_OFF);
     // Bounded so a storm on the event ring cannot starve the log pump.
-    for (unsigned guard = 0; guard < 64; ++guard) {
-        const uint32_t count = hw.rd(DWC3_GEVNTCOUNT(0)) & 0xFFFCu;
+    for (UINT32 guard = 0; guard < 64; ++guard) {
+        const UINT32 count = hw.rd(DWC3_GEVNTCOUNT(0)) & 0xFFFCu;
         if (!count) break;
         if (count > DAGU_USB_DMA_EVT_BYTES) {
             // A count larger than the ring means the controller advanced past what we drained;
@@ -1840,17 +1900,17 @@ static void daguPollUsbEvents(DaguSession &s)
             continue;
         }
         daguUsbCacheRange(hw.dmaVirt + DAGU_USB_DMA_EVT_OFF, DAGU_USB_DMA_EVT_BYTES, 2);
-        uint32_t left = count;
+        UINT32 left = count;
         while (left >= 4u) {
-            const uint32_t ev = ring[hw.evtOff / 4u];
+            const UINT32 ev = ring[hw.evtOff / 4u];
             ++hw.usbEvents;
             if (ev & 1u) {
-                const unsigned type = (ev >> 8) & 0x0Fu;
+                const UINT32 type = (ev >> 8) & 0x0Fu;
                 if (type == DWC3_DEV_EVENT_RESET) {
                     ++hw.usbResets;
                     s.lastEnumTick = nowMs();
                     if (hw.usbResets == 1u) {
-                        IOLog("[dagu usb] first host USB_RESET received\n");
+                        LOG_DEBUG(TAG_USB, USB_CORE, "first host USB_RESET received\n");
                     }
                     // A bus reset invalidates every queued transfer and the assigned address.
                     daguEndDepTransfer(hw, 2, hw.ep2RscIdx, hw.ep2Armed);
@@ -1862,7 +1922,7 @@ static void daguPollUsbEvents(DaguSession &s)
                 } else if (type == DWC3_DEV_EVENT_CONNECT_DONE) {
                     // The connect speed decides the bulk max packet size, which is baked into
                     // the configuration descriptor the host just read.
-                    const uint32_t spd = hw.rd(DWC3_DSTS) & DWC3_DSTS_CONNECTSPD_MASK;
+                    const UINT32 spd = hw.rd(DWC3_DSTS) & DWC3_DSTS_CONNECTSPD_MASK;
                     hw.bulkMps = (spd == DWC3_DCFG_HIGHSPEED) ? 512u : 64u;
                     s.lastEnumTick = nowMs();
                 } else if (type == DWC3_DEV_EVENT_DISCONNECT) {
@@ -1895,16 +1955,16 @@ static bool daguBringUpController(DaguSession &s)
             static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
             DAGU_USB_DMA_TOTAL, 0xFFFFFFF000ULL);
         if (!hw.dmaDesc || hw.dmaDesc->prepare() != kIOReturnSuccess) {
-            IOLog("[dagu usb] DMA descriptor alloc/prepare failed\n");
+            LOG_ERROR(TAG_USB, USB_CORE, "DMA descriptor alloc/prepare failed\n");
             return false;
         }
         addr64_t segLen = 0;
         hw.dmaPhys = hw.dmaDesc->getPhysicalSegment(0, &segLen);
-        hw.dmaVirt = static_cast<uint8_t *>(hw.dmaDesc->getBytesNoCopy());
+        hw.dmaVirt = static_cast<UINT8 *>(hw.dmaDesc->getBytesNoCopy());
         if (!hw.dmaVirt || !hw.dmaPhys || segLen < DAGU_USB_DMA_TOTAL) {
-            IOLog("[dagu usb] DMA buffer invalid (virt=%p phys=0x%llx len=%llu)\n", hw.dmaVirt,
-                  static_cast<unsigned long long>(hw.dmaPhys),
-                  static_cast<unsigned long long>(segLen));
+            LOG_ERROR(TAG_USB, USB_CORE, "DMA buffer invalid (virt=%p phys=0x%llx len=%llu)\n",
+                      hw.dmaVirt, static_cast<unsigned long long>(hw.dmaPhys),
+                      static_cast<unsigned long long>(segLen));
             return false;
         }
     }
@@ -1917,24 +1977,24 @@ static bool daguBringUpController(DaguSession &s)
         (void)daguUsbConfigureSmmuBypass(hw);
     }
     if (!daguUsbGccAndPhyInit(hw)) {
-        IOLog("[dagu usb] GCC/PHY bring-up failed\n");
+        LOG_ERROR(TAG_USB, USB_CORE, "GCC/PHY bring-up failed\n");
         return false;
     }
 
     if (!hw.core) {
-        hw.core = reinterpret_cast<volatile uint32_t *>(
+        hw.core = reinterpret_cast<volatile UINT32 *>(
             mapRangeUncached(DAGU_USB0_CORE_BASE, DAGU_USB0_CORE_SIZE, hw.coreMap));
         if (!hw.core) {
-            IOLog("[dagu usb] USB0 core map failed\n");
+            LOG_ERROR(TAG_USB, USB_CORE, "USB0 core map failed\n");
             return false;
         }
     }
 
     // Refuse to drive a core this driver does not understand rather than poking its registers.
-    const uint32_t gsnpsid = hw.rd(DWC3_GSNPSID);
-    const uint32_t sid = gsnpsid & DWC3_GSNPSID_MASK;
+    const UINT32 gsnpsid = hw.rd(DWC3_GSNPSID);
+    const UINT32 sid = gsnpsid & DWC3_GSNPSID_MASK;
     if (sid != DWC3_GSNPSID_USB3 && sid != DWC3_GSNPSID_USB31 && sid != DWC3_GSNPSID_USB31_3331) {
-        IOLog("[dagu usb] unexpected GSNPSID=0x%08x\n", gsnpsid);
+        LOG_ERROR(TAG_USB, USB_CORE, "unexpected GSNPSID=0x%08x\n", gsnpsid);
         return false;
     }
 
@@ -1960,7 +2020,7 @@ static bool daguBringUpController(DaguSession &s)
 
     // Core soft reset, then poll for the controller to clear the bit.
     hw.wr(DWC3_DCTL, (hw.rd(DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP) | DWC3_DCTL_CSFTRST);
-    for (unsigned i = 0; i < 100000; ++i) {
+    for (UINT32 i = 0; i < 100000; ++i) {
         if ((hw.rd(DWC3_DCTL) & DWC3_DCTL_CSFTRST) == 0u) break;
         IODelay(5);
     }
@@ -1978,9 +2038,9 @@ static bool daguBringUpController(DaguSession &s)
     // TX FIFO sizing: keep the RAM the bootloader programmed for FIFO 0 and give each endpoint
     // a fixed slice, which is what "tx-fifo-resize" in the DT expects a driver to do.
     {
-        uint32_t fifoAddr = hw.rd(DWC3_GTXFIFOSIZ(0)) & 0xFFFFu;
-        for (unsigned ep = 1; ep <= 15; ++ep) {
-            const uint32_t depth = (ep < 7u) ? 0x0184u : 0x0082u;
+        UINT32 fifoAddr = hw.rd(DWC3_GTXFIFOSIZ(0)) & 0xFFFFu;
+        for (UINT32 ep = 1; ep <= 15; ++ep) {
+            const UINT32 depth = (ep < 7u) ? 0x0184u : 0x0082u;
             hw.wr(DWC3_GTXFIFOSIZ(ep), (fifoAddr << 16) | depth);
             fifoAddr += depth;
         }
@@ -2001,9 +2061,9 @@ static bool daguBringUpController(DaguSession &s)
 
     (void)daguEpCmd(hw, 0, DWC3_DEPCMD_DEPSTARTCFG, 0, 0, 0);
 
-    const uint64_t evtPa = hw.dmaPhys + DAGU_USB_DMA_EVT_OFF;
-    hw.wr(DWC3_GEVNTADRLO(0), static_cast<uint32_t>(evtPa));
-    hw.wr(DWC3_GEVNTADRHI(0), static_cast<uint32_t>(evtPa >> 32));
+    const UINT64 evtPa = hw.dmaPhys + DAGU_USB_DMA_EVT_OFF;
+    hw.wr(DWC3_GEVNTADRLO(0), static_cast<UINT32>(evtPa));
+    hw.wr(DWC3_GEVNTADRHI(0), static_cast<UINT32>(evtPa >> 32));
     hw.wr(DWC3_GEVNTSIZ(0), DAGU_USB_DMA_EVT_BYTES);
     hw.wr(DWC3_GEVNTCOUNT(0), 0u);
     hw.evtOff = 0u;
@@ -2013,15 +2073,16 @@ static bool daguBringUpController(DaguSession &s)
     IOSleep(30);
     hw.wr(DWC3_DCTL, hw.rd(DWC3_DCTL) | DWC3_DCTL_RUN_STOP);
     s.lastEnumTick = nowMs();
-    IOLog("[dagu usb] DWC3 CDC-ACM running gsnpsid=0x%08x dsts=0x%08x smmu_bank=%u smr=0x%08x phy=%u\n",
-          gsnpsid, hw.rd(DWC3_DSTS), hw.smmuBank, hw.smmuOrigSmr, hw.phyInitMode);
+    LOG_INFO(TAG_USB, USB_CORE,
+             "DWC3 CDC-ACM running gsnpsid=0x%08x dsts=0x%08x smmu_bank=%u smr=0x%08x phy=%u\n",
+             gsnpsid, hw.rd(DWC3_DSTS), hw.smmuBank, hw.smmuOrigSmr, hw.phyInitMode);
     return true;
 }
 
 // ---------------------------------------------------------------------------------------------
 // The polled console thread.
 
-static void daguUsbThread(void *arg, wait_result_t waitResult)
+static VOID daguUsbThread(VOID *arg, wait_result_t waitResult)
 {
     (void)arg;
     (void)waitResult;
@@ -2035,32 +2096,32 @@ static void daguUsbThread(void *arg, wait_result_t waitResult)
 
     // Two heap buffers: the reply ring (text waiting for the wire, plus a whole GSC1 frame) and
     // the RGB scratch the encoder writes into. Both are ordinary kernel memory, not DMA.
-    const uint32_t kReplyBytes = DAGU_USB_REPLY_BYTES;
-    const uint32_t kRgbBytes = DAGU_USB_RGB_BYTES;
+    const UINT32 kReplyBytes = DAGU_USB_REPLY_BYTES;
+    const UINT32 kRgbBytes = DAGU_USB_RGB_BYTES;
     s->replyMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kReplyBytes, 4096);
     s->rgbMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kRgbBytes, 4096);
     if (!s->replyMem || !s->rgbMem || s->replyMem->prepare() != kIOReturnSuccess ||
         s->rgbMem->prepare() != kIOReturnSuccess) {
-        IOLog("[dagu usb] reply/RGB buffer alloc failed\n");
+        LOG_ERROR(TAG_USB, USB_CORE, "reply/RGB buffer alloc failed\n");
         return;
     }
-    s->reply.buf = static_cast<uint8_t *>(s->replyMem->getBytesNoCopy());
+    s->reply.buf = static_cast<UINT8 *>(s->replyMem->getBytesNoCopy());
     s->reply.cap = kReplyBytes;
     s->reply.reset();
-    s->screen.init(static_cast<uint8_t *>(s->rgbMem->getBytesNoCopy()), kRgbBytes);
+    s->screen.init(static_cast<UINT8 *>(s->rgbMem->getBytesNoCopy()), kRgbBytes);
 
     if (!daguBringUpController(*s)) return;
 
-    uint8_t *txScratch = static_cast<uint8_t *>(IOMalloc(DAGU_USB_TX_CHUNK));
+    UINT8 *txScratch = static_cast<UINT8 *>(IOMalloc(DAGU_USB_TX_CHUNK));
     if (!txScratch) return;
 
-    const uint64_t bootTick = nowMs();
-    unsigned replugs = 0;
+    const UINT64 bootTick = nowMs();
+    UINT32 replugs = 0;
 
     for (;;) {
         daguPollUsbEvents(*s);
 
-        const uint64_t now = nowMs();
+        const UINT64 now = nowMs();
         // A Bulk IN that never completes would otherwise wedge the console forever; 2 s is far
         // longer than any 16 KiB transfer needs at high speed.
         if (s->hw.ep3Busy && now > s->hw.ep3ArmTick + 2000ULL) {
@@ -2076,7 +2137,8 @@ static void daguUsbThread(void *arg, wait_result_t waitResult)
             s->hw.wr(DWC3_DCTL, s->hw.rd(DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
             IOSleep(50);
             (void)daguBringUpController(*s);
-            IOLog("[dagu usb] fallback Femto v2 HS PHY + UTMI mux replug issued\n");
+            // No event ever arrived, so the PHY state UEFI left behind was not good enough.
+            LOG_WARN(TAG_USB, USB_CORE, "fallback Femto v2 HS PHY + UTMI mux replug issued\n");
         }
 
         if (s->hw.configured && s->hw.hostReady) {
@@ -2087,19 +2149,23 @@ static void daguUsbThread(void *arg, wait_result_t waitResult)
             // Frame pacing only while nothing else is queued, so a screenshot never interleaves
             // with a live log line in the middle of a GSC1 chunk stream.
             if (s->screen.streaming && s->reply.used == 0 && now >= s->screen.nextFrameTick) {
-                const uint32_t interval = 1000u / (s->screen.maxFps ? s->screen.maxFps : 1u);
+                const UINT32 interval = 1000u / (s->screen.maxFps ? s->screen.maxFps : 1u);
                 s->screen.nextFrameTick = now + interval;
                 (void)daguUsbCaptureAndQueueGsc1(s->screen, s->reply, false);
             }
+            if (s->stats.streaming && s->reply.used == 0 && now >= s->stats.nextTick) {
+                s->stats.nextTick = now + s->stats.intervalMs;
+                daguUsbQueueStats(s->reply, false);
+            }
             if (!s->hw.ep3Busy) {
                 if (s->reply.used > 0) {
-                    const uint32_t n = s->reply.pop(txScratch, DAGU_USB_TX_CHUNK);
+                    const UINT32 n = s->reply.pop(txScratch, DAGU_USB_TX_CHUNK);
                     (void)daguStartBulkIn(s->hw, txScratch, n);
                 } else if (s->logStreamEnabled && msgbufp) {
                     // Live streaming is read-only and merely advances a cursor: it never
                     // duplicates the ring, and a slow host only loses its own copies.
-                    uint64_t nextSeq = s->klogCursor;
-                    const uint32_t got = daguKlogRead(&s->klogCursor, reinterpret_cast<char *>(txScratch),
+                    UINT64 nextSeq = s->klogCursor;
+                    const UINT32 got = daguKlogRead(&s->klogCursor, reinterpret_cast<CHAR8 *>(txScratch),
                                                       4096u, &nextSeq);
                     if (got > 0u) {
                         if (daguStartBulkIn(s->hw, txScratch, got)) {
@@ -2145,14 +2211,18 @@ static void daguUsbThread(void *arg, wait_result_t waitResult)
 // so the caller's bring-up order (display -> USB -> touch, as the reference board does it) is
 // preserved. The rail votes happen synchronously here rather than on the thread, because they
 // share the RPMh TCS with the kernel's own clients and must not race a later probe.
-extern "C" void dagu_usb_debug_probe(void)
+extern "C" VOID dagu_usb_debug_probe(void)
 {
-    static int started = 0;
-    unsigned enable = 0;
+    static INT32 started = 0;
+    UINT32 enable = 0;
     if (!PE_parse_boot_argn("dagu-usb", &enable, sizeof(enable)) || !enable) {
         return;
     }
     if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
+    // DebugUtil v2 starts with every mask at zero: open this module's I/W/E bits for all three
+    // USB sub-modules here, then let dagu-log-usb-{v,d,i,w,e} override per level/bitmask.
+    DebugUtil::SetMasks(TAG_USB, MASK_I | MASK_W | MASK_E, MASK_SUB_ALL);
+    DebugUtil::ApplyBootArgs(TAG_USB, MASK_ALL);
     daguUsbVoteRailsOnce();
     thread_t th = nullptr;
     if (kernel_thread_start(daguUsbThread, nullptr, &th) == KERN_SUCCESS && th) {

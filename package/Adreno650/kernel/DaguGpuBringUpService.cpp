@@ -49,11 +49,12 @@ OSDefineMetaClassAndStructors(DaguGpuBringUpService, IOService)
 bool DaguGpuBringUpService::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
-    DebugUtil::InitFromBootArgs();
+    DebugUtil::SetMasks(TAG_GPU, MASK_I | MASK_W | MASK_E, MASK_SUB_ALL);
+    DebugUtil::ApplyBootArgs(TAG_GPU, MASK_ALL);
     INT32 enabled = 0;
     if (PE_parse_boot_argn("dagu-gpu-start", &enabled, sizeof(enabled)) && enabled == 1) {
-        LOG_S_INFO(TAG_GPU, "publish", "DaguGpuBringUpService::start(provider=%s) -> dagu_gpu_start_run\n",
-                   provider && provider->getName() ? provider->getName() : "-");
+        LOG_DEBUG(TAG_GPU, GPU_PUBLISH, "DaguGpuBringUpService::start(provider=%s) -> dagu_gpu_start_run\n",
+                  provider && provider->getName() ? provider->getName() : "-");
         (void)dagu_gpu_start_run();
     }
     return true;
@@ -61,7 +62,7 @@ bool DaguGpuBringUpService::start(IOService *provider)
 
 void DaguGpuBringUpService::stop(IOService *provider)
 {
-    LOG_S_INFO(TAG_GPU, "publish", "DaguGpuBringUpService::stop()\n");
+    LOG_DEBUG(TAG_GPU, GPU_PUBLISH, "DaguGpuBringUpService::stop()\n");
     IOService::stop(provider);
 }
 
@@ -71,12 +72,13 @@ extern "C" void dagu_platform_late_init(void)
 {
     static bool registered = false;
     if (registered) return;
-    DebugUtil::InitFromBootArgs();
+    DebugUtil::SetMasks(TAG_GPU, MASK_I | MASK_W | MASK_E, MASK_SUB_ALL);
+    DebugUtil::ApplyBootArgs(TAG_GPU, MASK_ALL);
 
     /* 这里只登记到 IOCatalogue；不需要 IOResources 实例（内核初始化阶段它可能还不存在，
      * 而 addDrivers 只依赖 catalogue 本身）。 */
     if (!gIOCatalogue) {
-        LOG_S_ERROR(TAG_GPU, "publish", "DaguGpuBringUpService: no IOCatalogue\n");
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH, "DaguGpuBringUpService: no IOCatalogue\n");
         return;
     }
 
@@ -102,9 +104,8 @@ extern "C" void dagu_platform_late_init(void)
     personality->release();
 
     registered = ok;
-    LOG_S_INFO(TAG_GPU, "publish",
-               "DaguGpuBringUpService: registered=%d (IOClass=DaguGpuBringUpService, "
-               "provider=IOResources) — GPU bring-up now runs in IOKit start()\n", (int)ok);
+    LOG_INFO(TAG_GPU, GPU_PUBLISH,
+             "DaguGpuBringUpService registered=%d — GPU bring-up now runs in IOKit start()\n", (int)ok);
 }
 
 #else /* host */

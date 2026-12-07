@@ -6,6 +6,7 @@
 #include "A650Layout.h"
 #include "A650Regs.h"
 #include "A650Io.h"
+#include "DebugUtil/DebugUtil.h"
 #include "A650PlatformData.h"
 #include "A650Power.h"
 #include "A650Smmu.h"
@@ -15,6 +16,7 @@
 #include "GpuDevice.h"
 #include "GpuMock.h"
 #include <cstdio>
+#include <cstring>
 
 /* DebugUtil asks the kernel boot-arg parser for "debug-point-value". Host builds
  * have no PE, so the parser must answer "not present" (BOOL false) and must not
@@ -709,6 +711,113 @@ static VOID A650CpPoisonLatch()
     Check(io.diag_reads == diag_after_hang, "poisoned CP does not re-run RingTimeoutDiag");
 }
 
+/* DebugUtil v2 契约：默认全静默、SetMask/SetMasks/Enable 可逆、子模块位相互独立，
+ * 且控制台命令解析（log.level / log.status / log.list / log.enable）真的能改到 eff。 */
+static constexpr size_t kLogOutCap = 2048;
+static VOID TestDebugUtilV2()
+{
+    /* 默认 eff 全 0：模块尚未 SetMask 前一切受控日志静默。 */
+    BOOL allZero = true;
+    for (UINT32 m = 0; m < (UINT32)MODULE_MAX; ++m) {
+        for (UINT32 l = 0; l < (UINT32)LVL_COUNT; ++l) {
+            if (DebugUtil::eff[m][l] != 0) allZero = false;
+        }
+    }
+    Check(allZero, "DebugUtil eff starts all zero (silent by default)");
+    Check(DebugUtil::ShouldLog<TAG_GPU>(LVL_D, GPU_BO) == false,
+          "ShouldLog is false before any mask is set");
+
+    /* SetMask 单级别：只点亮请求的那一级与子模块位。 */
+    DebugUtil::SetMask(TAG_GPU, LVL_I, DEBUGUTIL_SUB_BIT(GPU_PUBLISH));
+    Check(DebugUtil::ShouldLog<TAG_GPU>(LVL_I, GPU_PUBLISH), "SetMask enables its level+submodule");
+    Check(!DebugUtil::ShouldLog<TAG_GPU>(LVL_I, GPU_BO), "SetMask is submodule specific");
+    Check(!DebugUtil::ShouldLog<TAG_GPU>(LVL_D, GPU_PUBLISH), "SetMask does not leak to other levels");
+
+    /* SetMasks 批量：按 levelMask 一次点亮多级，其它级别保持不动。 */
+    DebugUtil::SetMasks(TAG_GPU, MASK_D | MASK_E,
+                         DEBUGUTIL_SUB_BIT(GPU_BO) | DEBUGUTIL_SUB_BIT(GPU_UM));
+    Check(DebugUtil::ShouldLog<TAG_GPU>(LVL_D, GPU_BO) && DebugUtil::ShouldLog<TAG_GPU>(LVL_E, GPU_BO),
+          "SetMasks sets every requested level");
+    Check(DebugUtil::ShouldLog<TAG_GPU>(LVL_D, GPU_UM), "SetMasks honours the submodule mask");
+    Check(!DebugUtil::ShouldLog<TAG_GPU>(LVL_D, GPU_SMMU), "SetMasks does not set unrequested bits");
+    Check(DebugUtil::ShouldLog<TAG_GPU>(LVL_I, GPU_PUBLISH), "SetMasks leaves other levels untouched");
+
+    /* 子模块位独立过滤：开 GPU_SMMU 不得连带放行 GPU_BO；LVL_D 不影响 LVL_E。 */
+    DebugUtil::SetMask(TAG_GPU, LVL_D, DEBUGUTIL_SUB_BIT(GPU_SMMU));
+    Check(DebugUtil::ShouldLog<TAG_GPU>(LVL_D, GPU_SMMU), "GPU_SMMU passes when enabled");
+    DebugUtil::SetMask(TAG_GPU, LVL_D, DEBUGUTIL_SUB_BIT(GPU_BO));
+    Check(!DebugUtil::ShouldLog<TAG_GPU>(LVL_D, GPU_SMMU),
+          "replacing the D mask drops the previous GPU_SMMU bit");
+    Check(DebugUtil::ShouldLog<TAG_GPU>(LVL_D, GPU_BO), "GPU_BO passes on its own bit");
+    DebugUtil::SetMask(TAG_GPU, LVL_E, DEBUGUTIL_SUB_BIT(GPU_UM));
+    Check(DebugUtil::ShouldLog<TAG_GPU>(LVL_E, GPU_UM) &&
+              !DebugUtil::ShouldLog<TAG_GPU>(LVL_D, GPU_UM),
+          "LVL_D does not affect LVL_E");
+    Check(DebugUtil::GetMask(TAG_GPU, LVL_D) == DEBUGUTIL_SUB_BIT(GPU_BO),
+          "GetMask reports the saved (not effective) mask");
+
+    /* Enable(false) 清空 eff 但保留 saved_；Enable(true) 原样恢复。 */
+    DebugUtil::Enable(false);
+    Check(!DebugUtil::IsEnabled(), "Enable(false) flips the global switch");
+    BOOL cleared = true;
+    for (UINT32 m = 0; m < (UINT32)MODULE_MAX; ++m) {
+        for (UINT32 l = 0; l < (UINT32)LVL_COUNT; ++l) {
+            if (DebugUtil::eff[m][l] != 0) cleared = false;
+        }
+    }
+    Check(cleared, "Enable(false) clears every effective mask");
+    Check(!DebugUtil::ShouldLog<TAG_GPU>(LVL_E, GPU_UM), "ShouldLog is off while disabled");
+
+    /* 关闭期间的 SetMask 只写 saved_，不点亮 eff；重新 Enable 后立即生效。 */
+    DebugUtil::SetMask(TAG_GPU, LVL_W, DEBUGUTIL_SUB_BIT(GPU_CLIENT));
+    Check(!DebugUtil::ShouldLog<TAG_GPU>(LVL_W, GPU_CLIENT),
+          "SetMask while disabled does not turn the bit on");
+    DebugUtil::Enable(true);
+    Check(DebugUtil::IsEnabled(), "Enable(true) flips the switch back");
+    Check(DebugUtil::ShouldLog<TAG_GPU>(LVL_W, GPU_CLIENT), "Enable(true) restores masks set while disabled");
+    Check(DebugUtil::ShouldLog<TAG_GPU>(LVL_D, GPU_BO), "Enable(true) restores earlier masks too");
+
+    /* HandleCommand：输出回调与命令解析。 */
+    static CHAR8 outBuf[kLogOutCap];
+    outBuf[0] = '\0';
+    auto sink = [](VOID *ctx, const CHAR8 *str) {
+        CHAR8 *dst = (CHAR8 *)ctx;
+        const size_t used = std::strlen(dst);
+        if (str != nullptr && used + 1 < kLogOutCap) {
+            std::snprintf(dst + used, kLogOutCap - used, "%s", str);
+        }
+    };
+    Check(DebugUtil::HandleCommand("log.level gpu d 0x200", sink, outBuf), "HandleCommand accepts log.level");
+    Check(std::strstr(outBuf, "[log] ok:") != nullptr, "log.level echoes an ok line");
+    Check(DebugUtil::GetMask(TAG_GPU, LVL_D) == 0x200ull, "log.level wrote the requested mask");
+
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("log.status gpu", sink, outBuf) && std::strstr(outBuf, "[log] enabled=") != nullptr,
+          "log.status reports the global switch");
+    Check(std::strstr(outBuf, "gpu") != nullptr, "log.status echoes the module row");
+
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("log.list gpu", sink, outBuf) &&
+              std::strstr(outBuf, "[log] GPU (gpu) sub-modules") != nullptr,
+          "log.list enumerates the sub-modules");
+    Check(std::strstr(outBuf, "[12] publish") != nullptr, "log.list prints bit numbers and names");
+
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("log.enable 0", sink, outBuf) && !DebugUtil::IsEnabled(),
+          "log.enable 0 disables logging");
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("log.enable 1", sink, outBuf) && DebugUtil::IsEnabled(),
+          "log.enable 1 re-enables logging");
+
+    /* 裸 log（非 log.* 命令）必须交回调用方。 */
+    Check(!DebugUtil::HandleCommand("log", sink, outBuf), "bare 'log' is not a log.* command");
+    Check(!DebugUtil::HandleCommand("reboot", sink, outBuf), "foreign command is rejected");
+
+    /* 收尾：把本次用例改过的 GPU 掩码清零，不影响后续用例。 */
+    DebugUtil::SetMasks(TAG_GPU, MASK_ALL, MASK_SUB_NONE);
+}
+
+
 INT32 main()
 {
     AdapterCallsKit();
@@ -728,6 +837,7 @@ INT32 main()
     A650PageTableContract();
     VtcrEncoding();
     A650CpPoisonLatch();
+    TestDebugUtilV2();
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;
