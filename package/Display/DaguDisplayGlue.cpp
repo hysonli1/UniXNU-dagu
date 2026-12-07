@@ -54,12 +54,20 @@
  * compile line must carry -I <device>/package/common (see scripts/dagu/dagu-gop-display.py). */
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
+#include "DebugUtil/DebugTrace.h"
 
 /* dagu-display-video-physical: the scanout switch that stops the kernel console drawing into
  * the frame buffer once the compositor owns the panel. Serial and msgbuf are unaffected.
  */
 extern "C" int dagu_video_console_active;
 
+/* Optional Monitor Step 2 GOP scanout HUD overlay (weak so display archive stays decoupled). */
+extern "C" VOID dagu_hud_init(VOID) __attribute__((weak));
+extern "C" VOID dagu_hud_register_fb(volatile UINT8 *fb, UINT32 width, UINT32 height,
+                                     UINT32 stride, UINT64 len) __attribute__((weak));
+extern "C" VOID dagu_hud_on_frame(volatile UINT8 *fb, UINT32 width, UINT32 height,
+                                  UINT32 stride, UINT64 len) __attribute__((weak));
+static bool gHudFbRegistered;
 // Bound by scripts/dagu/dagu-gop-display.py: __ZN25IOMobileFramebufferLegacy10gMetaClassE.
 static const UINTPTR kExpectedLegacyMeta = 0xfffffff006b35940ULL;
 static const unsigned kExpectedLegacySize = 0x18a0;
@@ -277,13 +285,11 @@ VOID native_legacy_surface_rejected(UINT64 width, UINT64 height, UINT32 format,
                                     UINT64 memoryLength)
 {
 	if (gSurfaceRejected < 6) {
-	if (gSurfaceRejected < 6) {
 		LOG_WARN(TAG_DISPLAY, DISP_SWAP,
 		         "surface_rejected w=%llu h=%llu fmt=0x%x planes=%u stride=%llu alloc=%llu memlen=%llu display=%ux%u\n",
 		         (unsigned long long)width, (unsigned long long)height, (unsigned)format,
 		         (unsigned)planes, (unsigned long long)stride, (unsigned long long)allocation,
 		         (unsigned long long)memoryLength, (unsigned)gBootWidth, (unsigned)gBootHeight);
-	}
 	}
 	gSurfaceRejected++;
 }
@@ -368,6 +374,20 @@ VOID native_legacy_transfer_observed(IOReturn status, const VOID *request, UINT6
 		dagu_video_console_active = 0;
 		LOG_ALWAYS(TAG_DISPLAY, DISP_GOP, "console released to compositor\n");
 	}
+	if (status == kIOReturnSuccess && gBootVirtual && gBootWidth && gBootHeight) {
+		if (!gHudFbRegistered) {
+			gHudFbRegistered = true;
+			if (dagu_hud_init) dagu_hud_init();
+			if (dagu_hud_register_fb) {
+				dagu_hud_register_fb((volatile UINT8 *)gBootVirtual, gBootWidth, gBootHeight,
+				                     gBootStride, gBootLength);
+			}
+		}
+		if (dagu_hud_on_frame) {
+			dagu_hud_on_frame((volatile UINT8 *)gBootVirtual, gBootWidth, gBootHeight,
+			                  gBootStride, gBootLength);
+		}
+	}
 	if (!gIosurfProbed) {
 		gIosurfProbed = true;
 		dagu_iosurface_probe();
@@ -398,6 +418,9 @@ VOID native_legacy_copy_timing_observed(UINT64 ticks, UINT64 bytes)
 	__atomic_store_n(&gCopyUsLast, us, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&gCopyUsTotal, us, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&gCopyCalls, 1u, __ATOMIC_RELAXED);
+	if (DebugTrace::IsEnabled()) {
+		DebugTrace::Record(TAG_DISPLAY, DISP_PAINT, 1u, (UINT32)us, bytes);
+	}
 }
 VOID native_legacy_retirement_observed(IOService *)
 {
@@ -427,6 +450,7 @@ VOID native_legacy_vsync_observed(unsigned event, unsigned hz)
 	__atomic_fetch_add(&gVsyncEvents, 1u, __ATOMIC_RELAXED);
 	if (event == 1u) {
 		__atomic_fetch_add(&gVsyncSent, 1u, __ATOMIC_RELAXED);
+		TRACE_MARK(TAG_DISPLAY, DISP_VSYNC, 1u, (UINT64)hz);
 	}
 	if (hz != 0u) {
 		__atomic_store_n(&gVsyncHzLast, hz, __ATOMIC_RELAXED);
@@ -852,6 +876,7 @@ extern "C" VOID dagu_backlight_probe(void);
 extern "C" VOID dagu_touch_probe(void);
 extern "C" VOID dagu_buttons_probe(void);
 extern "C" VOID dagu_usb_debug_probe(void);
+extern "C" VOID dagu_power_halt_restart_init(void);
 
 VOID native_legacy_display_late_probe(void)
 {
@@ -885,6 +910,8 @@ VOID native_legacy_display_late_probe(void)
 	dagu_touch_probe();
 	// Physical buttons (Power/Vol-/Vol+ via PM8150 SPMI), gated by dagu-buttons=1 (package/Buttons/).
 	dagu_buttons_probe();
+	// Platform shutdown/restart via SM8250 PSCI 1.1 (package/Power/DaguPlatformReset.cpp).
+	dagu_power_halt_restart_init();
 
 	unsigned phase = 4;
 	PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));

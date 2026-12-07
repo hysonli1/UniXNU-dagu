@@ -11,8 +11,14 @@
  *       log.enable <0|1>
  *       log.screen <0|1>
  *       log.help
+ *       trace.on | trace.off | trace.clear | trace.status
+ *       trace.dump [N] | trace.help
+ *
+ * trace.* 是 DebugTrace（16 KiB 静态环形事件流）的热控入口：
+ *   打开打点 → 复现 → trace.dump 取回带时间戳的事件序列。
  */
 #include "DebugUtil/DebugUtil.h"
+#include "DebugUtil/DebugTrace.h"
 
 #if defined(DEBUGUTIL_HOSTED)
 #include <cstdio>
@@ -193,6 +199,18 @@ static VOID PrintHelp(DebugUtil::OutFn out, VOID *ctx)
          "  log.screen <0|1>\n");
 }
 
+static VOID PrintTraceHelp(DebugUtil::OutFn out, VOID *ctx)
+{
+    Emit(out, ctx,
+         "trace commands:\n"
+         "  trace.on                 enable the trace ring\n"
+         "  trace.off                disable (keeps the ring contents)\n"
+         "  trace.clear              drop all recorded events\n"
+         "  trace.status             show enabled / capacity / count\n"
+         "  trace.dump [N]           print up to N events (default 64, max 512)\n"
+         "  trace.help\n");
+}
+
 } /* namespace */
 
 bool DebugUtil::HandleCommand(const CHAR8 *line, OutFn out, VOID *ctx)
@@ -205,6 +223,68 @@ bool DebugUtil::HandleCommand(const CHAR8 *line, OutFn out, VOID *ctx)
     CHAR8 cmd[64];
     if (!NextToken(&cur, cmd, sizeof(cmd))) {
         return false;
+    }
+
+    /* trace.* 与 log.* 共用本入口：先分发 trace，命不中就继续走 log 判定。
+     * DebugTrace 是 16 KiB 静态环形事件流，与文本日志的 log.* 互为补充。 */
+    if (ToLowerAscii(cmd[0]) == 't' &&
+        ToLowerAscii(cmd[1]) == 'r' &&
+        ToLowerAscii(cmd[2]) == 'a' &&
+        ToLowerAscii(cmd[3]) == 'c' &&
+        ToLowerAscii(cmd[4]) == 'e' &&
+        cmd[5] == '.') {
+        if (StrEqNoCase(cmd, "trace.help")) {
+            PrintTraceHelp(out, ctx);
+            return true;
+        }
+
+        if (StrEqNoCase(cmd, "trace.on")) {
+            DebugTrace::Enable(true);
+            Emit(out, ctx, "[trace] ok: enabled=1\n");
+            return true;
+        }
+
+        if (StrEqNoCase(cmd, "trace.off")) {
+            DebugTrace::Enable(false);
+            Emit(out, ctx, "[trace] ok: enabled=0\n");
+            return true;
+        }
+
+        if (StrEqNoCase(cmd, "trace.clear")) {
+            DebugTrace::Clear();
+            Emit(out, ctx, "[trace] ok: cleared\n");
+            return true;
+        }
+
+        if (StrEqNoCase(cmd, "trace.status")) {
+            CHAR8 buf[128];
+            snprintf(buf, sizeof(buf), "[trace] enabled=%u cap=%u count=%u\n",
+                     DebugTrace::IsEnabled() ? 1u : 0u,
+                     kTraceCapacity,
+                     DebugTrace::GetTotalCount());
+            Emit(out, ctx, buf);
+            return true;
+        }
+
+        if (StrEqNoCase(cmd, "trace.dump")) {
+            UINT32 maxEntries = 64u;
+            CHAR8  nTok[32];
+            if (NextToken(&cur, nTok, sizeof(nTok))) {
+                UINT64 val = 0ULL;
+                if (!ParseMask64(nTok, &val) || val == 0ULL) {
+                    Emit(out, ctx, "[trace] usage: trace.dump [N]  (N = 1..512)\n");
+                    return true;
+                }
+                maxEntries = (val > static_cast<UINT64>(kTraceCapacity))
+                                 ? kTraceCapacity
+                                 : static_cast<UINT32>(val);
+            }
+            DebugTrace::Dump(maxEntries, out, ctx);
+            return true;
+        }
+
+        Emit(out, ctx, "[trace] unknown command (try trace.help)\n");
+        return true;
     }
 
     /* 只接管 log.* 命令，其它命令交回调用方（如 USB 的 stats / shot / reboot） */

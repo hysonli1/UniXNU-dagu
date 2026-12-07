@@ -7,6 +7,7 @@
 #include "A650Pm4.h"
 #include "A650Regs.h"
 #include "DebugUtil/DebugUtil.h"
+#include "DebugUtil/DebugTrace.h"
 #ifdef DAGU_GPU_KERNEL
 #include <mach/mach_time.h>
 #include <kern/clock.h>                 /* absolutetime_to_nanoseconds()：tick→ns 的唯一正解 */
@@ -242,12 +243,18 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
 #endif
     /* 入环 + 等 CP 消费都在 SubmitGate 的 ring 锁内；超时 MMIO 诊断在锁外，
      * 所以走到这里时锁已经放开，后面的 WaitFence 不会再挡别的提交者。 */
+    TRACE_SPAN_BEGIN(tSubmit);
     const Result r = SubmitGate(pkt, n, seq, count,
                                 count ? iovas[0] : 0ull,
                                 count ? bytes[0] : 0u);
-    if (r != Result::Ok) return r;
+    if (r != Result::Ok) {
+        TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 2u, (UINT64)seq);
+        return r;
+    }
     if (fence_out) *fence_out = seq;
-    return WaitFence(seq);
+    const Result wr = WaitFence(seq);
+    TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, wr == Result::Ok ? 1u : 3u, (UINT64)seq);
+    return wr;
 }
 
 Result A650Cp::SubmitDirect(const UINT32 *pkt, UINT32 dwords)

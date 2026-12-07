@@ -7,6 +7,7 @@
 #include "A650Regs.h"
 #include "A650Io.h"
 #include "DebugUtil/DebugUtil.h"
+#include "DebugUtil/DebugTrace.h"
 #include "A650PlatformData.h"
 #include "A650Power.h"
 #include "A650Smmu.h"
@@ -818,6 +819,146 @@ static VOID TestDebugUtilV2()
 }
 
 
+/* DebugTrace 契约：32 B 固定事件、默认关闭、开关可逆、环形覆盖、Snapshot 旧→新、
+ * 读侧不输出半个事件，且 trace.* 串口命令真的能改到 enabled/dump。 */
+static constexpr size_t kTraceOutCap = 8192;
+static VOID TestDebugTrace()
+{
+    Check(sizeof(TraceEvent) == 32, "TraceEvent stays 32 B (512 slots = 16 KiB)");
+    Check(kTraceCapacity == 512u, "trace ring capacity is 512 entries");
+
+    /* 默认关闭：IsEnabled false，Record 不分配槽。 */
+    DebugTrace::Clear();
+    DebugTrace::Enable(false);
+    Check(!DebugTrace::IsEnabled(), "DebugTrace starts disabled");
+    DebugTrace::Record(TAG_GPU, (UINT32)GPU_TRACE, 0xdead, 0, 0xdead);
+    Check(DebugTrace::GetTotalCount() == 0, "Record while disabled records nothing");
+
+    /* 时钟：tick 单调、换算不出 0（host 时钟是纳秒，1 us 级差值至少能换算出值）。 */
+    const UINT64 t0 = DebugTrace::NowTicks();
+    for (volatile UINT32 spin = 0; spin < 200000u; ++spin) { }
+    const UINT64 t1 = DebugTrace::NowTicks();
+    Check(t1 >= t0, "NowTicks is monotonic");
+    Check(DebugTrace::TicksToUs(t1 - t0) < 1000000u, "TicksToUs converts a bounded delta");
+
+    /* 打开后按序打点：序号递增、字段原样保留。 */
+    DebugTrace::Enable(true);
+    Check(DebugTrace::IsEnabled(), "Enable(true) turns the ring on");
+    for (UINT32 i = 0; i < 8; ++i) {
+        DebugTrace::Record(TAG_GPU, (UINT32)GPU_TRACE, 0x100 + i, i * 10u, (UINT64)i);
+    }
+    Check(DebugTrace::GetTotalCount() == 8u, "GetTotalCount tracks recorded events");
+
+    TraceEvent snap[8];
+    const UINT32 n = DebugTrace::Snapshot(snap, 8);
+    Check(n == 8u, "Snapshot returns every recorded event");
+    BOOL ordered = true;
+    for (UINT32 i = 0; i < n; ++i) {
+        if (i > 0 && snap[i].seq != snap[i - 1].seq + 1u) ordered = false;
+        if (snap[i].eventId != 0x100 + i) ordered = false;
+        if (snap[i].durUs != i * 10u) ordered = false;
+        if (snap[i].arg0 != (UINT64)i) ordered = false;
+        if (snap[i].mod != (UINT16)TAG_GPU) ordered = false;
+        if (snap[i].sub != (UINT16)GPU_TRACE) ordered = false;
+        if (snap[i].seq == 0u) ordered = false;
+    }
+    Check(ordered, "Snapshot exports old-to-new with every field intact");
+    Check(DebugTrace::Snapshot(snap, 3) == 3u, "Snapshot honours maxEntries");
+    Check(DebugTrace::Snapshot(snap, 3) && snap[2].eventId == 0x107,
+          "Snapshot keeps the newest entries when capped");
+    Check(DebugTrace::Snapshot(nullptr, 8) == 0u, "Snapshot(null) is a no-op");
+
+    /* 环形覆盖：写满 + 溢出后计数封顶，导出的是最近 512 条。 */
+    DebugTrace::Clear();
+    Check(DebugTrace::GetTotalCount() == 0, "Clear drops every event");
+    Check(DebugTrace::Snapshot(snap, 8) == 0u, "Snapshot after Clear is empty");
+
+    for (UINT32 i = 0; i < kTraceCapacity + 50u; ++i) {
+        DebugTrace::Record(TAG_GPU, (UINT32)GPU_TRACE, i, 0, (UINT64)i);
+    }
+    Check(DebugTrace::GetTotalCount() == kTraceCapacity, "count saturates at capacity");
+
+    static TraceEvent big[kTraceCapacity];
+    Check(DebugTrace::Snapshot(big, kTraceCapacity) == kTraceCapacity,
+          "Snapshot exports the full ring");
+    Check(big[kTraceCapacity - 1].eventId == kTraceCapacity + 49u,
+          "the newest event survives the wrap-around");
+    Check(big[0].eventId == 50u, "the oldest surviving event is the first overwritten slot");
+    BOOL wrapped = true;
+    for (UINT32 i = 1; i < kTraceCapacity; ++i) {
+        if (big[i].seq != big[i - 1].seq + 1u) wrapped = false;
+    }
+    Check(wrapped, "ring order stays contiguous across the wrap-around");
+
+    /* 关闭保留内容：trace.off 后仍可 dump 已记录的事件。 */
+    DebugTrace::Enable(false);
+    Check(DebugTrace::GetTotalCount() == kTraceCapacity, "Enable(false) keeps the ring contents");
+
+    /* Dump：头 + 每条 "#<seq> +<us>us <MOD>::<sub> ev=... dur=... arg=0x..."。 */
+    static CHAR8 outBuf[kTraceOutCap];
+    outBuf[0] = '\0';
+    auto sink = [](VOID *ctx, const CHAR8 *str) {
+        CHAR8 *dst = (CHAR8 *)ctx;
+        const size_t used = std::strlen(dst);
+        if (str != nullptr && used + 1 < kTraceOutCap) {
+            std::snprintf(dst + used, kTraceOutCap - used, "%s", str);
+        }
+    };
+    DebugTrace::Dump(4, sink, outBuf);
+    Check(std::strstr(outBuf, "[trace] enabled=0 cap=512 count=512 shown=4") != nullptr,
+          "Dump prints the summary header");
+    Check(std::strstr(outBuf, "GPU::trace ev=") != nullptr, "Dump resolves module/submodule names");
+    Check(std::strstr(outBuf, "arg=0x%llx") == nullptr, "Dump does not leak a raw format string");
+
+    /* 控制台命令：trace.* 改状态，log.* 行为不受影响。 */
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("trace.on", sink, outBuf), "HandleCommand accepts trace.on");
+    Check(DebugTrace::IsEnabled() && std::strstr(outBuf, "[trace] ok: enabled=1") != nullptr,
+          "trace.on enables the ring and echoes ok");
+
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("trace.status", sink, outBuf) &&
+              std::strstr(outBuf, "[trace] enabled=1 cap=512 count=512") != nullptr,
+          "trace.status reports enabled/cap/count");
+
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("trace.dump 2", sink, outBuf) &&
+              std::strstr(outBuf, "shown=2") != nullptr,
+          "trace.dump N limits the printed events");
+
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("trace.dump 9999", sink, outBuf) &&
+              std::strstr(outBuf, "shown=512") != nullptr,
+          "trace.dump clamps N to the ring capacity");
+
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("trace.clear", sink, outBuf) &&
+              DebugTrace::GetTotalCount() == 0 && std::strstr(outBuf, "[trace] ok: cleared") != nullptr,
+          "trace.clear empties the ring");
+
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("trace.off", sink, outBuf) && !DebugTrace::IsEnabled(),
+          "trace.off disables the ring");
+
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("trace.help", sink, outBuf) &&
+              std::strstr(outBuf, "trace.dump [N]") != nullptr,
+          "trace.help lists the trace commands");
+
+    Check(DebugUtil::HandleCommand("trace.nope", sink, outBuf), "unknown trace.* is consumed");
+    Check(!DebugUtil::HandleCommand("log", sink, outBuf), "bare 'log' still falls through");
+    Check(!DebugUtil::HandleCommand("reboot", sink, outBuf), "foreign command still rejected");
+    outBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("log.status gpu", sink, outBuf) &&
+              std::strstr(outBuf, "[log] enabled=") != nullptr,
+          "log.status keeps working next to trace.*");
+
+    /* 收尾：恢复默认关闭态，不影响后续用例。 */
+    DebugTrace::Enable(false);
+    DebugTrace::Clear();
+    Check(DebugTrace::GetTotalCount() == 0 && !DebugTrace::IsEnabled(), "trace ring is back to idle");
+}
+
 INT32 main()
 {
     AdapterCallsKit();
@@ -838,6 +979,7 @@ INT32 main()
     VtcrEncoding();
     A650CpPoisonLatch();
     TestDebugUtilV2();
+    TestDebugTrace();
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;

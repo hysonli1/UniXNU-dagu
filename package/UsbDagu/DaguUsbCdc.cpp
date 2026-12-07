@@ -30,6 +30,7 @@
 
 #include "DaguUsbCdc.h"
 
+#include "DaguHud.h"
 #include "DaguMonitor.h"
 #include "DaguUsbHw.h"
 #include "DaguUsbWire.h"
@@ -1574,6 +1575,19 @@ static VOID daguRebootFactsWrite(DaguRebootFacts &f, UINT8 ponReason, UINT32 ime
 
 // Stop the controller before resetting: leaving RUN_STOP set through a PSCI reset makes some
 // SM8250 bootloaders come up with the PHY still trained and fastboot never sees a connect.
+static volatile UINT32 *gDaguUsbCoreForReset = nullptr;
+
+// Non-blocking DWC3 stop callable from PlatformPower's PE_halt_restart (including panic/IRQ-off
+// paths where IOSleep is illegal). Drops RUN_STOP and drains the MMIO write.
+extern "C" VOID dagu_usb_quiesce_for_reset(VOID)
+{
+    volatile UINT32 *core = __atomic_load_n(&gDaguUsbCoreForReset, __ATOMIC_ACQUIRE);
+    if (!core) return;
+    volatile UINT32 *dctl = &core[DWC3_DCTL / 4u];
+    *dctl = (*dctl) & ~DWC3_DCTL_RUN_STOP;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 static VOID daguStopControllerForReboot(DaguUsbHw &hw)
 {
     if (!hw.core) return;
@@ -1651,12 +1665,17 @@ static VOID daguHandleCommand(CHAR8 *raw)
     if (DebugUtil::HandleCommand(raw, usbLogCmdOut, &s.reply)) {
         return;
     }
+    if (dagu_hud_handle_command(raw, usbLogCmdOut, &s.reply)) {
+        return;
+    }
     if (daguStrEq(raw, "ping")) {
         s.reply.writeStr("[usb] PONG dagu\r\n");
     } else if (daguStrEq(raw, "features")) {
         s.reply.writeStr(
             "FEATURES: ping help status info uptime usb stats stats.on stats.off "
             "log replay log.on log.off log.help log.level log.status log.list log.enable log.screen "
+            "trace.on trace.off trace.clear trace.status trace.dump trace.help "
+            "hud.on hud.off hud.pos hud.status hud.help "
             "screen.snapshot screen.start screen.stop screen.configure reboot.probe "
             "reboot reboot.fastboot reboot.bootloader poweroff\r\n");
     } else if (daguStrEq(raw, "help")) {
@@ -1664,6 +1683,8 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "Commands: ping status info uptime usb stats stats.on [ms] stats.off "
             "log|replay log.on log.off "
             "log.help / log.level <mod> <v|d|i|w|e> <mask> / log.status / log.list / log.enable / log.screen "
+            "trace.on trace.off trace.clear trace.status trace.dump [N] trace.help "
+            "hud.on hud.off hud.pos <tl|tr|bl|br> hud.status hud.help "
             "screen.snapshot screen.start screen.stop screen.configure EDGE FPS "
             "reboot.probe reboot [normal|bootloader|fastboot] reboot.fastboot reboot.bootloader poweroff\r\n");
     } else if (daguStrEq(raw, "stats")) {
@@ -1988,6 +2009,7 @@ static bool daguBringUpController(DaguSession &s)
             LOG_ERROR(TAG_USB, USB_CORE, "USB0 core map failed\n");
             return false;
         }
+        __atomic_store_n(&gDaguUsbCoreForReset, hw.core, __ATOMIC_RELEASE);
     }
 
     // Refuse to drive a core this driver does not understand rather than poking its registers.
@@ -2110,6 +2132,7 @@ static VOID daguUsbThread(VOID *arg, wait_result_t waitResult)
     s->reply.reset();
     s->screen.init(static_cast<UINT8 *>(s->rgbMem->getBytesNoCopy()), kRgbBytes);
 
+    dagu_hud_init();
     if (!daguBringUpController(*s)) return;
 
     UINT8 *txScratch = static_cast<UINT8 *>(IOMalloc(DAGU_USB_TX_CHUNK));

@@ -51,8 +51,8 @@ FLAGS = [
 
 SOURCES = ["DaguUsbCdc.cpp"]
 HEADERS = ["DaguUsbCdc.h", "DaguUsbHw.h", "DaguUsbWire.h", "DaguUsbCommands.h"]
-MONITOR_SOURCES = ["DaguMonitor.cpp"]
-MONITOR_HEADERS = ["DaguMonitor.h"]
+MONITOR_SOURCES = ["DaguMonitor.cpp", "DaguHud.cpp"]
+MONITOR_HEADERS = ["DaguMonitor.h", "DaguHud.h"]
 
 
 def sha256(path):

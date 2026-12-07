@@ -33,51 +33,62 @@ def main():
     if device is None:
         raise SystemExit("UNIXNU_DEVICE is not set; cannot locate the shim source")
     source = device / "package/Power/PlatformPower.cpp"
+    reset_source = device / "package/Power/DaguPlatformReset.cpp"
     if not source.is_file():
         raise SystemExit(f"shim source missing at {source}")
+    if not reset_source.is_file():
+        raise SystemExit(f"reset source missing at {reset_source}")
 
     out = tree / "build/sheng-platform-power"
     out.mkdir(parents=True, exist_ok=True)
     obj = out / "ShengPlatformPower.o"
+    reset_obj = out / "DaguPlatformReset.o"
 
     record = json.loads((tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit"
                                 "/DEVELOPMENT/IOPlatformExpert.cpo.json")
                        .read_text().strip().rstrip(","))
     values = record["arguments"]
-    command, index = [], 0
-    while index < len(values):
-        value = values[index]
-        if value == record["file"]:
-            command.append(str(source))
-        elif value == "-o":
-            command += ["-o", str(obj)]
-            index += 1
-        elif value in ("-MF", "-MJ"):
-            index += 1
-        elif value == "-Xclang" and values[index + 1].startswith("-W"):
-            index += 1
-        elif not value.startswith("-W") and value not in ("-MD", "-MP"):
-            command.append(value)
-        index += 1
-    # PlatformPower.cpp includes package/common/types.h, which is the only extra -I this shim
-    # needs (the other board archives carry the same one).
-    command += ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-                "-Wno-c99-designator", "-Wno-reorder-init-list",
-                "-Wno-deprecated-declarations",
-                "-fno-sanitize=signed-integer-overflow",
-                "-I", str(tree / ".cache/xnu-work/osfmk"),
-                "-I", str(device / "package/common"),
-                "-mgeneral-regs-only"]
 
-    result = subprocess.run(command, cwd=record["directory"], capture_output=True, text=True)
-    (out / "compile.log").write_text((result.stdout or "") + (result.stderr or ""))
-    if result.returncode:
-        raise SystemExit((result.stdout or "") + (result.stderr or ""))
+    def build_one(src, dst, log_name):
+        command, index = [], 0
+        while index < len(values):
+            value = values[index]
+            if value == record["file"]:
+                command.append(str(src))
+            elif value == "-o":
+                command += ["-o", str(dst)]
+                index += 1
+            elif value in ("-MF", "-MJ"):
+                index += 1
+            elif value == "-Xclang" and values[index + 1].startswith("-W"):
+                index += 1
+            elif not value.startswith("-W") and value not in ("-MD", "-MP"):
+                command.append(value)
+            index += 1
+        command += ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                    "-Wno-c99-designator", "-Wno-reorder-init-list",
+                    "-Wno-deprecated-declarations",
+                    "-fno-sanitize=signed-integer-overflow",
+                    "-I", str(tree / ".cache/xnu-work/osfmk"),
+                    "-I", str(device / "package/common"),
+                    "-I", str(device / "package/Power"),
+                    "-mgeneral-regs-only"]
+        result = subprocess.run(command, cwd=record["directory"], capture_output=True, text=True)
+        (out / log_name).write_text((result.stdout or "") + (result.stderr or ""))
+        if result.returncode:
+            raise SystemExit((result.stdout or "") + (result.stderr or ""))
+
+    build_one(source, obj, "compile.log")
+    build_one(reset_source, reset_obj, "DaguPlatformReset-compile.log")
 
     archive = out / "libShengPlatformPower.a"
     archive.unlink(missing_ok=True)
     subprocess.run(["xcrun", "ar", "rcs", archive, str(obj)], check=True)
-    print(f"PMGR shim: {archive}")
+
+    reset_archive = out / "libDaguPowerReset.a"
+    reset_archive.unlink(missing_ok=True)
+    subprocess.run(["xcrun", "ar", "rcs", reset_archive, str(reset_obj)], check=True)
+    print(f"PMGR shim: {archive} ; Platform reset: {reset_archive}")
 
 
 if __name__ == "__main__":

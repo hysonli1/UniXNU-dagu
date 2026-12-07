@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Build the device-common module (package/common/DebugUtil).
 
-DebugUtil v2 is four files: DebugTags.def, DebugUtil.h, DebugUtil.cpp and
-DebugConsole.cpp. The two translation units are compiled separately - the
-console command parser stays an independent object so a target that only needs
-logging does not have to pull in the parser - and both go into one archive:
+DebugUtil v2 is five files: DebugTags.def, DebugUtil.h, DebugUtil.cpp,
+DebugConsole.cpp and DebugTrace.h/.cpp. Every translation unit is compiled
+separately - the console command parser and the trace ring stay independent
+objects so a target that only needs logging does not have to pull them in - and
+all of them go into one archive:
 
     build/dagu-common/DebugUtil.o
+    build/dagu-common/DebugTrace.o
     build/dagu-common/DebugConsole.o
-    build/dagu-common/libDaguCommon.a      (ar rcs over both)
+    build/dagu-common/libDaguCommon.a      (ar rcs over all three)
 
 The A650 component expands every member of that archive into its own carrier
 (libDaguA650Gmu.a -> libShengUfs.a), so the kernel gets one copy of DebugUtil and
@@ -72,7 +74,7 @@ def main():
     record = json.loads(record_path.read_text().strip().rstrip(","))
 
     sources = [device / "package/common/DebugUtil" / name
-               for name in ("DebugUtil.cpp", "DebugConsole.cpp")]
+               for name in ("DebugUtil.cpp", "DebugTrace.cpp", "DebugConsole.cpp")]
     for source in sources:
         if not source.is_file():
             raise SystemExit(f"DebugUtil source missing: {source}")

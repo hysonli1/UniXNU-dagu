@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //
 // Minimal PMGR shim for a non-Apple platform.
 //
@@ -20,7 +21,7 @@
  * own spelling. NativeUfs-dagu/native_source_storage_parent.cpp carries the identical definition
  * for the same reason: the symbol is one weak slot, and both TUs must agree on the pointee. */
 extern "C" void (*arm64_platform_sleep_hook)(boolean_t) __attribute__((weak)) = nullptr;
-
+extern "C" VOID dagu_power_halt_restart_init(VOID) __attribute__((weak));
 /* The two virtual overrides keep the exact IOService signature (bool / void): Apple's header
  * declares them, and a differently-spelled override would fail to bind. */
 class ApplePMGRNub : public IOService {
@@ -50,12 +51,14 @@ void ApplePMGRNub::stop(IOService *provider)
 extern "C" void sheng_pmgr_run(void)
 {
     ApplePMGRNub *nub = new ApplePMGRNub;
-    if (nub == nullptr) {
-        return;
+    if (nub != nullptr) {
+        if (nub->init()) {
+            nub->registerService();
+        } else {
+            nub->release();
+        }
     }
-    if (!nub->init()) {
-        nub->release();
-        return;
+    if (dagu_power_halt_restart_init != nullptr) {
+        dagu_power_halt_restart_init();
     }
-    nub->registerService();
 }
