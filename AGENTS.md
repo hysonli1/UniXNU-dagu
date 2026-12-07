@@ -38,10 +38,15 @@
 | XNU 板级补丁 | `patches/xnu/*.patch` + `patches/xnu/series` 登记 |
 | 显示补丁 / Metal 前端 / 转换器补丁 | `patches/dagu-display-*.patch`（`scripts/dagu/dagu-gop-display.py` 打组件副本）、`patches/dagu-gpu-metal-*.patch`（`scripts/dagu/dagu-gpu-metal-{plugin,bridge}-variant.py` 打 staging 副本） |
 | UFS 驱动（vendored，可直接改） | `package/NativeUfs-dagu/`（来源 `UniXNU/ShengUfs@dc3a1d6`） |
-| GPU(A650) / 显示 glue / 日志 | `package/Adreno650/`、`package/Display/`、`package/KeyStore/`、`package/Power/`、`package/common/bootlog/BootLog.cpp`（板级 UEFI `DaguLogDxe` 已移入 `../uefi-dagu/Platforms/Xiaomi/daguPkg/`） |
-| 构建脚本（**15 个**：`scripts/` 根 3 个 + `scripts/dagu/` 12 个，与代码结构绑定） | `scripts/`、`scripts/dagu/`（被 board.toml/configs 引用，随代码提交） |
-| 构建封装 / 取证 / 双系统工具 | `_work/tools/{build,forensics,dual_sys}/`（见 `_work/tools/README.md`） |
+| 自研板级驱动与公共层 | `package/Adreno650/`、`Display/`、`Touch/`、`Backlight/`、`Buttons/`、`UsbDagu/`、`Monitor/`、`KeyStore/`、`Power/`、`common/`（`types.h`、`DebugUtil/`、`bootlog/BootLog.cpp`、`qcom/`；板级 UEFI `DaguLogDxe` 已移入 `../uefi-dagu/Platforms/Xiaomi/daguPkg/`） |
+| 构建脚本（**17 个**：`scripts/` 根 3 个 + `scripts/dagu/` 14 个，与代码结构绑定） | `scripts/`、`scripts/dagu/`（被 board.toml/configs 引用，随代码提交） |
+| 构建封装 / 取证 / 双系统 / 监控工具 | `_work/tools/{build,forensics,dual_sys,monitor}/`（见 `_work/tools/README.md`） |
 | 固件平台代码 / 知识状态决策 | `../uefi-dagu/Platforms/Xiaomi/daguPkg/`；`_work/`（独立 git：`knowledge/`、`modules/`、`decisions.md`、`tools/`） |
+
+### 3.1 编码与日志硬规（新模块强制，2026-12-07 起）
+
+- **类型**：一律 `#include "types.h"`（`package/common/`），用 `UINT*/INT*/UINTN/BOOL/VOID/CHAR8/ADDRESS` 等标准类型，**不手写裸 `uint*_t`/`int*_t`/`size_t`**（仅 IOKit 虚函数覆盖与 `extern "C"` XNU 签名可例外，须就近注释）。
+- **日志**：新模块必须链接 `package/common/DebugUtil`（v2）——先到 `DebugTags.def` 注册 `MODULE_TAG`/`MODULE_SUB`（去 `SUB_` 前缀），入口 `SetMasks` + `ApplyBootArgs`，打印只用 `LOG_VERBOSE/DEBUG/INFO/WARN/ERROR/ALWAYS(TAG, SUB, …)`，**禁止裸 `kprintf` 与旧版 `LOG_S_*`**，并遵守 `INFO` 极简/`DEBUG` 细节/`VERBOSE` 高频的瘦身分级。细则：`_work/knowledge/bringup-playbook.md` §3、阶段门禁 `_work/knowledge/dagu-roadmap.md` §5、决策 `_work/decisions.md` D-019。
 
 ## 4. 提交规范
 
@@ -66,7 +71,7 @@
 - 改 `UniXNU/` 任何文件（含「顺手小修」）；把设备专属文件放进 `UniXNU/`。
 - 未经许可 push / 建 PR / 触发远端发布。
 - 提交 IPSW、kernelcache、磁盘镜像、trust cache、Data seed、厂商固件（清单进 `proprietary-files.txt`）。
-- 手改 `out/` 或 `tree/` 让构建「过」；在 `inputs/` 内增删改；动 `board-bak*.toml`。
+- 手改 `out/` 或 `tree/` 让构建「过」；在 `inputs/` 内增删改。
 
 ## 7. `_work/` 目录树（封闭白名单）
 
@@ -75,7 +80,7 @@ _work/                         # 独立 git 仓；顶层封闭白名单，禁建
 ├── index.md                   # 全局焦点与路由（不写长正文）
 ├── decisions.md               # 重大方向决策（只追加）
 ├── knowledge/                 # 跨模块通用知识
-├── tools/                     # 跨模块通用工具（build / forensics / dual_sys）
+├── tools/                     # 跨模块通用工具（build / forensics / dual_sys / monitor）
 ├── third-party/               # 第三方只读参考
 ├── tmp/                       # 跨模块未知/临时产出兜底（阶段结束清空）
 └── modules/<模块>/            # 按模块归口（代码仓已有 PLAN/ARCHITECTURE 时不重复建）
@@ -90,8 +95,9 @@ _work/                         # 独立 git 仓；顶层封闭白名单，禁建
 | 想知道 | 去哪 |
 |---|---|
 | 现状/下一步/决策 | `_work/index.md`、`_work/decisions.md` |
+| 全机点亮路线图 / 新模块移植规范与硬门禁 | `_work/knowledge/dagu-roadmap.md`、`_work/knowledge/bringup-playbook.md` |
 | 开工/收工/证据/`_work/` 目录规则 | `work-rules.md` |
 | 构建链实测与流程 | `_work/knowledge/build-chain-2026-11-30.md`、`project-mechanics.md` |
 | 硬件事实 / GPU 硬件取证 | `_work/knowledge/hardware.md`、`_work/modules/gpu/` |
-| 工具（构建/取证/双系统） | `_work/tools/README.md` |
+| 工具（构建/取证/双系统/监控） | `_work/tools/README.md` |
 | 历史 | 不保留独立归档；需要时查设备仓 git 历史 |
