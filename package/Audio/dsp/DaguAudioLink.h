@@ -144,9 +144,16 @@ const DaguAudioPhaseBState *dagu_audio_last_phaseb(VOID);
  * reason, GLINK counters) from the ADSP's SMEM/IPCC right now -- `audio.adsp`. */
 VOID dagu_audio_phaseb_refresh(DaguAudioPhaseBState *out);
 
-/* TRUE once the APR channel is open on both sides (the USB commands use it to refuse a ping
- * with a clear message instead of a timeout). */
+/* TRUE while the APR channel is open on both sides *and* the ADSP has not published its
+ * SMP2P FATAL bit (the USB commands use it to refuse a ping with a clear message instead of a
+ * timeout). This is a lock-free read of the state that serviceLink() maintains under the link
+ * lock, so the Phase D period loop may call it at 500 Hz without touching that lock. */
 BOOL dagu_audio_link_open(VOID);
+
+/* TRUE once the ADSP published its SMP2P FATAL bit: the DSP side is gone, so every APR send
+ * fails fast with DaguAudioLinkNotOpen instead of spending its retry budget on a dead link.
+ * A fresh dagu_audio_boot_and_ping() rebuild (PAS boot re-run) clears it. */
+BOOL dagu_audio_link_fatal(VOID);
 
 /* ---- generic APR traffic for the Phase C playback engine (package/Audio/dsp/DaguAudioTone.cpp)
  *

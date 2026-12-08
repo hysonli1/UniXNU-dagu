@@ -10,7 +10,10 @@ keeps every module in it unchanged.
 
 Inputs
   --bundle   the trust bundle the payload would have carried anyway (Apple modules)
-  --trust    build/adreno-metal-plugin/trust.json (cdhash, daemon_cdhash, turnip_cdhash)
+  --trust    build/adreno-metal-plugin/trust.json (cdhash, daemon_cdhash, turnip_cdhash).
+             Optional: a payload that carries no GPU plugin (for example an audio-only one)
+             has nothing to read from it and passes only --extra-cdhash.
+  --extra-cdhash  additional CDHash, repeatable (diagnostic probes, the DaguAudio HAL driver)
 Output
   the same bundle with one owner module prepended
 
@@ -32,7 +35,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--bundle', type=Path, required=True, help='base trust bundle (Apple modules)')
-    parser.add_argument('--trust', type=Path, required=True, help='build/adreno-metal-plugin/trust.json')
+    parser.add_argument('--trust', type=Path,
+                        help='build/adreno-metal-plugin/trust.json (omit when there is no GPU plugin)')
+
     parser.add_argument('--extra-cdhash', action='append', default=[],
                         help='额外的 CDHash（例如诊断探针），可重复')
     parser.add_argument('output', type=Path)
@@ -49,8 +54,15 @@ def main():
     if not modules:
         raise SystemExit('base bundle has no trust modules')
 
-    trust = json.loads(args.trust.read_text())
-    wanted = [trust['cdhash'], trust['daemon_cdhash'], trust['turnip_cdhash'], *args.extra_cdhash]
+    wanted, names = [], []
+    if args.trust is not None:
+        trust = json.loads(args.trust.read_text())
+        wanted += [trust['cdhash'], trust['daemon_cdhash'], trust['turnip_cdhash']]
+        names += ['plugin', 'daemon', 'turnip']
+    wanted += list(args.extra_cdhash)
+    names += ['extra'] * len(args.extra_cdhash)
+    if not wanted:
+        raise SystemExit('nothing to trust: pass --trust, --extra-cdhash, or both')
     hashes = sorted({bytes.fromhex(value) for value in wanted})
     if len(hashes) != len(set(wanted)):
         raise SystemExit('duplicate CDHash in the plugin build')
@@ -76,7 +88,7 @@ def main():
 
     args.output.write_bytes(blob)
     print(f'owner trust bundle: {args.output} ({len(blob)} bytes, {len(ordered)} modules)')
-    for name, value in zip(('plugin', 'daemon', 'turnip'), wanted):
+    for name, value in zip(names, wanted):
         print(f'  {name:7s} {value}')
     print(f'  base    {args.bundle} sha256 {hashlib.sha256(base).hexdigest()[:16]}… (modules unchanged)')
 

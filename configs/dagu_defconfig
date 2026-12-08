@@ -46,7 +46,11 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-
 # refers to its entry points except the board glue (dagu_sensors_probe from Display/DaguDisplayGlue.cpp,
 # dagu_sensors_handle_command from UsbDagu/DaguUsbCdc.cpp via a weak import), so its members are never
 # pulled in without -force_load — same hook and same reason as the buttons/USB archives above.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a -Wl,-force_load,{tree}/build/dagu-sensors/libDaguSensors.a -Wl,-force_load,{tree}/build/sheng-platform-power/libDaguPowerReset.a -Wl,-force_load,{tree}/build/dagu-audio/libDaguAudio.a"
+# M2 Audio Phase D (package/Audio/hal, built by scripts/dagu/dagu-audio-hal.py): DaguAudio /
+# DaguAudioUserClient register their metaclasses from one __mod_init_func slot at early boot, so
+# libDaguAudioHal.a must be force-loaded too. It stays a separate archive because libDaguAudio.a
+# is gated on zero __mod_init_func entries.
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a -Wl,-force_load,{tree}/build/dagu-sensors/libDaguSensors.a -Wl,-force_load,{tree}/build/sheng-platform-power/libDaguPowerReset.a -Wl,-force_load,{tree}/build/dagu-audio/libDaguAudio.a -Wl,-force_load,{tree}/build/dagu-audio-hal/libDaguAudioHal.a"
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
 # Bisect 2026-11-18: off again until the owner-cache round is understood; the
 # PMGR shim (ApplePMGRNub) had never actually been compiled into this board.

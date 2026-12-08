@@ -1,7 +1,7 @@
 #!/bin/sh
 # Host unit tests for package/Audio (no IOKit, no device).
 #
-# Five device-free suites, 1252 checks in total:
+# Seven device-free suites, 1616 checks in total:
 #   1. audio_ipc_fat_test.cpp    the Phase A/A2 protocol and storage cores: SMEM TOC and the
 #                                APPS<->ADSP partition, SMP2P layout, the AOSS QMP read-only
 #                                descriptor and state machine, the ELF32 MDT relocation math
@@ -25,6 +25,15 @@
 #                                frames at 4 channels (including the 36-bit DMA address), the
 #                                channel_mask 4-channel generator, and the engine's published
 #                                geometry/ABI.  321 checks.
+#   6. audio_abi_test.cpp         the DaguAudioAbi.h contract hal/DaguAudioPlugIn.c and the
+#                                kernel user client both compile against: structure sizes, field
+#                                offsets (static_assert), the three control-page regions, 'DGAU'
+#                                byte order and every duplicated constant.  58 checks.
+#   7. audio_stream_test.cpp      the Phase D streaming engine's pure half, linked as a real
+#                                DaguAudioStream.cpp: expand_stereo_to_tdm4's [R,L,L,R] slot
+#                                calibration, consume_ring_to_tdm4 (wrap, 64-bit frame counter,
+#                                partial/full underrun padding, no stale bytes), and
+#                                ticks_per_frame_q32 for 19.2 MHz / 24 MHz / 44.1 kHz.  306 checks.
 #
 # Every suite is built with -Wall -Wextra -Werror against the host SDK, because a warning
 # here is a warning in the kernel build (scripts/dagu/dagu-audio.py compiles the same sources
@@ -153,4 +162,27 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     -o "$OUT/audio-tone-test"
 "$OUT/audio-tone-test"
 
-echo "== audio: all 5 host test suites PASS (339 + 267 + 232 + 93 + 321 = 1252 checks)"
+echo "== audio: DaguAudioAbi.h contract (sizes, offsets, control-page regions, constants)"
+# Suite 6 is header-only: DaguAudioAbi.h is the single contract, so the test needs no object.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
+    -I"$REPO/package/common" \
+    -I"$AUDIO/board" \
+    "$AUDIO/tests/audio_abi_test.cpp" \
+    -o "$OUT/audio-abi-test"
+"$OUT/audio-abi-test"
+
+echo "== audio: Phase D stream engine (stereo->TDM4 expansion, ring drain, host-clock ticks)"
+# DaguAudioStream.cpp is linked as shipped: without KERNEL/DAGU_AUDIO_KERNEL the IOKit half is
+# compiled out, so this pins the three helpers the period loop calls and nothing else.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
+    -I"$REPO/package/common" \
+    -I"$AUDIO/board" \
+    -I"$AUDIO/dsp" \
+    "$AUDIO/tests/audio_stream_test.cpp" \
+    "$AUDIO/dsp/DaguAudioStream.cpp" \
+    -o "$OUT/audio-stream-test"
+"$OUT/audio-stream-test"
+
+echo "== audio: all 7 host test suites PASS (339 + 267 + 232 + 93 + 321 + 58 + 306 = 1616 checks)"

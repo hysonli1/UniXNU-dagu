@@ -15,8 +15,10 @@
  * The IPC transport is the one doorbell the boot already armed: LPASS/GLINK_QMP on GIC SPI 229
  * (DaguAdspLoad.cpp step 4). After the channel opens one kernel thread polls the link every
  * 5 ms; that thread is what serves `audio.ping` minutes after `audio.boot` returned, so the
- * console never has to poll GLINK itself. Link state is guarded by one tiny spin lock because
- * both the poll thread and the console thread enter the state machine.
+ * console never has to poll GLINK itself. Link state is guarded by one blocking IOLock because
+ * the poll thread, the Phase D stream thread, the console thread and the boot thread all enter
+ * the state machine; no caller ever runs in interrupt context, and the open state readers
+ * (dagu_audio_link_open) are lock-free via one cached atomic.
  *
  * D-019: "types.h" spellings only, DebugUtil v2 only, no static constructor (every file-scope
  * object below is a zero-initialised POD). */
@@ -102,9 +104,25 @@ QcomSmemPartition gPart = {};
 volatile UINT8 *gSmemBase = nullptr;
 volatile UINT8 *gIpccBase = nullptr;
 
-/* One spin lock around the GLINK state machine: the poll thread and the console thread both
- * enter qcom_glink_poll()/qcom_glink_send(). Every critical section is a FIFO walk, no I/O. */
-volatile UINT32 gLinkLock = 0u;
+/* One blocking lock around the GLINK state machine -- j716f's g.glinkLock.
+ *
+ * Callers are all kernel threads: linkThread (the 5 ms poll), streamThread (the Phase D period
+ * loop), the Phase C tone thread, the USB console thread and the boot thread. None of them,
+ * and none of the three GLINK callbacks (which run *inside* the lock), is ever in interrupt
+ * context, and every critical section is a bounded FIFO walk: no I/O, no sleeping while held.
+ * A mutex is therefore the right primitive.
+ *
+ * The v16b code busy-waited 200 ms on a hand-rolled flag and then entered the state machine
+ * *without* the lock, which is how linkThread came to race a rebuild. This lock is allocated
+ * once (see ensureLinkLock), never freed, and valid for the life of the kernel. */
+IOLock *gLinkLock = nullptr;
+volatile UINT32 gLinkLockState = 0u; /* 0 = not yet, 1 = allocating, 2 = ready, 3 = failed */
+volatile UINT32 gLinkLockWarned = 0u;
+/* Cached "open on both sides" and ADSP FATAL state. Both are written only under gLinkLock and
+ * read lock-free by dagu_audio_link_open(), which the Phase D engine calls before every
+ * period: taking gLinkLock at 500 Hz starved linkThread on v16b. */
+volatile UINT32 gLinkOpen = 0u;
+volatile UINT32 gLinkFatal = 0u;
 volatile UINT32 gBusy = 0u;
 volatile UINT32 gPollerStarted = 0u;
 volatile UINT32 gPollerRunning = 0u;
@@ -147,21 +165,67 @@ UINT8 gEventPayload[kEventPayloadBytes] = {};
 constexpr UINT32 kMutexBit = 1u;
 constexpr UINT32 kMutexTries = 1000u;
 constexpr UINT32 kMutexDelayUs = 20u;
-constexpr UINT32 kLinkLockTries = 20000u;
-constexpr UINT32 kLinkLockDelayUs = 10u;
 constexpr UINT64 kTcsrWindow = 0x4000ull;
+
+/* Allocates gLinkLock exactly once. The losing racer waits for the winner's IOLockAlloc()
+ * (microseconds) and never proceeds half-initialised: either the lock exists or the sticky
+ * failure state makes unlockLink() a no-op, so a thread can never unlock a lock it does not
+ * own. Runs on kernel threads only, never from a callback. */
+BOOL ensureLinkLock(VOID)
+{
+    for (;;) {
+        const UINT32 state = __atomic_load_n(&gLinkLockState, __ATOMIC_ACQUIRE);
+        if (state == 2u) return true;
+        if (state == 3u) return false;
+
+        if (state == 0u) {
+            UINT32 expected = 0u;
+            if (__atomic_compare_exchange_n(&gLinkLockState, &expected, 1u, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                IOLock *fresh = IOLockAlloc();
+                gLinkLock = fresh;
+                __atomic_store_n(&gLinkLockState, fresh ? 2u : 3u, __ATOMIC_RELEASE);
+                return fresh != nullptr;
+            }
+            continue; /* lost the race: re-read the state */
+        }
+
+        /* state == 1: another thread is inside IOLockAlloc(). Waiting (rather than giving up on
+         * a timer) is what makes lockLink()/unlockLink() a matched pair in every interleaving. */
+        IOSleep(1u);
+    }
+}
 
 VOID lockLink(VOID)
 {
-    for (UINT32 spin = 0; spin < kLinkLockTries; ++spin) {
-        if (__atomic_exchange_n(&gLinkLock, 1u, __ATOMIC_ACQ_REL) == 0u) return;
-        IODelay(kLinkLockDelayUs);
+    if (!ensureLinkLock()) {
+        /* Only reachable when IOLockAlloc() itself failed. Say it once and keep going without
+         * the serialisation instead of pretending to hold a lock (the v16b spin loop returned
+         * as if it had one after 200 ms). The state is sticky, so unlockLink() knows the
+         * difference and never unlocks a lock this thread does not own. */
+        if (__atomic_exchange_n(&gLinkLockWarned, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            LOG_ERROR(TAG_AUDIO, AUDIO_ADSP, "glink: IOLockAlloc failed, state machine unguarded\n");
+        }
+        return;
     }
+    IOLockLock(gLinkLock);
 }
 
 VOID unlockLink(VOID)
 {
-    __atomic_store_n(&gLinkLock, 0u, __ATOMIC_RELEASE);
+    if (gLinkLock) IOLockUnlock(gLinkLock);
+}
+
+/* The ADSP published its SMP2P FATAL bit: no packet we send can be answered any more, so the
+ * cached open state goes false (every APR entry point then fails fast) and the transition is
+ * logged once -- not once per 5 ms poll round. */
+VOID markFatal(UINT32 bits)
+{
+    __atomic_store_n(&gLinkOpen, 0u, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&gLinkFatal, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        LOG_ERROR(TAG_AUDIO, AUDIO_ADSP, "glink: adsp FATAL bits=0x%x, apr traffic stopped\n",
+                  (unsigned)bits);
+    }
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -354,6 +418,11 @@ VOID linkReceive(VOID *context, QcomGlinkChannel *channel, const UINT8 *data, UI
  * copies the link/channel counters into the cached state. Caller holds gLinkLock. */
 INT32 serviceLinkLocked(VOID)
 {
+    /* Mid-rebuild: dagu_audio_boot_and_ping() dropped gAprChannel and qcom_glink_init() /
+     * qcom_glink_open_apr() have not run yet, or the link was never built. No-op so linkThread
+     * can never walk a half-built link. QcomGlink has no NotReady spelling (that header is not
+     * ours to extend); QcomGlinkAgain is exactly "not now, look again next round". */
+    if (!gAprChannel || !gLink.tx.data) return QcomGlinkAgain;
     if (!gLink.rx.data) {
         UINT32 offset = 0u;
         UINT32 size = 0u;
@@ -377,6 +446,12 @@ INT32 serviceLinkLocked(VOID)
      * channel can be open on both sides while the intent grant is still in flight. */
     gPhaseB.remoteIntents = stats.remote_intents;
     gPhaseB.linkRc = rc;
+    /* Publish the cached open state for the lock-free readers. Cleared when the poll found the
+     * link broken, and never true while the ADSP is in FATAL: the stream engine must not keep
+     * queueing WRITE_V2 into a DSP that will not acknowledge them. */
+    const BOOL openNow = rc >= 0 && stats.local_open != 0u && stats.remote_open != 0u &&
+                         __atomic_load_n(&gLinkFatal, __ATOMIC_ACQUIRE) == 0u;
+    __atomic_store_n(&gLinkOpen, openNow ? 1u : 0u, __ATOMIC_RELEASE);
     return rc;
 }
 
@@ -407,7 +482,12 @@ VOID linkThread(VOID *arg, wait_result_t waitResult)
     while (__atomic_load_n(&gPollerRunning, __ATOMIC_ACQUIRE) != 0u) {
         (VOID)drainIpcc();
         UINT32 bits = 0u;
-        if (slaveBits(&bits)) gPhaseB.smp2pBits = bits;
+        if (slaveBits(&bits)) {
+            gPhaseB.smp2pBits = bits;
+            /* Latch the ADSP's FATAL bit here as well as in the boot loop: a crash minutes
+             * after the boot must stop the Phase D writer instead of it hammering a dead DSP. */
+            if ((bits & DAGU_SMP2P_BIT_FATAL) != 0u) markFatal(bits);
+        }
         (VOID)serviceLink();
         IOSleep(DAGU_AUDIO_LINK_POLL_MS);
     }
@@ -540,7 +620,9 @@ INT32 pingLocked(DaguAudioPhaseBState *state)
 /* ---------------------------------------------------------------------------------------------
  * Steps 1-3: boot, SMMU, SMEM items + GLINK init + channel open
  * ------------------------------------------------------------------------------------------- */
-INT32 prepareLink(DaguAudioPhaseBState *state)
+/* Caller holds gLinkLock (see prepareLink): the whole body rebinds gSmemBase, resets the
+ * SMEM descriptor and re-registers the APR channel on a fresh gLink. */
+INT32 prepareLinkLocked(DaguAudioPhaseBState *state)
 {
     gSmemBase = dagu_audio_adsp_smem_window();
     gIpccBase = dagu_audio_adsp_ipcc_window();
@@ -618,6 +700,17 @@ INT32 prepareLink(DaguAudioPhaseBState *state)
     return DaguAudioLinkOk;
 }
 
+/* The rebuild is the one place that mutates gLink / gAprChannel wholesale (qcom_glink_init()
+ * zeroes the link, qcom_glink_open_apr() registers a new channel), so it runs under gLinkLock:
+ * linkThread's 5 ms service round can never walk that half-built state. */
+INT32 prepareLink(DaguAudioPhaseBState *state)
+{
+    lockLink();
+    const INT32 rc = prepareLinkLocked(state);
+    unlockLink();
+    return rc;
+}
+
 INT32 bootAndPingLocked(DaguAudioPhaseBState *state)
 {
     const UINT32 start = nowMs();
@@ -666,7 +759,7 @@ INT32 bootAndPingLocked(DaguAudioPhaseBState *state)
                 (VOID)readCrash();
                 state->crashPresent = gPhaseB.crashPresent;
                 memcpy(state->crashReason, gPhaseB.crashReason, sizeof(state->crashReason));
-                LOG_ERROR(TAG_AUDIO, AUDIO_ADSP, "phase B: adsp FATAL bits=0x%x\n", (unsigned)bits);
+                markFatal(bits);
                 break;
             }
         }
@@ -745,27 +838,37 @@ INT32 dagu_audio_boot_and_ping(DaguAudioPhaseBState *out)
     }
 
     /* A link that is already open is not rebuilt: the ADSP is up, the FIFOs are live, and all
-     * the console asked for is another proof of life. */
+     * the console asked for is another proof of life. A link whose channel still exists but
+     * whose cached state says "down" is either corrupt (qcom_glink_poll latched it) or was
+     * never fully opened: rebuild it, unless the ADSP itself is FATAL -- then only a PAS
+     * reboot helps and the caller must see NotOpen rather than wait for a rebuild. */
     if (gAprChannel != nullptr && gPhaseB.aprRemoteOpen) {
-        INT32 rc = DaguAudioLinkOk;
         (VOID)serviceLink();
         (VOID)readCrash();
         UINT32 bits = 0u;
         if (slaveBits(&bits)) gPhaseB.smp2pBits = bits;
-        if (!dagu_audio_link_open()) {
-            rc = DaguAudioLinkNotOpen;
-        } else {
-            rc = pingLocked(&gPhaseB);
+
+        const BOOL open = dagu_audio_link_open();
+        const BOOL fatal = dagu_audio_link_fatal();
+        if (open || fatal) {
+            const INT32 rc = open ? pingLocked(&gPhaseB) : DaguAudioLinkNotOpen;
+            __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
+            if (out) *out = gPhaseB;
+            return rc;
         }
-        __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
-        if (out) *out = gPhaseB;
-        return rc;
+        /* Not open and not fatal: a rebuild is the only way back, so fall through. */
     }
 
+    /* Fresh rebuild: clear the previous attempt's FATAL latch and the cached open state under
+     * the link lock, then drop the channel pointer (it belongs to gLink; qcom_glink_init()
+     * rebinds it). serviceLinkLocked() treats "no channel" as "not ready" and no-ops, so
+     * linkThread can never walk the half-built link between here and prepareLink(). */
+    lockLink();
+    __atomic_store_n(&gLinkFatal, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLinkOpen, 0u, __ATOMIC_RELEASE);
     memset(&gPhaseB, 0, sizeof(gPhaseB));
-    /* The channel pointer belongs to gLink; qcom_glink_init() re-registers it, so drop it for
-     * the duration of the rebuild. */
     gAprChannel = nullptr;
+    unlockLink();
 
     const INT32 rc = bootAndPingLocked(&gPhaseB);
     __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
@@ -818,31 +921,56 @@ VOID dagu_audio_phaseb_refresh(DaguAudioPhaseBState *out)
     out->rxFifoSize = gPhaseB.rxFifoSize;
 }
 
+/* Lock-free by design: the Phase D engine asks this before every 2 ms period, and the console
+ * and USB paths ask it for a status. gLinkOpen is published by serviceLinkLocked() while it
+ * holds gLinkLock; a TRUE that is one poll round stale is harmless because the send path itself
+ * still serialises on the lock and reports a real error. */
 BOOL dagu_audio_link_open(VOID)
 {
-    if (!gAprChannel) return false;
-    QcomGlinkStats stats = {};
-    lockLink();
-    qcom_glink_stats(&gLink, gAprChannel, &stats);
-    unlockLink();
-    return stats.local_open != 0u && stats.remote_open != 0u;
+    if (__atomic_load_n(&gLinkFatal, __ATOMIC_ACQUIRE) != 0u) return false;
+    return __atomic_load_n(&gLinkOpen, __ATOMIC_ACQUIRE) != 0u;
+}
+
+BOOL dagu_audio_link_fatal(VOID)
+{
+    return __atomic_load_n(&gLinkFatal, __ATOMIC_ACQUIRE) != 0u;
 }
 
 /* ---------------------------------------------------------------------------------------------
  * Generic APR traffic (DaguAudioTone.cpp's command channel)
  * ------------------------------------------------------------------------------------------- */
 
+/* Maps a QcomGlink* transport code to this unit's enum, so the two never mix and a dead link
+ * reaches the caller as DaguAudioLinkNotOpen instead of a generic send failure. */
+static INT32 linkCodeToDagu(INT32 rc)
+{
+    if (rc == QcomGlinkOk) return DaguAudioLinkOk;
+    if (rc == QcomGlinkAgain) return DaguAudioLinkTimeout;
+    if (rc == QcomGlinkNotOpen) return DaguAudioLinkNotOpen;
+    return DaguAudioLinkSendFailed;
+}
+
 /* Queues one packet, retrying while GLINK says "not now". Returns QcomGlinkOk or a
- * QcomGlink* error; the caller maps it to a DaguAudioLink* code so the two enums never mix. */
+ * QcomGlink* error; the caller maps it to a DaguAudioLink* code so the two enums never mix.
+ * Fails fast on a dead link (no channel, ADSP FATAL) instead of spending the whole budget. */
 static INT32 sendWithRetry(const UINT8 *packet, UINT32 length, UINT32 timeout_ms)
 {
+    if (dagu_audio_link_fatal()) return QcomGlinkNotOpen;
+
     const UINT32 start = nowMs();
     INT32 rc = QcomGlinkAgain;
     while ((UINT32)(nowMs() - start) < timeout_ms) {
         lockLink();
+        if (!gAprChannel) {
+            /* Rebuild in progress (dagu_audio_boot_and_ping dropped the channel): tell the
+             * caller the link is not open rather than sending on a stale pointer. */
+            unlockLink();
+            return QcomGlinkNotOpen;
+        }
         rc = qcom_glink_send(&gLink, gAprChannel, packet, length);
         unlockLink();
         if (rc != QcomGlinkAgain) break;
+        if (dagu_audio_link_fatal()) return QcomGlinkNotOpen;
         (VOID)serviceLink();
         IOSleep(DAGU_AUDIO_LINK_POLL_MS);
     }
@@ -862,21 +990,20 @@ UINT32 dagu_audio_link_write_done_count(VOID)
 
 INT32 dagu_audio_link_pump(VOID)
 {
-    if (!gAprChannel) return DaguAudioLinkNotOpen;
+    if (dagu_audio_link_fatal()) return DaguAudioLinkNotOpen;
     (VOID)drainIpcc();
     const INT32 rc = serviceLink();
-    return rc == QcomGlinkOk ? DaguAudioLinkOk : DaguAudioLinkSendFailed;
+    if (rc == QcomGlinkOk) return DaguAudioLinkOk;
+    return rc == QcomGlinkAgain ? DaguAudioLinkNotOpen : DaguAudioLinkSendFailed;
 }
 
 INT32 dagu_audio_link_send_raw(const UINT8 *packet, UINTN length, UINT32 timeout_ms)
 {
     if (!packet || length < DAGU_APR_HDR_BYTES || length > 0xFFFFu) return DaguAudioLinkArgument;
-    if (!gAprChannel || !dagu_audio_link_open()) return DaguAudioLinkNotOpen;
+    if (!dagu_audio_link_open()) return DaguAudioLinkNotOpen;
 
     const UINT32 budget = timeout_ms ? timeout_ms : kSendRetryMs;
-    const INT32 rc = sendWithRetry(packet, (UINT32)length, budget);
-    if (rc == QcomGlinkOk) return DaguAudioLinkOk;
-    return rc == QcomGlinkAgain ? DaguAudioLinkTimeout : DaguAudioLinkSendFailed;
+    return linkCodeToDagu(sendWithRetry(packet, (UINT32)length, budget));
 }
 
 INT32 dagu_audio_link_send_apr(const UINT8 *packet, UINTN length, UINT32 token,
@@ -887,7 +1014,7 @@ INT32 dagu_audio_link_send_apr(const UINT8 *packet, UINTN length, UINT32 token,
     if (rsp_status) *rsp_status = 0u;
     if (rsp_len) *rsp_len = 0u;
     if (!packet || length < DAGU_APR_HDR_BYTES || length > 0xFFFFu) return DaguAudioLinkArgument;
-    if (!gAprChannel || !dagu_audio_link_open()) return DaguAudioLinkNotOpen;
+    if (!dagu_audio_link_open()) return DaguAudioLinkNotOpen;
     if (__atomic_exchange_n(&gSyncBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return DaguAudioLinkBusy;
 
     /* The token to match: the caller's, else the one already in the APR header, else one of
@@ -915,7 +1042,7 @@ INT32 dagu_audio_link_send_apr(const UINT8 *packet, UINTN length, UINT32 token,
     INT32 result = DaguAudioLinkOk;
     const INT32 sent = sendWithRetry(packet, (UINT32)length, sendBudget);
     if (sent != QcomGlinkOk) {
-        result = sent == QcomGlinkAgain ? DaguAudioLinkTimeout : DaguAudioLinkSendFailed;
+        result = linkCodeToDagu(sent);
     } else {
         const UINT32 start = nowMs();
         while (__atomic_load_n(&gSyncDone, __ATOMIC_ACQUIRE) == 0u &&

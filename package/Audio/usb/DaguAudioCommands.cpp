@@ -21,6 +21,8 @@
  *   audio.adsp            the cached Phase B state, refreshed against SMP2P/GLINK now
  *   audio.ping            one more read-only AFE probe on the open APR channel
  *   audio.tone [...]      Phase C: 4-slot tertiary TDM sine, amplified and unamplified forms
+ *   audio.hal             Phase D: HAL mount stage/status, DaguAudio service, host clock,
+ *                         the HAL's volume, and the streaming engine's counters
  *   audio.help            the list above
  *
  * D-019: "types.h" types only, DebugUtil v2 only (this file formats console text, it does not
@@ -29,6 +31,7 @@
 #include "../kernel/DaguAudioProbe.h"
 #include "../dsp/DaguAudioLink.h"
 #include "../dsp/DaguAudioTone.h"
+#include "../dsp/DaguAudioStream.h"
 #include "../amp/DaguAudioAmpProbe.h"
 
 /* The kernel builds with -nostdlibinc, so the libc++ wrappers (<cstdarg>/<cstdio>) are not on
@@ -479,6 +482,63 @@ BOOL runTone(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor
     return true;
 }
 
+/* ---- Phase D: `audio.hal` --------------------------------------------------------- */
+
+/* patches/xnu/dagu-audio-addon-mount.patch exports these two as plain C `int` in kernel .data:
+ * they are the stage/status the audio addon union-mount recorded at boot. Weak, so a kernel
+ * built without the patch still links (they then read as 0/0). D-019 exception: the ABI *is*
+ * the kernel C symbol, so each declaration keeps the patch's exact `int` spelling. */
+extern "C" int dagu_audio_hal_stage __attribute__((weak_import));
+extern "C" int dagu_audio_hal_status __attribute__((weak_import));
+
+/* libDaguAudioHal.a (force-loaded by CONFIG_XNU_EXTRA_LD_ARCHIVES): the DaguAudio IOService the
+ * AudioServerPlugIn opens. Weak for the same reason -- the console links either way. */
+extern "C" BOOL dagu_audio_service_published(VOID) __attribute__((weak_import));
+extern "C" UINT32 dagu_audio_service_client_opens(VOID) __attribute__((weak_import));
+
+/* One `audio.hal` report: the boot's mount result, the service the plug-in will match, the
+ * 19.2 MHz host-clock patch and the streaming engine's drain-side counters. Everything here is
+ * a cached read -- it never touches hardware, so it is safe to run at any time. */
+VOID emitHal(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx)
+{
+    const INT32 stage = (&dagu_audio_hal_stage) ? (INT32)dagu_audio_hal_stage : 0;
+    const INT32 status = (&dagu_audio_hal_status) ? (INT32)dagu_audio_hal_status : 0;
+    emitLine(emit, ctx, "[audio] hal mount: stage=%d status=%d\r\n", (int)stage, (int)status);
+
+    const BOOL published = dagu_audio_service_published ? dagu_audio_service_published() : false;
+    const UINT32 opens =
+        dagu_audio_service_client_opens ? dagu_audio_service_client_opens() : 0u;
+    emitLine(emit, ctx, "[audio] service: published=%u opens=%u\r\n", published ? 1u : 0u,
+             (unsigned)opens);
+
+    const DaguAudioDiag *diag = dagu_audio_stream_diag();
+    DaguAudioStreamStats stats = {};
+    dagu_audio_stream_get_stats(&stats);
+
+    /* host_clock_result is the kern_return_t of DAGU_AUDIO_SEL_SET_HOST_CLOCK (-1/-2 on failure),
+     * host_clock is the value AudioGetHostClockFrequency() now returns. */
+    const UINT64 hostHz = diag ? (UINT64)diag->host_clock : stats.host_clock_hz;
+    const INT32 clockRc = diag ? diag->host_clock_result : -1;
+    emitLine(emit, ctx, "[audio] host_clock: kr=0x%x hz=%llu ticks_q32=0x%llx\r\n",
+             (unsigned)clockRc, (unsigned long long)hostHz,
+             (unsigned long long)stats.ticks_per_frame_q32);
+
+    const UINT32 scalar = diag ? diag->volume_scalar_milli : 0u;
+    const INT32 dbMilli = diag ? diag->volume_db_milli : 0;
+    const UINT32 sets = diag ? diag->volume_sets : 0u;
+    emitLine(emit, ctx, "[audio] volume: scalar=%u/1000 db=%dmB sets=%u\r\n",
+             (unsigned)scalar, (int)dbMilli, (unsigned)sets);
+
+    emitLine(emit, ctx,
+             "[audio] stream: init=%u active=%u starts=%u stops=%u written=%llu consumed=%llu "
+             "sent=%u done=%u underruns=%u silence=%u rc=%d stage=%d\r\n",
+             stats.initialized ? 1u : 0u, stats.out_active ? 1u : 0u, (unsigned)stats.start_count,
+             (unsigned)stats.stop_count, (unsigned long long)stats.out_written,
+             (unsigned long long)stats.out_consumed, (unsigned)stats.periods_sent,
+             (unsigned)stats.periods_done, (unsigned)stats.underruns,
+             (unsigned)stats.silence_periods, (int)stats.last_rc, (int)stats.last_stage);
+}
+
 }  // namespace
 
 extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
@@ -493,15 +553,20 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
     if (!strEqNoCase(family, "audio.help") && !strEqNoCase(family, "audio.survey") &&
         !strEqNoCase(family, "audio.amp") && !strEqNoCase(family, "audio.boot") &&
         !strEqNoCase(family, "audio.adsp") && !strEqNoCase(family, "audio.ping") &&
-        !strEqNoCase(family, "audio.tone")) {
+        !strEqNoCase(family, "audio.tone") && !strEqNoCase(family, "audio.hal")) {
         return false;
+    }
+
+    if (strEqNoCase(family, "audio.hal")) {
+        emitHal(emit, ctx);
+        return true;
     }
 
     if (strEqNoCase(family, "audio.help")) {
         emit(ctx,
              "[audio] commands: audio.survey [run] | audio.amp [probe|nopulse|regs|off] |"
              " audio.tone [mask] [hz] [ms] [gain_db] [slots] [inv] | audio.boot |"
-             " audio.adsp | audio.ping | audio.help\r\n");
+             " audio.adsp | audio.ping | audio.hal | audio.help\r\n");
         emit(ctx,
              "[audio] audio.boot starts the ADSP, opens GLINK \"apr_audio_svc\" and runs one"
              " read-only Q6AFE probe (blocking, ~10 s)\r\n");

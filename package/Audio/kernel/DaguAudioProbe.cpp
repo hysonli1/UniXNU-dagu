@@ -61,6 +61,14 @@ extern "C" INT32 native_ufs_part_find(const CHAR8 *name, UINT32 *lun, UINT64 *fi
 extern "C" INT32 native_ufs_part_read(UINT32 lun, UINT64 lba, UINT32 blocks, VOID *dst)
     __attribute__((weak_import));
 
+/* package/Audio/hal/DaguAudioService.cpp (libDaguAudioHal.a, force-loaded): registers the
+ * `DaguAudio` IOService the AudioServerPlugIn matches. Weak, so a kernel built without the HAL
+ * archive still links and Phase A/B/C keep working. Called synchronously below, before the
+ * survey thread: it only allocates/attaches/registers an IOService (<1 ms, no hardware I/O), and
+ * registering it inside dagu_audio_probe() is what guarantees the object exists in the
+ * IORegistry before userland audiomxd starts looking for it. */
+extern "C" VOID dagu_audio_service_publish(VOID) __attribute__((weak_import));
+
 namespace {
 
 /* ---- windows ------------------------------------------------------------------ */
@@ -625,6 +633,12 @@ extern "C" VOID dagu_audio_probe(VOID)
     if (!PE_parse_boot_argn("dagu-audio", &mask, sizeof(mask))) return;
     if (mask == 0u) return;
     gRequestedMask = mask;
+
+    /* Phase D publish: synchronous and far cheaper than the thread start below, so it runs on the
+     * init thread with the service visible to the IORegistry as early as the boot allows. The
+     * call is idempotent and never blocks, so a second glue path calling dagu_audio_probe() is
+     * harmless. */
+    if (dagu_audio_service_publish) dagu_audio_service_publish();
 
     /* Claim the entry point before anything observable: a second call (another glue path, a
      * re-parse) must not start a second thread, and a failed start releases the claim. */

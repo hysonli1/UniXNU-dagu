@@ -17,6 +17,7 @@ dagu-display-video-physical.patch
 dagu-log-kprintf-panic.patch
 dagu-ufs-storage-runtime.patch
 dagu-gpu-bringup-register.patch
+dagu-audio-addon-mount.patch
 
 # ---- 生效条目说明 ----
 #
@@ -50,3 +51,17 @@ dagu-gpu-bringup-register.patch
 # dagu-ufs-storage-runtime.patch (14 行)
 #     vfsinit 之后调用 native_source_storage_start()，让手工注册的存储类在 root wait
 #     需要它们之前就位。
+# dagu-audio-addon-mount.patch (37 行, 只动 kern_exec.c)
+#     M2 Audio Phase D：在 native_gpu_addon_prepare() 里（native_cryptex_os_view() 之前）按
+#     `audio-addon=1` 把 owner Data 的 /private/var/ngpu/audio 联合挂到
+#     /System/Library/Audio/Plug-Ins/HAL，保留 stock BTAudioHALPlugin.driver 可见（蓝牙音频
+#     不受影响），owner 侧校验 DaguAudio.driver/Info.plist。挂载用 0x600 暂存（与 j716f 参考板同
+#     一个 offset；native_cryptex_os_view 从 0xa00 起，不冲突）。
+#     两个全局 int dagu_audio_hal_stage/status（非 static）供 package/Audio/usb/
+#     DaguAudioCommands.cpp 的 audio.hal 诊断命令读取，经内核符号表导出；构建自检：
+#     xcrun nm -g bsd/kern/kern_exec.o 应为 S _dagu_audio_hal_stage。
+#     ⚠ 门控耦合：该块在 native_gpu_addon_prepare() 的 gpu-addon 早退之后，所以内核参数必须
+#     同时带 gpu-addon=1 与 audio-addon=1（本板 kernel_args 已有 gpu-addon=1）。
+#     ⚠ DaguAudio.driver 从 owner Data 执行，bundle 的 CDHash 必须进 owner trust module：
+#     scripts/dagu/build-dagu-owner-trust.py --extra-cdhash <cdhash>（build-boot.sh 透传
+#     GPU_EXTRA_CDHASH）。

@@ -84,6 +84,7 @@ SOURCES = [
     ("dsp", "DaguAdspLoad.cpp"),
     ("dsp", "DaguAudioLink.cpp"),
     ("dsp", "DaguAudioTone.cpp"),
+    ("dsp", "DaguAudioStream.cpp"),
     ("dsp", "DaguRpmhVote.cpp"),
     ("ipc", "QcomGlink.c"),
     ("ipc", "DaguQ6Apr.c"),
@@ -128,7 +129,18 @@ REQUIRED = ["_dagu_audio_probe", "_dagu_audio_run_survey", "_dagu_audio_last_sur
     "_dagu_audio_amp_dump_regs",
             "_dagu_audio_link_send_apr", "_dagu_audio_link_send_raw",
             "_dagu_audio_link_pump", "_dagu_audio_link_write_done_count",
-            "_dagu_audio_link_set_event_handler"]
+            "_dagu_audio_link_set_event_handler",
+            # Phase D: the streaming engine the DaguAudioUserClient selectors drive, plus the
+            # three pure helpers its period loop calls. `__Z24dagu_audio_stream_memoryj` is
+            # dagu_audio_stream_memory(UINT32) -- the one member outside extern "C" (it returns
+            # an IOMemoryDescriptor* the user client hands to clientMemoryForType).
+            "_dagu_audio_stream_init", "_dagu_audio_stream_request",
+            "_dagu_audio_stream_client_closed", "_dagu_audio_stream_set_host_clock_diag",
+            "_dagu_audio_stream_get_stats", "_dagu_audio_stream_diag",
+            "__Z24dagu_audio_stream_memoryj",
+            "_dagu_audio_stream_expand_stereo_to_tdm4",
+            "_dagu_audio_stream_consume_ring_to_tdm4",
+            "_dagu_audio_stream_ticks_per_frame_q32"]
 
 MOD_INIT_SECTION = "__mod_init_func"
 

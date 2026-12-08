@@ -1,0 +1,37 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7642,6 +7642,12 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ 	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
+ 	native_ls_store_status = removed;
+ }
++
++/* CoreAudio HAL union mount diagnostics, read by package/Audio/usb/DaguAudioCommands.cpp for its
++ * `audio.hal` command. Deliberately global (not static): the console family is a kext, so these two
++ * words have to stay in the kernel symbol table. */
++int dagu_audio_hal_stage = 0;
++int dagu_audio_hal_status = 0;
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -7669,6 +7675,21 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/assets/J120.HEIC",
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/J120.png", &native_gpu_addon3_stage, &native_gpu_addon3_status);
++	/* CoreAudio HAL (Phase D): the owner's DaguAudio.driver over the sealed HAL plug-ins directory.
++	 * The union keeps BTAudioHALPlugin.driver visible, so Bluetooth audio keeps working; the overlay
++	 * itself comes from the boot addon (/private/var/ngpu/audio, written by native_gpu_addon_install)
++	 * and its bundle CDHash has to be in the owner trust module or AMFI refuses it. This sits after
++	 * the gpu-addon gate above, so the boot args carry gpu-addon=1 next to audio-addon=1. */
++	uint32_t audio_addon = 0;
++	if (PE_parse_boot_argn("audio-addon", &audio_addon, sizeof(audio_addon)) && audio_addon == 1) {
++		static const char audio_source[] = "/private/var/ngpu/audio",
++		    audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
++		native_gpu_addon_mount(p, scratch, 0x600, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
++		    "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver",
++		    "/System/Library/Audio/Plug-Ins/HAL/DaguAudio.driver/Info.plist", &dagu_audio_hal_stage,
++		    &dagu_audio_hal_status);
++		printf("[dagu audio] HAL mount stage=%d status=%d\n", dagu_audio_hal_stage, dagu_audio_hal_status);
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
