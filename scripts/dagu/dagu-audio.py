@@ -24,8 +24,8 @@ from the four DMICs for `audio.mic`. The archive holds all of them:
                                      64 KiB DMA sine loop, with the "BCLK first, then the
                                      amplifier" callbacks;
               DaguRpmhVote.cpp        the SM8250 command-db parser and the TCS 1 vote;
-              DaguAudioMic.cpp        Phase E/F: the WCD938x analog-mic path (LPASS votes, Bolero
-                                      MCLKs, DEC2 -> SWR_MICn) and the `audio.mic` diagnostic
+              DaguAudioMic.cpp        Phase E: the WCD938x analog-mic path (LPASS votes, Bolero
+                                      MCLKs, DEC0 -> SWR_MICn) and the `audio.mic` diagnostic
                                       capture that reduces its READ_DONE_V2 periods to levels;
               DaguSwrWcd.cpp          the SoundWire v1.5 master `swr2 @ 0x03230000` and the WCD938x
                                       front end (LPI GPIO 0/1/2 pads, master init, slave
@@ -152,15 +152,15 @@ REQUIRED = ["_dagu_audio_probe", "_dagu_audio_run_survey", "_dagu_audio_last_sur
             "_dagu_audio_stream_expand_stereo_to_tdm4",
             "_dagu_audio_stream_consume_ring_to_tdm4",
             "_dagu_audio_stream_ticks_per_frame_q32",
-            # Phase E: the DMIC capture the console's `audio.mic` drives (hardware setup, DMIC
-            # select, the diagnostic capture and the cached state), the READ_DONE_V2 queue that
+            # Phase E: the analog-mic capture the console's `audio.mic` drives (hardware setup,
+            # ADC select, the diagnostic capture and the cached state), the READ_DONE_V2 queue that
             # capture drains, and the streaming engine's capture-side activity flag `audio.hal`
             # reports. DaguAudioMic.cpp is the only new object; the other two symbols are
             # exported by members already listed above.
             "_dagu_audio_mic_hw_setup", "_dagu_audio_mic_select_dmic",
             "_dagu_audio_mic_capture_test", "_dagu_audio_mic_get_hw_state",
             "_dagu_audio_link_pop_read_done", "_dagu_audio_stream_in_active",
-            # Phase F: the SoundWire/WCD938x unit `audio.wcd` reports. The probe+init, the per-ADC
+            # Phase E: the SoundWire/WCD938x unit `audio.wcd` reports. The probe+init, the per-ADC
             # enable/disable and the command-FIFO register read are the kernel entry points; every
             # other symbol below is the pure register arithmetic audio_wcd_test.cpp pins on the
             # host, exported because it is extern "C" in DaguSwrWcd.h.

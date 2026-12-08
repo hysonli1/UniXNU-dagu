@@ -25,7 +25,7 @@
  *                         the HAL's volume, and the streaming engine's counters
  *   audio.mic [...]       Phase E: the DMIC capture (`audio.mic [dmic] [ms]`, default 2 s of
  *                         DMIC0), `audio.mic select <0..3>` and `audio.mic status`
- *   audio.wcd [reg <hex>] Phase F: bring up `swr2` + the WCD938x and print the codec probe (or
+ *   audio.wcd [reg <hex>] Phase E: bring up `swr2` + the WCD938x and print the codec probe (or
  *                         read one codec register over the command FIFO)
  *   audio.cap [adc] [ms]  Phase E self-test of the HAL *input* path: the mic hw setup, then
  *                         START_IN/STOP_IN on ASM session 2 while polling the capture counters
@@ -113,7 +113,7 @@ VOID emitLine(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *forma
 
 VOID emitAmp(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const DaguAudioAmpSurvey *amp);
 
-/* Defined in the Phase F section below; `audio.mic status` and `audio.hal` fold it in without
+/* Defined in the Phase E section below; `audio.mic status` and `audio.hal` fold it in without
  * touching hardware (it reads DaguSwrWcd's cached probe). */
 VOID emitWcdLine(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx);
 
@@ -573,7 +573,7 @@ VOID emitHal(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx)
              (unsigned)stats.in_resyncs, (int)stats.in_peak, (int)stats.in_last_rc,
              (int)stats.in_last_stage);
 
-    /* Phase F's one-liner: whether the WCD938x came up and which ADC it is feeding. */
+    /* Phase E's one-liner: whether the WCD938x came up and which ADC it is feeding. */
     emitWcdLine(emit, ctx);
 }
 
@@ -669,7 +669,7 @@ BOOL runMic(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor)
     return true;
 }
 
-/* ---- Phase F: `audio.wcd` (DaguSwrWcd) ---------------------------------------------- */
+/* ---- Phase E: `audio.wcd` (DaguSwrWcd) ---------------------------------------------- */
 
 /* Unsigned hexadecimal token, with or without the 0x prefix: `audio.wcd reg 3401` and
  * `audio.wcd reg 0x3401` both name DIGITAL_CHIP_ID0. The codec's SoundWire addresses are 16-bit,

@@ -45,7 +45,7 @@
 #                                register encodings, the three LPI TLMM pad words, the DEC/MUX
 #                                offset math, the DMIC index clamp, the capture geometry and the
 #                                DaguAudioMicSampleStats accumulator `audio.mic` feeds.
-#   9. audio_wcd_test.cpp        the Phase F SoundWire/WCD938x core's pure half, linked as a real
+#   9. audio_wcd_test.cpp        the Phase E SoundWire/WCD938x core's pure half, linked as a real
 #                                DaguSwrWcd.cpp: the SWRM command packing, the 50x2 -> 50x16 frame
 #                                control words and SSP period, the DP port address math, the
 #                                update_bits semantics, the MICBIAS / ADC-gain encodings, the chip
