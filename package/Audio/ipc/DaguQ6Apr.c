@@ -176,6 +176,39 @@ INT32 dagu_apr_decode_asm_write_done(const DaguAprMsg *msg, DaguAprAsmWriteDone 
     return 0;
 }
 
+INT32 dagu_apr_decode_asm_read_done(const DaguAprMsg *msg, DaguAprAsmReadDone *out)
+{
+    /* struct asm_data_event_read_done_v2 (apr_audio-v2.h:7409):
+     *   u32 status, u32 buf_addr_lsw, u32 buf_addr_msw, u32 mem_map_handle,
+     *   u32 total_size, u32 offset, u32 timestamp_lsw, u32 timestamp_msw, u32 flags,
+     *   u32 num_frames, u32 seq_id.
+     * q6asm accepts the 24-byte prefix on its own; num_frames / seq_id only exist in the
+     * longer forms, so they are read conditionally. The struct is zeroed first so no stale
+     * field of a previous event can leak into the caller's frame counters. */
+    if (!msg || !out || msg->opcode != DAGU_ASM_DATA_EVENT_READ_DONE_V2 ||
+        msg->payload_size < 24u)
+        return -1;
+    zero((UINT8 *)out, (UINT32)sizeof(*out));
+    out->status         = get32(msg->payload + 0);
+    out->buf_addr_lsw   = get32(msg->payload + 4);
+    out->buf_addr_msw   = get32(msg->payload + 8);
+    out->mem_map_handle = get32(msg->payload + 12);
+    out->total_size     = get32(msg->payload + 16);
+    out->offset         = get32(msg->payload + 20);
+    if (msg->payload_size >= 40u) out->num_frames = get32(msg->payload + 36);
+    if (msg->payload_size >= 44u) out->seq_id     = get32(msg->payload + 40);
+    return 0;
+}
+
+INT32 dagu_apr_decode_afe_vote_rsp(const DaguAprMsg *msg, DaguAprAfeVoteRsp *out)
+{
+    /* AFE_CMDRSP_LPASS_HW_VOTE payload: the opaque client_handle of this vote. */
+    if (!msg || !out || msg->opcode != DAGU_AFE_CMDRSP_LPASS_HW_VOTE || msg->payload_size < 4u)
+        return -1;
+    out->client_handle = get32(msg->payload + 0);
+    return 0;
+}
+
 INT32 dagu_apr_decode_probe_rsp(const DaguAprMsg *msg, DaguAprProbeRsp *out)
 {
     if (!msg || !out) return -1;
@@ -360,6 +393,64 @@ UINT32 dagu_q6afe_build_clock_set(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 c
     put16(p + 12, (UINT16)DAGU_AFE_CLK_ATTRI_COUPLE_NO);
     put16(p + 14, (UINT16)DAGU_AFE_CLK_ROOT_DEFAULT);
     put32(p + 16, enable != 0u ? 1u : 0u);
+    return total;
+}
+
+UINT32 dagu_q6afe_build_cdc_dma_cfg(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
+                                    UINT32 sample_rate, UINT16 bit_width, UINT16 num_channels,
+                                    UINT16 active_ch_mask)
+{
+    /* struct afe_param_id_cdc_dma_cfg (apr_audio-v2.h, 16 bytes packed):
+     *   u32 minor_version, u32 sample_rate, u16 bit_width, u16 data_format,
+     *   u16 num_channels, u16 active_ch_mask. A zero active_ch_mask means "the low
+     *   num_channels bits", which is what a freshly opened DMIC port needs. */
+    UINT8 param[16];
+    UINT16 mask;
+    if (num_channels == 0u || num_channels > 8u) return 0;
+    mask = active_ch_mask != 0u ? active_ch_mask : (UINT16)((1u << num_channels) - 1u);
+    zero(param, sizeof param);
+    put32(param + 0, DAGU_AFE_API_VERSION_CODEC_DMA_CONFIG);
+    put32(param + 4, sample_rate);
+    put16(param + 8, bit_width);
+    put16(param + 10, (UINT16)DAGU_AFE_LINEAR_PCM_DATA);
+    put16(param + 12, num_channels);
+    put16(param + 14, mask);
+    return dagu_q6afe_build_set_param_v2(dst, cap, token, port_id,
+                                        DAGU_AFE_MODULE_AUDIO_DEV_INTERFACE,
+                                        DAGU_AFE_PARAM_CODEC_DMA_CONFIG, param,
+                                        (UINT16)sizeof param);
+}
+
+UINT32 dagu_q6afe_build_lpass_hw_vote(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 hw_block_id,
+                                      const CHAR8 *client_name)
+{
+    /* struct afe_cmd_remote_lpass_core_hw_vote_request (12 bytes packed):
+     *   u32 hw_block_id, CHAR8 client_name[8] (NUL padded, at most 7 characters). */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 12u;
+    UINT8 *p;
+    UINT32 i;
+    if (!dst || cap < total) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_AFE, 0u, 0u, token, DAGU_AFE_CMD_LPASS_HW_VOTE);
+    p = dst + DAGU_APR_HDR_BYTES;
+    put32(p + 0, hw_block_id);
+    if (client_name) {
+        for (i = 0; i < 7u && client_name[i] != 0; ++i) p[4u + i] = (UINT8)client_name[i];
+    }
+    return total;
+}
+
+UINT32 dagu_q6afe_build_lpass_hw_devote(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 hw_block_id,
+                                        UINT32 client_handle)
+{
+    /* struct afe_cmd_remote_lpass_core_hw_devote_request (8 bytes packed):
+     *   u32 hw_block_id, u32 client_handle (the handle the vote response returned). */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 8u;
+    if (!dst || cap < total) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_AFE, 0u, 0u, token, DAGU_AFE_CMD_LPASS_HW_DEVOTE);
+    put32(dst + DAGU_APR_HDR_BYTES + 0, hw_block_id);
+    put32(dst + DAGU_APR_HDR_BYTES + 4, client_handle);
     return total;
 }
 
@@ -580,6 +671,83 @@ UINT32 dagu_q6asm_build_close(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 sessio
     if (!dst || cap < total) return 0;
     zero(dst, total);
     wr_hdr(dst, total, DAGU_APR_SVC_ASM, port, port, token, DAGU_ASM_STREAM_CMD_CLOSE);
+    return total;
+}
+
+UINT32 dagu_q6asm_build_open_read_v3(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
+                                    UINT8 stream_id, UINT16 bits_per_sample)
+{
+    /* struct asm_stream_cmd_open_read_v3 (apr_audio-v2.h:7870 family, 20-byte payload):
+     *   u32 mode_flags(0 = legacy stream session), u32 src_endpointype(device matrix),
+     *   u32 preprocopo_id(NULL_POPP_TOPOLOGY), u32 enc_fmt_id(PCM V2),
+     *   u16 bits_per_sample, u16 reserved. */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 20u;
+    const UINT16 port = dagu_q6asm_port(session_id, stream_id);
+    UINT8 *p;
+    if (!dst || cap < total) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_ASM, port, port, token, DAGU_ASM_STREAM_CMD_OPEN_READ_V3);
+    p = dst + DAGU_APR_HDR_BYTES;
+    put32(p + 0, 0u);
+    put32(p + 4, (UINT32)DAGU_ASM_END_POINT_DEVICE_MATRIX);
+    put32(p + 8, DAGU_ASM_NULL_POPP_TOPOLOGY);
+    put32(p + 12, DAGU_ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2);
+    put16(p + 16, bits_per_sample);
+    put16(p + 18, 0u);
+    return total;
+}
+
+UINT32 dagu_q6asm_build_enc_cfg_pcm_v2(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
+                                       UINT8 stream_id, UINT16 channels, UINT16 bits_per_sample,
+                                       UINT32 sample_rate)
+{
+    /* struct asm_multi_channel_pcm_enc_cfg_v2 (36-byte payload): the encdec block
+     *   u32 param_id(0x00010DA3 PARAM_ENC_CFG_BLK_V2), u32 enc_cfg_blk_size(28),
+     *   u32 frames_per_buf(0)
+     * followed by asm_multi_channel_pcm_fmt_blk_v2
+     *   u32 fmt_blk_size(20), u16 num_channels, u16 bits_per_sample, u32 sample_rate,
+     *   u16 is_signed(1), u16 reserved, u8 channel_mapping[8]. The mapping uses the same
+     * q6adm/q6asm order as every other dagu builder (1ch = FC, 2ch = FL/FR), so the 1ch and
+     * 2ch frames are byte-identical to the reference board's. */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 36u;
+    const UINT16 port = dagu_q6asm_port(session_id, stream_id);
+    UINT8 *p;
+    if (!dst || cap < total || channels == 0u || channels > 8u) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_ASM, port, port, token,
+           DAGU_ASM_STREAM_CMD_SET_ENCDEC_PARAM);
+    p = dst + DAGU_APR_HDR_BYTES;
+    put32(p + 0, DAGU_ASM_PARAM_ENC_CFG_BLK_V2);
+    put32(p + 4, 28u);  /* enc_cfg_blk_size: fmt block header(8) + its 20 payload bytes */
+    put32(p + 8, 0u);   /* frames_per_buf */
+    put32(p + 12, 20u); /* fmt_blk_size: sizeof(fmt block) - 4 */
+    put16(p + 16, channels);
+    put16(p + 18, bits_per_sample);
+    put32(p + 20, sample_rate);
+    put16(p + 24, 1u); /* is_signed */
+    put16(p + 26, 0u);
+    fill_pcm_channel_map(p + 28, channels);
+    return total;
+}
+
+UINT32 dagu_q6asm_build_read_v2(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
+                                UINT8 stream_id, UINT64 phys_addr, UINT32 mem_map_handle,
+                                UINT32 buf_bytes, UINT32 seq_id)
+{
+    /* struct asm_data_cmd_read_v2 (apr_audio-v2.h, 20-byte payload):
+     *   u32 addr_lsw, u32 addr_msw, u32 mem_map_handle, u32 buf_size, u32 seq_id. */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 20u;
+    const UINT16 port = dagu_q6asm_port(session_id, stream_id);
+    UINT8 *p;
+    if (!dst || cap < total) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_ASM, port, port, token, DAGU_ASM_DATA_CMD_READ_V2);
+    p = dst + DAGU_APR_HDR_BYTES;
+    put32(p + 0, (UINT32)(phys_addr & 0xFFFFFFFFu));
+    put32(p + 4, (UINT32)(phys_addr >> 32));
+    put32(p + 8, mem_map_handle);
+    put32(p + 12, buf_bytes);
+    put32(p + 16, seq_id);
     return total;
 }
 

@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* dagu (Xiaomi Pad 6, SM8250-AC) M2 audio subsystem hardware constants.
+/* dagu (Xiaomi Pad 5 Pro 12.4, SM8250-AC) M2 audio subsystem hardware constants.
  *
  * Everything the ADSP bring-up needs that is board specific and not derivable from a
  * register read: the ADSP PAS/SSCTL identity, the firmware carveout, the SMMU stream
  * matching the LPASS audio devices, the IPCC/GIC doorbell, the SMEM/TOCSR/SMP2P/GLINK
  * item ids of the APPS<->ADSP link, the AOSS QMP and RPMh/RSC windows, the tertiary TDM
- * DAI ids of the four CS35L41, and the boot-arg bits that gate each phase.
+ * DAI ids of the four CS35L41, the Bolero VA/TX macro and the LPI DMIC capture block, and
+ * the boot-arg bits that gate each phase.
  *
  * The values are shared with the j716f reference board (same SM8250 LPASS block); the
  * carveout, PAS id and the TDM DAI ids are dagu specific. No code, no includes beyond the
@@ -80,6 +81,50 @@ extern "C" {
 /* ---- Tertiary TDM (four CS35L41, 48 kHz / 16-bit / 2ch per RX pair) ---- */
 #define DAGU_TDM_TERT_RX0_DAI        0x9020u       /* msm-dai-q6-tdm.36896 */
 #define DAGU_TDM_TERT_RX1_DAI        0x9022u       /* msm-dai-q6-tdm.36898 */
+
+/* ---- Bolero VA/TX macro + LPASS LPI (DMIC) capture (Phase E) ----
+ *
+ * The LPI pinctrl is its own block, separate from the main TLMM: lpi_pinctrl@33c0000 with a
+ * 0x1000 stride per LPI GPIO (qcom,lpi-offset-tbl), so the DMIC clock/data pins are addressed
+ * there and never through the TLMM formula. */
+#define DAGU_LPASS_LPI_TLMM_BASE      0x033C0000ULL   /* fdt.dts:35036 lpi_pinctrl@33c0000 */
+#define DAGU_LPASS_LPI_TLMM_SIZE      0xE000u         /* 14 LPI GPIOs x 0x1000 stride */
+#define DAGU_LPASS_LPI_STRIDE         0x1000u
+#define DAGU_LPASS_VA_MACRO_BASE      0x03370000ULL   /* fdt.dts:34955 va-macro@3370000 */
+#define DAGU_LPASS_VA_MACRO_SIZE      0x1000u
+#define DAGU_LPASS_TX_MACRO_BASE      0x03220000ULL   /* fdt.dts:34818 tx-macro@3220000 */
+#define DAGU_LPASS_TX_MACRO_SIZE      0x1000u
+
+/* DMIC01 = clock on LPI GPIO 6 / data on 7, DMIC23 = clock on 8 / data on 9, function
+ * "func1" (fdt.dts:36781-36890). */
+#define DAGU_LPI_GPIO_DMIC01_CLK      6u
+#define DAGU_LPI_GPIO_DMIC01_DATA     7u
+#define DAGU_LPI_GPIO_DMIC23_CLK      8u
+#define DAGU_LPI_GPIO_DMIC23_DATA     9u
+
+/* Bolero capture defaults. DIV_2P4M is driven by the stock DT's tx-dmic-sample-rate = 2.4 MHz;
+ * the MCLK root is the LPASS audio clock at 19.2 MHz, with 9.6 MHz as the legal fallback root.
+ *
+ * DECIMATOR is 0 (DEC0), not 2. Two reasons, both from the vendor stack:
+ *   - The single-channel paths the vendor actually ships (`va-enroll-mic`, `speaker-mic`) all
+ *     run `TX_CDC_DMA_TX_3` with decimator DEC0 and active_channels_mask 0x01. The pair
+ *     "num_channels = 1, mask = 0x04" (DEC2) does not exist anywhere in the vendor code.
+ *   - DEC0's register block starts at 0x0400/0x0100, so it is also the block every vendor
+ *     reset value and the `bolero_clear_amic_tx_hold()` fixup assume. */
+#define DAGU_BOLERO_DECIMATOR         0u
+#define DAGU_BOLERO_DMIC_DIV_2P4M     2u
+#define DAGU_BOLERO_MCLK_HZ           19200000u
+#define DAGU_BOLERO_MCLK_FALLBACK_HZ  9600000u
+
+/* PCM capture endpoints: TX_CODEC_DMA_TX_3 is the bolero TX macro backend the stock DT wires
+ * the four DMICs to (fdt.dts:34536); VA_CODEC_DMA_TX_0 is the VA macro path
+ * (fdt.dts:34451). */
+#define DAGU_AUDIO_MIC_PORT           0xB037u         /* TX_CODEC_DMA_TX_3 */
+#define DAGU_AUDIO_VA_MIC_PORT        0xB021u         /* VA_CODEC_DMA_TX_0 */
+#define DAGU_AUDIO_MIC_DMIC_COUNT     4u
+#define DAGU_AUDIO_MIC_SAMPLE_RATE    48000u
+#define DAGU_AUDIO_MIC_BITS           16u
+#define DAGU_AUDIO_MIC_CHANNELS       1u
 
 /* ---- Boot-arg mask: one bit per audio bring-up phase ---- */
 #define DAGU_AUDIO_MASK_ADSP_SURVEY  1u            /* read-only SMEM/SMP2P/QMP survey */

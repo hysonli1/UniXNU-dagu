@@ -157,8 +157,8 @@ BOOL dagu_audio_link_fatal(VOID);
 
 /* ---- generic APR traffic for the Phase C playback engine (package/Audio/dsp/DaguAudioTone.cpp)
  *
- * boot_and_ping()/apr_ping() keep the token-matched probe path they always had; these four
- * entry points are the same transport with the payload handed to the caller:
+ * boot_and_ping()/apr_ping() keep the token-matched probe path they always had; the entry
+ * points below are the same transport with the payload handed to the caller:
  *
  *   send_apr()      one packet out, block until the reply carrying `token` comes back (or the
  *                   timeout). Reports the reply opcode, the APR status for a basic response, and
@@ -167,6 +167,10 @@ BOOL dagu_audio_link_fatal(VOID);
  *   send_raw()      one packet out, no reply slot: used for ASM DATA_WRITE_V2, whose completion
  *                   arrives as an unsolicited WRITE_DONE_V2 event.
  *   write_done_count()  cumulative WRITE_DONE_V2 events (the poll helper for a periodic writer).
+ *   read_done_count()   cumulative ASM_DATA_EVENT_READ_DONE_V2 events. The receive callback also
+ *                   captures the last 16 of them for the capture side: pop_read_done() takes one,
+ *                   drain_read_done() throws the backlog away. The queue drops its oldest entry
+ *                   instead of the newest when it overflows.
  *   pump()          one synchronous link service round (IPCC drain + GLINK poll); returns the
  *                   link rc or DaguAudioLinkNotOpen. The 5 ms poll thread does the same thing,
  *                   so a caller that holds its own DMA lock can pace itself with this instead.
@@ -178,8 +182,32 @@ BOOL dagu_audio_link_fatal(VOID);
 typedef VOID (*DaguAudioLinkEventFn)(VOID *context, UINT32 opcode, const UINT8 *payload,
                                     UINT32 length);
 
+/* One ASM_DATA_EVENT_READ_DONE_V2 as it came off the wire (all fields little-endian UINT32).
+ * The opcode is 0x00010D9Au, spelled standalone here because DaguQ6Apr.h belongs to another
+ * owner in this wave.
+ *
+ * Field map of struct asm_data_event_read_done_v2 (apr_audio-v2.h:7409, decoded exactly as
+ * J716fQ6Apr.c:91-106 does): status/buf_addr_lsw/buf_addr_msw/mem_map_handle/total_size/offset
+ * are the mandatory first six words; timestamp_lsw, timestamp_msw and flags follow them; only
+ * the newer 44-byte form carries num_frames (+36) and seq_id (+40). On a shorter payload those
+ * two are 0 -- they are never a timestamp read at the wrong offset. The timestamps and flags
+ * themselves are not kept in this snapshot. */
+typedef struct {
+    UINT32 status;
+    UINT32 buf_addr_lsw;
+    UINT32 buf_addr_msw;
+    UINT32 mem_map_handle;
+    UINT32 total_size;
+    UINT32 offset;
+    UINT32 num_frames;
+    UINT32 seq_id;
+} DaguAudioReadDoneEvent;
+
 VOID dagu_audio_link_set_event_handler(DaguAudioLinkEventFn handler, VOID *context);
 UINT32 dagu_audio_link_write_done_count(VOID);
+UINT32 dagu_audio_link_read_done_count(VOID);
+BOOL dagu_audio_link_pop_read_done(DaguAudioReadDoneEvent *out);
+VOID dagu_audio_link_drain_read_done(VOID);
 INT32 dagu_audio_link_pump(VOID);
 INT32 dagu_audio_link_send_raw(const UINT8 *packet, UINTN length, UINT32 timeout_ms);
 INT32 dagu_audio_link_send_apr(const UINT8 *packet, UINTN length, UINT32 token,

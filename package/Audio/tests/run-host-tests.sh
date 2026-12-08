@@ -1,40 +1,57 @@
 #!/bin/sh
 # Host unit tests for package/Audio (no IOKit, no device).
 #
-# Seven device-free suites, 1616 checks in total:
+# Nine device-free suites. Every one ends with its own summary line ("<n> checks" for eight of
+# them, "<n> passed, <m> failed" for the amplifier suite) and this script parses that count, so
+# the banner below reports what actually ran instead of a hard-coded total that drifts every
+# time a suite grows:
 #   1. audio_ipc_fat_test.cpp    the Phase A/A2 protocol and storage cores: SMEM TOC and the
 #                                APPS<->ADSP partition, SMP2P layout, the AOSS QMP read-only
 #                                descriptor and state machine, the ELF32 MDT relocation math
 #                                against the 37 MiB carveout, and the FAT32/FAT16 reader (plus
-#                                the retail NON-HLOS image when it is present).  339 checks.
+#                                the retail NON-HLOS image when it is present).
 #   2. audio_amp_test.cpp        the CS35L41 register core and the real package/Backlight/
 #                                GeniI2c.c against a fake serial engine: this pins the exact
 #                                frame the amplifier probe issues, plus the Tertiary TDM
 #                                (6.144 MHz BCLK / DSP_A) init, power-up and power-down
-#                                programs and their encodings.  267 checks.
+#                                programs and their encodings.
 #   3. audio_glink_apr_test.cpp  the GLINK state machine over a loopback pair of SMEM FIFOs
-#                                (VERSION/OPEN/intents/TX_DATA/RX_DONE, a corrupt stream) and
-#                                the APR v2 + Q6AFE/Q6ADM/Q6ASM wire layouts, including the
-#                                Phase B probe packet and both of its legal answers. 232 checks.
+#                                (VERSION/OPEN/intents/TX_DATA/RX_DONE, a corrupt stream), the
+#                                APR v2 + Q6AFE/Q6ADM/Q6ASM wire layouts including the Phase B
+#                                probe packet and both of its legal answers, and the Phase E DMIC
+#                                capture builders (CODEC_DMA TX config, remote LPASS HW
+#                                vote/devote, ASM read session, READ_DONE_V2, and the 1-channel
+#                                LIVE_REC ADM open).
 #   4. audio_cmddb_test.cpp      the SM8250 command database (144-byte header, 24-byte
 #                                entries, per-resource ARC level table) and the level-to-index
-#                                rule the ADSP proxy vote depends on.  93 checks.
+#                                rule the ADSP proxy vote depends on.
 #   5. audio_tone_test.cpp       the Phase C playback path: the AFE_SVC_CMD_SET_PARAM clock
 #                                set (0x204, 6,144,000 Hz), the 4-channel / 4-slot / 32-bit
 #                                tertiary TDM frame and its {0,4,8,12} slot mapping, the ADM/ASM
 #                                frames at 4 channels (including the 36-bit DMA address), the
 #                                channel_mask 4-channel generator, and the engine's published
-#                                geometry/ABI.  321 checks.
-#   6. audio_abi_test.cpp         the DaguAudioAbi.h contract hal/DaguAudioPlugIn.c and the
+#                                geometry/ABI.
+#   6. audio_abi_test.cpp        the DaguAudioAbi.h contract hal/DaguAudioPlugIn.c and the
 #                                kernel user client both compile against: structure sizes, field
 #                                offsets (static_assert), the three control-page regions, 'DGAU'
-#                                byte order and every duplicated constant.  58 checks.
-#   7. audio_stream_test.cpp      the Phase D streaming engine's pure half, linked as a real
+#                                byte order and every duplicated constant.
+#   7. audio_stream_test.cpp     the Phase D streaming engine's pure half, linked as a real
 #                                DaguAudioStream.cpp: expand_stereo_to_tdm4's [R,L,L,R] slot
 #                                calibration, consume_ring_to_tdm4 (wrap, 64-bit frame counter,
 #                                partial/full underrun padding, no stale bytes), and
-#                                ticks_per_frame_q32 for 19.2 MHz / 24 MHz / 44.1 kHz.  306 checks.
-#
+#                                ticks_per_frame_q32 for 19.2 MHz / 24 MHz / 44.1 kHz.
+#   8. audio_mic_test.cpp        the Phase E microphone path's pure half, linked as a real
+#                                DaguAudioMic.cpp: the Bolero DMIC_CTL / TX mux / DEC2 path
+#                                register encodings, the three LPI TLMM pad words, the DEC/MUX
+#                                offset math, the DMIC index clamp, the capture geometry and the
+#                                DaguAudioMicSampleStats accumulator `audio.mic` feeds.
+#   9. audio_wcd_test.cpp        the Phase F SoundWire/WCD938x core's pure half, linked as a real
+#                                DaguSwrWcd.cpp: the SWRM command packing, the 50x2 -> 50x16 frame
+#                                control words and SSP period, the DP port address math, the
+#                                update_bits semantics, the MICBIAS / ADC-gain encodings, the chip
+#                                ID check, the SWR TX clock-rate nibbles, the ANA_TX_CHn channel
+#                                enable, the AMIC mux update, the full dagu ADC route table, and
+#                                every DaguSwrWcd.h register constant.
 # Every suite is built with -Wall -Wextra -Werror against the host SDK, because a warning
 # here is a warning in the kernel build (scripts/dagu/dagu-audio.py compiles the same sources
 # with the XNU record's flags). The script returns non-zero as soon as one assertion fails.
@@ -55,6 +72,31 @@ SYSROOT_FLAG="-isysroot $SDKROOT"
 
 COMMON_FLAGS="-Wall -Wextra -Werror"
 
+# Total checks the suites report; each run_suite() call adds the count it parsed.
+CHECKS=0
+
+# Runs one suite, echoes its output, and accumulates the check count its own summary line
+# reports. The suites use two shapes -- "<n> checks" (optionally prefixed by "PASS", "all" or a
+# name) and the amplifier suite's "<n> passed, <m> failed" -- so both are recognised; the last
+# matching line wins because that is the summary. A suite that fails exits non-zero and aborts
+# the script here, so the count parsed below always comes from a clean run and is never zero.
+run_suite() {
+    if ! "$1" > "$OUT/suite.log" 2>&1; then
+        cat "$OUT/suite.log"
+        echo "audio: $1 FAILED" >&2
+        exit 1
+    fi
+    cat "$OUT/suite.log"
+    count=$(grep -o '[0-9][0-9]* checks' "$OUT/suite.log" | tail -n 1 | cut -d' ' -f1)
+    if [ -z "$count" ]; then
+        count=$(grep -o '[0-9][0-9]* passed' "$OUT/suite.log" | tail -n 1 | cut -d' ' -f1)
+    fi
+    if [ -z "$count" ]; then
+        echo "audio: $1 printed no check count" >&2
+        exit 1
+    fi
+    CHECKS=$((CHECKS + count))
+}
 echo "== audio: protocol/storage cores"
 # shellcheck disable=SC2086
 $CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
@@ -89,7 +131,7 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     "$OUT/QcomSmem.o" "$OUT/QcomSmp2p.o" "$OUT/QcomQmp.o" "$OUT/QcomMdt.o" \
     "$OUT/DaguFatFs.o" \
     -o "$OUT/audio-ipc-fat-test"
-"$OUT/audio-ipc-fat-test"
+run_suite "$OUT/audio-ipc-fat-test"
 
 echo "== audio: CS35L41 + GENI I2C"
 # The amplifier probe drives the real GENI I2C state machine, so GeniI2c.c is compiled here
@@ -112,7 +154,7 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     "$AUDIO/tests/audio_amp_test.cpp" \
     "$OUT/GeniI2c.o" "$OUT/DaguCs35l41Core.o" \
     -o "$OUT/audio-amp-test"
-"$OUT/audio-amp-test"
+run_suite "$OUT/audio-amp-test"
 
 echo "== audio: GLINK + APR v2 protocol cores (loopback FIFOs, APR/Q6 builders)"
 # The GLINK engine and the APR codec are pure C11 with no IOKit: the loopback test binds both
@@ -131,7 +173,7 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     "$AUDIO/tests/audio_glink_apr_test.cpp" \
     "$OUT/QcomGlink.o" "$OUT/DaguQ6Apr.o" \
     -o "$OUT/audio-glink-apr-test"
-"$OUT/audio-glink-apr-test"
+run_suite "$OUT/audio-glink-apr-test"
 
 echo "== audio: RPMh command database (144-byte header, ARC level tables)"
 # DaguRpmhVote.cpp is compiled without DAGU_AUDIO_KERNEL, which is what keeps the survey, the
@@ -143,7 +185,7 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     "$AUDIO/tests/audio_cmddb_test.cpp" \
     "$AUDIO/dsp/DaguRpmhVote.cpp" \
     -o "$OUT/audio-cmddb-test"
-"$OUT/audio-cmddb-test"
+run_suite "$OUT/audio-cmddb-test"
 
 echo "== audio: Phase C tone engine (TDM frame, clock set, 4-channel generator)"
 # DaguQ6Apr.c again, this time with the Phase C half: AFE_SVC_CMD_SET_PARAM clock set,
@@ -160,7 +202,7 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     "$AUDIO/tests/audio_tone_test.cpp" \
     "$OUT/DaguQ6Apr-tone.o" \
     -o "$OUT/audio-tone-test"
-"$OUT/audio-tone-test"
+run_suite "$OUT/audio-tone-test"
 
 echo "== audio: DaguAudioAbi.h contract (sizes, offsets, control-page regions, constants)"
 # Suite 6 is header-only: DaguAudioAbi.h is the single contract, so the test needs no object.
@@ -170,7 +212,7 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     -I"$AUDIO/board" \
     "$AUDIO/tests/audio_abi_test.cpp" \
     -o "$OUT/audio-abi-test"
-"$OUT/audio-abi-test"
+run_suite "$OUT/audio-abi-test"
 
 echo "== audio: Phase D stream engine (stereo->TDM4 expansion, ring drain, host-clock ticks)"
 # DaguAudioStream.cpp is linked as shipped: without KERNEL/DAGU_AUDIO_KERNEL the IOKit half is
@@ -183,6 +225,31 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     "$AUDIO/tests/audio_stream_test.cpp" \
     "$AUDIO/dsp/DaguAudioStream.cpp" \
     -o "$OUT/audio-stream-test"
-"$OUT/audio-stream-test"
+run_suite "$OUT/audio-stream-test"
 
-echo "== audio: all 7 host test suites PASS (339 + 267 + 232 + 93 + 321 + 58 + 306 = 1616 checks)"
+echo "== audio: Phase E microphone path (Bolero DMIC/TX registers, LPI pads, capture stats)"
+# DaguAudioMic.cpp is linked as shipped: without KERNEL/DAGU_AUDIO_KERNEL the IOKit/APR half is
+# compiled out, so this pins the register arithmetic and the sample accumulator the `audio.mic`
+# capture loop feeds, and nothing else.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
+    -I"$REPO/package/common" \
+    -I"$AUDIO/dsp" \
+    "$AUDIO/tests/audio_mic_test.cpp" \
+    "$AUDIO/dsp/DaguAudioMic.cpp" \
+    -o "$OUT/audio-mic-test"
+run_suite "$OUT/audio-mic-test"
+
+echo "== audio: WCD938x + SoundWire v1.5 core (SWRM encoding, codec tables, ADC routes)"
+# DaguSwrWcd.cpp is linked as shipped: without KERNEL/DAGU_AUDIO_KERNEL only the pure register
+# arithmetic exists, which is exactly what `audio.wcd` reports over and DaguAudioMic.cpp drives.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
+    -I"$REPO/package/common" \
+    -I"$AUDIO/dsp" \
+    "$AUDIO/tests/audio_wcd_test.cpp" \
+    "$AUDIO/dsp/DaguSwrWcd.cpp" \
+    -o "$OUT/audio-wcd-test"
+run_suite "$OUT/audio-wcd-test"
+
+echo "== audio: all 9 host test suites PASS ($CHECKS checks)"

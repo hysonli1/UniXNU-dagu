@@ -100,6 +100,29 @@ extern "C" {
 #define DAGU_AFE_PORT_TERT_TDM_RX1  0x9022u
 #define DAGU_AFE_PORT_SAMPLE_RATE_48K 48000u
 
+/* ---- Phase E capture (Bolero VA/TX macro over LPASS LPI DMIC) ----
+ * The two CODEC_DMA TX ports are the stock DT's bolero TX macro (0xB037) and VA macro (0xB021)
+ * DMA backends; the values match J716fQ6Apr.h byte-for-byte. */
+#define DAGU_AFE_PORT_TX_CODEC_DMA_TX_3      0xB037u
+#define DAGU_AFE_PORT_VA_CODEC_DMA_TX_0      0xB021u
+
+/* Remote LPASS hardware vote: the ADSP requires an explicit vote on the macro/dcodec block
+ * before that block can be configured, and answers with an opaque client_handle that the
+ * matching devote carries back. */
+#define DAGU_AFE_CMD_LPASS_HW_VOTE           0x000100F4u
+#define DAGU_AFE_CMDRSP_LPASS_HW_VOTE        0x000100F5u
+#define DAGU_AFE_CMD_LPASS_HW_DEVOTE         0x000100F6u
+#define DAGU_AFE_LPASS_HW_MACRO_BLOCK        3u
+#define DAGU_AFE_LPASS_HW_DCODEC_BLOCK       4u
+#define DAGU_AFE_API_VERSION_CODEC_DMA_CONFIG 1u
+#define DAGU_AFE_PARAM_CODEC_DMA_CONFIG      0x000102B8u
+
+/* LPASS clock ids of the two capture cores. */
+#define DAGU_AFE_CLK_ID_VA_CORE_MCLK         0x0000030Bu
+#define DAGU_AFE_CLK_ID_TX_CORE_MCLK         0x0000030Cu
+#define DAGU_AFE_CLK_ID_TX_CORE_NPL_MCLK     0x0000030Du
+#define DAGU_AFE_CLK_ID_VA_CORE_2X_MCLK      0x00000310u
+
 /* ---- Q6AFE clock set (AFE_SVC_CMD_SET_PARAM): the bit clock behind DEVICE_START ----
  *
  * A TDM port does not clock itself: DEVICE_START only routes data once the LPASS clock for the
@@ -180,6 +203,13 @@ extern "C" {
 #define DAGU_ASM_SHMEM8_4K_POOL         3u
 #define DAGU_ASM_END_POINT_DEVICE_MATRIX 0u
 
+/* ---- Phase E read (capture) stream commands ---- */
+#define DAGU_ASM_STREAM_CMD_SET_ENCDEC_PARAM 0x00010C10u
+#define DAGU_ASM_PARAM_ENC_CFG_BLK_V2        0x00010DA3u
+#define DAGU_ASM_DATA_EVENT_READ_DONE_V2     0x00010D9Au
+#define DAGU_ASM_DATA_CMD_READ_V2            0x00010DACu
+#define DAGU_ASM_STREAM_CMD_OPEN_READ_V3     0x00010DB4u /* == DAGU_ASM_CMD_OPEN_READ_V3 */
+
 /* PCM channel mapping ids (apr_audio-v2.h:5793-5817). */
 #define DAGU_PCM_CHANNEL_FL 1u
 #define DAGU_PCM_CHANNEL_FR 2u
@@ -226,6 +256,27 @@ typedef struct {
     UINT32 status;
 } DaguAprAsmWriteDone;
 
+/* ASM_DATA_EVENT_READ_DONE_V2 (struct asm_data_event_read_done_v2, apr_audio-v2.h:7409):
+ * status plus the shared-memory buffer the ADSP just filled. The full event is 44 bytes and
+ * carries timestamp_lsw/timestamp_msw/flags at +24/+28/+32 (not exposed here) before
+ * num_frames(+36) and seq_id(+40); the decoder also accepts the 24-byte prefix, in which case
+ * num_frames and seq_id stay 0. */
+typedef struct {
+    UINT32 status;
+    UINT32 buf_addr_lsw;
+    UINT32 buf_addr_msw;
+    UINT32 mem_map_handle;
+    UINT32 total_size;
+    UINT32 offset;
+    UINT32 num_frames;
+    UINT32 seq_id;
+} DaguAprAsmReadDone;
+
+/* AFE_CMDRSP_LPASS_HW_VOTE: the opaque handle the matching devote hands back. */
+typedef struct {
+    UINT32 client_handle;
+} DaguAprAfeVoteRsp;
+
 /* Phase B probe answer: either the AFE GET_PARAM response or a basic error response. */
 typedef struct {
     UINT8  alive;    /* 1 when the packet answers the probe opcode with a real APR reply */
@@ -240,6 +291,8 @@ INT32 dagu_apr_decode_basic_rsp(const DaguAprMsg *msg, DaguAprBasicRsp *out);
 INT32 dagu_apr_decode_adm_open_rsp(const DaguAprMsg *msg, DaguAprAdmOpenRsp *out);
 INT32 dagu_apr_decode_asm_map_rsp(const DaguAprMsg *msg, DaguAprAsmMapRsp *out);
 INT32 dagu_apr_decode_asm_write_done(const DaguAprMsg *msg, DaguAprAsmWriteDone *out);
+INT32 dagu_apr_decode_asm_read_done(const DaguAprMsg *msg, DaguAprAsmReadDone *out);
+INT32 dagu_apr_decode_afe_vote_rsp(const DaguAprMsg *msg, DaguAprAfeVoteRsp *out);
 INT32 dagu_apr_decode_probe_rsp(const DaguAprMsg *msg, DaguAprProbeRsp *out);
 
 /* Phase B: read-only Q6AFE liveness probe (see the file comment for the sources). The
@@ -324,12 +377,33 @@ UINT32 dagu_q6asm_build_write_v2(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 ses
                                  UINT32 bytes, UINT32 seq_id);
 UINT32 dagu_q6asm_build_close(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
                               UINT8 stream_id);
+/* Phase E capture Q6ASM builders: read session open, the PCM encoder block config and the
+ * per-buffer read command (the read-done event is decoded by
+ * dagu_apr_decode_asm_read_done()). */
+UINT32 dagu_q6asm_build_open_read_v3(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
+                                    UINT8 stream_id, UINT16 bits_per_sample);
+UINT32 dagu_q6asm_build_enc_cfg_pcm_v2(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
+                                       UINT8 stream_id, UINT16 channels, UINT16 bits_per_sample,
+                                       UINT32 sample_rate);
+UINT32 dagu_q6asm_build_read_v2(UINT8 *dst, UINT32 cap, UINT32 token, UINT8 session_id,
+                                UINT8 stream_id, UINT64 phys_addr, UINT32 mem_map_handle,
+                                UINT32 buf_bytes, UINT32 seq_id);
 /* AFE_SVC_CMD_SET_PARAM carrying struct afe_clk_set: the TDM bit clock, enable = 1 before
  * DEVICE_START and enable = 0 after DEVICE_STOP (clk_freq_in_hz / clk_attri / clk_root are
  * ignored by the ADSP when enable = 0, but the builder writes what the caller passed so the
  * teardown packet is byte-identical to the reference board's). 68 bytes total. */
 UINT32 dagu_q6afe_build_clock_set(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 clk_id,
                                   UINT32 freq_hz, UINT32 enable);
+
+/* Phase E capture Q6AFE builders: one CODEC_DMA TX interface config and the two remote
+ * LPASS hardware votes that must bracket any VA/TX macro access. */
+UINT32 dagu_q6afe_build_cdc_dma_cfg(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
+                                    UINT32 sample_rate, UINT16 bit_width, UINT16 num_channels,
+                                    UINT16 active_ch_mask);
+UINT32 dagu_q6afe_build_lpass_hw_vote(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 hw_block_id,
+                                      const CHAR8 *client_name);
+UINT32 dagu_q6afe_build_lpass_hw_devote(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 hw_block_id,
+                                        UINT32 client_handle);
 
 /* Phase C 4-channel TDM filler: DAGU_AFE_TDM_MAX_CHANNELS interleaved 16-bit channels per
  * frame, one sine of freq_hz on every channel whose bit is set in channel_mask (bit 0 = slot 0

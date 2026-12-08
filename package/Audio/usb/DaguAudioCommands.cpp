@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* `audio.*` console family for the dagu USB-CDC debug console (M2 Audio Phase A/B/C).
+/* `audio.*` console family for the dagu USB-CDC debug console (M2 Audio Phase A/B/C/D/E).
  *
  * The dispatcher in package/UsbDagu/DaguUsbCdc.cpp calls this next to
  * dagu_sensors_handle_command(), through a weak import, so a kernel built without
@@ -23,15 +23,25 @@
  *   audio.tone [...]      Phase C: 4-slot tertiary TDM sine, amplified and unamplified forms
  *   audio.hal             Phase D: HAL mount stage/status, DaguAudio service, host clock,
  *                         the HAL's volume, and the streaming engine's counters
+ *   audio.mic [...]       Phase E: the DMIC capture (`audio.mic [dmic] [ms]`, default 2 s of
+ *                         DMIC0), `audio.mic select <0..3>` and `audio.mic status`
+ *   audio.wcd [reg <hex>] Phase F: bring up `swr2` + the WCD938x and print the codec probe (or
+ *                         read one codec register over the command FIFO)
+ *   audio.cap [adc] [ms]  Phase E self-test of the HAL *input* path: the mic hw setup, then
+ *                         START_IN/STOP_IN on ASM session 2 while polling the capture counters
+ *                         (default adc 0 / 1000 ms)
  *   audio.help            the list above
  *
  * D-019: "types.h" types only, DebugUtil v2 only (this file formats console text, it does not
- * log), no static constructor -- the only file-scope objects are constant string tables. */
+ * log), no static constructor -- the only file-scope objects are constant string tables and the
+ * IOSleep declaration below (a function, not an object). */
 #include "types.h"
 #include "../kernel/DaguAudioProbe.h"
 #include "../dsp/DaguAudioLink.h"
 #include "../dsp/DaguAudioTone.h"
 #include "../dsp/DaguAudioStream.h"
+#include "../dsp/DaguAudioMic.h"
+#include "../dsp/DaguSwrWcd.h"
 #include "../amp/DaguAudioAmpProbe.h"
 
 /* The kernel builds with -nostdlibinc, so the libc++ wrappers (<cstdarg>/<cstdio>) are not on
@@ -42,6 +52,11 @@
 
 extern "C" int vsnprintf(CHAR8 *out, UINTN size, const CHAR8 *format, va_list args)
     __attribute__((format(printf, 3, 0)));
+
+/* The one kernel service this file calls: IOSleep, for the `audio.cap` poll loop. libkern exports
+ * it as a plain C symbol on arm64 XNU (IOLib.h declares it with no C++ linkage, and this file
+ * cannot include IOKit: the host tests compile it without an SDK). */
+extern "C" void IOSleep(unsigned int milliseconds);
 
 namespace {
 
@@ -97,6 +112,10 @@ VOID emitLine(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *forma
 }
 
 VOID emitAmp(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const DaguAudioAmpSurvey *amp);
+
+/* Defined in the Phase F section below; `audio.mic status` and `audio.hal` fold it in without
+ * touching hardware (it reads DaguSwrWcd's cached probe). */
+VOID emitWcdLine(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx);
 
 /* ---- survey -------------------------------------------------------------------- */
 
@@ -537,8 +556,435 @@ VOID emitHal(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx)
              (unsigned long long)stats.out_consumed, (unsigned)stats.periods_sent,
              (unsigned)stats.periods_done, (unsigned)stats.underruns,
              (unsigned)stats.silence_periods, (int)stats.last_rc, (int)stats.last_stage);
+
+    /* Phase E's two compact lines: the microphone hardware the DMIC path left behind, and the
+     * engine's capture-side counters. Both are cached reads, so `audio.hal` stays hardware-free
+     * (a mic that was never set up simply reports ready=0). */
+    DaguAudioMicHwState micHw = {};
+    dagu_audio_mic_get_hw_state(&micHw);
+    emitLine(emit, ctx, "[audio] mic_hw: ready=%u dmic=%u va=0x%06x clks=0x%x\r\n",
+             micHw.ready ? 1u : 0u, (unsigned)micHw.dmic_idx, (unsigned)micHw.va_core_id,
+             (unsigned)micHw.clk_mask);
+    emitLine(emit, ctx,
+             "[audio] capture: active=%u starts=%u stops=%u done=%u resync=%u peak=%d rc=%d "
+             "stage=%d\r\n",
+             stats.in_active ? 1u : 0u, (unsigned)stats.in_start_count,
+             (unsigned)stats.in_stop_count, (unsigned)stats.in_periods_done,
+             (unsigned)stats.in_resyncs, (int)stats.in_peak, (int)stats.in_last_rc,
+             (int)stats.in_last_stage);
+
+    /* Phase F's one-liner: whether the WCD938x came up and which ADC it is feeding. */
+    emitWcdLine(emit, ctx);
 }
 
+/* ---- Phase E: `audio.mic` -------------------------------------------------------- */
+
+/* One capture report: the rc/stage, the DMIC the samples came from and the two hardware
+ * descriptors that fed it, the READ_V2 bookkeeping (completions/commands and bytes) and what the
+ * PCM actually looked like -- peak, mean, nonzero and min/max. This is the whole diagnostic: a
+ * silent or disconnected microphone still reads ok with nz=0 and rng=[0,0]. */
+VOID emitMicCapture(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx,
+                    const DaguAudioMicTestResult *res)
+{
+    if (!res) return;
+    emitLine(emit, ctx,
+             "[audio] mic: rc=%d stage=%d dmic=%u va=0x%06x clks=0x%x got=%u/%u %uB peak=%d "
+             "mean=%d nz=%u rng=[%d,%d] %ums\r\n",
+             (int)res->rc, (int)res->stage, (unsigned)res->dmic_idx, (unsigned)res->va_core_id,
+             (unsigned)res->clk_mask, (unsigned)res->got, (unsigned)res->asked,
+             (unsigned)res->bytes, (int)res->stats.peak, (int)res->stats.mean_abs,
+             (unsigned)res->stats.nonzero, (int)res->stats.min_val, (int)res->stats.max_val,
+             (unsigned)res->elapsed_ms);
+}
+
+VOID emitMicHw(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const DaguAudioMicHwState *hw)
+{
+    emitLine(emit, ctx,
+             "[audio] mic hw: ready=%u stage=%d rc=%d dmic=%u va=0x%06x clks=0x%x "
+             "votes=0x%x/0x%x\r\n",
+             hw->ready ? 1u : 0u, (int)hw->stage, (int)hw->last_rc, (unsigned)hw->dmic_idx,
+             (unsigned)hw->va_core_id, (unsigned)hw->clk_mask, (unsigned)hw->macro_vote_handle,
+             (unsigned)hw->dcodec_vote_handle);
+}
+
+/* `audio.mic` (DMIC0, 2000 ms), `audio.mic <0..3> [ms]`, `audio.mic select <0..3>` and
+ * `audio.mic status`. The duration is clamped by the capture itself (0 = 2000, 200..5000 ms), so
+ * only the DMIC index is validated here; a status/select keyword is matched before the
+ * positional form because neither word parses as a number. */
+BOOL runMic(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor)
+{
+    static const CHAR8 kUsage[] =
+        "[audio] usage: audio.mic [dmic] [ms] | audio.mic select <0..3> | audio.mic status\r\n";
+
+    CHAR8 token[kTokenBytes];
+    BOOL haveToken = nextToken(&cursor, token, sizeof(token));
+
+    if (haveToken) {
+        if (strEqNoCase(token, "status")) {
+            DaguAudioMicHwState hw = {};
+            dagu_audio_mic_get_hw_state(&hw);
+            emitMicHw(emit, ctx, &hw);
+            emitWcdLine(emit, ctx);
+            return true;
+        }
+        if (strEqNoCase(token, "select")) {
+            UINT32 index = 0u;
+            if (!nextToken(&cursor, token, sizeof(token)) || !parseCount(token, &index) ||
+                index > 3u) {
+                emit(ctx, kUsage);
+                return true;
+            }
+            const INT32 selectRc = dagu_audio_mic_select_dmic(index);
+            emitLine(emit, ctx, "[audio] mic select: dmic=%u rc=%d\r\n", (unsigned)index,
+                     (int)selectRc);
+            return true;
+        }
+    }
+
+    /* Positional fields: field[0] = DMIC index (0..3), field[1] = duration in ms (default 2000). */
+    UINT32 field[2] = {0u, DAGU_AUDIO_MIC_DEFAULT_MS};
+    UINT32 parsed = 0u;
+    while (haveToken) {
+        BOOL ok;
+        if (parsed == 0u) {
+            ok = parseCount(token, &field[0]) && field[0] <= 3u;
+        } else if (parsed == 1u) {
+            ok = parseCount(token, &field[1]);
+        } else {
+            ok = false;
+        }
+        if (!ok) {
+            emit(ctx, "[audio] mic: bad or extra argument: ");
+            emitLine(emit, ctx, "%s\r\n", token);
+            emit(ctx, kUsage);
+            return true;
+        }
+        ++parsed;
+        haveToken = nextToken(&cursor, token, sizeof(token));
+    }
+
+    DaguAudioMicTestResult result = {};
+    (VOID)dagu_audio_mic_capture_test(field[0], field[1], &result);
+    emitMicCapture(emit, ctx, &result);
+    return true;
+}
+
+/* ---- Phase F: `audio.wcd` (DaguSwrWcd) ---------------------------------------------- */
+
+/* Unsigned hexadecimal token, with or without the 0x prefix: `audio.wcd reg 3401` and
+ * `audio.wcd reg 0x3401` both name DIGITAL_CHIP_ID0. The codec's SoundWire addresses are 16-bit,
+ * so anything wider is rejected instead of silently truncated. */
+BOOL parseHex(const CHAR8 *text, UINT32 *out)
+{
+    if (!text || !*text || !out) return false;
+    if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        text += 2;
+        if (!*text) return false;
+    }
+    UINT32 value = 0u;
+    for (; *text; ++text) {
+        UINT32 digit;
+        if (*text >= '0' && *text <= '9') {
+            digit = (UINT32)(*text - '0');
+        } else if (*text >= 'a' && *text <= 'f') {
+            digit = (UINT32)(*text - 'a') + 10u;
+        } else if (*text >= 'A' && *text <= 'F') {
+            digit = (UINT32)(*text - 'A') + 10u;
+        } else {
+            return false;
+        }
+        if (value > (0xFFFFu - digit) / 16u) return false;
+        value = value * 16u + digit;
+    }
+    *out = value;
+    return true;
+}
+
+/* The compact one-liner `audio.mic status` and `audio.hal` fold in: which codec stage is live and
+ * which ADC it feeds. A cached read, so it is safe at any time (a codec that never came up simply
+ * reports probed=0). */
+VOID emitWcdLine(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx)
+{
+    DaguWcdProbeState wcd = {};
+    dagu_wcd938x_get_state(&wcd);
+    emitLine(emit, ctx,
+             "[audio] wcd: probed=%u init=%u mic=%u rc=%d stage=%d adc=%u chip=%02x%02x%02x%02x\r\n",
+             wcd.probed ? 1u : 0u, wcd.initialized ? 1u : 0u, wcd.mic_enabled ? 1u : 0u,
+             (int)wcd.last_rc, (int)wcd.last_stage, (unsigned)wcd.active_adc, wcd.chip_id[0],
+             wcd.chip_id[1], wcd.chip_id[2], wcd.chip_id[3]);
+}
+
+/* One codec register for the v18c diagnostic lines. Returns 0xFF and bumps *failures when the
+ * command FIFO read fails, so the value column keeps a fixed width and the caller only has to
+ * report a count instead of one rc per register. */
+UINT8 readCodecOr(UINT16 reg, UINT32 *failures)
+{
+    UINT8 value = 0u;
+    if (dagu_wcd938x_reg_read(reg, &value) != 0) {
+        if (failures) ++(*failures);
+        return 0xFFu;
+    }
+    return value;
+}
+
+/* The whole probe in several lines so nothing is truncated by kLineBytes: silicon identity and
+ * the GPIO 32 mux first, then the enumerated SoundWire slave and chip ID, then the frame/bank
+ * state, then the raw block readbacks (the last line is what a failed probe is diagnosed from).
+ * The `frame` / `codec` / `dp0` / `dp1` lines are the v18c additions: they are the only place
+ * the *live* master frame word and the slave TX-hold / CDC-request registers are observable, and
+ * the v18b all-zero `audio.mic` was a frame-word + TX-hold problem that no cached counter showed.
+ * `setupRc` is what `audio.wcd`'s own `dagu_audio_mic_hw_setup(0)` returned. */
+VOID emitWcdReport(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, INT32 setupRc)
+{
+    DaguWcdProbeState wcd = {};
+    dagu_wcd938x_get_state(&wcd);
+    emitLine(emit, ctx, "[audio] wcd setup: rc=%d (%s)\r\n", (int)setupRc,
+             setupRc == 0 ? "LPASS votes + MCLKs + swr2 + codec up" : "stopped, see stage below");
+    emitLine(emit, ctx, "[audio] wcd: probed=%u init=%u mic=%u rc=%d stage=%d hw=0x%x gpio32=0x%x\r\n",
+             wcd.probed ? 1u : 0u, wcd.initialized ? 1u : 0u, wcd.mic_enabled ? 1u : 0u,
+             (int)wcd.last_rc, (int)wcd.last_stage, (unsigned)wcd.hw_version,
+             (unsigned)wcd.gpio32_func);
+    emitLine(emit, ctx,
+             "[audio] wcd dev: slv=%u dev=%u id=0x%llx/0x%llx chip=%02x%02x%02x%02x adc=%u\r\n",
+             wcd.slave_found ? 1u : 0u, (unsigned)wcd.dev_num,
+             (unsigned long long)wcd.slave_id_lo, (unsigned long long)wcd.slave_id_hi,
+             wcd.chip_id[0], wcd.chip_id[1], wcd.chip_id[2], wcd.chip_id[3],
+             (unsigned)wcd.active_adc);
+    emitLine(emit, ctx, "[audio] wcd bus: bank=%u mcp=0x%x slv_st=0x%x irq=0x%x\r\n",
+             (unsigned)wcd.active_bank, (unsigned)wcd.mcp_status, (unsigned)wcd.slv_status,
+             (unsigned)wcd.irq_status);
+    emitLine(emit, ctx,
+             "[audio] wcd regs: comp_st=0x%x cfg=0x%x params=0x%x tx_swr=0x%x "
+             "lpi=0x%x/0x%x/0x%x rst32=0x%x/0x%x\r\n",
+             (unsigned)wcd.comp_status, (unsigned)wcd.comp_cfg, (unsigned)wcd.comp_params,
+             (unsigned)wcd.tx_swr_ctl, (unsigned)wcd.lpi_ctl[0], (unsigned)wcd.lpi_ctl[1],
+             (unsigned)wcd.lpi_ctl[2], (unsigned)wcd.rst32_ctl, (unsigned)wcd.rst32_io);
+
+    /* v18c: what the two master banks actually hold against what they should hold. `want` is
+     * dagu_swrm_frame_ctrl_active() == 0x0005000F; 0x0005010F here means the clock-divider
+     * field is still set (the v18b bug). These are MMIO reads, so they work even when the codec
+     * FIFO is wedged. */
+    UINT32 mcp[2] = {0u, 0u};
+    INT32 mcpRc[2] = {0, 0};
+    mcpRc[0] = dagu_swrm_reg_read(DAGU_SWRM_MCP_FRAME_CTRL_BANK(0u), &mcp[0]);
+    mcpRc[1] = dagu_swrm_reg_read(DAGU_SWRM_MCP_FRAME_CTRL_BANK(1u), &mcp[1]);
+    emitLine(emit, ctx, "[audio] wcd frame: want=0x%08x mcp0=0x%08x mcp1=0x%08x rc=%d/%d\r\n",
+             (unsigned)dagu_swrm_frame_ctrl_active(), (unsigned)mcp[0], (unsigned)mcp[1],
+             (int)mcpRc[0], (int)mcpRc[1]);
+
+    /* v18c: the two registers that park the TX path when they are wrong -- ANA_TX_CH2 (0x300F)
+     * carries ADC1/ADC2's TX-hold bits, CDC_REQ_CTL (0x3457) arms the request engine -- plus
+     * SWRS_SCP_CONTROL (0x44), whose bit 6 flags the SCP clock state. */
+    UINT32 fails = 0u;
+    const UINT8 txCh2 = readCodecOr(DAGU_WCD938X_ANA_TX_CH2, &fails);
+    const UINT8 reqCtl = readCodecOr(DAGU_WCD938X_DIGITAL_CDC_REQ_CTL, &fails);
+    const UINT8 scp = readCodecOr(DAGU_SWRS_SCP_CONTROL, &fails);
+    emitLine(emit, ctx,
+             "[audio] wcd codec: 300f=0x%02x 3457=0x%02x scp44=0x%02x scp_bit6=%u fails=%u\r\n",
+             (unsigned)txCh2, (unsigned)reqCtl, (unsigned)scp,
+             (unsigned)((scp != 0xFFu) ? ((scp >> 6) & 0x01u) : 0u), (unsigned)fails);
+
+    /* v18c: slave DP0's whole bank pair (0x120..0x138). CHANNEL_ENABLE is the one that must be
+     * non-zero while a mic runs, and the dual-bank mirror means bank1 must equal bank0. */
+    const UINT8 b0Ch = readCodecOr(0x0120u, &fails);
+    const UINT8 b0Sc = readCodecOr(0x0122u, &fails);
+    const UINT8 b0O1 = readCodecOr(0x0124u, &fails);
+    const UINT8 b0O2 = readCodecOr(0x0125u, &fails);
+    const UINT8 b0Hc = readCodecOr(0x0126u, &fails);
+    const UINT8 b0Ln = readCodecOr(0x0128u, &fails);
+    emitLine(emit, ctx, "[audio] wcd dp0: en=0x%02x sc1=0x%02x o1=0x%02x o2=0x%02x hc=0x%02x "
+                        "lane=0x%02x\r\n",
+             (unsigned)b0Ch, (unsigned)b0Sc, (unsigned)b0O1, (unsigned)b0O2, (unsigned)b0Hc,
+             (unsigned)b0Ln);
+
+    const UINT8 b1Ch = readCodecOr(0x0130u, &fails);
+    const UINT8 b1Sc = readCodecOr(0x0132u, &fails);
+    const UINT8 b1O1 = readCodecOr(0x0134u, &fails);
+    const UINT8 b1O2 = readCodecOr(0x0135u, &fails);
+    const UINT8 b1Hc = readCodecOr(0x0136u, &fails);
+    const UINT8 b1Ln = readCodecOr(0x0138u, &fails);
+    emitLine(emit, ctx, "[audio] wcd dp1: en=0x%02x sc1=0x%02x o1=0x%02x o2=0x%02x hc=0x%02x "
+                        "lane=0x%02x fails=%u\r\n",
+             (unsigned)b1Ch, (unsigned)b1Sc, (unsigned)b1O1, (unsigned)b1O2, (unsigned)b1Hc,
+             (unsigned)b1Ln, (unsigned)fails);
+}
+
+/* `audio.wcd` brings the path up through the normal mic setup -- so the two LPASS votes, the four
+ * Bolero MCLKs, `swr2` and the codec init all run in the order they require -- and then dumps the
+ * probe. `audio.wcd reg <hex>` reads one codec register over the command FIFO and needs the same
+ * bring-up, so a cold `audio.wcd reg 3401` still answers instead of DaguWcdNotProbed. */
+BOOL runWcd(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor)
+{
+    static const CHAR8 kUsage[] =
+        "[audio] usage: audio.wcd | audio.wcd reg <hex addr> (e.g. 3401 or 0x3401)\r\n";
+
+    CHAR8 token[kTokenBytes];
+    if (!nextToken(&cursor, token, sizeof(token))) {
+        emitWcdReport(emit, ctx, dagu_audio_mic_hw_setup(0u));
+        return true;
+    }
+
+    if (!strEqNoCase(token, "reg")) {
+        emit(ctx, kUsage);
+        return true;
+    }
+
+    UINT32 reg = 0u;
+    if (!nextToken(&cursor, token, sizeof(token)) || !parseHex(token, &reg)) {
+        emit(ctx, kUsage);
+        return true;
+    }
+
+    /* One 16-bit codec address (DIGITAL_CHIP_ID0 0x3401 .. TX_REQ_FB_CTL_4 0x34D4). */
+    UINT8 value = 0u;
+    const INT32 setupRc = dagu_audio_mic_hw_setup(0u);
+    const INT32 rc = dagu_wcd938x_reg_read((UINT16)reg, &value);
+    emitLine(emit, ctx, "[audio] wcd setup: rc=%d\r\n", (int)setupRc);
+    emitLine(emit, ctx, "[audio] wcd reg 0x%04x = 0x%02x (rc=%d)\r\n", (unsigned)reg,
+             (unsigned)value, (int)rc);
+    return true;
+}
+
+/* ---- Phase E self-test: `audio.cap` ------------------------------------------------ */
+
+/* Clamped here, not in the engine, so the report always prints what actually ran. */
+constexpr UINT32 kCapMinMs = 100u;
+constexpr UINT32 kCapMaxMs = 5000u;
+constexpr UINT32 kCapDefaultMs = 1000u;
+constexpr UINT32 kCapPollMs = 50u;
+constexpr UINT32 kCapDrainMs = 50u;
+constexpr INT32 kCapNoPeriods = -10;
+
+/* `audio.cap [adc] [ms]` -- the Phase E self-test of the *CoreAudio input path*, i.e. exactly what
+ * an app recording through the HAL would exercise, without needing one:
+ *
+ *   mic hw setup (LPASS votes, MCLKs, swr2, WCD938x, DEC0) -> DAGU_AUDIO_SEL_START_IN
+ *     -> 50 ms polls of DaguAudioStreamStats -> DAGU_AUDIO_SEL_STOP_IN -> 50 ms drain
+ *
+ * `audio.mic` proves the hardware (a DMA capture the command thread runs itself); this proves the
+ * kernel half of the HAL: ASM session 2 opened by the service thread, every READ_DONE_V2 landing a
+ * 10 ms mono period in the 128 KiB ring, the ring cursor advancing and the level meter moving.
+ *
+ * Nothing here blocks on the ADSP: dagu_audio_stream_request() only records a request and wakes the
+ * service thread, and the poll loop watches counters. The only waits are IOSleep. Both metrics are
+ * printed exactly as observed -- a rising period count with a zero peak means the ring is being
+ * filled with silence, which is a different failure from "the session never opened" and must not
+ * be read as success. */
+BOOL runCap(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor)
+{
+    static const CHAR8 kUsage[] = "[audio] usage: audio.cap [adc 0..3] [ms 100..5000]\r\n";
+
+    /* Positional fields: field[0] = codec ADC (0..3), field[1] = duration in ms (default 1000). */
+    UINT32 adc = 0u;
+    UINT32 durationMs = kCapDefaultMs;
+    UINT32 parsed = 0u;
+    CHAR8 token[kTokenBytes];
+    while (nextToken(&cursor, token, sizeof(token))) {
+        BOOL ok;
+        if (parsed == 0u) {
+            ok = parseCount(token, &adc) && adc <= 3u;
+        } else if (parsed == 1u) {
+            ok = parseCount(token, &durationMs);
+        } else {
+            ok = false;
+        }
+        if (!ok) {
+            emitLine(emit, ctx, "[audio] cap: bad or extra argument: %s\r\n", token);
+            emit(ctx, kUsage);
+            return true;
+        }
+        ++parsed;
+    }
+    if (durationMs < kCapMinMs) durationMs = kCapMinMs;
+    if (durationMs > kCapMaxMs) durationMs = kCapMaxMs;
+
+    /* Step 1: the same analogue front end `audio.mic` and `audio.wcd` use -- two LPASS hardware
+     * votes, the four Bolero MCLKs, swr2 and the WCD938x, then ADC `adc` into DEC0 unmuted. */
+    const INT32 setupRc = dagu_audio_mic_hw_setup(adc);
+    if (setupRc != 0) {
+        emitLine(emit, ctx, "[audio] cap: mic hw setup failed rc=%d adc=%u\r\n", (int)setupRc,
+                 (unsigned)adc);
+        emitWcdLine(emit, ctx);
+        return true;
+    }
+
+    /* Step 2: the baseline. in_periods_done / in_resyncs are monotonic since boot and in_peak is
+     * the loudest sample of the whole stream so far, so only the deltas below belong to this run. */
+    DaguAudioStreamStats before = {};
+    dagu_audio_stream_get_stats(&before);
+
+    /* Step 3: non-blocking start of ASM session 2 (the HAL's StartIO(INPUT) equivalent). */
+    const INT32 startRc = dagu_audio_stream_request(DAGU_AUDIO_SEL_START_IN);
+    INT32 rc = startRc;
+
+    /* Step 4: poll. in_active is sampled too, so the summary can say whether the service thread
+     * ever opened the session, and the peak is the maximum over every sample. */
+    INT32 peak = before.in_peak;
+    BOOL sawActive = before.in_active;
+    if (startRc == 0) {
+        for (UINT32 waited = 0u; waited <= durationMs; waited += kCapPollMs) {
+            DaguAudioStreamStats now = {};
+            dagu_audio_stream_get_stats(&now);
+            if (now.in_peak > peak) peak = now.in_peak;
+            if (now.in_active) sawActive = true;
+            if (waited != 0u) IOSleep(kCapPollMs);
+        }
+    }
+
+    /* Step 5: stop, then let the service thread tear the session down and land the last period. */
+    const INT32 stopRc = dagu_audio_stream_request(DAGU_AUDIO_SEL_STOP_IN);
+    IOSleep(kCapDrainMs);
+
+    /* Step 6: what this run produced. The deltas come from the counters, not from a flag, so a
+     * second `audio.cap` still reports its own periods. */
+    DaguAudioStreamStats after = {};
+    dagu_audio_stream_get_stats(&after);
+    if (after.in_peak > peak) peak = after.in_peak;
+    if (after.in_active) sawActive = true;
+
+    const UINT32 periods = after.in_periods_done;
+    const UINT32 gained =
+        (periods >= before.in_periods_done) ? (periods - before.in_periods_done) : 0u;
+    const UINT32 resyncs =
+        (after.in_resyncs >= before.in_resyncs) ? (after.in_resyncs - before.in_resyncs) : 0u;
+    const UINT32 gainedPeak = (peak > before.in_peak) ? (UINT32)(peak - before.in_peak) : 0u;
+
+    /* A counter that did not move is the one thing an operator must not miss, so it overrides a
+     * clean request/stop pair with a non-zero rc (-10 is this command's "no capture periods"). */
+    if (gained == 0u && rc == 0) rc = kCapNoPeriods;
+
+    emitLine(emit, ctx,
+             "[audio] cap: rc=%d adc=%u ms=%u periods=%u(+%u) peak=%d resync=%u in_rc=%d "
+             "stage=%d active=%u\r\n",
+             (int)rc, (unsigned)adc, (unsigned)durationMs, (unsigned)periods, (unsigned)gained,
+             (int)peak, (unsigned)resyncs, (int)after.in_last_rc, (int)after.in_last_stage,
+             sawActive ? 1u : 0u);
+
+    /* Second line: the ring itself. `gained_peak` is this run's own loudest sample, and
+     * `in_written` is control->in_written -- the capture cursor the HAL reads at -- together with
+     * `to_end`, how many frames of cursor room remain before the ring's end. The engine does not
+     * publish its write position as a ring distance, so the cursor and its distance to the end of
+     * the 128 KiB ring are what is printed; nothing is invented to look like a fill level. A
+     * silent-but-running capture is exactly periods>0 with peak=0: it is printed that way, not as
+     * success. */
+    const DaguAudioControl *control = dagu_audio_stream_control();
+    const UINT64 inWritten = control ? control->in_written : 0u;
+    UINT32 toRingEnd = 0u;
+    const BOOL cursorKnown = dagu_audio_stream_ring_distance(DAGU_AUDIO_STREAM_IN_RING_FRAMES, 0u,
+                                                             inWritten, &toRingEnd);
+    emitLine(emit, ctx,
+             "[audio] cap ring: in_active=%u starts=%u stops=%u last_rc=%d last_stage=%d "
+             "in_written=%llu%s to_end=%u%s gained_peak=%u\r\n",
+             after.in_active ? 1u : 0u, (unsigned)after.in_start_count,
+             (unsigned)after.in_stop_count, (int)after.in_last_rc, (int)after.in_last_stage,
+             (unsigned long long)inWritten, cursorKnown ? "" : "?",
+             (unsigned)(cursorKnown ? toRingEnd : 0u), cursorKnown ? "" : "?",
+             (unsigned)gainedPeak);
+    emitLine(emit, ctx, "[audio] cap req: start=%d stop=%d setup=%d ring_frames=%u\r\n",
+             (int)startRc, (int)stopRc, (int)setupRc,
+             (unsigned)DAGU_AUDIO_STREAM_IN_RING_FRAMES);
+    return true;
+}
 }  // namespace
 
 extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
@@ -553,7 +999,9 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
     if (!strEqNoCase(family, "audio.help") && !strEqNoCase(family, "audio.survey") &&
         !strEqNoCase(family, "audio.amp") && !strEqNoCase(family, "audio.boot") &&
         !strEqNoCase(family, "audio.adsp") && !strEqNoCase(family, "audio.ping") &&
-        !strEqNoCase(family, "audio.tone") && !strEqNoCase(family, "audio.hal")) {
+        !strEqNoCase(family, "audio.tone") && !strEqNoCase(family, "audio.hal") &&
+        !strEqNoCase(family, "audio.mic") && !strEqNoCase(family, "audio.wcd") &&
+        !strEqNoCase(family, "audio.cap")) {
         return false;
     }
 
@@ -565,8 +1013,9 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
     if (strEqNoCase(family, "audio.help")) {
         emit(ctx,
              "[audio] commands: audio.survey [run] | audio.amp [probe|nopulse|regs|off] |"
-             " audio.tone [mask] [hz] [ms] [gain_db] [slots] [inv] | audio.boot |"
-             " audio.adsp | audio.ping | audio.hal | audio.help\r\n");
+             " audio.tone [mask] [hz] [ms] [gain_db] [slots] [inv] | audio.mic [dmic] [ms] |"
+             " audio.wcd [reg <hex>] | audio.cap [adc] [ms] | audio.boot | audio.adsp |"
+             " audio.ping | audio.hal | audio.help\r\n");
         emit(ctx,
              "[audio] audio.boot starts the ADSP, opens GLINK \"apr_audio_svc\" and runs one"
              " read-only Q6AFE probe (blocking, ~10 s)\r\n");
@@ -577,6 +1026,17 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
              "[audio] audio.tone plays the 4-slot 6.144 MHz TDM sine through the CS35L41s;"
              " defaults 0xf 440 800 -18 0123 1 (mask hz ms gain_db slots inv)\r\n");
         emit(ctx,
+             "[audio] audio.mic captures 2 s of DMIC0 (audio.mic <0..3> [ms]); audio.mic select"
+             " <0..3> routes one mic into DEC2, audio.mic status prints the cached hw state\r\n");
+        emit(ctx,
+             "[audio] audio.wcd brings swr2 + the WCD938x up (through audio.mic's setup) and prints"
+             " the codec probe: probed/init/mic rc+stage, hw, gpio32, slave, chip id, adc, bank;"
+             " audio.wcd reg 3401 reads DIGITAL_CHIP_ID0\r\n");
+        emit(ctx,
+             "[audio] audio.cap is the HAL input self-test: brings the WCD938x up, runs"
+             " START_IN/STOP_IN for ms (default 1000) and prints the capture periods, the peak and"
+             " the input ring; rc=-10 means no period was captured\r\n");
+        emit(ctx,
              "[audio] audio.amp regs reads the live registers, audio.amp off forces all four"
              " down; the board boots with dagu-audio=3, so nothing above runs unless asked\r\n");
         return true;
@@ -584,6 +1044,15 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
 
     /* audio.tone consumes the whole remaining line itself (six optional fields). */
     if (strEqNoCase(family, "audio.tone")) return runTone(emit, ctx, cursor);
+
+    /* audio.mic consumes the rest of the line too (an optional index, duration or keyword). */
+    if (strEqNoCase(family, "audio.mic")) return runMic(emit, ctx, cursor);
+
+    /* audio.wcd also consumes its whole line: an optional `reg <hex>` selects a codec read. */
+    if (strEqNoCase(family, "audio.wcd")) return runWcd(emit, ctx, cursor);
+
+    /* audio.cap consumes the rest of the line too (an optional ADC index and duration). */
+    if (strEqNoCase(family, "audio.cap")) return runCap(emit, ctx, cursor);
 
     CHAR8 argument[kTokenBytes];
     const BOOL hasArgument = nextToken(&cursor, argument, sizeof(argument));

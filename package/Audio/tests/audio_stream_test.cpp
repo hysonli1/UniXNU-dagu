@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Host test of the dagu Phase D continuous output stream. This links the pure half of
- * package/Audio/dsp/DaguAudioStream.cpp directly (no IOKit, no DAGU_AUDIO_KERNEL): the three
+/* Host test of the dagu Phase D/E continuous output + capture stream. This links the pure half
+ * of package/Audio/dsp/DaguAudioStream.cpp directly (no IOKit, no DAGU_AUDIO_KERNEL): the four
  * helpers are what the engine calls once per 10 ms period, so they are pinned here.
  *
  * Covered:
@@ -9,10 +9,13 @@
  *   2. consume_ring_to_tdm4: normal drain, ring-tail wrap, 64-bit monotonic frame counter,
  *      non-power-of-two ring sizes, partial and full underrun (digital-silence padding), and
  *      that every output byte is written (no stale data leaks into a period).
- *   3. ticks_per_frame_q32: (host_hz << 32) / 48000 for the 19.2 MHz / 24 MHz host clocks, the
+ *   3. produce_mono_to_ring: contiguous capture write, ring-tail wrap, a cursor far past 2^32,
+ *      a whole-ring lap, more frames than the ring holds, the real 65536-frame geometry, and
+ *      that null / zero arguments and the untouched tail are respected.
+ *   4. ticks_per_frame_q32: (host_hz << 32) / 48000 for the 19.2 MHz / 24 MHz host clocks, the
  *      identity rate, 0-Hz / 0-rate guards and a non-integer 44.1 kHz case.
- *   4. The published geometry and the DaguAudioControl offsets the kernel and
- *      hal/DaguAudioPlugIn.c both rely on.
+ *   5. The published geometry (including the Phase E 32 KiB DMA fence) and the DaguAudioControl /
+ *      DaguAudioStreamStats offsets the kernel and hal/DaguAudioPlugIn.c both rely on.
  *
  * Build (macOS):
  *   clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -24,7 +27,6 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
-
 static int g_checks;
 static int g_failures;
 
@@ -223,7 +225,110 @@ static void test_consume(VOID)
     CHECK(taken == 0u);
 }
 
-/* ---- 3. Q32.32 host ticks per frame --------------------------------------------------------- */
+/* ---- 3. mono capture ring producer --------------------------------------------------------- */
+static void fill_sentinel(INT16 *ring, UINT32 frames)
+{
+    for (UINT32 i = 0u; i < frames; ++i) ring[i] = (INT16)0x5a5a;
+}
+
+static void test_produce(VOID)
+{
+    SECTION("produce_mono_to_ring (contiguous, wrap, 64-bit cursor, guards)");
+
+    static INT16 ring[1024];
+    INT16 pcm[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+
+    /* Contiguous write from frame 0: only indices 0..3 move. */
+    fill_sentinel(ring, 1024u);
+    dagu_audio_stream_produce_mono_to_ring(ring, 1024u, 0u, pcm, 4u);
+    expect_i16(&ring[0], 1, "contiguous[0]");
+    expect_i16(&ring[1], 2, "contiguous[1]");
+    expect_i16(&ring[2], 3, "contiguous[2]");
+    expect_i16(&ring[3], 4, "contiguous[3]");
+    expect_i16(&ring[4], (INT16)0x5a5a, "contiguous tail untouched");
+
+    /* A later period lands where the monotonic cursor says, leaving the gap alone. */
+    dagu_audio_stream_produce_mono_to_ring(ring, 1024u, 8u, pcm, 2u);
+    expect_i16(&ring[8], 1, "later[0]");
+    expect_i16(&ring[9], 2, "later[1]");
+    expect_i16(&ring[7], (INT16)0x5a5a, "later gap untouched");
+
+    /* Wrap across the end of a power-of-two ring: frames 1022,1023,0,1. */
+    fill_sentinel(ring, 1024u);
+    dagu_audio_stream_produce_mono_to_ring(ring, 1024u, 1022u, pcm, 4u);
+    expect_i16(&ring[1022], 1, "wrap[1022]");
+    expect_i16(&ring[1023], 2, "wrap[1023]");
+    expect_i16(&ring[0], 3, "wrap[0]");
+    expect_i16(&ring[1], 4, "wrap[1]");
+    expect_i16(&ring[2], (INT16)0x5a5a, "wrap tail untouched");
+
+    /* The same wrap on a non-power-of-two ring (1000 frames, cursor 998). */
+    static INT16 odd[1000];
+    fill_sentinel(odd, 1000u);
+    dagu_audio_stream_produce_mono_to_ring(odd, 1000u, 998u, pcm, 4u);
+    expect_i16(&odd[998], 1, "odd[998]");
+    expect_i16(&odd[999], 2, "odd[999]");
+    expect_i16(&odd[0], 3, "odd[0]");
+    expect_i16(&odd[1], 4, "odd[1]");
+    expect_i16(&odd[2], (INT16)0x5a5a, "odd tail untouched");
+
+    /* A cursor far past 2^32: only the low bits may pick a ring index. */
+    const UINT64 far = (1ULL << 40) + 1022u;
+    fill_sentinel(ring, 1024u);
+    dagu_audio_stream_produce_mono_to_ring(ring, 1024u, far, pcm, 4u);
+    expect_i16(&ring[1022], 1, "far[1022]");
+    expect_i16(&ring[1023], 2, "far[1023]");
+    expect_i16(&ring[0], 3, "far[0]");
+    expect_i16(&ring[1], 4, "far[1]");
+
+    /* A whole ring is written exactly once, and the next lap reuses the same indices. */
+    static INT16 lap[1024];
+    for (UINT32 i = 0u; i < 1024u; ++i) lap[i] = (INT16)i;
+    fill_sentinel(ring, 1024u);
+    dagu_audio_stream_produce_mono_to_ring(ring, 1024u, 0u, lap, 1024u);
+    CHECK(ring[0] == 0 && ring[512] == 512 && ring[1023] == 1023);
+    dagu_audio_stream_produce_mono_to_ring(ring, 1024u, 1024u, lap, 1024u);
+    CHECK(ring[0] == 0 && ring[512] == 512 && ring[1023] == 1023);
+
+    /* More frames than the ring holds: the cursor laps twice (10 frames into 8), so the last
+     * eight samples -- pcm[2..9] -- own the whole ring and the first two are overwritten. */
+    static INT16 tiny[8];
+    INT16 ten[10] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+    fill_sentinel(tiny, 8u);
+    dagu_audio_stream_produce_mono_to_ring(tiny, 8u, 6u, ten, 10u);
+    expect_i16(&tiny[0], 12, "double lap[0]");
+    expect_i16(&tiny[1], 13, "double lap[1]");
+    expect_i16(&tiny[5], 17, "double lap[5]");
+    expect_i16(&tiny[6], 18, "double lap[6]");
+    expect_i16(&tiny[7], 19, "double lap[7]");
+
+    /* Null / zero guards: nothing is written at all. */
+    INT16 guard[6] = {11, 22, 33, 44, 55, 66};
+    dagu_audio_stream_produce_mono_to_ring(nullptr, 8u, 0u, pcm, 4u);
+    dagu_audio_stream_produce_mono_to_ring(guard, 0u, 0u, pcm, 3u);
+    dagu_audio_stream_produce_mono_to_ring(guard, 3u, 0u, nullptr, 3u);
+    dagu_audio_stream_produce_mono_to_ring(guard, 3u, 0u, pcm, 0u);
+    CHECK(guard[0] == 11 && guard[1] == 22 && guard[2] == 33);
+    CHECK(guard[3] == 44 && guard[4] == 55 && guard[5] == 66);
+
+    /* The real capture geometry: 65536-frame ring, one 480-frame period 100 frames from the end. */
+    static INT16 real[65536];
+    static INT16 period[480];
+    fill_sentinel(real, 65536u);
+    for (UINT32 i = 0u; i < 480u; ++i) period[i] = (INT16)(i + 1u);
+    const UINT64 at = 65536ULL - 100u;
+    dagu_audio_stream_produce_mono_to_ring(real, 65536u, at, period, 480u);
+    expect_i16(&real[65536u - 100u], 1, "real ring first frame");
+    expect_i16(&real[65535u], 100, "real ring last frame");
+    expect_i16(&real[0], 101, "real ring wrapped frame");
+    expect_i16(&real[379], 480, "real ring final frame");
+    expect_i16(&real[380], (INT16)0x5a5a, "real ring tail untouched");
+    /* Every written frame is exactly period[i]: sample the middle of both runs. */
+    expect_i16(&real[65536u - 50u], 51, "real ring middle A");
+    expect_i16(&real[179], 280, "real ring middle B");
+}
+
+/* ---- 4. Q32.32 host ticks per frame --------------------------------------------------------- */
 static void test_ticks(VOID)
 {
     SECTION("ticks_per_frame_q32");
@@ -253,6 +358,45 @@ static void test_ticks(VOID)
     CHECK(dagu_audio_stream_ticks_per_frame_q32(19200000ULL, 0u) == 0u);
 }
 
+/* ---- 4b. capture-ring distance (`audio.cap` self-test) ------------------------------------- */
+static void test_ring_distance(VOID)
+{
+    SECTION("ring_distance (capture cursor gap the self-test prints)");
+
+    UINT32 out = 0xFFFFu;
+    CHECK(DAGU_AUDIO_STREAM_IN_RING_FRAMES == DAGU_AUDIO_RING_FRAMES);
+
+    /* Nothing captured yet, one period, a period straddling the ring's end, the whole ring. */
+    CHECK(dagu_audio_stream_ring_distance(65536u, 0u, 0u, &out));
+    CHECK(out == 0u);
+    CHECK(dagu_audio_stream_ring_distance(65536u, 12345u, 12345u + 480u, &out));
+    CHECK(out == 480u);
+    CHECK(dagu_audio_stream_ring_distance(65536u, 65536u - 240u, 65536u + 240u, &out));
+    CHECK(out == 480u);
+    CHECK(dagu_audio_stream_ring_distance(65536u, 0u, 65535u, &out));
+    CHECK(out == 65535u);
+
+    /* A 64-bit cursor far past 2^32 still measures the same gap. */
+    const UINT64 far = (1ULL << 40) + 960ULL;
+    CHECK(dagu_audio_stream_ring_distance(65536u, far, far + 960u, &out));
+    CHECK(out == 960u);
+
+    /* Not a distance in this ring: a producer a whole ring (or more) ahead, and a writer behind
+     * the reader. Both clear *out so a caller cannot print a stale value as if it were real. */
+    out = 0xFFFFu;
+    CHECK(!dagu_audio_stream_ring_distance(65536u, 0u, 65536u, &out));
+    CHECK(out == 0u);
+    CHECK(!dagu_audio_stream_ring_distance(65536u, 1000u, 900u, &out));
+    CHECK(out == 0u);
+    CHECK(!dagu_audio_stream_ring_distance(65536u, 0u, 0x100000u, &out));
+    CHECK(out == 0u);
+
+    /* A zero-length ring is not measurable, and a null out is refused. */
+    CHECK(!dagu_audio_stream_ring_distance(0u, 0u, 0u, &out));
+    CHECK(out == 0u);
+    CHECK(!dagu_audio_stream_ring_distance(65536u, 0u, 10u, nullptr));
+}
+
 /* ---- 4. published geometry and control-page contract ---------------------------------------- */
 static void test_geometry(VOID)
 {
@@ -273,10 +417,19 @@ static void test_geometry(VOID)
     CHECK(DAGU_AUDIO_PERIOD_FRAMES * 8u == 3840u);
     CHECK((DAGU_AUDIO_PERIOD_FRAMES * 1000u) / DAGU_AUDIO_SAMPLE_RATE == 10u);
 
-    /* 16 x 4 KiB slots in the 64 KiB DMA window; 4 in flight = 40 ms; 60 ms lead covers it. */
-    CHECK((0x10000u / 0x1000u) == 16u);
+    /* Phase E fences the 64 KiB window into two 32 KiB halves. Playback: 8 x 4 KiB slots, one
+     * 3840 B period each, 4 in flight = 40 ms; the capture half starts at +32 KiB. */
+    CHECK((0x10000u / 2u) == 0x8000u);
+    CHECK((0x8000u / 0x1000u) == 8u);
     CHECK(4u * 3840u <= 4u * 0x1000u);
-    CHECK(4u * 0x1000u <= 0x10000u);
+    CHECK(4u * 0x1000u <= 0x8000u);
+    /* Capture: 480 frames x 1 ch x 2 B = 960 B per READ_V2, 8 slots in the 32 KiB half, 4 in
+     * flight = 40 ms. 8 x 960 B fits well inside one 0x8000 B mapping. */
+    CHECK(DAGU_AUDIO_PERIOD_FRAMES * DAGU_AUDIO_IN_CHANNELS * 2u == 960u);
+    CHECK(8u * 960u <= 0x8000u);
+    CHECK(4u * 960u <= 8u * 960u);
+    /* The mono input ring is the same 65536 frames at 1 channel: 128 KiB, 1.365 s. */
+    CHECK(DAGU_AUDIO_RING_FRAMES * DAGU_AUDIO_IN_CHANNELS * 2u == 128u * 1024u);
     CHECK((4u * DAGU_AUDIO_PERIOD_FRAMES * 1000u) / DAGU_AUDIO_SAMPLE_RATE == 40u);
     CHECK((6u * DAGU_AUDIO_PERIOD_FRAMES * 1000u) / DAGU_AUDIO_SAMPLE_RATE == 60u);
 
@@ -316,15 +469,26 @@ static void test_geometry(VOID)
     CHECK(offsetof(DaguAudioStreamStats, last_rc) == 48u);
     CHECK(offsetof(DaguAudioStreamStats, host_clock_hz) == 56u);
     CHECK(offsetof(DaguAudioStreamStats, ticks_per_frame_q32) == 64u);
-    CHECK(sizeof(DaguAudioStreamStats) == 72u);
+    /* Phase E capture half appended after the Phase D block. */
+    CHECK(offsetof(DaguAudioStreamStats, in_active) == 72u);
+    CHECK(offsetof(DaguAudioStreamStats, in_start_count) == 76u);
+    CHECK(offsetof(DaguAudioStreamStats, in_stop_count) == 80u);
+    CHECK(offsetof(DaguAudioStreamStats, in_periods_done) == 84u);
+    CHECK(offsetof(DaguAudioStreamStats, in_resyncs) == 88u);
+    CHECK(offsetof(DaguAudioStreamStats, in_peak) == 92u);
+    CHECK(offsetof(DaguAudioStreamStats, in_last_rc) == 96u);
+    CHECK(offsetof(DaguAudioStreamStats, in_last_stage) == 100u);
+    CHECK(sizeof(DaguAudioStreamStats) == 104u);
 }
 
 int main(void)
 {
-    std::printf("-- dagu audio: Phase D continuous output stream helpers\n");
+    std::printf("-- dagu audio: Phase D/E output + capture stream helpers\n");
     test_expand();
     test_consume();
+    test_produce();
     test_ticks();
+    test_ring_distance();
     test_geometry();
     if (g_failures == 0) {
         std::printf("PASS: %d checks\n", g_checks);

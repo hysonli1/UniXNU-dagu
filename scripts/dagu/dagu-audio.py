@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Build the M2 Audio stack for dagu (package/Audio) into build/dagu-audio/libDaguAudio.a.
 
-Phase A is the read-only survey; Phase B boots the ADSP on request and proves APR v2 is alive.
-The archive holds both:
+Phase A is the read-only survey; Phase B boots the ADSP on request and proves APR v2 is alive;
+Phase C plays a tone on the tertiary TDM, Phase D streams it to CoreAudio, and Phase E captures
+from the four DMICs for `audio.mic`. The archive holds all of them:
 
     kernel/   DaguAudioProbe.cpp      the `dagu-audio=<mask>` gate, the one survey thread, the
                                      SMEM/SMP2P/QMP/cmd-db/PAS/firmware reads (cmd-db through
                                      the same 144-byte parser Phase B votes with), and the
                                      mask-bit-2 hook that runs Phase B after the survey;
-    usb/      DaguAudioCommands.cpp   the `audio.*` console family (survey/amp/boot/adsp/ping);
+    usb/      DaguAudioCommands.cpp   the `audio.*` console family (survey/amp/boot/adsp/ping/
+                                     tone/hal/mic/wcd);
     amp/      DaguAudioAmpProbe.cpp   the two GENI engines and the four CS35L41 DEVID/REVID read;
               DaguCs35l41Core.c       the pure register codec/route/patch tables;
     dsp/      DaguAdspLoad.cpp        PAS id 1: QMP load_state, RPMh TCS 1 proxy vote, metadata,
@@ -22,6 +24,13 @@ The archive holds both:
                                      64 KiB DMA sine loop, with the "BCLK first, then the
                                      amplifier" callbacks;
               DaguRpmhVote.cpp        the SM8250 command-db parser and the TCS 1 vote;
+              DaguAudioMic.cpp        Phase E/F: the WCD938x analog-mic path (LPASS votes, Bolero
+                                      MCLKs, DEC2 -> SWR_MICn) and the `audio.mic` diagnostic
+                                      capture that reduces its READ_DONE_V2 periods to levels;
+              DaguSwrWcd.cpp          the SoundWire v1.5 master `swr2 @ 0x03230000` and the WCD938x
+                                      front end (LPI GPIO 0/1/2 pads, master init, slave
+                                      enumeration, chip ID, the 21-step codec init and the ADC
+                                      route), which `audio.wcd` reports field by field;
     ipc/      QcomGlink.c DaguQ6Apr.c the GLINK state machine and the APR v2 / Q6AFE-Q6ADM-Q6ASM
                                      wire format (Phase B's probe packet lives here);
               QcomSmem.c QcomSmp2p.c QcomQmp.c QcomMdt.c
@@ -84,7 +93,9 @@ SOURCES = [
     ("dsp", "DaguAdspLoad.cpp"),
     ("dsp", "DaguAudioLink.cpp"),
     ("dsp", "DaguAudioTone.cpp"),
+    ("dsp", "DaguAudioMic.cpp"),
     ("dsp", "DaguAudioStream.cpp"),
+    ("dsp", "DaguSwrWcd.cpp"),
     ("dsp", "DaguRpmhVote.cpp"),
     ("ipc", "QcomGlink.c"),
     ("ipc", "DaguQ6Apr.c"),
@@ -140,7 +151,22 @@ REQUIRED = ["_dagu_audio_probe", "_dagu_audio_run_survey", "_dagu_audio_last_sur
             "__Z24dagu_audio_stream_memoryj",
             "_dagu_audio_stream_expand_stereo_to_tdm4",
             "_dagu_audio_stream_consume_ring_to_tdm4",
-            "_dagu_audio_stream_ticks_per_frame_q32"]
+            "_dagu_audio_stream_ticks_per_frame_q32",
+            # Phase E: the DMIC capture the console's `audio.mic` drives (hardware setup, DMIC
+            # select, the diagnostic capture and the cached state), the READ_DONE_V2 queue that
+            # capture drains, and the streaming engine's capture-side activity flag `audio.hal`
+            # reports. DaguAudioMic.cpp is the only new object; the other two symbols are
+            # exported by members already listed above.
+            "_dagu_audio_mic_hw_setup", "_dagu_audio_mic_select_dmic",
+            "_dagu_audio_mic_capture_test", "_dagu_audio_mic_get_hw_state",
+            "_dagu_audio_link_pop_read_done", "_dagu_audio_stream_in_active",
+            # Phase F: the SoundWire/WCD938x unit `audio.wcd` reports. The probe+init, the per-ADC
+            # enable/disable and the command-FIFO register read are the kernel entry points; every
+            # other symbol below is the pure register arithmetic audio_wcd_test.cpp pins on the
+            # host, exported because it is extern "C" in DaguSwrWcd.h.
+            "_dagu_wcd938x_probe_and_init", "_dagu_wcd938x_enable_mic",
+            "_dagu_wcd938x_disable_mic", "_dagu_wcd938x_reg_read",
+            "_dagu_wcd938x_get_state"]
 
 MOD_INIT_SECTION = "__mod_init_func"
 

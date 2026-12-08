@@ -28,7 +28,13 @@
  * D-019: "types.h" spellings only, DebugUtil v2 only, no static constructor (every file-scope
  * object is a zero-initialised POD), no OSMetaClass.
  *
- * The three pure helpers below sit OUTSIDE the kernel guard on purpose: the host test links this
+ * Phase E adds the input half: ASM session 2 (stream 1) opens a LIVE_REC COPP on Q6AFE port
+ * 0xB037 (TX_CODEC_DMA_TX_3), maps the upper 32 KiB of the same persistent DMA window and keeps
+ * four READ_V2 commands in flight. Every READ_DONE_V2 lands one 960-byte mono 10 ms period in the
+ * shared 128 KiB input ring, published through control->in_written; the write cursor is re-aligned
+ * by a bounded three-period drift check exactly like playback.
+ *
+ * The four pure helpers below sit OUTSIDE the kernel guard on purpose: the host test links this
  * translation unit directly with no IOKit at all. */
 #include "types.h"
 #include "DaguAudioStream.h"
@@ -117,10 +123,50 @@ UINT64 dagu_audio_stream_ticks_per_frame_q32(UINT64 host_hz, UINT32 sample_rate)
     return divide128(host_hz >> 32, host_hz << 32, (UINT64)sample_rate);
 }
 
+VOID dagu_audio_stream_produce_mono_to_ring(INT16 *ring_mono, UINT32 ring_frames,
+                                            UINT64 write_frame, const INT16 *pcm_in,
+                                            UINT32 frames)
+{
+    if (!ring_mono || !pcm_in || ring_frames == 0u || frames == 0u) return;
+
+    /* One modulo for the whole period: a 480-frame period can wrap the 65536-frame ring at most
+     * once, so the tail is copied from index 0 with a second iteration. */
+    UINT32 at = (UINT32)(write_frame % (UINT64)ring_frames);
+    UINT32 left = frames;
+    UINT32 done = 0u;
+    while (left != 0u) {
+        UINT32 chunk = ring_frames - at;
+        if (chunk > left) chunk = left;
+        for (UINT32 i = 0u; i < chunk; ++i) ring_mono[at + i] = pcm_in[done + i];
+        at = 0u;
+        done += chunk;
+        left -= chunk;
+    }
+}
+
+/* Capture-ring distance for the `audio.cap` self-test: how many frames a reader sitting at `from`
+ * still has to consume before it reaches the producer's `to`. The comparison is done on the
+ * difference, not on the two cursors, so it stays correct after the 64-bit frame counter has
+ * lapped the ring many times. A producer more than a whole ring ahead (or a stopped engine whose
+ * cursors were re-based) is not a distance in this ring, so it is reported as FALSE instead of a
+ * wrapped-around number the caller could misread as "the ring is full". */
+BOOL dagu_audio_stream_ring_distance(UINT64 ring_frames, UINT64 from, UINT64 to, UINT32 *out)
+{
+    if (out) *out = 0u;
+    if (!out || ring_frames == 0u) return false;
+    if (to < from) return false;
+    const UINT64 distance = to - from;
+    if (distance >= ring_frames) return false;
+    *out = (UINT32)distance;
+    return true;
+}
+
+
 #if defined(KERNEL) || defined(DAGU_AUDIO_KERNEL)
 
 #include "DaguAudioLink.h"
 #include "DaguAudioTone.h"
+#include "DaguAudioMic.h"
 #include "../amp/DaguAudioAmpProbe.h"
 #include "../board/DaguAudioBoard.h"
 #include "../ipc/DaguQ6Apr.h"
@@ -149,8 +195,22 @@ constexpr UINT32 kTdmFrameBytes = kTdmChannels * 2u;          /* 8 B per stereo 
 constexpr UINT32 kPeriodBytes = kPeriodFrames * kTdmFrameBytes; /* 3840 B per period */
 constexpr UINT32 kDmaBytes = 0x10000u;                        /* 64 KiB, 4 GiB window */
 constexpr UINT32 kSlotBytes = 0x1000u;                        /* one period per 4 KiB slot */
-constexpr UINT32 kSlots = kDmaBytes / kSlotBytes;             /* 16 slots, 4 in flight */
+/* Phase E fences the one 64 KiB <4 GiB window into two halves: [0, 32 KiB) belongs to ASM
+ * session 1 (playback) and [32 KiB, 64 KiB) to ASM session 2 (capture). Neither side's memset,
+ * MEM_MAP or DMA slot may cross kCapDmaOff, so playback can stop and clear its half while the
+ * capture half is still being DMA'd into. */
+constexpr UINT32 kOutDmaBytes = 0x8000u;                      /* 32 KiB playback half */
+constexpr UINT32 kSlots = kOutDmaBytes / kSlotBytes;          /* 8 slots, 4 in flight */
 constexpr UINT32 kInFlight = 4u;
+constexpr UINT32 kInChannels = DAGU_AUDIO_IN_CHANNELS;        /* 1: the HAL's mono input ring */
+constexpr UINT32 kInRingBytes = kRingFrames * kInChannels * 2u; /* 128 KiB */
+constexpr UINT32 kCapDmaOff = 0x8000u;                        /* 32 KiB capture half */
+constexpr UINT32 kCapDmaBytes = 0x8000u;
+constexpr UINT32 kCapPeriodBytes = kPeriodFrames * kInChannels * 2u; /* 960 B per READ_V2 */
+constexpr UINT32 kCapSlots = 8u;
+constexpr UINT32 kCapInFlight = 4u;
+constexpr UINT32 kCapPrimeDones = 2u * kCapInFlight;          /* before capture drift bookkeeping */
+constexpr UINT32 kCapErrorLimit = 4u;                         /* consecutive bad READ_DONE_V2 */
 constexpr UINT32 kLeadFrames = 8u * kPeriodFrames;            /* 3840 = 80 ms of HAL lead */
 constexpr UINT32 kDriftLimitFrames = 3u * kPeriodFrames;      /* resync threshold */
 constexpr UINT32 kPrimeDones = 2u * kInFlight;                /* before drift bookkeeping */
@@ -168,10 +228,14 @@ constexpr UINT32 kIdleSleepMs = 100u;                          /* tick while no 
  * whole start (confirmed on v16b). */
 constexpr UINT32 kClockRetryMs = 100u;
 constexpr UINT32 kClockRetries = 25u;
+/* Capture keeps the same status-22 retry but with a much shorter budget: playback's CLOCK_SET has
+ * already brought the AFE up, and this thread also services the running playback path, so it must
+ * not sit for 2.5 s in a capture-only retry. */
+constexpr UINT32 kCapClockRetries = 5u;
 constexpr UINT32 kAdspEnotReady = 22u;                         /* ADSP_ENOTREADY */
 constexpr UINT32 kDrainMs = 200u;                              /* graceful stop drain */
 constexpr UINT32 kForceDrainMs = 60u;                          /* hard stop: let ASM retire */
-constexpr UINT32 kStallMs = 2000u;                            /* no WRITE_DONE -> path is dead */
+constexpr UINT32 kStallMs = 2000u;                            /* no WRITE_DONE / READ_DONE */
 constexpr UINT32 kHalActiveNs = 100000000ULL;                 /* out_written_host freshness */
 constexpr UINT32 kPins = 4u;
 constexpr UINT32 kPinWindowBytes = 5u * 0x1000u;              /* GPIO 133..137 */
@@ -192,7 +256,21 @@ constexpr UINT32 kStageMap = 12;
 constexpr UINT32 kStageRun = 13;
 constexpr UINT32 kStageStream = 14;
 constexpr UINT32 kStageTeardown = 15;
-
+/* Capture stages continue above the playback range, so one in_last_stage value says which of
+ * the two paths (and which step) failed. */
+constexpr UINT32 kStageInControl = 20;
+constexpr UINT32 kStageInDmic = 21;
+constexpr UINT32 kStageInDma = 22;
+constexpr UINT32 kStageInCdcCfg = 23;
+constexpr UINT32 kStageInStart = 24;
+constexpr UINT32 kStageInAdmOpen = 25;
+constexpr UINT32 kStageInAsmOpen = 26;
+constexpr UINT32 kStageInMemMap = 27;
+constexpr UINT32 kStageInFormat = 28;
+constexpr UINT32 kStageInMatrix = 29;
+constexpr UINT32 kStageInRun = 30;
+constexpr UINT32 kStageInStream = 31;
+constexpr UINT32 kStageInTeardown = 32;
 /* Internal return codes. The header's INT32 API has no enum of its own, so these are private and
  * surface through DaguAudioStreamStats::last_rc. */
 enum {
@@ -252,25 +330,55 @@ struct StreamPath {
     INT32 error;
 };
 
+/* One opened ASM session 2 capture path. Like StreamPath it is owned by streamThread alone; the
+ * only field read from outside is `up` (dagu_audio_stream_in_active(), which DaguAudioMic checks
+ * before it borrows the DMICs). The capture half of the DMA window is part of the same persistent
+ * buffer (kCapDmaOff), so it is never freed either. */
+struct CapturePath {
+    UINT32 memHandle;
+    UINT32 coppId;
+    BOOL up;
+    BOOL afeStarted;
+    BOOL admOpened;
+    BOOL asmOpened;
+    BOOL memMapped;
+    BOOL primed;
+    UINT32 done;      /* READ_DONE_V2 events seen this session */
+    UINT32 inflight;
+    UINT32 errors;    /* consecutive READ_DONE_V2 with a non-zero status */
+    UINT32 nextSlot;  /* next READ_V2 period index; seq_id is nextSlot + 1 */
+    UINT32 lastDoneMs;
+    UINT64 pos;       /* next monotonic frame to publish into the mono ring */
+    INT64 baseGap;    /* framesNow() - pos once primed */
+    INT32 error;
+};
+
 /* ---- module state: all zero-initialised PODs (no static constructor) ------------------------ */
 IOBufferMemoryDescriptor *gControlMem = nullptr;
 IOBufferMemoryDescriptor *gRingMem = nullptr;
+IOBufferMemoryDescriptor *gInRingMem = nullptr;
 DaguAudioControl *gControl = nullptr;
 DaguAudioDiag *gDiag = nullptr;
 INT16 *gRing = nullptr;
+INT16 *gInRing = nullptr;
 TlmmWindow gTlmm = {};
 
 volatile UINT32 gInitialized = 0u;
 volatile UINT32 gInitBusy = 0u;
 volatile UINT32 gWantOut = 0u;
 volatile UINT32 gActiveOut = 0u;
+volatile UINT32 gWantIn = 0u;
+volatile UINT32 gActiveIn = 0u;
 volatile UINT32 gThreadState = 0u; /* 0 none, 1 launching, 2 running */
 volatile UINT32 gStartCount = 0u;
 volatile UINT32 gStopCount = 0u;
+volatile UINT32 gInStartCount = 0u;
+volatile UINT32 gInStopCount = 0u;
 volatile UINT32 gTokenSeq = 0u;
 UINT64 gHostHz = 0u;
 UINT64 gTicksPerFrame = 0u;
 StreamPath gPath = {};
+CapturePath gCap = {};
 
 /* ---- the persistent 64 KiB <4 GiB DMA buffer ------------------------------------------------
  *
@@ -307,6 +415,13 @@ volatile UINT32 gStatSilence = 0u;
 volatile INT32 gStatLastRc = 0;
 volatile INT32 gStatLastStage = 0;
 
+/* Capture telemetry. The peak is a running maximum since the last init (never reset per period),
+ * because the HAL's level meter needs the loudest sample of the whole recording. */
+volatile UINT32 gStatInPeriodsDone = 0u;
+volatile UINT32 gStatInResyncs = 0u;
+volatile INT32 gStatInPeak = 0;
+volatile INT32 gStatInLastRc = 0;
+volatile INT32 gStatInLastStage = 0;
 /* ---- small platform helpers ----------------------------------------------------------------- */
 UINT32 nowMs(VOID)
 {
@@ -315,9 +430,15 @@ UINT32 nowMs(VOID)
     return (UINT32)(nanoseconds / 1000000ULL);
 }
 
-/* The DMA buffer is a cacheable allocation the ADSP reads: clean to the point of coherency
- * before the WRITE_V2 that points at it goes out (same as the Phase C tone engine). */
-VOID cacheClean(const VOID *p, UINTN len)
+/* The DMA buffer is a cacheable allocation the ADSP both reads (playback) and writes (capture),
+ * so three data-cache operations are needed. `op`: 0 CVAC (clean before the DSP reads), 1 CIVAC
+ * (clean+invalidate before the DSP overwrites a buffer, so no stale dirty line is written back
+ * after the DMA), 2 IVAC (invalidate before the CPU reads what the DMA wrote). */
+constexpr UINT32 kCacheClean = 0u;
+constexpr UINT32 kCacheCleanInvalidate = 1u;
+constexpr UINT32 kCacheInvalidate = 2u;
+
+VOID cacheOp(const VOID *p, UINTN len, UINT32 op)
 {
     if (!p || !len) return;
     UINT64 ctr = 0u;
@@ -327,9 +448,32 @@ VOID cacheClean(const VOID *p, UINTN len)
     const UINTPTR end = reinterpret_cast<UINTPTR>(p) + len;
     __asm__ volatile("dsb sy" ::: "memory");
     for (; at < end; at += line) {
-        __asm__ volatile("dc cvac, %0" ::"r"(at) : "memory");
+        if (op == kCacheInvalidate) {
+            __asm__ volatile("dc ivac, %0" ::"r"(at) : "memory");
+        } else if (op == kCacheCleanInvalidate) {
+            __asm__ volatile("dc civac, %0" ::"r"(at) : "memory");
+        } else {
+            __asm__ volatile("dc cvac, %0" ::"r"(at) : "memory");
+        }
     }
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+VOID cacheClean(const VOID *p, UINTN len)
+{
+    cacheOp(p, len, kCacheClean);
+}
+
+/* Capture slots: clean+invalidate before handing a slot to the ADSP's DMA, invalidate before the
+ * CPU reads a completed period (the DSP's writes are not visible through a dirty line). */
+VOID cacheCleanInvalidate(const VOID *p, UINTN len)
+{
+    cacheOp(p, len, kCacheCleanInvalidate);
+}
+
+VOID cacheInvalidate(const VOID *p, UINTN len)
+{
+    cacheOp(p, len, kCacheInvalidate);
 }
 
 /* Allocates the wake lock exactly once. Called from the service thread and from START_OUT /
@@ -786,8 +930,11 @@ INT32 openPath(VOID)
         rc = kStreamNoMemory;
         goto fail;
     }
-    memset(gDmaVa, 0, kDmaBytes);
-    cacheClean(gDmaVa, kDmaBytes);
+    /* Only the playback half is reset: the capture half may belong to a running ASM session 2
+     * (CoreAudio can stop the output while the input is still recording), so it must not be
+     * touched here. */
+    memset(gDmaVa, 0, kOutDmaBytes);
+    cacheClean(gDmaVa, kOutDmaBytes);
     gStatLastStage = kStagePins;
     rc = setupPins();
     if (rc != kStreamOk) goto fail;
@@ -912,7 +1059,7 @@ INT32 openPath(VOID)
     {
         const UINT32 token = nextToken();
         const UINT32 length = dagu_q6asm_build_mem_map(pkt, (UINT32)sizeof pkt, token,
-                                                       gDspAddr, kDmaBytes);
+                                                       gDspAddr, kOutDmaBytes);
         if (length == 0u) {
             rc = kStreamAdspError;
             goto fail;
@@ -1096,6 +1243,485 @@ VOID closePath(BOOL graceful)
     __atomic_store_n(&gStopAskedMs, 0u, __ATOMIC_RELEASE);
 }
 
+/* ---- capture ring and ASM session 2 --------------------------------------------------------- */
+
+/* Bounded capture drift correction, the input twin of syncPlayback(): the LPASS capture clock and
+ * mach_absolute_time are different crystals, so the distance between the frame being written and
+ * "now" slowly walks. Once the first 2 x in-flight periods have established the baseline, a walk
+ * of more than three periods moves the write cursor by exactly that drift, so a long recording can
+ * never slide a whole ring behind the HAL's read position. */
+VOID syncCapture(VOID)
+{
+    const INT64 gap = (INT64)framesNow() - (INT64)gCap.pos;
+    if (gCap.done < kCapPrimeDones) return;
+    if (!gCap.primed) {
+        gCap.baseGap = gap;
+        gCap.primed = true;
+        return;
+    }
+    const INT64 drift = gap - gCap.baseGap;
+    if (drift > (INT64)kDriftLimitFrames || drift < -(INT64)kDriftLimitFrames) {
+        const INT64 next = (INT64)gCap.pos + drift;
+        gCap.pos = (next > 0) ? (UINT64)next : 0u;
+        __atomic_add_fetch(&gStatInResyncs, 1u, __ATOMIC_RELAXED);
+        LOG_WARN(TAG_AUDIO, AUDIO_HAL, "stream: capture drift %d frames, resync at %llu\n",
+                 (int)drift, (unsigned long long)gCap.pos);
+    }
+}
+
+/* Running capture peak: the HAL's level meter wants the loudest sample of the whole recording, so
+ * the counter only ever moves up. abs(-32768) is evaluated in INT32, so it cannot overflow. */
+VOID noteCapturePeak(const INT16 *pcm, UINT32 count)
+{
+    INT32 peak = 0;
+    for (UINT32 i = 0u; i < count; ++i) {
+        const INT32 v = (pcm[i] < 0) ? -(INT32)pcm[i] : (INT32)pcm[i];
+        if (v > peak) peak = v;
+    }
+    if (peak > 0x7FFF) peak = 0x7FFF;
+    if (peak > __atomic_load_n(&gStatInPeak, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&gStatInPeak, peak, __ATOMIC_RELAXED);
+    }
+}
+
+/* Queue one READ_V2 for the next 960-byte slot of the capture half. The slot is cleaned+invalidated
+ * first: the ADSP is about to DMA into it, so any line the CPU still owns dirty must reach memory
+ * now, or the DSP's writes would be lost to a later write-back. */
+BOOL submitCapturePeriod(VOID)
+{
+    if (!gCap.up || !gDmaVa || !gInRing || !gControl || gCap.memHandle == 0u) return false;
+
+    const UINT32 slot = gCap.nextSlot % kCapSlots;
+    const UINT32 offset = slot * kCapPeriodBytes;
+    cacheCleanInvalidate(gDmaVa + kCapDmaOff + offset, kCapPeriodBytes);
+
+    UINT8 pkt[128];
+    const UINT32 token = nextToken();
+    const UINT32 length = dagu_q6asm_build_read_v2(
+        pkt, (UINT32)sizeof pkt, token, (UINT8)DAGU_AUDIO_MIC_SESSION,
+        (UINT8)DAGU_AUDIO_MIC_STREAM, gDspAddr + kCapDmaOff + (UINT64)offset, gCap.memHandle,
+        kCapPeriodBytes, gCap.nextSlot + 1u);
+    if (length == 0u) return false;
+    if (dagu_audio_link_send_raw(pkt, length, kWriteTimeoutMs) != DaguAudioLinkOk) {
+        LOG_WARN(TAG_AUDIO, AUDIO_HAL, "stream: capture READ_V2 seq=%u not queued\n",
+                 (unsigned)(gCap.nextSlot + 1u));
+        return false;
+    }
+    gCap.inflight += 1u;
+    gCap.nextSlot += 1u;
+    return true;
+}
+
+/* Drains every READ_DONE_V2 event, publishes each completed period into the mono ring and refills
+ * the in-flight depth. Runs from streamThread only, next to servicePath(), with the same single
+ * owner rule for the capture state. */
+VOID serviceCapturePath(VOID)
+{
+    if (!gCap.up) return;
+    if (!gControl || !gInRing) {
+        gCap.error = kStreamNoMemory;
+        return;
+    }
+    if (!dagu_audio_link_open()) {
+        gCap.error = kStreamLinkError;
+        return;
+    }
+
+    DaguAudioReadDoneEvent ev = {};
+    while (dagu_audio_link_pop_read_done(&ev)) {
+        if (gCap.inflight != 0u) gCap.inflight -= 1u;
+        gCap.done += 1u;
+        __atomic_add_fetch(&gStatInPeriodsDone, 1u, __ATOMIC_RELAXED);
+        gCap.lastDoneMs = nowMs();
+
+        if (ev.status != 0u) {
+            gCap.errors += 1u;
+            LOG_WARN(TAG_AUDIO, AUDIO_HAL, "stream: capture READ_DONE seq=%u status=%u\n",
+                     (unsigned)ev.seq_id, (unsigned)ev.status);
+            /* A periodic read that keeps failing is a dead capture session: stop feeding it, so
+             * the next START_IN reopens instead of spinning on error events. */
+            if (gCap.errors >= kCapErrorLimit) {
+                gCap.error = kStreamStalled;
+                return;
+            }
+            continue;
+        }
+        gCap.errors = 0u;
+
+        /* The event names the buffer the DSP filled: it must be inside the capture half, and the
+         * period plus its offset must still fit. Anything else is a stale event from an earlier
+         * session (or from `audio.mic`), and is dropped rather than read out of bounds. */
+        const UINT64 evAddr = ((UINT64)ev.buf_addr_msw << 32) | (UINT64)ev.buf_addr_lsw;
+        const UINT64 base = gDspAddr + kCapDmaOff;
+        const UINT64 delta = (evAddr >= base) ? (evAddr - base) : ~(UINT64)0;
+        UINT32 frames = (ev.total_size >= 2u && ev.total_size <= kCapPeriodBytes)
+                            ? (ev.total_size / 2u)
+                            : kPeriodFrames;
+        const UINT32 copyBytes = frames * 2u;
+        const UINT64 offset = (delta <= (UINT64)kCapDmaBytes) ? delta + (UINT64)ev.offset
+                                                              : ~(UINT64)0;
+        if (offset > (UINT64)kCapDmaBytes ||
+            (offset + (UINT64)copyBytes) > (UINT64)kCapDmaBytes) {
+            LOG_WARN(TAG_AUDIO, AUDIO_HAL,
+                     "stream: capture READ_DONE addr=0x%llx off=%u out of range\n",
+                     (unsigned long long)evAddr, (unsigned)ev.offset);
+            continue;
+        }
+
+        const UINT32 off = (UINT32)offset;
+        cacheInvalidate(gDmaVa + kCapDmaOff + off, copyBytes);
+        const INT16 *pcm = reinterpret_cast<const INT16 *>(gDmaVa + kCapDmaOff + off);
+
+        /* Align the cursor with the shared clock first, exactly like the reference board: a
+         * resync between periods then never leaves the cursor and the just-written frame out of
+         * step. */
+        syncCapture();
+        dagu_audio_stream_produce_mono_to_ring(gInRing, kRingFrames, gCap.pos, pcm, frames);
+        noteCapturePeak(pcm, frames * kInChannels);
+        gCap.pos += (UINT64)frames;
+        __atomic_store_n(&gControl->in_written, gCap.pos, __ATOMIC_RELEASE);
+        gControl->in_frames = (UINT64)gCap.done * (UINT64)kPeriodFrames;
+    }
+
+    while (gCap.inflight < kCapInFlight) {
+        if (!submitCapturePeriod()) {
+            gCap.error = kStreamLinkError;
+            return;
+        }
+    }
+
+    /* A read stream that stops answering for two seconds means the ADSP side is gone: stop the
+     * capture and let a later START_IN reopen it. */
+    if (gCap.inflight != 0u && (UINT32)(nowMs() - gCap.lastDoneMs) > kStallMs) {
+        LOG_ERROR(TAG_AUDIO, AUDIO_HAL, "stream: no READ_DONE for %u ms, stopping capture\n",
+                  (unsigned)kStallMs);
+        gCap.error = kStreamStalled;
+    }
+}
+
+/* Closes ASM session 2 in reverse order and hands the DMICs back. Deliberately immediate: unlike
+ * playback there is no 5 s keep-alive, because `audio.mic` owns the same TX macro and must be able
+ * to run the moment CoreAudio stops recording. Only the in-flight reads get a bounded 60 ms retire
+ * window (the same hard-stop window playback uses), so ASM never closes with a live read. */
+VOID closeCapturePath(VOID)
+{
+    const BOOL wasUp = gCap.up;
+
+    if (wasUp && gCap.inflight != 0u && !dagu_audio_link_fatal()) {
+        const UINT32 start = nowMs();
+        while (gCap.inflight != 0u && (UINT32)(nowMs() - start) < kForceDrainMs) {
+            DaguAudioReadDoneEvent ev = {};
+            while (dagu_audio_link_pop_read_done(&ev)) {
+                if (gCap.inflight != 0u) gCap.inflight -= 1u;
+            }
+            if (gCap.inflight == 0u) break;
+            (VOID)dagu_audio_link_pump();
+            IOSleep(1u);
+        }
+    }
+
+    if (wasUp) gStatInLastStage = kStageInTeardown;
+
+    /* Reverse of setup: ASM first (stops the reads), then the mapping, the COPP and the port. The
+     * DMIC macros stay configured: they belong to DaguAudioMic and are idempotent there. */
+    if (gCap.asmOpened || gCap.memMapped || gCap.admOpened || gCap.afeStarted) {
+        UINT8 pkt[128];
+        if (gCap.asmOpened) {
+            const UINT32 token = nextToken();
+            const UINT32 length =
+                dagu_q6asm_build_close(pkt, (UINT32)sizeof pkt, token, 2u, 1u);
+            if (length != 0u) (VOID)commandBasic(token, pkt, length, nullptr);
+            gCap.asmOpened = false;
+        }
+        if (gCap.memMapped) {
+            const UINT32 token = nextToken();
+            const UINT32 length =
+                dagu_q6asm_build_mem_unmap(pkt, (UINT32)sizeof pkt, token, gCap.memHandle);
+            if (length != 0u) (VOID)commandBasic(token, pkt, length, nullptr);
+            gCap.memMapped = false;
+        }
+        if (gCap.admOpened) {
+            const UINT32 token = nextToken();
+            const UINT32 length = dagu_q6adm_build_close_v5(
+                pkt, (UINT32)sizeof pkt, token, (UINT16)DAGU_AUDIO_MIC_PORT,
+                (UINT16)gCap.coppId);
+            if (length != 0u) (VOID)commandBasic(token, pkt, length, nullptr);
+            gCap.admOpened = false;
+        }
+        if (gCap.afeStarted) {
+            const UINT32 token = nextToken();
+            const UINT32 length = dagu_q6afe_build_device_start(
+                pkt, (UINT32)sizeof pkt, token, (UINT16)DAGU_AUDIO_MIC_PORT, 0u);
+            if (length != 0u) (VOID)commandBasic(token, pkt, length, nullptr);
+            gCap.afeStarted = false;
+        }
+    }
+    (VOID)dagu_audio_link_drain_read_done();
+
+    /* Publish "not capturing" only after ASM/COPP/port are down: DaguAudioMic uses this to decide
+     * whether it may borrow the DMICs, and it must not start while the ADSP is still tearing the
+     * session down. */
+    __atomic_store_n(&gActiveIn, 0u, __ATOMIC_RELEASE);
+    if (gControl) {
+        __atomic_and_fetch(&gControl->state, ~DAGU_AUDIO_STATE_IN_RUNNING, __ATOMIC_ACQ_REL);
+    }
+
+    gCap.memHandle = 0u;
+    gCap.coppId = 0u;
+    gCap.inflight = 0u;
+    gCap.errors = 0u;
+    gCap.nextSlot = 0u;
+    gCap.done = 0u;
+    gCap.pos = 0u;
+    gCap.baseGap = 0;
+    gCap.primed = false;
+    gCap.up = false;
+    gCap.afeStarted = false;
+    gCap.admOpened = false;
+    gCap.asmOpened = false;
+    gCap.memMapped = false;
+    gCap.error = kStreamOk;
+}
+
+/* Opens ASM session 2 for the mono DMIC: Q6AFE CODEC_DMA_CONFIG + DEVICE_START on
+ * TX_CODEC_DMA_TX_3 -> ADM LIVE_REC COPP -> ASM session 2 (open read, map the upper 32 KiB half,
+ * PCM encoder config, matrix map, run) -> four READ_V2 in flight. The capture half of the DMA
+ * window is cleared and cleaned as one block before the ADSP is told where it is. */
+INT32 openCapturePath(VOID)
+{
+    INT32 rc = kStreamOk;
+    UINT8 pkt[128];
+    UINT8 rsp[128];
+
+    memset(&gCap, 0, sizeof gCap);
+    gStatInLastStage = kStageInControl;
+
+    /* 1. The Bolero DMIC macros belong to DaguAudioMic: reuse whichever index the console or an
+     * earlier CoreAudio start selected, and default to DMIC0 when the hardware state is not
+     * ready yet. */
+    gStatInLastStage = kStageInDmic;
+    {
+        DaguAudioMicHwState hw = {};
+        UINT32 dmicIdx = 0u;
+        dagu_audio_mic_get_hw_state(&hw);
+        if (hw.ready) dmicIdx = hw.dmic_idx;
+        const INT32 micRc = dagu_audio_mic_hw_setup(dmicIdx);
+        if (micRc != 0) {
+            LOG_WARN(TAG_AUDIO, AUDIO_HAL, "stream: DMIC%u setup rc=%d\n", (unsigned)dmicIdx,
+                     (int)micRc);
+            rc = kStreamAdspError;
+            goto fail;
+        }
+    }
+
+    /* 2. The persistent buffer already exists for playback; only the capture half is reset. */
+    gStatInLastStage = kStageInDma;
+    if (!ensureDma()) {
+        rc = kStreamNoMemory;
+        goto fail;
+    }
+    memset(gDmaVa + kCapDmaOff, 0, kCapDmaBytes);
+    cacheCleanInvalidate(gDmaVa + kCapDmaOff, kCapDmaBytes);
+
+    /* 3. CODEC_DMA_CONFIG: 48 kHz / 16 bit / 1 channel, DEC2's channel selected. Playback's
+     * CLOCK_SET has normally warmed the AFE already, but a cold ADSP can still answer the first
+     * capture command with ADSP_ENOTREADY, so the status-22 retry is kept (shorter than the
+     * playback one, because stalling this thread also stalls playback). */
+    gStatInLastStage = kStageInCdcCfg;
+    {
+        INT32 cfgRc = kStreamOk;
+        for (UINT32 attempt = 0u; attempt < kCapClockRetries; ++attempt) {
+            if (__atomic_load_n(&gWantIn, __ATOMIC_ACQUIRE) == 0u) {
+                cfgRc = kStreamCancelled;
+                break;
+            }
+            UINT32 status = 0xFFFFFFFFu;
+            const UINT32 token = nextToken();
+            const UINT32 length = dagu_q6afe_build_cdc_dma_cfg(
+                pkt, (UINT32)sizeof pkt, token, (UINT16)DAGU_AUDIO_MIC_PORT, kSampleRate,
+                (UINT16)DAGU_AUDIO_MIC_BITS, (UINT16)kInChannels,
+                (UINT16)(1u << DAGU_BOLERO_DECIMATOR));
+            if (length == 0u) {
+                cfgRc = kStreamAdspError;
+                break;
+            }
+            cfgRc = commandBasic(token, pkt, length, &status);
+            if (cfgRc == kStreamOk) break;
+            if (cfgRc != kStreamAdspError || status != kAdspEnotReady) break;
+            IOSleep(kClockRetryMs);
+        }
+        if (cfgRc != kStreamOk) {
+            rc = cfgRc;
+            goto fail;
+        }
+    }
+
+    /* 4. DEVICE_START: the codec-DMA port starts moving frames into the COPP. */
+    gStatInLastStage = kStageInStart;
+    {
+        const UINT32 token = nextToken();
+        const UINT32 length = dagu_q6afe_build_device_start(
+            pkt, (UINT32)sizeof pkt, token, (UINT16)DAGU_AUDIO_MIC_PORT, 1u);
+        if (length == 0u) {
+            rc = kStreamAdspError;
+            goto fail;
+        }
+        rc = commandBasic(token, pkt, length, nullptr);
+        if (rc != kStreamOk) goto fail;
+        gCap.afeStarted = true;
+    }
+
+    /* 5. ADM: LIVE_REC COPP on the capture port, mono 16-bit at 48 kHz. */
+    gStatInLastStage = kStageInAdmOpen;
+    {
+        const UINT32 token = nextToken();
+        const UINT32 length = dagu_q6adm_build_open_v5(
+            pkt, (UINT32)sizeof pkt, token, (UINT16)DAGU_AUDIO_MIC_PORT,
+            (UINT16)DAGU_ADM_COPP_OPEN_TX_LIVE, (UINT16)kInChannels,
+            (UINT16)DAGU_AUDIO_MIC_BITS, kSampleRate);
+        if (length == 0u) {
+            rc = kStreamAdspError;
+            goto fail;
+        }
+        UINTN rspLen = 0u;
+        rc = command(token, pkt, length, DAGU_ADM_CMDRSP_DEVICE_OPEN_V5, nullptr, rsp,
+                     (UINTN)sizeof rsp, &rspLen);
+        if (rc != kStreamOk) goto fail;
+        DaguAprMsg msg = {};
+        DaguAprAdmOpenRsp openRsp = {};
+        replyView(DAGU_ADM_CMDRSP_DEVICE_OPEN_V5, rsp, rspLen, &msg);
+        if (dagu_apr_decode_adm_open_rsp(&msg, &openRsp) != 0 || openRsp.status != 0u) {
+            rc = kStreamAdspError;
+            goto fail;
+        }
+        gCap.coppId = openRsp.copp_id;
+        gCap.admOpened = true;
+    }
+
+    /* 6. ASM session 2 / stream 1, 16-bit read (the capture session). */
+    gStatInLastStage = kStageInAsmOpen;
+    {
+        const UINT32 token = nextToken();
+        const UINT32 length = dagu_q6asm_build_open_read_v3(
+            pkt, (UINT32)sizeof pkt, token, (UINT8)DAGU_AUDIO_MIC_SESSION,
+            (UINT8)DAGU_AUDIO_MIC_STREAM, (UINT16)DAGU_AUDIO_MIC_BITS);
+        if (length == 0u) {
+            rc = kStreamAdspError;
+            goto fail;
+        }
+        rc = commandBasic(token, pkt, length, nullptr);
+        if (rc != kStreamOk) goto fail;
+        gCap.asmOpened = true;
+    }
+
+    /* 7. MEM_MAP the capture half only: `gDspAddr + kCapDmaOff`, 32 KiB. */
+    gStatInLastStage = kStageInMemMap;
+    {
+        const UINT32 token = nextToken();
+        const UINT32 length = dagu_q6asm_build_mem_map(pkt, (UINT32)sizeof pkt, token,
+                                                       gDspAddr + kCapDmaOff, kCapDmaBytes);
+        if (length == 0u) {
+            rc = kStreamAdspError;
+            goto fail;
+        }
+        UINTN rspLen = 0u;
+        rc = command(token, pkt, length, DAGU_ASM_CMDRSP_SHARED_MEM_MAP, nullptr, rsp,
+                     (UINTN)sizeof rsp, &rspLen);
+        if (rc != kStreamOk) goto fail;
+        DaguAprMsg msg = {};
+        DaguAprAsmMapRsp mapRsp = {};
+        replyView(DAGU_ASM_CMDRSP_SHARED_MEM_MAP, rsp, rspLen, &msg);
+        if (dagu_apr_decode_asm_map_rsp(&msg, &mapRsp) != 0 || mapRsp.mem_map_handle == 0u) {
+            rc = kStreamNoDma;
+            goto fail;
+        }
+        gCap.memHandle = mapRsp.mem_map_handle;
+        gCap.memMapped = true;
+    }
+
+    /* 8. ENC_CFG_PCM_V2: the mono format the compressor side of ASM expects. */
+    gStatInLastStage = kStageInFormat;
+    {
+        const UINT32 token = nextToken();
+        const UINT32 length = dagu_q6asm_build_enc_cfg_pcm_v2(
+            pkt, (UINT32)sizeof pkt, token, (UINT8)DAGU_AUDIO_MIC_SESSION,
+            (UINT8)DAGU_AUDIO_MIC_STREAM, (UINT16)kInChannels, (UINT16)DAGU_AUDIO_MIC_BITS,
+            kSampleRate);
+        if (length == 0u) {
+            rc = kStreamAdspError;
+            goto fail;
+        }
+        rc = commandBasic(token, pkt, length, nullptr);
+        if (rc != kStreamOk) goto fail;
+    }
+
+    /* 9. MATRIX_MAP_V5: session 2 -> the capture COPP on the TX matrix. */
+    gStatInLastStage = kStageInMatrix;
+    {
+        const UINT32 token = nextToken();
+        const UINT32 length = dagu_q6adm_build_matrix_map_v5(
+            pkt, (UINT32)sizeof pkt, token, DAGU_ADM_MATRIX_AUDIO_TX,
+            (UINT16)DAGU_AUDIO_MIC_SESSION, (UINT16)gCap.coppId);
+        if (length == 0u) {
+            rc = kStreamAdspError;
+            goto fail;
+        }
+        rc = commandBasic(token, pkt, length, nullptr);
+        if (rc != kStreamOk) goto fail;
+    }
+
+    /* 10. RUN_V2: from here the ADSP starts filling the mapped slots after each READ_V2. */
+    gStatInLastStage = kStageInRun;
+    {
+        const UINT32 token = nextToken();
+        const UINT32 length = dagu_q6asm_build_run_v2(
+            pkt, (UINT32)sizeof pkt, token, (UINT8)DAGU_AUDIO_MIC_SESSION,
+            (UINT8)DAGU_AUDIO_MIC_STREAM);
+        if (length == 0u) {
+            rc = kStreamAdspError;
+            goto fail;
+        }
+        rc = commandBasic(token, pkt, length, nullptr);
+        if (rc != kStreamOk) goto fail;
+    }
+
+    /* 11. Publish the cursor on the same frames-since-anchor clock playback uses, then prime the
+     * first four reads. Events left over from a previous session (or from `audio.mic`) are
+     * dropped first, so an old READ_DONE can never be mistaken for this session's first period. */
+    dagu_audio_link_drain_read_done();
+    gCap.pos = framesNow();
+    __atomic_store_n(&gControl->in_written, gCap.pos, __ATOMIC_RELEASE);
+    gControl->in_frames = 0u;
+    gCap.done = 0u;
+    gCap.inflight = 0u;
+    gCap.errors = 0u;
+    gCap.nextSlot = 0u;
+    gCap.primed = false;
+    gCap.lastDoneMs = nowMs();
+    gCap.up = true;
+    gCap.error = kStreamOk;
+    __atomic_or_fetch(&gControl->state, DAGU_AUDIO_STATE_IN_RUNNING, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gActiveIn, 1u, __ATOMIC_RELEASE);
+    gStatInLastStage = kStageInStream;
+    for (UINT32 i = 0u; i < kCapInFlight; ++i) {
+        if (!submitCapturePeriod()) {
+            rc = kStreamLinkError;
+            goto fail;
+        }
+    }
+
+    gStatInLastRc = kStreamOk;
+    LOG_INFO(TAG_AUDIO, AUDIO_HAL, "stream: capturing 1ch DMIC pa=0x%llx copp=0x%x mem=0x%x\n",
+             (unsigned long long)(gDspAddr + kCapDmaOff), (unsigned)gCap.coppId,
+             (unsigned)gCap.memHandle);
+    return kStreamOk;
+
+fail:
+    gStatInLastRc = rc;
+    closeCapturePath();
+    return rc;
+}
+
 /* ---- background thread ---------------------------------------------------------------------- */
 VOID streamThread(VOID *context, wait_result_t waitResult)
 {
@@ -1103,6 +1729,7 @@ VOID streamThread(VOID *context, wait_result_t waitResult)
     (VOID)waitResult;
     for (;;) {
         const UINT32 want = __atomic_load_n(&gWantOut, __ATOMIC_ACQUIRE);
+        const UINT32 wantIn = __atomic_load_n(&gWantIn, __ATOMIC_ACQUIRE);
         if (want != 0u) {
             /* A live request cancels any keep-alive window: the path is still up, so the new
              * session continues on the same AFE/ADM/ASM/amp/DMA state without a reopen. */
@@ -1160,9 +1787,44 @@ VOID streamThread(VOID *context, wait_result_t waitResult)
             }
         }
 
-        /* 2 ms while a path is open (one period), 100 ms while idle; START_OUT/STOP_OUT wake
-         * the thread immediately, so the idle tick never delays a start. */
-        sleepService(gPath.up ? kServiceSleepMs : kIdleSleepMs);
+        /* ---- Phase E capture: ASM session 2 on TX_CODEC_DMA_TX_3 ------------------------------ */
+        if (wantIn != 0u && !gCap.up) {
+            const INT32 capRc = openCapturePath();
+            if (capRc != kStreamOk) {
+                /* Like START_OUT, nobody waits for this open: the failure is recorded in the
+                 * telemetry and the request is cleared so the loop does not spin on a dead
+                 * capture; the HAL's next StartIO is what tries again. */
+                if (capRc == kStreamCancelled) {
+                    LOG_DEBUG(TAG_AUDIO, AUDIO_HAL,
+                              "stream: capture start cancelled by STOP_IN at stage=%d\n",
+                              (int)gStatInLastStage);
+                } else {
+                    LOG_WARN(TAG_AUDIO, AUDIO_HAL,
+                             "stream: capture start failed rc=%d stage=%d\n", (int)capRc,
+                             (int)gStatInLastStage);
+                }
+                __atomic_store_n(&gWantIn, 0u, __ATOMIC_RELEASE);
+                closeCapturePath();
+                gStatInLastRc = capRc;
+            }
+        } else if (wantIn == 0u && gCap.up) {
+            /* No keep-alive on the capture side: the DMICs are shared with `audio.mic`, so a
+             * stop hands the hardware back immediately instead of after kSvcKeepMs. */
+            closeCapturePath();
+        }
+
+        if (gCap.up) {
+            serviceCapturePath();
+            if (gCap.error != kStreamOk) {
+                gStatInLastRc = gCap.error;
+                __atomic_store_n(&gWantIn, 0u, __ATOMIC_RELEASE);
+                closeCapturePath();
+            }
+        }
+
+        /* 2 ms while either path is open (one period), 100 ms while idle; START_OUT/STOP_OUT/
+         * START_IN/STOP_IN wake the thread immediately, so the idle tick never delays a start. */
+        sleepService((gPath.up || gCap.up) ? kServiceSleepMs : kIdleSleepMs);
     }
 }
 
@@ -1224,13 +1886,19 @@ INT32 dagu_audio_stream_init(VOID)
             gRingMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared,
                                                                   (IOByteCount)kRingBytes, 4096u);
         }
-        if (!gControlMem || !gRingMem) {
+        if (!gInRingMem) {
+            /* Phase E: the mono capture ring is the same 65536 frames, 1 channel (128 KiB). */
+            gInRingMem = IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task, shared, (IOByteCount)kInRingBytes, 4096u);
+        }
+        if (!gControlMem || !gRingMem || !gInRingMem) {
             rc = kStreamNoMemory;
             break;
         }
         gControl = static_cast<DaguAudioControl *>(gControlMem->getBytesNoCopy());
         gRing = static_cast<INT16 *>(gRingMem->getBytesNoCopy());
-        if (!gControl || !gRing) {
+        gInRing = static_cast<INT16 *>(gInRingMem->getBytesNoCopy());
+        if (!gControl || !gRing || !gInRing) {
             rc = kStreamNoMemory;
             break;
         }
@@ -1239,7 +1907,7 @@ INT32 dagu_audio_stream_init(VOID)
 
         memset(gControl, 0, DAGU_AUDIO_CONTROL_BYTES);
         memset(gRing, 0, kRingBytes);
-
+        memset(gInRing, 0, kInRingBytes);
         mach_timebase_info_data_t timebase = {};
         clock_timebase_info(&timebase);
         const UINT64 numer = timebase.numer ? (UINT64)timebase.numer : 1u;
@@ -1256,7 +1924,7 @@ INT32 dagu_audio_stream_init(VOID)
         gControl->version = DAGU_AUDIO_ABI_VERSION;
         gControl->rate = kSampleRate;
         gControl->out_channels = kOutChannels;
-        gControl->in_channels = 0u; /* Phase D publishes output only */
+        gControl->in_channels = kInChannels; /* Phase E publishes the mono capture ring */
         gControl->period_frames = kPeriodFrames;
         gControl->ring_frames = kRingFrames;
         gControl->lead_frames = kLeadFrames;
@@ -1269,7 +1937,9 @@ INT32 dagu_audio_stream_init(VOID)
         gControl->in_written = 0u;
         gControl->out_frames = 0u;
         gControl->in_frames = 0u;
-        gControl->state = DAGU_AUDIO_STATE_OUT_READY;
+        /* Both rings are published from the first init on: the HAL maps the input ring when
+         * in_channels != 0, and START_IN/STOP_IN drive the capture state bits later. */
+        gControl->state = DAGU_AUDIO_STATE_OUT_READY | DAGU_AUDIO_STATE_IN_READY;
         /* Magic last: a mapping made while this runs must never see a half-built page. */
         __atomic_store_n(&gControl->magic, DAGU_AUDIO_ABI_MAGIC, __ATOMIC_RELEASE);
 
@@ -1288,7 +1958,31 @@ INT32 dagu_audio_stream_init(VOID)
 INT32 dagu_audio_stream_request(UINT32 selector)
 {
     if (selector == DAGU_AUDIO_SEL_START_IN || selector == DAGU_AUDIO_SEL_STOP_IN) {
-        return -1; /* Phase D has no capture path (kIOReturnUnsupported) */
+        const INT32 capInitRc = dagu_audio_stream_init();
+        if (capInitRc != 0) return capInitRc;
+
+        /* Same contract as START_OUT/STOP_OUT: record the request, return immediately, and let
+         * the service thread open or close ASM session 2 on its own. */
+        if (selector == DAGU_AUDIO_SEL_START_IN) {
+            __atomic_add_fetch(&gInStartCount, 1u, __ATOMIC_RELAXED);
+            const INT32 threadRc = ensureThread();
+            if (threadRc != 0) {
+                __atomic_store_n(&gWantIn, 0u, __ATOMIC_RELEASE);
+                LOG_ERROR(TAG_AUDIO, AUDIO_HAL, "stream: no service thread (capture rc=%d)\n",
+                          (int)threadRc);
+                return threadRc;
+            }
+            __atomic_store_n(&gWantIn, 1u, __ATOMIC_RELEASE);
+            wakeService();
+            return 0;
+        }
+
+        /* STOP_IN: the capture path has no keep-alive window, so the thread tears it down on its
+         * next pass -- that is what lets `audio.mic` run right after a recording stops. */
+        __atomic_add_fetch(&gInStopCount, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gWantIn, 0u, __ATOMIC_RELEASE);
+        wakeService();
+        return 0;
     }
     if (selector != DAGU_AUDIO_SEL_START_OUT && selector != DAGU_AUDIO_SEL_STOP_OUT) return -1;
 
@@ -1322,10 +2016,12 @@ INT32 dagu_audio_stream_request(UINT32 selector)
 VOID dagu_audio_stream_client_closed(VOID)
 {
     if (__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE) == 0u) return;
-    /* Same as STOP_OUT: never block clientClose() for seconds waiting for a teardown. The
-     * service thread stops feeding the path, keeps it alive for the 5 s keep-alive window and
-     * then closes it cleanly; a plug-in that reopens within that window resumes seamlessly. */
+    /* Same as STOP_OUT/STOP_IN: never block clientClose() for seconds waiting for a teardown.
+     * The service thread stops feeding both paths, keeps playback alive for the 5 s keep-alive
+     * window and then closes it cleanly, and tears the capture path down on its next pass (no
+     * keep-alive there), so a plug-in that reopens resumes seamlessly. */
     __atomic_store_n(&gWantOut, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWantIn, 0u, __ATOMIC_RELEASE);
     wakeService();
 }
 
@@ -1353,6 +2049,19 @@ VOID dagu_audio_stream_get_stats(DaguAudioStreamStats *out)
     out->last_stage = __atomic_load_n(&gStatLastStage, __ATOMIC_RELAXED);
     out->host_clock_hz = gHostHz;
     out->ticks_per_frame_q32 = gTicksPerFrame;
+    out->in_active = (__atomic_load_n(&gActiveIn, __ATOMIC_ACQUIRE) != 0u);
+    out->in_start_count = __atomic_load_n(&gInStartCount, __ATOMIC_RELAXED);
+    out->in_stop_count = __atomic_load_n(&gInStopCount, __ATOMIC_RELAXED);
+    out->in_periods_done = __atomic_load_n(&gStatInPeriodsDone, __ATOMIC_RELAXED);
+    out->in_resyncs = __atomic_load_n(&gStatInResyncs, __ATOMIC_RELAXED);
+    out->in_peak = __atomic_load_n(&gStatInPeak, __ATOMIC_RELAXED);
+    out->in_last_rc = __atomic_load_n(&gStatInLastRc, __ATOMIC_RELAXED);
+    out->in_last_stage = __atomic_load_n(&gStatInLastStage, __ATOMIC_RELAXED);
+}
+
+BOOL dagu_audio_stream_in_active(VOID)
+{
+    return __atomic_load_n(&gActiveIn, __ATOMIC_ACQUIRE) != 0u;
 }
 
 const DaguAudioDiag *dagu_audio_stream_diag(VOID)
@@ -1360,11 +2069,23 @@ const DaguAudioDiag *dagu_audio_stream_diag(VOID)
     return gDiag;
 }
 
+/* Read-only view of the shared control page for the console's `audio.cap` self-test, which reports
+ * control->in_written (the capture cursor the HAL reads at) next to the engine's own counters.
+ * Null before dagu_audio_stream_init() has published the page. The returned pointer is the engine's
+ * own mapping: the caller must only read fields the kernel publishes (in_written, in_frames), never
+ * write one -- the HAL owns the rest of it. */
+const DaguAudioControl *dagu_audio_stream_control(VOID)
+{
+    if (__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE) == 0u) return nullptr;
+    return gControl;
+}
+
 IOMemoryDescriptor *dagu_audio_stream_memory(UINT32 mem_type)
 {
     if (mem_type == DAGU_AUDIO_MEM_CONTROL) return gControlMem;
     if (mem_type == DAGU_AUDIO_MEM_OUT_RING) return gRingMem;
-    return nullptr; /* DAGU_AUDIO_MEM_IN_RING: not published in Phase D */
+    if (mem_type == DAGU_AUDIO_MEM_IN_RING) return gInRingMem;
+    return nullptr;
 }
 
 #endif /* KERNEL || DAGU_AUDIO_KERNEL */

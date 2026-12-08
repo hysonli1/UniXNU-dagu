@@ -12,11 +12,16 @@
  *      ADM/ASM command byte layouts and the fixed-point test tone.
  *   3. End to end: the probe travels over the GLINK loopback, the simulated ADSP answers
  *      with AFE_PORT_CMDRSP_GET_PARAM_V2, and the APPS decodes it.
+ *   4. Phase E DMIC capture: the Bolero VA/TX and LPI board constants, the CODEC_DMA TX
+ *      interface config, the remote LPASS hardware vote/devote, the Q6ASM read session /
+ *      PCM encoder config / per-buffer read frames, the READ_DONE_V2 and vote responses,
+ *      and the 1-channel LIVE_REC ADM open (properly mapped to FC).
  *
  * Build (macOS): clang -std=c99 ... for the .c units, then clang++ -std=c++17 for this
  * file, both with -Wall -Wextra -Werror; the test also runs under ASan/UBSan. */
 #include "QcomGlink.h"
 #include "DaguQ6Apr.h"
+#include "DaguAudioBoard.h"
 
 #include <cstdio>
 #include <cstring>
@@ -607,6 +612,271 @@ static void test_adm_asm_builders(void)
     }
 }
 
+static void test_dmic_capture_builders(void)
+{
+    UINT8 pkt[128];
+    UINT32 len;
+    DaguAprMsg msg;
+    DaguAprAsmReadDone readDone;
+    DaguAprAfeVoteRsp voteRsp;
+
+    SECTION("Phase E board constants (Bolero VA/TX macro + LPI DMIC)");
+
+    CHECK(DAGU_LPASS_LPI_TLMM_BASE == 0x033C0000ULL);
+    CHECK(DAGU_LPASS_LPI_TLMM_SIZE == 0xE000u && DAGU_LPASS_LPI_STRIDE == 0x1000u);
+    CHECK(DAGU_LPASS_VA_MACRO_BASE == 0x03370000ULL && DAGU_LPASS_VA_MACRO_SIZE == 0x1000u);
+    CHECK(DAGU_LPASS_TX_MACRO_BASE == 0x03220000ULL && DAGU_LPASS_TX_MACRO_SIZE == 0x1000u);
+    CHECK(DAGU_LPI_GPIO_DMIC01_CLK == 6u && DAGU_LPI_GPIO_DMIC01_DATA == 7u);
+    CHECK(DAGU_LPI_GPIO_DMIC23_CLK == 8u && DAGU_LPI_GPIO_DMIC23_DATA == 9u);
+    /* Single-channel capture rides DEC0 with active_channels_mask 0x01, matching the vendor's
+     * va-enroll-mic / speaker-mic paths; DEC2 + mask 0x04 is a combination the vendor never uses. */
+    CHECK(DAGU_BOLERO_DECIMATOR == 0u && DAGU_BOLERO_DMIC_DIV_2P4M == 2u);
+    CHECK(DAGU_BOLERO_MCLK_HZ == 19200000u && DAGU_BOLERO_MCLK_FALLBACK_HZ == 9600000u);
+    CHECK(DAGU_AUDIO_MIC_PORT == 0xB037u && DAGU_AUDIO_VA_MIC_PORT == 0xB021u);
+    CHECK(DAGU_AUDIO_MIC_PORT == DAGU_AFE_PORT_TX_CODEC_DMA_TX_3);
+    CHECK(DAGU_AUDIO_VA_MIC_PORT == DAGU_AFE_PORT_VA_CODEC_DMA_TX_0);
+    CHECK(DAGU_AUDIO_MIC_DMIC_COUNT == 4u);
+    CHECK(DAGU_AUDIO_MIC_SAMPLE_RATE == 48000u && DAGU_AUDIO_MIC_BITS == 16u &&
+          DAGU_AUDIO_MIC_CHANNELS == 1u);
+
+    SECTION("Q6AFE CODEC_DMA TX config (AFE_PARAM_CODEC_DMA_CONFIG 0x102B8)");
+
+    len = dagu_q6afe_build_cdc_dma_cfg(pkt, sizeof pkt, 0x41u, DAGU_AFE_PORT_TX_CODEC_DMA_TX_3,
+                                       DAGU_AUDIO_MIC_SAMPLE_RATE, DAGU_AUDIO_MIC_BITS,
+                                       DAGU_AUDIO_MIC_DMIC_COUNT, 0u);
+    CHECK(len == 64u);
+    CHECK(rd16(pkt + 2) == 64u);
+    CHECK(pkt[4] == DAGU_APR_SVC_AFE && pkt[5] == DAGU_APR_DOMAIN_APPS);
+    CHECK(pkt[8] == DAGU_APR_SVC_AFE && pkt[9] == DAGU_APR_DOMAIN_ADSP);
+    CHECK(rd32(pkt + 12) == 0x41u);
+    CHECK(rd32(pkt + 16) == DAGU_AFE_CMD_SET_PARAM_V2);
+    CHECK(rd16(pkt + 20) == 0xB037u);          /* TX_CODEC_DMA_TX_3 */
+    CHECK(rd16(pkt + 22) == 28u);              /* payload_size = 12 + 16 */
+    CHECK(rd32(pkt + 24) == 0u && rd32(pkt + 28) == 0u && rd32(pkt + 32) == 0u);
+    CHECK(rd32(pkt + 36) == DAGU_AFE_MODULE_AUDIO_DEV_INTERFACE);
+    CHECK(rd32(pkt + 40) == 0x000102B8u);
+    CHECK(rd16(pkt + 44) == 16u && rd16(pkt + 46) == 0u);
+    CHECK(rd32(pkt + 48) == 1u);               /* minor_version */
+    CHECK(rd32(pkt + 52) == 48000u);           /* sample_rate */
+    CHECK(rd16(pkt + 56) == 16u);              /* bit_width */
+    CHECK(rd16(pkt + 58) == 0u);               /* linear PCM */
+    CHECK(rd16(pkt + 60) == 4u);               /* num_channels */
+    CHECK(rd16(pkt + 62) == 0xFu);             /* default mask = low 4 bits */
+    CHECK(dagu_apr_parse(pkt, len, &msg) == 0);
+    CHECK(msg.opcode == DAGU_AFE_CMD_SET_PARAM_V2 && msg.payload_size == 44u);
+
+    /* Explicit mask and the VA macro port travel verbatim. */
+    len = dagu_q6afe_build_cdc_dma_cfg(pkt, sizeof pkt, 0x42u, DAGU_AFE_PORT_VA_CODEC_DMA_TX_0,
+                                       48000u, 16u, 1u, 0x1u);
+    CHECK(len == 64u && rd16(pkt + 20) == 0xB021u);
+    CHECK(rd16(pkt + 60) == 1u && rd16(pkt + 62) == 1u);
+
+    SECTION("Q6AFE remote LPASS hardware vote / devote");
+
+    len = dagu_q6afe_build_lpass_hw_vote(pkt, sizeof pkt, 0x51u, DAGU_AFE_LPASS_HW_MACRO_BLOCK,
+                                         "VA");
+    CHECK(len == 32u);
+    CHECK(rd16(pkt + 2) == 32u);
+    CHECK(rd16(pkt + 0) == 0x0250u); /* seq cmd, 5 header words, version 0 */
+    CHECK(rd32(pkt + 16) == DAGU_AFE_CMD_LPASS_HW_VOTE);
+    CHECK(rd32(pkt + 20) == DAGU_AFE_LPASS_HW_MACRO_BLOCK);
+    CHECK(pkt[24] == 'V' && pkt[25] == 'A');
+    CHECK(pkt[26] == 0u && pkt[31] == 0u); /* NUL padded to 8 bytes */
+
+    len = dagu_q6afe_build_lpass_hw_vote(pkt, sizeof pkt, 0x52u, DAGU_AFE_LPASS_HW_DCODEC_BLOCK,
+                                         "ABCDEFGHIJ");
+    CHECK(len == 32u && rd32(pkt + 20) == DAGU_AFE_LPASS_HW_DCODEC_BLOCK);
+    CHECK(pkt[24] == 'A' && pkt[30] == 'G');
+    CHECK(pkt[31] == 0u); /* at most 7 characters, never an unterminated name */
+
+    len = dagu_q6afe_build_lpass_hw_vote(pkt, sizeof pkt, 0x53u, DAGU_AFE_LPASS_HW_MACRO_BLOCK, 0);
+    CHECK(len == 32u && pkt[24] == 0u && pkt[31] == 0u);
+
+    len = dagu_q6afe_build_lpass_hw_devote(pkt, sizeof pkt, 0x54u, DAGU_AFE_LPASS_HW_MACRO_BLOCK,
+                                           0xDEADBEEFu);
+    CHECK(len == 28u);
+    CHECK(rd16(pkt + 2) == 28u && rd32(pkt + 16) == DAGU_AFE_CMD_LPASS_HW_DEVOTE);
+    CHECK(rd32(pkt + 20) == DAGU_AFE_LPASS_HW_MACRO_BLOCK);
+    CHECK(rd32(pkt + 24) == 0xDEADBEEFu);
+
+    SECTION("Q6ASM open read v3 / enc cfg PCM v2 / read v2");
+
+    len = dagu_q6asm_build_open_read_v3(pkt, sizeof pkt, 0x61u, 2u, 1u, 16u);
+    CHECK(len == 40u);
+    CHECK(rd16(pkt + 2) == 40u);
+    CHECK(rd32(pkt + 16) == DAGU_ASM_STREAM_CMD_OPEN_READ_V3);
+    CHECK(rd16(pkt + 6) == 0x0201u && rd16(pkt + 10) == 0x0201u); /* session 2, stream 1 */
+    CHECK(rd32(pkt + 20) == 0u);       /* mode_flags: legacy stream session */
+    CHECK(rd32(pkt + 24) == 0u);       /* src_endpointype: device matrix */
+    CHECK(rd32(pkt + 28) == DAGU_ASM_NULL_POPP_TOPOLOGY);
+    CHECK(rd32(pkt + 32) == DAGU_ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2);
+    CHECK(rd16(pkt + 36) == 16u && rd16(pkt + 38) == 0u);
+
+    len = dagu_q6asm_build_enc_cfg_pcm_v2(pkt, sizeof pkt, 0x62u, 2u, 1u, 1u, 16u, 48000u);
+    CHECK(len == 56u);
+    CHECK(rd16(pkt + 2) == 56u);
+    CHECK(rd32(pkt + 16) == DAGU_ASM_STREAM_CMD_SET_ENCDEC_PARAM);
+    CHECK(rd16(pkt + 6) == 0x0201u && rd16(pkt + 10) == 0x0201u);
+    CHECK(rd32(pkt + 20) == DAGU_ASM_PARAM_ENC_CFG_BLK_V2);
+    CHECK(rd32(pkt + 24) == 28u); /* enc_cfg_blk_size */
+    CHECK(rd32(pkt + 28) == 0u);  /* frames_per_buf */
+    CHECK(rd32(pkt + 32) == 20u); /* fmt_blk_size */
+    CHECK(rd16(pkt + 36) == 1u && rd16(pkt + 38) == 16u);
+    CHECK(rd32(pkt + 40) == 48000u);
+    CHECK(rd16(pkt + 44) == 1u && rd16(pkt + 46) == 0u); /* is_signed, reserved */
+    CHECK(pkt[48] == DAGU_PCM_CHANNEL_FC);               /* mono capture maps to FC */
+    CHECK(pkt[49] == 0u && pkt[55] == 0u);
+
+    len = dagu_q6asm_build_enc_cfg_pcm_v2(pkt, sizeof pkt, 0x63u, 2u, 1u, 2u, 16u, 48000u);
+    CHECK(len == 56u);
+    CHECK(pkt[48] == DAGU_PCM_CHANNEL_FL && pkt[49] == DAGU_PCM_CHANNEL_FR);
+    CHECK(pkt[50] == 0u);
+
+    len = dagu_q6asm_build_read_v2(pkt, sizeof pkt, 0x64u, 2u, 1u, 0x123456789ULL, 0x99u, 0x1000u,
+                                   0x77u);
+    CHECK(len == 40u);
+    CHECK(rd16(pkt + 2) == 40u);
+    CHECK(rd32(pkt + 16) == DAGU_ASM_DATA_CMD_READ_V2);
+    CHECK(rd16(pkt + 6) == 0x0201u && rd16(pkt + 10) == 0x0201u);
+    CHECK(rd32(pkt + 20) == 0x23456789u); /* addr_lsw */
+    CHECK(rd32(pkt + 24) == 0x1u);        /* addr_msw */
+    CHECK(rd32(pkt + 28) == 0x99u);
+    CHECK(rd32(pkt + 32) == 0x1000u);
+    CHECK(rd32(pkt + 36) == 0x77u);
+
+    SECTION("APR read-done and LPASS vote response decoders");
+
+    /* Full 44-byte struct asm_data_event_read_done_v2 (apr_audio-v2.h:7409): the
+     * timestamp and flags words sit between offset and num_frames, not after them. */
+    std::memset(pkt, 0, sizeof pkt);
+    wr16(pkt + 0, DAGU_APR_HDR_FIELD(DAGU_APR_MSG_TYPE_CMD_RSP, DAGU_APR_HDR_WORDS, 0));
+    wr16(pkt + 2, 64u);
+    pkt[4] = (UINT8)DAGU_APR_SVC_ASM;
+    pkt[9] = (UINT8)DAGU_APR_DOMAIN_APPS;
+    wr32(pkt + 16, DAGU_ASM_DATA_EVENT_READ_DONE_V2);
+    wr32(pkt + 20, 0u);      /* status */
+    wr32(pkt + 24, 0x1000u); /* buf_addr_lsw */
+    wr32(pkt + 28, 0x2u);    /* buf_addr_msw */
+    wr32(pkt + 32, 0x77u);   /* mem_map_handle */
+    wr32(pkt + 36, 0x4000u); /* total_size */
+    wr32(pkt + 40, 0x200u);  /* offset */
+    wr32(pkt + 44, 0x1234u); /* timestamp_lsw (skipped by the decoder) */
+    wr32(pkt + 48, 0x5678u); /* timestamp_msw (skipped) */
+    wr32(pkt + 52, 0x3u);    /* flags (skipped) */
+    wr32(pkt + 56, 0x180u);  /* num_frames */
+    wr32(pkt + 60, 0x55u);   /* seq_id */
+    CHECK(dagu_apr_parse(pkt, 64u, &msg) == 0);
+    CHECK(msg.payload_size == 44u);
+    CHECK(dagu_apr_decode_asm_read_done(&msg, &readDone) == 0);
+    CHECK(readDone.status == 0u);
+    CHECK(readDone.buf_addr_lsw == 0x1000u && readDone.buf_addr_msw == 0x2u);
+    CHECK(readDone.mem_map_handle == 0x77u);
+    CHECK(readDone.total_size == 0x4000u && readDone.offset == 0x200u);
+    CHECK(readDone.num_frames == 0x180u && readDone.seq_id == 0x55u);
+
+    /* 40-byte form: num_frames is present at +36, seq_id is absent and stays 0. */
+    wr16(pkt + 2, 60u);
+    CHECK(dagu_apr_parse(pkt, 60u, &msg) == 0);
+    CHECK(msg.payload_size == 40u);
+    CHECK(dagu_apr_decode_asm_read_done(&msg, &readDone) == 0);
+    CHECK(readDone.num_frames == 0x180u && readDone.seq_id == 0u);
+
+    /* Minimal 24-byte prefix: status..offset only; the zero-init must clear stale
+     * num_frames / seq_id from a previous event. */
+    wr16(pkt + 2, 44u);
+    CHECK(dagu_apr_parse(pkt, 44u, &msg) == 0);
+    CHECK(msg.payload_size == 24u);
+    readDone.num_frames = 0xBEEFu;
+    readDone.seq_id = 0xBEEFu;
+    CHECK(dagu_apr_decode_asm_read_done(&msg, &readDone) == 0);
+    CHECK(readDone.status == 0u && readDone.offset == 0x200u);
+    CHECK(readDone.num_frames == 0u && readDone.seq_id == 0u);
+
+    /* 20-byte payload (four words) is below the 24-byte minimum: malformed, rejected. */
+    wr16(pkt + 2, 40u);
+    CHECK(dagu_apr_parse(pkt, 40u, &msg) == 0);
+    CHECK(msg.payload_size == 20u);
+    CHECK(dagu_apr_decode_asm_read_done(&msg, &readDone) != 0);
+    CHECK(dagu_apr_decode_asm_read_done(0, &readDone) != 0);
+
+    /* Right length, wrong event opcode: rejected. */
+    wr16(pkt + 2, 64u);
+    wr32(pkt + 16, DAGU_ASM_DATA_EVENT_WRITE_DONE_V2);
+    CHECK(dagu_apr_parse(pkt, 64u, &msg) == 0);
+    CHECK(dagu_apr_decode_asm_read_done(&msg, &readDone) != 0);
+
+    std::memset(pkt, 0, sizeof pkt);
+    wr16(pkt + 0, DAGU_APR_HDR_FIELD(DAGU_APR_MSG_TYPE_CMD_RSP, DAGU_APR_HDR_WORDS, 0));
+    wr16(pkt + 2, 24u);
+    pkt[4] = (UINT8)DAGU_APR_SVC_AFE;
+    pkt[9] = (UINT8)DAGU_APR_DOMAIN_APPS;
+    wr32(pkt + 16, DAGU_AFE_CMDRSP_LPASS_HW_VOTE);
+    wr32(pkt + 20, 0xABCD1234u);
+    CHECK(dagu_apr_parse(pkt, 24u, &msg) == 0);
+    CHECK(dagu_apr_decode_afe_vote_rsp(&msg, &voteRsp) == 0);
+    CHECK(voteRsp.client_handle == 0xABCD1234u);
+
+    /* No payload at all: malformed, rejected. */
+    wr16(pkt + 2, 20u);
+    CHECK(dagu_apr_parse(pkt, 20u, &msg) == 0);
+    CHECK(msg.payload_size == 0u);
+    CHECK(dagu_apr_decode_afe_vote_rsp(&msg, &voteRsp) != 0);
+    CHECK(dagu_apr_decode_afe_vote_rsp(0, &voteRsp) != 0);
+
+    /* The vote command is not the vote response: rejected. */
+    wr16(pkt + 2, 24u);
+    wr32(pkt + 16, DAGU_AFE_CMD_LPASS_HW_VOTE);
+    CHECK(dagu_apr_parse(pkt, 24u, &msg) == 0);
+    CHECK(dagu_apr_decode_afe_vote_rsp(&msg, &voteRsp) != 0);
+
+    SECTION("Q6ADM device open v5: mono live-rec maps to FC");
+
+    len = dagu_q6adm_build_open_v5(pkt, sizeof pkt, 0x71u, DAGU_AFE_PORT_TX_CODEC_DMA_TX_3,
+                                   DAGU_ADM_COPP_OPEN_TX_LIVE, 1u, 16u, 48000u);
+    CHECK(len == 48u);
+    CHECK(rd32(pkt + 16) == DAGU_ADM_CMD_DEVICE_OPEN_V5);
+    CHECK(rd16(pkt + 6) == 0xB037u && rd16(pkt + 10) == 0xB037u);
+    CHECK(rd16(pkt + 22) == DAGU_ADM_COPP_OPEN_TX_LIVE); /* path 2 = live record */
+    CHECK(rd32(pkt + 28) == DAGU_ADM_NULL_COPP_TOPOLOGY);
+    CHECK(rd16(pkt + 32) == 1u && rd16(pkt + 34) == 16u);
+    CHECK(rd32(pkt + 36) == 48000u);
+    CHECK(pkt[40] == DAGU_PCM_CHANNEL_FC);
+    CHECK(pkt[41] == 0u && pkt[42] == 0u && pkt[43] == 0u);
+    CHECK(pkt[44] == 0u && pkt[45] == 0u && pkt[46] == 0u && pkt[47] == 0u);
+
+    /* 4ch keeps its FL/FR/LS/RS order (the 2ch FL/FR case is pinned above). */
+    len = dagu_q6adm_build_open_v5(pkt, sizeof pkt, 0x72u, DAGU_AFE_PORT_TERT_TDM_RX0,
+                                   DAGU_ADM_COPP_OPEN_RX, 4u, 16u, 48000u);
+    CHECK(len == 48u);
+    CHECK(pkt[40] == DAGU_PCM_CHANNEL_FL && pkt[41] == DAGU_PCM_CHANNEL_FR);
+    CHECK(pkt[42] == DAGU_PCM_CHANNEL_LS && pkt[43] == DAGU_PCM_CHANNEL_RS);
+    CHECK(pkt[44] == 0u && pkt[47] == 0u);
+
+    SECTION("Phase E builder capacity and argument handling");
+
+    CHECK(dagu_q6afe_build_cdc_dma_cfg(pkt, 63u, 0, DAGU_AFE_PORT_TX_CODEC_DMA_TX_3, 48000u, 16u,
+                                       4u, 0u) == 0u);
+    CHECK(dagu_q6afe_build_cdc_dma_cfg(pkt, sizeof pkt, 0, DAGU_AFE_PORT_TX_CODEC_DMA_TX_3,
+                                       48000u, 16u, 0u, 0u) == 0u);
+    CHECK(dagu_q6afe_build_cdc_dma_cfg(pkt, sizeof pkt, 0, DAGU_AFE_PORT_TX_CODEC_DMA_TX_3,
+                                       48000u, 16u, 9u, 0u) == 0u);
+    CHECK(dagu_q6afe_build_cdc_dma_cfg(0, sizeof pkt, 0, DAGU_AFE_PORT_TX_CODEC_DMA_TX_3, 48000u,
+                                       16u, 4u, 0u) == 0u);
+
+    CHECK(dagu_q6afe_build_lpass_hw_vote(pkt, 31u, 0, 3u, "VA") == 0u);
+    CHECK(dagu_q6afe_build_lpass_hw_vote(0, sizeof pkt, 0, 3u, "VA") == 0u);
+    CHECK(dagu_q6afe_build_lpass_hw_devote(pkt, 27u, 0, 3u, 1u) == 0u);
+    CHECK(dagu_q6afe_build_lpass_hw_devote(0, sizeof pkt, 0, 3u, 1u) == 0u);
+
+    CHECK(dagu_q6asm_build_open_read_v3(pkt, 39u, 0, 1u, 1u, 16u) == 0u);
+    CHECK(dagu_q6asm_build_open_read_v3(0, sizeof pkt, 0, 1u, 1u, 16u) == 0u);
+    CHECK(dagu_q6asm_build_enc_cfg_pcm_v2(pkt, 55u, 0, 1u, 1u, 1u, 16u, 48000u) == 0u);
+    CHECK(dagu_q6asm_build_enc_cfg_pcm_v2(pkt, sizeof pkt, 0, 1u, 1u, 0u, 16u, 48000u) == 0u);
+    CHECK(dagu_q6asm_build_enc_cfg_pcm_v2(pkt, sizeof pkt, 0, 1u, 1u, 9u, 16u, 48000u) == 0u);
+    CHECK(dagu_q6asm_build_read_v2(pkt, 39u, 0, 1u, 1u, 0u, 0u, 16u, 1u) == 0u);
+    CHECK(dagu_q6asm_build_read_v2(0, sizeof pkt, 0, 1u, 1u, 0u, 0u, 16u, 1u) == 0u);
+}
+
 static void test_tone(void)
 {
     INT16 stereo[2 * 4800];
@@ -672,6 +942,7 @@ int main(void)
     test_apr_parse();
     test_afe_builders();
     test_adm_asm_builders();
+    test_dmic_capture_builders();
     test_tone();
     if (g_failures == 0) {
         std::printf("PASS: %d checks\n", g_checks);

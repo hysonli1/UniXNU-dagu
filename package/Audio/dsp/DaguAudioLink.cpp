@@ -85,6 +85,14 @@ VOID wr32(volatile UINT8 *base, UINT32 offset, UINT32 value)
     *reinterpret_cast<volatile UINT32 *>(base + offset) = value;
 }
 
+/* Wire fields are little-endian regardless of what the host happens to be: every payload this
+ * unit decodes byte by byte (DaguQ6Apr does the same) so an arm64 host is never assumed. */
+UINT32 le32(const UINT8 *base, UINT32 offset)
+{
+    return (UINT32)base[offset] | ((UINT32)base[offset + 1u] << 8) |
+           ((UINT32)base[offset + 2u] << 16) | ((UINT32)base[offset + 3u] << 24);
+}
+
 UINT32 nowMs(VOID)
 {
     UINT64 nanoseconds = 0u;
@@ -161,6 +169,33 @@ volatile UINT32 gEventPending = 0u;
 UINT32 gEventOpcode = 0u;
 UINT32 gEventBytes = 0u;
 UINT8 gEventPayload[kEventPayloadBytes] = {};
+
+/* ---- ASM_DATA_EVENT_READ_DONE_V2 capture queue (Phase E capture side) ----
+ *
+ * The receive callback runs *inside* gLinkLock, so head/tail here need no lock of their own:
+ * linkReceive() is the only writer and every reader (pop/drain) takes gLinkLock. Count is a
+ * separate relaxed atomic because callers poll it on their own period without the lock.
+ *
+ * 16 entries, mask 15: the reference board's ring (J716fAdspProbe.cpp:194-197,602-608) but with
+ * one deliberate difference -- when the ring is full we drop the *oldest* entry and keep
+ * advancing, so the producer can never wedge and the consumer always sees the freshest events.
+ * The payload is the vendor's asm_data_event_read_done_v2 (apr_audio-v2.h:7409): the first six
+ * little-endian words (status, buf_addr_lsw/msw, mem_map_handle, total_size, offset) are always
+ * there, timestamp_lsw/msw and flags follow, and only the newer 44-byte form carries num_frames
+ * (+36) and seq_id (+40). Decoding follows J716fQ6Apr.c:91-106 exactly, so a short payload still
+ * bumps the counter (the event happened) but is not queued. */
+constexpr UINT32 kReadDoneQueueSize = 16u;
+constexpr UINT32 kReadDoneQueueMask = kReadDoneQueueSize - 1u; /* 15u */
+constexpr UINT32 kOpcodeAsmReadDoneV2 = 0x00010D9Au; /* ASM_DATA_EVENT_READ_DONE_V2 */
+constexpr UINT32 kReadDoneMinBytes = 24u;            /* status .. offset */
+constexpr UINT32 kReadDoneNumFramesBytes = 40u;      /* payload_size gate for +36 */
+constexpr UINT32 kReadDoneNumFramesOffset = 36u;
+constexpr UINT32 kReadDoneSeqIdBytes = 44u;          /* payload_size gate for +40 */
+constexpr UINT32 kReadDoneSeqIdOffset = 40u;
+DaguAudioReadDoneEvent gReadDoneQ[kReadDoneQueueSize] = {};
+UINT32 gReadDoneHead = 0u;
+UINT32 gReadDoneTail = 0u;
+volatile UINT32 gReadDoneCount = 0u;
 
 constexpr UINT32 kMutexBit = 1u;
 constexpr UINT32 kMutexTries = 1000u;
@@ -357,9 +392,11 @@ VOID linkState(VOID *context, QcomGlinkChannel *channel, UINT8 up)
     LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP, "glink channel '%s' %s\n", channel->name, up ? "up" : "down");
 }
 
-/* Every complete APR message the ADSP sends lands here. Three kinds matter:
+/* Every complete APR message the ADSP sends lands here. Four kinds matter:
  *   - the probe reply, matched by its own token and decoded for the caller (Phase B);
  *   - the reply to the one generic transaction in flight, matched by gSyncToken;
+ *   - ASM_DATA_EVENT_READ_DONE_V2, which carries no client token and is queued for the capture
+ *     side (see gReadDoneQ) -- returned from here so it never overwrites the sync slot;
  *   - everything else (ASM DATA_EVENT_WRITE_DONE_V2 and friends), which carries no client
  *     token: the write-done counter goes up and the packet is snapshotted for the handler.
  * The FIFO buffer is only valid for the duration of this call, so nothing here keeps a pointer. */
@@ -369,6 +406,41 @@ VOID linkReceive(VOID *context, QcomGlinkChannel *channel, const UINT8 *data, UI
     if (!channel || !data || length < DAGU_APR_HDR_BYTES) return;
     DaguAprMsg message = {};
     if (dagu_apr_parse(data, length, &message) != 0) return;
+
+    if (message.opcode == kOpcodeAsmReadDoneV2) {
+        /* QcomGlink calls this with gLinkLock already held, so head/tail need no extra lock.
+         * The counter goes up even for a short payload: the ADSP did raise the event, and a
+         * caller using the count as a "capture is moving" heartbeat must see it. */
+        __atomic_add_fetch(&gReadDoneCount, 1u, __ATOMIC_RELAXED);
+        if (message.payload_size >= kReadDoneMinBytes) {
+            /* Same field map as j716f_apr_decode_asm_read_done() (J716fQ6Apr.c:91-106): the
+             * struct is 44 bytes on this firmware, so num_frames is *not* word 6. A 24..39-byte
+             * payload has no frame count at all and a 40..43-byte one has no seq_id; those
+             * fields stay 0 (ev is zero-initialised) rather than reading a timestamp. */
+            DaguAudioReadDoneEvent ev = {};
+            ev.status = le32(message.payload, 0u);
+            ev.buf_addr_lsw = le32(message.payload, 4u);
+            ev.buf_addr_msw = le32(message.payload, 8u);
+            ev.mem_map_handle = le32(message.payload, 12u);
+            ev.total_size = le32(message.payload, 16u);
+            ev.offset = le32(message.payload, 20u);
+            if (message.payload_size >= kReadDoneNumFramesBytes) {
+                ev.num_frames = le32(message.payload, kReadDoneNumFramesOffset);
+            }
+            if (message.payload_size >= kReadDoneSeqIdBytes) {
+                ev.seq_id = le32(message.payload, kReadDoneSeqIdOffset);
+            }
+            gReadDoneQ[gReadDoneHead] = ev;
+            const UINT32 nextHead = (gReadDoneHead + 1u) & kReadDoneQueueMask;
+            /* Full: sacrifice the oldest entry rather than the newest, and never leave head
+             * pointing at a slot the consumer would read as empty. */
+            if (nextHead == gReadDoneTail) {
+                gReadDoneTail = (gReadDoneTail + 1u) & kReadDoneQueueMask;
+            }
+            gReadDoneHead = nextHead;
+        }
+        return;
+    }
 
     if (message.opcode == DAGU_ASM_DATA_EVENT_WRITE_DONE_V2) {
         __atomic_add_fetch(&gWriteDone, 1u, __ATOMIC_RELAXED);
@@ -624,6 +696,11 @@ INT32 pingLocked(DaguAudioPhaseBState *state)
  * SMEM descriptor and re-registers the APR channel on a fresh gLink. */
 INT32 prepareLinkLocked(DaguAudioPhaseBState *state)
 {
+    /* A rebuild throws the old FIFOs away, so the READ_DONE events that described them go too.
+     * The counter stays: it is cumulative for the life of the kernel, like write-done. */
+    gReadDoneHead = 0u;
+    gReadDoneTail = 0u;
+
     gSmemBase = dagu_audio_adsp_smem_window();
     gIpccBase = dagu_audio_adsp_ipcc_window();
     if (!gSmemBase) {
@@ -986,6 +1063,38 @@ VOID dagu_audio_link_set_event_handler(DaguAudioLinkEventFn handler, VOID *conte
 UINT32 dagu_audio_link_write_done_count(VOID)
 {
     return __atomic_load_n(&gWriteDone, __ATOMIC_ACQUIRE);
+}
+
+UINT32 dagu_audio_link_read_done_count(VOID)
+{
+    return __atomic_load_n(&gReadDoneCount, __ATOMIC_ACQUIRE);
+}
+
+/* One captured READ_DONE event, FIFO order. The queue is filled by linkReceive() under
+ * gLinkLock, so taking the lock here is what makes the copy consistent; `out` is required (the
+ * console and the capture engine both pass a real buffer, and a null one is a caller bug, not a
+ * reason to return a stale event). */
+BOOL dagu_audio_link_pop_read_done(DaguAudioReadDoneEvent *out)
+{
+    if (!out) return false;
+    BOOL got = false;
+    lockLink();
+    if (gReadDoneTail != gReadDoneHead) {
+        *out = gReadDoneQ[gReadDoneTail];
+        gReadDoneTail = (gReadDoneTail + 1u) & kReadDoneQueueMask;
+        got = true;
+    }
+    unlockLink();
+    return got;
+}
+
+/* Throws the backlog away. Used when a capture stops: the events still queued describe a stream
+ * that is no longer running, and the next capture must not pop them. */
+VOID dagu_audio_link_drain_read_done(VOID)
+{
+    lockLink();
+    gReadDoneTail = gReadDoneHead;
+    unlockLink();
 }
 
 INT32 dagu_audio_link_pump(VOID)
