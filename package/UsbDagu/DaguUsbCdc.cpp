@@ -411,6 +411,11 @@ extern "C" void dagu_gpu_get_irq_stats(UINT32 *attached, UINT32 *masked, UINT32 
                                       UINT32 *wakes, UINT32 *sleeps, UINT32 *errs,
                                       UINT32 *hangs, UINT32 *seen) __attribute__((weak_import));
 
+// GPU 异步提交遥测（M5，package/Adreno650/service/A650Publish.cpp）：async 开关、已入环水位
+// (iss) 和 CP 已写回的 fence (ret)。弱引用理由同上：没链 Adreno 组件时 `stats` 只是少一段尾巴。
+extern "C" void dagu_gpu_get_async_stats(UINT32 *async_on, UINT32 *issued,
+                                    UINT32 *retired) __attribute__((weak_import));
+
 // step_id is (category << 16) | index. 0x01 and 0x02 belong to the Adreno user client
 // (package/Adreno650/service/A650UserClient.cpp:640,1036) and 0x03 to the display glue
 // (package/Display/DaguDisplayGlue.cpp:272), so USB takes 0x04.
@@ -5484,11 +5489,20 @@ static VOID daguUsbQueueGpuIrqLine(DaguUsbReplyRing &reply)
     if (!&dagu_gpu_get_irq_stats) return;
     UINT32 attached = 0, masked = 0, count = 0, wakes = 0, sleeps = 0, errs = 0, hangs = 0, seen = 0;
     dagu_gpu_get_irq_stats(&attached, &masked, &count, &wakes, &sleeps, &errs, &hangs, &seen);
-    CHAR8 line[160];
+    /* M5：尾部追加 " async=1 iss=123 ret=123"（符号不在就不追）。行缓冲给足够空间：
+     * 8 个 u32 满位十进制已经是 ~120 字符，再加三项 ~30。 */
+    CHAR8 tail[64];
+    tail[0] = 0;
+    if (&dagu_gpu_get_async_stats) {
+        UINT32 async_on = 0, iss = 0, ret = 0;
+        dagu_gpu_get_async_stats(&async_on, &iss, &ret);
+        (void)snprintf(tail, sizeof(tail), " async=%u iss=%u ret=%u", async_on, iss, ret);
+    }
+    CHAR8 line[224];
     const INT32 n = snprintf(line, sizeof(line),
                              "[usb] GPU-IRQ: attached=%u masked=%u count=%u wakes=%u sleeps=%u "
-                             "errs=%u hangs=%u seen=0x%x\r\n",
-                             attached, masked, count, wakes, sleeps, errs, hangs, seen);
+                             "errs=%u hangs=%u seen=0x%x%s\r\n",
+                             attached, masked, count, wakes, sleeps, errs, hangs, seen, tail);
     if (n > 0) reply.writeStr(line);
 }
 

@@ -255,6 +255,24 @@ Result A650Cp::WaitFenceTimeout(UINT32 seq, UINT64 timeout_ns)
 #endif
 }
 
+/* M5：异步 fence 进度。issued = 最后成功入环的 seq（release 写、这里 acquire 读）；
+ * retired = CP 写回 memptrs.fence 的值（volatile 直读，非缓存映射，不需要额外屏障）。
+ * 返回 false（未就绪 / 已中毒 / memptrs 尚未分配）= “现在给不出可信进度”，调用方必须按
+ * 未完成处理 —— 显示端宁停不撕，BoFree 守卫宁拒不放。 */
+BOOL A650Cp::FenceProgress(UINT32 *issued, UINT32 *retired) const
+{
+    if (!ready_ || poisoned_ || !memptrs_.cpu) return false;
+    if (issued) {
+        *issued = __atomic_load_n(const_cast<UINT32 *>(&issued_seq_), __ATOMIC_ACQUIRE);
+    }
+    if (retired) {
+        /* CP 是 memptrs.fence 的唯一写者，CPU 只读（A650Submit.cpp 的 P0-2 注释）。
+         * volatile 保证每次都从内存读，不把值缓存在寄存器里。 */
+        *retired = static_cast<const volatile UINT32 *>(memptrs_.cpu)[kFenceOffset / 4];
+    }
+    return true;
+}
+
 Result A650Cp::Timestamp(UINT64 *ticks)
 {
     if (!ticks) return Result::Argument;
@@ -346,12 +364,24 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
     __asm__ __volatile__("dsb sy" ::: "memory");
 #endif
     TRACE_SPAN_BEGIN(tSubmit);
+    /* 谁走“直推”分支：
+     *  - 内核：真中断必须在投递（gIrqReady && !gIrqMasked），完成等待靠 SPI 唤醒；
+     *  - host：没有 GIC，async_ 打开时也必须能走这条分支，否则单测根本造不出
+     *    “入环即返”的语义（host 上没有中断控制器）。
+     * async_ 为真时本分支在入环成功后**直接返回**，不等 fence（M5 异步提交）。 */
+#ifdef DAGU_GPU_KERNEL
     const BOOL irq_kick =
         (__atomic_load_n(&irq::gIrqReady, __ATOMIC_ACQUIRE) != 0u &&
          __atomic_load_n(&irq::gIrqMasked, __ATOMIC_ACQUIRE) == 0u);
+#else
+    const BOOL irq_kick =
+        async_ || (__atomic_load_n(&irq::gIrqReady, __ATOMIC_ACQUIRE) != 0u &&
+                   __atomic_load_n(&irq::gIrqMasked, __ATOMIC_ACQUIRE) == 0u);
+#endif
     if (irq_kick) {
-        /* M6 真中断直推路径：RingLock 内仅做“分配单调 seq → 入环 → 写 WPTR”，
-         * 零忙等立刻释放 RingLock；真正的完成等待交给锁外 WaitFence() 睡在 SPI 300 上。 */
+        /* M6 真中断直推路径：RingLock 内仅做“确认有空间 → 分配单调 seq → 入环 → 写 WPTR”，
+         * 零忙等立刻释放 RingLock；完成等待交给锁外 WaitFence()（同步）或客户端自己的
+         * WaitFence（异步）。 */
         RingLock();
         if (poisoned_) {
             const UINT32 rejects = ++poison_rejects_;
@@ -361,6 +391,24 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
             }
             TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 2u, (UINT64)seq);
             return Result::Fault;
+        }
+        /* 红线 #1（防空号死锁）：**先确认环里有空间再签 seq**。
+         * 旧顺序是“先 NextFenceSeq() 再 RingEnqueue()”：环满（Busy）时序号已经被消耗，
+         * 异步模式下调用方把 Busy 当瞬态重试，于是序号一路空转，而 memptrs.fence 只会被
+         * 后来的成功提交抬高 —— 那个空号永远不会落地，等它的客户端就是死等。
+         * 这里在锁内提前判空间：Busy 直接返回，**不分配 seq、不推进 gFenceSeq / issued_seq_、
+         * 不记 last_* 系列（否则超时诊断会指向一次从未入环的提交）。 */
+        Result r = RingSpaceFor(n);
+        if (r != Result::Ok) {
+            RingUnlock();
+            if (r == Result::Busy) {
+                const UINT32 full = ++ring_full_logs_;
+                if (full <= 3u || (full % 1024u) == 0u) {
+                    LOG_ERROR(TAG_GPU, GPU_CP, "submit deferred: ring full (count=%u)\n", full);
+                }
+            }
+            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 2u, (UINT64)seq);
+            return r;
         }
         if (seq == 0u) {
             seq = NextFenceSeq();
@@ -372,10 +420,15 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
         last_ib0_iova_ = count ? iovas[0] : 0ull;
         last_ib0_bytes_ = count ? bytes[0] : 0u;
         UINT32 want = 0;
-        Result r = RingEnqueue(pkt, n, &want);
+        r = RingEnqueue(pkt, n, &want);
         if (r == Result::Ok) {
             io_.Barrier();
             r = WriteWptrFenced(want);
+        }
+        if (r == Result::Ok) {
+            /* 只有包**真的进了环、WPTR 也推出去**之后，才抬 issued 水位（release）。
+             * 读者看到 issued 即代表“这个 seq 的包一定在环里且已交给 CP”。 */
+            __atomic_store_n(&issued_seq_, seq, __ATOMIC_RELEASE);
         }
         RingUnlock();
         if (r != Result::Ok) {
@@ -383,12 +436,23 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
             return r;
         }
         if (fence_out) *fence_out = seq;
+        if (async_) {
+            /* M5：真正异步 —— **不调用 WaitFence(seq)**。客户端拿到 fence_out 后按自己的
+             * 节奏等（Turnip 在 vkQueueSubmit 尾部、显示端只查 FenceProgress）。 */
+            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 1u, (UINT64)seq);
+            return Result::Ok;
+        }
         const Result wr = WaitFence(seq);
         if (wr == Result::Timeout) {
+            /* 异步模式下的挂死检测：这个 seq 已经在 issued 水位里（提交成功、只是当时没人等），
+             * 一旦有人在同步路径上超时，就必须把 CP 锁死并补一次诊断 —— 否则异步提交
+             * 挂死后永远没人报到。同步模式照旧无条件锁存。诊断一律在锁外做。 */
+            const BOOL async_issued =
+                async_ && seq <= __atomic_load_n(&issued_seq_, __ATOMIC_ACQUIRE);
             RingLock();
             poisoned_ = true;
             RingUnlock();
-            RingTimeoutDiag(want);
+            RingTimeoutDiag(async_issued ? wptr_ : want);
         }
         TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, wr == Result::Ok ? 1u : 3u, (UINT64)seq);
         return wr;
@@ -407,6 +471,9 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
         TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 2u, (UINT64)seq);
         return r;
     }
+    /* 降级路径没有中断，但 issued 水位同样只反映“已入环”：SubmitGate 返回 Ok 之前
+     * 它已经等到 CP 消费（rptr 追上 wptr），所以这一步是安全的。 */
+    __atomic_store_n(&issued_seq_, seq, __ATOMIC_RELEASE);
     if (fence_out) *fence_out = seq;
     const Result wr = WaitFence(seq);
     TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, wr == Result::Ok ? 1u : 3u, (UINT64)seq);

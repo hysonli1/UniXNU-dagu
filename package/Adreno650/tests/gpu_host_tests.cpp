@@ -864,6 +864,158 @@ static VOID A650CpPoisonLatch()
     Check(io.diag_reads == diag_after_hang, "poisoned CP does not re-run RingTimeoutDiag");
 }
 
+/* ---- M5：异步提交（dagu-gpu-async）的 host 契约 --------------------------------------
+ * 三个用例分别钉住三条红线：
+ *   1. 异步提交真的立刻返（不调 WaitFence、不跑 RingTimeoutDiag），进度由 FenceProgress 给；
+ *   2. 环满时 Busy **不消耗序号**（空号死锁），且不污染 poisoned_；
+ *   3. 未 Init 的 CP 必须拒绝给出进度（false），而不是报“已完成”。 */
+
+/* 假 IO：rptr 追上最后写入的 WPTR（Init 的 ME_INIT 存活判据），GMU AHB fence 永远“未 fence”，
+ * 并统计 kCpIntStatus 的读数作为“RingTimeoutDiag 真的跑过”的判据。 */
+struct ProgressCpIo final : GpuIo {
+    UINT32 last_wptr = 0;
+    UINT32 wptr_writes = 0;
+    UINT32 diag_reads = 0;
+    Result Map(const GpuPlatformData &) override { return Result::Ok; }
+    VOID Unmap() override {}
+    UINT32 Read(Window w, UINT32 off) override
+    {
+        if (w == Window::Gpu && off == regs::kCpRbRptr * 4) return last_wptr;
+        if (w == Window::Gpu && off == regs::kCpIntStatus * 4) ++diag_reads;
+        return 0;   /* GMU AHB_FENCE_STATUS = 0 → 永远未 fence，WPTR 写入一次成功 */
+    }
+    VOID Write(Window w, UINT32 off, UINT32 v) override
+    {
+        if (w == Window::Gpu && off == regs::kCpRbWptr * 4) {
+            last_wptr = v;
+            ++wptr_writes;
+        }
+    }
+    VOID Barrier() override {}
+    VOID DelayUs(UINT32) override {}
+};
+
+static GpuPlatformData CpTestData()
+{
+    /* 16 字节假 SQE（首 4 字节是 header，LoadSqe 跳过它后逐词回读校验）。 */
+    static const UINT8 kFakeSqe[16] = {
+        0x01, 0x00, 0x00, 0x00,
+        0x11, 0x22, 0x33, 0x44,
+        0x55, 0x66, 0x77, 0x88,
+        0x99, 0xaa, 0xbb, 0xcc,
+    };
+    GpuPlatformData data{};
+    data.sqe_firmware = kFakeSqe;
+    data.sqe_firmware_bytes = sizeof(kFakeSqe);
+    return data;
+}
+
+static VOID A650CpAsyncSubmitReturnsImmediately()
+{
+    ProgressCpIo io;
+    MockSmmu smmu;
+    GpuPlatformData data = CpTestData();
+    A650Cp cp(io, smmu, data);
+    GpuCp &iface = cp;
+    Check(cp.Init() == Result::Ok, "async: A650Cp::Init succeeds with fake IO");
+    Check(!cp.AsyncEnabled(), "async: submit mode is synchronous by default");
+
+    const UINT32 diag_after_init = io.diag_reads;
+    cp.SetAsyncForTest(true);
+    Check(cp.AsyncEnabled(), "async: SetAsyncForTest turns async submit on");
+
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence_out = 0;
+    const Result r = iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence_out);
+    Check(r == Result::Ok, "async: SubmitIbs returns Ok without waiting for the fence");
+    Check(fence_out != 0u, "async: SubmitIbs still hands out a fence number");
+    Check(io.diag_reads == diag_after_init, "async: async submit does not run RingTimeoutDiag");
+    Check(io.wptr_writes > 0u, "async: async submit pushed CP_RB_WPTR");
+
+    UINT32 issued = 0, retired = 0;
+    Check(cp.FenceProgress(&issued, &retired), "async: FenceProgress available after submit");
+    Check(issued == fence_out, "async: issued is the fence that was handed out");
+    Check(retired == 0u, "async: nothing retired yet (CP has not written memptrs.fence)");
+    Check(iface.WaitFenceTimeout(fence_out, 0ull) == Result::Timeout,
+          "async: polling wait reports not retired yet");
+    Check(cp.FenceProgress(&issued, &retired) && retired == 0u,
+          "async: FenceProgress still reports not retired");
+
+    cp.HostWriteFenceForTest(fence_out);
+    Check(iface.WaitFence(fence_out) == Result::Ok,
+          "async: WaitFence sees the fence once the CP writes it");
+    Check(cp.FenceProgress(&issued, &retired), "async: FenceProgress available after retire");
+    Check(issued == fence_out && retired == fence_out,
+          "async: issued == retired after the CP wrote the fence");
+    Check(!cp.IsPoisoned(), "async: a successful async submit does not poison the CP");
+}
+
+static VOID A650CpAsyncRingBusyDoesNotBurnSeq()
+{
+    ProgressCpIo io;
+    MockSmmu smmu;
+    GpuPlatformData data = CpTestData();
+    A650Cp cp(io, smmu, data);
+    GpuCp &iface = cp;
+    Check(cp.Init() == Result::Ok, "ring busy: A650Cp::Init succeeds");
+    cp.SetAsyncForTest(true);
+
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence_out = 0;
+    UINT32 ok_submits = 0;
+    Result r = Result::Ok;
+    /* 32 KiB 环 = 8192 dwords，一次单 IB 提交占 18 词：一直提到环满为止。 */
+    for (UINT32 i = 0; i < 1000u; i++) {
+        r = iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence_out);
+        if (r != Result::Ok) break;
+        ok_submits++;
+    }
+    Check(r == Result::Busy, "ring busy: a full ring makes SubmitIbs return Busy");
+    Check(ok_submits > 100u, "ring busy: the ring really was filled by successful submits");
+
+    UINT32 issued_before = 0, retired_before = 0;
+    Check(cp.FenceProgress(&issued_before, &retired_before),
+          "ring busy: FenceProgress still available while full");
+    for (UINT32 i = 0; i < 4u; i++) {
+        Check(iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence_out) == Result::Busy,
+              "ring busy: every retry while full is Busy");
+    }
+    UINT32 issued_after = 0, retired_after = 0;
+    Check(cp.FenceProgress(&issued_after, &retired_after),
+          "ring busy: FenceProgress available after the retries");
+    Check(issued_after == issued_before, "ring busy: Busy does not advance the issued sequence");
+    Check(!cp.IsPoisoned(), "ring busy: a full ring does not poison the CP");
+
+    /* 腾空：让 CP 消费到 wptr_，下一次提交必须重新成功且 issued 前进（证明序号从未浪费）。 */
+    cp.HostDrainRingForTest();
+    const Result again = iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence_out);
+    Check(again == Result::Ok, "ring busy: after the CP drains the ring, submit succeeds again");
+    Check(fence_out > issued_after, "ring busy: the next successful submit advances the sequence");
+}
+
+static VOID A650CpFenceProgressUnready()
+{
+    ProgressCpIo io;
+    MockSmmu smmu;
+    GpuPlatformData data = CpTestData();
+    A650Cp cp(io, smmu, data);
+
+    UINT32 issued = 123, retired = 456;
+    Check(!cp.Ready(), "fence progress: CP is not ready before Init");
+    Check(!cp.FenceProgress(&issued, &retired), "fence progress: an unready CP reports false");
+    Check(issued == 123 && retired == 456,
+          "fence progress: false must not fabricate progress");
+    Check(!cp.FenceProgress(nullptr, nullptr), "fence progress: NULL outputs are tolerated");
+
+    Check(cp.Init() == Result::Ok, "fence progress: Init succeeds");
+    Check(cp.Ready(), "fence progress: CP is ready after Init");
+    Check(cp.FenceProgress(&issued, &retired), "fence progress: a ready CP reports true");
+    Check(issued == 0u && retired == 0u,
+          "fence progress: no sequence issued or retired right after Init");
+}
+
 /* M6：A650Irq 的生命周期契约（host 构建：没有中断控制器，Enable/Start 都降级为
  * 轮询并返回 Ok，但寄存器边必须有据：Release 必须把 GPU 侧 0x38 写成 0）。 */
 static VOID A650IrqLifecycle()
@@ -1208,6 +1360,9 @@ INT32 main()
     A650PageTableContract();
     VtcrEncoding();
     A650CpPoisonLatch();
+    A650CpAsyncSubmitReturnsImmediately();
+    A650CpAsyncRingBusyDoesNotBurnSeq();
+    A650CpFenceProgressUnready();
     A650IrqLifecycle();
     A650CpStatusReportsIrqCounters();
     PublishIrqStatsExport();

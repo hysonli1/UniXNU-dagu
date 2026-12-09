@@ -40,7 +40,9 @@ private:
     IOReturn runInner(UINT32 method, IOExternalMethodArguments *args, UINT32 depth);
     void recordMethod(UINT32 method);
     void noteClose(const CHAR8 *how);
-    void waitPendingWork();
+    /* 等最后一个在途 fence。true = 无在途或等待成功；false = 超时（调用方必须
+     * **跳过 BO 回收**：宁可短暂泄漏也不在 GPU 仍在访问时 unmap → SMMU fault）。 */
+    BOOL waitPendingWork();
     /* 记录"连接为什么结束"：进程是否还在、退出状态、是否正在退出。 */
     void logExitReason(const CHAR8 *how);
     bool live_ = false;

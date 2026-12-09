@@ -27,6 +27,20 @@ public:
     INT32 WptrRetries() const { return wptr_retries_; }
     UINT32 RptrReadback() const { return rptr_; }
     bool IsPoisoned() const { return poisoned_; }
+    /* M5：异步提交（dagu-gpu-async=1）、就绪态与 fence 进度。
+     * FenceProgress 在 !ready_ / poisoned_ / memptrs 未分配时返回 false：
+     * 调用方（显示端、BoFree 守卫）必须把它读成"未完成"，不能读成"已完成"。 */
+    BOOL AsyncEnabled() const override { return async_; }
+    BOOL Ready() const { return ready_; }
+    BOOL FenceProgress(UINT32 *issued, UINT32 *retired) const override;
+#ifndef DAGU_GPU_KERNEL
+    /* host 单测辅助（**不参与内核构建**）：直接拨异步开关、伪造 CP 写回的 fence、
+     * 假装 CP 已消费整条环（把 memptrs[0] 的 rptr shadow 推到 wptr_）。
+     * 真机没有这些入口：真中断/轮询路径会把同样的状态真实写出来。 */
+    VOID SetAsyncForTest(BOOL on) { async_ = on; }
+    VOID HostWriteFenceForTest(UINT32 seq);
+    VOID HostDrainRingForTest();
+#endif
 
 private:
     struct Buffer {
@@ -73,6 +87,12 @@ private:
     VOID RingUnlock();
     /* 锁内只做内存部分：搬词、推 wptr_。不碰寄存器、不等待。 */
     Result RingEnqueue(const UINT32 *pkt, UINT32 dwords, UINT32 *end_wptr);
+    /* 环空间判据（**持 RingLock 调用**）：够 dwords 返回 Ok，满返回 Busy，
+     * 参数/缓冲区未就绪返回 Argument。只读、**不推进任何状态**。
+     * SubmitIbs 在签 seq 之前先问它：旧顺序是"先 ++gFenceSeq 再入环"，环满时序号
+     * 已经被消耗，异步模式下调用方把 Busy 当瞬态重试 → 序号空转、fence 永不落地
+     * （M5 红线 #1 空号死锁）。RingEnqueue 内部复用同一判据。 */
+    Result RingSpaceFor(UINT32 dwords) const;
     /* 写 CP_RB_WPTR 并等 CP 消费到 want。**必须**在 ring 锁内调用。
      * WPTR 写入走 GMU AHB fence 协议（与参考实现 writeWptr 同）。 */
     Result RingKick(UINT32 want);
@@ -98,6 +118,11 @@ private:
     UINT32 poison_rejects_ = 0;
     UINT32 ring_full_logs_ = 0;
     UINT32 last_seq_ = 0;
+    /* M5：最后成功"入环"的 seq（issued 水位）与异步开关。issued_seq_ 只在入环成功后
+     * 以 release 步进；读者（FenceProgress / 显示端）用 acquire 读，所以"看到 issued"
+     * 就一定能看到环里的包（不要求先看见 fence 落地）。 */
+    UINT32 issued_seq_ = 0;
+    BOOL async_ = false;
     UINT32 last_ib_count_ = 0;
     UINT64 last_ib0_iova_ = 0;
     UINT32 last_ib0_bytes_ = 0;

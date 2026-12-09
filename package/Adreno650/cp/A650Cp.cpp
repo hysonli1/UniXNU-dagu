@@ -9,10 +9,16 @@
 
 #ifdef DAGU_GPU_KERNEL
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+/* PE_parse_boot_argn：内核启动参数解析（pexpert/pexpert.h:347）。GPU 侧其余开关
+ * （dagu-gpu-start / -selftest / -irq）也用同一个入口；声明放在 IOKit 头之后，
+ * 因为 boolean_t 来自 mach 头。host 构建没有 PExports，绝不引用。 */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <arm/caches_internal.h>
+/* 签名必须与 pexpert.h **逐字相同**（boolean_t 返回值、int 长度）：IOKit 头会把
+ * pexpert.h 拉进来，extern "C" 下参数相同而返回值不同不能重载，会直接编译失败。 */
+extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 #endif
 
 namespace dagu_gpu {
@@ -518,6 +524,19 @@ Result A650Cp::SubmitMeInit()
 Result A650Cp::Init()
 {
     if (ready_) return Result::Ok;
+#ifdef DAGU_GPU_KERNEL
+    /* M5：异步提交开关（dagu-gpu-async=1，缺省 0 = 沿用同步等待）。
+     * 1 时 SubmitIbs 只把包入环就返回，完成等待交给客户端 WaitFence（真中断或轮询）；
+     * 0 时和以前完全一样：入环后在 SubmitIbs 里等 fence 落地。切回 0 是唯一需要的回退手段。 */
+    {
+        INT32 want_async = 0;
+        if (PE_parse_boot_argn("dagu-gpu-async", &want_async, sizeof(want_async)) && want_async != 0) {
+            async_ = true;
+        }
+        LOG_INFO(TAG_GPU, GPU_CP, "submit mode: async=%u (dagu-gpu-async, 0=synchronous)\n",
+                 async_ ? 1u : 0u);
+    }
+#endif
     if (!AllocBuffer(&sqe_, kSqeBytes, kSqeIova) ||
         !AllocBuffer(&ring_, kRingBytes, kRingIova) ||
         !AllocBuffer(&memptrs_, kMemptrsBytes, kMemptrsIova) ||
@@ -569,5 +588,26 @@ Result A650Cp::Init()
              rptr_, wptr_, consumed_ ? 1u : 0u);
     return Result::Ok;
 }
+
+#ifndef DAGU_GPU_KERNEL
+/* ---- host 单测辅助（不参与内核构建）-------------------------------------------------
+ * 真机上 memptrs 是 CP 的写区（fence 由 CACHE_FLUSH_TS 写、rptr shadow 由 CP 追 wptr），
+ * host 没有 CP，所以测试需要一个受控的写口来把「GPU 侧已完成 / 环已消费」造出来。
+ * 这两个函数不碰寄存器、不碰锁：只写 memptrs，与 CP 的行为完全同构。 */
+VOID A650Cp::HostWriteFenceForTest(UINT32 seq)
+{
+    if (!memptrs_.cpu) return;
+    static_cast<volatile UINT32 *>(memptrs_.cpu)[kFenceOffset / 4] = seq;
+    io_.Barrier();
+}
+
+VOID A650Cp::HostDrainRingForTest()
+{
+    if (!memptrs_.cpu) return;
+    /* +0 = CP 写的 rptr shadow；设成 wptr_ 等价于“CP 已经把环里所有包消费完”。 */
+    static_cast<volatile UINT32 *>(memptrs_.cpu)[0] = wptr_;
+    io_.Barrier();
+}
+#endif
 
 } // namespace dagu_gpu

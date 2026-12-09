@@ -167,6 +167,10 @@ kernel_args     = [
   "armcpu-self-ipi=1",
   "armcpu-diagnostics=1",
   "dagu-gpu-start=1",
+  # GPU M5 async submit: SubmitIbs only enqueues the packet and returns; the client waits the
+  # fence itself (kMethodWaitFence) and the display asks A650Cp::FenceProgress() for progress.
+  # Set to "dagu-gpu-async=0" (or drop the line) to fall back to the old synchronous submit.
+  "dagu-gpu-async=1",
 ]
 
 [payload.install]

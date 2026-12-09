@@ -28,6 +28,16 @@ public:
         (void)seq; (void)timeout_ns;
         return Result::Unsupported;
     }
+    /* M5：异步提交下的 fence 进度（issued = 最后签发的 seq，retired = CP 已写回的 seq）。
+     * 返回 false 表示"现在给不出可信进度"（未就绪 / CP 已中毒）——调用方必须按"未完成"
+     * 处理，绝不能把它当成已完成（显示端宁停不撕，见 A650Publish.cpp）。默认不支持。 */
+    virtual BOOL FenceProgress(UINT32 *issued, UINT32 *retired) const
+    {
+        (void)issued; (void)retired;
+        return false;
+    }
+    /* 提交是否是异步的（入环即返、不等 fence）。默认同步。 */
+    virtual BOOL AsyncEnabled() const { return false; }
     /* GPU always-on 计数器（官方 NativeAdrenoAbiTimestamp.ticks）。默认不支持。 */
     virtual Result Timestamp(UINT64 *ticks) { (void)ticks; return Result::Unsupported; }
     /* 单调递增的 fault / suspend 计数（官方 NativeAdrenoAbiStatus）。 */

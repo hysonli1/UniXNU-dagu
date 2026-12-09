@@ -47,6 +47,27 @@ constexpr UINT32 kFenceRetryLimit  = 200;
 } // namespace
 
 /* ---------------------------------------------------------------------------
+ * 环空间判据：只读、**不推进任何状态**。持 RingLock 调用（与 RingEnqueue 同一锁域）。
+ * Ok = 放得下 dwords 词；Busy = 放不下；Argument = 参数/缓冲区未就绪。
+ * SubmitIbs 在签 seq **之前**先问它：旧顺序是“先签 seq 再入环”，环满时序号被白白
+ * 消耗，异步模式下调用方把 Busy 当瞬态重试 → 序号空转、那个 fence 永远不会到来（红线 #1）。
+ * ------------------------------------------------------------------------ */
+Result A650Cp::RingSpaceFor(UINT32 dwords) const
+{
+    if (!dwords || !ring_.cpu || !memptrs_.cpu) return Result::Argument;
+    const UINT32 ring_dwords = kRingBytes / 4;
+    /* 包比整条环还大：永远放不下（也说明调用方算错了）。 */
+    if (dwords >= ring_dwords) return Result::Argument;
+    /* 与参考实现一致：正在被消化的 AV 指针 = (wptr_ - rptr) mod size。 */
+    auto *mp_r = static_cast<volatile UINT32 *>(memptrs_.cpu);
+    const UINT32 rptr_now = mp_r[0];
+    const UINT32 in_ring = rptr_now < ring_dwords ? (wptr_ - rptr_now) & (ring_dwords - 1) : 0;
+    /* 可写空间 = size - (在环量 + 1)。多留 1 词：ring 的“满”与“空”必须可区分。 */
+    if (dwords + in_ring + 1 > ring_dwords) return Result::Busy;
+    return Result::Ok;
+}
+
+/* ---------------------------------------------------------------------------
  * 入环：只做内存搬运 + 推进 wptr_。不碰寄存器、不等待（所以短小、可持锁）。
  * 形状与参考实现 submitWords 一致：不跨边界拆包（包比剩余空间大就直接拒绝），
  * 因为 CP 不支持一个 TYPE7 包被环尾裁成两半。
@@ -55,24 +76,24 @@ Result A650Cp::RingEnqueue(const UINT32 *pkt, UINT32 dwords, UINT32 *end_wptr)
 {
     /* SubmitMeInit 在 ready_ 置位之前调用本函数，所以这里校验缓冲区已就绪，
      * 而不检查 ready_（SubmitGate 自己在入口校验 ready_）。 */
-    if (!pkt || !dwords || !end_wptr || !ring_.cpu || !memptrs_.cpu) return Result::Argument;
+    if (!pkt || !dwords || !end_wptr) return Result::Argument;
+    /* 空间判据与 SubmitIbs 的预检共用一份（见 RingSpaceFor）：两处各写一套的话，
+     * “放得下”的定义迟早分叉（环尾被截包 / Busy 误报）。 */
+    const Result space = RingSpaceFor(dwords);
+    if (space != Result::Ok) {
+        if (space == Result::Busy) {
+            /* 包放不下：这不是我们该悄悄吞掉的情形（调用方永远会在 fence 之前等消费）。 */
+            const UINT32 c = ++ring_full_logs_;
+            if (c <= 3u || (c % 1024u) == 0u) {
+                auto *mp_r = static_cast<volatile UINT32 *>(memptrs_.cpu);
+                LOG_ERROR(TAG_GPU, GPU_CP, "ring full: wptr=%u rptr=%u need=%u (count=%u)\n",
+                          wptr_, (UINT32)mp_r[0], dwords, c);
+            }
+        }
+        return space;
+    }
     auto *ring = static_cast<UINT32 *>(ring_.cpu);
     const UINT32 ring_dwords = kRingBytes / 4;
-    if (dwords >= ring_dwords) return Result::Argument;
-    /* 与参考实现一致：正在被消化的 AV 指针 = (wptr_ - rptr) mod size。 */
-    auto *mp_r = static_cast<volatile UINT32 *>(memptrs_.cpu);
-    const UINT32 rptr_now = mp_r[0];
-    const UINT32 in_ring = rptr_now < ring_dwords ? (wptr_ - rptr_now) & (ring_dwords - 1) : 0;
-    /* 可写空间 = size - (在环量 + 1)。多留 1 词：ring 的“满”与“空”必须可区分。 */
-    if (dwords + in_ring + 1 > ring_dwords) {
-        /* 包放不下：这不是我们该悄悄吞掉的情形（调用方永远会在 fence 之前等消费）。 */
-        const UINT32 c = ++ring_full_logs_;
-        if (c <= 3u || (c % 1024u) == 0u) {
-            LOG_ERROR(TAG_GPU, GPU_CP, "ring full: wptr=%u rptr=%u need=%u (count=%u)\n",
-                      wptr_, rptr_now, dwords, c);
-        }
-        return Result::Busy;
-    }
     for (UINT32 i = 0; i < dwords; i++) ring[(wptr_ + i) % ring_dwords] = pkt[i];
     wptr_ = (wptr_ + dwords) % ring_dwords;
     *end_wptr = wptr_;

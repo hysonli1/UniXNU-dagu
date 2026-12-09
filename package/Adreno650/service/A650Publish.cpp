@@ -411,8 +411,28 @@ Result SelfTestSubmitPath()
     } else {
         LOG_ERROR(TAG_GPU, GPU_SELFTEST, "submit: SubmitIbs %s\n", ResultName(r));
     }
-    (void)gArena.Free(ib_handle);
-    (void)gArena.Free(out_handle);
+    /* M5：async=1 时 SubmitIbs 只是"入环即返"，IB 和结果区 BO 必须等 GPU 真的用完才能退。
+     * 释放后再让 CP 取指 = SMMU 翻译故障（还可能是不可恢复的 CP hang）。这里在 Free
+     * 之前显式等一次 fence；等不到就**不释放**（宁可泄漏两页也不在 GPU 仍在访问时 unmap）。 */
+    if (r == Result::Ok) {
+        const Result wr = gDevice->Cp()->WaitFenceTimeout(seq, 2000000000ull);
+        if (wr != Result::Ok) {
+            LOG_ERROR(TAG_GPU, GPU_SELFTEST,
+                      "submit: fence %u did not retire in 2s (%s); keeping IB/out BO mapped\n",
+                      seq, ResultName(wr));
+            r = wr;
+        }
+    }
+    if (r == Result::Ok) {
+        (void)gArena.Free(ib_handle);
+        (void)gArena.Free(out_handle);
+    } else if (r != Result::Timeout) {
+        /* Submit 本身失败：包没进环（或者进去了但 CP 已中毒），按原行为释放。 */
+        (void)gArena.Free(ib_handle);
+        (void)gArena.Free(out_handle);
+    }
+    /* 超时（IB 未执行 / fence 未 retire）时让两个 BO 留在 arena 里：自检已经失败，
+     * 泄漏两页是为了不让 "GPU 还可能读" 的页被回收。 */
     if (r == Result::Ok) {
         LOG_INFO(TAG_GPU, GPU_SELFTEST,
             "=== IOKit submit path: BoAlloc -> IB execute -> WaitFence all Ok ===\n");
@@ -695,7 +715,15 @@ extern "C" void dagu_gpu_get_monitor_stats(uint32_t *active, uint32_t *req_mhz,
     if (!svc || !dev) return;
 
     if (active) *active = 1u;
-    if (fences) *fences = __atomic_load_n(&dagu_gpu::gFenceSeq, __ATOMIC_RELAXED);
+    /* M5：异步提交后 gFenceSeq 是“发出去的号”，不是“CP 已完成的号”。遥测要报的是
+     * 已入环的水位（issued）；FenceProgress 不可用（未就绪/中毒）时回退到 gFenceSeq。 */
+    if (fences) {
+        UINT32 issued = 0, retired = 0;
+        dagu_gpu::GpuCp *cp = dev->Cp();
+        *fences = (cp && cp->FenceProgress(&issued, &retired))
+                      ? issued
+                      : __atomic_load_n(&dagu_gpu::gFenceSeq, __ATOMIC_RELAXED);
+    }
 
     const dagu_gpu::GpuPlatformData &d = dev->Data();
     const UINT32 perf = (d.perf_index >= 1u && d.perf_index <= 7u) ? d.perf_index : 7u;
@@ -748,14 +776,46 @@ extern "C" void dagu_gpu_get_irq_stats(uint32_t *attached, uint32_t *masked, uin
     if (seen) *seen = __atomic_load_n(&dagu_gpu::irq::gIrqSeen, __ATOMIC_RELAXED);
 }
 
+/* ---- M5 异步提交遥测 ----------------------------------------------------------------
+ * 串口 `[usb] GPU-IRQ: ...` 行末尾的 ` async=1 iss=123 ret=123` 来自这里（DaguUsbCdc.cpp
+ * 以 weak_import 引用；符号不在就只是不打印尾部）。三项都是无锁读：
+ *   async_on  1 = dagu-gpu-async=1，Submit 入环即返
+ *   issued    最后一个真的进了环的 seq（A650Cp::issued_seq_）
+ *   retired   CP 已写回 memptrs.fence 的 seq
+ * 未 publish / 无 Cp / CP 未就绪时全部为 0（串口行仍然会出现，方便区分“没开”与“没读到”）。
+ * 任何一项都可以传 NULL。 */
+extern "C" void dagu_gpu_get_async_stats(uint32_t *async_on, uint32_t *issued, uint32_t *retired)
+{
+    if (async_on) *async_on = 0;
+    if (issued) *issued = 0;
+    if (retired) *retired = 0;
+#ifdef DAGU_GPU_KERNEL
+    /* gDevice 只在 kernel 构建里存在（host 没有 IOKit 发布链）；host 构建保持全 0，
+     * 与“未 publish”同一语义 —— 串口行仍然会出现，方便区分“没开”与“没读到”。 */
+    dagu_gpu::GpuDevice *dev = __atomic_load_n(&dagu_gpu::gDevice, __ATOMIC_ACQUIRE);
+    if (!dev) return;
+    dagu_gpu::GpuCp *cp = dev->Cp();
+    if (!cp) return;
+    if (async_on) *async_on = cp->AsyncEnabled() ? 1u : 0u;
+    UINT32 i = 0, r = 0;
+    if (!cp->FenceProgress(&i, &r)) return;
+    if (issued) *issued = i;
+    if (retired) *retired = r;
+#endif
+}
+
 #ifdef DAGU_GPU_KERNEL
 /* ---- Display-side GPU fence queries (NativeLegacyDisplay's gpuWrote) ------------------------
  * The display driver asks from its work loop while a swap is waiting for validation, so these
- * must never block, allocate or take a GPU lock: a slow answer is a stalled swap. This port's
- * Submit is synchronous (A650Cp::SubmitIbs waits for the CP fence before returning), so every
- * sequence number gFenceSeq has already handed out had retired when its client offered the swap:
- * the current counter is both the submitted and the retired fence. The read is a single relaxed
- * load of the same global the user client submits through (A650UserClient.cpp's SubmitCore).
+ * must never block, allocate or take a GPU lock: a slow answer is a stalled swap.
+ *
+ * M5：Submit 可能是异步的（dagu-gpu-async=1 时 A650Cp::SubmitIbs 把包推进环就返回），
+ * 所以 "gFenceSeq 已经发出去" 不再等于 "CP 已经完成它"。答案改由 A650Cp::FenceProgress() 给：
+ *   issued  = 最后一个**真的进了环**的 seq（release 发布）
+ *   retired = CP 已写回 memptrs.fence 的值
+ * 返回 false（未就绪 / CP 已中毒）时显示端必须**继续等**，绝不能当成完成：GPU 还在写
+ * scanout 时报告"已完成"就是把半帧新、半帧旧拼上去（红线 #2 撕屏）。只有"还没 publish"
+ * 的开机窗口回答 (0, 0, true)，否则第一帧会去等一个永远不来的 fence，把启动画面顶死。
  *
  * The struct repeats NativeLegacyDisplay.cpp's private NativeAdrenoSurfaceFenceInfo byte for byte
  * (the class's ABI does not publish it, so it cannot be shared through a header).
@@ -763,6 +823,34 @@ extern "C" void dagu_gpu_get_irq_stats(uint32_t *attached, uint32_t *masked, uin
  * native_adreno_fences_detail is defined too: the display uses it for frames it presents through
  * the CPU copy path (no direct slot), and without it that path would query the all-zero stub.
  */
+namespace {
+/* true = 给出的 issued/retired 可信（或处于"尚未 publish"的启动窗口，按 0/0 放行）；
+ * false = 现在没有可信进度，调用方必须按"未完成"处理。绝不阻塞、不分配、不拿 GPU 锁。 */
+bool DaguFenceProgress(UINT32 *issued, UINT32 *retired)
+{
+    dagu_gpu::A650AcceleratorService *svc =
+        __atomic_load_n(&dagu_gpu::gService, __ATOMIC_ACQUIRE);
+    dagu_gpu::GpuDevice *dev = __atomic_load_n(&dagu_gpu::gDevice, __ATOMIC_ACQUIRE);
+    if (!svc || !dev) {
+        /* 开机早期（PublishAccelerator 还没跑）：没有 GPU 在画，等价于"已经完成"。 */
+        if (issued) *issued = 0;
+        if (retired) *retired = 0;
+        return true;
+    }
+    dagu_gpu::GpuCp *cp = dev->Cp();
+    if (!cp) {
+        if (issued) *issued = 0;
+        if (retired) *retired = 0;
+        return true;
+    }
+    UINT32 i = 0, r = 0;
+    if (!cp->FenceProgress(&i, &r)) return false;
+    if (issued) *issued = i;
+    if (retired) *retired = r;
+    return true;
+}
+} // namespace
+
 struct NativeAdrenoSurfaceFenceInfo {
     UINT32 global_submitted;
     UINT32 global_retired;
@@ -775,18 +863,22 @@ struct NativeAdrenoSurfaceFenceInfo {
 
 extern "C" bool native_adreno_fences(UINT32 *submitted, UINT32 *retired)
 {
-    const UINT32 seq = __atomic_load_n(&dagu_gpu::gFenceSeq, __ATOMIC_RELAXED);
-    if (submitted) *submitted = seq;
-    if (retired) *retired = seq;
-    return true;
+    return DaguFenceProgress(submitted, retired);
 }
 
 extern "C" bool native_adreno_fences_detail(UINT32 *submitted, UINT32 *retired, UINT32 *detail)
 {
-    const UINT32 seq = __atomic_load_n(&dagu_gpu::gFenceSeq, __ATOMIC_RELAXED);
-    if (submitted) *submitted = seq;
-    if (retired) *retired = seq;
-    if (detail) { detail[0] = seq; detail[1] = 0; detail[2] = 0; }
+    UINT32 issued = 0, ret = 0;
+    if (!DaguFenceProgress(&issued, &ret)) return false;
+    if (submitted) *submitted = issued;
+    if (retired) *retired = ret;
+    /* detail[2] = 2（在途）/ 3（已 retire）：显示端只把它打进 trace，但现场靠这一位区分
+     * "显示在等" 和 "显示已经放行"。 */
+    if (detail) {
+        detail[0] = issued;
+        detail[1] = ret;
+        detail[2] = (issued == ret) ? 3u : 2u;
+    }
     return true;
 }
 
@@ -795,15 +887,19 @@ extern "C" bool native_adreno_surface_fence(UINT64 first_pa, UINT64 mid_pa, UINT
 {
     (void)first_pa; (void)mid_pa; (void)last_pa;
     if (!info) return false;
-    const UINT32 seq = __atomic_load_n(&dagu_gpu::gFenceSeq, __ATOMIC_RELAXED);
-    info->global_submitted = seq;
-    info->global_retired = seq;         /* synchronous submit: already retired when the swap arrives */
-    info->ring_done[0] = seq;
+    UINT32 issued = 0, retired = 0;
+    if (!DaguFenceProgress(&issued, &retired)) return false;
+    info->global_submitted = issued;
+    info->global_retired = retired;
+    info->ring_done[0] = retired;
     info->ring_done[1] = 0;
-    info->surf_target[0] = 0;
+    /* **绝不能再填 0**：NativeLegacyDisplay.cpp:926-928 把 surf_target[i]==0 当作"该 pipe
+     * 没有要求"，surfDone 于是立刻为真 —— 显示会在 GPU 还没写完 scanout 时就把旧帧换上去
+     * （红线 #2 撕屏，正是这个字段从前填 0 埋的雷）。这里填本次提交的 issued。 */
+    info->surf_target[0] = issued;
     info->surf_target[1] = 0;
     info->recovery_epoch = 0;           /* no GPU recovery epoch on this port */
-    info->detail_state = 0;
+    info->detail_state = 2;             /* 2 = 有可信进度（与 detail[2] 同语义） */
     info->flags = 0;
     return true;
 }

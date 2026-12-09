@@ -261,14 +261,25 @@ void AGXDeviceUserClient::logExitReason(const CHAR8 *how)
 #endif
 }
 
-void AGXDeviceUserClient::waitPendingWork()
+/* 等最后一个在途提交真正 retire。返回 true = 无在途或等待成功；false = 2 s 内没等到
+ * （异步提交后 CP 挂死就是这种形态）。**失败时不清 lastFence_**：后续路径仍然知道
+ * 有在途提交，宁可短暂泄漏 BO 也不在 GPU 还可能读的时候 unmap（红线 #4）。 */
+BOOL AGXDeviceUserClient::waitPendingWork()
 {
     const UINT32 seq = lastFence_;
-    if (!seq) return;
-    lastFence_ = 0;
-    if (GpuCp *c = ServiceCp()) {
-        (void)c->WaitFenceTimeout(seq, 2000000000ull);
+    if (!seq) return true;
+    GpuCp *c = ServiceCp();
+    if (!c) {
+        lastFence_ = 0;   /* 没有 CP 实例（host 构建/未发布）：不存在在途 GPU 访问 */
+        return true;
     }
+    if (c->WaitFenceTimeout(seq, 2000000000ull) != Result::Ok) {
+        LOG_ERROR(TAG_GPU, GPU_CLIENT,
+                  "pending fence %u did not retire in 2s; keeping this client's BOs mapped\n", seq);
+        return false;
+    }
+    lastFence_ = 0;
+    return true;
 }
 
 IOReturn AGXDeviceUserClient::clientDied()
@@ -284,10 +295,18 @@ IOReturn AGXDeviceUserClient::clientClose()
 {
     static UINT32 closes = 0;
     live_ = false;
-    waitPendingWork();
+    /* 红线 #4：先把在途 GPU 访问等干净，再决定要不要回收 BO。等不到就**不回收**：
+     * 泄漏几页换来的是不会在 GPU 仍读该页时拆 PTE（SMMU TF 往往直接 CP hang）。 */
+    const BOOL quiesced = waitPendingWork();
     noteClose("clientClose");   /* 在 terminate() 之前，保证这条一定落地 */
     logExitReason("clientClose");
-    gArena.ReleaseAllFor(this, pid_);
+    if (quiesced) {
+        gArena.ReleaseAllFor(this, pid_);
+    } else {
+        LOG_ERROR(TAG_GPU, GPU_LIFE,
+                  "clientClose pid=%d: GPU still owns this client's BOs; skipping release (leak beats SMMU fault)\n",
+                  pid_);
+    }
     task_ = nullptr;
     if (const UINT32 queues = QueueReleaseAllOf(this)) {
         LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "clientClose released %u queue id(s)\n", queues);
@@ -303,9 +322,15 @@ IOReturn AGXDeviceUserClient::clientClose()
 void AGXDeviceUserClient::free()
 {
     live_ = false;
-    waitPendingWork();
+    const BOOL quiesced = waitPendingWork();
     noteClose("free");          /* 覆盖不经 clientClose 的销毁路径 */
-    gArena.ReleaseAllFor(this, pid_);   /* GAP-07 兜底回收；G2：按连接实例，不用 pid 门控 */
+    if (quiesced) {
+        gArena.ReleaseAllFor(this, pid_);   /* GAP-07 兜底回收；G2：按连接实例，不用 pid 门控 */
+    } else {
+        LOG_ERROR(TAG_GPU, GPU_LIFE,
+                  "free pid=%d: GPU still owns this client's BOs; skipping release (leak beats SMMU fault)\n",
+                  pid_);
+    }
     task_ = nullptr;
     (void)QueueReleaseAllOf(this);      /* C2：同上，队列 id 也要还 */
     IOUserClient::free();
@@ -561,6 +586,12 @@ IOReturn AGXDeviceUserClient::SubmitCore(IOExternalMethodArguments *args, const 
             vas[i] = start;
             lens[i] = (UINT32)len;
         }
+        /* 红线 #3（Cache）：**提交之前**先把本连接可写非一致导入 BO 的 CPU 脏行
+         * clean+invalidate 掉。旧的“提交后”时机在同步模式下碰巧能用（反正已经等完），
+         * 但异步提交一开，GPU 可能在包入环后立刻取指/写内存，此时 CPU 的脏 cache
+         * 行还没刷出 —— GPU 读到旧 IB/旧描述符是必然事件。先清后提才是正确顺序；
+         * 完成后的那次 flush 交给 kMethodWaitFence（post-retire，第二条防线）。 */
+        gArena.AcquireImportedWritesFor(this);
         /* C2/M6：传 seq=0 让 A650Cp::SubmitIbs 在 RingLock 内原子递增 gFenceSeq，
          * 保证“分配 seq 顺序”与“入环顺序”严格一致，并发多连接提交时 memptrs.fence
          * 永不倒退、且不会早醒；返回值 done 即实际签发的单调序号。 */
@@ -590,10 +621,8 @@ IOReturn AGXDeviceUserClient::SubmitCore(IOExternalMethodArguments *args, const 
             LOG_ERROR(TAG_GPU, GPU_CLIENT, "Submit failed: %s -> Error\n", ResultName(r));
             return kIOReturnError;
         }
-        /* SubmitIbs 同步等待 GPU fence 完成后，立即对本连接的可写非一致导入 BO
-         * （例如 backboardd 的 scanout IOSurface）做 CPU D-cache clean+invalidate，
-         * 确保 CPU / NativeLegacyDisplay 读到 GPU 写入 DRAM 的真实像素而非陈旧缓存行。 */
-        gArena.AcquireImportedWritesFor(this);
+        /* 完成后的 cache 维护**不在这里**做：异步提交时此刻 GPU 还没写完，做了也是白做；
+         * 它发生在 kMethodWaitFence 真正等到 fence 之后（post-retire，第二条防线）。 */
         lastFence_ = done;
         const UINT32 sc = ++submits_;
         if (sc == 1 || sc == 2 || sc == 4 || sc == 8 || sc == 16 || sc == 32 || (sc % 64u) == 0u) {
@@ -777,6 +806,24 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
          * （tu_knl_darwin.cc:752-753 → VK_NOT_READY，再由 :956-958 的 reap 重排），
          * 其它任何错误码都会走 :754 的 vk_device_set_lost("deferred BoFree failed")。
          * 之前这里返回 BadArgument，等于把一次正常的延迟释放升级成设备丢失。 */
+        /* 红线 #4（BO 生命周期）：异步提交后 GPU 可能仍在读/写这个 BO。先在 2 个地方
+         * 建一道闸：① 本连接最后一个提交还没 retire 就先等 100 ms；② 等不到就拒绘
+         * 释放（kIOReturnBusy）。启动/关闭路径真正的后盾是 waitPendingWork 的 2 s 等待。
+         * 为什么不直接放行：拆 PTE 后 CP 再取指 = SMMU TF，通常是不可恢复的 CP hang。 */
+        if (GpuCp *cp = ServiceCp()) {
+            if (lastFence_) {
+                UINT32 issued = 0, retired = 0;
+                const BOOL known = cp->FenceProgress(&issued, &retired);
+                if (!known || retired < lastFence_) {
+                    if (cp->WaitFenceTimeout(lastFence_, 100000000ull) != Result::Ok) {
+                        LOG_ERROR(TAG_GPU, GPU_BO,
+                                  "BoFree deferred: last fence %u still in flight (retired=%u known=%u)\n",
+                                  lastFence_, retired, known ? 1u : 0u);
+                        return kIOReturnBusy;
+                    }
+                }
+            }
+        }
         const Result r = gArena.Free(in->handle, this);
         if (r == Result::Ok) return kIOReturnSuccess;
         if (r == Result::Busy) return kIOReturnBusy;
@@ -825,8 +872,13 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         DAGU_ABI_IN(0, abi::WaitFence, in);
         GpuCp *c = ServiceCp();
         if (!c) return kIOReturnNotReady;
-        return c->WaitFenceTimeout((UINT32)in->fence, in->timeout_ns) == Result::Ok
-                   ? kIOReturnSuccess : kIOReturnTimeout;
+        if (c->WaitFenceTimeout((UINT32)in->fence, in->timeout_ns) != Result::Ok)
+            return kIOReturnTimeout;
+        /* 红线 #3（Cache，第二条防线）：fence 已 retire = GPU 真的写完了。这时再对本连接
+         * 可写非一致导入 BO 做一次 clean+invalidate，保障 CPU/显示端读到的是 DRAM 里的
+         * 真实像素而非陈旧 cache 行。异步提交下这是**唯一**正确的 flush 时机。 */
+        gArena.AcquireImportedWritesFor(this);
+        return kIOReturnSuccess;
     }
     case abi::kMethodGetTimestamp: {
         DAGU_ABI_OUT(0, abi::Timestamp, out);
