@@ -43,7 +43,7 @@
          IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
          mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
          if(memory)memory->release();
-@@ -733,6 +745,18 @@
+@@ -733,6 +745,21 @@
              return;
          }
          mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
@@ -55,14 +55,17 @@
 +        const uint32_t vig1Sz=mdp[(kVig[1]+0x00)/4],vig1Xy=mdp[(kVig[1]+0x08)/4];
 +        const uint32_t vig1Addr=mdp[(kVig[1]+0x14)/4],vig1Str=mdp[(kVig[1]+0x24)/4];
 +        const uint32_t ctlL0=mdp[0x1000/4],ctlL1=mdp[0x1004/4],ctlFlush=mdp[kCtlFlush/4];
++        const uint32_t i1En=mdp[0x6a800/4],i1Per=mdp[0x6a80c/4],i1Fc=mdp[0x6a8ac/4];
++        const uint32_t i2En=mdp[0x6b000/4],i2Per=mdp[0x6b00c/4],i2Fc=mdp[0x6b0ac/4];
 +        vigAddrOff[0]=0;
 +        vigAddrOff[1]=(vig1Addr==vig0Addr+3200u && (vig1Xy&0xffffu)==0u)?3200u:0u;
 +        kprintf("DAGU-DPU: ready state=0x%x vig0=(sz=%x xy=%x addr=%x str=%x) vig1=(sz=%x xy=%x addr=%x str=%x) ctl=(l0=%x l1=%x fl=%x)\n",
 +                native_ufs_dpu_state,vig0Sz,vig0Xy,vig0Addr,vig0Str,vig1Sz,vig1Xy,vig1Addr,vig1Str,ctlL0,ctlL1,ctlFlush);
++        kprintf("DAGU-DPU: intf1=(en=%x per=%x fc=%x) intf2=(en=%x per=%x fc=%x)\n",i1En,i1Per,i1Fc,i2En,i2Per,i2Fc);
          unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
          gopSurfaceFence=(sfMode!=0);
          unsigned pipeMode=1;PE_parse_boot_argn("gop-direct-pipeline",&pipeMode,sizeof(pipeMode));
-@@ -832,7 +856,7 @@
+@@ -832,7 +859,7 @@
      }
      void flip(uint32_t iova,uint32_t stride) {
          shownStride=stride;

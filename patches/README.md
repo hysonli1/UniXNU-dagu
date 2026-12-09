@@ -20,7 +20,7 @@
 | | `dagu-display-softguard.patch` | 40 | 同上 | 生效 |
 | | `dagu-display-writecombine.patch` | 28 | 同上 | 生效 |
 | | `dagu-display-vsync60.patch` | 102 | 同上 | 生效 |
-| | `dagu-display-scanout-kona.patch` | 73 | 同上 | 生效 |
+| | `dagu-display-scanout-kona.patch` | 76 | 同上 | 生效 |
 | **GPU（Metal 前端/转换器）** | `dagu-gpu-metal-frontend-ios17-xr10.patch` | 68 | `scripts/dagu/dagu-gpu-metal-plugin-variant.py:55`，打到 staging 的 `NativeBridgeMetalFrontend.mm` | 生效 |
 | | `dagu-gpu-metal2vulkan-floor-a6xx.patch` | 38 | `scripts/dagu/dagu-gpu-metal-bridge-variant.py:36`，打到 staging 的 translator 树 | 生效 |
 
@@ -82,7 +82,7 @@ component:XnuPrelink/patches/*.patch 跳到组件目录
 | `dagu-display-softguard.patch` | slot 211 / 306 两个软保护桩。调用方都丢弃返回值（反汇编确认），不填结构、不造 surface，只为让虚表遍历通过；同版本参考机 `e5` 也是这么做的（`e5.toml:592,596`） |
 | `dagu-display-writecombine.patch` | 为 GOP 目标 framebuffer 映射启用 `gop-dst-wc=1` Write-Combine 映射 |
 | `dagu-display-vsync60.patch` | 修复 `vsync=60` 落在 `hz > 60` / `hz <= 60` 门槛缝隙的问题：`registerService` 放宽至 `hz >= 60`、`getRefreshAttributes` 改为 `hz < 60`，并用 250 ms 低频 watch 兜底首帧前注册的客户端（v51 实机验收：`backboardd` 空闲 CPU `31.3% → 9.6%`，消除 `ll` 旋转 25s 卡死） |
-| `dagu-display-scanout-kona.patch` | **M4-A2 零拷贝直扫**。① MDP 换成 dagu 的 DPU 9.2 偏移：`kCtlFlush 0x15018 → 0x1018`（`0xae02018` = CTL0_FLUSH）、`kBootIova 0xb8000000 → 0x9c000000`（splash PA）、`kBootStride 0x2fa0 → 0x1900`（1600 px）；② `startDirect()` 在 `mode>=2` 但 `native_ufs_dpu_state` 未置 bit31 时打一行 `DAGU-DPU: startDirect skipped state=0x%x`，映射 `mdp` 后一次性只读回读 VIG0/VIG1 的 `SRC_SIZE/SRC_XY/SRC0_ADDR/SRC_YSTRIDE0` 与 `CTL0_LAYER0/1/FLUSH` 并打一行 `DAGU-DPU: ready ...`；③ 自动适配右半屏拓扑：新成员 `vigAddrOff[2]`，当 `VIG1.addr == VIG0.addr + 3200 && VIG1.xy.x == 0` 时 `vigAddrOff[1] = 3200`，`flip()` 写 `iova + vigAddrOff[i]`。与 vsync60 无重叠 hunk，**必须排在它之后**应用 |
+| `dagu-display-scanout-kona.patch` | **M4-A2/A3 零拷贝直扫与 120 Hz 时序回读**。① MDP 换成 dagu 的 DPU 9.2 偏移：`kCtlFlush 0x15018 → 0x1018`（`0xae02018` = CTL0_FLUSH）、`kBootIova 0xb8000000 → 0x9c000000`（splash PA）、`kBootStride 0x2fa0 → 0x1900`（1600 px）；② `startDirect()` 在 `mode>=2` 但 `native_ufs_dpu_state` 未置 bit31 时打一行 `DAGU-DPU: startDirect skipped state=0x%x`，映射 `mdp` 后一次性只读回读 VIG0/VIG1、CTL0 与 `INTF1/INTF2`（`en`/`per`/`fc`，`0x6a800`/`0x6b000`）并打两行 `DAGU-DPU:` 日志；③ 自动适配右半屏拓扑：`vigAddrOff[1] = 3200`（按 `VIG1.addr == VIG0.addr + 3200 && VIG1.xy.x == 0` 判定）。与 vsync60 无重叠 hunk，**必须排在它之后**应用 |
 | `dagu-gpu-metal-frontend-ios17-xr10.patch` | iPadOS 17 的 Adreno 650 Metal 前端：XR10 550..555 颜色附件在 render pipeline descriptor 里映射成 `MTLPixelFormatRGBA16Float`（metal2vulkan 拒 framebuffer-fetch 与 550..555 混合，也分配不了这类 target）；补 `newFunctionWithName:constantValues:pipelineLibrary:error:` SPI（忽略 pipeline library）；render server（`backboardd`）保持 `renderStderr=false`，否则重开 fd 2 触发 EXC_GUARD ns=25 code=0xdd；`gFirstProblem` 200→720 B、`GpuTraceProblem` 2→6 段，让完整拒绝文本进内核 GPU ring |
 | `dagu-gpu-metal2vulkan-floor-a6xx.patch` | `storageBuffer8BitAccess` 从 REQUIRED 移到 OPTIONAL（Adreno 6xx 无 8-bit storage buffer，Turnip 在 a6xx 报 false；Metal 也没有。缺它时 runtime 用 word 组合取值，所有 profile 都允许），并删掉 `tests/floor.rs` 里对应的 REQUIRED 用例 |
 
