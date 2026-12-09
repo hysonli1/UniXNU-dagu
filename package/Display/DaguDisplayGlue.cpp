@@ -250,6 +250,10 @@ VOID native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
 		}
 	}
 	if (accepted) {
+		if (dagu_video_console_active) {
+			dagu_video_console_active = 0;
+			LOG_ALWAYS(TAG_DISPLAY, DISP_GOP, "console released to compositor\n");
+		}
 		LOG_DEBUG(TAG_DISPLAY, DISP_SWAP,
 		          "accept #%u surf=%p reqdims=%ux%u masks=0x%x,0x%x,0x%x opts=0x%x,0x%x,0x%x\n",
 		          gValidationCalls + 1, surface,
@@ -755,8 +759,7 @@ bool native_legacy_prepare_scanout(void)
 }
 bool native_legacy_gpu_offer(VOID *, IOMemoryDescriptor *, UINT64, UINT32, UINT32, UINT32) { return false; }
 /* native_legacy_set_refresh_properties is bound directly to IOMobileFramebufferLegacy in original-bindings.S. */
-bool native_adreno_fences(UINT32 *, UINT32 *) { return false; }
-bool native_adreno_fences_detail(UINT32 *, UINT32 *, UINT32 *) { return false; }
+/* native_adreno_fences* are provided by package/Adreno650/service/A650Publish.cpp (with weak fallbacks in dagu-gop-display.py). */
 
 // The caller has already proven the mapping matches the firmware console
 // (physical address and length, NativeLegacyDisplay.cpp:1002-1003). Reporting it as

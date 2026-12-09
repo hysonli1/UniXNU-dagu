@@ -179,6 +179,12 @@ static bool daguUsbCaptureAndQueueGsc1(DaguUsbScreenState &sc, DaguUsbReplyRing 
         if (isSnapshot) reply.writeStr("[usb] SCREEN: unavailable (framebuffer not mapped)\r\n");
         return false;
     }
+    // dpu-scanout=2: the DPU scans the compositor's surface, not this framebuffer, so ask the
+    // display driver to copy the surface it is showing back into the framebuffer before reading it.
+    // The copy runs on the display workloop; with a build that has no direct scanout the weak
+    // import is empty and the framebuffer already holds the picture. Without this, a snapshot (or
+    // the screen.start stream) would show the stale boot pixels forever.
+    if (&native_legacy_direct_snapshot) native_legacy_direct_snapshot();
     const UINT32 srcW = sc.fbWidth;
     const UINT32 srcH = sc.fbHeight;
     const UINT32 rowPixels = sc.fbRowPixels;

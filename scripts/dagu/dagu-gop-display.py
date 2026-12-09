@@ -118,21 +118,59 @@ HID_EXPECTED_OWNED_SLOTS = [0, 1, 7, 14, 86, 87, 111, 171, 173, 180]
 # (registerService published IOMFBDisplayRefresh only for hz>60; getRefreshAttributes filled its words only for hz>60), so the
 # render server kept its own 1/60 s heartbeat and no vsync client was ever armed from the idle state. The patch treats 60 Hz like
 # any other rate and keeps a 250 ms idle watch on the existing vsync timer, so a client that registers after the last swap is served.
+# 2026-12-10 M4-A2: dpu-scanout=2 (zero-copy scanout) puts the compositor's IOSurface on the panel directly, so the MDP block
+# offsets are dagu's own: CTL 0 at 0x1000 (flush 0x1018, not the reference board's 0x15018), the boot loader's splash at
+# 0x9c000000, a 6400-byte (1600 px) line, and the two pipes' source addresses carry the right half's 3200-byte offset that
+# startDirect() reads back once from the state the boot loader left. It also logs one DAGU-DPU line per case (skipped state,
+# or the geometry it found) and is the only place the display driver's two source addresses are written.
 BOARD_PATCHES = ['dagu-display-frameinfo.patch', 'dagu-display-softguard.patch', 'dagu-display-writecombine.patch',
-                 'dagu-display-vsync60.patch']
+                 'dagu-display-vsync60.patch', 'dagu-display-scanout-kona.patch']
 
 # The upstream display driver calls the Adreno probe/display-watch hooks through
-# __attribute__((weak_import)). This board does not select an Adreno component (the GPU
-# work is frozen), so the static kernel link still needs definitions for those symbols.
-# Weak definitions keep the real driver authoritative if it is ever linked again.
+# __attribute__((weak_import)). A GPU build links package/Adreno650's real definitions
+# (service/A650Publish.cpp: native_adreno_fences, _fences_detail and _surface_fence, which
+# answer from gFenceSeq without blocking); these weak ones keep the static kernel link
+# complete when no Adreno component is linked, and the strong definitions win when one is.
+# The fence queries answer true with zeros on purpose: the display's gpuWrote() polls until
+# the provider reports the frame retired, so a weak stub answering false would spin every
+# 200 us until the 5 s swap timeout on each frame (a dead panel, not a missing GPU).
 ADRENO_STUBS_SOURCE = r"""
 #include <stdint.h>
-struct NativeAdrenoSurfaceFenceInfo;
+struct NativeAdrenoSurfaceFenceInfo {
+    uint32_t global_submitted;
+    uint32_t global_retired;
+    uint32_t ring_done[2];
+    uint32_t surf_target[2];
+    uint32_t recovery_epoch;
+    uint32_t detail_state;
+    uint32_t flags;
+};
 extern "C" {
-__attribute__((weak)) bool native_adreno_fences(uint32_t*, uint32_t*) { return false; }
-__attribute__((weak)) bool native_adreno_fences_detail(uint32_t*, uint32_t*, uint32_t*) { return false; }
+__attribute__((weak)) bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
+    if (submitted) *submitted = 0;
+    if (retired) *retired = 0;
+    return true;
+}
+__attribute__((weak)) bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *detail) {
+    if (submitted) *submitted = 0;
+    if (retired) *retired = 0;
+    if (detail) { detail[0] = 0; detail[1] = 0; detail[2] = 0; }
+    return true;
+}
 __attribute__((weak)) bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t,
-                                                        NativeAdrenoSurfaceFenceInfo*) { return false; }
+                                                        NativeAdrenoSurfaceFenceInfo *info) {
+    if (!info) return false;
+    info->global_submitted = 0;
+    info->global_retired = 0;
+    info->ring_done[0] = 0;
+    info->ring_done[1] = 0;
+    info->surf_target[0] = 0;
+    info->surf_target[1] = 0;
+    info->recovery_epoch = 0;
+    info->detail_state = 0;
+    info->flags = 0;
+    return true;
+}
 __attribute__((weak)) void native_adreno_register_display_wake(void (*)(void*), void*) {}
 __attribute__((weak)) void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
 __attribute__((weak)) void native_adreno_disarm_display_watch(void) {}

@@ -721,3 +721,64 @@ extern "C" void dagu_gpu_get_monitor_stats(uint32_t *active, uint32_t *req_mhz,
     }
 #endif
 }
+
+#ifdef DAGU_GPU_KERNEL
+/* ---- Display-side GPU fence queries (NativeLegacyDisplay's gpuWrote) ------------------------
+ * The display driver asks from its work loop while a swap is waiting for validation, so these
+ * must never block, allocate or take a GPU lock: a slow answer is a stalled swap. This port's
+ * Submit is synchronous (A650Cp::SubmitIbs waits for the CP fence before returning), so every
+ * sequence number gFenceSeq has already handed out had retired when its client offered the swap:
+ * the current counter is both the submitted and the retired fence. The read is a single relaxed
+ * load of the same global the user client submits through (A650UserClient.cpp's SubmitCore).
+ *
+ * The struct repeats NativeLegacyDisplay.cpp's private NativeAdrenoSurfaceFenceInfo byte for byte
+ * (the class's ABI does not publish it, so it cannot be shared through a header).
+ *
+ * native_adreno_fences_detail is defined too: the display uses it for frames it presents through
+ * the CPU copy path (no direct slot), and without it that path would query the all-zero stub.
+ */
+struct NativeAdrenoSurfaceFenceInfo {
+    UINT32 global_submitted;
+    UINT32 global_retired;
+    UINT32 ring_done[2];
+    UINT32 surf_target[2];
+    UINT32 recovery_epoch;
+    UINT32 detail_state;
+    UINT32 flags;
+};
+
+extern "C" bool native_adreno_fences(UINT32 *submitted, UINT32 *retired)
+{
+    const UINT32 seq = __atomic_load_n(&dagu_gpu::gFenceSeq, __ATOMIC_RELAXED);
+    if (submitted) *submitted = seq;
+    if (retired) *retired = seq;
+    return true;
+}
+
+extern "C" bool native_adreno_fences_detail(UINT32 *submitted, UINT32 *retired, UINT32 *detail)
+{
+    const UINT32 seq = __atomic_load_n(&dagu_gpu::gFenceSeq, __ATOMIC_RELAXED);
+    if (submitted) *submitted = seq;
+    if (retired) *retired = seq;
+    if (detail) { detail[0] = seq; detail[1] = 0; detail[2] = 0; }
+    return true;
+}
+
+extern "C" bool native_adreno_surface_fence(UINT64 first_pa, UINT64 mid_pa, UINT64 last_pa,
+                                            NativeAdrenoSurfaceFenceInfo *info)
+{
+    (void)first_pa; (void)mid_pa; (void)last_pa;
+    if (!info) return false;
+    const UINT32 seq = __atomic_load_n(&dagu_gpu::gFenceSeq, __ATOMIC_RELAXED);
+    info->global_submitted = seq;
+    info->global_retired = seq;         /* synchronous submit: already retired when the swap arrives */
+    info->ring_done[0] = seq;
+    info->ring_done[1] = 0;
+    info->surf_target[0] = 0;
+    info->surf_target[1] = 0;
+    info->recovery_epoch = 0;           /* no GPU recovery epoch on this port */
+    info->detail_state = 0;
+    info->flags = 0;
+    return true;
+}
+#endif

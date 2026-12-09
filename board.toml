@@ -139,6 +139,11 @@ kernel_args     = [
   "offline-legacy-register=1",
   "offline-legacy-gop=1",
   "gop-dst-wc=1",
+  # Zero-copy display (M4-A2): the DPU fetches the compositor's IOSurface through the display
+  # bank's stage 1 window instead of copying each frame into the boot framebuffer. 2 = direct
+  # scanout on; the UFS driver builds the stage 1 window (package/NativeUfs-dagu/NativeUfs.cpp)
+  # and the display component binds the two pipes to it (patches/dagu-display-scanout-kona.patch).
+  "dpu-scanout=2",
   "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
   "offline-legacy-retire=1",

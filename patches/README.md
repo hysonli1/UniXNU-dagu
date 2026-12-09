@@ -1,7 +1,7 @@
 # 补丁索引（`patches/`）
 
-> 最后更新：2026-12-10。共 **11 个补丁文件**：5 个走 `xnu/series`（device 层）生效、
-> 4 个由显示组件脚本内应用、2 个由 GPU 插件/转换器构建脚本应用。
+> 最后更新：2026-12-10。共 **12 个补丁文件**：5 个走 `xnu/series`（device 层）生效、
+> 5 个由显示组件脚本内应用、2 个由 GPU 插件/转换器构建脚本应用。
 > 另有 4 条外部补丁经 series 的 `component:` / `arch:` 前缀引用，文件不在本目录。
 > 命名统一为 `dagu-<模块>-<作用>.patch`：`build-`（构建输入）、`display-`、`ufs-`、`gpu-`、`log-`。
 
@@ -14,10 +14,11 @@
 | | `xnu/dagu-log-kprintf-panic.patch` | 471 | `xnu/series` | 生效 |
 | | `xnu/dagu-ufs-storage-runtime.patch` | 14 | `xnu/series` | 生效 |
 | | `xnu/dagu-gpu-bringup-register.patch` | 17 | `xnu/series` | 生效 |
-| **显示组件** | `dagu-display-frameinfo.patch` | 19 | `scripts/dagu/dagu-gop-display.py:121` 的 `BOARD_PATCHES` | 生效 |
+| **显示组件** | `dagu-display-frameinfo.patch` | 19 | `scripts/dagu/dagu-gop-display.py:126` 的 `BOARD_PATCHES` | 生效 |
 | | `dagu-display-softguard.patch` | 40 | 同上 | 生效 |
 | | `dagu-display-writecombine.patch` | 28 | 同上 | 生效 |
 | | `dagu-display-vsync60.patch` | 102 | 同上 | 生效 |
+| | `dagu-display-scanout-kona.patch` | 73 | 同上 | 生效 |
 | **GPU（Metal 前端/转换器）** | `dagu-gpu-metal-frontend-ios17-xr10.patch` | 68 | `scripts/dagu/dagu-gpu-metal-plugin-variant.py:55`，打到 staging 的 `NativeBridgeMetalFrontend.mm` | 生效 |
 | | `dagu-gpu-metal2vulkan-floor-a6xx.patch` | 38 | `scripts/dagu/dagu-gpu-metal-bridge-variant.py:36`，打到 staging 的 translator 树 | 生效 |
 
@@ -49,8 +50,8 @@ component:XnuPrelink/patches/*.patch 跳到组件目录
 
 ### 2. 由显示组件脚本内应用
 
-`scripts/dagu/dagu-gop-display.py:81` 的 `BOARD_PATCHES` 把两个显示补丁打到**组件副本**
-（`apply_board_patches()`，`scripts/dagu/dagu-gop-display.py:433`）上，不碰官方
+`scripts/dagu/dagu-gop-display.py:126` 的 `BOARD_PATCHES` 把五个显示补丁按顺序打到**组件副本**
+（`apply_board_patches()`，`scripts/dagu/dagu-gop-display.py:700`）上，不碰官方
 `tree/drivers/GopFramebuffer`。这类补丁**不进 series**。
 
 ### 3. 由 GPU 构建脚本内应用
@@ -77,6 +78,7 @@ component:XnuPrelink/patches/*.patch 跳到组件目录
 | `dagu-display-softguard.patch` | slot 211 / 306 两个软保护桩。调用方都丢弃返回值（反汇编确认），不填结构、不造 surface，只为让虚表遍历通过；同版本参考机 `e5` 也是这么做的（`e5.toml:592,596`） |
 | `dagu-display-writecombine.patch` | 为 GOP 目标 framebuffer 映射启用 `gop-dst-wc=1` Write-Combine 映射 |
 | `dagu-display-vsync60.patch` | 修复 `vsync=60` 落在 `hz > 60` / `hz <= 60` 门槛缝隙的问题：`registerService` 放宽至 `hz >= 60`、`getRefreshAttributes` 改为 `hz < 60`，并用 250 ms 低频 watch 兜底首帧前注册的客户端（v51 实机验收：`backboardd` 空闲 CPU `31.3% → 9.6%`，消除 `ll` 旋转 25s 卡死） |
+| `dagu-display-scanout-kona.patch` | **M4-A2 零拷贝直扫**。① MDP 换成 dagu 的 DPU 9.2 偏移：`kCtlFlush 0x15018 → 0x1018`（`0xae02018` = CTL0_FLUSH）、`kBootIova 0xb8000000 → 0x9c000000`（splash PA）、`kBootStride 0x2fa0 → 0x1900`（1600 px）；② `startDirect()` 在 `mode>=2` 但 `native_ufs_dpu_state` 未置 bit31 时打一行 `DAGU-DPU: startDirect skipped state=0x%x`，映射 `mdp` 后一次性只读回读 VIG0/VIG1 的 `SRC_SIZE/SRC_XY/SRC0_ADDR/SRC_YSTRIDE0` 与 `CTL0_LAYER0/1/FLUSH` 并打一行 `DAGU-DPU: ready ...`；③ 自动适配右半屏拓扑：新成员 `vigAddrOff[2]`，当 `VIG1.addr == VIG0.addr + 3200 && VIG1.xy.x == 0` 时 `vigAddrOff[1] = 3200`，`flip()` 写 `iova + vigAddrOff[i]`。与 vsync60 无重叠 hunk，**必须排在它之后**应用 |
 | `dagu-gpu-metal-frontend-ios17-xr10.patch` | iPadOS 17 的 Adreno 650 Metal 前端：XR10 550..555 颜色附件在 render pipeline descriptor 里映射成 `MTLPixelFormatRGBA16Float`（metal2vulkan 拒 framebuffer-fetch 与 550..555 混合，也分配不了这类 target）；补 `newFunctionWithName:constantValues:pipelineLibrary:error:` SPI（忽略 pipeline library）；render server（`backboardd`）保持 `renderStderr=false`，否则重开 fd 2 触发 EXC_GUARD ns=25 code=0xdd；`gFirstProblem` 200→720 B、`GpuTraceProblem` 2→6 段，让完整拒绝文本进内核 GPU ring |
 | `dagu-gpu-metal2vulkan-floor-a6xx.patch` | `storageBuffer8BitAccess` 从 REQUIRED 移到 OPTIONAL（Adreno 6xx 无 8-bit storage buffer，Turnip 在 a6xx 报 false；Metal 也没有。缺它时 runtime 用 word 组合取值，所有 profile 都允许），并删掉 `tests/floor.rs` 里对应的 REQUIRED 用例 |
 
@@ -93,6 +95,10 @@ component:XnuPrelink/patches/*.patch 跳到组件目录
    两者现为**成对修改**——改一个就要同步另一个与第三节的行数记录。
 5. 已删除的 `experimental/dagu-process-diagnostics.patch`（进程死亡/信号/trap 诊断）如需重查，
    从 git 历史取回；重启用前先确认它能干净打在当前树上
+6. **显示补丁顺序固定**为 `frameinfo → softguard → writecombine → vsync60 → scanout-kona`。
+   `scanout-kona` 的 hunk 落在 `vsync60` 改过的 `startDirect()` 邻域与 `kVig/kCtlFlush` 常量行上，
+   提前会错位；2026-12-10 已用 5 个补丁按序打到 `UniXNU/drivers/GopFramebuffer` 副本上验证：
+   全部干净应用，且结果与语法检查通过的源码逐字节一致（`diff` 为空）。
 
 ## 五、常见操作
 
@@ -150,3 +156,14 @@ git diff -- <改过的文件> > ../../../../../../patches/xnu/dagu-xxx.patch
 - **已知漂移（未修，不在本次写入范围）**：`patches/xnu/series:38` 的注释仍写 `dagu-log-kprintf-panic.patch (387 行)`
   与旧的四道闸描述（含已不存在的 `vcputc_options`/`gc_enabled` 双条件）；实际为 471 行且已改为单一
   `dagu_video_console_active` 开关。下次改 series 时一并更新（本次任务禁止修改 `patches/xnu/*`）。
+
+2026-12-10 M4-A2（零拷贝直扫，11 → 12 个）：
+- 新增 `dagu-display-scanout-kona.patch`（73 行）：dagu 的 DPU 9.2 偏移（CTL0 在 `0x1000`，flush `0x1018`；
+  splash `0x9c000000`；1600 px 行 `0x1900`）、`startDirect()` 的两行 `DAGU-DPU` 诊断（skip 原因 / 回读几何）、
+  右半屏 `vigAddrOff` 自动适配。`BOARD_PATCHES` 现已 5 个，顺序固定（见第四节第 6 条）。
+- 同批显示组件脚本的 `ADRENO_STUBS_SOURCE` 弱桩从“一律返回 false”改为“返回 true + 全 0”：
+  显示驱动的 `gpuWrote()` 在 provider 返回 false 时会每 200 µs 轮询到 5 s swap 超时（每帧 5 秒死锁）；
+  GPU 构建下列表中 `package/Adreno650/service/A650Publish.cpp` 的强符号（`native_adreno_fences`、
+  `_fences_detail`、`_surface_fence`，读 `gFenceSeq`、不加锁不阻塞）覆盖弱桩。
+- 验证：5 个补丁按序打到 `UniXNU/drivers/GopFramebuffer` 副本全部干净应用，结果与用内核编译 recipe 做
+  `-fsyntax-only` 通过的源码逐字节一致。

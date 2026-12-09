@@ -391,6 +391,17 @@ static UINTPTR mapRangeUncached(UINT64 phys, UINT64 len, IOMemoryMap *&keep)
 extern "C" INT32 boot_log_step(UINT32 id, UINT64 arg) __attribute__((weak_import));
 extern "C" INT32 boot_log_flush_now(VOID) __attribute__((weak_import));
 
+// Zero-copy scanout (dpu-scanout=2, package/NativeUfs-dagu + patches/dagu-display-scanout-kona.patch):
+// the DPU then fetches the compositor's IOSurface instead of this framebuffer, so a screenshot has to
+// bring that surface back into the framebuffer first. Weak: a build without the direct-scanout
+// display has nothing to copy, and the firmware framebuffer is still the live picture.
+extern "C" void native_legacy_direct_snapshot(void) __attribute__((weak_import));
+// `stats`' direct-scanout fields, read-only: the display's stage 1 state (bit 31 on = active, low
+// bits the context bank, 0xdead000n = the step that refused it) and the frames the display's own
+// pipes fetched (native_legacy_formats[5]).
+extern "C" volatile UINT32 native_ufs_dpu_state __attribute__((weak_import));
+extern "C" volatile UINT32 native_legacy_formats[10] __attribute__((weak_import));
+
 // step_id is (category << 16) | index. 0x01 and 0x02 belong to the Adreno user client
 // (package/Adreno650/service/A650UserClient.cpp:640,1036) and 0x03 to the display glue
 // (package/Display/DaguDisplayGlue.cpp:272), so USB takes 0x04.
@@ -5419,6 +5430,27 @@ static VOID daguUsbCatCommand(DaguSession &s, const CHAR8 *args)
     }
 }
 
+// The one-shot `stats` answer gains two direct-scanout fields at the very end, on their own line:
+//   dpu_state  native_ufs_dpu_state: bit 31 on = the display's stage 1 is active, low bits its
+//              context bank, 0xdead000n = the step that refused it (package/NativeUfs-dagu);
+//   disp_dir   native_legacy_formats[5]: the frames the display's own pipes fetched, the count that
+//              proves dpu-scanout=2 is on screen rather than the boot framebuffer.
+// Kept out of dagu_monitor_format_kv() on purpose: DaguMonitorSnapshot is a fixed 160-byte ABI and
+// stats.on streams that same line, which must keep its exact shape. No symbol, no line.
+static VOID daguUsbQueueDirectScanoutLine(DaguUsbReplyRing &reply)
+{
+    if (!&native_ufs_dpu_state) return;
+    const UINT32 state = __atomic_load_n(&native_ufs_dpu_state, __ATOMIC_RELAXED);
+    UINT64 direct = 0;
+    if (&native_legacy_formats) {
+        direct = static_cast<UINT64>(__atomic_load_n(&native_legacy_formats[5], __ATOMIC_RELAXED));
+    }
+    CHAR8 line[96];
+    const INT32 n = snprintf(line, sizeof(line), "[usb] DPU: dpu_state=0x%x disp_dir=%llu\r\n",
+                             state, static_cast<unsigned long long>(direct));
+    if (n > 0) reply.writeStr(line);
+}
+
 static VOID daguHandleCommand(CHAR8 *raw)
 {
     DaguSession *sp = gSession;
@@ -5487,6 +5519,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "reboot.probe reboot [normal|bootloader|fastboot] reboot.fastboot reboot.bootloader poweroff\r\n");
     } else if (daguStrEq(raw, "stats")) {
         daguUsbQueueStats(s.reply, true);
+        daguUsbQueueDirectScanoutLine(s.reply);
     } else if (daguStrEq(raw, "stats.on") || daguStrStarts(raw, "stats.on ")) {
         UINT32 interval = DaguUsbStatsState::kDefaultIntervalMs;
         if (daguStrStarts(raw, "stats.on ")) {

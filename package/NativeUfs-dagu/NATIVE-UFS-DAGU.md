@@ -24,8 +24,9 @@
 
 ## 相对上游改了什么
 
-**只有一个文件：`NativeUfs.cpp`，+66 行。** 这是 `git diff` 对 `dc3a1d6` 的全部差异
-（`git diff --stat` 输出 `1 file changed, 66 insertions(+)`）。四处：
+**只有一个文件：`NativeUfs.cpp`，+66 行。** 这是收编时 `git diff` 对 `dc3a1d6` 的全部差异
+（`git diff --stat` 输出 `1 file changed, 66 insertions(+)`）。四处；第 5 项是收编后新增的
+显示 stage 1（不属于对 `dc3a1d6` 的差异）：
 
 1. **根诊断字段（`NativeUfsBlock::doAsyncReadWrite`，约 2485 行）**
    完整性校验失败时填充 `gRootDiagnostic` 的 `lba` / `first` / `last` / `magic0` / `magic1` /
@@ -48,10 +49,22 @@
      owner Data 挂载报 ENOENT（err=2, stage=0）。
    - 四个 `dagu_*_probe_run()` 的 weak 调用（日志写入之后再调，总线挂死时仍有痕迹）。
 
+5. **显示 stage 1 / 动态建流（`dpu-scanout=2`，2026-12-10 M4-A2）**
+   `hostBringUp` 的显示块从 `0x0820/0x0821` 两个 stream 读 boot loader 留下的 SMR。dagu 冷启动
+   **没有** `0x0820` 的 SMR（`sCR0.USFCFG=0`，走全局 bypass），所以新增 `dpuAttachFresh()`：
+   先用 `planDpuSmmu()`（`SmmuTakeover.h`，纯逻辑、可宿主机单测）在 `0..groups-1` 找空闲
+   stream-match group、在 `banks-2..0` 找空闲 context bank（跳过被有效 SMR 引用、已开翻译、
+   UFS 自用与保留 bypass bank），再先建表并启用该 bank，**最后**才挂 SMR（mask `0x0402`）；
+   50 ms 观察 FSR，一旦 fault **先清 SMR**（DPU 立即回全局 bypass、不黑屏）再拆 bank。
+   成功置 `native_ufs_dpu_state = 0x80000000 | bank`，诊断在 `native_ufs_dpu_smmu[4..12]/[22]`
+   与 `native_ufs_dpu_check[0..7]`。共用 `dpuBuildTables/dpuProgramBank/dpuRestoreBank/
+   dpuWatchFaults`，与原有 `dpuEnable()`（有 SMR 可接管时）不重复逻辑。
+
 > **一处必须说清的事实**：本文件早先的注释（`scripts/build-sheng-ufs-dagu.py` 旧版）曾把
 > "SM8250 时钟偏移、SMMU stream 号、stale stream-match 释放、更宽的 context-bank 搜索"
 > 列为**我们的板级改动**。以 `dc3a1d6` 为准核对，**这四项不在差异里** —— 它们是上游
-> 自带的代码（`GccUfs.h` / `SmmuTakeover.h` 等），不是我们加的。我们的改动只有上面四处。
+> 自带的代码（`GccUfs.h` / `SmmuTakeover.h` 等），不是我们加的。对上游的改动仍只有前四项；
+> 第 5 项是收编之后本仓自己加的显示支持，`dpu-scanout` boot-arg 控制，不影响存储路径。
 
 ## 为什么收归本仓库
 

@@ -131,3 +131,43 @@ static const CHAR8 *configureUfsSmmu(const UfsSmmuPlan &p, UINT16 stream, Read r
     return "SMMU stream mapping readback";
   return nullptr;
 }
+
+// The display's own stage 1, for a board whose boot loader left no stream match for it. On dagu
+// the SoC's apps_smmu hands over with sCR0.USFCFG=0 and no SMR for 0x0820, so the display runs
+// through the global bypass until this planner picks a free (stream-match slot, context bank)
+// pair. A bank is a candidate only when no valid stream maps it, its translation is off and it is
+// not the storage's own; the reserved bypass bank (banks - 1) never is. Nothing is written to a
+// stream before the caller has filled that bank's table, so a refusal here costs no display time.
+struct DpuSmmuPlan {
+  unsigned slot = 0xffffffffU, bank = 0xffffffffU;
+  const CHAR8 *error = nullptr;
+};
+template <class Read>
+static DpuSmmuPlan planDpuSmmu(unsigned groups, unsigned banks, unsigned pages, unsigned storageBank, Read read)
+{
+  DpuSmmuPlan p;
+  if (!groups || banks < 2 || pages > 128) {p.error = "unsupported SMMU geometry"; return p;}
+  if (groups > 128) groups = 128;
+  if (banks > 128) banks = 128;
+  for (unsigned i = 0; i < groups; ++i) {
+    if (!(read(0x800 + 4 * i) & 0x80000000U)) {p.slot = i; break;}
+  }
+  if (p.slot == 0xffffffffU) {p.error = "no free stream-match group"; return p;}
+  for (unsigned down = 0; down + 1 < banks; ++down) {
+    const unsigned bank = banks - 2 - down;
+    if (bank == storageBank) continue;
+    bool held = false;
+    for (unsigned i = 0; i < groups && !held; ++i) {
+      const UINT32 smr = read(0x800 + 4 * i);
+      if (!(smr & 0x80000000U)) continue;
+      const UINT32 s2cr = read(0xc00 + 4 * i);
+      held = ((s2cr >> 16) & 3) == 0 && (s2cr & 255) == bank;
+    }
+    if (held) continue;
+    if (read((pages + bank) * 4096) & 1) continue;
+    p.bank = bank;
+    return p;
+  }
+  p.error = "no free context bank";
+  return p;
+}

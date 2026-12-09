@@ -1,0 +1,73 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -544,9 +544,10 @@
+     uint64_t latchCoarseSleeps=0,latchFinePolls=0,latchCoarseOvershoots=0;
+     unsigned vsyncHz=0;
+     bool vsyncArmed=false,vsyncWatch=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;
+-    // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
+-    // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
+-    // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
++    // Direct scanout state, used on the work loop only. dagu's DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000
++    // (source size at +0x00, source xy at +0x08, source address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own
++    // source x), CTL 0 at 0x1000 (layer 0/1 at +0x00/+0x04, flush at +0x18, VIG 0 and 1 are bits 0 and 1). i562: a flush of the two pipes
++    // latched within 5.4 ms with no start (the panel refreshes by itself).
+     struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};
+     static constexpr unsigned kDirectSlots=4;
+     DirectSlot directSlots[kDirectSlots]={};
+@@ -690,7 +691,11 @@
+     IOTimerEventSource *fenceTimer=nullptr;
+     IOInterruptEventSource *fenceWakeSource=nullptr;
+     bool directOn=false,directBoot=true;
+-    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
++    // dagu: the right-hand pipe either starts one line (1600 px * 4 B = 3200 B) into the same surface at x=0, or shares the source at its
++    // own x. startDirect() decides which once, from the state the boot loader left, and flip() adds it to both pipes' source address.
++    uint32_t vigAddrOff[2]={0,0};
++    // dagu: CTL 0 at 0x1000 (0xae02018 is its flush), the boot loader's splash at 0x9c000000, a 6400-byte (1600 px) line.
++    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x1018,kBootIova=0x9c000000U,kBootStride=0x1900;
+     static void fenceWakeCallback(void *ctx) {
+         auto *d=static_cast<NativeLegacyDisplay *>(ctx);
+         if(d && d->fenceWakeSource)d->fenceWakeSource->interruptOccurred(nullptr,nullptr,0);
+@@ -719,7 +724,14 @@
+     }
+     void startDirect() {
+         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
++        if(mode<2)return;
++        if(!&native_ufs_dpu_map || !&native_ufs_dpu_state)return;
++        if(!(native_ufs_dpu_state>>31)) {
++            // dagu: the UFS side refused the display's stage 1 (native_ufs_dpu_state = 0xdead000n); one line names the step.
++            kprintf("DAGU-DPU: startDirect skipped state=0x%x\n",native_ufs_dpu_state);
++            return;
++        }
++        if(!primary)return;
+         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
+         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+         if(memory)memory->release();
+@@ -733,6 +745,18 @@
+             return;
+         }
+         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
++        // dagu: what the boot loader left in the two pipes and CTL 0, read once before this driver writes any of it. The readback is
++        // the only record of the right half's topology (one line in at x=0, or a shared source at its own x); the same values go into
++        // the first log line, so a live board can be matched against the driver without a second boot.
++        const uint32_t vig0Sz=mdp[(kVig[0]+0x00)/4],vig0Xy=mdp[(kVig[0]+0x08)/4];
++        const uint32_t vig0Addr=mdp[(kVig[0]+0x14)/4],vig0Str=mdp[(kVig[0]+0x24)/4];
++        const uint32_t vig1Sz=mdp[(kVig[1]+0x00)/4],vig1Xy=mdp[(kVig[1]+0x08)/4];
++        const uint32_t vig1Addr=mdp[(kVig[1]+0x14)/4],vig1Str=mdp[(kVig[1]+0x24)/4];
++        const uint32_t ctlL0=mdp[0x1000/4],ctlL1=mdp[0x1004/4],ctlFlush=mdp[kCtlFlush/4];
++        vigAddrOff[0]=0;
++        vigAddrOff[1]=(vig1Addr==vig0Addr+3200u && (vig1Xy&0xffffu)==0u)?3200u:0u;
++        kprintf("DAGU-DPU: ready state=0x%x vig0=(sz=%x xy=%x addr=%x str=%x) vig1=(sz=%x xy=%x addr=%x str=%x) ctl=(l0=%x l1=%x fl=%x)\n",
++                native_ufs_dpu_state,vig0Sz,vig0Xy,vig0Addr,vig0Str,vig1Sz,vig1Xy,vig1Addr,vig1Str,ctlL0,ctlL1,ctlFlush);
+         unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
+         gopSurfaceFence=(sfMode!=0);
+         unsigned pipeMode=1;PE_parse_boot_argn("gop-direct-pipeline",&pipeMode,sizeof(pipeMode));
+@@ -832,7 +856,7 @@
+     }
+     void flip(uint32_t iova,uint32_t stride) {
+         shownStride=stride;
+-        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
++        for(unsigned i=0;i<2;++i){mdp[(kVig[i]+0x14)/4]=iova+vigAddrOff[i];mdp[(kVig[i]+0x24)/4]=stride&0xffff;}
+         __asm__ volatile("dsb sy" ::: "memory");
+         mdp[kCtlFlush/4]=0x3;
+         __asm__ volatile("dsb sy" ::: "memory");

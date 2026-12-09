@@ -337,31 +337,36 @@ static bool dpuTlbFlush (UINTPTR cb)
   for (unsigned spin = 0; spin < 100000; ++spin) if (!(read32 (cb, 0x7f4) & 1)) return true;
   return false;
 }
-static VOID dpuEnable (UINTPTR smmu, UINTPTR cb, UINT32 bank, UINT32 oldSctlr)
+// Builds the display bank's stage 1 table: L1 (level 0/1), the two 1 GiB identity blocks at
+// 0x80000000 and 0xc0000000 (the boot loader's scanout at 0x9c000000 on dagu), and the
+// kDpuSlots * kDpuSlotTables level 3 tables of the window. pa receives its physical address.
+static UINT64 *dpuBuildTables (UINT64 *pa)
 {
-  (VOID) smmu;
   const UINTN bytes = (2 + kDpuSlots * kDpuSlotTables) * 4096;
   IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
     static_cast<IOOptionBits> (kIOMemoryMapperNone), bytes, 4096);
-  gDpuLock = IOLockAlloc ();
-  if (!tables || !gDpuLock) {native_ufs_dpu_state = 0xdead0002U; return;}
-  UINT64 *l1 = static_cast<UINT64 *> (tables->getBytesNoCopy ()), *l2 = l1 + 512;
-  const UINT64 pa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
+  if (!tables) return nullptr;
+  UINT64 *l1 = static_cast<UINT64 *> (tables->getBytesNoCopy ());
+  *pa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
+  if (!l1 || !*pa) return nullptr;
   bzero (l1, bytes);
   // Normal non-cacheable (attribute 0 = 0x44), not shareable, access flag, readable and writable at both privilege levels.
   const UINT64 attrs = (1ULL << 10) | (1ULL << 6);
   // i564: the first fetch faulted at once with FSYNR0 level 0, so the walk may start at level 0 although T0SZ 32 means level 1. One table
   // serves every level: [0] points back at itself (level 0 -> level 1, level 1 -> level 2 for the window), [2] and [3] are the 1 GiB
   // blocks, [128 + t] the window's level 3 tables. The second page stays unused.
-  (VOID) l2;
-  l1[0] = pa | 3;
+  l1[0] = *pa | 3;
   l1[2] = 0x80000000ULL | attrs | 1;
   l1[3] = 0xc0000000ULL | attrs | 1;
-  for (UINT32 t = 0; t < kDpuSlots * kDpuSlotTables; ++t) l1[(kDpuWindow >> 21) + t] = (pa + (2 + t) * 4096ULL) | 3;
+  for (UINT32 t = 0; t < kDpuSlots * kDpuSlotTables; ++t) l1[(kDpuWindow >> 21) + t] = (*pa + (2 + t) * 4096ULL) | 3;
   dpuClean (l1, bytes);
-  const UINT32 old[5] = {read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x10), read32 (cb, 0x30), read32 (cb, 0x38)};
-  gDpuLiveCb = cb;
+  return l1;
+}
+// The bank's table registers; old receives what was there, for dpuRestoreBank.
+static VOID dpuProgramBank (UINTPTR cb, UINT64 pa, UINT32 *old)
+{
+  old[0] = read32 (cb, 0x20); old[1] = read32 (cb, 0x24); old[2] = read32 (cb, 0x10); old[3] = read32 (cb, 0x30); old[4] = read32 (cb, 0x38);
   write32 (cb, 0x20, static_cast<UINT32> (pa)); write32 (cb, 0x24, static_cast<UINT32> (pa >> 32));
   // TCR2 (PASIZE bits 2:0, SEP bits 17:15): 48-bit output and SEP 7 (the sign extension comes from the upstream address, as arm-smmu's AArch64 contexts set it). SEP 0 takes
   // IA[31] as the sign bit, so every address with bit 31 set but zero above it (the display's own framebuffer at 0xb90f7500: i564, and the
@@ -370,30 +375,54 @@ static VOID dpuEnable (UINTPTR smmu, UINTPTR cb, UINT32 bank, UINT32 oldSctlr)
   write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, non-cacheable walks, 4 KiB granule, no TTBR1
   write32 (cb, 0x38, 0x44);                           // MAIR attribute 0: normal non-cacheable
   __asm__ volatile ("dsb sy" ::: "memory");
-  volatile UINT32 *c = native_ufs_dpu_check;
-  c[0] = read32 (cb, 0x20); c[1] = read32 (cb, 0x30); c[2] = read32 (cb, 0x58);
-  const auto undo = [&] (UINT32 why) {
-    write32 (cb, 0x0, oldSctlr);
-    __asm__ volatile ("dsb sy; isb" ::: "memory");
-    write32 (cb, 0x20, old[0]); write32 (cb, 0x24, old[1]); write32 (cb, 0x10, old[2]); write32 (cb, 0x30, old[3]); write32 (cb, 0x38, old[4]);
-    const UINT32 fsr = read32 (cb, 0x58);
-    if (fsr & (1U << 30)) write32 (cb, 0x8, 1);        // RESUME: terminate a stalled transaction
-    if (fsr & kDpuFaults) write32 (cb, 0x58, fsr);     // write one to clear
-    dpuTlbFlush (cb);
-    native_ufs_dpu_state = why;
-  };
-  if (c[0] != static_cast<UINT32> (pa) || c[1] != (32U | (1U << 23))) {undo (0xdead0003U); return;}   // the bank ignores our writes
-  if (!dpuTlbFlush (cb)) {undo (0xdead0004U); return;}
-  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE; a fault terminates instead of stalling the display
+}
+// Translation off first, then the table registers back as dpuProgramBank found them; a stalled
+// transaction is resumed and the fault status cleared, so the bank can be handed out again.
+static VOID dpuRestoreBank (UINTPTR cb, const UINT32 *old, UINT32 oldSctlr)
+{
+  write32 (cb, 0x0, oldSctlr);
   __asm__ volatile ("dsb sy; isb" ::: "memory");
-  // No check translation here (i563: IDR0 bit 26 ATOSNS, the SMMU has no ATOS), so watch the display's own fetches for 50 ms (6 frames
-  // at 120 Hz) and turn translation off again at the first fault.
+  write32 (cb, 0x20, old[0]); write32 (cb, 0x24, old[1]); write32 (cb, 0x10, old[2]); write32 (cb, 0x30, old[3]); write32 (cb, 0x38, old[4]);
+  const UINT32 fsr = read32 (cb, 0x58);
+  if (fsr & (1U << 30)) write32 (cb, 0x8, 1);        // RESUME: terminate a stalled transaction
+  if (fsr & kDpuFaults) write32 (cb, 0x58, fsr);     // write one to clear
+  dpuTlbFlush (cb);
+}
+// No check translation here (i563: IDR0 bit 26 ATOSNS, the SMMU has no ATOS), so watch the
+// display's own fetches for 50 ms (3 frames at the panel's 60 Hz) and report the first fault.
+static UINT32 dpuWatchFaults (UINTPTR cb, UINT32 *usOut)
+{
   UINT32 fsr = 0, us = 0;
   for (; us < 50000; us += 500) {
     fsr = read32 (cb, 0x58);
     if (fsr & kDpuFaults) break;
     IODelay (500);
   }
+  if (usOut) *usOut = us;
+  return fsr;
+}
+static VOID dpuEnable (UINTPTR smmu, UINTPTR cb, UINT32 bank, UINT32 oldSctlr)
+{
+  (VOID) smmu;
+  UINT64 pa = 0;
+  UINT64 *l1 = dpuBuildTables (&pa);
+  gDpuLock = IOLockAlloc ();
+  if (!l1 || !gDpuLock) {native_ufs_dpu_state = 0xdead0002U; return;}
+  UINT32 old[5] = { 0, 0, 0, 0, 0 };
+  gDpuLiveCb = cb;
+  dpuProgramBank (cb, pa, old);
+  volatile UINT32 *c = native_ufs_dpu_check;
+  c[0] = read32 (cb, 0x20); c[1] = read32 (cb, 0x30); c[2] = read32 (cb, 0x58);
+  const auto undo = [&] (UINT32 why) {
+    dpuRestoreBank (cb, old, oldSctlr);
+    native_ufs_dpu_state = why;
+  };
+  if (c[0] != static_cast<UINT32> (pa) || c[1] != (32U | (1U << 23))) {undo (0xdead0003U); return;}   // the bank ignores our writes
+  if (!dpuTlbFlush (cb)) {undo (0xdead0004U); return;}
+  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE; a fault terminates instead of stalling the display
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+  UINT32 us = 0;
+  const UINT32 fsr = dpuWatchFaults (cb, &us);
   c[3] = fsr; c[7] = us;
   if (fsr & kDpuFaults) {
     c[4] = read32 (cb, 0x60); c[5] = read32 (cb, 0x64); c[6] = read32 (cb, 0x68);
@@ -402,6 +431,110 @@ static VOID dpuEnable (UINTPTR smmu, UINTPTR cb, UINT32 bank, UINT32 oldSctlr)
   gDpuTables = l1; gDpuCb = cb;
   native_ufs_dpu_state = 0x80000000U | bank;
 }
+// dagu cold boot: the boot loader hands apps_smmu over with sCR0.USFCFG=0 and no stream-match
+// entry for 0x0820, so there is no display bank to adopt and the global bypass carries the
+// display. Give the display's unsec stream 0x0820 (mask 0x0402 = 0x820/0x822/0xc20/0xc22) a bank
+// of its own with the same window: table and bank first, stream match last, so nothing ever
+// fetches through half-built state. The first fault pulls the stream match first (the display is
+// back on the global bypass within one write) and only then takes the bank down.
+static VOID dpuAttachFresh (UINTPTR s, UINT32 groups, UINT32 banks, UINT32 pages, UINT32 storageBank)
+{
+  const DpuSmmuPlan plan = planDpuSmmu (groups, banks, pages, storageBank, [&] (unsigned at) { return read32 (s, at); });
+  if (plan.error) {
+    native_ufs_dpu_state = 0xdead0001U;
+    if (DebugUtil::ShouldLog<TAG_UFS> (LVL_E, UFS_SMMU)) {
+      IOLog ("NativeUfs: display smmu: %s (groups=%u banks=%u storage bank=%u)\n", plan.error, groups, banks, storageBank);
+    }
+    return;
+  }
+  const UINT32 slot = plan.slot, bank = plan.bank;
+  const UINTPTR cb = s + (pages + bank) * 4096;
+  UINT64 pa = 0;
+  UINT64 *l1 = dpuBuildTables (&pa);
+  gDpuLock = IOLockAlloc ();
+  if (!l1 || !gDpuLock) {
+    native_ufs_dpu_state = 0xdead0002U;
+    if (DebugUtil::ShouldLog<TAG_UFS> (LVL_E, UFS_SMMU)) IOLog ("NativeUfs: display smmu: no memory for the table\n");
+    return;
+  }
+  gDpuLiveCb = cb;
+  const UINT32 oldCba2r = read32 (s, 0x1800 + 4 * bank), oldCbar = read32 (s, 0x1000 + 4 * bank);
+  // Nothing references this bank yet (the planner proved it), so its stage 1 is off while the
+  // table goes in. Strip the bank back the way it was if any write does not read back.
+  write32 (cb, 0x0, 0);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  write32 (s, 0x1800 + 4 * bank, 1);                 // CBA2R.VA64: inputs above 32 bits reach the table too
+  write32 (s, 0x1000 + 4 * bank, 0x10000);           // CBAR.TYPE 1: stage 1, stage 2 bypass
+  UINT32 old[5] = { 0, 0, 0, 0, 0 };
+  dpuProgramBank (cb, pa, old);
+  volatile UINT32 *c = native_ufs_dpu_check;
+  c[0] = read32 (cb, 0x20); c[1] = read32 (cb, 0x30); c[2] = read32 (cb, 0x58);
+  const auto restoreBank = [&] () {
+    write32 (cb, 0x0, 0);
+    __asm__ volatile ("dsb sy; isb" ::: "memory");
+    write32 (cb, 0x20, old[0]); write32 (cb, 0x24, old[1]); write32 (cb, 0x10, old[2]); write32 (cb, 0x30, old[3]); write32 (cb, 0x38, old[4]);
+    write32 (s, 0x1000 + 4 * bank, oldCbar); write32 (s, 0x1800 + 4 * bank, oldCba2r);
+    __asm__ volatile ("dsb sy" ::: "memory");
+  };
+  if (c[0] != static_cast<UINT32> (pa) || c[1] != (32U | (1U << 23)) ||
+      read32 (s, 0x1800 + 4 * bank) != 1 || read32 (s, 0x1000 + 4 * bank) != 0x10000) {
+    restoreBank (); native_ufs_dpu_state = 0xdead0003U;
+    if (DebugUtil::ShouldLog<TAG_UFS> (LVL_E, UFS_SMMU)) {
+      IOLog ("NativeUfs: display smmu: bank %u ignored the table (ttbr0=%08x tcr=%08x cba2r=%08x cbar=%08x)\n",
+             bank, c[0], c[1], read32 (s, 0x1800 + 4 * bank), read32 (s, 0x1000 + 4 * bank));
+    }
+    return;
+  }
+  if (!dpuTlbFlush (cb)) {
+    restoreBank (); native_ufs_dpu_state = 0xdead0004U;
+    if (DebugUtil::ShouldLog<TAG_UFS> (LVL_E, UFS_SMMU)) IOLog ("NativeUfs: display smmu: bank %u TLB sync timeout\n", bank);
+    return;
+  }
+  const UINT32 fsrBefore = read32 (cb, 0x58);
+  if (fsrBefore & kDpuFaults) write32 (cb, 0x58, fsrBefore);
+  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+  volatile UINT32 *r = &native_ufs_dpu_smmu[4];
+  r[0] = slot | (bank << 16); r[3] = read32 (s, 0x1000 + 4 * bank); r[4] = read32 (s, 0x1800 + 4 * bank);
+  r[5] = read32 (cb, 0x0); r[6] = read32 (cb, 0x20); r[7] = read32 (cb, 0x24); r[8] = read32 (cb, 0x30);
+  // The stream match last: S2CR first (the entry is still off), then SMR with the unsec mask.
+  write32 (s, 0xc00 + 4 * slot, bank);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  write32 (s, 0x800 + 4 * slot, 0x80000000U | (0x0402U << 16) | 0x0820U);
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+  r[1] = read32 (s, 0x800 + 4 * slot); r[2] = read32 (s, 0xc00 + 4 * slot);
+  UINT32 us = 0;
+  const UINT32 fsr = dpuWatchFaults (cb, &us);
+  c[3] = fsr; c[7] = us;
+  native_ufs_dpu_smmu[22] = fsr;
+  if (fsr & kDpuFaults) {
+    c[4] = read32 (cb, 0x60); c[5] = read32 (cb, 0x64); c[6] = read32 (cb, 0x68);
+    // The display goes back on the global bypass before anything else: one SMR write.
+    write32 (s, 0x800 + 4 * slot, 0);
+    __asm__ volatile ("dsb sy; isb" ::: "memory");
+    write32 (s, 0xc00 + 4 * slot, 0);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    const UINT32 f = read32 (cb, 0x58);
+    if (f & (1U << 30)) write32 (cb, 0x8, 1);
+    if (f & kDpuFaults) write32 (cb, 0x58, f);
+    write32 (cb, 0x0, 0);
+    __asm__ volatile ("dsb sy; isb" ::: "memory");
+    dpuTlbFlush (cb);
+    native_ufs_dpu_state = 0xdead0005U;
+    if (DebugUtil::ShouldLog<TAG_UFS> (LVL_E, UFS_SMMU)) {
+      IOLog ("NativeUfs: display smmu: fetches faulted at once (slot=%u bank=%u fsr=%08x far=%08x%08x fsynr0=%08x); stream match removed\n",
+             slot, bank, fsr, c[5], c[4], c[6]);
+    }
+    return;
+  }
+  gDpuTables = l1; gDpuCb = cb;
+  native_ufs_dpu_state = 0x80000000U | bank;
+  if (DebugUtil::ShouldLog<TAG_UFS> (LVL_I, UFS_SMMU)) {
+    IOLog ("NativeUfs: display smmu ready state=%08x slot=%u bank=%u smr=%08x s2cr=%08x cbar=%08x cba2r=%08x sctlr=%08x fsr=%08x\n",
+           static_cast<UINT32> (native_ufs_dpu_state), slot, bank, r[1], r[2], r[3], r[4], r[5], fsr);
+  }
+}
+
 static UINTPTR gExtraSmmu, gExtraCb;
 static unsigned gExtraBank;
 
@@ -1381,8 +1514,9 @@ static bool hostBringUp (const CHAR8 **why)
     }
     native_ufs_extra_stream = 0x80000000U | extraReport[0];
   }
-  // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x1c00 and 0x1c02 (`iommus =
-  // <&apps_smmu 0x1c00 0x2>`), the first step of letting the display fetch the compositor's pages. Nothing is written.
+  // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x0820 and 0x0821 (`iommus =
+  // <&apps_smmu 0x820 0x402>` unsec, `<&apps_smmu 0x821 0x400>` sec), the first step of letting the display fetch the compositor's pages.
+  // dagu hands over with no entry for either (sCR0.USFCFG=0, 0x0820 on the global bypass): dpuAttachFresh builds one below.
   UINT32 dpu = 0, scanout = 0;
   PE_parse_boot_argn ("dpu", &dpu, sizeof (dpu));
   PE_parse_boot_argn ("dpu-scanout", &scanout, sizeof (scanout));
@@ -1401,7 +1535,7 @@ static bool hostBringUp (const CHAR8 **why)
       const UINT32 mask = (smr >> 16) & 0x7fff;
       for (unsigned k = 0; k < 2; ++k) {
         volatile UINT32 *r = &native_ufs_dpu_smmu[4 + 9 * k];
-        if (r[0] != 0xffffffffU || ((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)) continue;
+        if (r[0] != 0xffffffffU || ((smr ^ (0x820U + k)) & 0x7fff & ~mask)) continue;
         const UINT32 s2cr = read32 (s, 0xc00 + 4 * i), bank = s2cr & 255;
         r[0] = i | (bank << 16); r[1] = smr; r[2] = s2cr;
         if (((s2cr >> 16) & 3) == 0 && bank < banks && (pages + banks) * 4096 <= 0xd0000) {
@@ -1415,13 +1549,17 @@ static bool hostBringUp (const CHAR8 **why)
     native_ufs_dpu_smmu[0] = 0x80000000U | groups | (valid << 8) | (banks << 16);
     // dpu-scanout=1 or more: stage 1 for the display's bank (i562: bank 3, CBAR type 1, SCTLR 0xe0 = translation off, so the display
     // fetched physical addresses; its pipe address registers are 32-bit and every kernel allocation is above 4 GiB). The table keeps
-    // 0x80000000..0xffffffff as it was (two 1 GiB identity blocks, so the boot loader's scanout at 0xb8000000 carries on unchanged) and adds
+    // 0x80000000..0xffffffff as it was (two 1 GiB identity blocks, so the boot loader's scanout at 0x9c000000 carries on unchanged) and adds
     // kDpuSlots windows of kDpuSlotBytes at kDpuWindow for the compositor's surfaces, filled by native_ufs_dpu_map. Undone at once when the
-    // bank does not take the table or a check translation of 0xb8000000 does not come back identical.
+    // bank does not take the table or a check translation of 0x9c000000 does not come back identical.
     const UINT32 found = native_ufs_dpu_smmu[4], bank = found >> 16;
     if (scanout && found != 0xffffffffU && bank < banks && ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&
         ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {
       dpuEnable (s, s + (pages + bank) * 4096, bank, native_ufs_dpu_smmu[9]);
+    } else if (scanout && found == 0xffffffffU) {
+      // Cold boot: no stream-match entry for 0x0820 to adopt. Plan a free (slot, bank), fill the bank's
+      // table, enable it, and only then mount the display's unsec stream; see dpuAttachFresh.
+      dpuAttachFresh (s, groups, banks, pages, static_cast<UINT32> (report[0] >> 16));
     } else if (scanout) {
       native_ufs_dpu_state = 0xdead0001U;
     }
@@ -1715,11 +1853,13 @@ extern "C" volatile UINT32 native_ufs_extra_uncached = 0;
 extern "C" volatile UINT32 native_ufs_extra_iova = 0, native_ufs_extra_bytes = 0;
 extern "C" volatile UINT32 native_ufs_extra_atos[8] = { 0, 0, 0, 0 };
 // The display streams' state as the boot loader left it (dpu=2): [0] bit 31 read, stream-match groups | valid ones << 8 | context banks << 16;
-// [1] sCR0, [2] IDR0, [3] IDR1; for 0x1c00 at [4] and 0x1c02 at [13]: group | bank << 16 (all ones: no match), SMR, S2CR, CBAR, CBA2R, SCTLR,
-// TTBR0 low, high, TCR; [22], [23] the two banks' FSR.
+// [1] sCR0, [2] IDR0, [3] IDR1; for 0x0820 at [4] and 0x0821 at [13]: group | bank << 16 (all ones: no match), SMR, S2CR, CBAR, CBA2R, SCTLR,
+// TTBR0 low, high, TCR; [22], [23] the two banks' FSR. When dpuAttachFresh plans the pair itself, [4..12] describe the bank and stream it
+// installed (the same fields) and [22] their FSR after the 50 ms watch.
 extern "C" volatile UINT32 native_ufs_dpu_smmu[24] = {};
-// The display bank's stage 1 (dpu-scanout): bit 31 on, low bits the bank; 0xdead000n the step that refused it (1 bank not as expected,
-// 2 no memory, 3 the bank ignored the table registers, 4 TLB sync timeout, 5 the display's fetches faulted with translation on).
+// The display bank's stage 1 (dpu-scanout): bit 31 on, low bits the bank; 0xdead000n the step that refused it (1 no free stream-match group
+// or context bank, or no display bank in the state to adopt; 2 no memory, 3 the bank ignored the table registers, 4 TLB sync timeout,
+// 5 the display's fetches faulted with translation on).
 extern "C" volatile UINT32 native_ufs_dpu_state = 0;
 // TTBR0 low and TCR read back, FSR before and after the 50 ms watch, FAR low and high and FSYNR0 of the first fault, us watched.
 extern "C" volatile UINT32 native_ufs_dpu_check[8] = {};

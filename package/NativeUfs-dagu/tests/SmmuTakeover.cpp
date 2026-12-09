@@ -20,7 +20,12 @@ int main()
   reset(); r[0x800/4]=0x80000061; r[0xc00/4]=69; p=plan(); assert(!p.error && !p.reuse && p.bank==68 && p.slot==127);
   // The next banks may be held too, or translating: each is skipped; with every attempt blocked the first refusal is reported.
   reset(); r[0x800/4]=0x80000061; r[0xc00/4]=69; r[0x804/4]=0x80000062; r[0xc04/4]=68; r[(128+67)*4096/4]=1; p=plan(); assert(!p.error && p.bank==66);
+  // Eight streams hold the top eight banks: the planner now walks further down (the 64-attempt fallback added for this SoC's
+  // 74 banks), so this is a success on bank 61, not the refusal it used to be. Every candidate blocked still reports the first one.
   reset(); for(unsigned k=0;k<8;++k){r[(0x800+4*k)/4]=0x80000100+k;r[(0xc00+4*k)/4]=69-k;}
+  p=plan(); assert(!p.error && !p.reuse && p.bank==61 && p.slot==127);
+  reset(); for(unsigned k=0;k<8;++k){r[(0x800+4*k)/4]=0x80000100+k;r[(0xc00+4*k)/4]=69-k;}
+  for(unsigned b=0;b<=61;++b) r[(128+b)*4096/4]=1;
   p=plan(); assert(p.error && !__builtin_strcmp(p.error,"reserved context bank already used") && p.bank==69);
   reset(); r[0x800/4]=0x80000060; r[0xc00/4]=1; assert(plan().error);
   // Our stream already mapped to the fallback bank by an earlier run (the top bank held by another stream): reused, not refused.
@@ -29,7 +34,8 @@ int main()
   reset(); r[0x800/4]=0x80010060; r[0xc00/4]=69; assert(plan().error);
   reset(); r[0x800/4]=0x80008060; r[0xc00/4]=1; assert(!plan().error); // Distinct 16-bit SID.
   reset(); r[(128+69)*4096/4]=1; p=plan(); assert(!p.error && p.bank==68); // translating top bank: use the next one
-  reset(); for(unsigned k=0;k<8;++k) r[(128+69-k)*4096/4]=1; assert(plan().error);
+  reset(); for(unsigned k=0;k<8;++k) r[(128+69-k)*4096/4]=1;
+  p=plan(); assert(!p.error && p.bank==61); // translating top eight: the 64-attempt fallback reaches 61
   reset(); r[0x24/4]|=0x80000000; assert(plan().error); // Never guess 64K register geometry.
   reset(); for(unsigned i=0;i<128;++i) {r[(0x800+4*i)/4]=0x80000100+i;r[(0xc00+4*i)/4]=1;}
   assert(plan().error);
@@ -86,5 +92,27 @@ int main()
   reset(); p=plan(); drop=0xffffffffU; assert(!configure());
   r[(0x1800+4*p.bank)/4]=0x10001; p=plan(); assert(p.error);
   writes.clear(); assert(configure() && writes.empty());
-  puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair and blocked-write refusal");
+  // ---- Display stage 1 planned from scratch (dagu cold boot: no SMR for 0x0820 at hand-off). ----
+  // Geometry is this board's own apps_smmu: 87 groups, 74 banks, 128 4 KiB pages per bank, the
+  // last bank reserved as the bypass one (qcom_smmu_cfg_probe) and the storage's bank off limits.
+  auto dpuRead=[&](unsigned at){return r.at(at/4);};
+  auto dpuPlan=[&](unsigned groups,unsigned banks,unsigned storage){return planDpuSmmu(groups,banks,128,storage,dpuRead);};
+  reset(); auto d=dpuPlan(87,74,73);
+  assert(!d.error && d.slot==0 && d.bank==72);      // the reserved bypass bank (73) is never planned
+  // A valid stream mapping the next bank down holds it; a stream of any other S2CR type does not.
+  r[0x800/4]=0x80000820; r[0xc00/4]=72; d=dpuPlan(87,74,73); assert(!d.error && d.bank==71);
+  r[0xc00/4]=(1U<<16)|72; d=dpuPlan(87,74,73); assert(!d.error && d.bank==72);
+  // Translation already on, and the storage's own bank, are both skipped.
+  r[(128+72)*4096/4]=1; d=dpuPlan(87,74,73); assert(!d.error && d.bank==71);
+  r[(128+72)*4096/4]=0; d=dpuPlan(87,74,72); assert(!d.error && d.bank==71);
+  // The first free stream-match group is chosen, not the last one that happens to be free.
+  r[0x800/4]=0x80000821; r[0xc00/4]=1; r[0x804/4]=0x80000000; d=dpuPlan(87,74,73);
+  assert(!d.error && d.slot==2 && d.bank==72);
+  // Every group taken; every candidate bank held or translating; impossible geometry. All refuse.
+  for(unsigned i=0;i<87;++i) {r[(0x800+4*i)/4]=0x80000000U|i;r[(0xc00+4*i)/4]=1;}
+  d=dpuPlan(87,74,73); assert(d.error && !__builtin_strcmp(d.error,"no free stream-match group"));
+  reset(); for(unsigned b=0;b<73;++b) r[(128+b)*4096/4]=1;
+  d=dpuPlan(87,74,73); assert(d.error && !__builtin_strcmp(d.error,"no free context bank") && d.bank==0xffffffffU);
+  assert(dpuPlan(0,74,73).error && dpuPlan(87,1,73).error && dpuPlan(87,74,73).slot==0);
+  puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair and blocked-write refusal, display stage-1 (slot, bank) planning");
 }
