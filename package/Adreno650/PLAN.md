@@ -2,11 +2,13 @@
 
 > 这是**计划与进度**的唯一权威文档；架构、模块划分、调用链见 [`ARCHITECTURE.md`](ARCHITECTURE.md)。
 > 规则：每次推进**就地修订**对应小节，并在 §7 变更记录留一行；**不要只在文末追加**。
-> 时间基准：北京时间。最近更新：2026-12-06（**A6 达成**：`fl55` 出**全彩 iPadOS 17.7.11 桌面**——
-> `backboardd`(slot 0) / `SpringBoard`(slot 1) / `WidgetRenderer_Default`(slot 2) 并发用 GPU，
-> 18 次 `DAGU-SWAP` 1600×2560 全部 `accepted=1`，`crashed=0` / `ring timeout=0` / SMMU fault=0。
-> 关键一步是 **ZAP 走 SCM PAS 13**：`fl53` 的 ring-full 回归与 `fl54` 的提交期 `ring timeout`
-> 都因 CP 仍处于安全模式，`fl55` 加载 `a650_zap.elf` + `CP_SET_SECURE_MODE(0)` 后一次消失。下一阶段 M5）。
+> 时间基准：北京时间。最近更新：2026-12-10（**M4-C / GPU M6 真中断 ✅ `v56b`**：GIC SPI 300 / INTID 332
+> level-high 真接线（`armcpu_spi_attach`），ISR 读 `RBBM_INT_0_STATUS(0x201)` → 写 `RBBM_INT_CLEAR_CMD(0x37)`
+> 应答 → `thread_wakeup`，fence 等待改 `assert_wait_timeout`/`thread_block` 零忙等；实机 `gpu_fence == count
+> == wakes` 精确 1:1:1（`314`/`370`/`805` 三个点、峰值 `805/805/805`）、`sleeps=1982`、`errs=0 hangs=0`，
+> 提交 `fde98c4`（13 文件 / +769 −62），镜像 `gen/img/boot-v56b-gpu-irq-zeropoll-20261210.img`
+> （SHA-256 `50144db6…a21fd4d`）。A6 全彩桌面基线仍为 `fl55`：3 进程并发、18 次 `DAGU-SWAP`
+> 全 `accepted=1`、零崩溃 / 零 fault。下一步 GPU M5（异步 `Submit` + 每进程页表））。
 
 ---
 
@@ -31,6 +33,7 @@
 | 8 槽多客户端 | ✅ **fl52**：`kMaxPluginClients=8`、`kMaxBo=1024`、`kTotalQueues=64`、`kL3Slots=768` |
 | ZAP（安全模式） | ✅ **fl55**：PAS 13 + `CP_SET_SECURE_MODE(0)`，`SECVID_TRUST_CNTL` 1→0 |
 | **A6 全彩桌面** | ✅ **fl55 / `boot-fl55-20261205-2310.img`** |
+| **M6 真中断（GIC SPI 300）** | ✅ **`v56b`（`fde98c4`）**：`spi 332 attached → unmasked`、`gpu_fence == count == wakes` 1:1:1、`sleeps` 真睡眠、`dagu-gpu-irq=0` 可回退轮询 |
 
 ---
 
@@ -46,7 +49,7 @@
 | A4 | 出现首次 `CreateQueue`/`Submit`（我方日志可见） | ✅ fl43 |
 | A5 | CP 消费提交、fence 回信号、无 fault | ✅ fl44（207 µs / 1 poll / faults=0） |
 | **A6** | **屏幕出全彩桌面（`SpringBoard` UI + 多进程并发）** | ✅ **fl55（2026-12-05 23:10）** |
-| A7（M5） | 异步 `Submit` + 真中断 + 每进程页表，持续帧率与稳定性 | ⏳ |
+| A7（M5/M6） | 异步 `Submit` + 真中断 + 每进程页表，持续帧率与稳定性 | 🔶 真中断 ✅ `v56b`（M6）；异步 `Submit`/每进程页表 ⏳（M5） |
 
 ---
 
@@ -63,8 +66,8 @@
 | M3.7 | 跨过 QuartzCore `'b3a8'` XR10 管线拒绝 | ✅ fl43 | fl40 → fl43 |
 | M4 | 首个真实 `Submit` 无错完成（A5） | ✅ fl44/fl48 | fl44 |
 | M4.5 | A6 前置：KeyStore + 8 槽多客户端 + ZAP | ✅ fl49/fl52/fl55 | fl49 → fl55 |
-| **M5** | **异步 `Submit`（Job 表）、每进程 GPU 页表、cache 维护、`GetSurfaceGen`** | ⏳ 当前 | — |
-| M6 | 真中断（GIC SPI 300）+ 去掉轮询 | ⏳ | — |
+| **M5** | **异步 `Submit`（Job 表）、每进程 GPU 页表、cache 维护、`GetSurfaceGen`** | ⏳ 下一步 | — |
+| M6 | 真中断（GIC SPI 300）+ 去掉轮询 | ✅ **`v56b`** | `boot-v56b-gpu-irq-zeropoll-20261210.img` |
 | M7 | 性能与稳定性（DCVS/DDR 投票、诊断加固、长时间跑机） | ⏳ | — |
 
 ---
@@ -89,15 +92,14 @@
 | 编号 | 严重度 | 内容 | 状态 |
 |---|---|---|---|
 | GAP-03 | P0 | `Submit` 仍同步实现，缺 Job 表 / 完成队列 / 超时路径 | ⏳ M5 主线 |
-| GIC | P1 | 中断仍轮询；内核已有 `armcpu_spi_attach`，**SPI 300 ⇒ INTID 332** | ⏳ M6 |
+| GIC | P1 | ~~中断仍轮询~~ ✅ **`v56b` 真中断**：GIC SPI 300 ⇒ INTID 332（`armcpu_spi_attach`），ISR 读 `0x201` + 写 `0x37` 应答 + `thread_wakeup`；fence 等待零忙等（`thread_block`），`dagu-gpu-irq=0` 可回退轮询 | ✅ 已结清（M4-C `v56b` / `fde98c4`） |
 | VM | P1 | 全局单一 VM/arena，缺每客户端地址空间（GAP-22） | ⏳ M5 |
 | INFO | P2 | `gmem_base = 0`（Turnip 会消费该字段） | ❓ 待查 |
 | PWR | P2 | DCVS / DDR 投票未实现 | ⏳ M7 |
 | SG | P2 | `GetSurfaceGen`(20) 未实现（`SubmitManifest` 已通） | ⏳ |
 | SB2 | P2 | `mediaserverd` 沙箱拒绝（`deny(1) iokit-open-user-client`） | ⏳ 非 GPU 主线 |
-
 **已结清（不要再查）**：F1(UAF)、F2(owner 校验)、F3/C2(锁)、C1/C3/C4/C6/C6'、E1(错误码契约)、
-GAP-01/02/04/07/09/10/13a/17、G1(4 KiB)、G2(连接实例)、DBG1(调试开关)、M3.7、A5、ZAP。
+GAP-01/02/04/07/09/10/13a/17、G1(4 KiB)、G2(连接实例)、DBG1(调试开关)、M3.7、A5、ZAP、**GIC/M6 真中断（`v56b`）**。
 
 ---
 
@@ -111,7 +113,7 @@ GPU_ADDON=<addon.bin> GPU_EXTRA_CDHASH=<hash> CLANG_BIN=/opt/local/libexec/llvm-
 # 产物发布到 ../gen/img/boot-<tag>-<日期时间>.img + sha256
 ```
 
-### 5.2 镜像谱系（关键 12 条；完整表在 git 历史）
+### 5.2 镜像谱系（关键 11 条；完整表在 git 历史）
 
 | 镜像 | 目的 | sha256 |
 |---|---|---|
@@ -125,6 +127,7 @@ GPU_ADDON=<addon.bin> GPU_EXTRA_CDHASH=<hash> CLANG_BIN=/opt/local/libexec/llvm-
 | fl53 | 同内核重打 payload：**ring-full 回归**——`RingEnqueue() ring full: wptr=226 rptr=240 need=26`（`rptr` 越过 `wptr`）+ `Submit failed: Busy` | ec11fe3b |
 | fl54 | ring-full 消失，`Submit` 进 CP 但立即 `RingTimeoutDiag` + `CP poisoned`（`rbbm_int=0x10900200`）⇒ 指向 CP 安全模式 | 0be5c2e3 |
 | **fl55** | **ZAP(PAS 13) + `CP_SET_SECURE_MODE(0)`：A6 全彩桌面达成** | **2ec3aef7**（`boot-fl55-20261205-2310.img`） |
+| **v56b** | **M4-C / GPU M6 真中断**：GIC SPI 300（INTID 332）真接线 + fence 零忙等 `thread_block` + `GPU-IRQ` 计数；`gpu_fence == count == wakes` 1:1:1、`sleeps=1982`、`errs=0 hangs=0` | **50144db6**（`boot-v56b-gpu-irq-zeropoll-20261210.img`，`169,926,656 B`） |
 
 ### 5.3 日志（真机）
 
@@ -169,6 +172,7 @@ python3 ~/Desktop/work/unixnu/tools/dagu-data-mount.py --unmount
 
 | 日期 | 事件 |
 |---|---|
+| 2026-12-10 | **M4-C / GPU M6 真中断 ✅（`v56b`，提交 `fde98c4`，13 文件 / +769 −62）**：`irq/A650Irq.{h,cpp}` 用 `armcpu_spi_attach(332, edge=false, …)` 真接 GIC SPI 300（SPI 300 为 level-high），attach 期间保持 masked、CP 自检后 `Start()` 清旧位再 unmask；新增 `irq/A650IrqShared.h` 存 ISR↔提交路径的令牌与 `__atomic` 计数（因 SPI 注册表无 detach，handler 活到 platform shutdown，ISR 不得解引用 `A650Irq`/`GpuIo`）；ISR 只读 `RBBM_INT_0_STATUS(0x201)` + 写 `RBBM_INT_CLEAR_CMD(0x37)` 应答 + 风暴/挂死防护 + `thread_wakeup`，**ISR 内不打日志**；`cp/A650Submit.cpp` fence 等待改 `assert_wait_timeout` + `thread_block` 零忙等（降级路径仍走原 `SubmitGate` 轮询）；`service/A650Publish.cpp` 导出 `dagu_gpu_get_irq_stats()`，`UsbDagu` 的 `stats` 末尾新增 `GPU-IRQ:` 一行。实机：`[35.217943] spi 332 attached: readback=0xa002 router=0x0 (masked until Start)` → `SelfTest` → `[35.396127] spi 332 unmasked (drained=0x0 isr=0)`；`t=192.9 s` `gpu_fence=314 count=314 wakes=314 sleeps=766`、`196.3 s` `370/370/899`、`208.6 s` `gpu_fence=805 count=805 wakes=805 sleeps=1982 errs=0 hangs=0 seen=0x100000`（`12.3 s` 内 435 次提交 / 224 帧 120 Hz 零拷贝直扫）；全机回归 120 Hz 零拷贝 / EPSS `mode=1` / sensor `0xf` / audio / usbmux 全绿；宿主 `Adreno650`（`-Wall -Wextra -Werror`）+ `UsbDagu`（2230 checks）全绿；镜像 `gen/img/boot-v56b-gpu-irq-zeropoll-20261210.img`（`169,926,656 B`，SHA-256 `50144db6…a21fd4d`） |
 | 2026-12-06 | **文档收敛到 A6**：把 §3（M3.7 `'b3a8'` 战役 ~120 行）压成 10 行摘要 + 证据指针；§0/§1/§2 全部改写为 `fl55` 全彩桌面；槽位/L3/queue 计数更新为 **8 / 768 / 64**；删除不可解析的 commit 哈希引用，改用 `fl49`/`fl50`/`fl52`/`fl55` 镜像口径；F2/F3/C2/GAP-10 标为已结清 |
 | 2026-12-05 23:10 | **A6 达成（`fl55`）**：定位到 `fl53` ring-full 与 `fl54` 提交期 `ring timeout` 的共同根因——**CP 仍处于安全模式**（`RBBM_SECVID_TRUST_CNTL=0x1`）。落地 `zap/A650Zap.cpp`：SCM **PAS 13** 三连（`PAS_INIT_IMAGE` / `PAS_MEM_SETUP(0x8681a000,0x1000)` / `PAS_AUTH_AND_RESET`）加载 `a650_zap.elf`(13964 B)，再 `CP_SET_SECURE_MODE(0)`，`SECVID_TRUST_CNTL` 读回 `0x0`。实机：`backboardd`(slot 0)/`SpringBoard`(slot 1)/`WidgetRenderer_Default`(slot 2) 并发、18 次 `1600×2560` swap 全 `accepted=1`、0 崩溃 0 fault 0 timeout ⇒ **全彩桌面** |
 | 2026-12-05 22:42 | **fl54**（`0be5c2e3`）：ring-full 风暴消失，`Submit` 成功进 CP，但 `RingTimeoutDiag`（`cb*_fsr` 为空、`rem` 未推）+ `CP poisoned` 锁存；`crashed=0`。归因指向 **CP 安全模式**（同轮 `StartEngine` 打 `zap: no backend, non-secure mode`） |

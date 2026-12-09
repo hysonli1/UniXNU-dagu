@@ -8,10 +8,11 @@
 > **维护约定**：改动属于架构级（入口、协议、模块边界、投递链、阻塞结论）时，**直接改对应
 > 章节**并更新 §12 变更记录；不要往文末追加"补充说明"——那是本文档反复失真的原因。
 >
-> 最后更新：2026-12-06（**里程碑 A6 通过（`fl55`）**：全彩 iPadOS 17.7.11 桌面已出——
-> `backboardd`(slot 0) / `SpringBoard`(slot 1) / `WidgetRenderer_Default`(slot 2) 并发用 GPU，
-> 18 次 `DAGU-SWAP` 1600×2560 全部 `accepted=1`，`crashed=0` / `ring timeout=0` / SMMU fault=0；
-> 下一阶段 M5：异步 `Submit`、每进程页表、GIC 真中断）。
+> 最后更新：2026-12-10（**GPU M6 真中断 ✅ `v56b`**：GIC SPI 300 / INTID 332 真接线（`armcpu_spi_attach`），
+> ISR 读 `RBBM_INT_0_STATUS(0x201)` → 写 `RBBM_INT_CLEAR_CMD(0x37)` 应答 → `thread_wakeup`，
+> fence 等待改 `assert_wait_timeout`/`thread_block` 零忙等；实机 `gpu_fence == count == wakes` 1:1:1
+> （`805/805/805`）、`sleeps=1982`、`errs=0 hangs=0`。里程碑 A6（`fl55` 全彩桌面）为当前基线；
+> 下一步 GPU M5：异步 `Submit`、每进程页表）。
 > 权威参考：开源 kernel `drivers/gpu/msm/`（上电/写寄存器顺序以此为准，任何偏差要能指出行号）；
 > 设备树取自 `dagu_images/…/vendor_boot.img` 内 DTB（不是 dtbo.img，dtbo 内无 GPU 节点）。
 
@@ -35,7 +36,8 @@
 | **`Submit` / `WaitFence`** | ✅ **`fl44` 起真机通过（A5）**，`fl55` 零超时 | §9.3 |
 | **多客户端（8 槽窗口）** | ✅ **`fl52` 真机通过**：`kMaxPluginClients=8` / `kMaxBo=1024` / `kTotalQueues=64` / `kL3Slots=768` | §2 |
 | **A6 全彩桌面** | ✅ **`fl55` 真机通过**：3 个进程并发、18 swap、0 崩溃 0 fault | `PLAN.md` §1 |
-| 当前阶段 | **M5**：异步 `Submit`（Job 表）、每进程页表、GIC SPI 300 真中断 | `PLAN.md` §2 |
+| **真中断（GPU M6）** | ✅ **`v56b` 真机通过**：GIC SPI 300 / INTID 332（`armcpu_spi_attach`），ISR 读 `0x201` + 写 `0x37` 应答 + `thread_wakeup`；fence 等待 `thread_block` 零忙等，`dagu-gpu-irq=0` 可回退轮询 | §2 中断行、`PLAN.md` §2 |
+| 当前阶段 | **M5**：异步 `Submit`（Job 表）、每进程页表 | `PLAN.md` §2 |
 | 待补功能 | `GetSurfaceGen`(20)、`Status` 计数器语义、`gmem_base` | §11.2 |
 | GPU↔UFS 解耦 | ✅ 四层全部断开（符号/链接/执行时机/**触发源**） | §11.1 |
 | **架构审计** | ✅ 10 模块 + 主报告：43 条差距，行动项已基本结清 | `_work/modules/gpu/gpu-audit-master.md` |
@@ -71,7 +73,7 @@ core/GpuDevice ──┬── GpuIo      → A650KernelIo            （board/�
                  ├── GpuMemory  → A650Memory              （memory/）
                  ├── Gmu        → A650GmuAdapter + A650GmuColdStart（gmu/）
                  ├── GpuCp      → A650Cp + A650Ring + A650Submit   （cp/）
-                 ├── GpuIrq     → A650Irq                 （irq/，仍轮询；GIC 待接）
+                 ├── GpuIrq     → A650Irq               （irq/，**GIC SPI 300 真中断，`v56b`**）
                  └── GpuZap     → A650Zap                 （zap/，PAS 13；fl55 起生产路径加载）
         ▼
 service/  IOKit 外壳（4 个 .cpp + 5 个头；diag/ 另有 2 个 .cpp，§10）
@@ -106,7 +108,7 @@ service/  IOKit 外壳（4 个 .cpp + 5 个头；diag/ 另有 2 个 .cpp，§10�
 | SMMU（含 VM 接缝） | `GpuSmmu` / `A650Vm` | `A650Smmu` → `A650Vm`（纯转发）→ `A650SmmuPageTable` | ✅ | SMR/S2CR/CB0 读回一致、`CBn_FSR=0`、`Unmap` 后 TLBIALL；VM 为"每客户端"预留边界 |
 | 内存 | `GpuMemory` | `A650Memory` | ✅ | 写后读回一致、clean 后 GMU 可见 |
 | GMU | `Gmu` | `A650GmuAdapter` + `A650GmuColdStart` | ✅ | `CM3_FW_INIT_RESULT=0x100`、`HFI_CTRL_STATUS.bit0=1` |
-| 中断 | `GpuIrq` | `A650Irq`（轮询版） | ⚠️ 待接 | 状态位可见；**本内核已有 `armcpu_spi_attach`（UFS 在用），GPU 只是没接**；清位须用 `0x37` 而非 `0x201` |
+| 中断 | `GpuIrq` | `A650Irq`（**真 GIC 中断**）+ `A650IrqShared`（ISR 令牌/计数） | ✅ **`v56b`** | GIC **SPI 300 / INTID 332**（level-high）经 `armcpu_spi_attach` 注册；attach 期间保持 masked → CP 自检后 `Start()` 清旧位再 unmask；ISR 读 `RBBM_INT_0_STATUS(0x201)` 并写 `RBBM_INT_CLEAR_CMD(0x37)` 应答（写 `0x201` 在 level-high 线上清不掉会风暴）；fence 等待 `assert_wait_timeout` + `thread_block` 零忙等；接线失败 / `dagu-gpu-irq=0` 不致命、降级轮询 |
 | CP / Ring / Submit | `GpuCp` | `A650Cp` + `A650Ring` + `A650Submit` | ✅ | `rptr==wptr`、`CP_MEM_WRITE` 自检、fence 落 `memptrs+4`、`Timestamp` 递增 |
 | **ZAP** | `GpuZap` | `zap/A650Zap.cpp`（`ZapLoadPil`） | ✅ **`fl55`** | SCM **PAS 13**：`PAS_INIT_IMAGE`/`PAS_MEM_SETUP(pa=0x8681a000,len=0x1000)`/`PAS_AUTH_AND_RESET` → `CP_SET_SECURE_MODE(0)`；`RBBM_SECVID_TRUST_CNTL(0xf400)` 读回 **1→0** |
 | BO 内存 | — | `service/A650BoArena` | ✅ | 4 KiB 粒度：`ValidateAlloc(bytes, align_log2)` 是唯一校验入口（`bytes` 非 0 且 4 KiB 对齐、`align_log2 ∈ [12,24]`），**绝不向上圆整**；归属粒度 = 连接实例 `Entry.owner_client` |
@@ -143,6 +145,7 @@ HfiStart → GxPower → IrqEnable → CpStart → Publish`（依次对应 `adre
 GMU 冷启动(fw_init=0x100) → GX 上电 → CP 消费 ring(rptr==wptr)
   → CP_MEM_WRITE 自检(0x5AFE1234) → fence 落 memptrs+4
   → ZAP: PAS 13 三连 + CP_SET_SECURE_MODE(0) → SECVID_TRUST_CNTL 1→0
+  → GIC SPI 300(INTID 332) attach(masked) → CP 自检 → unmask → ISR(0x201→0x37) thread_wakeup
   → IOKit 发布 → AGXDeviceUserClient（8 槽，按 pid 领槽）
   → BO arena(BoAlloc/BoMap/BoCpuMap) → Submit(CP_INDIRECT_BUFFER) → WaitFence
   → DAGU-SWAP validate=N accepted=1 1600×2560 → 合成器取帧
@@ -385,7 +388,9 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 | `deny(1) iokit-open-user-client` | user client 级沙箱拒绝 | 进程不在白名单（`mediaserverd` 属预期） |
 | `panic: Invalid kernel stack pointer` | 内核栈溢出 | 检查大记录被拷到栈上 |
 | `panic: Kernel data abort … far=0x1` | 空/悬空指针 | 检查发布给异步方的对象是否堆分配 |
-
+| `spi 332 attached: readback=… router=… (masked until Start)` | GIC SPI 300 接线成功、暂不投递 | 无此行 ⇒ 已降级轮询（`dagu-gpu-irq=0` / GIC 未就绪 / SPI 槽满） |
+| `spi 332 unmasked (drained=… isr=…)` | 中断开始投递 | `drained=0x0` 最干净；`isr` 是清旧位前累计的 ISR 次数 |
+| `GPU-IRQ: attached=1 masked=0 count=… wakes=… sleeps=… errs=0 hangs=0 seen=…` | `stats` 末尾的 ISR 记账行（纯只读，不动 GPU） | `count == wakes == gpu_fence` ⇒ 1:1:1 真中断；`sleeps` 上升 ⇒ fence 真睡眠；`errs`/`hangs` 非 0 就按 `seen` 位查 |
 ---
 
 ## 11. 技术债与待办
@@ -404,7 +409,7 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 ### 11.2 内核侧缺口（M5 主线）
 
 - [ ] **异步 `Submit`**（GAP-03，P0）：当前同步实现，缺 Job 表 + 完成队列 + 超时路径；
-- [ ] **真中断**：GIC **SPI 300**（INTID 332），本内核已有 `armcpu_spi_attach`；清位走 `RBBM_INT_CLEAR_CMD(0x37)`；
+- [x] **真中断（`v56b` ✅）**：GIC **SPI 300**（INTID 332）已接（`armcpu_spi_attach`），ISR 清位走 `RBBM_INT_CLEAR_CMD(0x37)`，fence 等待零忙等（`thread_block`）；
 - [ ] **每进程 GPU 页表**（GAP-22）：当前全局单一地址空间，槽位只是 VA 划窗；
 - [ ] `gmem_base = 0`（Turnip 会消费该字段）——数值来源未确认；
 - [ ] SMMU `Unmap` 与 TLBIALL 的并发安全复核；
@@ -436,6 +441,7 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-10 | **GPU M6 真中断 ✅（`v56b`，提交 `fde98c4`）**：`irq/A650Irq.{h,cpp}` 接 GIC **SPI 300 / INTID 332**（level-high，`armcpu_spi_attach`），attach 保持 masked、`Start()` 清旧位后 unmask；新增 `irq/A650IrqShared.h` 存 `gFenceEvent` 令牌与 `__atomic` 计数（SPI 表无 detach ⇒ ISR 只引用内核生命周期静态对象，且 ISR 内不打日志）；`cp/A650Submit.cpp` fence 等待改 `assert_wait_timeout`/`thread_block` 零忙等，`service/A650Publish.cpp` 导出 `dagu_gpu_get_irq_stats()`、USB `stats` 末尾新增 `GPU-IRQ:` 行；实机 `gpu_fence == count == wakes` 1:1:1、`sleeps=1982`、`errs=0 hangs=0`；§0/§1.1/§2/§3.2/§10/§11.2 同步改写 |
 | 2026-12-06 | **文档收敛到 A6**：`fl55` 全彩桌面后重写本文——§1.1 入口收敛为 `DaguGpuBringUpService.cpp` + `DaguGpuEntry.cpp`；§2 ZAP/`BoImport`/`SubmitManifest`/8 槽多客户端改为已实现；§6 订正 `AHB_FENCE_RANGE_0=0x802800A0` 并补 ZAP 事实；§9 历史压缩、§11 已结清项清空；`service/` 与 `diag/` 两份 README 已并入 §1.1/§10 后删除 |
 | 2026-12-05 夜 | **A6 达成（`fl55`）**：ZAP 走 SCM **PAS 13** 加载 `a650_zap.elf`（`0x8681a000`, 1 页）+ `CP_SET_SECURE_MODE(0)`，`SECVID_TRUST_CNTL` 1→0；`fl53` 的 ring-full 回归与 `fl54` 的提交期 `ring timeout` 随之消失。真机 `backboardd`(slot 0)/`SpringBoard`(slot 1)/`WidgetRenderer_Default`(slot 2) 并发、18 次 1600×2560 swap、0 崩溃 0 fault |
 | 2026-12-05 | **`fl52` 8 槽多客户端**：`kMaxPluginClients=8`、`kMaxBo=1024`、`kTotalQueues=64`、`kL3Slots=768`，槽位 VA 划窗（slot0 `0x80000000+512 MiB`，1..7 `0xA0000000..`），关闭前 `waitPendingWork`；同期落地 `BoImport`(16)（`kParamsHostImport` + `dc civac` via `phystokv`） |
