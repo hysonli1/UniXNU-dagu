@@ -23,6 +23,7 @@ dagu-lockdown-trace.patch
 dagu-death-report.patch
 dagu-procdiag-export.patch
 dagu-filecat-export.patch
+dagu-data-mount-wait.patch
 
 # ---- 生效条目说明 ----
 #

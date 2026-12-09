@@ -1,0 +1,31 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8037,8 +8037,25 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ 	/* The typed provider supplies logical seed identity for both dense and
+ 	 * sparse media. A sparse disk has no contiguous logical-byte address. */
+-	if (!native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, device_path,
+-	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; goto done; }
++	{
++		extern void IOSleep(unsigned int);
++		unsigned wait_ms = 0;
++		int found = 0;
++		for (unsigned attempt = 0; attempt < 100; ++attempt) {
++			if (native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, device_path,
++			    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) {
++				found = 1;
++				break;
++			}
++			IOSleep(100);
++			wait_ms += 100;
++		}
++		if (!found) {
++			error = ENOENT;
++			goto done;
++		}
++		if (wait_ms > 0) printf("[dagu] Data volume ready after %u ms\n", wait_ms);
++	}
+ 	/* The typed provider's disk may be far larger than 2 GiB (a persistent Data disk keeps only its seed's nonzero pages). */
+ 	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
+ #else

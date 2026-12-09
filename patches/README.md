@@ -1,6 +1,6 @@
 # 补丁索引（`patches/`）
 
-> 最后更新：2026-12-10。共 **12 个补丁文件**：5 个走 `xnu/series`（device 层）生效、
+> 最后更新：2026-12-10。共 **14 个补丁文件**：7 个走 `xnu/series`（device 层）生效、
 > 5 个由显示组件脚本内应用、2 个由 GPU 插件/转换器构建脚本应用。
 > 另有 4 条外部补丁经 series 的 `component:` / `arch:` 前缀引用，文件不在本目录。
 > 命名统一为 `dagu-<模块>-<作用>.patch`：`build-`（构建输入）、`display-`、`ufs-`、`gpu-`、`log-`。
@@ -14,6 +14,8 @@
 | | `xnu/dagu-log-kprintf-panic.patch` | 471 | `xnu/series` | 生效 |
 | | `xnu/dagu-ufs-storage-runtime.patch` | 14 | `xnu/series` | 生效 |
 | | `xnu/dagu-gpu-bringup-register.patch` | 17 | `xnu/series` | 生效 |
+| | `xnu/dagu-filecat-export.patch` | 109 | `xnu/series` | 生效 |
+| | `xnu/dagu-data-mount-wait.patch` | 31 | `xnu/series` | 生效 |
 | **显示组件** | `dagu-display-frameinfo.patch` | 19 | `scripts/dagu/dagu-gop-display.py:126` 的 `BOARD_PATCHES` | 生效 |
 | | `dagu-display-softguard.patch` | 40 | 同上 | 生效 |
 | | `dagu-display-writecombine.patch` | 28 | 同上 | 生效 |
@@ -73,6 +75,8 @@ component:XnuPrelink/patches/*.patch 跳到组件目录
 | `dagu-gpu-bringup-register.patch` | `bsd_init.c` 在 `native_source_storage_start()` 之后以弱符号调用 `dagu_platform_late_init()`，把 GPU bring-up 服务注册进 IOKit（`IOResources` 匹配后由自己的 `start()` 跑，不依赖 UFS 启动次序；无 GPU 驱动时内核照常启动）。对应 `package/Adreno650/ARCHITECTURE.md` §11.1 |
 | `dagu-log-kprintf-panic.patch` | **两部分（2026-12-06 合并 64 + 315 行；2026-12-07 随 `DebugUtil v2` 重写为 471 行）**。**Part 1 打开输出并接管单一开关**：`PE_init_kprintf_config()`（`STARTUP(TUNABLES)`）现在只解析一次 `dagu-video-console`（缺省 1），同时决定 `disable_serial_output`、`disable_kprintf_output` 与 `dagu_video_console_active`；`kprintf()` 在此之上再 gate 一次同一符号——`=0` 时内核与 Apple kext 全部回落原生 `os_log_with_args()`（不关中断、不 spin `kprintf_lock`、不做被丢弃的格式化）；`vc_initialize()` 改调 `gc_enable(TRUE)`（`gc_enable(FALSE)` 会清空 `gc_buffer_size`，字号环为空时 `gc_scroll_up` 直接返回，画面只会不断覆盖最后一行）；`bsd_init.c` `DEBUG_BSDINIT` 置 1。**Part 2 panic 落盘**：`debug_log_init()` 在无 DT pram 区时用 64 KiB 内核缓冲接管 panic 文本；`dagu_logf` + 有界栈回溯写进 `debug_buf`（不碰控制台，init 交接后写控制台会挂总线）；`panic_trap_to_debugger`(phase 2)、`DebuggerWithContext`(2)、`SavePanicInfo`(3)、`halt_all_cpus`→`dagu_halt_flush`(4) 交到 UFS 日志窗；另修 `ext_paniclog` 里 `panic_info`/`gPanicBase` 为 NULL 的 Data Abort（否则 `is_debug_ptr_in_ext_paniclog` 空指针跳转）。涉及 `bsd/kern/bsd_init.c`、`osfmk/arm/model_dep.c`、`osfmk/arm64/machine_routines.c`、`osfmk/console/video_console.c`、`osfmk/kern/debug.c`、`osfmk/kern/ext_paniclog.c`、`pexpert/arm/pe_kprintf.c` |
 | `dagu-ufs-storage-runtime.patch` | `vfsinit()` 之后调用 `native_source_storage_start()`，让手工注册的存储类在 root wait 需要它们之前就位 |
+| `dagu-filecat-export.patch` | 导出只读文件读取辅助接口，供 CDC 串口 `usb.cat` 调试命令读取内核可见路径 |
+| `dagu-data-mount-wait.patch` | 在 `bsd/kern/kern_exec.c` 的 `native_owner_data_prepare()` 中，对 `native_ram_block_volume_seed()` 增加最长 10 s（`100 × 100 ms` `IOSleep`）退避等待，根治 `dagu-epss=1` 提频后 `bsd_init` 抢跑 `disk0` APFS `Data` 卷注册导致的 `offline scratch Data mount failed: 2` panic |
 | `dagu-display-video-physical.patch` | **两件事（2026-12-07 与日志补丁联动重写为 83 行）**：① `initialize_screen()` 强制 `makeMapping = TRUE`——固件交出的帧缓冲基址不带物理位标记，原逻辑会把物理地址当虚拟地址解引用；② **本文件拥有 `dagu_video_console_active` 符号定义**（`video_console.c`），`vcputc_options()` 热路径从“每个字符都 `PE_parse_boot_argn` 扫一遍 boot 命令行”降为一条 relaxed 原子读；写者是 `pe_kprintf.c:STARTUP(TUNABLES)` 与 `DaguDisplayGlue.cpp`（首帧桌面释放控制台时清零）。serial 与 msgbuf 输出不受此开关影响。与 `dagu-log-kprintf-panic.patch` 强绑定：后者 gate 的就是这个符号，所以本补丁必须排在它**之前** |
 | `dagu-display-frameinfo.patch` | selector 74 的答案从 `count=0 + Unsupported` 改为 `count=1 + Success`（`e5.toml` findings R388-R390 证明后者才是桌面合成需要的；前者会让 UI 会话几帧后卡住）。附带前 8 次的 `DAGU-FRAMEINFO` 诊断打印 |
 | `dagu-display-softguard.patch` | slot 211 / 306 两个软保护桩。调用方都丢弃返回值（反汇编确认），不填结构、不造 surface，只为让虚表遍历通过；同版本参考机 `e5` 也是这么做的（`e5.toml:592,596`） |
