@@ -111,7 +111,12 @@ timeout         = 30
 kernel_args     = [
   "dagu-touch=1",
   "dagu-buttons=1",
+  # dagu-usb levels (package/UsbDagu): 1 = CDC console only (this default, unchanged behaviour),
+  # 2 = handover-ready placeholder (still CDC, records the request), absent/0 = USB console off.
+  # Identity is a separate key, dagu-usb-id=legacy|apple, default legacy (= this boot, unchanged);
+  # "apple" would switch the descriptors to VID 0x05AC/0x8600 with the 3-interface composite form.
   "dagu-usb=1",
+  "dagu-usb-id=apple",
   "dagu-sensors=15",
   "dagu-audio=3",
   "audio-addon=1",
@@ -190,6 +195,15 @@ lba_bytes = 4096
 
 ["adt"."product"."string"]
 "artwork-display-gamut" = "sRGB"
+
+["adt"."root"."string"]
+# lockdownd's own create_cesm_context() has a skip branch guarded by a once-block that is satisfied
+# when CFPreferencesCopyValue("MachineHack", "com.apple.mobile.lockdownd", ...) is NULL (we have no
+# such preference) and CFStringFind(MGCopyAnswer("ProductType"), "iFPGA") != kCFNotFound -- a
+# substring test. ProductType comes from the ADT root "model" (the OS profile sets "iPad7,1" and
+# sysctl hw.product / MobileGestalt's DeviceClass classification derive from it), so the suffix is
+# what turns the branch on while the "iPad" prefix keeps DeviceClass unchanged.
+"model" = "iPad7,1iFPGA"
 
 [adt.product.u32]
 "thin-bezel" = 1

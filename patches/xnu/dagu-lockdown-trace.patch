@@ -1,0 +1,186 @@
+# dagu: one-line trace of bind(2)/listen(2)/accept(2) on the local lockdown channel
+#       (bsd/kern/uipc_syscalls.c, +118 lines, no logic change)
+#
+# Why: lockdownd is alive, both 127.0.0.1:62078 and /var/run/lockdown.sock accept
+# connect(2)+write(2), and neither answers. The open question is who owns those listeners and
+# whether anybody ever accept(2)s them. This patch prints exactly the three syscalls that answer it,
+# gated to the lockdown target so an ordinary boot's log does not grow:
+#
+#   [lockdtrace] bind   pid=72 fam=2 port=62078 path= fd=5      # who binds the TCP listener
+#   [lockdtrace] bind   pid=72 fam=1 port=0     path=/var/run/lockdown.sock fd=3
+#   [lockdtrace] listen pid=72 fam=2 port=62078 path= fd=5      # did that owner get to listen(2)
+#   [lockdtrace] accept pid=xx fam=2 port=62078 path= fd=5      # does anybody accept(2) it
+#
+# Gate (the whole filter): AF_INET with ntohs(sin_port)==62078, or AF_UNIX with a sun_path that
+# contains "lockdown". Everything else returns before kprintf. bind(2) prints even when it fails,
+# which is the point: the fallback bind that hits EADDRINUSE shows up with its pid.
+#
+# Read-only by construction: each probe prints and returns -- no return value, no errno, no socket
+# state touched, no lock taken by the probe itself. listen/accept are named by their own local
+# address through sock_getsockname() (bsd/kern/kpi_socket.c), called at syscall entry before this
+# file takes any lock, so it is one lock/unlock of the same socket a getsockname(2) would do and it
+# cannot recurse or reorder the syscall's own locking.
+#
+# Includes: <sys/un.h> for struct sockaddr_un, and <pexpert/pexpert.h> because that is where
+# kprintf() is declared for a bsd/ translation unit (kauth.h's copy is inside `#if 0`); kern_exit.c
+# takes the same include for the same reason. kprintf output is enabled on this RELEASE kernel by
+# dagu-log-kprintf-panic.patch; `log` (msgbuf replay) shows the lines.
+#
+# Sites: bind uipc_syscalls.c:477, listen :517, accept_nocancel :588. accept(2) itself (:715) is a
+# 2-line wrapper that calls accept_nocancel(), so the probe sits in the single implementation and
+# fires once per syscall.
+--- a/bsd/kern/uipc_syscalls.c
++++ b/bsd/kern/uipc_syscalls.c
+@@ -85,7 +85,9 @@
+ #include <sys/signalvar.h>
+ #include <sys/socket.h>
+ #include <sys/socketvar.h>
++#include <sys/un.h>
+ #include <sys/kernel.h>
++#include <pexpert/pexpert.h>    /* kprintf: declared here, same include kern_exit.c uses */
+ #include <sys/uio_internal.h>
+ #include <sys/kauth.h>
+ #include <kern/task.h>
+@@ -182,6 +184,115 @@ static void free_recv_msg_array(recv_msg_elem_ptr_t, u_int count);
+ static int copyout_control(proc_ref_t, mbuf_ref_t, user_addr_t control,
+     socklen_ref_t, int_ref_t, socket_ref_t);
+ 
++/*
++ * UniXNU dagu (v32 measurement): one line per bind(2)/listen(2)/accept(2) whose target is the
++ * local lockdown channel, and nothing else. Read-only: it prints and returns -- no return value,
++ * no errno, no socket state, and no lock of its own. sock_getsockname() takes the socket lock for
++ * the duration of one address copy, exactly as a getsockname(2) from the same process would; it is
++ * called at syscall entry, before this file takes any lock, so it can neither recurse nor reorder
++ * them.
++ *
++ * The filter is the whole gate, so an ordinary boot's log does not grow: only TCP port 62078 (host
++ * order, i.e. ntohs(sin_port)) and AF_UNIX paths containing "lockdown" print. A failed bind prints
++ * too -- that is the point, it shows who *tried* to bind 62078.
++ *
++ *	[lockdtrace] bind pid=72 fam=2 port=62078 path= fd=5
++ *
++ * Fields are fixed: kind, pid, address family, host-order port (0 for AF_UNIX), the path (empty
++ * unless it matched) and the fd the syscall was handed.
++ */
++#define DAGU_LOCKDTRACE_PORT 62078
++#define DAGU_LOCKDTRACE_PATH "lockdown"
++
++/*
++ * bsd/kern/kpi_socket.c's public socket KPI: it copies a socket's local address out into a caller
++ * buffer. Declared here rather than by including <sys/kpi_socket.h>, for the same reason the file
++ * declares getsockaddr() above -- one prototype instead of a header that pulls in the kext-side
++ * surface. The ABI is exactly kpi_socket.h's: (socket_t, struct sockaddr *, int) -> errno_t.
++ */
++extern errno_t sock_getsockname(struct socket *so, struct sockaddr *sockname,
++    int socknamelen);
++
++/* Substring test without a libkern dependency; `hay` is always NUL-terminated by the caller. */
++static boolean_t
++dagu_lockdtrace_match(const char *hay, const char *needle)
++{
++	size_t i, n = 0;
++
++	while (needle[n] != '\0') {
++		n++;
++	}
++	for (i = 0; hay[i] != '\0'; i++) {
++		size_t j = 0;
++
++		while (j < n && hay[i + j] != '\0' && hay[i + j] == needle[j]) {
++			j++;
++		}
++		if (j == n) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++static void
++dagu_lockdtrace_sa(const char *what, const struct sockaddr *sa, int fd)
++{
++	char path[sizeof(((struct sockaddr_un *)0)->sun_path) + 1];
++	struct sockaddr_in sin;
++	struct sockaddr_un sun;
++	size_t limit;
++	int port = 0;
++
++	if (sa == NULL) {
++		return;
++	}
++	path[0] = '\0';
++	if (sa->sa_family == AF_INET) {
++		memset(&sin, 0, sizeof(sin));
++		limit = ((size_t)sa->sa_len < sizeof(sin)) ? (size_t)sa->sa_len : sizeof(sin);
++		memcpy(&sin, sa, limit);
++		port = ntohs(sin.sin_port);
++		if (port != DAGU_LOCKDTRACE_PORT) {
++			return;
++		}
++	} else if (sa->sa_family == AF_UNIX) {
++		memset(&sun, 0, sizeof(sun));
++		limit = ((size_t)sa->sa_len < sizeof(sun)) ? (size_t)sa->sa_len : sizeof(sun);
++		memcpy(&sun, sa, limit);
++		for (limit = 0; limit + 1 < sizeof(path) && sun.sun_path[limit] != '\0'; limit++) {
++			path[limit] = sun.sun_path[limit];
++		}
++		path[limit] = '\0';
++		if (!dagu_lockdtrace_match(path, DAGU_LOCKDTRACE_PATH)) {
++			return;
++		}
++	} else {
++		return;
++	}
++	kprintf("[lockdtrace] %s pid=%d fam=%d port=%d path=%s fd=%d\n", what,
++	    proc_selfpid(), (int)sa->sa_family, port, path, fd);
++}
++
++/* The same line for a socket that is already bound (listen/accept): ask the socket for its local
++ * address instead of trusting a caller-supplied one. */
++static void
++dagu_lockdtrace_socket(const char *what, socket_ref_t so, int fd)
++{
++	struct sockaddr_storage ss;
++	int error;
++
++	if (so == NULL) {
++		return;
++	}
++	memset(&ss, 0, sizeof(ss));
++	error = sock_getsockname((struct socket *)so, (struct sockaddr *)&ss,
++	    (int)sizeof(ss));
++	if (error == 0) {
++		dagu_lockdtrace_sa(what, (struct sockaddr *)&ss, fd);
++	}
++}
++
+ SYSCTL_DECL(_kern_ipc);
+ 
+ #define SO_MAX_MSG_X_DEFAULT 256
+@@ -374,6 +485,7 @@ bind(__unused proc_t p, struct bind_args *uap, __unused int32_ref_t retval)
+ 	if (error != 0) {
+ 		goto out;
+ 	}
++	dagu_lockdtrace_sa("bind", sa, uap->s);
+ 	AUDIT_ARG(sockaddr, vfs_context_cwd(vfs_context_current()), sa);
+ #if CONFIG_MACF_SOCKET_SUBSET
+ 	if ((sa != NULL && sa->sa_family == AF_SYSTEM) ||
+@@ -413,6 +525,9 @@ listen(__unused proc_ref_t p, struct listen_args *uap,
+ 	if (error) {
+ 		return error;
+ 	}
++	if (so != NULL) {
++		dagu_lockdtrace_socket("listen", so, uap->s);
++	}
+ 	if (so != NULL)
+ #if CONFIG_MACF_SOCKET_SUBSET
+ 	{
+@@ -481,6 +596,8 @@ accept_nocancel(proc_ref_t p, struct accept_nocancel_args *uap,
+ 	}
+ 	head = (struct socket *)fp_get_data(fp);
+ 
++	dagu_lockdtrace_socket("accept", head, fd);
++
+ #if CONFIG_MACF_SOCKET_SUBSET
+ 	if ((error = mac_socket_check_accept(kauth_cred_get(), head)) != 0) {
+ 		goto out;

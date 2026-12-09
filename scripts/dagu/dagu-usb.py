@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Build libDaguUsb.a: the Phase 1 bare-metal DWC3 CDC-ACM debug console for dagu.
 
-The console is one translation unit (package/UsbDagu/DaguUsbCdc.cpp) plus four headers, and
-the archive holds exactly one object. It is compiled with the same XNU compile record every
-other component on this board uses, so flags, defines and include paths stay identical to the
-kernel build and there is no second opinion about the ABI.
+The console is one console translation unit (package/UsbDagu/DaguUsbCdc.cpp) plus the
+usbmux wire core (DaguUsbMux.cpp, a second, kernel-free unit the host tests compile on their
+own), and the archive holds one object per source -- two today. It is compiled with the same
+XNU compile record every other component on this board uses, so flags, defines and include
+paths stay identical to the kernel build and there is no second opinion about the ABI.
 
 Two things this script does that a plain `clang -c` would not:
 
@@ -26,6 +27,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -49,8 +51,21 @@ FLAGS = [
     "-mgeneral-regs-only",
 ]
 
-SOURCES = ["DaguUsbCdc.cpp"]
-HEADERS = ["DaguUsbCdc.h", "DaguUsbHw.h", "DaguUsbWire.h", "DaguUsbCommands.h"]
+SOURCES = ["DaguUsbCdc.cpp", "DaguUsbMux.cpp"]
+# The one object here that owns an OSMetaClass whose parent lives in __kernel__ (IOService): it keeps
+# its __DATA,__mod_init_func entry so the class registers during XNU's early single-threaded boot,
+# exactly like package/Sensors/hub/DaguPowerSource.cpp. Every other object must carry none.
+EARLY_CLASS_SOURCES = ["DaguUsbHostMarker.cpp"]
+HEADERS = [
+    "DaguUsbCdc.h",
+    "DaguUsbHostMarker.h",
+    "DaguUsbHw.h",
+    "DaguUsbWire.h",
+    "DaguUsbCommands.h",
+    # The usbmux codec the console calls for version negotiation. DaguUsbMux.cpp has no KERNEL
+    # guard and no kernel half, so the same file the host tests build is the one linked here.
+    "DaguUsbMux.h",
+]
 MONITOR_SOURCES = ["DaguMonitor.cpp", "DaguHud.cpp"]
 MONITOR_HEADERS = ["DaguMonitor.h", "DaguHud.h"]
 
@@ -84,6 +99,30 @@ def run(command, cwd, log_path):
     result = subprocess.run([str(x) for x in command], cwd=cwd, capture_output=True, text=True)
     log_path.write_text((result.stdout or "") + (result.stderr or ""))
     return result
+
+
+def mod_init_slots(blob):
+    """Bytes of the object's __DATA,__mod_init_func section divided by 8 (one slot per pointer)."""
+    if len(blob) < 32:
+        return 0
+    ncmds = struct.unpack_from("<I", blob, 16)[0]
+    at = 32
+    for _ in range(ncmds):
+        if at + 8 > len(blob):
+            return 0
+        cmd, size = struct.unpack_from("<II", blob, at)
+        if cmd == 0x19:  # LC_SEGMENT_64
+            nsects = struct.unpack_from("<I", blob, at + 64)[0]
+            sect = at + 72
+            for _ in range(nsects):
+                if sect + 80 > len(blob):
+                    return 0
+                name = blob[sect:sect + 16].rstrip(b"\0").decode(errors="replace")
+                if name == "__mod_init_func":
+                    return struct.unpack_from("<Q", blob, sect + 40)[0] // 8
+                sect += 80
+        at += size
+    return 0
 
 
 def macho_sections(blob):
@@ -126,7 +165,8 @@ def main():
     monitor_dir = device / "package/Monitor"
     common_dir = device / "package/common"
 
-    missing = [name for name in SOURCES + HEADERS if not (usb_dir / name).is_file()]
+    missing = [name for name in SOURCES + EARLY_CLASS_SOURCES + HEADERS
+               if not (usb_dir / name).is_file()]
     if missing:
         raise SystemExit(f"package/UsbDagu missing: {', '.join(missing)}")
     if not (common_dir / "DebugUtil/DebugUtil.h").is_file():
@@ -156,11 +196,11 @@ def main():
     # -I the driver's own directory, package/Monitor for DaguMonitor.h, and package/common
     # for "DebugUtil/DebugUtil.h" (the logger lives at package/common/DebugUtil/DebugUtil.h).
     includes = ["-I", str(usb_dir), "-I", str(monitor_dir), "-I", str(common_dir)]
-    compile_sources = [usb_dir / name for name in SOURCES] + [
+    compile_sources = [usb_dir / name for name in SOURCES + EARLY_CLASS_SOURCES] + [
         monitor_dir / name for name in MONITOR_SOURCES
     ]
     all_tracked = (
-        [usb_dir / name for name in SOURCES + HEADERS]
+        [usb_dir / name for name in SOURCES + EARLY_CLASS_SOURCES + HEADERS]
         + [monitor_dir / name for name in MONITOR_SOURCES + MONITOR_HEADERS]
         # DebugUtil.h includes DebugTags.def; both are the console's log contract, so a change
         # to either must show up in the report's source hashes.
@@ -177,9 +217,19 @@ def main():
                              + (result.stdout or "")[-4000:] + (result.stderr or "")[-4000:])
         objects.append(obj)
 
-    # The console must not carry a module initializer: nothing in it needs load-time
-    # construction, and on this board the archive is linked into the kernel late.
+    # The console and the monitor must not carry a module initializer: nothing in them needs
+    # load-time construction, and on this board the archive is linked into the kernel late. The one
+    # exception is the early-class object, which must keep exactly one slot (its metaclass
+    # registration) -- stripping that would leave the class unregistered and unmatched, which is the
+    # whole point of the file. Sizes are checked, not names: one slot is one 8-byte pointer.
+    early_objects = {Path(name).stem for name in EARLY_CLASS_SOURCES}
     for obj in objects:
+        if obj.stem in early_objects:
+            entries = mod_init_slots(obj.read_bytes())
+            if entries != 1:
+                raise SystemExit(f"{obj.name}: expected exactly 1 __mod_init_func entry,"
+                                 f" found {entries}")
+            continue
         subprocess.run([objcopy, "--remove-section=__DATA,__mod_init_func", str(obj)], check=True)
         sections = macho_sections(obj.read_bytes())
         if "__mod_init_func" in sections:
@@ -200,6 +250,7 @@ def main():
         "entry_point": "dagu_usb_debug_probe",
         "boot_argument": "dagu-usb=1",
         "mod_init_func_removed": True,
+        "mod_init_func_kept": list(early_objects),
     }
     (out / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"UsbDagu: {archive} sha256 {report['archive_sha256']}")

@@ -49,6 +49,28 @@
 #define DAGU_APPS_SMMU_BASE 0x15000000ULL
 #define DAGU_APPS_SMMU_SIZE 0x00100000ULL
 
+// apps-smmu GR0 stream-mapping file (refs/dagu/Xiaomi_Kernel_OpenSource/drivers/iommu/
+// arm-smmu-regs.h:108-116,130-166):
+//   ARM_SMMU_GR0_IDR0 = 0x20, IDR1 = 0x24
+//   ARM_SMMU_GR0_SMR(n)  = 0x800 + (n << 2)   SMR_VALID = BIT(31), MASK = bits[30:16], SID = bits[14:0]
+//   ARM_SMMU_GR0_S2CR(n) = 0xc00 + (n << 2)   TYPE = bits[17:16] (0 trans, 1 bypass, 2 fault),
+//                                             CBNDX = bits[7:0]
+// The context-bank page arithmetic (a bank's page is (pages + bank) * 4 KiB, CBAR at +0x1000 and
+// CBA2R at +0x1800 inside the GR1 half) is the one this driver already uses to reach the bypass
+// bank; naming it here keeps the teardown readback and the restore from drifting from the writes.
+#define DAGU_SMMU_IDR0 0x0020u
+#define DAGU_SMMU_IDR1 0x0024u
+#define DAGU_SMMU_SMR(n) (0x0800u + ((n) * 0x04u))
+#define DAGU_SMMU_S2CR(n) (0x0C00u + ((n) * 0x04u))
+#define DAGU_SMMU_SMR_VALID (1u << 31)
+#define DAGU_SMMU_SMR_MASK_MASK 0x7FFFu
+#define DAGU_SMMU_SID_MASK 0x7FFFu
+#define DAGU_SMMU_S2CR_TYPE_MASK 0x3u
+#define DAGU_SMMU_S2CR_CBNDX_MASK 0xFFu
+#define DAGU_SMMU_CBAR(bank) (0x1000u + ((bank) * 0x04u))
+#define DAGU_SMMU_CBA2R(bank) (0x1800u + ((bank) * 0x04u))
+#define DAGU_SMMU_CB_PAGE(pages, bank) (((pages) + (bank)) * 0x1000u)
+
 // hsphy@88e3000 -> reg[0] "hsusb_phy_base" 0x110 bytes. Map one page.
 // NEVER map or read 0x088e2000..0x088e2fff: that is "eud_mode_mgr2" inside the
 // qcom,secure-eud-en EUD node, reachable only through SCM IO and XPU-locked to this AP.
@@ -326,6 +348,12 @@
 #define DWC3_GEVNTADRHI(n) (0xC404u + ((n) * 0x10u))
 #define DWC3_GEVNTSIZ(n) (0xC408u + ((n) * 0x10u))
 #define DWC3_GEVNTCOUNT(n) (0xC40Cu + ((n) * 0x10u))
+// Event-buffer size register: INTMASK is bit 31 and the ring length is the low 16 bits
+// (dwc3 core.h:337-338). dwc3_event_buffers_cleanup() (core.c:415-427) detaches the ring by
+// writing INTMASK | SIZE(0) after the address registers are cleared; the device manager needs
+// exactly that before the event-ring memory can be handed to another owner.
+#define DWC3_GEVNTSIZ_INTMASK (1u << 31)
+#define DWC3_GEVNTSIZ_SIZE(n) ((n) & 0xFFFFu)
 
 #define DWC3_DCFG 0xC700u
 #define DWC3_DCTL 0xC704u
@@ -355,6 +383,9 @@
 #define DWC3_DCTL_RUN_STOP (1u << 31)
 
 #define DWC3_DSTS_CONNECTSPD_MASK 0x7u
+// DSTS.DEVCTRLHLT (core.h:485): the device controller reports here that it really halted after
+// RUN_STOP was cleared; dwc3_gadget_run_stop() polls it before declaring the stop complete.
+#define DWC3_DSTS_DEVCTRLHLT (1u << 22)
 
 // GSNPSID is the Synopsys core id; its top half identifies the USB3/USB31 IP.
 #define DWC3_GSNPSID_MASK 0xFFFF0000u
@@ -415,5 +446,28 @@
 #define DWC3_DEV_EVENT_DISCONNECT 0u
 #define DWC3_DEV_EVENT_RESET 1u
 #define DWC3_DEV_EVENT_CONNECT_DONE 2u
+
+// ---------------------------------------------------------------------------------------------
+// Vendor interface (interface 2 of the Apple identity): the DMA carve-out its bulk pair uses.
+//
+// These are offsets inside the console's one physically-contiguous 64 KiB block, which is defined
+// and documented in DaguUsbCdc.h (DAGU_USB_DMA_TOTAL) -- they are named here rather than written as
+// literals at the use site, so the allocation table lives next to the register map it feeds. The
+// block's high half is free in practice: the EP1 IN staging area starts at 0x4000 but is only ever
+// filled DAGU_USB_TX_CHUNK (16 KiB, so up to 0x7FFF) at a time, which leaves 0x8000..0xFFFF to carve.
+//
+//   0xA000..0xA03F  EP3 OUT (dep6) TRB, 64 B aligned, one NORMAL TRB
+//   0xA100..0xA8FF  EP3 OUT RX buffer (2 KiB)
+//   0xB000..0xB03F  EP4 IN  (dep7) TRB, 64 B aligned, room for a data + ZLP chain (2 x 16 B)
+//   0xB100..0xB8FF  EP4 IN  TX staging (2 KiB)
+//
+// Alignment matters: every TRB carries a 64-bit physical buffer address and each cache line the
+// driver cleans or invalidates is 64 bytes, so both the TRB arrays and the buffers are 64 B aligned.
+#define DAGU_USB_DMA_VOUT_TRB_OFF 0xA000u
+#define DAGU_USB_DMA_VOUT_BUF_OFF 0xA100u
+#define DAGU_USB_DMA_VOUT_BUF_BYTES 0x0800u
+#define DAGU_USB_DMA_VIN_TRB_OFF 0xB000u
+#define DAGU_USB_DMA_VIN_BUF_OFF 0xB100u
+#define DAGU_USB_DMA_VIN_BUF_BYTES 0x0800u
 
 #endif  // DAGU_USB_HW_H

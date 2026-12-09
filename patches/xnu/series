@@ -18,6 +18,11 @@ dagu-log-kprintf-panic.patch
 dagu-ufs-storage-runtime.patch
 dagu-gpu-bringup-register.patch
 dagu-audio-addon-mount.patch
+dagu-lockdown-pairtrust-mount.patch
+dagu-lockdown-trace.patch
+dagu-death-report.patch
+dagu-procdiag-export.patch
+dagu-filecat-export.patch
 
 # ---- 生效条目说明 ----
 #
@@ -65,3 +70,87 @@ dagu-audio-addon-mount.patch
 #     ⚠ DaguAudio.driver 从 owner Data 执行，bundle 的 CDHash 必须进 owner trust module：
 #     scripts/dagu/build-dagu-owner-trust.py --extra-cdhash <cdhash>（build-boot.sh 透传
 #     GPU_EXTRA_CDHASH）。
+# dagu-lockdown-pairtrust-mount.patch (30 行, 只动 kern_exec.c)
+#     M3 配对（v48）：把 owner Data 的 /private/var/ngpu/lockdown 联合挂到 /usr/libexec，
+#     让 lockdownd 的**原路径**解析到补丁件（ask_user_to_trust=0x100016278 改成 mov x0,#0;ret，
+#     即「弹窗不可显示时视为用户同意」）。该目录只有 lockdownd 一个文件，其余 292 个条目继续由
+#     下层可见；owner 侧校验 /usr/libexec/amfid（sealed 下层仍可见）与 /usr/libexec/lockdownd
+#     （上层可见）→ stage 5。
+#     自门控：源目录只在 boot addon 真的带了 lockdown/lockdownd 时才存在，缺失即 stage 1/ENOENT
+#     直接返回，GPU/audio-only addon 与既有镜像零影响；不新增 boot arg。
+#     时机（关键）：native_gpu_addon_prepare() 由 native_owner_data_prepare() 在 Data 挂载后调用，
+#     而 load_init_program_at_path() 之后才 exec /sbin/launchd；lockdownd 由 launchd 在更晚的
+#     阶段 spawn，所以首次 exec 前路径已是补丁件（之后每次 respawn 也一样）。
+#     ⚠ v47 的 daemons/com.apple.mobile.lockdown.plist 替换（ProgramArguments 指向 owner Data）
+#     实测无效：launchd 开机就缓存了作业定义，之后改 plist 不影响已缓存的定义（usb.kill 后新
+#     pid 仍跑原二进制）。该 plist 仍留在 addon 里（无害，将来 launchd 时机变化时可能生效），
+#     但验收以 /usr/libexec/lockdownd 的字节为准。
+#     ⚠ 补丁件从 owner Data 执行，CDHash 必须进 owner trust module：
+#     scripts/dagu/dagu-lockdown-pairtrust.py 打印 GPU_EXTRA_CDHASH=…，build-boot.sh 透传。
+
+# dagu-lockdown-trace.patch (117 行, 只动 kern/uipc_syscalls.c)
+#     v32 测量：bind(2)/listen(2)/accept(2) 入口各一行 kprintf，回答「62078 与
+#     /var/run/lockdown.sock 的 listener 是谁的、有没有人 accept」。门控写死，只为 lockdown
+#     目标打印，普通启动日志不增长：
+#       AF_INET 且 ntohs(sin_port)==62078，或 AF_UNIX 且 sun_path 含 "lockdown"
+#     行格式（固定字段，便于 grep）：[lockdtrace] %s pid=%d fam=%d port=%d path=%s fd=%d
+#     %s ∈ bind|listen|accept。bind 失败也打印（那正是「回退 bind 撞 EADDRINUSE」的现场）。
+#     listen/accept 用 sock_getsockname()（bsd/kern/kpi_socket.c，镜像内已有 _sock_getsockname）
+#     取自身 local address，调用点在 syscall 入口、本文件取任何锁之前，故不重排它的锁序；
+#     探针自身不加锁、不改返回值/errno/socket 状态。
+#     三处位置（本树）：bind uipc_syscalls.c:477、listen :517、accept_nocancel :588；
+#     accept(2) 自身（:715）只是转调 accept_nocancel()，故只在唯一实现里打一次，不重复。
+#     依赖 dagu-log-kprintf-panic.patch 打开的 RELEASE kprintf 通道，`log` 回放 msgbuf 可见。
+#     自证：strings kernel.macho | grep lockdtrace。
+# dagu-death-report.patch (48 行, 只动 kern/kern_exit.c 与 kern/kern_sig.c；原提交 42f43dd)
+#     v32 重新纳入：lockdownd 的 main 四个失败门都是 _os_crash() + brk，进程会变僵尸但仍留在
+#     allproc、proc_name() 照样命中，所以「pid 72 存活」不能证明没崩。本补丁让内核自己说出死因：
+#       psignal(): [dagu] sig pid=%d ppid=%d sig=%d comm=%s（限 SIGABRT/SEGV/BUS/ILL/TRAP/KILL）
+#       exit_with_reason(): [dagu] exit pid=%d comm=%s status=%#x sig=%d code=%d reason=%d:%#x
+#                        （限 p_ppid==1，即 launchd 的子进程）
+#     两处各自限 200 行/启动，普通启动日志不增长。自证：strings kernel.macho | grep "\[dagu\] sig"。
+# dagu-procdiag-export.patch (393 行, 只动 kern/proc_info.c；DAGU_PROCDIAG_VERSION=5)
+#     v32 建立、v33 扩充：给 USB 控制台只读的「内核缓冲」版本 proc-info 查询。proc_pidinfo()/
+#     proc_pidfdinfo() 在本文件里是 static（:148-149 的 `static int __attribute__((noinline))`
+#     原型，nm 里是小写 s）且只 copyout 到用户地址，内核内调用者用不了；控制台也不能依赖
+#     struct proc/socket/vnode 布局。故在本文件内用现有 filler 填扁平标量结构：
+#       dagu_proc_summary(pid,&s)       pid/ppid/status/nfiles <- proc_pidbsdinfo()
+#                                       thr + user/system ns   <- proc_pidtaskinfo()
+#                                       + absolutetime_to_nanoseconds（recount 是 mach tick）
+#       dagu_proc_fdlist(pid,out,n,&c)  fd/type                <- proc_fdlist_internal()
+#       dagu_proc_fd_vnode(pid,fd,b,l)  vnode 路径             <- vnode_getwithvid+vn_getpath
+#       dagu_proc_fd_socket(pid,fd,&s)  family/type/proto/state/qlen/incqlen/kind/
+#                                       lport/fport/so         <- fp_get_ftype()+fill_socketinfo()
+#       dagu_proc_thread_state(pid,out,max,&n)  tid/pc/lr/sp/cpsr（v35，最多 16 条）
+#                                       <- get_numthreads/fill_taskthreadlist/task_findtid/
+#                                          thread_get_state(ARM_THREAD_STATE64)
+#                                      v36 每条再带 raw[34]（272B = 68×u32 的原始状态块）与
+#                                      raw_count（内核实际写回的 u32 字数），供 `usb.thr <pid> raw`
+#                                      打印并核对命名字段偏移（该 flavor 下 word30=lr/31=sp/32=pc）
+#       dagu_read_user(pid,addr,buf,len,&n)  进程用户内存切片（v37，≤4096B）
+#                                       <- get_task_map() + vm_map_read_user()
+#                                      （vm_map.h:971；本树该 API 无 out-len，全有或全无：未映射
+#                                       区间返回 KERN_INVALID_ADDRESS → EFAULT(14)，绝不 panic）
+#     只读：proc_find/proc_rele、proc_fdlist_internal 的 fd 锁、fp_get_ftype 的 I/O 引用
+#     （fp_drop 与 proc_pidfdinfo 完全一致）、vnode_getwithvid/vnode_put 与
+#     pid_vnodeinfopath 同法、fill_socketinfo 的 socket 锁；不写任何内核对象。
+#     dpi_status 就是 pbi_status（SZOMB=5 → 僵尸，僵尸/task 已消失时 CPU 三项保持 0，因为
+#     proc_pidtaskinfo 对 proc_task(p) 不做判空）；dfs_so 是 VM_KERNEL_ADDRHASH(socket)，正是
+#     `usb.fd` 用来在 pid 1 与 pid 72 之间比对「listener 是否被继承」的句柄。
+#     v35 线程状态全程走 Mach KPI，不碰 struct thread/proc 内部布局：task_lock 在
+#     fill_taskthreadlist 内、thread_mtx 在 thread_get_state 内，task_findtid 的引用由
+#     thread_deallocate 释放；不停止/唤醒任何线程，取不到状态的线程跳过而不是失败。
+#     控制台侧：package/UsbDagu/DaguUsbCdc.cpp（grep DAGU_PROCDIAG_VERSION，应为 3）。
+# dagu-filecat-export.patch (77 行, 只动 vfs/vfs_syscalls.c)
+#     v34 测量：给 USB 控制台一个只读的内核文件读取口 `usb.cat`。控制台是内核线程、没有自己的 fd，
+#     而定位 lockdownd 卡点需要读它自己的 /private/var/logs/lockdownd.log（以及 os_log/crash report）。
+#     dagu_cat(path, buf, buflen, *outlen, *filesize, offset)：
+#       打开 = FREAD|O_NOFOLLOW（无 O_CREAT / FWRITE / 截断，不改 mode、不碰时间戳）；
+#       关闭 = vnode_close(vp, FREAD, ctx)（与打开同一 flag）；
+#       唯一 I/O = vn_rdwr(UIO_READ, ..., UIO_SYSSPACE) 读进调用方内核缓冲：无 copyout、
+#       无用户地址、无 UIO_WRITE。调用 idiom 与 bsd/kern/kern_exec.c 里本板已有的
+#       native_gpu_addon_equal 完全一致（含 vfs_context_ucred/proc；本树 vn_rdwr 签名是
+#       (cred, int *resid, proc_t)，不是 vfs_context_t）。
+#     buflen 上限 DAGU_CAT_MAX=8192（内核与驱动两侧都 clamp）；每次调用只做一次 vn_rdwr，
+#     大文件由控制台按 offset 分段读，不在持 vnode 锁时循环。
+#     返回 0 时 *outlen=实读字节、*filesize=整文件长度；失败返回 vnode 调用的 errno，并把两者清 0。

@@ -1,0 +1,454 @@
+# dagu: read-only kernel-buffer variants of the proc-info queries the USB console needs
+#       (bsd/kern/proc_info.c, +393 lines, no logic change)
+#
+# Why this exists at all: proc_pidinfo()/proc_pidfdinfo() are *static* to proc_info.c (the protos
+# at :148-149 are `static int __attribute__((noinline))`, and nm confirms `s`, not `S` in the built
+# kernel) and they copyout() into user space, so an in-kernel caller cannot use them. The console
+# also must not depend on struct proc/socket/vnode/thread layouts, so the fillers are reached from
+# inside this file and only flat scalar structs cross the boundary:
+#
+#   dagu_proc_summary(pid,&s)          -> struct dagu_proc_summary
+#        pid/ppid/status/nfiles          <- proc_pidbsdinfo()
+#        threadnum + user/system ns      <- proc_pidtaskinfo() + absolutetime_to_nanoseconds()
+#   dagu_proc_fdlist(pid,out,n,&count)  -> struct dagu_fd_entry   <- proc_fdlist_internal()
+#   dagu_proc_fd_vnode(pid,fd,buf,len)  -> vnode path string      <- vnode_getwithvid+vn_getpath
+#   dagu_proc_fd_socket(pid,fd,&s)      -> struct dagu_fd_socket  <- fp_get_ftype+fill_socketinfo()
+#   dagu_proc_thread_state(pid,out,max,&n) -> struct dagu_thr_rec[]  (v35/v36)
+#   dagu_read_user(pid,addr,buf,len,&n) -> user-memory slice (v37)
+#        <- get_task_map() + vm_map_read_user() (vm_map.h:971)
+#        tid/pc/lr/sp/cpsr              <- get_numthreads+fill_taskthreadlist+task_findtid
+#                                          + thread_get_state(ARM_THREAD_STATE64) under Mach KPIs
+#
+# Read-only by construction: proc_find/proc_rele, the fd lock inside proc_fdlist_internal, the I/O
+# reference fp_get_ftype takes (dropped with fp_drop exactly as proc_pidfdinfo does), the vnode
+# reference vnode_getwithvid/vnode_put exactly as pid_vnodeinfopath does, the socket lock
+# fill_socketinfo takes, and for threads task_lock inside fill_taskthreadlist + thread_mtx inside
+# thread_get_state with the reference task_findtid took dropped by thread_deallocate -- nothing is
+# written to any kernel object and no thread is stopped, poked or resumed. No lock is held across
+# the whole helper: every KPI takes and drops its own.
+#
+# v32 fields: dpi_status is pbi_status as is (SZOMB=5 => zombie: a crashed lockdownd that called
+#   _os_crash()+brk stays in allproc and proc_name() still names it); dfs_so =
+#   VM_KERNEL_ADDRHASH(socket) -- the handle `usb.fd` compares between pid 1 and pid 72.
+# v33 fields: dpi_threadnum + dpi_user_ns/dpi_system_ns (recount times are mach ticks, converted
+#   here so the console prints milliseconds without guessing a timebase; a zombie or a task that is
+#   gone keeps them zero because proc_pidtaskinfo() dereferences proc_task(p) unguarded);
+#   dagu_proc_fd_vnode() names a vnode fd's file.
+# v35: dagu_proc_thread_state() -- per-thread ARM_THREAD_STATE64 (pc/lr/sp/cpsr) through
+#   get_numthreads/fill_taskthreadlist/task_findtid/thread_get_state; max 16 records; a thread that
+#   vanishes mid-loop or refuses its state is skipped, never fatal.
+# v36: each record also carries the raw ARM_THREAD_STATE64 block (34 uint64 = 68 uint32 words)
+#   plus dtr_raw_count, so the console can print the bytes it actually got and check the named
+#   pc/lr/sp offsets against them (word 30 = lr, 31 = sp, 32 = pc for this flavor).
+# v37: dagu_read_user() -- one all-or-nothing read of a foreign process map through the tree's own
+#   vm_map_read_user() (no out-length in this tree: *outlen is len or 0, KERN_INVALID_ADDRESS for
+#   an unmapped range comes back as EFAULT 14, never a panic). 4 KiB cap. The header declares
+#   that API only under MACH_KERNEL_PRIVATE, so the patch carries the one-line prototype --
+#   the symbol itself is exported (nm: S _vm_map_read_user).
+#
+# Console side: package/UsbDagu/DaguUsbCdc.cpp (grep DAGU_PROCDIAG_VERSION; it is 5).
+--- a/bsd/kern/proc_info.c
++++ b/bsd/kern/proc_info.c
+@@ -58,6 +58,9 @@
+ #include <mach/vm_param.h>
+ #include <kern/task.h>
+ #include <kern/kalloc.h>
++#include <kern/clock.h>         /* absolutetime_to_nanoseconds(): CPU times are mach ticks */
++#include <kern/thread.h>        /* thread_t, task_findtid/thread_deallocate: usb.thr */
++#include <mach/arm/thread_status.h> /* arm_thread_state64_t, ARM_THREAD_STATE64(_COUNT) */
+ #include <kern/assert.h>
+ #include <kern/policy_internal.h>
+ #include <kern/exc_guard.h>
+@@ -3992,3 +3995,392 @@ proc_set_dyld_images(int pid, user_addr_t buffer, uint32_t buffersize, int32_t *
+ 	*retval = 0;
+ 	return 0;
+ }
++
++/*
++ * UniXNU dagu (v32 measurement): the three read-only queries the dagu USB console needs, written
++ * into a kernel buffer. They exist because proc_pidinfo()/proc_pidfdinfo() are static to this file
++ * (see the `static int __attribute__((noinline))` protos above) and copyout() to user space, so an
++ * in-kernel caller cannot use them -- and package/UsbDagu's console must not depend on struct
++ * proc/socket layouts. Each helper takes exactly the references and locks the existing code takes
++ * (proc_find/proc_rele, proc_fdlist_internal's fd lock, fp_get_ftype's I/O reference with fp_drop,
++ * fill_socketinfo's socket lock) and only copies values out: no syscall behaviour, return value or
++ * kernel state is changed.
++ *
++ * The flat structs below are the console's ABI; they are mirrored verbatim in
++ * package/UsbDagu/DaguUsbCdc.cpp (grep DAGU_PROCDIAG_VERSION). Change both or neither.
++ */
++#define DAGU_PROCDIAG_VERSION 2
++#define DAGU_PROCDIAG_MAXFDS  64
++
++struct dagu_proc_summary {
++	uint32_t dpi_pid;
++	uint32_t dpi_ppid;
++	uint32_t dpi_status;    /* pbi_status; SZOMB (5) means the pid is a zombie */
++	uint32_t dpi_nfiles;    /* 0 for a zombie: p_fd is already gone */
++	uint32_t dpi_threadnum; /* v33: task thread count (0 when the task is gone) */
++	uint32_t dpi_rsvd;      /* keeps the two uint64 below 8-byte aligned */
++	uint64_t dpi_user_ns;   /* v33: total user time, nanoseconds */
++	uint64_t dpi_system_ns; /* v33: total system time, nanoseconds */
++};
++
++struct dagu_fd_entry {
++	int32_t  dfe_fd;
++	uint32_t dfe_type;      /* proc_fdtype: DTYPE_* (PROX_FDTYPE_* in the console) */
++};
++
++struct dagu_fd_socket {
++	int32_t  dfs_fd;
++	int32_t  dfs_family;
++	int32_t  dfs_type;
++	int32_t  dfs_protocol;
++	int32_t  dfs_state;
++	int32_t  dfs_qlen;
++	int32_t  dfs_incqlen;
++	int32_t  dfs_kind;      /* SOCKINFO_GENERIC/IN/TCP/UN */
++	uint32_t dfs_lport;     /* host order (in_sockinfo keeps them in network order) */
++	uint32_t dfs_fport;     /* host order */
++	uint64_t dfs_so;        /* opaque handle: VM_KERNEL_ADDRHASH(socket) */
++};
++
++/* in_sockinfo's insi_lport/insi_fport hold the 16-bit network-order values, widened to int. */
++static uint32_t
++dagu_ntoh16(uint32_t value)
++{
++	return ((value & 0xffu) << 8) | ((value >> 8) & 0xffu);
++}
++
++int
++dagu_proc_summary(int pid, struct dagu_proc_summary *out)
++{
++	struct proc_bsdinfo info;
++	proc_t p;
++	int error;
++
++	if (out == NULL) {
++		return EINVAL;
++	}
++	p = proc_find(pid);
++	if (p == PROC_NULL) {
++		return ESRCH;
++	}
++	/* Same zombie flag proc_pidinfo() computes before calling this: it guards p_fd.fd_nfiles. */
++	error = proc_pidbsdinfo(p, &info, (p->p_stat == SZOMB) ? 1 : 0);
++	if (error == 0) {
++		bzero(out, sizeof(*out));
++		out->dpi_pid = (uint32_t)info.pbi_pid;
++		out->dpi_ppid = (uint32_t)info.pbi_ppid;
++		out->dpi_status = info.pbi_status;
++		out->dpi_nfiles = info.pbi_nfiles;
++	}
++	/* v33: CPU time + thread count from the same fill proc_pidinfo(PROC_PIDTASKINFO) uses.
++	 * The task must exist: proc_pidtaskinfo() dereferences proc_task(p) unguarded, so a zombie
++	 * (p_fd already gone) keeps all three at zero instead of being sampled. */
++	if (error == 0 && p->p_stat != SZOMB && proc_task(p) != TASK_NULL) {
++		struct proc_taskinfo ti;
++		uint64_t user_ns = 0;
++		uint64_t system_ns = 0;
++
++		if (proc_pidtaskinfo(p, &ti) == 0) {
++			/* recount times are mach absolute time, i.e. ticks of this SoC's timebase. */
++			absolutetime_to_nanoseconds(ti.pti_total_user, &user_ns);
++			absolutetime_to_nanoseconds(ti.pti_total_system, &system_ns);
++			out->dpi_user_ns = user_ns;
++			out->dpi_system_ns = system_ns;
++			out->dpi_threadnum = (uint32_t)ti.pti_threadnum;
++		}
++	}
++	proc_rele(p);
++	return error;
++}
++
++int
++dagu_proc_fdlist(int pid, struct dagu_fd_entry *out, int maxfds, int *count)
++{
++	struct proc_fdinfo fds[DAGU_PROCDIAG_MAXFDS];
++	proc_t p;
++	size_t n, i;
++
++	if (out == NULL || count == NULL || maxfds <= 0) {
++		return EINVAL;
++	}
++	if (maxfds > DAGU_PROCDIAG_MAXFDS) {
++		maxfds = DAGU_PROCDIAG_MAXFDS;
++	}
++	*count = 0;
++	p = proc_find(pid);
++	if (p == PROC_NULL) {
++		return ESRCH;
++	}
++	/* The static filler, not the copyout()-ing proc_pidfdlist(): it writes a kernel array. */
++	n = proc_fdlist_internal(p, fds, (size_t)maxfds);
++	for (i = 0; i < n; i++) {
++		out[i].dfe_fd = fds[i].proc_fd;
++		out[i].dfe_type = fds[i].proc_fdtype;
++	}
++	*count = (int)n;
++	proc_rele(p);
++	return 0;
++}
++
++/*
++ * v33: the path of one vnode fd, for `usb.fd` -- a stuck lockdownd is usually named by the file it
++ * was last reading (a plist, a directory, a socket that is not a socket). Same vnode idiom as
++ * pid_vnodeinfopath(): hold the vnode by id for the duration of the copy, then put it. The caller
++ * buffer is NUL-terminated in place; `outlen` bounds it exactly like MAXPATHLEN does there.
++ */
++int
++dagu_proc_fd_vnode(int pid, int fd, char *out, int outlen)
++{
++	struct fileproc *fp = NULL;
++	vnode_t vp;
++	proc_t p;
++	int count;
++	int error;
++
++	if (out == NULL || outlen <= 0) {
++		return EINVAL;
++	}
++	out[0] = '\0';
++	p = proc_find(pid);
++	if (p == PROC_NULL) {
++		return ESRCH;
++	}
++	error = fp_get_ftype(p, fd, DTYPE_VNODE, EBADF, &fp);
++	if (error == 0) {
++		vp = (vnode_t)fp_get_data(fp);
++		if (vnode_getwithvid(vp, vnode_vid(vp)) != 0) {
++			error = ENOENT;         /* vnode is being recycled: no name to report */
++		} else {
++			count = outlen;
++			vn_getpath(vp, out, &count);
++			out[outlen - 1] = '\0';
++			vnode_put(vp);
++		}
++		fp_drop(p, fd, fp, 0);
++	}
++	proc_rele(p);
++	return error;
++}
++
++/*
++ * v35: one record per thread of a process, for `usb.thr` -- the reading that says *where* a stuck
++ * process is waiting (a mach_msg trap, a psynch wait, kevent, a vnode read all look different in
++ * PC/LR/SP, and the console resolves the address offline against the binary it already knows).
++ *
++ * Everything here goes through Mach KPIs, never through struct proc/thread layouts:
++ *   get_numthreads()        counts (bsd/sys/bsdtask_info.h)
++ *   fill_taskthreadlist()   writes the task's 64-bit thread ids under task_lock
++ *   task_findtid()          maps one id to a thread_t and takes +1 reference (kern/task.h)
++ *   thread_get_state()      ARM_THREAD_STATE64 -> arm_thread_state64_t (kern/thread_act.c:669;
++ *                           no prototype in a header for the KERNEL_SERVER build, so it is
++ *                           declared below exactly as that file declares it)
++ *   thread_deallocate()     drops the reference task_findtid took
++ * Only reads: no state is set, no thread is stopped or resumed, and no lock is held across the
++ * whole loop (task_lock lives inside fill_taskthreadlist, thread_mtx inside thread_get_state).
++ * A thread that disappears between the two calls is skipped; a state fetch that fails is skipped,
++ * so *count is simply smaller. ARM64 only, which is the only thing this board builds.
++ */
++#define DAGU_THR_MAX 16
++
++struct dagu_thr_rec {
++	uint64_t dtr_tid;
++	uint64_t dtr_pc;
++	uint64_t dtr_lr;
++	uint64_t dtr_sp;
++	uint32_t dtr_cpsr;      /* PSTATE at the point the state was saved */
++	uint32_t dtr_pad;       /* explicit padding: keep the record 8-byte aligned on both sides */
++	/*
++	 * v36: the state block exactly as thread_get_state() wrote it, 34 uint64 words = 272 bytes =
++	 * the 68 uint32 words of ARM_THREAD_STATE64 (x[29], fp, lr, sp, pc, cpsr|flags<<32). Word
++	 * index 30 is lr, 31 sp, 32 pc when the flavor really is arm_thread_state64; printing it lets
++	 * the console check that against the named fields instead of trusting this file's offsets.
++	 */
++	uint64_t dtr_raw[34];
++	uint32_t dtr_raw_count; /* uint32 words the kernel actually reported in *state_count */
++	uint32_t dtr_rsvd;      /* keeps the record 8-byte aligned */
++};
++
++/* osfmk/kern/thread_act.c:669 -- the KERNEL_SERVER build declares this only in that file. */
++extern kern_return_t thread_get_state(thread_t thread, int flavor, thread_state_t state,
++    mach_msg_type_number_t *state_count);
++
++int
++dagu_proc_thread_state(int pid, struct dagu_thr_rec *out, int max, int *count)
++{
++	uint64_t tids[DAGU_THR_MAX];
++	thread_t th;
++	task_t task;
++	proc_t p;
++	int nbytes;
++	int nthreads;
++	int i;
++
++	if (out == NULL || count == NULL || max <= 0) {
++		return EINVAL;
++	}
++	if (max > DAGU_THR_MAX) {
++		max = DAGU_THR_MAX;
++	}
++	*count = 0;
++	p = proc_find(pid);
++	if (p == PROC_NULL) {
++		return ESRCH;
++	}
++	task = proc_task(p);
++	if (task == TASK_NULL) {
++		proc_rele(p);
++		return ESRCH;
++	}
++	nthreads = get_numthreads(task);
++	if (nthreads > max) {
++		nthreads = max;
++	}
++	if (nthreads <= 0) {
++		proc_rele(p);
++		return 0;               /* no threads is an answer, not an error */
++	}
++	nbytes = fill_taskthreadlist(task, tids, nthreads, true);
++	nthreads = nbytes / (int)sizeof(uint64_t);
++	for (i = 0; i < nthreads && i < DAGU_THR_MAX; i++) {
++		arm_thread_state64_t st;
++		mach_msg_type_number_t scount = ARM_THREAD_STATE64_COUNT;
++
++		th = task_findtid(task, tids[i]);
++		if (th == THREAD_NULL) {
++			continue;
++		}
++		bzero(&st, sizeof(st));
++		if (thread_get_state(th, ARM_THREAD_STATE64, (thread_state_t)&st, &scount) ==
++		    KERN_SUCCESS) {
++			size_t raw_bytes = sizeof(st);
++
++			out[*count].dtr_tid = tids[i];
++			out[*count].dtr_pc = st.pc;
++			out[*count].dtr_lr = st.lr;
++			out[*count].dtr_sp = st.sp;
++			out[*count].dtr_cpsr = st.cpsr;
++			out[*count].dtr_pad = 0;
++			/* v36: the whole state block, byte for byte, so the console can verify the field
++			 * offsets above against what the kernel really returned (and see raw_count when
++			 * the flavor wrote fewer words than ARM_THREAD_STATE64_COUNT). */
++			if ((size_t)scount * sizeof(uint32_t) < raw_bytes) {
++				raw_bytes = (size_t)scount * sizeof(uint32_t);
++			}
++			bzero(out[*count].dtr_raw, sizeof(out[*count].dtr_raw));
++			bcopy(&st, out[*count].dtr_raw, raw_bytes);
++			out[*count].dtr_raw_count = (uint32_t)scount;
++			out[*count].dtr_rsvd = 0;
++			(*count)++;
++		}
++		thread_deallocate(th);
++	}
++	proc_rele(p);
++	return 0;
++}
++
++/*
++ * v37: read a slice of a *process's* user memory, for `usb.mem` / `usb.mach`. Once the thread state
++ * is trustworthy (v36 verified pc==raw[32]) the next question is what the blocked syscall/trap was
++ * pointed at: on arm64 that is x0 in the saved state, and for a Mach message wait x0 is the
++ * mach_msg_header_t in the caller's address space -- whose msgh_id names the MIG routine nobody
++ * answered.
++ *
++ * The API is the one this tree provides: bsd/kern/proc_info.c already includes <vm/vm_map.h>, and
++ * vm_map_read_user() (vm_map.h:971, vm_map.c:19636) copies from a foreign map into a kernel buffer
++ * by vm_map_switch()ing to it around a copyin. It is read-only by definition -- there is no write
++ * counterpart in this helper -- and it fails with KERN_INVALID_ADDRESS for an unmapped or
++ * unreadable range, which is reported as EFAULT and never as a panic.
++ *
++ * Note the real signature has no out-length: vm_map_read_user(map, src, dst, size) is all-or-
++ * nothing, so *outlen is either `len` or 0.
++ */
++#define DAGU_MEM_MAX 4096
++
++/*
++ * osfmk/vm/vm_map.h:971 declares this only under MACH_KERNEL_PRIVATE (a bsd/ TU does not define
++ * it), yet the function is exported -- nm shows `S _vm_map_read_user` -- and it is the tree's own
++ * foreign-map reader (vm_map.c:19636: vm_map_switch + copyin + vm_map_switch back). Declared here
++ * exactly as that header has it, the same way thread_get_state is declared above.
++ */
++extern kern_return_t vm_map_read_user(vm_map_t map, vm_map_offset_t src_addr, void *dst_p,
++    vm_size_t size);
++
++int
++dagu_read_user(int pid, uint64_t addr, void *buf, size_t len, size_t *outlen)
++{
++	vm_map_t map;
++	kern_return_t kr;
++	task_t task;
++	proc_t p;
++
++	if (buf == NULL || outlen == NULL || len == 0 || len > DAGU_MEM_MAX || addr == 0) {
++		return EINVAL;
++	}
++	*outlen = 0;
++	p = proc_find(pid);
++	if (p == PROC_NULL) {
++		return ESRCH;
++	}
++	task = proc_task(p);
++	if (task == TASK_NULL) {
++		proc_rele(p);
++		return ESRCH;
++	}
++	map = get_task_map(task);
++	if (map == VM_MAP_NULL) {
++		proc_rele(p);
++		return ESRCH;
++	}
++	/* Takes its own reference on the map while it is switched in; we hold only the proc ref. */
++	kr = vm_map_read_user(map, (vm_map_offset_t)addr, buf, (vm_size_t)len);
++	if (kr == KERN_SUCCESS) {
++		*outlen = len;
++	}
++	proc_rele(p);
++	return (kr == KERN_SUCCESS) ? 0 : EFAULT;
++}
++
++int
++dagu_proc_fd_socket(int pid, int fd, struct dagu_fd_socket *out)
++{
++	struct socket_info si;
++	struct fileproc *fp = NULL;
++	socket_t so;
++	proc_t p;
++	int error;
++
++	if (out == NULL) {
++		return EINVAL;
++	}
++	p = proc_find(pid);
++	if (p == PROC_NULL) {
++		return ESRCH;
++	}
++	error = fp_get_ftype(p, fd, DTYPE_SOCKET, ENOTSOCK, &fp);
++	if (error == 0) {
++		so = (socket_t)fp_get_data(fp);
++		bzero(&si, sizeof(si));
++		error = fill_socketinfo(so, &si);
++		if (error == 0) {
++			bzero(out, sizeof(*out));
++			out->dfs_fd = fd;
++			out->dfs_family = si.soi_family;
++			out->dfs_type = si.soi_type;
++			out->dfs_protocol = si.soi_protocol;
++			out->dfs_state = si.soi_state;
++			out->dfs_qlen = si.soi_qlen;
++			out->dfs_incqlen = si.soi_incqlen;
++			out->dfs_kind = si.soi_kind;
++			out->dfs_so = si.soi_so;
++			if (si.soi_kind == SOCKINFO_TCP) {
++				out->dfs_lport = dagu_ntoh16(
++				    (uint32_t)si.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
++				out->dfs_fport = dagu_ntoh16(
++				    (uint32_t)si.soi_proto.pri_tcp.tcpsi_ini.insi_fport);
++			}
++		}
++		fp_drop(p, fd, fp, 0);
++	}
++	proc_rele(p);
++	return error;
++}

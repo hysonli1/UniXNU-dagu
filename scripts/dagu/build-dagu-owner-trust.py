@@ -40,6 +40,13 @@ def main():
 
     parser.add_argument('--extra-cdhash', action='append', default=[],
                         help='额外的 CDHash（例如诊断探针），可重复')
+    # Entry byte 22 of TrustCacheEntry2_t (EXTERNAL_HEADERS/TrustCache/RawTypes.h:94-101). It stays 0
+    # (the historic value of this script, and the one every extra CDHash got until v49) unless named
+    # here: AMFI evaluates a per-category launch-constraint template, and 0 reads as unassigned.
+    parser.add_argument('--entry-constraint-category', action='append', default=[],
+                        metavar='CDHASH:VALUE',
+                        help='constraintCategory (0..255) for the entry whose CDHash starts with CDHASH; '
+                             'repeatable, every entry not named here keeps 0')
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
 
@@ -67,10 +74,27 @@ def main():
     if len(hashes) != len(set(wanted)):
         raise SystemExit('duplicate CDHash in the plugin build')
 
+    categories = {}
+    for spec in args.entry_constraint_category:
+        prefix, separator, value = spec.partition(':')
+        if not separator:
+            raise SystemExit('--entry-constraint-category wants CDHASH:VALUE, got %r' % spec)
+        try:
+            category = int(value, 0)
+        except ValueError:
+            raise SystemExit('constraintCategory %r is not a number' % value)
+        if not 0 <= category <= 0xFF:
+            raise SystemExit('constraintCategory %d is outside 0..255' % category)
+        matches = [h for h in hashes if h.hex().startswith(prefix.lower())]
+        if len(matches) != 1:
+            raise SystemExit('--entry-constraint-category %s: %r matches %d CDHashes, want exactly one'
+                             % (spec, prefix, len(matches)))
+        categories[matches[0]] = category
+
     identifier = uuid.uuid5(uuid.NAMESPACE_URL,
                             'org.blu-sharky.adreno-metal:' + ''.join(h.hex() for h in hashes))
     owner = struct.pack('<I16sI', 2, identifier.bytes, len(hashes))
-    owner += b''.join(h + bytes([2, 0, 0, 0]) for h in hashes)
+    owner += b''.join(h + bytes([2, 0, categories.get(h, 0), 0]) for h in hashes)
 
     ordered = [owner, *modules]
     # The module table is "u32 count" followed by count u32 offsets; the modules start right after
@@ -90,6 +114,9 @@ def main():
     print(f'owner trust bundle: {args.output} ({len(blob)} bytes, {len(ordered)} modules)')
     for name, value in zip(names, wanted):
         print(f'  {name:7s} {value}')
+    for h in hashes:
+        if h in categories:
+            print(f'  category {h.hex()} = {categories[h]}')
     print(f'  base    {args.bundle} sha256 {hashlib.sha256(base).hexdigest()[:16]}… (modules unchanged)')
 
 

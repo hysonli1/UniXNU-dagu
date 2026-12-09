@@ -1,0 +1,109 @@
+# dagu: one read-only in-kernel file read for the USB console (`usb.cat`)
+#       (bsd/vfs/vfs_syscalls.c, +77 lines, no behaviour change)
+#
+# Why: the console lives in the kernel and has no fd of its own to read a path with, but the
+# boot-time diagnosis of lockdownd needs exactly that -- its own /private/var/logs/lockdownd.log,
+# an os_log archive, a crash report. dagu_cat() is that reader and it can only read:
+#
+#   * open is FREAD | O_NOFOLLOW -- no O_CREAT, no FWRITE, no truncation, no mode, no timestamps;
+#   * close is vnode_close(vp, FREAD, ctx) -- the same flag the open carried;
+#   * the only I/O request built is vn_rdwr(UIO_READ, ..., UIO_SYSSPACE, ...) into the caller's
+#     kernel buffer: no copyout, no user address, no UIO_WRITE anywhere.
+#
+# Idiom: the one this board already uses in bsd/kern/kern_exec.c (native_gpu_addon_equal):
+# vnode_open / vnode_size / vn_rdwr(UIO_READ, ..., IO_NOAUTH, vfs_context_ucred(ctx),
+# vfs_context_proc(ctx)) / vnode_close. Note this tree's vn_rdwr takes (cred, int *resid, proc_t),
+# not a vfs_context_t -- the call passes the context's cred and proc, which is what that helper
+# takes apart internally (vfs_vnops.c:915 builds the context from them).
+#
+# API: int dagu_cat(const char *path, char *buf, size_t buflen, size_t *outlen,
+#                   uint64_t *filesize, uint64_t offset);
+#   0 on success with *outlen bytes in buf and the whole file size in *filesize; otherwise the
+#   errno of the first failing vnode call (ENOENT 2 / EACCES 13 are the common ones), with
+#   *outlen and *filesize left at 0 so the console never prints a stale length.
+#   buflen is capped at DAGU_CAT_MAX (8192) on both sides; one vn_rdwr call per invocation, so no
+#   vnode lock is held across a loop and a huge file is read slice by slice from the console.
+#
+# Console side: package/UsbDagu/DaguUsbCdc.cpp (`usb.cat <path> [maxlen] [offset]`).
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -14764,3 +14764,79 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+ 
+ 	return error;
+ }
++
++/*
++ * UniXNU dagu (v34 measurement): one read-only file read for the USB console.
++ *
++ * Why here: the console (package/UsbDagu) runs in the kernel and has no file descriptor of its own
++ * to read a path with -- open(2) is a process syscall -- so the boot-time diagnostics that need to
++ * look at a file (lockdownd's own log, an os_log archive, a crash report) need an in-kernel reader.
++ * This is that reader, and it can only read: the open carries FREAD|O_NOFOLLOW and nothing else
++ * (no O_CREAT, no FWRITE, no truncation), the vnode is closed with the same FREAD flag, and the
++ * only I/O request built is UIO_READ into the caller's kernel buffer. It never writes, creates,
++ * changes a mode or touches a timestamp.
++ *
++ * Idiom: the same one package/Audio's native_gpu_addon_equal() in bsd/kern/kern_exec.c already uses
++ * on this board -- vnode_open/vnode_size/vn_rdwr(UIO_READ, ..., IO_NOAUTH, vfs_context_ucred,
++ * vfs_context_proc)/vnode_close -- so nothing here is a new kernel pattern. `buf` is a kernel
++ * buffer (UIO_SYSSPACE), so no copyout and no user address is ever formed; `buflen` is capped at
++ * DAGU_CAT_MAX by the caller and re-checked here.
++ *
++ * Returns 0 on success with *outlen bytes in buf and the whole file's size in *filesize; any other
++ * value is the errno of the first failing vnode call (ENOENT for a missing path is the common one),
++ * with *outlen/*filesize left at 0 so a caller never prints a stale length.
++ */
++#define DAGU_CAT_MAX 8192
++
++int
++dagu_cat(const char *path, char *buf, size_t buflen, size_t *outlen,
++    uint64_t *filesize, uint64_t offset)
++{
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx;
++	off_t size = 0;
++	int length;
++	int resid = 0;
++	int error;
++
++	if (path == NULL || buf == NULL || outlen == NULL || filesize == NULL) {
++		return EINVAL;
++	}
++	*outlen = 0;
++	*filesize = 0;
++	if (buflen == 0 || buflen > DAGU_CAT_MAX) {
++		return EINVAL;
++	}
++	ctx = vfs_context_current();
++	if (ctx == NULL) {
++		return EINVAL;
++	}
++	/* Read-only open: FREAD and O_NOFOLLOW, never O_CREAT/O_TRUNC/FWRITE. */
++	error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (error != 0) {
++		return error;
++	}
++	if ((error = vnode_size(vp, &size, ctx)) == 0) {
++		*filesize = (uint64_t)size;
++		if (offset < (uint64_t)size) {
++			const uint64_t avail = (uint64_t)size - offset;
++
++			length = (int)((avail < (uint64_t)buflen) ? avail : (uint64_t)buflen);
++			/* One read, one vnode lock window; no loop, nothing held across it. */
++			error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, length, (off_t)offset,
++			    UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++			    vfs_context_proc(ctx));
++			if (error == 0) {
++				*outlen = (size_t)(length - resid);
++			}
++		}
++	}
++	{
++		const int close_error = vnode_close(vp, FREAD, ctx);
++
++		if (error == 0) {
++			error = close_error;
++		}
++	}
++	return error;
++}
