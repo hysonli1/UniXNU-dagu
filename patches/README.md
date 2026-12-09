@@ -1,7 +1,7 @@
 # 补丁索引（`patches/`）
 
-> 最后更新：2026-12-07。共 **10 个补丁文件**：5 个走 `xnu/series`（device 层）生效、
-> 3 个由显示组件脚本内应用、2 个由 GPU 插件/转换器构建脚本应用。
+> 最后更新：2026-12-10。共 **11 个补丁文件**：5 个走 `xnu/series`（device 层）生效、
+> 4 个由显示组件脚本内应用、2 个由 GPU 插件/转换器构建脚本应用。
 > 另有 4 条外部补丁经 series 的 `component:` / `arch:` 前缀引用，文件不在本目录。
 > 命名统一为 `dagu-<模块>-<作用>.patch`：`build-`（构建输入）、`display-`、`ufs-`、`gpu-`、`log-`。
 
@@ -14,8 +14,10 @@
 | | `xnu/dagu-log-kprintf-panic.patch` | 471 | `xnu/series` | 生效 |
 | | `xnu/dagu-ufs-storage-runtime.patch` | 14 | `xnu/series` | 生效 |
 | | `xnu/dagu-gpu-bringup-register.patch` | 17 | `xnu/series` | 生效 |
-| **显示组件** | `dagu-display-frameinfo.patch` | 19 | `scripts/dagu/dagu-gop-display.py:81` 的 `BOARD_PATCHES` | 生效 |
+| **显示组件** | `dagu-display-frameinfo.patch` | 19 | `scripts/dagu/dagu-gop-display.py:121` 的 `BOARD_PATCHES` | 生效 |
 | | `dagu-display-softguard.patch` | 40 | 同上 | 生效 |
+| | `dagu-display-writecombine.patch` | 28 | 同上 | 生效 |
+| | `dagu-display-vsync60.patch` | 102 | 同上 | 生效 |
 | **GPU（Metal 前端/转换器）** | `dagu-gpu-metal-frontend-ios17-xr10.patch` | 68 | `scripts/dagu/dagu-gpu-metal-plugin-variant.py:55`，打到 staging 的 `NativeBridgeMetalFrontend.mm` | 生效 |
 | | `dagu-gpu-metal2vulkan-floor-a6xx.patch` | 38 | `scripts/dagu/dagu-gpu-metal-bridge-variant.py:36`，打到 staging 的 translator 树 | 生效 |
 
@@ -73,6 +75,8 @@ component:XnuPrelink/patches/*.patch 跳到组件目录
 | `dagu-display-video-physical.patch` | **两件事（2026-12-07 与日志补丁联动重写为 83 行）**：① `initialize_screen()` 强制 `makeMapping = TRUE`——固件交出的帧缓冲基址不带物理位标记，原逻辑会把物理地址当虚拟地址解引用；② **本文件拥有 `dagu_video_console_active` 符号定义**（`video_console.c`），`vcputc_options()` 热路径从“每个字符都 `PE_parse_boot_argn` 扫一遍 boot 命令行”降为一条 relaxed 原子读；写者是 `pe_kprintf.c:STARTUP(TUNABLES)` 与 `DaguDisplayGlue.cpp`（首帧桌面释放控制台时清零）。serial 与 msgbuf 输出不受此开关影响。与 `dagu-log-kprintf-panic.patch` 强绑定：后者 gate 的就是这个符号，所以本补丁必须排在它**之前** |
 | `dagu-display-frameinfo.patch` | selector 74 的答案从 `count=0 + Unsupported` 改为 `count=1 + Success`（`e5.toml` findings R388-R390 证明后者才是桌面合成需要的；前者会让 UI 会话几帧后卡住）。附带前 8 次的 `DAGU-FRAMEINFO` 诊断打印 |
 | `dagu-display-softguard.patch` | slot 211 / 306 两个软保护桩。调用方都丢弃返回值（反汇编确认），不填结构、不造 surface，只为让虚表遍历通过；同版本参考机 `e5` 也是这么做的（`e5.toml:592,596`） |
+| `dagu-display-writecombine.patch` | 为 GOP 目标 framebuffer 映射启用 `gop-dst-wc=1` Write-Combine 映射 |
+| `dagu-display-vsync60.patch` | 修复 `vsync=60` 落在 `hz > 60` / `hz <= 60` 门槛缝隙的问题：`registerService` 放宽至 `hz >= 60`、`getRefreshAttributes` 改为 `hz < 60`，并用 250 ms 低频 watch 兜底首帧前注册的客户端（v51 实机验收：`backboardd` 空闲 CPU `31.3% → 9.6%`，消除 `ll` 旋转 25s 卡死） |
 | `dagu-gpu-metal-frontend-ios17-xr10.patch` | iPadOS 17 的 Adreno 650 Metal 前端：XR10 550..555 颜色附件在 render pipeline descriptor 里映射成 `MTLPixelFormatRGBA16Float`（metal2vulkan 拒 framebuffer-fetch 与 550..555 混合，也分配不了这类 target）；补 `newFunctionWithName:constantValues:pipelineLibrary:error:` SPI（忽略 pipeline library）；render server（`backboardd`）保持 `renderStderr=false`，否则重开 fd 2 触发 EXC_GUARD ns=25 code=0xdd；`gFirstProblem` 200→720 B、`GpuTraceProblem` 2→6 段，让完整拒绝文本进内核 GPU ring |
 | `dagu-gpu-metal2vulkan-floor-a6xx.patch` | `storageBuffer8BitAccess` 从 REQUIRED 移到 OPTIONAL（Adreno 6xx 无 8-bit storage buffer，Turnip 在 a6xx 报 false；Metal 也没有。缺它时 runtime 用 word 组合取值，所有 profile 都允许），并删掉 `tests/floor.rs` 里对应的 REQUIRED 用例 |
 

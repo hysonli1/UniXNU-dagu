@@ -1,0 +1,102 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -536,11 +536,14 @@
+     // The refresh tick runs on the family's work loop, the loop of the command gate that registers and removes the vsync clients, so the
+     // client queue (kLegacyVsyncClients) never changes while the sender walks it.
+     IOTimerEventSource *vsyncTimer=nullptr;
+-    uint64_t vsyncInterval=0,vsyncNext=0,vsyncPllAnchor=0,vsyncPllMaxSlew=0;
++    // dagu: the idle watch (armVsyncWatch below) re-arms this same timer every 250 ms, so a client that registers after the last
++    // swap is still served. It reuses vsyncTimer instead of owning a second event source: no extra allocation, and stopVsync()
++    // stays the single teardown (cancel, remove from the work loop, release).
++    uint64_t vsyncInterval=0,vsyncNext=0,vsyncPllAnchor=0,vsyncPllMaxSlew=0,vsyncWatchInterval=0;
+     uint64_t latchLeadAbs=0,latchPollAbs=0;
+     uint64_t latchCoarseSleeps=0,latchFinePolls=0,latchCoarseOvershoots=0;
+     unsigned vsyncHz=0;
+-    bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;
++    bool vsyncArmed=false,vsyncWatch=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;
+     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
+     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
+     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
+@@ -1275,10 +1278,20 @@
+     bool vsyncWanted() const {
+         const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacyVsyncClients,sizeof(head));return head;
+     }
+-    // Selector 72's registration of a vsync client ends in kickSwapQueue (slot 290), which arms the tick; the tick stops by itself once
+-    // the last client is removed.
++    // Selector 72's registration of a vsync client ends in kickSwapQueue (slot 290), which arms the tick. That is the only arming
++    // path, so a client that registers after the last swap would never be served: kickSwapQueue is not called again, nothing else
++    // re-arms, and the tick would stay dead. dagu: while no client wants vsync the same timer keeps a 250 ms watch instead of
++    // stopping, and the first watch tick after a registration serves it. vsyncArmed stays false for the whole watch, which is what
++    // the family's other users of that flag (presentNotDue) already expect of the idle state.
++    void armVsyncWatch() {
++        if(!vsyncWatchInterval)return;
++        vsyncWatch=true;vsyncNext=mach_absolute_time()+vsyncWatchInterval;
++        vsyncTimer->wakeAtTime(vsyncNext);
++    }
+     void armVsync() {
+-        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;
++        if(!vsyncTimer || vsyncArmed)return;
++        if(!vsyncWanted()){if(!vsyncWatch)armVsyncWatch();return;}
++        vsyncWatch=false;
+         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
+         vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);
+     }
+@@ -1286,8 +1299,15 @@
+     void vsyncTick() {
+         vsyncArmed=false;
+         if(!vsyncTimer)return;
+-        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
++        if(!vsyncWanted()) {
++            // Idle: observed(2) once per fall (not once per watch tick), then keep watching for a late registration.
++            if(!vsyncWatch)native_legacy_vsync_observed(2,vsyncHz);
++            armVsyncWatch();return;
++        }
++        // Leaving the watch: restart the cadence from now, so the first tick is not counted as late (observed 3) for the watch gap.
++        const bool resumed=vsyncWatch;vsyncWatch=false;
+         const uint64_t now=mach_absolute_time();
++        if(resumed)vsyncNext=now;
+         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+         native_legacy_vsync_observed(1,vsyncHz);
+         vsyncNext+=vsyncInterval;
+@@ -1325,6 +1345,7 @@
+         nanoseconds_to_absolutetime(500000ull,&vsyncPllMaxSlew);
+         nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);
+         nanoseconds_to_absolutetime(150000ull,&latchPollAbs);
++        nanoseconds_to_absolutetime(250000000ull,&vsyncWatchInterval);
+         if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
+         vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
+         // A client may already have registered: arm under the gate, like the registration does.
+@@ -1338,7 +1359,7 @@
+         if(!vsyncTimer)return;
+         vsyncTimer->cancelTimeout();
+         if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);
+-        OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;
++        OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;vsyncWatch=false;
+     }
+ public:
+     // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
+@@ -1471,9 +1492,11 @@
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
+         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
+         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
+-        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
++        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, for every rate the tick runs at.
++        // dagu: 60 Hz is included (this board boots vsync=60, the panel's own rate), otherwise the one rate it runs at is the one rate
++        // that never publishes IOMFBDisplayRefresh.
+         unsigned hz=native_legacy_refresh_hz();
+-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
++        if(primary && hz>=60 && hz<=240)native_legacy_set_refresh_properties(this);
+         IOService::registerService(options);native_legacy_registration_observed(this);
+     }
+     bool isMainDisplay() override {return primary;}
+@@ -1485,7 +1508,9 @@
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+         unsigned hz=native_legacy_refresh_hz();
+-        if(hz<=60 || hz>240)return true;
++        // dagu: 60 Hz takes the same path as any other rate, so the words are filled and observed(5) records that the render server
++        // consumed IOMFBDisplayRefresh; only 0/absent and >240 keep the base class answer.
++        if(hz<60 || hz>240)return true;
+         unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);

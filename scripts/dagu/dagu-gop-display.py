@@ -114,7 +114,12 @@ HID_EXPECTED_OWNED_SLOTS = [0, 1, 7, 14, 86, 87, 111, 171, 173, 180]
 # (exactly what the e5 record R388-R390 describes), the watchdog fires a stackshot, and
 # stackshot_thread_wait_owner_info data-aborts at 93 seconds. Without the soft-guard one
 # the vtable cannot resolve slots 211 and 306 and the build refuses to link.
-BOARD_PATCHES = ['dagu-display-frameinfo.patch', 'dagu-display-softguard.patch', 'dagu-display-writecombine.patch']
+# 2026-12-10 M4-A1: this board boots vsync=60, the panel's own rate, and both refresh-property sites excluded exactly 60
+# (registerService published IOMFBDisplayRefresh only for hz>60; getRefreshAttributes filled its words only for hz>60), so the
+# render server kept its own 1/60 s heartbeat and no vsync client was ever armed from the idle state. The patch treats 60 Hz like
+# any other rate and keeps a 250 ms idle watch on the existing vsync timer, so a client that registers after the last swap is served.
+BOARD_PATCHES = ['dagu-display-frameinfo.patch', 'dagu-display-softguard.patch', 'dagu-display-writecombine.patch',
+                 'dagu-display-vsync60.patch']
 
 # The upstream display driver calls the Adreno probe/display-watch hooks through
 # __attribute__((weak_import)). This board does not select an Adreno component (the GPU
