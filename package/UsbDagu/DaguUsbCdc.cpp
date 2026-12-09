@@ -402,6 +402,15 @@ extern "C" void native_legacy_direct_snapshot(void) __attribute__((weak_import))
 extern "C" volatile UINT32 native_ufs_dpu_state __attribute__((weak_import));
 extern "C" volatile UINT32 native_legacy_formats[10] __attribute__((weak_import));
 
+// GPU interrupt state (M6, package/Adreno650/service/A650Publish.cpp): the GIC SPI 300 wiring
+// (attached/masked), the fence traffic the ISR served (count/wakes) and the sleeps the submit path
+// took (sleeps), plus the hardware faults it latched (errs/hangs) and the OR of every acknowledged
+// RBBM_INT_0_STATUS (seen). Weak for the same reason as the two lines above: a board built without
+// the Adreno component must still link, and then `stats` simply has no GPU-IRQ line.
+extern "C" void dagu_gpu_get_irq_stats(UINT32 *attached, UINT32 *masked, UINT32 *count,
+                                      UINT32 *wakes, UINT32 *sleeps, UINT32 *errs,
+                                      UINT32 *hangs, UINT32 *seen) __attribute__((weak_import));
+
 // step_id is (category << 16) | index. 0x01 and 0x02 belong to the Adreno user client
 // (package/Adreno650/service/A650UserClient.cpp:640,1036) and 0x03 to the display glue
 // (package/Display/DaguDisplayGlue.cpp:272), so USB takes 0x04.
@@ -5459,6 +5468,30 @@ static VOID daguUsbQueueDirectScanoutLine(DaguUsbReplyRing &reply)
     if (n > 0) reply.writeStr(line);
 }
 
+// One more line at the very end of the one-shot `stats` answer: the GPU's real interrupt state
+// (M6). ME-side accounting only -- every value is an ISR counter in package/Adreno650/irq/
+// A650Irq.cpp, so this line never touches the GPU and can run while the engine is idle/hung:
+//   attached/masked  the GIC SPI 300 wiring (masked is 1 from attach until Start, and again after
+//                    a storm/hang decision closed the line)
+//   count/wakes      ISR entries / CP_CACHE_FLUSH_TS (fence) completions the ISR served
+//   sleeps           how many times a fence wait actually blocked (vs. spun)
+//   errs/hangs       bit9 CP_HW_ERROR / bit23 RBBM_HANG_DETECT events the ISR latched
+//   seen             OR of every RBBM_INT_0_STATUS it acknowledged
+// Same shape and the same reason as daguUsbQueueDirectScanoutLine: kept out of the streaming
+// `STATS v=1 ...` line, whose shape is pinned by the monitor ABI. No symbol, no line.
+static VOID daguUsbQueueGpuIrqLine(DaguUsbReplyRing &reply)
+{
+    if (!&dagu_gpu_get_irq_stats) return;
+    UINT32 attached = 0, masked = 0, count = 0, wakes = 0, sleeps = 0, errs = 0, hangs = 0, seen = 0;
+    dagu_gpu_get_irq_stats(&attached, &masked, &count, &wakes, &sleeps, &errs, &hangs, &seen);
+    CHAR8 line[160];
+    const INT32 n = snprintf(line, sizeof(line),
+                             "[usb] GPU-IRQ: attached=%u masked=%u count=%u wakes=%u sleeps=%u "
+                             "errs=%u hangs=%u seen=0x%x\r\n",
+                             attached, masked, count, wakes, sleeps, errs, hangs, seen);
+    if (n > 0) reply.writeStr(line);
+}
+
 static VOID daguHandleCommand(CHAR8 *raw)
 {
     DaguSession *sp = gSession;
@@ -5535,6 +5568,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
     } else if (daguStrEq(raw, "stats")) {
         daguUsbQueueStats(s.reply, true);
         daguUsbQueueDirectScanoutLine(s.reply);
+        daguUsbQueueGpuIrqLine(s.reply);
     } else if (daguStrEq(raw, "stats.on") || daguStrStarts(raw, "stats.on ")) {
         UINT32 interval = DaguUsbStatsState::kDefaultIntervalMs;
         if (daguStrStarts(raw, "stats.on ")) {

@@ -50,7 +50,9 @@ Gmu *A650Board::MakeGmu(GpuIo &io, const GpuPlatformData &data)
 GpuIrq *A650Board::MakeIrq() { return gIrq; }   /* 需先经 MakeIrq(io) 建好 */
 GpuIrq *A650Board::MakeIrq(GpuIo &io)
 {
-    /* 本端口没有 GIC，"中断"以状态寄存器轮询呈现（见 irq/A650Irq.h）。 */
+    /* 中断后端：GIC SPI 300 的接线在 A650Irq::Enable() 里做（armcpu_spi_attach，
+     * 见 irq/A650Irq.h 头注释）；解 mask 在 A650Irq::Start()，CP 自检之后。
+     * 这里只建对象，不碰硬件。 */
     gIrq = new A650Irq(io);
     return gIrq;
 }

@@ -10,8 +10,15 @@
 #include "DebugUtil/DebugTrace.h"
 #ifdef DAGU_GPU_KERNEL
 #include <mach/mach_time.h>
-#include <kern/clock.h>                 /* absolutetime_to_nanoseconds()：tick→ns 的唯一正解 */
+#include <mach/clock_types.h>   /* NSEC_PER_USEC（osfmk/mach/clock_types.h:84） */
+#include <kern/clock.h>         /* absolutetime_to_nanoseconds：tick→ns 的唯一正解 */
+#include <kern/sched_prim.h>    /* assert_wait_timeout / thread_block / clear_wait */
+#include <kern/thread.h>        /* current_thread */
 #endif
+/* ISR ↔ 提交路径的唤醒令牌与记账。**不在** kernel guard 里：Status() 在两个构建
+ * 都要读 irq::gIrqCpHwErrors / gIrqHangs（host 测试也验证它），而本头不引 kern 头。 */
+#include "A650IrqShared.h"
+#include "A650ServiceState.h"
 
 namespace dagu_gpu {
 
@@ -19,6 +26,41 @@ namespace {
 using layout::kMemptrsIova;
 using layout::kScratchIova;
 using regs::kCpScratch2;   /* CP_SCRATCH(2)：fence 前的 seq 诊断寄存器 */
+
+UINT32 NextFenceSeq()
+{
+#ifdef DAGU_GPU_KERNEL
+    return __sync_add_and_fetch(&gFenceSeq, 1u);
+#else
+    static UINT32 sHostFenceSeq = 0;
+    return ++sHostFenceSeq;
+#endif
+}
+#ifdef DAGU_GPU_KERNEL
+/* 睡眠档：1 ms 一片。ISR 收到 bit20 会 thread_wakeup 广播，这一片立刻被打断，
+ * 所以它只是"没人来唤醒时的兜底节拍"，不是轮询周期；总预算由调用方按实际
+ * 经过时间/截止时间保证（见 WaitFence / WaitFenceTimeout）。 */
+constexpr UINT32 kFenceSleepUs = 1000u;
+
+/* 睡一片，醒来复查 fence；返回 true 表示 fence 已到。
+ *
+ * 写法照 NativeUfs.cpp:1230-1236 的完成等待：先把自己挂上事件
+ * （assert_wait_timeout），再复查条件，条件已满足就 clear_wait 取消等待 ——
+ * 这样"复查 → 真正睡下"之间的丢唤醒窗口被关掉（ISR 可能就在这两行之间跑了）。
+ * 事件令牌用 &irq::gFenceEvent 的地址（ISR 里 thread_wakeup 同一个地址）。 */
+bool FenceSleepOnce(const volatile UINT32 *fence, UINT32 seq, UINT32 slice_us)
+{
+    assert_wait_timeout((event_t)(UINTPTR)&irq::gFenceEvent, THREAD_UNINT,
+                        slice_us ? slice_us : 1u, NSEC_PER_USEC);
+    if (*fence >= seq) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        return true;
+    }
+    __atomic_add_fetch(&irq::gIrqSleeps, 1u, __ATOMIC_RELAXED);
+    thread_block(THREAD_CONTINUE_NULL);
+    return *fence >= seq;
+}
+#endif
 } // namespace
 
 Result A650Cp::SelfTest()
@@ -106,23 +148,69 @@ Result A650Cp::WaitFence(UINT32 seq)
      * 比较必须是 >=：CP 每完成一次提交就把 memptrs.fence 抬高，后面又提交了新的
      * 请求时，旧 fence 的精确值再也读不到（官方插件的 WaitFence 语义就是"至少到"）。 */
     auto *mp = static_cast<volatile UINT32 *>(memptrs_.cpu);
+    const volatile UINT32 *const fence = mp + kFenceOffset / 4;
+    if (*fence >= seq) {   /* 快速路径：已完成。SelfTest / 正常提交的成功路径零延迟。 */
+        LOG_VERBOSE(TAG_GPU, GPU_CP, "fence %u already complete\n", seq);
+        return Result::Ok;
+    }
+#ifdef DAGU_GPU_KERNEL
+    /* 总预算 200 ms（等价旧版 RingKick 100 ms + WaitFence 100 ms 合计预算），按**实际
+     * 经过的纳秒**算：正常帧由 SPI 300 微秒级唤醒，不会增加任何延迟；降级轮询档也不会
+     * 提前超时。 */
+    constexpr UINT64 kWaitNs = 200ull * 1000ull * 1000ull;
+    UINT64 start_ns = 0;
+    UINT64 now_ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &start_ns);
+    now_ns = start_ns;   /* 首轮就能看到 fence 时日志不会下溢 */
+    for (;;) {
+        if (*fence >= seq) {
+            LOG_VERBOSE(TAG_GPU, GPU_CP, "fence %u seen after %llu us\n", seq,
+                        (unsigned long long)((now_ns - start_ns) / 1000ull));
+            return Result::Ok;
+        }
+        absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+        const UINT64 elapsed_ns = now_ns - start_ns;
+        if (elapsed_ns >= kWaitNs) break;
+        if (__atomic_load_n(&irq::gIrqReady, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&irq::gIrqMasked, __ATOMIC_ACQUIRE) == 0u &&
+            preemption_enabled()) {
+            /* 中断在投递：睡 1 ms 片，ISR 的 thread_wakeup 立刻打断它。 */
+            const UINT64 left_us = (kWaitNs - elapsed_ns) / 1000ull;
+            UINT32 slice = kFenceSleepUs;
+            if (left_us < (UINT64)kFenceSleepUs) slice = left_us ? (UINT32)left_us : 1u;
+            if (FenceSleepOnce(fence, seq, slice)) {
+                absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+                LOG_VERBOSE(TAG_GPU, GPU_CP, "fence %u seen (irq wake, %llu us)\n", seq,
+                            (unsigned long long)((now_ns - start_ns) / 1000ull));
+                return Result::Ok;
+            }
+        } else {
+            /* 中断没接上/被风暴关掉，或当前上下文不能 block（SelfTest 在
+             * StartEngine 里跑）：退回忙等一片，行为与旧代码一致。 */
+            io_.DelayUs(kPollDelayUs);
+        }
+    }
+#else
+    /* host：没有时钟也不睡眠，按轮询节奏折算（只用于测试）。 */
     for (UINT32 i = 0; i < kPollCount; i++) {
-        if (mp[kFenceOffset / 4] >= seq) {
+        if (*fence >= seq) {
             LOG_VERBOSE(TAG_GPU, GPU_CP, "fence %u seen after %u polls\n", seq, i + 1);
             return Result::Ok;
         }
         io_.DelayUs(kPollDelayUs);
     }
+#endif
     LOG_ERROR(TAG_GPU, GPU_CP, "fence %u not written (memptrs.fence=0x%x)\n",
-              seq, (UINT32)mp[kFenceOffset / 4]);
+              seq, (UINT32)*fence);
     return Result::Timeout;
 }
 
 Result A650Cp::WaitFenceTimeout(UINT32 seq, UINT64 timeout_ns)
 {
     auto *mp = static_cast<volatile UINT32 *>(memptrs_.cpu);
+    const volatile UINT32 *const fence = mp + kFenceOffset / 4;
     if (!timeout_ns) {   /* 0 = 只轮询一次，不睡眠 */
-        return mp[kFenceOffset / 4] >= seq ? Result::Ok : Result::Timeout;
+        return *fence >= seq ? Result::Ok : Result::Timeout;
     }
     /* 上限钳制：timeout_ns 是客户端给的 u64，UINT64_MAX 表示"无限等"。
      * 直接拿它和当前时间相加会 u64 回绕 → 立刻判超时（GAP-02），所以先封顶。
@@ -131,26 +219,36 @@ Result A650Cp::WaitFenceTimeout(UINT32 seq, UINT64 timeout_ns)
     constexpr UINT64 kMaxWaitNs = 10ull * 1000ull * 1000ull * 1000ull;
     const UINT64 wait_ns = timeout_ns > kMaxWaitNs ? kMaxWaitNs : timeout_ns;
 #ifdef DAGU_GPU_KERNEL
-    /* 用 CPU 纳秒时钟做截止时间；每次只睡 kPollDelayUs，和普通等待同一节奏。
-     * mach_absolute_time() 返回的是 timebase tick，**不是纳秒**：tick→ns 必须过
-     * absolutetime_to_nanoseconds()（本包 service/A650UserClient.cpp:246 已在用）。
+    /* 用 CPU 纳秒时钟做截止时间（mach_absolute_time() 返回的是 timebase tick，
+     * **不是纳秒**：tick→ns 必须过 absolutetime_to_nanoseconds()，clock.h:242）。
      * 旧代码的 `/1000u` 既不是换算，也把等待时间整体放大（1:1 timebase 下 1000 倍，
-     * 125/3 ns/tick 下 ~41667 倍），100 ms 的 fence 等待会变成数十秒到数十分钟。 */
+     * 125/3 ns/tick 下 ~41667 倍），100 ms 的 fence 等待会变成数十秒到数十分钟。
+     * 中断在投递时按 1 ms 片睡（ISR 的 thread_wakeup 立刻打断）；否则退回忙等一片。 */
     UINT64 now_ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
     const UINT64 deadline = now_ns + wait_ns;
+    if (*fence >= seq) return Result::Ok;
     for (;;) {
-        if (mp[kFenceOffset / 4] >= seq) return Result::Ok;
+        if (*fence >= seq) return Result::Ok;
         absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
         if (now_ns >= deadline) return Result::Timeout;
-        io_.DelayUs(kPollDelayUs);
+        const UINT64 left_us = (deadline - now_ns) / 1000ull;
+        if (__atomic_load_n(&irq::gIrqReady, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&irq::gIrqMasked, __ATOMIC_ACQUIRE) == 0u &&
+            preemption_enabled()) {
+            UINT32 slice = kFenceSleepUs;
+            if (left_us < (UINT64)kFenceSleepUs) slice = left_us ? (UINT32)left_us : 1u;
+            if (FenceSleepOnce(fence, seq, slice)) return Result::Ok;
+        } else {
+            io_.DelayUs(kPollDelayUs);
+        }
     }
 #else
     /* host：没有 mach 时钟，按轮询节奏折算次数（只用于测试，不追求精度）。
      * 用钳制后的 wait_ns：否则 UINT64_MAX 会折算成 ~1.8e13 轮，测试直接挂死。 */
     const UINT64 rounds = wait_ns / (UINT64)kPollDelayUs / 1000u + 1u;
     for (UINT64 i = 0; i < rounds; i++) {
-        if (mp[kFenceOffset / 4] >= seq) return Result::Ok;
+        if (*fence >= seq) return Result::Ok;
         io_.DelayUs(kPollDelayUs);
     }
     return Result::Timeout;
@@ -171,9 +269,13 @@ Result A650Cp::Timestamp(UINT64 *ticks)
 
 VOID A650Cp::Status(UINT64 *faults, UINT64 *suspends)
 {
-    /* 目前没有独立的 fault 中断记账：两个计数都是单调的 0。官方插件用它检测
-     * "上下文丢失"，返回恒定值等价于"从未检测到丢失"，不会伪造故障。 */
-    if (faults) *faults = 0;
+    /* GAP-25：faults 现在反映 ISR 真记账的硬件故障（bit9 CP_HW_ERROR）与挂死
+     * （bit23 RBBM_HANG_DETECT）。官方插件用它检测"上下文丢失"，这两个计数是
+     * "自开机以来硬件报过的错误数"，不是"当前上下文已丢失"的布尔值 —— 不伪造。 */
+    if (faults) {
+        *faults = (UINT64)__atomic_load_n(&irq::gIrqCpHwErrors, __ATOMIC_RELAXED) +
+                  (UINT64)__atomic_load_n(&irq::gIrqHangs, __ATOMIC_RELAXED);
+    }
     if (suspends) *suspends = 0;
 }
 
@@ -220,6 +322,7 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
      * J716fA650Cp.c:464 / J716fA650Ring.cpp:216 emitFence。
      * 超时时 RingTimeoutDiag 读回它：等于本次 seq = CP 已走到 fence；
      * 是上一次的 seq = CP 卡在 IB 段之前。 */
+    const UINT32 scratch_seq_idx = n + 1;
     pkt[n++] = Pm4Type4(kCpScratch2, 1);
     pkt[n++] = seq;
     const UINT64 fence_iova = kMemptrsIova + kFenceOffset;
@@ -227,6 +330,7 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
     pkt[n++] = kEventCacheFlush | kEventIrq;
     pkt[n++] = (UINT32)(fence_iova & 0xffffffffull);
     pkt[n++] = (UINT32)(fence_iova >> 32);
+    const UINT32 fence_seq_idx = n;
     pkt[n++] = seq;
 
     /* P0-2：**不要**清零 memptrs.fence（旧代码在此写 `mp[kFenceOffset/4] = 0;`）。
@@ -241,9 +345,61 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
 #ifdef DAGU_GPU_KERNEL
     __asm__ __volatile__("dsb sy" ::: "memory");
 #endif
-    /* 入环 + 等 CP 消费都在 SubmitGate 的 ring 锁内；超时 MMIO 诊断在锁外，
-     * 所以走到这里时锁已经放开，后面的 WaitFence 不会再挡别的提交者。 */
     TRACE_SPAN_BEGIN(tSubmit);
+    const BOOL irq_kick =
+        (__atomic_load_n(&irq::gIrqReady, __ATOMIC_ACQUIRE) != 0u &&
+         __atomic_load_n(&irq::gIrqMasked, __ATOMIC_ACQUIRE) == 0u);
+    if (irq_kick) {
+        /* M6 真中断直推路径：RingLock 内仅做“分配单调 seq → 入环 → 写 WPTR”，
+         * 零忙等立刻释放 RingLock；真正的完成等待交给锁外 WaitFence() 睡在 SPI 300 上。 */
+        RingLock();
+        if (poisoned_) {
+            const UINT32 rejects = ++poison_rejects_;
+            RingUnlock();
+            if (rejects <= 3u || (rejects % 1024u) == 0u) {
+                LOG_ERROR(TAG_GPU, GPU_CP, "submit rejected: CP poisoned (rejects=%u)\n", rejects);
+            }
+            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 2u, (UINT64)seq);
+            return Result::Fault;
+        }
+        if (seq == 0u) {
+            seq = NextFenceSeq();
+            pkt[scratch_seq_idx] = seq;
+            pkt[fence_seq_idx] = seq;
+        }
+        last_seq_ = seq;
+        last_ib_count_ = count;
+        last_ib0_iova_ = count ? iovas[0] : 0ull;
+        last_ib0_bytes_ = count ? bytes[0] : 0u;
+        UINT32 want = 0;
+        Result r = RingEnqueue(pkt, n, &want);
+        if (r == Result::Ok) {
+            io_.Barrier();
+            r = WriteWptrFenced(want);
+        }
+        RingUnlock();
+        if (r != Result::Ok) {
+            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 2u, (UINT64)seq);
+            return r;
+        }
+        if (fence_out) *fence_out = seq;
+        const Result wr = WaitFence(seq);
+        if (wr == Result::Timeout) {
+            RingLock();
+            poisoned_ = true;
+            RingUnlock();
+            RingTimeoutDiag(want);
+        }
+        TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, wr == Result::Ok ? 1u : 3u, (UINT64)seq);
+        return wr;
+    }
+
+    /* 降级/轮询路径（dagu-gpu-irq=0、attach 失败或 host 单测）：沿用原 SubmitGate 消费等待。 */
+    if (seq == 0u) {
+        seq = NextFenceSeq();
+        pkt[scratch_seq_idx] = seq;
+        pkt[fence_seq_idx] = seq;
+    }
     const Result r = SubmitGate(pkt, n, seq, count,
                                 count ? iovas[0] : 0ull,
                                 count ? bytes[0] : 0u);

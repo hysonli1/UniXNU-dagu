@@ -178,7 +178,16 @@ Result GpuDevice::StartEngine()
         LOG_INFO(TAG_GPU, GPU_SELFTEST, "CP ring self-test passed: CP_MEM_WRITE + fence path verified\n");
     }
 
-    /* 状态轮询：有故障位就报 Fault（GIC 未就位前的唯一手段）。 */
+    /* 引擎自检已经跑过一次 CACHE_FLUSH_TS（带 IRQ 位），现在才把 SPI 的 mask 解开：
+     * 时机与参考实现一致（ring 活着之后才接线，GpuProbe.cpp 的 step 140 在 publish
+     * 的 step 150 之前）。接线失败时 Start() 返回 Ok 并保持轮询。 */
+    if (irq_) {
+        r = irq_->Start();
+        LOG_INFO(TAG_GPU, GPU_IRQ, "irq start: result=%s\n", ResultName(r));
+        if (r != Result::Ok) return r;
+    }
+
+    /* 状态轮询：有故障位就报 Fault（线程上下文的那一份，和 ISR 的记账互补）。 */
     if (irq_) {
         UINT32 st = 0;
         r = irq_->Poll(&st);
@@ -231,6 +240,10 @@ VOID GpuDevice::Stop()
 {
     published_ = false;
     probed_ = false;
+    /* 必须先断中断源再拆窗口：armcpu 的 handler 不会摘除（ArmCpu.cpp:1329-1330），
+     * Release() 负责关线并把 ISR 目标置为 inactive；原先这里直接 delete irq_，
+     * Release() 从来没人调过（io_ 紧随其后被删，挂着的 handler 会读已释放的窗口）。 */
+    if (irq_) irq_->Release();
     delete irq_; irq_ = nullptr;
     delete zap_; zap_ = nullptr;
     delete cp_; cp_ = nullptr;

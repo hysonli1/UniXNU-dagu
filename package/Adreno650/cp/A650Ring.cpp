@@ -13,6 +13,7 @@
 #include "A650Layout.h"
 #include "A650Pm4.h"
 #include "A650Regs.h"
+#include "A650IrqShared.h"
 #include "DebugUtil/DebugUtil.h"
 
 namespace dagu_gpu {
@@ -132,19 +133,26 @@ Result A650Cp::RingKick(UINT32 want)
     auto *mp = static_cast<volatile UINT32 *>(memptrs_.cpu);
     for (UINT32 i = 0; i < kPollCount; i++) {
         if (mp[0] == want) {
-            /* Clear sticky RBBM_INT_0_STATUS bits (e.g. CP_CACHE_FLUSH_TS bit 20 = 0x00100000)
-             * via write-only RBBM_INT_CLEAR_CMD(0x37) so they do not accumulate across frames. */
-            const UINT32 rbbm_st = io_.Read(Window::Gpu, kRbbmInt0Status * 4);
-            if (rbbm_st) {
-                constexpr UINT32 kNormalCompletionBits =
-                    (1u << 20) | (1u << 15) | (1u << 14) | (1u << 13);
-                if (rbbm_st & ~kNormalCompletionBits) {
-                    LOG_WARN(TAG_GPU, GPU_CP,
-                             "ring submit: rbbm_int=0x%x (non-completion bits set)\n",
-                             rbbm_st);
+            /* Clear sticky RBBM_INT_0_STATUS bits only when true GIC IRQ is NOT active.
+             * When gIrqReady && !gIrqMasked, A650IrqIsr owns RBBM_INT_CLEAR_CMD(0x37);
+             * clearing it here would race with and steal interrupts from the ISR. */
+            UINT32 rbbm_st = 0;
+            const BOOL irq_owned =
+                (__atomic_load_n(&irq::gIrqReady, __ATOMIC_ACQUIRE) != 0u &&
+                 __atomic_load_n(&irq::gIrqMasked, __ATOMIC_ACQUIRE) == 0u);
+            if (!irq_owned) {
+                rbbm_st = io_.Read(Window::Gpu, kRbbmInt0Status * 4);
+                if (rbbm_st) {
+                    constexpr UINT32 kNormalCompletionBits =
+                        (1u << 20) | (1u << 15) | (1u << 14) | (1u << 13);
+                    if (rbbm_st & ~kNormalCompletionBits) {
+                        LOG_WARN(TAG_GPU, GPU_CP,
+                                 "ring submit: rbbm_int=0x%x (non-completion bits set)\n",
+                                 rbbm_st);
+                    }
+                    io_.Write(Window::Gpu, kRbbmIntClearCmd * 4, rbbm_st);
+                    io_.Barrier();
                 }
-                io_.Write(Window::Gpu, kRbbmIntClearCmd * 4, rbbm_st);
-                io_.Barrier();
             }
             LOG_VERBOSE(TAG_GPU, GPU_CP,
                         "ring submit: consumed (rptr=%u polls=%u wptr_retries=%d rbbm_int=0x%x)\n",

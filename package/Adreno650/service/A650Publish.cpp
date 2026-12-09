@@ -7,6 +7,9 @@
 #include "A650BoArena.h"
 #include "GpuDevice.h"
 #include "DebugUtil/DebugUtil.h"
+/* ISR 记账（irq/A650Irq.cpp）：dagu_gpu_get_irq_stats() 的读源。本头不引 kern 头，
+ * 所以两个构建（内核 / host 单测）都能直接用。 */
+#include "A650IrqShared.h"
 
 #ifdef DAGU_GPU_KERNEL
 
@@ -720,6 +723,29 @@ extern "C" void dagu_gpu_get_monitor_stats(uint32_t *active, uint32_t *req_mhz,
         }
     }
 #endif
+}
+
+/* ---- GPU 真中断（M6）的遥测出口 --------------------------------------------------------
+ * 给 package/UsbDagu/DaguUsbCdc.cpp 的 `stats` 回复用（它按 weak_import 引入，符号不在
+ * 就不打印）。数据全部来自 ISR 的记账（irq/A650Irq.cpp），这里只做无锁读：
+ *   attached  1 = armcpu_spi_attach(SPI 300) 成功
+ *   masked    1 = 线当前被我们 mask 着（含 attach 后到 Start 前、以及风暴/hang 关线）
+ *   count     ISR 进入次数           wakes  bit20 CP_CACHE_FLUSH_TS（fence 落地）次数
+ *   sleeps    fence 等待真的 block 的次数           errs  bit9 CP_HW_ERROR 次数
+ *   hangs     bit23 RBBM_HANG_DETECT 次数          seen  累计 ack 过的状态位或
+ * 任何一项都可以传 NULL。放在未加锁的路径上：这些是计数器，不是一致快照。 */
+extern "C" void dagu_gpu_get_irq_stats(uint32_t *attached, uint32_t *masked, uint32_t *count,
+                                       uint32_t *wakes, uint32_t *sleeps, uint32_t *errs,
+                                       uint32_t *hangs, uint32_t *seen)
+{
+    if (attached) *attached = __atomic_load_n(&dagu_gpu::irq::gIrqAttached, __ATOMIC_RELAXED);
+    if (masked) *masked = __atomic_load_n(&dagu_gpu::irq::gIrqMasked, __ATOMIC_RELAXED);
+    if (count) *count = __atomic_load_n(&dagu_gpu::irq::gIrqCount, __ATOMIC_RELAXED);
+    if (wakes) *wakes = __atomic_load_n(&dagu_gpu::irq::gIrqFenceWakes, __ATOMIC_RELAXED);
+    if (sleeps) *sleeps = __atomic_load_n(&dagu_gpu::irq::gIrqSleeps, __ATOMIC_RELAXED);
+    if (errs) *errs = __atomic_load_n(&dagu_gpu::irq::gIrqCpHwErrors, __ATOMIC_RELAXED);
+    if (hangs) *hangs = __atomic_load_n(&dagu_gpu::irq::gIrqHangs, __ATOMIC_RELAXED);
+    if (seen) *seen = __atomic_load_n(&dagu_gpu::irq::gIrqSeen, __ATOMIC_RELAXED);
 }
 
 #ifdef DAGU_GPU_KERNEL

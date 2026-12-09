@@ -561,12 +561,11 @@ IOReturn AGXDeviceUserClient::SubmitCore(IOExternalMethodArguments *args, const 
             vas[i] = start;
             lens[i] = (UINT32)len;
         }
-        /* C2：gFenceSeq 是**进程全局**的，多个连接的 Submit 线程同时走这里。
-         * `++gFenceSeq` 是读-改-写，两个 CPU 能拿到同一个 seq（一道 fence 等错序号
-         * = 永远等不到 / 伪完成）。原子自增保证每个提交拿到唯一的序号。 */
-        const UINT32 seq = __sync_add_and_fetch(&gFenceSeq, 1u);
+        /* C2/M6：传 seq=0 让 A650Cp::SubmitIbs 在 RingLock 内原子递增 gFenceSeq，
+         * 保证“分配 seq 顺序”与“入环顺序”严格一致，并发多连接提交时 memptrs.fence
+         * 永不倒退、且不会早醒；返回值 done 即实际签发的单调序号。 */
         UINT32 done = 0;
-        const Result r = c->SubmitIbs(vas, lens, in->buffer_count, seq, &done);
+        const Result r = c->SubmitIbs(vas, lens, in->buffer_count, 0u, &done);
         /* 错误码语义（`submit-audit` 报告 §2.3，带行号；fl53 事故修正）：
          * Turnip 只在 **kIOReturnBusy** 上重试；其它任何错误都会走
          * vk_device_set_lost("submit failed")（tu_knl_darwin.cc:2227-2228）。

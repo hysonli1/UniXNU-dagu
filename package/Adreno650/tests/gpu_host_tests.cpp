@@ -3,6 +3,8 @@
 #include "A650Accelerator.h"
 #include "A650BoArena.h"
 #include "A650Cp.h"
+#include "A650Irq.h"
+#include "A650IrqShared.h"
 #include "A650Layout.h"
 #include "A650Regs.h"
 #include "A650Io.h"
@@ -32,6 +34,13 @@ extern "C" BOOL PE_parse_boot_argn(const CHAR8 *arg_string, VOID *arg_ptr, UINT3
 }
 
 using namespace dagu_gpu;
+
+/* 遥测出口（package/Adreno650/service/A650Publish.cpp）。真实消费方是
+ * package/UsbDagu/DaguUsbCdc.cpp 的 weak_import；host 构建里它是强符号，
+ * 所以这条用例验的就是串口那行统计的数据源本身。 */
+extern "C" void dagu_gpu_get_irq_stats(UINT32 *attached, UINT32 *masked, UINT32 *count,
+                                       UINT32 *wakes, UINT32 *sleeps, UINT32 *errs,
+                                       UINT32 *hangs, UINT32 *seen);
 
 /* Register field masks for the SMMU and stage-2 assertions below. The values come
  * from the vendor arm-smmu-regs.h
@@ -218,9 +227,18 @@ static VOID StartEngineOrder()
     Check(board.cp->inited && board.cp->ring, "cp init + ring start");
     Check(board.cp->self_tested, "cp self-test runs before zap");
     Check(board.irq->polled, "irq status polled after self-test");
+    /* M6：真中断的接线分两步——Enable() 只 attach + mask，Start() 才解 mask，
+     * 而且必须在 cp SelfTest() 之后（自检本身会发一个带 IRQ 位的 CACHE_FLUSH_TS）。 */
+    Check(board.irq->started, "irq Start() unmasks after the cp self-test");
+    Check(board.cp->self_test_order < board.irq->start_order,
+          "irq Start() runs after cp SelfTest()");
     Check(dagu_gpu::AcceleratorPublished(), "publish is called and idempotent");
     Check(board.zap->loaded, "zap loaded");
+    /* Stop() 会 delete irq，所以只能用全局计数验 Release 被调过（board.irq 已悬空）。 */
+    const UINT32 releases = gMockIrqReleases;
     device.Stop();
+    Check(gMockIrqReleases == releases + 1u,
+          "Stop() releases the irq before the window is deleted");
 }
 
 static VOID StartEngineZapFails()
@@ -846,6 +864,83 @@ static VOID A650CpPoisonLatch()
     Check(io.diag_reads == diag_after_hang, "poisoned CP does not re-run RingTimeoutDiag");
 }
 
+/* M6：A650Irq 的生命周期契约（host 构建：没有中断控制器，Enable/Start 都降级为
+ * 轮询并返回 Ok，但寄存器边必须有据：Release 必须把 GPU 侧 0x38 写成 0）。 */
+static VOID A650IrqLifecycle()
+{
+    MockIo io;
+    A650Irq irq(io);
+    Check(irq.Configure(MockData(), true) == Result::Ok, "irq configure accepts a mapped GPU window");
+    Check(irq.Enable() == Result::Ok, "irq enable returns Ok (host: polling fallback)");
+    Check(!irq.Attached(), "host build attaches no SPI");
+    Check(irq.IrqCount() == 0, "IrqCount() is 0 without a controller");
+    Check(irq.Start() == Result::Ok, "irq Start() drains and returns Ok on host");
+    Check(!irq.Masked(), "host build owns no interrupt mask");
+    irq.Release();
+    BOOL mask_zeroed = false;
+    for (const MockIo::WriteRec &w : io.writes) {
+        if (w.w == Window::Gpu && w.off == regs::kRbbmInt0Mask * 4u && w.value == 0) mask_zeroed = true;
+    }
+    Check(mask_zeroed, "Release() zeroes RBBM_INT_0_MASK (0x38)");
+}
+
+/* GAP-25：A650Cp::Status() 的 faults 不再是恒定 0，而是 ISR 记账的
+ * bit9 CP_HW_ERROR + bit23 RBBM_HANG_DETECT。 */
+static VOID A650CpStatusReportsIrqCounters()
+{
+    MockIo io;
+    MockSmmu smmu;
+    GpuPlatformData data{};
+    A650Cp cp(io, smmu, data);
+    GpuCp &iface = cp;
+    UINT64 faults = 123, suspends = 123;
+
+    iface.Status(&faults, &suspends);
+    Check(faults == 0, "Status() reports no faults before any irq accounting");
+    Check(suspends == 0, "Status() keeps suspends at 0 (no context-loss tracking)");
+
+    __atomic_store_n(&irq::gIrqCpHwErrors, 3u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqHangs, 2u, __ATOMIC_RELAXED);
+    iface.Status(&faults, &suspends);
+    Check(faults == 5, "Status() sums CP hw errors and RBBM hangs");
+    Check(suspends == 0, "Status() still reports no suspends");
+
+    __atomic_store_n(&irq::gIrqCpHwErrors, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqHangs, 0u, __ATOMIC_RELAXED);
+}
+
+/* 遥测出口 dagu_gpu_get_irq_stats()：串口 `[usb] GPU-IRQ: ...` 那行的唯一数据源，
+ * 且必须容忍 NULL 参数（调用方可能只要其中几项）。 */
+static VOID PublishIrqStatsExport()
+{
+    __atomic_store_n(&irq::gIrqAttached, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqMasked, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqCount, 7u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqFenceWakes, 5u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqSleeps, 4u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqCpHwErrors, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqHangs, 2u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqSeen, 0x00100400u, __ATOMIC_RELAXED);
+
+    UINT32 attached = 0, masked = 0, count = 0, wakes = 0, sleeps = 0, errs = 0, hangs = 0, seen = 0;
+    dagu_gpu_get_irq_stats(&attached, &masked, &count, &wakes, &sleeps, &errs, &hangs, &seen);
+    Check(attached == 1u && masked == 1u, "irq stats export: wiring state");
+    Check(count == 7u && wakes == 5u && sleeps == 4u, "irq stats export: traffic counters");
+    Check(errs == 1u && hangs == 2u && seen == 0x00100400u, "irq stats export: fault counters + seen bits");
+
+    dagu_gpu_get_irq_stats(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    Check(true, "irq stats export tolerates NULL out-pointers");
+
+    __atomic_store_n(&irq::gIrqAttached, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqMasked, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqCount, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqFenceWakes, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqSleeps, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqCpHwErrors, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqHangs, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&irq::gIrqSeen, 0u, __ATOMIC_RELAXED);
+}
+
 /* DebugUtil v2 契约：默认全静默、SetMask/SetMasks/Enable 可逆、子模块位相互独立，
  * 且控制台命令解析（log.level / log.status / log.list / log.enable）真的能改到 eff。 */
 static constexpr size_t kLogOutCap = 2048;
@@ -1113,6 +1208,9 @@ INT32 main()
     A650PageTableContract();
     VtcrEncoding();
     A650CpPoisonLatch();
+    A650IrqLifecycle();
+    A650CpStatusReportsIrqCounters();
+    PublishIrqStatsExport();
     TestDebugUtilV2();
     TestDebugTrace();
     if (failures) {

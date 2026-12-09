@@ -9,6 +9,19 @@
 
 namespace dagu_gpu {
 
+/* 跨 mock 的调用顺序戳：StartEngine 的契约是"cp SelfTest() 之后才 irq Start()"。
+ * 每个有意义的调用取一个单调递增号，测试直接比较两个号，不需要额外的钩子。
+ * 函数内 static：即使以后多个 TU include 本头也只有一个计数器。 */
+inline UINT32 MockCallTick()
+{
+    static UINT32 tick = 0;
+    return ++tick;
+}
+
+/* Stop() 会把 irq 对象 delete（core/GpuDevice.cpp），所以"Release 被调过"不能
+ * 通过 board.irq 读（那是悬空指针）。用全局计数代替：Stop() 之后仍然可读。 */
+inline UINT32 gMockIrqReleases = 0;
+
 class MockIo final : public GpuIo {
 public:
     Result Map(const GpuPlatformData &) override { mapped = true; return map_result; }
@@ -179,21 +192,40 @@ public:
     }
     Result FaultDetectInit() override { fault_inited = true; return fault_result; }
     Result Enable() override { enabled = true; return enable_result; }
-    VOID Release() override { released = true; }
+    Result Start() override
+    {
+        started = true;
+        start_order = MockCallTick();
+        return start_result;
+    }
+    VOID Release() override
+    {
+        released = true;
+        gMockIrqReleases++;
+    }
     Result Poll(UINT32 *status_out) override { polled = true; if (status_out) *status_out = poll_status; return poll_result; }
     BOOL polled = false;
     UINT32 poll_status = 0;
     Result poll_result = Result::Ok;
     BOOL configured = false, requested = false, released = false, fault_inited = false, enabled = false;
+    BOOL started = false;
+    UINT32 start_order = 0;   /* MockCallTick() 戳：与 cp->self_test_order 比先后 */
     Result configure_result = Result::Ok, fault_result = Result::Ok, enable_result = Result::Ok;
+    Result start_result = Result::Ok;
 };
 
 class MockCp final : public GpuCp {
 public:
     Result Init() override { inited = true; return init_result; }
     Result RingStart() override { ring = true; return ring_result; }
-    Result SelfTest() override { self_tested = true; return self_test_result; }
+    Result SelfTest() override
+    {
+        self_tested = true;
+        self_test_order = MockCallTick();
+        return self_test_result;
+    }
     BOOL inited = false, ring = false, self_tested = false;
+    UINT32 self_test_order = 0;   /* MockCallTick() 戳：必须早于 irq->start_order */
     Result init_result = Result::Ok, ring_result = Result::Ok;
     Result self_test_result = Result::Ok;
 };
