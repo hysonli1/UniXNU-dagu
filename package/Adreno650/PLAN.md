@@ -2,20 +2,22 @@
 
 > 这是**计划与进度**的唯一权威文档；架构、模块划分、调用链见 [`ARCHITECTURE.md`](ARCHITECTURE.md)。
 > 规则：每次推进**就地修订**对应小节，并在 §7 变更记录留一行；**不要只在文末追加**。
-> 时间基准：北京时间。最近更新：2026-12-10（**M4-C / GPU M6 真中断 ✅ `v56b`**：GIC SPI 300 / INTID 332
-> level-high 真接线（`armcpu_spi_attach`），ISR 读 `RBBM_INT_0_STATUS(0x201)` → 写 `RBBM_INT_CLEAR_CMD(0x37)`
-> 应答 → `thread_wakeup`，fence 等待改 `assert_wait_timeout`/`thread_block` 零忙等；实机 `gpu_fence == count
-> == wakes` 精确 1:1:1（`314`/`370`/`805` 三个点、峰值 `805/805/805`）、`sleeps=1982`、`errs=0 hangs=0`，
-> 提交 `fde98c4`（13 文件 / +769 −62），镜像 `gen/img/boot-v56b-gpu-irq-zeropoll-20261210.img`
-> （SHA-256 `50144db6…a21fd4d`）。A6 全彩桌面基线仍为 `fl55`：3 进程并发、18 次 `DAGU-SWAP`
-> 全 `accepted=1`、零崩溃 / 零 fault。下一步 GPU M5（异步 `Submit` + 每进程页表））。
+> 时间基准：北京时间。最近更新：2026-12-10（**M5-1 / 异步 `Submit` ✅ `v58`**：`dagu-gpu-async=1` 时
+> `SubmitIbs` 入环即返、完成等待交给客户端 `kMethodWaitFence`，显示端改问 `A650Cp::FenceProgress()`
+> 的 `issued`/`retired`；补齐显示 fence（`surf_target[0]` 不再填 0、进度不可信按未完成等）、
+> cache（提交前 clean+invalidate + retire 后复刷）、BO-drain（等不到 retire 就拒放/不回收）三道护栏。
+> 实机 `gpu_fence == count == wakes == iss == ret`（`314/314`、`427/427`、`594/594`）、
+> 阻塞等待 `sleeps=76` vs `v56b` 同步 `766`（同 `count=314`，约 10×）、`errs=0 hangs=0`；提交
+> `3cde262`（11 文件 / +546 −60），镜像 `gen/img/boot-v58-gpu-async-m5-20261210.img`
+> （SHA-256 `89eaf424…6ef6a7`）。A6 全彩桌面基线仍为 `fl55`；M4-C / GPU M6 真中断 `v56b`（`fde98c4`）
+> 为其前置。下一步 GPU M5 余项：每进程页表（GAP-22）、`GetSurfaceGen`(20)）。
 
 ---
 
 ## 0. 一句话现状
 
 **GPU 全链路可用并已出桌面**：GMU 冷启动 → CP 自检 → SMMU → **ZAP(PAS 13)** → IOKit 发布 →
-8 槽多客户端 → `BoAlloc/BoMap/BoCpuMap` → `Submit`/`WaitFence` → 合成器 swap。
+8 槽多客户端 → `BoAlloc/BoMap/BoCpuMap` → `Submit`（M5-1 起异步）/ `WaitFence` → 合成器 swap。
 `fl55` 实机：`backboardd` 建长连接后持续提交，`SpringBoard` 与 `WidgetRenderer_Default` 各自领槽并
 各自完成 submit/fence，18 次 `1600×2560` swap 全 `accepted=1`，内核侧零 `ring timeout`、零 SMMU fault、零客户端崩溃。
 
@@ -34,6 +36,7 @@
 | ZAP（安全模式） | ✅ **fl55**：PAS 13 + `CP_SET_SECURE_MODE(0)`，`SECVID_TRUST_CNTL` 1→0 |
 | **A6 全彩桌面** | ✅ **fl55 / `boot-fl55-20261205-2310.img`** |
 | **M6 真中断（GIC SPI 300）** | ✅ **`v56b`（`fde98c4`）**：`spi 332 attached → unmasked`、`gpu_fence == count == wakes` 1:1:1、`sleeps` 真睡眠、`dagu-gpu-irq=0` 可回退轮询 |
+| **M5-1 异步 `Submit`** | ✅ **`v58`（`3cde262`）**：`dagu-gpu-async=1` 入环即返（不再等 fence）、显示端 `FenceProgress()` 取 `issued`/`retired`、cache 与 BO-drain 护栏；`gpu_fence == count == wakes == iss == ret`、阻塞等待约降 10×、`dagu-gpu-async=0` 可回退同步 |
 
 ---
 
@@ -49,7 +52,7 @@
 | A4 | 出现首次 `CreateQueue`/`Submit`（我方日志可见） | ✅ fl43 |
 | A5 | CP 消费提交、fence 回信号、无 fault | ✅ fl44（207 µs / 1 poll / faults=0） |
 | **A6** | **屏幕出全彩桌面（`SpringBoard` UI + 多进程并发）** | ✅ **fl55（2026-12-05 23:10）** |
-| A7（M5/M6） | 异步 `Submit` + 真中断 + 每进程页表，持续帧率与稳定性 | 🔶 真中断 ✅ `v56b`（M6）；异步 `Submit`/每进程页表 ⏳（M5） |
+| A7（M5/M6） | 异步 `Submit` + 真中断 + 每进程页表，持续帧率与稳定性 | 🔶 真中断 ✅ `v56b`（M6）；**异步 `Submit` ✅ `v58`（M5-1）**；每进程页表 ⏳（M5） |
 
 ---
 
@@ -66,7 +69,7 @@
 | M3.7 | 跨过 QuartzCore `'b3a8'` XR10 管线拒绝 | ✅ fl43 | fl40 → fl43 |
 | M4 | 首个真实 `Submit` 无错完成（A5） | ✅ fl44/fl48 | fl44 |
 | M4.5 | A6 前置：KeyStore + 8 槽多客户端 + ZAP | ✅ fl49/fl52/fl55 | fl49 → fl55 |
-| **M5** | **异步 `Submit`（Job 表）、每进程 GPU 页表、cache 维护、`GetSurfaceGen`** | ⏳ 下一步 | — |
+| **M5** | **异步 `Submit`（Job 表）、每进程 GPU 页表、cache 维护、`GetSurfaceGen`** | 🔶 **M5-1 异步 `Submit` ✅ `v58`**（cache / 显示 fence / BO-drain 护栏同版落地）；每进程页表 / `GetSurfaceGen` 下一步 | `boot-v58-gpu-async-m5-20261210.img` |
 | M6 | 真中断（GIC SPI 300）+ 去掉轮询 | ✅ **`v56b`** | `boot-v56b-gpu-irq-zeropoll-20261210.img` |
 | M7 | 性能与稳定性（DCVS/DDR 投票、诊断加固、长时间跑机） | ⏳ | — |
 
@@ -91,7 +94,7 @@
 
 | 编号 | 严重度 | 内容 | 状态 |
 |---|---|---|---|
-| GAP-03 | P0 | `Submit` 仍同步实现，缺 Job 表 / 完成队列 / 超时路径 | ⏳ M5 主线 |
+| GAP-03 | P0 | `Submit` 异步化：入环即返 + 完成等待分离 + 超时/BO 生命周期护栏 | ✅ **M5-1 `v58`（`3cde262`）**：`dagu-gpu-async=1`；环满不烧号、2 s 超时锁 `poisoned_`（Job 表/完成队列未单列） |
 | GIC | P1 | ~~中断仍轮询~~ ✅ **`v56b` 真中断**：GIC SPI 300 ⇒ INTID 332（`armcpu_spi_attach`），ISR 读 `0x201` + 写 `0x37` 应答 + `thread_wakeup`；fence 等待零忙等（`thread_block`），`dagu-gpu-irq=0` 可回退轮询 | ✅ 已结清（M4-C `v56b` / `fde98c4`） |
 | VM | P1 | 全局单一 VM/arena，缺每客户端地址空间（GAP-22） | ⏳ M5 |
 | INFO | P2 | `gmem_base = 0`（Turnip 会消费该字段） | ❓ 待查 |
@@ -128,6 +131,7 @@ GPU_ADDON=<addon.bin> GPU_EXTRA_CDHASH=<hash> CLANG_BIN=/opt/local/libexec/llvm-
 | fl54 | ring-full 消失，`Submit` 进 CP 但立即 `RingTimeoutDiag` + `CP poisoned`（`rbbm_int=0x10900200`）⇒ 指向 CP 安全模式 | 0be5c2e3 |
 | **fl55** | **ZAP(PAS 13) + `CP_SET_SECURE_MODE(0)`：A6 全彩桌面达成** | **2ec3aef7**（`boot-fl55-20261205-2310.img`） |
 | **v56b** | **M4-C / GPU M6 真中断**：GIC SPI 300（INTID 332）真接线 + fence 零忙等 `thread_block` + `GPU-IRQ` 计数；`gpu_fence == count == wakes` 1:1:1、`sleeps=1982`、`errs=0 hangs=0` | **50144db6**（`boot-v56b-gpu-irq-zeropoll-20261210.img`，`169,926,656 B`） |
+| **v58** | **M5-1 异步 `Submit`**：`dagu-gpu-async=1` 入环即返 + 显示 fence/cache/BO-drain 护栏；`gpu_fence == count == wakes == iss == ret`、`sleeps=76`（同 314 提交，约 10×↓）、零撕屏/零故障 | **89eaf424**（`boot-v58-gpu-async-m5-20261210.img`，`169,926,656 B`） |
 
 ### 5.3 日志（真机）
 
@@ -172,6 +176,7 @@ python3 ~/Desktop/work/unixnu/tools/dagu-data-mount.py --unmount
 
 | 日期 | 事件 |
 |---|---|
+| 2026-12-10 | **M5-1 异步 `Submit` ✅（`v58`，提交 `3cde262`，11 文件 / +546 −60）**：`board.toml` 加 `dagu-gpu-async=1`；`cp/A650Cp.{h,cpp}` 读启动参数、新增 `issued_seq_` 与 `FenceProgress()`；`cp/A650Ring.cpp` 抽出只读 `RingSpaceFor()`，`SubmitIbs` **先判空间再签 seq**（环满不烧号，防空号死锁）；`cp/A650Submit.cpp` 入环成功后 release 抬 `issued_seq_` 并**直接返回**（不等 fence）；`service/A650UserClient.cpp` 提交前 `AcquireImportedWritesFor` 刷 cache、`WaitFence` retire 后复刷一次、`BoFree` 在途返回 `kIOReturnBusy`、`clientClose`/`free` 等不到 retire 跳过回收（宁泄漏不 SMMU TF）；`service/A650Publish.cpp` 三个显示 fence 导出改走 `FenceProgress`（`surf_target[0]` 填 `issued` 而非 0）、新增 `dagu_gpu_get_async_stats()` 供 USB `stats` 打 `async/iss/ret`。实机：`submit mode: async=1`；`t=213.7/217.2/229.5 s` `gpu_fence == count == wakes == iss == ret`（`314/427/594`）、`sleeps=76/110/115`（同 `count=314` 时同步 `v56b` 为 `766`）、`errs=0 hangs=0`；全机回归 120 Hz 零拷贝（`disp_dir==disp_ret==257`）/EPSS `mode=1`/sensor `0xf`/audio/usbmux 全绿，零 `ring full`/`ring timeout`/`Submit failed`/`cb0_fsr` TF；宿主 `Adreno650`（含 3 个新异步用例）+ `UsbDagu`（2230 checks）全绿；镜像 `gen/img/boot-v58-gpu-async-m5-20261210.img`（`169,926,656 B`，SHA-256 `89eaf424…6ef6a7`）。§0/§1/§2/§4/§5.2 同步改写 |
 | 2026-12-10 | **M4-C / GPU M6 真中断 ✅（`v56b`，提交 `fde98c4`，13 文件 / +769 −62）**：`irq/A650Irq.{h,cpp}` 用 `armcpu_spi_attach(332, edge=false, …)` 真接 GIC SPI 300（SPI 300 为 level-high），attach 期间保持 masked、CP 自检后 `Start()` 清旧位再 unmask；新增 `irq/A650IrqShared.h` 存 ISR↔提交路径的令牌与 `__atomic` 计数（因 SPI 注册表无 detach，handler 活到 platform shutdown，ISR 不得解引用 `A650Irq`/`GpuIo`）；ISR 只读 `RBBM_INT_0_STATUS(0x201)` + 写 `RBBM_INT_CLEAR_CMD(0x37)` 应答 + 风暴/挂死防护 + `thread_wakeup`，**ISR 内不打日志**；`cp/A650Submit.cpp` fence 等待改 `assert_wait_timeout` + `thread_block` 零忙等（降级路径仍走原 `SubmitGate` 轮询）；`service/A650Publish.cpp` 导出 `dagu_gpu_get_irq_stats()`，`UsbDagu` 的 `stats` 末尾新增 `GPU-IRQ:` 一行。实机：`[35.217943] spi 332 attached: readback=0xa002 router=0x0 (masked until Start)` → `SelfTest` → `[35.396127] spi 332 unmasked (drained=0x0 isr=0)`；`t=192.9 s` `gpu_fence=314 count=314 wakes=314 sleeps=766`、`196.3 s` `370/370/899`、`208.6 s` `gpu_fence=805 count=805 wakes=805 sleeps=1982 errs=0 hangs=0 seen=0x100000`（`12.3 s` 内 435 次提交 / 224 帧 120 Hz 零拷贝直扫）；全机回归 120 Hz 零拷贝 / EPSS `mode=1` / sensor `0xf` / audio / usbmux 全绿；宿主 `Adreno650`（`-Wall -Wextra -Werror`）+ `UsbDagu`（2230 checks）全绿；镜像 `gen/img/boot-v56b-gpu-irq-zeropoll-20261210.img`（`169,926,656 B`，SHA-256 `50144db6…a21fd4d`） |
 | 2026-12-06 | **文档收敛到 A6**：把 §3（M3.7 `'b3a8'` 战役 ~120 行）压成 10 行摘要 + 证据指针；§0/§1/§2 全部改写为 `fl55` 全彩桌面；槽位/L3/queue 计数更新为 **8 / 768 / 64**；删除不可解析的 commit 哈希引用，改用 `fl49`/`fl50`/`fl52`/`fl55` 镜像口径；F2/F3/C2/GAP-10 标为已结清 |
 | 2026-12-05 23:10 | **A6 达成（`fl55`）**：定位到 `fl53` ring-full 与 `fl54` 提交期 `ring timeout` 的共同根因——**CP 仍处于安全模式**（`RBBM_SECVID_TRUST_CNTL=0x1`）。落地 `zap/A650Zap.cpp`：SCM **PAS 13** 三连（`PAS_INIT_IMAGE` / `PAS_MEM_SETUP(0x8681a000,0x1000)` / `PAS_AUTH_AND_RESET`）加载 `a650_zap.elf`(13964 B)，再 `CP_SET_SECURE_MODE(0)`，`SECVID_TRUST_CNTL` 读回 `0x0`。实机：`backboardd`(slot 0)/`SpringBoard`(slot 1)/`WidgetRenderer_Default`(slot 2) 并发、18 次 `1600×2560` swap 全 `accepted=1`、0 崩溃 0 fault 0 timeout ⇒ **全彩桌面** |
