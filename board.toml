@@ -119,6 +119,15 @@ kernel_args     = [
   "dagu-usb-id=apple",
   "dagu-sensors=15",
   "dagu-audio=3",
+  # SM8250-AC EPSS CPU frequency (package/Power/DaguEpss.cpp, `cpu.freq` / `cpu.lut` on this console).
+  # v53 proved the hardware shape in probe mode: every normal LUT row carries the logical core_count
+  # flag 4 on all three clusters (little 17/17 rows 300-1805 MHz, big 18/18 rows 710-2419 MHz, prime
+  # cc=0x18 = 4 plus the cc=3 rows qcom-cpufreq-hw.c:484 skips), and a big-cluster write verified end
+  # to end (710 -> 1382 -> 1766 -> 1958 MHz, readback inside 500 us, 24.1 C). So the default is now 1:
+  # the conservative ceiling, which leaves prime's cc=3 skip rows unusable by construction.
+  # 0 = probe only (one log line, REG_PERF_STATE never written); 1 = conservative; 2 = balanced;
+  # 3 = the whole table. Explicit `cpu.freq` commands work regardless of this value.
+  "dagu-epss=1",
   "audio-addon=1",
   "gpu-addon=1",
   "-v",

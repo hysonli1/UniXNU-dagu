@@ -17,6 +17,13 @@
  * still links cleanly and shuts down normally. */
 extern "C" VOID dagu_usb_quiesce_for_reset(VOID) __attribute__((weak));
 
+/* SM8250-AC EPSS CPU frequency (package/Power/DaguEpss.cpp). It lives in this same archive on
+ * purpose: this TU always links (libDaguPowerReset.a is force-loaded), while the PMGR shim next to
+ * it is gated by CONFIG_XNU_SHENG_PMGR=0 and would make the probe dead code. Weak so dropping the
+ * object from the archive keeps this file linkable; dagu_epss_init() is idempotent and reads
+ * `dagu-epss` itself, defaulting to the read-only probe. */
+extern "C" VOID dagu_epss_init(VOID) __attribute__((weak));
+
 static UINT64 daguPsciCall(UINT64 fid, UINT64 a1)
 {
     register UINT64 x0 __asm__("x0") = fid;
@@ -94,4 +101,11 @@ extern "C" VOID dagu_power_halt_restart_init(VOID)
              "platform halt/restart %s; PSCI v%x off=%u reset=%u\n",
              installed ? "installed" : "retained (already owned)",
              gPsciVersion, gSystemOffAvailable ? 1u : 0u, gSystemResetAvailable ? 1u : 0u);
+
+    /* Last step of the same board-power bring-up: EPSS. Probe-only unless `dagu-epss` says
+     * otherwise, and it must never be allowed to prevent the halt/restart install above, so a
+     * refused or unmapped EPSS only logs (DaguEpss.cpp). */
+    if (dagu_epss_init != nullptr) {
+        dagu_epss_init();
+    }
 }

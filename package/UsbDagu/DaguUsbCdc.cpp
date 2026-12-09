@@ -3935,6 +3935,14 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
                                           VOID (*emit)(VOID *ctx, const CHAR8 *str),
                                           VOID *ctx) __attribute__((weak_import));
 
+// M4-B EPSS CPU frequency: the `cpu.*` family from package/Power/DaguEpss.cpp, which rides in the
+// always force-loaded libDaguPowerReset.a (scripts/dagu/dagu-power-platform.py) rather than in the
+// PMGR archive, because CONFIG_XNU_SHENG_PMGR=0 never puts that one on the link line. Weak like the
+// two families above so the console still answers every command it already owns without it.
+extern "C" BOOL dagu_epss_handle_command(const CHAR8 *cmd,
+                                         VOID (*emit)(VOID *ctx, const CHAR8 *str),
+                                         VOID *ctx) __attribute__((weak_import));
+
 // Arguments of the destructive usb.* commands: an optional millisecond count and the `confirm`
 // token, in either order. A missing confirm token means the command does nothing at all — the
 // point of the token is that dropping the console must be typed twice.
@@ -5479,6 +5487,11 @@ static VOID daguHandleCommand(CHAR8 *raw)
     if (dagu_audio_handle_command && dagu_audio_handle_command(raw, usbLogCmdOut, &s.reply)) {
         return;
     }
+    // M4-B EPSS CPU frequency: cpu.freq / cpu.lut / cpu.help (package/Power/DaguEpss.cpp). Same weak
+    // shape and the same reason as the two families above, and it only claims `cpu.` commands.
+    if (dagu_epss_handle_command && dagu_epss_handle_command(raw, usbLogCmdOut, &s.reply)) {
+        return;
+    }
     if (daguStrEq(raw, "ping")) {
         s.reply.writeStr("[usb] PONG dagu\r\n");
     } else if (daguStrEq(raw, "features")) {
@@ -5489,6 +5502,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "hud.on hud.off hud.pos hud.status hud.help "
             "sensor.status sensor.lid sensor.orient sensor.motion sensor.help "
             "audio.survey audio.amp audio.help "
+            "cpu.freq cpu.lut cpu.help "
             "screen.snapshot screen.start screen.stop screen.configure reboot.probe "
             "usb.smmu usb.teardown usb.reinit usb.selftest usb.desc usb.vendor(raw|log|ver|send) "
             "usb.echo usb.muxauto usb.mux usb.mux.conn usb.mux.rxtest usb.mux.trace usb.probe usb.procs "
@@ -5504,6 +5518,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "sensor.status sensor.lid <open|close|auto> "
             "sensor.orient <p|ll|lr|ud|raw X Y Z> sensor.motion <on|off|ts 0|1|2> sensor.help "
             "audio.survey [run] audio.amp [probe|nopulse] audio.help "
+            "cpu.freq [<0|1|2> <mhz> | <0|1|2> idx <N> | mode <0|1|2|3> | reset] cpu.lut [0|1|2] cpu.help "
             "screen.snapshot screen.start screen.stop screen.configure EDGE FPS "
             "usb.desc / usb.vendor [raw|log|ver <1..5>|send <hex>] / usb.echo <on|off> / "
             "usb.muxauto <on|off> / usb.mux (session table) / usb.mux conn (one real mux-path "
