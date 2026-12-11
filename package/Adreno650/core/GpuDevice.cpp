@@ -115,8 +115,10 @@ Result GpuDevice::StartGmu()
     for (UINT32 i = 0; i < 4; i++) {
         const GpuRegion &region = regions[i];
         if (!region.cpu || !region.bytes) return Result::Unsupported;
-        /* 104=icache, 105=dummy, 106=log, 107=hfi */
-        r = smmu_->Map(region.iova, region.pa, region.bytes);
+        /* 104=icache, 105=dummy, 106=log, 107=hfi
+         * GAP-22 Phase 1：这 4 个区域属于 GMU 地址空间（CB1）。未拆分时
+         * MapVm(kGmuVm) 自动回退到 kernel_vm_（CB0），与 v111 完全等价。 */
+        r = smmu_->MapVm(kGmuVm, region.iova, region.pa, region.bytes);
         LOG_DEBUG(TAG_GPU, GPU_START, "smmu map iova=0x%llx bytes=0x%llx: result=%s\n",
                   (unsigned long long)region.iova, (unsigned long long)region.bytes, ResultName(r));
         if (r != Result::Ok) return r;
@@ -176,6 +178,28 @@ Result GpuDevice::StartEngine()
         return r;
     } else {
         LOG_INFO(TAG_GPU, GPU_SELFTEST, "CP ring self-test passed: CP_MEM_WRITE + fence path verified\n");
+        /* GAP-22 Phase 1 真机隔离验收：CB0.TTBR0 的 ASID 1→2→1 往返切换。
+         * 这一步只改 ASID 位、不改根表，所以 CP 侧翻译结果不变；切回 ASID=1 之后
+         * 现场与进入前逐位相同（非破坏）。Unsupported = 没有拆分（单 CB0 回退或
+         * host mock），跳过即可。 */
+        const Result verified = smmu_->VerifyCb0Ttbr0Switch();
+        if (verified == Result::Ok) {
+            /* 切过 ASID 之后再跑一次轻量自检：证明新 ASID 下 CP 照常访存。
+             * A650Cp::SelfTest 会先清 scratch 再发新包、并清掉自检 fence，幂等。 */
+            const Result again = cp_->SelfTest();
+            if (again == Result::Ok) {
+                LOG_INFO(TAG_GPU, GPU_SELFTEST,
+                         "post-split-verify cp self-test passed (new ASID path verified)\n");
+            } else {
+                LOG_ERROR(TAG_GPU, GPU_SELFTEST,
+                          "post-split-verify cp self-test failed: %s (engine stays up)\n",
+                          ResultName(again));
+            }
+        } else if (verified != Result::Unsupported) {
+            /* 不影响已经跑通的开机：记一条 ERROR，让真机日志能定位到 SMMU 侧异常。 */
+            LOG_ERROR(TAG_GPU, GPU_SELFTEST,
+                      "smmu split live-verify failed: %s (engine stays up)\n", ResultName(verified));
+        }
     }
 
     /* 引擎自检已经跑过一次 CACHE_FLUSH_TS（带 IRQ 位），现在才把 SPI 的 mask 解开：

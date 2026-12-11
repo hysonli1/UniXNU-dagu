@@ -37,6 +37,79 @@ public:
     std::vector<WriteRec> writes;
 };
 
+/* 寄存器文件型 IO mock：GAP-22 Phase 1 的 SMMU 单测需要“写进去的能读回来”，
+ * （旧 MockIo 的 Read 恒 0 做不到这一点）。这里按 (窗口, 字节偏移) 存寄存器值，并支持
+ * 两种测试钩子：
+ *   - Preset()  预置一个寄存器（ID0/ID1、故障状态等）；
+ *   - Override() 让某个偏移**回读**恒定值（模拟“CB1 寄存器块写不进”）。
+ * 另外记录每条读/写，用来断言“某段代码真的读了 CB1 的 FSR/FAR/FSYNR0”。 */
+class MockRegIo final : public GpuIo {
+public:
+    Result Map(const GpuPlatformData &) override { mapped = true; return Result::Ok; }
+    VOID Unmap() override { mapped = false; }
+
+    UINT32 Read(Window w, UINT32 off) override
+    {
+        reads.push_back({w, off, 0u});
+        for (const auto &o : overrides) {
+            if (o.w == w && o.off == off) return o.value;
+        }
+        for (const auto &r : regs) {
+            if (r.w == w && r.off == off) return r.value;
+        }
+        return 0;
+    }
+    VOID Write(Window w, UINT32 off, UINT32 v) override
+    {
+        writes.push_back({w, off, v});
+        for (auto &r : regs) {
+            if (r.w == w && r.off == off) { r.value = v; return; }
+        }
+        regs.push_back({w, off, v});
+    }
+    VOID Barrier() override {}
+    VOID DelayUs(UINT32) override {}
+
+    VOID Preset(Window w, UINT32 off, UINT32 v) { Write(w, off, v); }
+    /* 回读覆盖优先于寄存器文件：模拟硬件不保存该寄存器（读回 0/截断值）。 */
+    VOID Override(Window w, UINT32 off, UINT32 v)
+    {
+        for (auto &o : overrides) {
+            if (o.w == w && o.off == off) { o.value = v; return; }
+        }
+        overrides.push_back({w, off, v});
+    }
+    /* 直接取寄存器文件里的值（不产生读记录、不受 Override 影响）。 */
+    UINT32 Value(Window w, UINT32 off) const
+    {
+        for (const auto &r : regs) {
+            if (r.w == w && r.off == off) return r.value;
+        }
+        return 0;
+    }
+    BOOL WasRead(Window w, UINT32 off) const
+    {
+        for (const auto &r : reads) {
+            if (r.w == w && r.off == off) return true;
+        }
+        return false;
+    }
+    BOOL WasWritten(Window w, UINT32 off, UINT32 v) const
+    {
+        for (const auto &r : writes) {
+            if (r.w == w && r.off == off && r.value == v) return true;
+        }
+        return false;
+    }
+
+    BOOL mapped = false;
+    struct Rec { Window w; UINT32 off; UINT32 value; };
+    std::vector<Rec> regs;
+    std::vector<Rec> overrides;
+    std::vector<Rec> reads;
+    std::vector<Rec> writes;
+};
+
 class RecordingTrace final : public GpuTrace {
 public:
     VOID Report(const CHAR8 *tag, Result r) override { nodes.push_back({tag, r}); }

@@ -92,6 +92,7 @@ def main():
         gpu / "power/A650Power.cpp",
         gpu / "smmu/A650Smmu.cpp",
         gpu / "smmu/A650SmmuPageTable.cpp",
+        gpu / "smmu/A650PtPool.cpp",
         gpu / "gmu/A650GmuAdapter.cpp",
         gpu / "gmu/A650GmuColdStart.cpp",
         gpu / "cp/A650Cp.cpp",

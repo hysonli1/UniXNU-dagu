@@ -7,6 +7,7 @@
  * 寄存器序号与值一律照抄，不自行发明。 */
 
 #include "A650GmuAdapter.h"
+#include "A650SmmuFaultDump.h"
 #include "GpuMemory.h"
 #include "DebugUtil/DebugUtil.h"
 #include <mach/mach_time.h>
@@ -468,23 +469,12 @@ Result A650GmuAdapter::BootCm3()
     return Result::Ok;
 }
 
-/* GMU 访问内存失败时把 SMMU 的错误状态读出来：
- * GFSR(GR0+0x48)、CB0 的 FSR(0x8058) / FAR(0x8060) / FSYNR0(0x8068)。
- * no-stall 下翻译失败会 terminate，这里就能看到具体是哪个地址、哪类错误。 */
+/* GMU 访问内存失败时把 SMMU 的错误状态读出来：GFSR + **两个** bank 的
+ * FSR/FAR/FSYNR0（GAP-22 Phase 1：GMU 的流已经拆到 CB1，只看 CB0 会漏掉故障）。
+ * 实现放在 smmu/A650SmmuFaultDump.h（header-only），host 单测直接验同一份代码。 */
 VOID A650GmuAdapter::DumpSmmuFault()
 {
-    const UINT32 gfsr = io_.Read(Window::Smmu, 0x48);
-    const UINT32 fsr = io_.Read(Window::Smmu, 0x8058);
-    const UINT32 far = io_.Read(Window::Smmu, 0x8060);
-    const UINT32 fsynr = io_.Read(Window::Smmu, 0x8068);
-    /* FS = FSR[7:0]；0 表示没有故障（0x400 之类是状态位，不是 fault）。 */
-    if ((fsr & 0xffu) == 0u) {
-        LOG_DEBUG(TAG_GPU, GPU_GMU, "smmu clean: gfsr=0x%x cb0_fsr=0x%x fsynr=0x%x\n",
-                  gfsr, fsr, fsynr);
-        return;
-    }
-    LOG_ERROR(TAG_GPU, GPU_GMU, "smmu fault: gfsr=0x%x cb0_fsr=0x%x far=0x%x fsynr=0x%x\n",
-              gfsr, fsr, far, fsynr);
+    (void)DumpSmmuFaultAll(io_);
 }
 
 /* ---------------------------------------------------------------- 阶段 6 */

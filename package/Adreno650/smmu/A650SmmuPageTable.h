@@ -1,9 +1,17 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* ARM LPAE stage-2 page table (4K, 3 levels). Table descriptors store the
- * *physical* address of child tables; a side array keeps their CPU mapping so
- * the builder can walk them without a PA->VA map. */
+/* ARM LPAE stage-1 page table (4K, 3 levels)，GAP-22 Phase 1 起改为按需分配。
+ *
+ * 表描述符存子表的**物理**地址；每个槽位同时保留 CPU 非缓存视图，遍历时无需
+ * PA→VA 映射。表来自 A650PtPool（256 KiB chunk 按需申请），不再是启动时一次性
+ * 4.16 MiB 单体连续池（原因见 A650PtPool.h）。
+ *
+ * 槽位数组是**动态倍增**的：空表的对象体积 < 128 字节，只有真正映射到的 L2/L3
+ * 才占内存；上限仍是 kL2Slots / kL3Slots（service/A650Publish.cpp 的编译期断言
+ * 依赖它们，Phase 1 保持常量不变）。
+ */
 #ifndef DAGU_GPU_A650_SMMU_PAGE_TABLE_H
 #define DAGU_GPU_A650_SMMU_PAGE_TABLE_H
+#include "A650PtPool.h"
 #include "GpuTypes.h"
 
 namespace dagu_gpu {
@@ -12,6 +20,12 @@ class A650SmmuPageTable {
 public:
     A650SmmuPageTable() = default;
     ~A650SmmuPageTable() { Free(); }
+    A650SmmuPageTable(const A650SmmuPageTable &) = delete;
+    A650SmmuPageTable &operator=(const A650SmmuPageTable &) = delete;
+
+    /* 共享页表池：必须在 Alloc() 之前调用（多个 VM 共用一块池时由所属者持有池）。
+     * 未设置时使用自持的 owned_pool_，保证单独构造页表的历史用法零改动可用。 */
+    VOID SetPool(A650PtPool *pool);
 
     Result Alloc();
     Result Map(UINT64 iova, UINT64 pa, BYTES bytes, UINT64 leaf_bits);
@@ -39,12 +53,7 @@ public:
      *
      * 校验用例（host 单测锁住）：
      *   LeafUnprivFor(0, 2) == 0xE43  ← 与改动前的常量 kLeafUnpriv 逐位相同（回归）
-     *   LeafUnprivFor(1, 3) == 0xF47  ← AttrIndx=1 + SH=Inner
-     * 为什么要把 CPU 侧的 Copyback 视图与它对齐：Turnip 只有在我们宣告 OwnedCoherent
-     * 时才用 kIOMapCopybackCache（tu_device.cc:1770 / tu_knl_darwin.cc:1319），而
-     * metal2vulkan-runtime/src/floor.rs:298-302 硬要求 HOST_CACHED 类型存在。所以
-     * 设备侧必须真的能被 cache 一致地看见：WB + 可共享的叶子才是兑现它，而不是
-     * 删掉宣告（那样 floor.rs 直接找不到内存类型）。j716f 真机硬件实测 IO 一致性通过。 */
+     *   LeafUnprivFor(1, 3) == 0xF47  ← AttrIndx=1 + SH=Inner */
     static constexpr UINT64 LeafUnprivFor(UINT32 writeback, UINT32 shareability)
     {
         return 0xC43ull | ((writeback ? 1ull : 0ull) << 2) |
@@ -52,14 +61,15 @@ public:
     }
     /* SMMU 的 walk 用 Non-Cacheable（TCR=0x80802020 / coherent_walk=0），
      * 而表是 CPU 通过可缓存 VA 写的：不清到 PoC，SMMU 走表读到的是内存里的 0，
-     * 表现成 translation fault（FSR=0x2, FAR=出错地址）。启用 SCTLR 前必须调用。 */
+     * 表现成 translation fault（FSR=0x2, FAR=出错地址）。启用 SCTLR 前必须调用。
+     * 池视图本身就是非缓存映射，所以这里只表达“映射已变更”的语义。 */
     Result Flush();
     /* 诊断用：按 CPU 侧视图走一遍，返回 L1/L2/L3 三个描述符（未映射的填 0）。
      * 用于和 SMMU 报的 FSR/FAR 对质：如果这里 AF=1 而硬件报 AF fault，
      * 就说明硬件读到的是别处的内容（flush / 物理地址问题）。 */
     Result Describe(UINT64 iova, UINT64 *l1, UINT64 *l2, UINT64 *l3) const;
     /* 诊断：从该 va 所在 L3 表的第 index 项起回读 count 项（越界会被截断）。 */
-    Result DumpL3Range(UINT64 iova, UINT64 start_index, UINT32 count, UINT64 *out) const;
+    Result DumpL3Range(UINT64 iova, UINT32 start_index, UINT32 count, UINT64 *out) const;
     VOID Free();
 
     UINT64 RootPa() const { return root_.pa; }
@@ -70,55 +80,41 @@ public:
     static constexpr UINT32 kL2Slots = 8;
     /* 多客户端并发（13 槽共 2048 MiB 插件窗 0x80000000..0x1_00000000 = 1024 张 2 MiB
      * L3 页表，再加内核/自检低地址区）需要 1056 个 2 MiB L3 槽位：
-     *   1024 张覆盖插件窗 + 32 张留给内核/自检低地址区与扩容余量。
-     * 总页表池 (1 + 8 + 1056) * 4 KiB ≈ 4.16 MiB（1 张根表 + 最多 kL2Slots 张 L2 + L3）。 */
+     *   1024 张覆盖插件窗 + 32 张留给内核/自检低地址区与扩容余量。 */
     static constexpr UINT32 kL3Slots = 1056;
 
 private:
-    /* 所有页表来自**一个物理连续、非缓存映射的池**（见 AllocTable）：
-     * 每张表单独做 4KiB 物理区间映射时，清零会打到错误的页（真机表现为
-     * "L2 完好、L3 整页被清成 0"）。池化后只有一次映射，且表间物理连续。 */
-    struct Table { UINT64 *virt; UINT64 pa; };
-    Result AllocTable(Table *out);
-    Table *GetL2(UINT32 key);
-    Table *GetL3(UINT32 key);
+    struct Slot {
+        PtTable table{};
+        UINT32 key = 0;
+    };
+
+    Result AllocTable(PtTable *out);
+    Result GrowSlots(Slot **slots, UINT32 *cap, UINT32 used, UINT32 limit);
+    Slot *GetL2(UINT32 key);
+    Slot *GetL3(UINT32 key);
+    /* 只查不建：Pass 2 用。Pass 1 已经把需要的 L3 全部建好，这里不应失败。 */
+    Slot *FindL3(UINT32 key) const;
     static UINT64 TableDesc(UINT64 pa) { return pa | 3ull; }
     /* stage-1 叶子描述符（这台 SMMU 没有 stage-2 bank：ID0.S2TS=0、ID1.NUMS2CB=0，
-     * 所有 context bank 都是 stage-1）。位段与 ArmSmmu4K kit / 同型机参考一致：
-     *   [1:0]=0b11 valid
-     *   [4:2]=0      AttrIndx=0 → MAIR0[7:0]=0x44 = Normal Non-Cacheable
-     *   [7:6]=0b00   AP = EL1 读写（GMU 无用户态，不给 EL0）
-     *   [9:8]=0b10   SH = outer shareable
-     *   [10]=1       AF
-     *   [11]=1       nG
-     *   [53][54]=0   可执行（icache 区要能取指，数据区也可执行，bring-up 阶段不细分）
-     * 合起来 = pa | 0xE03。 */
-    /* 0xE43 = valid | AttrIndx=0 | AP[1:0]=0b01（**允许非特权**）| SH=outer
-     *        | AF | nG，PXN/UXN=0（可执行）。
-     * 原来是 0xE03（AP=0b00，EL1 专属）。CP 取指是非特权访问，会报
-     * permission fault（CB0_FSR bit3=PF）；FSYNR0 的 IND=bit6 / PNU=bit5
-     * 可以确认。ArmSmmu4K kit 的默认叶子与同型机参考实现都是 0xE43。 */
-    /* 池要装得下：根表 1 + 最多 kL2Slots 张 L2 + 最多 kL3Slots 张 L3。 */
-    static constexpr UINT32 kPoolTables = 1 + kL2Slots + kL3Slots;
-    static constexpr BYTES  kPoolBytes  = (BYTES)kPoolTables * 0x1000;
-    [[maybe_unused]] void *pool_raw_ = nullptr;   /* 仅内核构建使用 */
-    [[maybe_unused]] void *pool_map_ = nullptr;
-    /* C2/F3：页表池的并发保护（仅内核构建）。池的**分配**在 Alloc() 里一次做完，
-     * 所以 Map/Unmap 持锁期间只有纯内存写 + （调用方）MMIO TLBI，不会在锁内做
-     * IOMallocContiguous / IODeviceMemory::map 这类会睡眠的阻塞分配。
-     * 用不透明指针而不是 IOLock*：host 构建没有 IOKit，且这里不需要它的完整类型。 */
-    [[maybe_unused]] void *lock_ = nullptr;
-    UINT8 *pool_va_ = nullptr;
-    UINT64 pool_pa_ = 0;
-    UINT32 pool_used_ = 0;
+     * 所有 context bank 都是 stage-1）。0xE43 = valid | AttributeIndx=0 | AP[1:0]=0b01
+     * （允许非特权）| SH=outer | AF | nG，PXN/UXN=0（可执行）。CP 取指是非特权访问，
+     * 用 0xE03 会报 permission fault（CB_FSR bit3=PF）。 */
+    static constexpr UINT32 kSlotStart = 8;   /* 动态数组起始容量 */
 
-    Table root_{};
-    Table l2_[kL2Slots]{};
-    UINT32 l2_key_[kL2Slots]{};
+    A650PtPool *pool_ = nullptr;      /* 外部共享池或 &owned_pool_ */
+    A650PtPool owned_pool_{};         /* 未设外部池时使用（chunk 按需申请，不占资源） */
+
+    PtTable root_{};
+    Slot *l2_ = nullptr;
+    UINT32 l2_cap_ = 0;
     UINT32 l2_count_ = 0;
-    Table l3_[kL3Slots]{};
-    UINT32 l3_key_[kL3Slots]{};
+    Slot *l3_ = nullptr;
+    UINT32 l3_cap_ = 0;
     UINT32 l3_count_ = 0;
+    /* C2/F3：页表自身的并发保护（仅内核构建）。池的分配在 Map 进入临界区前完成
+     * （vm.Init()），锁内只有纯内存写 + 调用方的 MMIO TLBI。 */
+    [[maybe_unused]] void *lock_ = nullptr;
 };
 
 } // namespace dagu_gpu

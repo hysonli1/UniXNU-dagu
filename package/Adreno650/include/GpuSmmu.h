@@ -8,6 +8,11 @@
 
 namespace dagu_gpu {
 
+/* GAP-22 Phase 1：地址空间编号。所有既有 Map/Unmap/Describe 默认操作 kKernelVm，
+ * 所以没有双 CB 的后端（host mock、单 bank 回退）不需要改一行。 */
+inline constexpr UINT32 kKernelVm = 0u;
+inline constexpr UINT32 kGmuVm = 1u;
+
 class GpuSmmu {
 public:
     virtual ~GpuSmmu() = default;
@@ -38,6 +43,38 @@ public:
     virtual Result Describe(UINT64 iova, UINT64 *leaf) { (void)iova; (void)leaf; return Result::Unsupported; }
     virtual VOID Unmap(UINT64 iova, BYTES bytes) = 0;
     virtual VOID Reset() = 0;
+
+    /* ---- GAP-22 Phase 1：按地址空间（context bank）区分的入口 ----------
+     * 默认实现全部退化成 VM 无关的老签名，所以只实现单 bank 的后端（host mock）
+     * 与“单 CB0 回退”路径都不需要改。A650 的 SMMU 覆写它们做真正的双 CB 拆分。 */
+    virtual Result MapVm(UINT32 vm, UINT64 iova, UINT64 pa, BYTES bytes)
+    {
+        (void)vm;
+        return Map(iova, pa, bytes);
+    }
+    virtual Result MapUnprivAttrsVm(UINT32 vm, UINT64 iova, UINT64 pa, BYTES bytes,
+                                    UINT32 writeback, UINT32 shareability)
+    {
+        (void)vm;
+        return MapUnprivAttrs(iova, pa, bytes, writeback, shareability);
+    }
+    virtual VOID UnmapVm(UINT32 vm, UINT64 iova, BYTES bytes)
+    {
+        (void)vm;
+        Unmap(iova, bytes);
+    }
+    virtual Result DescribeVm(UINT32 vm, UINT64 iova, UINT64 *leaf)
+    {
+        (void)vm;
+        return Describe(iova, leaf);
+    }
+    /* 双 context bank 是否真的生效（探针通过 + 两条路由分别指向 CB0/CB1）。 */
+    virtual BOOL IsSplitCb() const { return false; }
+    /* 硬件实测的 ASID 位宽（0 = 未探测；8 或 16）。 */
+    virtual UINT32 AsidBits() const { return 8; }
+    /* 真机非破坏性验收：把 CB0.TTBR0 的 ASID 切一次再切回，证明 CB0 页表基址
+     * 实时可写且 CB1 没有跟着出错。默认不支持（单 CB/无后端）。 */
+    virtual Result VerifyCb0Ttbr0Switch() { return Result::Unsupported; }
 };
 
 } // namespace dagu_gpu

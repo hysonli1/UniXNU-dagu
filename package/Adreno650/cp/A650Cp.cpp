@@ -4,6 +4,7 @@
 
 #include "A650Layout.h"
 #include "A650Regs.h"
+#include "A650SmmuRegs.h"
 #include "A650Hwcg.h"
 #include "DebugUtil/DebugUtil.h"
 
@@ -485,25 +486,30 @@ Result A650Cp::SubmitMeInit()
               (UINT32)io_.Read(Window::Gpu, 0x823 * 4),
               (UINT32)io_.Read(Window::Gpu, 0x821 * 4),
               (UINT32)io_.Read(Window::Gpu, 0x210 * 4));
-    const UINT32 cbfsr = io_.Read(Window::Smmu, 0x8058);
-    const UINT32 cbfar_lo = io_.Read(Window::Smmu, 0x8060);
-    const UINT32 cbfar_hi = io_.Read(Window::Smmu, 0x8064);
-    const UINT32 fsynr0 = io_.Read(Window::Smmu, 0x8068);
-    const UINT32 gfsr = io_.Read(Window::Smmu, 0x48);
+    /* GAP-22 Phase 1：偏移全部走 A650SmmuRegs.h（CP 的 SQE/ring/memptrs/scratch
+     * 映射在 CB0 = kernel_vm_，所以主判据仍是 CB0；CB1 的 FSR 附带打出来，
+     * 因为 GMU 侧流已经拆到 CB1，故障可能是它引起的）。 */
+    const UINT32 cb0 = SmmuCbOffset(kSmmuCbGpu);
+    const UINT32 cbfsr = io_.Read(Window::Smmu, cb0 + kCbFsr);
+    const UINT32 cbfar_lo = io_.Read(Window::Smmu, cb0 + kCbFarLo);
+    const UINT32 cbfar_hi = io_.Read(Window::Smmu, cb0 + kCbFarHi);
+    const UINT32 fsynr0 = io_.Read(Window::Smmu, cb0 + kCbFsynr0);
+    const UINT32 cb1fsr = io_.Read(Window::Smmu, SmmuCbOffset(kSmmuCbGmu) + kCbFsr);
+    const UINT32 gfsr = io_.Read(Window::Smmu, kSmmuGfsr);
     const UINT64 fault_va = ((UINT64)cbfar_hi << 32) | cbfar_lo;
     /* CBn_FSR 是位标志（TF=1/AFF=2/PF=3/EF=4/TLBMCF=5/TLBLKF=6/ASF=7/UUT=8/MULTI=31），
      * 不是 ARMv8 DFSR 的 FS 码。FSYNR0：IND=bit6(取指)、PNU=bit5(1=特权)、WNR=bit4(写)。 */
     LOG_ERROR(TAG_GPU, GPU_CP,
               "diag: smmu gfsr=0x%x cb0_fsr=0x%x(TF=%u AFF=%u PF=%u EF=%u MULTI=%u) far=0x%llx "
-              "fsynr0=0x%x(IND=%u PNU=%u WNR=%u)\n",
+              "fsynr0=0x%x(IND=%u PNU=%u WNR=%u) cb1_fsr=0x%x\n",
               gfsr, cbfsr,
               (UINT32)((cbfsr >> 1) & 1u), (UINT32)((cbfsr >> 2) & 1u),
               (UINT32)((cbfsr >> 3) & 1u), (UINT32)((cbfsr >> 4) & 1u),
               (UINT32)((cbfsr >> 31) & 1u),
               (unsigned long long)fault_va, fsynr0,
               (UINT32)((fsynr0 >> 6) & 1u), (UINT32)((fsynr0 >> 5) & 1u),
-              (UINT32)((fsynr0 >> 4) & 1u));
-    io_.Write(Window::Smmu, 0x8058, 0xffffffffu);   /* FSR 是 W1C，读完清掉 */
+              (UINT32)((fsynr0 >> 4) & 1u), cb1fsr);
+    io_.Write(Window::Smmu, cb0 + kCbFsr, 0xffffffffu);   /* FSR 是 W1C，读完清掉 */
     io_.Barrier();
 
     /* 对质：把出故障地址在**我们页表里的叶子描述符**读回来。

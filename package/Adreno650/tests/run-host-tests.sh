@@ -62,7 +62,8 @@ $CXX -std=c++17 -Wall -Wextra -Werror \
     -Iinclude -Icore -Ipower -Ismmu -Imemory -Igmu -Iboard -Idiag -Itests -Icp -Iirq -Iservice \
     -I"$KIT" -I"$FW" -I"$GPU/.." -I"$GPU/../common" \
     tests/gpu_host_tests.cpp core/GpuPlatformData.cpp core/GpuDevice.cpp \
-    power/A650Power.cpp smmu/A650Smmu.cpp smmu/A650SmmuPageTable.cpp memory/A650Memory.cpp \
+    power/A650Power.cpp smmu/A650Smmu.cpp smmu/A650SmmuPageTable.cpp smmu/A650PtPool.cpp \
+    memory/A650Memory.cpp \
     board/A650PlatformData.cpp board/A650Io.cpp board/A650Hwcg.cpp \
     diag/DaguTrace.cpp irq/A650Irq.cpp cp/A650Cp.cpp cp/A650Ring.cpp cp/A650Submit.cpp \
     service/A650Publish.cpp service/A650UserClient.cpp diag/A650Diag.cpp service/A650BoArena.cpp \

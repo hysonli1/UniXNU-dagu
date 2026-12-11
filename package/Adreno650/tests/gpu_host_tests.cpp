@@ -14,7 +14,10 @@
 #include "A650PlatformData.h"
 #include "A650Power.h"
 #include "A650Smmu.h"
+#include "A650SmmuFaultDump.h"
 #include "A650SmmuPageTable.h"
+#include "A650SmmuRegs.h"
+#include "A650PtPool.h"
 #include "A650Memory.h"
 #include "DaguTrace.h"
 #include "GpuDevice.h"
@@ -1916,6 +1919,373 @@ static VOID TestDebugTrace()
     Check(DebugTrace::GetTotalCount() == 0 && !DebugTrace::IsEnabled(), "trace ring is back to idle");
 }
 
+
+/* ======================================================================== *
+ * GAP-22 Phase 1：双 context bank 拆分 + 按需页表池 + 硬件探针
+ * ======================================================================== */
+
+static constexpr UINT32 kSplitId0 = 0x4c017e06u;   /* NUMSMRG = 6、无 EXIDS（真机读回值） */
+static constexpr UINT32 kSplitId1 = 0x20000005u;   /* NUMCB  = 5（ID1[7:0]） */
+
+static GpuPlatformData SmmuTestData()
+{
+    GpuPlatformData data = MockData();
+    data.bytes[(UINT32)Window::Smmu] = 0x10000;
+    return data;
+}
+
+/* ID/全局寄存器的“上电后”快照：sACR 带 CACHE_LOCK、sCR0 全 1、SMR 有 handoff 值。 */
+static VOID SmmuPresetIdleState(MockRegIo &io)
+{
+    io.Preset(Window::Smmu, kSmmuId0, kSplitId0);
+    io.Preset(Window::Smmu, kSmmuId1, kSplitId1);
+    io.Preset(Window::Smmu, kSmmuId2, 0u);
+    io.Preset(Window::Smmu, kSmmuSAcr, kSmmuAcrCacheLock | 0x1u);
+    io.Preset(Window::Smmu, kSmmuSCr0, 0xffffffffu);
+    io.Preset(Window::Smmu, kSmmuSmrBase, 0xdeadbeefu);
+}
+
+static UINT64 SmmuReadTtbr0(MockRegIo &io, UINT32 bank)
+{
+    const UINT32 cb = SmmuCbOffset(bank);
+    return ((UINT64)io.Value(Window::Smmu, cb + kCbTtbr0Hi) << 32) |
+           (UINT64)io.Value(Window::Smmu, cb + kCbTtbr0Lo);
+}
+
+static UINT32 SmmuS2crCbndx(MockRegIo &io, UINT32 index)
+{
+    return io.Value(Window::Smmu, kSmmuS2crBase + index * 4) & 0xffu;
+}
+
+/* 1) 双 CB 的 S2CR 路由 + 两个地址空间互不可见。 */
+static VOID A650SmmuSplitRouting()
+{
+    MockRegIo io;
+    SmmuPresetIdleState(io);
+    GpuPlatformData data = SmmuTestData();
+    A650Smmu smmu(io, data);
+
+    Check(smmu.Start() == Result::Ok, "split: smmu start");
+    Check(smmu.IsSplitCb(), "split: cb1 probe enables the dual context banks");
+    Check(smmu.AsidBits() == 16u, "split: probe reports a 16-bit ASID");
+    Check(smmu.InitContext() == Result::Ok, "split: init context");
+
+    /* 路由：[0,0x400,1,0x401] → CB0（GPU/CP），[5,0x405] → CB1（GMU）。 */
+    for (UINT32 i = 0; i < 4u; i++) {
+        Check(SmmuS2crCbndx(io, i) == 0u, "split: GPU/CP streams route to CB0");
+    }
+    for (UINT32 i = 4u; i < 6u; i++) {
+        Check(SmmuS2crCbndx(io, i) == 1u, "split: GMU streams route to CB1");
+    }
+
+    Check(smmu.MapVm(kGmuVm, 0x4000ull, 0x200000ull, 0x4000) == Result::Ok,
+          "split: map the GMU icache window in the GMU address space");
+    Check(smmu.MapVm(kGmuVm, 0x60000000ull, 0x300000ull, 0x4000) == Result::Ok,
+          "split: map the GMU dummy page in the GMU address space");
+    UINT64 gmu_leaf = 0, kernel_leaf = 0;
+    Check(smmu.DescribeVm(kGmuVm, 0x4000ull, &gmu_leaf) == Result::Ok && gmu_leaf != 0,
+          "split: the GMU mapping is visible through the GMU address space");
+    Check(smmu.DescribeVm(kKernelVm, 0x4000ull, &kernel_leaf) == Result::Ok && kernel_leaf == 0,
+          "split: the GMU mapping is invisible to the kernel address space");
+    Check(smmu.VmTtbr0ForTest(kGmuVm) != smmu.VmTtbr0ForTest(kKernelVm),
+          "split: the two banks use different root tables");
+    smmu.Stop();
+}
+
+/* 2) CB1 的完整编程序列（与 CB0 逐字段同构，但根表/ASID 来自 gmu_vm_）。 */
+static VOID A650SmmuCb1Programming()
+{
+    MockRegIo io;
+    SmmuPresetIdleState(io);
+    GpuPlatformData data = SmmuTestData();
+    A650Smmu smmu(io, data);
+
+    Check(smmu.Start() == Result::Ok && smmu.IsSplitCb(), "cb1 prog: split is active");
+    Check(smmu.InitContext() == Result::Ok, "cb1 prog: init context");
+
+    const UINT32 cb1 = SmmuCbOffset(kSmmuCbGmu);
+    Check(io.Value(Window::Smmu, SmmuCbarOffset(kSmmuCbGmu)) == kCbarStage1Bypass,
+          "cb1 prog: CBAR1 = 0x1f300 (stage-1 translate, stage-2 bypass)");
+    Check(io.Value(Window::Smmu, SmmuCba2rOffset(kSmmuCbGmu)) == kCba2rVa64,
+          "cb1 prog: CBA2R1 = 1 (AArch64)");
+    Check(io.Value(Window::Smmu, cb1 + kCbTcr2) == kTcr2Asid16Ps36,
+          "cb1 prog: CB1.TCR2 = 0x38011");
+    Check(io.Value(Window::Smmu, cb1 + kCbTcr) == kTcrStage1Va32,
+          "cb1 prog: CB1.TCR = 0x80802020");
+    Check(io.Value(Window::Smmu, cb1 + kCbMair0) == kMair0NcWb,
+          "cb1 prog: CB1.MAIR0 = 0xff44");
+    Check(io.Value(Window::Smmu, cb1 + kCbSctlr) == kSctlrStage1Enable,
+          "cb1 prog: CB1.SCTLR = 0x1167");
+    Check((io.Value(Window::Smmu, cb1 + kCbActlr) & kCbActlrCpre) == 0u,
+          "cb1 prog: CB1.ACTLR.CPRE is cleared");
+
+    const UINT64 ttbr0 = SmmuReadTtbr0(io, kSmmuCbGmu);
+    Check(ttbr0 != 0 && (ttbr0 & 0xfffull) == 0,
+          "cb1 prog: CB1.TTBR0 points at a 4K-aligned root table");
+    Check((ttbr0 >> 48) == 1ull, "cb1 prog: CB1.TTBR0 carries ASID 1");
+    Check(ttbr0 == smmu.VmTtbr0ForTest(kGmuVm),
+          "cb1 prog: CB1.TTBR0 is gmu_vm_'s ASID<<48|RootPa");
+    smmu.Stop();
+}
+
+/* 3) 探针失败 → fail-closed 单 CB0：绝不写任何 cbndx=1 路由。 */
+static VOID A650SmmuCb1ProbeFailClosed()
+{
+    const UINT32 cb1 = SmmuCbOffset(kSmmuCbGmu);
+    for (UINT32 mode = 0; mode < 2u; mode++) {
+        MockRegIo io;
+        SmmuPresetIdleState(io);
+        if (mode == 0u) {
+            /* CBAR(1) 读回 0：CB1 的寄存器块根本不存在/被固件锁住。 */
+            io.Override(Window::Smmu, SmmuCbarOffset(kSmmuCbGmu), 0u);
+        } else {
+            /* TTBR0 读回 0：CB1 存在但页表基址寄存器不可写。 */
+            io.Override(Window::Smmu, cb1 + kCbTtbr0Lo, 0u);
+            io.Override(Window::Smmu, cb1 + kCbTtbr0Hi, 0u);
+        }
+        GpuPlatformData data = SmmuTestData();
+        A650Smmu smmu(io, data);
+
+        Check(smmu.ProbeCb1AndAsid() == Result::SmmuFailed,
+              "fail-closed: the probe reports SmmuFailed on a dead CB1");
+        Check(smmu.AsidBits() == 0u, "fail-closed: no ASID width claimed after a failed probe");
+        Check(smmu.Start() == Result::Ok, "fail-closed: start still succeeds on single CB0");
+        Check(!smmu.IsSplitCb(), "fail-closed: IsSplitCb() is false");
+        Check(smmu.InitContext() == Result::Ok, "fail-closed: init context on CB0");
+        for (UINT32 i = 0; i < 6u; i++) {
+            Check(SmmuS2crCbndx(io, i) == 0u,
+                  "fail-closed: every stream stays on CB0, zero cbndx=1 residue");
+        }
+        Check(smmu.MapVm(kGmuVm, 0x4000ull, 0x200000ull, 0x4000) == Result::Ok,
+              "fail-closed: the GMU map still succeeds");
+        UINT64 leaf = 0;
+        Check(smmu.DescribeVm(kKernelVm, 0x4000ull, &leaf) == Result::Ok && leaf != 0,
+              "fail-closed: the GMU mapping falls back into the kernel VM (CB0)");
+        Check(smmu.VmTtbr0ForTest(kGmuVm) == smmu.VmTtbr0ForTest(kKernelVm),
+              "fail-closed: kGmuVm resolves to the kernel VM");
+        smmu.Stop();
+    }
+}
+
+/* 4) ASID 位宽探测：原样回读 = 16 bit；只保留低 8 位 = 8 bit。 */
+static VOID A650SmmuAsidWidthProbe()
+{
+    {
+        MockRegIo io;
+        SmmuPresetIdleState(io);
+        GpuPlatformData data = SmmuTestData();
+        A650Smmu smmu(io, data);
+        Check(smmu.ProbeCb1ForTest() == Result::Ok, "asid: probe ok with a full readback");
+        Check(smmu.AsidBits() == 16u, "asid: full 0x1234 readback means 16-bit ASID");
+    }
+    {
+        MockRegIo io;
+        SmmuPresetIdleState(io);
+        const UINT32 cb1 = SmmuCbOffset(kSmmuCbGmu);
+        io.Override(Window::Smmu, cb1 + kCbTtbr0Lo, (UINT32)0x12345000ull);
+        /* 8-bit ASID 的回读形状：0x0034_1234_5000（ASID[15:8] 丢掉了，PA 保留）。 */
+        io.Override(Window::Smmu, cb1 + kCbTtbr0Hi, 0x00340000u);
+        GpuPlatformData data = SmmuTestData();
+        A650Smmu smmu(io, data);
+        Check(smmu.ProbeCb1ForTest() == Result::Ok, "asid: probe ok with a truncated readback");
+        Check(smmu.AsidBits() == 8u, "asid: 0x0034 readback means 8-bit ASID");
+    }
+}
+
+/* 5) Stop() 在 split 模式下同时关两个 bank。 */
+static VOID A650SmmuStopBothBanks()
+{
+    MockRegIo io;
+    SmmuPresetIdleState(io);
+    GpuPlatformData data = SmmuTestData();
+    A650Smmu smmu(io, data);
+    Check(smmu.Start() == Result::Ok && smmu.InitContext() == Result::Ok,
+          "stop: smmu up with split active");
+    const UINT32 cb0 = SmmuCbOffset(kSmmuCbGpu);
+    const UINT32 cb1 = SmmuCbOffset(kSmmuCbGmu);
+    Check(io.Value(Window::Smmu, cb0 + kCbSctlr) == kSctlrStage1Enable &&
+              io.Value(Window::Smmu, cb1 + kCbSctlr) == kSctlrStage1Enable,
+          "stop: both banks are translating before Stop()");
+    smmu.Stop();
+    Check(io.Value(Window::Smmu, cb0 + kCbSctlr) == 0u, "stop: CB0.SCTLR = 0");
+    Check(io.Value(Window::Smmu, cb1 + kCbSctlr) == 0u, "stop: CB1.SCTLR = 0");
+}
+
+/* 6) A650PtPool：跨 chunk、乱序释放、chunk 回收、耗尽。 */
+static VOID A650PtPoolChunks()
+{
+    A650PtPool pool;
+    pool.SetMaxChunks(2);
+    static PtTable tables[A650PtPool::kTablesPerChunk * 2u];
+    for (UINT32 i = 0; i < A650PtPool::kTablesPerChunk * 2u; i++) {
+        Check(pool.AllocTable(&tables[i]) == Result::Ok, "pt pool: table allocation across 2 chunks");
+        Check(tables[i].virt != nullptr && (tables[i].pa & 0xfffull) == 0,
+              "pt pool: every table is 4K aligned and backed");
+    }
+    Check(pool.ChunkCount() == 2u, "pt pool: 128 tables span exactly 2 chunks");
+    Check(pool.UsedTables() == 128u, "pt pool: 128 tables recorded as used");
+    PtTable extra{};
+    Check(pool.AllocTable(&extra) == Result::MemoryFailed, "pt pool: the 129th table is refused");
+
+    /* 乱序（步长 37 与 64 互质 → 正好是一个置换）释放第二块 chunk 的全部表：
+     * 位图清位必须与释放顺序无关，最后一张落下时整块 chunk 立即回收。 */
+    for (UINT32 k = 0; k < A650PtPool::kTablesPerChunk; k++) {
+        const UINT32 idx = A650PtPool::kTablesPerChunk +
+                           ((k * 37u) % A650PtPool::kTablesPerChunk);
+        Check(pool.FreeTable(tables[idx]) == Result::Ok, "pt pool: out-of-order free accepted");
+    }
+    Check(pool.ChunkCount() == 1u, "pt pool: the fully free chunk is reclaimed");
+    Check(pool.UsedTables() == 64u, "pt pool: used count follows the reclaimed chunk");
+    Check(pool.AllocTable(&extra) == Result::Ok, "pt pool: allocation succeeds after reclaim");
+
+    for (UINT32 i = 0; i < A650PtPool::kTablesPerChunk; i++) {
+        Check(pool.FreeTable(tables[i]) == Result::Ok, "pt pool: first chunk released");
+    }
+    Check(pool.FreeTable(extra) == Result::Ok, "pt pool: last table released");
+    Check(pool.UsedTables() == 0u, "pt pool: UsedTables() is 0 after a full release");
+    Check(pool.ChunkCount() == 1u, "pt pool: one hot chunk is retained (no thrash)");
+    Check(pool.PeakTables() == 128u, "pt pool: PeakTables() tracks the high-water mark");
+}
+
+/* 7) 页表按需建表：32 MiB 恰好 1 根 + 1 L2 + 16 L3 = 18 张。 */
+static VOID A650SmmuPageTableOnDemand()
+{
+    A650PtPool pool;
+    A650SmmuPageTable pt;
+    pt.SetPool(&pool);
+    Check(pt.Alloc() == Result::Ok, "on-demand: root table allocated");
+    Check(pool.UsedTables() == 1u, "on-demand: an empty page table costs exactly one table");
+    Check(pt.Map(0x80000000ull, 0x40000000ull, (BYTES)(32u << 20),
+                 A650SmmuPageTable::kLeafPriv) == Result::Ok,
+          "on-demand: map 32 MiB");
+    Check(pool.UsedTables() == 18u, "on-demand: 32 MiB needs 1 root + 1 L2 + 16 L3 = 18 tables");
+    UINT64 l1 = 0, l2 = 0, l3 = 0;
+    Check(pt.Describe(0x80000000ull + (15ull << 21), &l1, &l2, &l3) == Result::Ok && l3 != 0,
+          "on-demand: the last mapped 2 MiB block has a leaf");
+    pt.Free();
+    Check(pool.UsedTables() == 0u, "on-demand: every table goes back to the pool on Free()");
+    Check(pt.Root() == nullptr && pt.RootPa() == 0, "on-demand: root is released");
+}
+
+/* 8) Map() 半途池耗尽：一个叶子都不许落盘（两遍写法）。 */
+static VOID A650SmmuPageTableMidMapExhaustion()
+{
+    A650PtPool pool;
+    pool.SetMaxChunks(1);   /* 64 张表 */
+    static PtTable ballast[54];
+    for (UINT32 i = 0; i < 54u; i++) {
+        Check(pool.AllocTable(&ballast[i]) == Result::Ok, "mid-map: ballast allocation");
+    }
+    Check(pool.UsedTables() == 54u, "mid-map: 10 tables left in the pool");
+
+    A650SmmuPageTable pt;
+    pt.SetPool(&pool);
+    Check(pt.Alloc() == Result::Ok, "mid-map: root table allocated");
+    /* 18 MiB = 9 个 2 MiB 块：需要 1 L2 + 9 L3，但只剩 9 张表 → 第 9 张 L3 失败。 */
+    Check(pt.Map(0x80000000ull, 0x40000000ull, (BYTES)(18u << 20),
+                 A650SmmuPageTable::kLeafPriv) == Result::MemoryFailed,
+          "mid-map: exhausting the pool makes Map() fail");
+    for (UINT32 i = 0; i < 8u; i++) {
+        UINT64 l1 = 0, l2 = 0, l3 = 1;
+        Check(pt.Describe(0x80000000ull + ((UINT64)i << 21), &l1, &l2, &l3) == Result::Ok &&
+                  l3 == 0,
+              "mid-map: no half-written leaf survives the failure (zero PTE leak)");
+    }
+    {
+        UINT64 l1 = 0, l2 = 0, l3 = 1;
+        Check(pt.Describe(0x80000000ull + (8ull << 21), &l1, &l2, &l3) == Result::Ok && l3 == 0,
+              "mid-map: the block whose L3 could not be built has no leaf either");
+    }
+    pt.Free();
+    for (UINT32 i = 0; i < 54u; i++) {
+        Check(pool.FreeTable(ballast[i]) == Result::Ok, "mid-map: ballast released");
+    }
+    Check(pool.UsedTables() == 0u, "mid-map: the pool is fully returned");
+}
+
+/* 9) 真机隔离验收 VerifyCb0Ttbr0Switch() + 双 bank 故障打印。 */
+static VOID A650SmmuLiveVerifyAndFaultDump()
+{
+    /* 寄存器偏移契约（双 CB 拆分后每处都可能是 0x8xxx 或 0x9xxx，钉死数值）：
+     * CB1 = 0x9000，故障窗口 = 0x9058/0x9060/0x9064/0x9068。 */
+    Check(SmmuCbOffset(kSmmuCbGmu) == 0x9000u && kCbFsr == 0x58u && kCbFarLo == 0x60u &&
+              kCbFarHi == 0x64u && kCbFsynr0 == 0x68u,
+          "regs: CB1 fault window is 0x9058/0x9060/0x9064/0x9068");
+
+    {
+        MockRegIo io;
+        SmmuPresetIdleState(io);
+        GpuPlatformData data = SmmuTestData();
+        A650Smmu smmu(io, data);
+        Check(smmu.Start() == Result::Ok && smmu.InitContext() == Result::Ok,
+              "live-verify: smmu up with split active");
+        Check(smmu.Map(0x2000000ull, 0x400000ull, 0x1000) == Result::Ok,
+              "live-verify: map the CP SQE block on CB0");
+
+        const UINT32 cb0 = SmmuCbOffset(kSmmuCbGpu);
+        const UINT32 cb1 = SmmuCbOffset(kSmmuCbGmu);
+        /* CBn_FSR 是 W1C：真实硬件上 ProgramBank 的“写 0xffffffff 清粘滞位”之后
+         * 读回是 0。mock 只是普通寄存器文件，这里手动把两个 bank 的 FSR 归零，
+         * 让后面 CB1 无故障的断言与真机语义一致。 */
+        io.Preset(Window::Smmu, cb0 + kCbFsr, 0u);
+        io.Preset(Window::Smmu, cb1 + kCbFsr, 0u);
+        const UINT64 asid1 = smmu.VmTtbr0ForTest(kKernelVm);
+        const UINT64 root_pa = asid1 & 0xffffffffffffull;
+        const UINT64 asid2 = (2ull << 48) | root_pa;
+        const UINT32 cb1_snapshot[6] = {
+            io.Value(Window::Smmu, SmmuCbarOffset(kSmmuCbGmu)),
+            io.Value(Window::Smmu, SmmuCba2rOffset(kSmmuCbGmu)),
+            io.Value(Window::Smmu, cb1 + kCbTcr2),
+            io.Value(Window::Smmu, cb1 + kCbTtbr0Lo),
+            io.Value(Window::Smmu, cb1 + kCbTtbr0Hi),
+            io.Value(Window::Smmu, cb1 + kCbSctlr),
+        };
+
+        Check(smmu.VerifyCb0Ttbr0Switch() == Result::Ok,
+              "live-verify: cb0 ttbr0 ASID 1->2->1 round trip succeeds");
+        Check(io.WasWritten(Window::Smmu, cb0 + kCbTtbr0Lo, (UINT32)asid2) &&
+                  io.WasWritten(Window::Smmu, cb0 + kCbTtbr0Hi, (UINT32)(asid2 >> 32)),
+              "live-verify: ASID 2 was really written into CB0.TTBR0");
+        Check(SmmuReadTtbr0(io, kSmmuCbGpu) == asid1,
+              "live-verify: CB0.TTBR0 is restored to ASID 1");
+        Check(io.Value(Window::Smmu, SmmuCbarOffset(kSmmuCbGmu)) == cb1_snapshot[0] &&
+                  io.Value(Window::Smmu, SmmuCba2rOffset(kSmmuCbGmu)) == cb1_snapshot[1] &&
+                  io.Value(Window::Smmu, cb1 + kCbTcr2) == cb1_snapshot[2] &&
+                  io.Value(Window::Smmu, cb1 + kCbTtbr0Lo) == cb1_snapshot[3] &&
+                  io.Value(Window::Smmu, cb1 + kCbTtbr0Hi) == cb1_snapshot[4] &&
+                  io.Value(Window::Smmu, cb1 + kCbSctlr) == cb1_snapshot[5],
+              "live-verify: switching CB0 leaves every CB1 register untouched");
+        smmu.Stop();
+    }
+
+    /* 故障打印：干净的映像读两个 bank 但都不报错。 */
+    {
+        MockRegIo io;
+        Check(!DumpSmmuFaultAll(io), "fault-dump: a clean SMMU reports no fault");
+        Check(io.WasRead(Window::Smmu, 0x8058u) && io.WasRead(Window::Smmu, 0x8060u) &&
+                  io.WasRead(Window::Smmu, 0x8064u) && io.WasRead(Window::Smmu, 0x8068u),
+              "fault-dump: CB0's FSR/FAR/FSYNR0 are read");
+        Check(io.WasRead(Window::Smmu, 0x9058u) && io.WasRead(Window::Smmu, 0x9060u) &&
+                  io.WasRead(Window::Smmu, 0x9064u) && io.WasRead(Window::Smmu, 0x9068u),
+              "fault-dump: CB1's FSR/FAR_LO/FAR_HI/FSYNR0 are read too");
+    }
+    /* CB1 故障必须被认出来：只读 CB0 的旧实现会把它报成 “smmu clean”。 */
+    {
+        MockRegIo io;
+        io.Preset(Window::Smmu, 0x9058u, 0x3u);              /* TF | AFF */
+        io.Preset(Window::Smmu, 0x9060u, 0xdeadb000u);
+        io.Preset(Window::Smmu, 0x9064u, 0x1u);              /* FAR = 0x1deadb000 */
+        io.Preset(Window::Smmu, 0x9068u, 0x40u);             /* IND（取指） */
+        Check(DumpSmmuFaultAll(io), "fault-dump: a CB1 fault is reported");
+    }
+    /* CB0 故障同样要被认出来。 */
+    {
+        MockRegIo io;
+        io.Preset(Window::Smmu, 0x8058u, 0x2u);              /* TF */
+        Check(DumpSmmuFaultAll(io), "fault-dump: a CB0 fault is reported");
+    }
+}
+
 INT32 main()
 {
     AdapterCallsKit();
@@ -1929,6 +2299,15 @@ INT32 main()
     TraceAndBreakpoint();
     BootArgsAndIo();
     A650SmmuStaticStart();
+    A650SmmuSplitRouting();
+    A650SmmuCb1Programming();
+    A650SmmuCb1ProbeFailClosed();
+    A650SmmuAsidWidthProbe();
+    A650SmmuStopBothBanks();
+    A650PtPoolChunks();
+    A650SmmuPageTableOnDemand();
+    A650SmmuPageTableMidMapExhaustion();
+    A650SmmuLiveVerifyAndFaultDump();
     A650MemoryRegions();
     A650LayoutContract();
     A650LogPolicyWaitFencePoll();
