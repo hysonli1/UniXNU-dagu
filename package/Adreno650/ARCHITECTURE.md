@@ -8,12 +8,20 @@
 > **维护约定**：改动属于架构级（入口、协议、模块边界、投递链、阻塞结论）时，**直接改对应
 > 章节**并更新 §12 变更记录；不要往文末追加"补充说明"——那是本文档反复失真的原因。
 >
-> 最后更新：2026-12-12（**bring-up 时机改串行 `v104`**：`DaguGpuBringUpService::start()` 只做日志掩码/
+> 最后更新：2026-12-12（**`v111` Step 1 闭环，488.7 s 零 panic**：用户 BO 改由
+> `IOBufferMemoryDescriptor(kIOMemoryPageable)` 自持页、`dropViews` + 租约显式管映射生命期，根治
+> `pmap_assert_free`；插件窗 8→**13 槽**、`kMaxExtents` 2048→**65536**、`kMaxBo` 1024→**2048**、
+> `kTotalQueues` 64→**104**、`kL3Slots` 768→**1056**、`kMaxOpenRecords` 12→**40**；`WaitFence(timeout_ns=0)`
+> 纯轮询超时降 `LOG_DEBUG`，消掉 v108 的 58.3% 日志噪声；实机 `iss=ret=4151 errs=0 hangs=0`、
+> `disp_dir=3713`，零 panic / 零 `pmap_assert_free` / 零 `kMaxExtents` / 零 `all 13 slots busy` / 零
+> `0xe00002d6`。**下一步插队推进 GAP-22（每进程页表）**）。
+>
+> 上一版 2026-12-12（**bring-up 时机改串行 `v104`**：`DaguGpuBringUpService::start()` 只做日志掩码/
 > boot-arg 初始化即返回，GPU 真正启动由 `dagu_gpu_late_start()` 在 `native_legacy_display_late_probe()` 末尾
 > 同步、串行执行，根除 `OSKext`/`OSMetaClass` 的 `sKextLock ↔ sStalledClassesLock` AB-BA 死锁（内核另带
 > `patches/xnu/dagu-premodload-lock-order.patch`；见 §1.1 与 §12）。
 >
-> 上一版 2026-12-10（**M5-1 异步 `Submit` ✅ `v58`**：`dagu-gpu-async=1` 时 `SubmitIbs` 锁内只做
+> 再上一版 2026-12-10（**M5-1 异步 `Submit` ✅ `v58`**：`dagu-gpu-async=1` 时 `SubmitIbs` 锁内只做
 > 「判空间 → 签 seq → 入环 → 写 WPTR」，入环即返，完成等待交给客户端 `kMethodWaitFence`；显示端
 > 改问 `A650Cp::FenceProgress()` 的 `issued`/`retired`（`surf_target[0]` 不再填 0，进度不可信按
 > 未完成等）；cache 改提交前 clean+invalidate、retire 后复刷；BO 等不到 retire 就拒放/不回收。
@@ -28,7 +36,7 @@
 ## 0. 现在在哪里（一页读懂）
 
 **一句话**：`fl55` 起 GPU 全链路可用并**出全彩桌面**——GMU 冷启动 → CP 自检 → SMMU → ZAP(SCM PAS 13)
-→ CP 退出安全模式 → IOKit 发布 → 8 槽多客户端 → `Submit`/`WaitFence` → 合成器 swap。
+→ CP 退出安全模式 → IOKit 发布 → 13 槽多客户端 → `Submit`/`WaitFence` → 合成器 swap。
 内核侧零 `ring timeout`、零 SMMU fault、零客户端崩溃。
 
 | 环节 | 状态 | 证据/位置 |
@@ -41,11 +49,13 @@
 | addon 投递 + 两处挂载 + 信任包 | ✅ `stage=5 status=0 files=10` | §8 |
 | `vkCreateDevice` + 设备创建期 BO 路径 | ✅ 多进程通过（含 6 MiB 大 BO） | §9 |
 | **`Submit` / `WaitFence`** | ✅ **`fl44` 起真机通过（A5）**，`fl55` 零超时；**M5-1（`v58`）起可异步**：入环即返、客户端等 fence | §9.3 |
-| **多客户端（8 槽窗口）** | ✅ **`fl52` 真机通过**：`kMaxPluginClients=8` / `kMaxBo=1024` / `kTotalQueues=64` / `kL3Slots=768` | §2 |
+| **多客户端（13 槽窗口）** | ✅ **`v111` 真机通过**：`kMaxPluginClients=13`（slot 0 512 MiB @ `0x80000000` + slot 1..12 各 128 MiB，合计 2048 MiB 铺满 `0x80000000..0x1_00000000`）/ `kMaxBo=2048` / `kTotalQueues=104` / `kL3Slots=1056` / `kMaxOpenRecords=40`（8 槽起点是 `fl52`） | §2 |
+| **用户 BO 内存模型** | ✅ **`v111` 真机通过**：用户 BO 由 `IOBufferMemoryDescriptor(kIOMemoryPageable)` 自持页，映射生命期走 `dropViews` + 租约显式管理，`pmap_assert_free` 归零 | §2、§7 |
+| **`WaitFence(0)` 降噪** | ✅ **`v111`**：纯非阻塞 fence 轮询超时（`0xe00002d6`）降 `LOG_DEBUG`，v108 klog 的 58.3% 噪声消失；`timeout_ns>0` 仍完整 WARN/ERROR | §10 |
 | **A6 全彩桌面** | ✅ **`fl55` 真机通过**：3 个进程并发、18 swap、0 崩溃 0 fault | `PLAN.md` §1 |
 | **真中断（GPU M6）** | ✅ **`v56b` 真机通过**：GIC SPI 300 / INTID 332（`armcpu_spi_attach`），ISR 读 `0x201` + 写 `0x37` 应答 + `thread_wakeup`；fence 等待 `thread_block` 零忙等，`dagu-gpu-irq=0` 可回退轮询 | §2 中断行、`PLAN.md` §2 |
 | **异步 `Submit`（M5-1）** | ✅ **`v58` 真机通过**：`dagu-gpu-async=1` 入环即返（不再等 fence）、显示端 `FenceProgress()` 取 `issued`/`retired`、cache/BO-drain 护栏；`gpu_fence == count == wakes == iss == ret`、阻塞等待约降 10× | §2 CP/Ring/Submit 行、`PLAN.md` §2 |
-| 当前阶段 | **M5 余项**：每进程页表（GAP-22）、`GetSurfaceGen`(20)（异步 `Submit` ✅ M5-1 `v58`） | `PLAN.md` §2 |
+| 当前阶段 | **Step 1（`v111`）闭环 ✅**；下一步**插队推进 GAP-22 每进程页表**，其后 `GetSurfaceGen`(20)（异步 `Submit` ✅ M5-1 `v58`） | `PLAN.md` §2 |
 | 待补功能 | `GetSurfaceGen`(20)、`Status` 计数器语义、`gmem_base` | §11.2 |
 | GPU↔UFS 解耦 | ✅ 四层全部断开（符号/链接/执行时机/**触发源**） | §11.1 |
 | **架构审计** | ✅ 10 模块 + 主报告：43 条差距，行动项已基本结清 | `_work/modules/gpu/gpu-audit-master.md` |
@@ -89,7 +99,7 @@ core/GpuDevice ──┬── GpuIo      → A650KernelIo            （board/�
         ▼
 service/  IOKit 外壳（4 个 .cpp + 5 个头；diag/ 另有 2 个 .cpp，§10）
     ├─ A650Publish.cpp       A650AcceleratorService（发布面）+ AGXAccelerator : IOAcceleratorES
-    │                        8 槽插件窗口 kMaxPluginClients=8 + MakeUserClient + 内核内自测
+    │                        13 槽插件窗口 kMaxPluginClients=13 + MakeUserClient + 内核内自测
     ├─ A650UserClient.cpp    AGXDeviceUserClient（20 方法 ABI v2）：隧道 + mailbox + BoImport
     ├─ A650BoArena.cpp       BO 分配/映射/回收（4 KiB 粒度、按连接实例归属）
     └─ A650ServiceState.h    跨 TU 共享状态（gInfo/gArena/gDevice/gQueues/槽位表）；A650Abi.h 线协议
@@ -134,14 +144,14 @@ Display/AGXAccelerator/NativeUfs）方向相反：`preModLoad` 先持 `sStalledC
 | 中断 | `GpuIrq` | `A650Irq`（**真 GIC 中断**）+ `A650IrqShared`（ISR 令牌/计数） | ✅ **`v56b`** | GIC **SPI 300 / INTID 332**（level-high）经 `armcpu_spi_attach` 注册；attach 期间保持 masked → CP 自检后 `Start()` 清旧位再 unmask；ISR 读 `RBBM_INT_0_STATUS(0x201)` 并写 `RBBM_INT_CLEAR_CMD(0x37)` 应答（写 `0x201` 在 level-high 线上清不掉会风暴）；fence 等待 `assert_wait_timeout` + `thread_block` 零忙等；接线失败 / `dagu-gpu-irq=0` 不致命、降级轮询 |
 | CP / Ring / Submit | `GpuCp` | `A650Cp` + `A650Ring` + `A650Submit` | ✅ | `rptr==wptr`、`CP_MEM_WRITE` 自检、fence 落 `memptrs+4`、`Timestamp` 递增；**M5-1（`v58`）起 `dagu-gpu-async=1` 入环即返**，`FenceProgress()` 给 `issued`/`retired`，环满不烧号 |
 | **ZAP** | `GpuZap` | `zap/A650Zap.cpp`（`ZapLoadPil`） | ✅ **`fl55`** | SCM **PAS 13**：`PAS_INIT_IMAGE`/`PAS_MEM_SETUP(pa=0x8681a000,len=0x1000)`/`PAS_AUTH_AND_RESET` → `CP_SET_SECURE_MODE(0)`；`RBBM_SECVID_TRUST_CNTL(0xf400)` 读回 **1→0** |
-| BO 内存 | — | `service/A650BoArena` | ✅ | 4 KiB 粒度：`ValidateAlloc(bytes, align_log2)` 是唯一校验入口（`bytes` 非 0 且 4 KiB 对齐、`align_log2 ∈ [12,24]`），**绝不向上圆整**；归属粒度 = 连接实例 `Entry.owner_client` |
-| 服务/ABI | `GpuService` | `A650AcceleratorService`（`A650Publish.cpp`）+ `A650UserClient` + `diag/A650Diag` | ✅ 20 方法 | 插件侧 `Query/GetDeviceInfo/…` 全 `Success`；8 槽窗口按 pid/comm 分槽 |
+| BO 内存 | — | `service/A650BoArena` | ✅ **`v111`** | 4 KiB 粒度：`ValidateAlloc(bytes, align_log2)` 是唯一校验入口（`bytes` 非 0 且 4 KiB 对齐、`align_log2 ∈ [12,24]`），**绝不向上圆整**；归属粒度 = 连接实例 `Entry.owner_client`；**用户 BO 的页由 `IOBufferMemoryDescriptor(inTaskWithOptions(nullptr, InOut\|MapperNone\|Pageable[\|WriteCombine]))` 自持**（用户映射映它的 `vm_object`，`pmap_assert_free` 不允许 `IOFreeContiguous`/`withPhysicalAddress` 回流，host 测试有静态守卫），内核 CPU 视图走 `Backing::Contig`；`kMaxBo=2048`、`kMaxExtents=65536`（= 单 BO 上限 256 MiB / 4 KiB 的最坏页数） |
+| 服务/ABI | `GpuService` | `A650AcceleratorService`（`A650Publish.cpp`）+ `A650UserClient` + `diag/A650Diag` | ✅ 20 方法 | 插件侧 `Query/GetDeviceInfo/…` 全 `Success`；13 槽窗口按 pid/comm 分槽 |
 | Metal 发现 | — | `AGXAccelerator : IOAcceleratorES` | ✅ | `matching IOAcceleratorES -> 1` |
 | **`BoImport`(16)** | — | `service/A650UserClient.cpp` + `service/A650BoArena.cpp` | ✅ **`fl52` 起** | `Query.flags` 宣告 `kParamsHostImport`；可写非一致导入走 `dc civac`（经 `phystokv` 取别名，仅内核 DRAM 范围）；导入句柄与自有 BO 同表管理 |
 | **`SubmitManifest`(19)** | — | `service/A650UserClient.cpp` | ✅ 已实现 | 4080 B 记录只校验长度后取指针；`kParamsSubmitManifest` 已宣告 |
 | **`GetSurfaceGen`(20)** | — | 未实现 | ❌ | 返回 `Unsupported`；`kParamsSubmitManifestSeed` 未宣告 |
-| 多客户端 | — | `service/A650Publish.cpp` 槽位表 + 全局 queue/BO 池 | ✅ **`fl52`** | 8 槽插件窗口；`kMaxPluginClients=8` / `kMaxBo=1024` / `kTotalQueues=64` / `kL3Slots=768`；关闭前 `waitPendingWork` |
-| 每进程 GPU 页表 | — | 未实现（GAP-22） | ❌ | 当前**共享单一地址空间**，槽位只是 VA 划窗（`slot 0 = 0x80000000+512 MiB`，`1..7 = 0xA0000000..`） |
+| 多客户端 | — | `service/A650Publish.cpp` 槽位表 + 全局 queue/BO 池 | ✅ **`fl52` 起步，`v111` 扩到 13 槽** | 13 槽插件窗口；`kMaxPluginClients=13` / `kMaxBo=2048` / `kTotalQueues=104` / `kL3Slots=1056` / `kMaxOpenRecords=40`；槽位表由 `constexpr static_assert` 守住（表项完备、2 MiB 对齐、无洞无重叠、收在 4 GiB、VA 总量装得进 `kL3Slots`）；关闭前 `waitPendingWork` |
+| 每进程 GPU 页表 | — | 未实现（GAP-22） | ❌ **`v111` 后的插队项** | 当前**共享单一地址空间**，槽位只是 VA 划窗（slot 0 = `0x80000000` + 512 MiB，slot 1..12 = `0xA0000000..`，止于 `0x1_00000000`）；13 槽 / 2048 MiB 已是这套划窗的上限，多进程隔离只剩每进程页表一条路 |
 
 **CP / Ring 关键状态**：`poisoned_` 锁存——首次 `RingKick` 超时即置位，此后所有 `SubmitGate` 直接拒绝
 （避免在坏 CP 上继续堆提交）；`RingKick` 超时 **2000 ms**（`kPollCount=20000` × 100 µs），超时打
@@ -169,7 +179,7 @@ GMU 冷启动(fw_init=0x100) → GX 上电 → CP 消费 ring(rptr==wptr)
   → CP_MEM_WRITE 自检(0x5AFE1234) → fence 落 memptrs+4
   → ZAP: PAS 13 三连 + CP_SET_SECURE_MODE(0) → SECVID_TRUST_CNTL 1→0
   → GIC SPI 300(INTID 332) attach(masked) → CP 自检 → unmask → ISR(0x201→0x37) thread_wakeup
-  → IOKit 发布 → AGXDeviceUserClient（8 槽，按 pid 领槽）
+  → IOKit 发布 → AGXDeviceUserClient（13 槽，按 pid 领槽）
   → BO arena(BoAlloc/BoMap/BoCpuMap) → Submit(CP_INDIRECT_BUFFER；M5-1 起异步，入环即返) → WaitFence
   → DAGU-SWAP validate=N accepted=1 1600×2560 → 合成器取帧（M5-1 起显示端先查 FenceProgress(retired≥issued)）
 ```
@@ -300,6 +310,11 @@ GMU 冷启动(fw_init=0x100) → GX 上电 → CP 消费 ring(rptr==wptr)
   曾用栈对象导致 117 秒后 `gDevice` 悬空 → `panic: Kernel data abort, far=0x1`。
 - 被引用持有的依赖要一起持久化（`GpuDevice` 持有 `GpuBoard&`/`GpuTrace&`）；
 - 固件 blob 由构建期从 `package/Adreno650/firmware/` 生成，运行期只读。
+- **用户 BO 的页归 `IOBufferMemoryDescriptor`，不归内核 kalloc**（`v111`）：用户映射映的是该 descriptor
+  的 `vm_object`，所以页不可能在映射之下被回收。销毁次序是硬约束：`waitPendingWork()`（GPU 停用）→
+  `dropViews()`（拆本连接全部用户 CPU 映射）→ `ReleaseAllFor()`（清租约 + 释放 descriptor）；次序颠倒
+  就是 `pmap_assert_free`。`clientDied → clientClose → free` 是一条连着的销毁链，`quiesce_`/`exitLogged_`
+  保证「等 GPU 静默」与「EXIT 取证」各只发生一次。
 
 ---
 
@@ -386,6 +401,9 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 | `uptime≈80 s` 假死机 | `TransferPoll.h` 抢占 TOCTOU | 重新查 `doorbell/OCS` + 5 s 超时（fl48） |
 | 单客户端硬拒 | `A650Publish.cpp` 只放行一个槽 | 8 槽窗口（fl52） |
 | CP 安全模式 | 首个 IB 必 `CP_OPCODE_ERROR` | ZAP + `CP_SET_SECURE_MODE(0)`（fl55） |
+| `pmap_assert_free`（v109，291 s panic） | 用户 PTE 指着内核 kalloc 页；Jetsam SIGKILL 后 Corpse 的 `taskDied` 跳过 unmap，释放即断言 | 用户 BO 迁 `IOBufferMemoryDescriptor(kIOMemoryPageable)` 自持页 + `dropViews`/租约（`v111`） |
+| `kMaxExtents` 段表误拒 | `bo spans: 4000 pages fragment into more than kMaxExtents=2048 runs` ⇒ backboardd 全屏帧缓冲失败、灰屏 | 上限抬到单 BO 最坏页数 **65536**（`v111`），段表按实际合并段数分配（v110/v111） |
+| `WaitFence(0)` 日志噪声 | v108 klog 7,306 行里 4,256 行（58.3%）是同一件非事件 | `service/A650LogPolicy.h` 只把「纯非阻塞轮询 + 超时」降 `LOG_DEBUG`（`v111`） |
 
 ---
 
@@ -416,6 +434,11 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 | `spi 332 unmasked (drained=… isr=…)` | 中断开始投递 | `drained=0x0` 最干净；`isr` 是清旧位前累计的 ISR 次数 |
 | `submit mode: async=1 (dagu-gpu-async, 0=synchronous)` | 异步提交开关生效（`A650Cp::Init`） | 缺省 `0`；`async=1` 时 `SubmitIbs` 入环即返（M5-1） |
 | `GPU-IRQ: attached=1 masked=0 count=… wakes=… sleeps=… errs=0 hangs=0 seen=… async=1 iss=… ret=…` | `stats` 末尾的 ISR + 异步记账行（纯只读，不动 GPU） | `count == wakes == gpu_fence == iss` 且 `ret` 追平 ⇒ 真中断 + 异步 1:1:1；`sleeps` 增速 ≈ 需要结果的等待次数（同 `count=314` 时同步 `v56b` 为 `766`）；`errs`/`hangs` 非 0 按 `seen` 位查 |
+| `pmap_assert_free: Found at least one mapping to 0x… (User CPU mapping)` | 释放页时用户 PTE 还指着它 | v111 已根治；再出现说明用户 BO 的页不再由 `IOBufferMemoryDescriptor` 自持（`run-host-tests.sh` 的静态守卫会先在 host 拦下 `IOFreeContiguous`/`IOMallocContiguous`/`withPhysicalAddress`） |
+| `dropViews pid=… removed N user mapping(s) over M BO descriptor(s)` | 连接销毁时拆用户 CPU 映射 | 顺序是硬约束 `waitPendingWork → dropViews → ReleaseAllFor`；N 应覆盖本连接 `BoCpuMap` 的次数 |
+| `WalkPages() bo spans: … fragment into more than kMaxExtents=… runs` | 单个 BO 的物理段数超过段表上限 | v111 上限 = 单 BO 最坏页数 65536；再出现先查 BO 是否超 256 MiB，或段表被改小 |
+| `refusing plugin client (pid=… comm=…): all 13 slots busy` / `alloc refused: all N slots are in use` | 插件窗或 BO 槽位耗尽 | 13 槽覆盖真机 pid 峰值；先看 `PluginSlotNoteVaPeak` 快照区分「真并发爆槽」与「槽位泄漏」 |
+| `exit … -> 0xe00002d6 (poll)`（`LOG_DEBUG`） | 纯非阻塞 fence 轮询返回超时 | `WaitFence(timeout_ns=0)` 的正常语义（`vkWaitForFences(0)`），默认级别不打印；同方法 `timeout_ns>0` 仍打 WARN/ERROR——**那才是 GPU 挂死的信号** |
 ---
 
 ## 11. 技术债与待办
@@ -437,14 +460,14 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 
 - [x] **异步 `Submit`（GAP-03，M5-1 `v58` ✅）**：`dagu-gpu-async=1` 入环即返、完成等待交客户端 `WaitFence`；环满不烧号、显示 fence / cache / BO-drain 三道护栏；`dagu-gpu-async=0` 回退同步；
 - [x] **真中断（`v56b` ✅）**：GIC **SPI 300**（INTID 332）已接（`armcpu_spi_attach`），ISR 清位走 `RBBM_INT_CLEAR_CMD(0x37)`，fence 等待零忙等（`thread_block`）；
-- [ ] **每进程 GPU 页表**（GAP-22）：当前全局单一地址空间，槽位只是 VA 划窗；
+- [ ] **每进程 GPU 页表**（GAP-22）：当前全局单一地址空间，槽位只是 VA 划窗 —— **`v111` Step 1 闭环后插队推进**（13 槽 / 2048 MiB 共享窗已是上限，多进程隔离只剩这一条路）；
 - [ ] `gmem_base = 0`（Turnip 会消费该字段）——数值来源未确认；
 - [ ] SMMU `Unmap` 与 TLBIALL 的并发安全复核；
 - [ ] DCVS / DDR 投票；`SetPriority` 仍只记账，未参与调度；
 - [ ] `GetSurfaceGen`(20) 实现（`SubmitManifest` 已通）。
 
 已结清（不要再列）：owner 校验（F2）、Arena/页表锁（F3/C2）、`BoImport`、`SubmitManifest`、
-`Status` 计数器、7 份补丁草案（已落地或否决）、异步 `Submit`（M5-1 `v58`）。
+`Status` 计数器、用户 BO 内存模型（`v111`）、`WaitFence(0)` 降噪（`v111`）、7 份补丁草案（已落地或否决）、异步 `Submit`（M5-1 `v58`）。
 
 ### 11.3 用户态 / 构建
 
@@ -468,6 +491,7 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-12 | **Step 1 闭环 / `v111`（提交 `2b78a7a`，13 文件 / +1698 −524；docs 同步 `docs(a650)`）**：① 用户 BO 迁 `IOBufferMemoryDescriptor(kIOMemoryPageable)` 自持页（`Backing::System`），`AGXDeviceUserClient::dropViews()` 拆本连接全部用户 CPU 映射，销毁次序钉成 `waitPendingWork → dropViews → ReleaseAllFor`，映射生命期改显式租约计数（不再猜 `getRetainCount()>1`），`IOFreeContiguous`/`IOMallocContiguous`/`withPhysicalAddress` 由 host 测试静态守卫禁止回流 ⇒ v109 的 291 s `pmap_assert_free` 根治；② 插件窗 8→**13 槽**（`512+12×128 = 2048 MiB`，铺满 `0x80000000..0x1_00000000`，`constexpr static_assert` 守完备/对齐/连续/收在 4 GiB/装得进 L3），`kMaxBo` 1024→**2048**、`kTotalQueues` 64→**104**、`kL3Slots` 768→**1056**、`kMaxOpenRecords` 12→**40**、`kMaxExtents` 2048→**65536**（= 单 BO 最坏页数，v110 的 4000 页灰屏根因）；③ 新增 `service/A650LogPolicy.h`，`IsPureWaitFencePoll()` 六项判据只命中「`kIOReturnTimeout` + `kMethodWaitFence` + 长度合规 + `timeout_ns==0`」，命中才降 `LOG_DEBUG`，`timeout_ns>0` 保留完整 WARN/ERROR；实机 488.7 s 零 panic、`iss=ret=4151 errs=0 hangs=0`、`disp_dir=3713`、零 `pmap_assert_free`/零 `kMaxExtents`/零 `all 13 slots busy`/零 `0xe00002d6`；§0/§1.1/§2/§3.2/§7/§9.3/§10/§11.2 同步改写 |
 | 2026-12-12 | **bring-up 时机改串行（`v104`，提交 `9e240ef`）**：新增 `patches/xnu/dagu-premodload-lock-order.patch`（动 `libkern/c++/{OSKext,OSMetaClass,OSRuntime}.cpp`，移植上游 `native-modload-lock-order` 并加 D1/D2 加固——`postModLoad` 只消费 `preModLoad` 交出的句柄、`OSRuntimeFinalizeCPP` 不再 `postModLoad(NULL)`），把「kext load 的 `sKextLock → sStalledClassesLock`」与「自注册类的反向顺序」统一成一个锁序；`Display/DaguDisplayGlue.cpp` 把晚期探针拆成 `daguDisplayLateProbeBody()` + 薄壳 `native_legacy_display_late_probe()`，末尾弱符号调 `dagu_gpu_late_start()`；`package/Adreno650/kernel/DaguGpuBringUpService.cpp` 删除 bring-up 线程，`start()` 只做 `SetMasks`/`ApplyBootArgs` 后返回 `true`，`dagu_gpu_late_start()` 同步/幂等/受 `dagu-gpu-start=1` 门控（实测 bring-up ~84 ms）；§0/§1.1/§11.1 同步改写 |
 | 2026-12-10 | **M5-1 异步 `Submit` ✅（`v58`，提交 `3cde262`，11 文件 / +546 −60）**：`GpuCp` 增 `FenceProgress()`/`AsyncEnabled()`；`A650Cp` 读 `dagu-gpu-async`、维护 `issued_seq_`（release），`A650Ring` 抽出只读 `RingSpaceFor()` 供 `SubmitIbs` 先判空间再签 seq（防空号死锁）；`A650Submit` 入环成功即返回（不等 fence）；`A650UserClient` 提交前刷 cache / `WaitFence` retire 后复刷 / `BoFree` 在途 `Busy` / 关连接等不到 retire 跳过回收（红线 #4）；`A650Publish` 显示 fence 走 `FenceProgress`（`surf_target[0]=issued`，进度不可信一律未完成）、新增 `dagu_gpu_get_async_stats()`，USB `stats` 打 `async/iss/ret`；实机三采样 1:1:1、`sleeps` 约降 10×、零撕裂零故障；§0/§1.1/§2/§3.2/§4/§10/§11.2 同步改写 |
 | 2026-12-10 | **GPU M6 真中断 ✅（`v56b`，提交 `fde98c4`）**：`irq/A650Irq.{h,cpp}` 接 GIC **SPI 300 / INTID 332**（level-high，`armcpu_spi_attach`），attach 保持 masked、`Start()` 清旧位后 unmask；新增 `irq/A650IrqShared.h` 存 `gFenceEvent` 令牌与 `__atomic` 计数（SPI 表无 detach ⇒ ISR 只引用内核生命周期静态对象，且 ISR 内不打日志）；`cp/A650Submit.cpp` fence 等待改 `assert_wait_timeout`/`thread_block` 零忙等，`service/A650Publish.cpp` 导出 `dagu_gpu_get_irq_stats()`、USB `stats` 末尾新增 `GPU-IRQ:` 行；实机 `gpu_fence == count == wakes` 1:1:1、`sleeps=1982`、`errs=0 hangs=0`；§0/§1.1/§2/§3.2/§10/§11.2 同步改写 |
