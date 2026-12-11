@@ -24,6 +24,14 @@ extern "C" VOID dagu_usb_quiesce_for_reset(VOID) __attribute__((weak));
  * `dagu-epss` itself, defaulting to the read-only probe. */
 extern "C" VOID dagu_epss_init(VOID) __attribute__((weak));
 
+/* PM8150 SPMI wall clock (package/Power/rtc/DaguRtc.cpp), in this same archive for the same reason:
+ * this TU always links, so the clock is always reachable. Weak so dropping the object keeps this file
+ * linkable; dagu_rtc_init() is idempotent, reads `dagu-rtc` itself (default 0 = inert, board.toml sets
+ * 1) and, when it resolves a time, writes it into XNU's calendar before userland starts. It runs last
+ * because it is the only probe here that touches the *global* clock: everything above must have
+ * finished its own bring-up first, and a refused RTC must not be able to prevent it. */
+extern "C" VOID dagu_rtc_init(VOID) __attribute__((weak));
+
 static UINT64 daguPsciCall(UINT64 fid, UINT64 a1)
 {
     register UINT64 x0 __asm__("x0") = fid;
@@ -107,5 +115,12 @@ extern "C" VOID dagu_power_halt_restart_init(VOID)
      * refused or unmapped EPSS only logs (DaguEpss.cpp). */
     if (dagu_epss_init != nullptr) {
         dagu_epss_init();
+    }
+
+    /* Last: the wall clock. On this board IOKitInitializeTime() has already run (CONFIG_XNU_SHENG_PMGR
+     * is n, so this init comes from the display late probe inside bsd_autoconf), which is exactly why
+     * dagu_rtc_init() does not rely on its registered clock read but sets the calendar itself. */
+    if (dagu_rtc_init != nullptr) {
+        dagu_rtc_init();
     }
 }

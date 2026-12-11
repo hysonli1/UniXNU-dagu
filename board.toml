@@ -141,6 +141,13 @@ kernel_args     = [
   # 0 = probe only (one log line, REG_PERF_STATE never written); 1 = conservative; 2 = balanced;
   # 3 = the whole table. Explicit `cpu.freq` commands work regardless of this value.
   "dagu-epss=1",
+  # PM8150 SPMI hardware wall clock (package/Power/rtc/, `rtc.status` / `rtc.set` on this console).
+  # 1 = observe PPID 0x060's Unix-seconds counter, register with armdt_platform_clock_register() and
+  # write the resolved time into XNU's calendar before userland starts, so the system no longer boots
+  # to 1969-12-31. 0 or absent = the module parses the argument and returns (the pre-driver boot), so
+  # this is the one-line A/B. It never writes the PMIC: RTC_CTRL/RTC_WRITE stay with the EE that owns
+  # them, and the offset it needs is learned from settime and kept in memory.
+  "dagu-rtc=1",
   "audio-addon=1",
   "dagu-bt-sk=1",
   "bt-addon=1",

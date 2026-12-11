@@ -112,3 +112,10 @@ MODULE_TAG_END()
 MODULE_TAG(TAG_DEBUG, "DEBUG", "debug")
     MODULE_SUB(DEBUG_CORE,   "core",    0)
 MODULE_TAG_END()
+
+/* 板级硬件时钟（package/Power/rtc，PM8150 SPMI RTC）。单独成模块而不是塞进 TAG_CORE::CORE_POWER：
+ * 时钟是全局时间源，与关机/重启、EPSS、充电互不重叠，`dagu-log-power-{v,d,i,w,e}` 可以单独开。
+ * 追加在末尾，既有模块的枚举值与掩码表下标全部不变。 */
+MODULE_TAG(TAG_POWER, "POWER", "power")
+    MODULE_SUB(POWER_RTC,    "rtc",     0)
+MODULE_TAG_END()

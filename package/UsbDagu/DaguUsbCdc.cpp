@@ -3982,6 +3982,15 @@ extern "C" BOOL dagu_wifi_handle_command(const CHAR8 *cmd,
                                         VOID (*emit)(VOID *ctx, const CHAR8 *str),
                                         VOID *ctx) __attribute__((weak_import));
 
+// PM8150 SPMI wall clock (package/Power/rtc/DaguRtc.cpp, compiled into the always force-loaded
+// libDaguPowerReset.a by scripts/dagu/dagu-power-platform.py). The console only needs two plain C
+// exports rather than a whole command family, so they are weak-imported here instead of dragging a
+// handler into the RTC module: on a build without that object `rtc.status` simply says so, and every
+// other command this console owns is untouched. dagu_rtc_snapshot() is read-only by design (observer
+// reads of PPID 0x060 plus the kernel's own counters), so it can be typed at any time.
+extern "C" VOID dagu_rtc_snapshot(CHAR8 *out, UINTN cap) __attribute__((weak_import));
+extern "C" INT32 dagu_rtc_set_wall(UINT64 unix_secs) __attribute__((weak_import));
+
 // Arguments of the destructive usb.* commands: an optional millisecond count and the `confirm`
 // token, in either order. A missing confirm token means the command does nothing at all — the
 // point of the token is that dropping the console must be typed twice.
@@ -5531,6 +5540,86 @@ static VOID daguUsbQueueGpuIrqLine(DaguUsbReplyRing &reply)
     if (n > 0) reply.writeStr(line);
 }
 
+// Parse a full 64-bit decimal run and require end-of-line after it. 64-bit on purpose: the whole point
+// of `rtc.set` is to type a real epoch, and "2100-01-01" is past 2^31, so a 32-bit parse would quietly
+// refuse the top of the range the driver accepts.
+static bool daguUsbRtcParseWall(const CHAR8 *p, UINT64 *out)
+{
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p < '0' || *p > '9') return false;
+    UINT64 value = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (value > (0xFFFFFFFFFFFFFFFFULL - 9ULL) / 10ULL) return false;
+        value = value * 10ULL + static_cast<UINT64>(*p - '0');
+        ++p;
+    }
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p != '\0' && *p != '\r' && *p != '\n') return false;
+    *out = value;
+    return true;
+}
+
+// The `rtc.*` console surface (package/Power/rtc). Two weak imports rather than a command family:
+// there are exactly two things to say -- what the PM8150 counter and the learned offset currently add
+// up to, and "make the system clock this" for a manual correction -- and inventing a third shape here
+// would duplicate the driver's own epoch rules. The snapshot is a read-only line by design.
+static BOOL daguUsbRtcCommand(const CHAR8 *raw, DaguUsbReplyRing &reply)
+{
+    if (daguStrEq(raw, "rtc.help")) {
+        reply.writeStr("[rtc] commands: rtc.status | rtc.set <unix_secs> | rtc.help\r\n");
+        reply.writeStr("[rtc] rtc.status   PM8150 counter, learned offset, computed wall time and its "
+                       "source, XNU calendar, build floor, read/set counters\r\n");
+        reply.writeStr("[rtc] rtc.set      set the system clock through XNU's own entry; the driver "
+                       "learns the offset and never writes the PMIC\r\n");
+        return true;
+    }
+    if (daguStrEq(raw, "rtc.status") || daguStrEq(raw, "rtc")) {
+        if (!&dagu_rtc_snapshot) {
+            reply.writeStr("[rtc] the RTC object is not in this kernel (package/Power/rtc)\r\n");
+            return true;
+        }
+        CHAR8 line[384];
+        line[0] = '\0';
+        dagu_rtc_snapshot(line, sizeof(line));
+        if (line[0]) {
+            reply.writeStr(line);
+        } else {
+            reply.writeStr("[rtc] the driver produced no snapshot\r\n");
+        }
+        return true;
+    }
+    if (daguStrStarts(raw, "rtc.set")) {
+        if (!&dagu_rtc_set_wall) {
+            reply.writeStr("[rtc] the RTC object is not in this kernel (package/Power/rtc)\r\n");
+            return true;
+        }
+        UINT64 secs = 0;
+        // "rtc.set" alone (7 chars) reaches the parser with an empty tail, which is a usage error.
+        if (!daguUsbRtcParseWall(raw + 7, &secs)) {
+            reply.writeStr("[rtc] usage: rtc.set <unix_secs>\r\n");
+            return true;
+        }
+        const INT32 rc = dagu_rtc_set_wall(secs);
+        CHAR8 buf[192];
+        if (rc == 0) {
+            snprintf(buf, sizeof(buf), "[rtc] system clock set to %llu\r\n",
+                     static_cast<unsigned long long>(secs));
+            reply.writeStr(buf);
+            CHAR8 line[384];
+            line[0] = '\0';
+            dagu_rtc_snapshot(line, sizeof(line));
+            if (line[0]) reply.writeStr(line);
+        } else {
+            snprintf(buf, sizeof(buf),
+                     "[rtc] refused (%d): outside 2020-01-01..2100-01-01, or dagu-rtc is 0\r\n",
+                     static_cast<int>(rc));
+            reply.writeStr(buf);
+        }
+        return true;
+    }
+    return false;
+}
+
 static VOID daguHandleCommand(CHAR8 *raw)
 {
     DaguSession *sp = gSession;
@@ -5581,6 +5670,12 @@ static VOID daguHandleCommand(CHAR8 *raw)
     if (dagu_wifi_handle_command && dagu_wifi_handle_command(raw, usbLogCmdOut, &s.reply)) {
         return;
     }
+    // Wall clock: rtc.status / rtc.set <unix_secs> / rtc.help (package/Power/rtc). Two weak imports, not
+    // a command family, because there are only two things to say: what the PM8150 counter and the
+    // learned offset currently add up to, and "make the system clock this" for a manual correction.
+    if (daguUsbRtcCommand(raw, s.reply)) {
+        return;
+    }
     if (daguStrEq(raw, "ping")) {
         s.reply.writeStr("[usb] PONG dagu\r\n");
     } else if (daguStrEq(raw, "features")) {
@@ -5595,6 +5690,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "chg.status chg.limit chg.en chg.apply chg.help "
             "bt.status bt.probe bt.trace bt.help "
             "wifi.status wifi.probe wifi.help "
+            "rtc.status rtc.set rtc.help "
             "screen.snapshot screen.start screen.stop screen.configure reboot.probe "
             "usb.smmu usb.teardown usb.reinit usb.selftest usb.desc usb.vendor(raw|log|ver|send) "
             "usb.echo usb.muxauto usb.mux usb.mux.conn usb.mux.rxtest usb.mux.trace usb.probe usb.procs "
@@ -5614,6 +5710,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "chg.status / chg.limit <mA> / chg.en <0|1> / chg.apply / chg.help "
             "bt.status / bt.probe [noreset] / bt.trace [all|clear] / bt.help "
             "wifi.status / wifi.probe / wifi.help "
+            "rtc.status / rtc.set <unix_secs> / rtc.help "
             "screen.snapshot screen.start screen.stop screen.configure EDGE FPS "
             "usb.desc / usb.vendor [raw|log|ver <1..5>|send <hex>] / usb.echo <on|off> / "
             "usb.muxauto <on|off> / usb.mux (session table) / usb.mux conn (one real mux-path "
