@@ -36,6 +36,10 @@ public:
         (void)issued; (void)retired;
         return false;
     }
+    /* CP 是否已被熔断（异步停滞 / 环判据故障 / WPTR fenced 打不出去）。中毒后的 fence
+     * 永远不会 retire：调用方必须放弃等待并让客户端走 set_lost，而不是继续回 Busy。
+     * 默认 false（不认识熔断的实现按“健康”处理，行为与补丁前一致）。 */
+    virtual bool IsPoisoned() const { return false; }
     /* 提交是否是异步的（入环即返、不等 fence）。默认同步。 */
     virtual BOOL AsyncEnabled() const { return false; }
     /* GPU always-on 计数器（官方 NativeAdrenoAbiTimestamp.ticks）。默认不支持。 */

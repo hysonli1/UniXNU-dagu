@@ -389,9 +389,14 @@ Result SelfTestSubmitPath()
     LOG_DEBUG(TAG_GPU, GPU_SELFTEST,
         "submit: IB words in memory = %08x %08x %08x %08x (bytes=%u)\n",
         (UINT32)ib[0], (UINT32)ib[1], (UINT32)ib[2], (UINT32)ib[3], ib_bytes);
-    const UINT32 seq = ++gFenceSeq;
+    /* M5 契约：seq 传 0，让 SubmitIbs 在 RingLock 内原子分配（NextFenceSeq，与
+     * gFenceSeq 同一个分配器）。旧代码在锁外 `++gFenceSeq` 先签号：包没进环（Busy /
+     * 已中毒 / WPTR 写不出去）时这个号就永远不落地，而下面 WaitFenceTimeout(seq) 会
+     * 去等一个从未进环的 fence（空号死等）。这里只认 SubmitIbs 回填的 done。 */
+    UINT32 seq = 0;
     UINT32 done = 0;
-    r = gDevice->Cp()->SubmitIbs(&ib_va, &ib_bytes, 1, seq, &done);
+    r = gDevice->Cp()->SubmitIbs(&ib_va, &ib_bytes, 1, 0u, &done);
+    if (r == Result::Ok) seq = done;   /* 成功时 done == 本次真实入环的 seq */
     if (r == Result::Ok) {
         /* IB 真的被执行了吗？看结果区是否出现 magic。 */
         UINT32 seen = 0;
@@ -485,11 +490,21 @@ Result PublishAccelerator(GpuDevice *device)
             "IOGPUFamily load=0x%x IOAcceleratorES metaclass=%p classSize=%u (expect 136)\n",
             (UINT32)kr, (const void *)mc, size);
 
+        /* 防御性检查（对照参考机 J716fGpuProbe.cpp:1159-1178）：kext 没装成功，或父元类
+         * 尺寸不是预期的 136，就不在错误的父类上发布 AGXAccelerator——少一个服务，
+         * 不影响现有链路（GMU/CP/user client 照跑）。 */
+        const BOOL parentOk = (kr == kOSReturnSuccess && mc != nullptr && mc->getClassSize() == 136);
+        if (!parentOk) {
+            LOG_ERROR(TAG_GPU, GPU_PROBE,
+                "AGXAccelerator skipped: IOGPUFamily load=0x%x metaclass=%p classSize=%u (expect 136)\n",
+                (UINT32)kr, (const void *)mc, size);
+        }
+
         /* 真继承路径：AGXAccelerator 由 scripts/dagu/dagu-gpu-accelerator.py 预编译成
          * 一个 staging 过的对象（静态初始化器已从 __DATA,__mod_init_func 移出），
          * 父元类符号用 `.set` 钉在审计地址上。这里先把它"注册进"元类表再实例化。
          * 该 TU 未参与链接时（例如只跑 host 测试），弱引用为空，退回普通 IOService。 */
-        if (mc && size == 136 && &dagu_accelerator_create) {
+        if (parentOk && &dagu_accelerator_create) {
             IOService *agx = dagu_accelerator_create();
             /* 必须像普通服务一样先 attach 到平台专家，否则 registerService() 会报
              * "not registry member at registerService()"（该实例当时还不是注册表成员）。 */
@@ -498,10 +513,12 @@ Result PublishAccelerator(GpuDevice *device)
                 agx->setProperty("MetalPluginName", "NativeAdrenoMetal");
                 agx->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
                 agx->setProperty("NativeSandboxGrantProcess",
-                                 "backboardd,SpringBoard,CollectionsPoster,PosterBoard,"
-                                 "AegirPoster,KaleidoscopePoster,PhotosPosterProvider,"
-                                 "UnityPosterExtension,GradientPosterExtension,EmojiPosterExtension,"
-                                 "WidgetRenderer_Default,iconservicesagent,Preferences,MobileSlideShow");
+                                 "backboardd,SpringBoard,MobileSafari,com.apple.WebKit,InputUI,MobileSlideShow,"
+                                 "Preferences,iconservicesagen,PosterBoard,PridePosterExten,CollectionsPoste,"
+                                 "AegirPoster,KaleidoscopePost,PhotosPosterProv,UnityPosterExten,GradientPosterEx,"
+                                 "EmojiPosterExten,WidgetRenderer_D,MTLCompilerServi,chronod,"
+                                 "PhotosUIService,Spotlight,MobileNotes,MobileTimer,MobileCal,Weather,Files,Maps,"
+                                 "Books,Music,Tips,Reminders,Contacts,Shortcuts");
                 agx->setProperty("AGXAccelerator", kOSBooleanTrue);
                 agx->registerService();
                 gAgxService = agx;
@@ -597,7 +614,7 @@ Result PublishAccelerator(GpuDevice *device)
                     "AGXAccelerator staging failed (kept plain IOService)\n");
                 if (agx) agx->release();
             }
-        } else if (mc && size == 136) {
+        } else if (parentOk) {
             LOG_ERROR(TAG_GPU, GPU_PROBE,
                 "accelerator TU not linked; plain IOService only (Metal cannot discover us)\n");
         }
@@ -715,13 +732,17 @@ extern "C" void dagu_gpu_get_monitor_stats(uint32_t *active, uint32_t *req_mhz,
     if (!svc || !dev) return;
 
     if (active) *active = 1u;
-    /* M5：异步提交后 gFenceSeq 是“发出去的号”，不是“CP 已完成的号”。遥测要报的是
-     * 已入环的水位（issued）；FenceProgress 不可用（未就绪/中毒）时回退到 gFenceSeq。 */
+    /* M5：异步提交后 gFenceSeq/issued 是“发出去的号”，不是“CP 已完成的号”。
+     * 遥测这一栏（串口 `gpu_fence=` / `f=`）要的是“CP 真的完成到哪”，所以报
+     * **retired**；issued 由 dagu_gpu_get_async_stats() 的 `iss=` 单列。正常时两者相等
+     * （真机 iss==ret==gpu_fence），既有读数不变；异步挂死时 issued 会一路领先 retired，
+     * 此时报 issued 等于把“发出去多少”当成“完成多少”，是虚假的健康信号。
+     * FenceProgress 不可用（未就绪/中毒）时回退到 gFenceSeq。 */
     if (fences) {
         UINT32 issued = 0, retired = 0;
         dagu_gpu::GpuCp *cp = dev->Cp();
         *fences = (cp && cp->FenceProgress(&issued, &retired))
-                      ? issued
+                      ? retired
                       : __atomic_load_n(&dagu_gpu::gFenceSeq, __ATOMIC_RELAXED);
     }
 

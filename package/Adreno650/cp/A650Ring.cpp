@@ -52,7 +52,7 @@ constexpr UINT32 kFenceRetryLimit  = 200;
  * SubmitIbs 在签 seq **之前**先问它：旧顺序是“先签 seq 再入环”，环满时序号被白白
  * 消耗，异步模式下调用方把 Busy 当瞬态重试 → 序号空转、那个 fence 永远不会到来（红线 #1）。
  * ------------------------------------------------------------------------ */
-Result A650Cp::RingSpaceFor(UINT32 dwords) const
+Result A650Cp::RingSpaceFor(UINT32 dwords)
 {
     if (!dwords || !ring_.cpu || !memptrs_.cpu) return Result::Argument;
     const UINT32 ring_dwords = kRingBytes / 4;
@@ -61,7 +61,16 @@ Result A650Cp::RingSpaceFor(UINT32 dwords) const
     /* 与参考实现一致：正在被消化的 AV 指针 = (wptr_ - rptr) mod size。 */
     auto *mp_r = static_cast<volatile UINT32 *>(memptrs_.cpu);
     const UINT32 rptr_now = mp_r[0];
-    const UINT32 in_ring = rptr_now < ring_dwords ? (wptr_ - rptr_now) & (ring_dwords - 1) : 0;
+    /* fail-closed（M5 补强）：rptr shadow 只可能是 [0, ring_dwords)。越界不是"环空"，
+     * 而是环状态已不可信。旧代码用 `rptr_now < ring_dwords ? ... : 0` 把越界当环空，
+     * 于是 (wptr_ - rptr) = wptr_ 被当成"在环量"或者反过来算出可写空间 —— 两种都会
+     * 把新包写进 CP 还没读的槽（环内容被踩坏 = 不可恢复的 CP hang），或者干脉拒掉
+     * 所有提交。这里锁存 poisoned_ 并返回 Fault：**绝不**在越界 rptr 上覆写环槽。 */
+    if (rptr_now >= ring_dwords) {
+        poisoned_ = true;
+        return Result::Fault;
+    }
+    const UINT32 in_ring = (wptr_ - rptr_now) & (ring_dwords - 1);
     /* 可写空间 = size - (在环量 + 1)。多留 1 词：ring 的“满”与“空”必须可区分。 */
     if (dwords + in_ring + 1 > ring_dwords) return Result::Busy;
     return Result::Ok;
@@ -101,9 +110,11 @@ Result A650Cp::RingEnqueue(const UINT32 *pkt, UINT32 dwords, UINT32 *end_wptr)
 }
 
 /* ---------------------------------------------------------------------------
- * WPTR 写入（GMU fenced-write 协议）。返回 Ok 表示“最后一次写没有遇到 fenced”，
- * 或者“重试到上限时 fenced 还在”（此时按参考实现的做法照样放行 —— 真正的
- * 判据是后面的 rptr 是否追上，而不是这次写）。
+ * WPTR 写入（GMU fenced-write 协议）。返回 Ok 仅代表"最后一次写没有遇到 fenced"；
+ * 重试到上限仍然 fenced 时返回 **Timeout**（M5 补强）：fenced 期间写是**静默丢弃**的，
+ * 旧代码在这里返回 Ok，调用方就会把 issued_seq_ 抬高、把这一笔当成已经交给 CP 了；
+ * 于是水位标记已发出而 CP 从未看到它，序号水位永久领先实际执行进度（异步模式下这条
+ * 就是"号存了、fence 永远不来"）。fail-closed：宁可报 Timeout 也不报假 Ok。
  * ------------------------------------------------------------------------ */
 Result A650Cp::WriteWptrFenced(UINT32 value)
 {
@@ -129,10 +140,12 @@ Result A650Cp::WriteWptrFenced(UINT32 value)
         }
         if (tries == kFenceRetryLimit) {
             wptr_retries_ += (INT32)tries;
-            LOG_WARN(TAG_GPU, GPU_CP, "wptr %u still fenced after %u retries (status=0x%x)\n",
-                     value, kFenceRetryLimit, status);
+            LOG_ERROR(TAG_GPU, GPU_CP, "wptr %u still fenced after %u retries (status=0x%x)\n",
+                      value, kFenceRetryLimit, status);
             io_.Barrier();
-            return Result::Ok;
+            /* 写被 GMU 丢掉了：这一笔没交给 CP。回 Timeout 让调用方（RingKick /
+             * SubmitIbs）不要抬高 issued、不要当成功（见函数头注释）。 */
+            return Result::Timeout;
         }
         /* 先清 fence 位（STATUS+1 写 1，参考实现 GpuProbe.cpp:899-906），再原样重写。 */
         io_.Write(Window::Gmu, kGmuAhbFenceClear * 4, 1u);
@@ -281,9 +294,10 @@ Result A650Cp::SubmitGate(const UINT32 *pkt, UINT32 dwords,
         want = wptr_;
     }
     RingUnlock();
-    if (r == Result::Timeout) {
+    if (r == Result::Timeout || r == Result::Fault) {
         /* 锁已放开：诊断再卡也不会把别的提交者拖死。
-         * poisoned_ 已在锁内锁存，后续提交不会再触发重复诊断或写爆环形缓冲。 */
+         * poisoned_ 已在锁内锁存（Timeout = CP 没消费；Fault = RingSpaceFor 发现 rptr
+         * 越界、环内容已不可信），后续提交不会再触发重复诊断或写爆环形缓冲。 */
         RingTimeoutDiag(want);
     }
     return r;

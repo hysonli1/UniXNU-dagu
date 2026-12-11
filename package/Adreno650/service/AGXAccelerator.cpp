@@ -82,10 +82,12 @@ bool AGXAccelerator::start(IOService *provider)
 	setProperty("MetalPluginName", "NativeAdrenoMetal");
 	setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
 	setProperty("NativeSandboxGrantProcess",
-	    "backboardd,SpringBoard,CollectionsPoster,PosterBoard,"
-	    "AegirPoster,KaleidoscopePoster,PhotosPosterProvider,"
-	    "UnityPosterExtension,GradientPosterExtension,EmojiPosterExtension,"
-	    "WidgetRenderer_Default,iconservicesagent,Preferences,MobileSlideShow");
+	    "backboardd,SpringBoard,MobileSafari,com.apple.WebKit,InputUI,MobileSlideShow,"
+	    "Preferences,iconservicesagen,PosterBoard,PridePosterExten,CollectionsPoste,"
+	    "AegirPoster,KaleidoscopePost,PhotosPosterProv,UnityPosterExten,GradientPosterEx,"
+	    "EmojiPosterExten,WidgetRenderer_D,MTLCompilerServi,chronod,"
+	    "PhotosUIService,Spotlight,MobileNotes,MobileTimer,MobileCal,Weather,Files,Maps,"
+	    "Books,Music,Tips,Reminders,Contacts,Shortcuts");
 	setProperty("AGXAccelerator", kOSBooleanTrue);
 	LOG_INFO(TAG_GPU, GPU_PROBE, "AGXAccelerator::start(provider=%s)\n",
 	    provider && provider->getName() ? provider->getName() : "-");

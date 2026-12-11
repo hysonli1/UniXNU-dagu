@@ -578,6 +578,11 @@ Result A650Cp::Init()
     poisoned_ = false;
     poison_rejects_ = 0;
     ring_full_logs_ = 0;
+    /* M5 补强：异步停滞诊断状态必须从"没有任何未退休提交"起步。上一次生命周期
+     * （或一次失败的 Init 重试）留下的水位/时间戳会把新实例第一笔提交直接判成停滞。 */
+    last_progress_ns_ = 0;
+    last_retire_seen_ = 0;
+    stall_diag_done_ = false;
     last_seq_ = 0;
     last_ib_count_ = 0;
     last_ib0_iova_ = 0;
@@ -606,6 +611,15 @@ VOID A650Cp::HostDrainRingForTest()
     if (!memptrs_.cpu) return;
     /* +0 = CP 写的 rptr shadow；设成 wptr_ 等价于“CP 已经把环里所有包消费完”。 */
     static_cast<volatile UINT32 *>(memptrs_.cpu)[0] = wptr_;
+    io_.Barrier();
+}
+
+/* 把 memptrs[0]（CP 写的 rptr shadow）设成任意值。真机上这是 CP 自己写的；越界用例
+ * 需要造出"CP 回了不可能指针"，验证 RingSpaceFor 是 fail-closed 而不是把它当"环空"。 */
+VOID A650Cp::HostSetRptrForTest(UINT32 rptr)
+{
+    if (!memptrs_.cpu) return;
+    static_cast<volatile UINT32 *>(memptrs_.cpu)[0] = rptr;
     io_.Barrier();
 }
 #endif

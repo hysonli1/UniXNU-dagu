@@ -207,10 +207,18 @@ Result A650Cp::WaitFence(UINT32 seq)
 
 Result A650Cp::WaitFenceTimeout(UINT32 seq, UINT64 timeout_ns)
 {
+    /* 未就绪 / memptrs 还没分配时下面就是 nullptr 上的指针运算 + 解引用（真机是数据
+     * 中止，host 是段错）。这一条必须**先于**任何解引用：客户端会在 GPU 没起来的窗口
+     * 里就发 WaitFence（Turnip 启动期就是如此），不能把它变成 panic。 */
+    if (!ready_ || !memptrs_.cpu) return Result::Argument;
     auto *mp = static_cast<volatile UINT32 *>(memptrs_.cpu);
     const volatile UINT32 *const fence = mp + kFenceOffset / 4;
     if (!timeout_ns) {   /* 0 = 只轮询一次，不睡眠 */
-        return *fence >= seq ? Result::Ok : Result::Timeout;
+        if (*fence >= seq) return Result::Ok;
+        /* 纯轮询客户端（Turnip 的 vkWaitForFences 每帧用 0 超时查一次）只查不等：
+         * 没有这一条，异步挂死后它只能永远看到"还没好"，熔断逻辑一次都不会跑。 */
+        if (async_ && (poisoned_ || CheckAsyncStall(*fence))) return Result::Fault;
+        return Result::Timeout;
     }
     /* 上限钳制：timeout_ns 是客户端给的 u64，UINT64_MAX 表示"无限等"。
      * 直接拿它和当前时间相加会 u64 回绕 → 立刻判超时（GAP-02），所以先封顶。
@@ -295,6 +303,73 @@ VOID A650Cp::Status(UINT64 *faults, UINT64 *suspends)
                   (UINT64)__atomic_load_n(&irq::gIrqHangs, __ATOMIC_RELAXED);
     }
     if (suspends) *suspends = 0;
+}
+
+/* 单调纳秒时钟：停滞判据唯一的时间来源。
+ * 内核里 mach_absolute_time() 是 timebase tick，**必须**过 absolutetime_to_nanoseconds
+ * （与 WaitFence/WaitFenceTimeout 的换算同一口径）；host 上 steady_clock 本身就是纳秒。 */
+UINT64 A650Cp::NowNs() const
+{
+#ifdef DAGU_GPU_KERNEL
+    UINT64 ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+#else
+    /* host 单测可以拨表（HostSetNowNsForTest）：停滞判据要跨过 1 秒，
+     * 测试不能（也不应该）真的等一秒。0 = 没拨表，用真实单调时钟。 */
+    if (host_now_ns_) return host_now_ns_;
+    return DebugTrace::NowTicks();
+#endif
+}
+
+/* 异步停滞检查与熔断（M5 补强）。**只在锁外调用**（它可能跑 RingTimeoutDiag 读 MMIO）。
+ *
+ * 事实基础：issued_seq_ 只在包真的进环后抬高，memptrs.fence 只由 CP 写。
+ * 于是"issued 在前进、retired 一动不动"就是异步挂死唯一可靠的信号：同步路径上有人在
+ * WaitFence 里等到超时并锁 poisoned_，异步路径**根本没人等**，没有这个检查就永远没人
+ * 上报（客户端用 0 超时轮询也不会报）。
+ *
+ * 判据（只做记账，不做任何 I/O）：
+ *   ① retired 变了 = CP 有进展：记下新水位与时间戳，立即返回 false；
+ *   ② retired 没变、但还有未退休提交（retired < issued_seq_）：
+ *      - last_progress_ns_ == 0 说明"刚出现第一笔未退休提交"，先落时间戳，
+ *        **绝不**首次就判超时（否则第一帧就熔断）；
+ *      - 超过 kAsyncStallNs 仍无进展 = 停滞：置 stall_diag_done_，在锁外跑一次
+ *        RingTimeoutDiag + 报错，然后锁存 poisoned_。
+ * 返回 true = 已停滞/已熔断，调用方必须立刻失败返回，不得再当正常提交。
+ *
+ * 并发：本函数只用普通读写。两个提交者同时进入极端情况下最多重跑一次诊断，
+ * 不影响正确性（poisoned_ 的锁存与检查都在 RingLock 内）。 */
+BOOL A650Cp::CheckAsyncStall(UINT32 retired)
+{
+    const UINT32 issued = __atomic_load_n(&issued_seq_, __ATOMIC_ACQUIRE);
+    if (retired != last_retire_seen_) {
+        last_retire_seen_ = retired;
+        last_progress_ns_ = NowNs();
+        return false;
+    }
+    if (issued == 0u || retired >= issued) return false;   /* 没有未退休的提交 */
+    if (last_progress_ns_ == 0u) {
+        last_progress_ns_ = NowNs();
+        return false;
+    }
+    const UINT64 now_ns = NowNs();
+    if (now_ns <= last_progress_ns_) return false;   /* 时钟没动/回绕：不判超时 */
+    const UINT64 gap_ns = now_ns - last_progress_ns_;
+    if (gap_ns <= kAsyncStallNs) return false;
+    if (!stall_diag_done_) {
+        stall_diag_done_ = true;
+        /* 先打日志再读寄存器：诊断有可能在总线上挂死，日志不能再排在它后面。
+         * 这里已经在锁外（调用点都在 RingUnlock 之后），卡住也不会拖死别的提交者。 */
+        LOG_ERROR(TAG_GPU, GPU_CP,
+                  "async stall: issued=%u retired=%u wptr_=%u gap=%llu us\n",
+                  issued, retired, wptr_, (unsigned long long)(gap_ns / 1000ull));
+        RingTimeoutDiag(wptr_);
+    }
+    RingLock();
+    poisoned_ = true;
+    RingUnlock();
+    return true;
 }
 
 Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
@@ -406,6 +481,13 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
                 if (full <= 3u || (full % 1024u) == 0u) {
                     LOG_ERROR(TAG_GPU, GPU_CP, "submit deferred: ring full (count=%u)\n", full);
                 }
+            } else if (r == Result::Fault) {
+                /* RingSpaceFor 的 fail-closed：rptr 越界，环状态已不可信（poisoned_
+                 * 已在锁内锁存）。诊断必须在锁外做 —— 读总线可能卡死。 */
+                LOG_ERROR(TAG_GPU, GPU_CP,
+                          "submit refused: rptr out of range (ring_dwords=%u), ring poisoned\n",
+                          (UINT32)(layout::kRingBytes / 4));
+                RingTimeoutDiag(wptr_);
             }
             TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 2u, (UINT64)seq);
             return r;
@@ -438,7 +520,19 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
         if (fence_out) *fence_out = seq;
         if (async_) {
             /* M5：真正异步 —— **不调用 WaitFence(seq)**。客户端拿到 fence_out 后按自己的
-             * 节奏等（Turnip 在 vkQueueSubmit 尾部、显示端只查 FenceProgress）。 */
+             * 节奏等（Turnip 在 vkQueueSubmit 尾部、显示端只查 FenceProgress）。
+             *
+             * 但"没人在等"也意味着"没人会报挂死"：每次异步提交顺手做一次 O(1)、
+             * 零 MMIO 的停滞检查。issued 在前进而 retired 在 kAsyncStallNs 内一次都没
+             * 动过 = 异步挂死，熔断（poisoned_）并**返回 Timeout 而不是 Busy** ——
+             * Busy 会被调用方当瞬态重试，等于把挂死藏起来。 */
+            const UINT32 retired =
+                static_cast<const volatile UINT32 *>(memptrs_.cpu)[kFenceOffset / 4];
+            if (CheckAsyncStall(retired)) {
+                LOG_ERROR(TAG_GPU, GPU_CP, "async submit: CP stalled, submit %u failed\n", seq);
+                TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 3u, (UINT64)seq);
+                return Result::Timeout;
+            }
             TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 1u, (UINT64)seq);
             return Result::Ok;
         }

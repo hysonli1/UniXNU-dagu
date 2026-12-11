@@ -814,8 +814,27 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
             if (lastFence_) {
                 UINT32 issued = 0, retired = 0;
                 const BOOL known = cp->FenceProgress(&issued, &retired);
+                /* 组 4：CP 已中毒（异步停滞熔断 / 环判据故障 / WPTR fenced 打不出去）
+                 * ⇒ 这个 fence **永远不会** retire。继续回 kIOReturnBusy 只会让
+                 * Turnip 无限重试，而每次重试都建在同一个死 fence 上：BO 不回收、
+                 * wired 页与用户态映射一起泄漏（真机是越跑越瘦、最后 OOM）。
+                 * 直接回错误让调用方走 vk_device_set_lost → 重建设备。 */
+                if (cp->IsPoisoned()) {
+                    LOG_ERROR(TAG_GPU, GPU_BO,
+                              "BoFree refused: CP poisoned, fence %u will never retire (retired=%u)\n",
+                              lastFence_, retired);
+                    return kIOReturnError;
+                }
                 if (!known || retired < lastFence_) {
                     if (cp->WaitFenceTimeout(lastFence_, 100000000ull) != Result::Ok) {
+                        /* 等超时也可能是"这一刻刚熔断"：再查一次，别再回 Busy。 */
+                        if (cp->IsPoisoned()) {
+                            LOG_ERROR(TAG_GPU, GPU_BO,
+                                      "BoFree refused: CP poisoned after the wait, "
+                                      "fence %u will never retire (retired=%u)\n",
+                                      lastFence_, retired);
+                            return kIOReturnError;
+                        }
                         LOG_ERROR(TAG_GPU, GPU_BO,
                                   "BoFree deferred: last fence %u still in flight (retired=%u known=%u)\n",
                                   lastFence_, retired, known ? 1u : 0u);

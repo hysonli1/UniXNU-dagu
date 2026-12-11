@@ -26,7 +26,10 @@ public:
      * 读不到 GMU_AHB_FENCE_STATUS（例如与 GMU 一起崩溃）时为 -1。 */
     INT32 WptrRetries() const { return wptr_retries_; }
     UINT32 RptrReadback() const { return rptr_; }
-    bool IsPoisoned() const { return poisoned_; }
+    bool IsPoisoned() const override { return poisoned_; }
+    /* 异步停滞判据（M5 补强）：issued 水位在前进、CP 却这么久一次 fence 都没写回，
+     * 视为异步挂死。**这是熔断门限，不是等待时间**：正常帧的 fence 是毫秒级。 */
+    static constexpr UINT64 kAsyncStallNs = 1000000000ull;
     /* M5：异步提交（dagu-gpu-async=1）、就绪态与 fence 进度。
      * FenceProgress 在 !ready_ / poisoned_ / memptrs 未分配时返回 false：
      * 调用方（显示端、BoFree 守卫）必须把它读成"未完成"，不能读成"已完成"。 */
@@ -40,6 +43,14 @@ public:
     VOID SetAsyncForTest(BOOL on) { async_ = on; }
     VOID HostWriteFenceForTest(UINT32 seq);
     VOID HostDrainRingForTest();
+    /* 把 memptrs[0]（CP 写的 rptr shadow）设成任意值：越界用例用它造出"CP 回了不可能
+     * 的 rptr"，验证 RingSpaceFor 是 fail-closed 而不是把越界当"环空"。 */
+    VOID HostSetRptrForTest(UINT32 rptr);
+    /* 环缓冲的 CPU 视图（验证 fail-closed 时槽内容一个字节都没被覆写）。 */
+    UINT32 *HostRingForTest() const { return static_cast<UINT32 *>(ring_.cpu); }
+    /* 拨表：> 0 = 用这个纳秒值当"现在"（0 = 恢复真实时钟）。停滞判据要跨过
+     * kAsyncStallNs，host 上既没有 1 秒可等，也不该真等。 */
+    VOID HostSetNowNsForTest(UINT64 now_ns) { host_now_ns_ = now_ns; }
 #endif
 
 private:
@@ -88,11 +99,16 @@ private:
     /* 锁内只做内存部分：搬词、推 wptr_。不碰寄存器、不等待。 */
     Result RingEnqueue(const UINT32 *pkt, UINT32 dwords, UINT32 *end_wptr);
     /* 环空间判据（**持 RingLock 调用**）：够 dwords 返回 Ok，满返回 Busy，
-     * 参数/缓冲区未就绪返回 Argument。只读、**不推进任何状态**。
+     * 参数/缓冲区未就绪返回 Argument；rptr 越界返回 Fault（并锁存 poisoned_）。
+     * 除了故障锁存之外不推进任何状态。
      * SubmitIbs 在签 seq 之前先问它：旧顺序是"先 ++gFenceSeq 再入环"，环满时序号
      * 已经被消耗，异步模式下调用方把 Busy 当瞬态重试 → 序号空转、fence 永不落地
-     * （M5 红线 #1 空号死锁）。RingEnqueue 内部复用同一判据。 */
-    Result RingSpaceFor(UINT32 dwords) const;
+     * （M5 红线 #1 空号死锁）。RingEnqueue 内部复用同一判据。
+     * fail-closed（M5 补强）：rptr >= ring_dwords 是 CP 不可能回出的值。旧代码把它当
+     * "环空"（in_ring = 0），等于用一个坏指针宣布环全空，接着就会把新包写进 CP 还没读
+     * 的槽 —— 环内容一旦被踩坏就是不可恢复的 CP hang。这里锁存 poisoned_ 并返回 Fault，
+     * 上层（SubmitIbs / SubmitGate）映射为 Fault + 一次锁外 RingTimeoutDiag。 */
+    Result RingSpaceFor(UINT32 dwords);
     /* 写 CP_RB_WPTR 并等 CP 消费到 want。**必须**在 ring 锁内调用。
      * WPTR 写入走 GMU AHB fence 协议（与参考实现 writeWptr 同）。 */
     Result RingKick(UINT32 want);
@@ -100,6 +116,14 @@ private:
     Result WriteWptrFenced(UINT32 value);
     /* 超时诊断：读 CP_IB1/CP_PROTECT/CP_SCRATCH 等。**不得**在持锁期间调用。 */
     VOID RingTimeoutDiag(UINT32 want);
+    /* 单调纳秒时钟：内核 mach_absolute_time → absolutetime_to_nanoseconds（与 fence 等待
+     * 同一口径），host 是 steady_clock 纳秒（并支持 HostSetNowNsForTest 拨表）。 */
+    UINT64 NowNs() const;
+    /* 异步停滞检查/熔断（**只在锁外调用**）：retired = CP 已写回的 fence。
+     * 返回 true = 已停滞（本次已锁存 poisoned_），调用方必须立刻失败返回：
+     * SubmitIbs 的 async_ 分支 → Timeout（**绝不 Busy**），WaitFenceTimeout 的
+     * 0 超时轮询 → Fault。 */
+    BOOL CheckAsyncStall(UINT32 retired);
     /* 带锁跑一次“入环 → kick → 等完成”，超时诊断在释放锁之后。 */
     Result SubmitGate(const UINT32 *pkt, UINT32 dwords,
                       UINT32 seq = 0, UINT32 ib_count = 0,
@@ -123,6 +147,15 @@ private:
      * 就一定能看到环里的包（不要求先看见 fence 落地）。 */
     UINT32 issued_seq_ = 0;
     BOOL async_ = false;
+    /* 异步停滞诊断（M5 补强）：最后一次观测到 retired 前进的纳秒时间戳、那一次的 retired
+     * 水位，以及"诊断只打一次"的闩。last_progress_ns_ == 0 = 还没有"未退休提交"的起点：
+     * 首次必须先落时间戳，绝不能一上来就判超时（否则第一帧就熔断）。 */
+    UINT64 last_progress_ns_ = 0;
+    UINT32 last_retire_seen_ = 0;
+    bool stall_diag_done_ = false;
+#ifndef DAGU_GPU_KERNEL
+    UINT64 host_now_ns_ = 0;   /* host 单测拨表；内核没有这个成员 */
+#endif
     UINT32 last_ib_count_ = 0;
     UINT64 last_ib0_iova_ = 0;
     UINT32 last_ib0_bytes_ = 0;

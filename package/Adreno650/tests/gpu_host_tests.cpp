@@ -995,6 +995,208 @@ static VOID A650CpAsyncRingBusyDoesNotBurnSeq()
     Check(fence_out > issued_after, "ring busy: the next successful submit advances the sequence");
 }
 
+/* ---- 组 1/3：异步停滞诊断与熔断（dagu-gpu-async=1 的核心缺口）--------------------
+ * 异步提交没人等 fence：CP 挂死后既没有 WaitFence 超时，也没有任何日志。契约：
+ *   ① issued 前进、retired 在 kAsyncStallNs 内一动不动 → 锁存 poisoned_ + 诊断一次；
+ *   ② 该次提交返回 **Timeout**（不是 Busy：Busy 会被当瞬态重试，把挂死藏起来）；
+ *   ③ 之后所有提交立刻 Fault（不再写 WPTR、不再重复诊断）；
+ *   ④ 首次有未退休提交只落时间戳，绝不第一笔就误判；
+ *   ⑤ 纯轮询客户端（WaitFenceTimeout(seq, 0)）同样能触发熔断。 */
+static VOID A650CpAsyncStallTripsBreaker()
+{
+    ProgressCpIo io;
+    MockSmmu smmu;
+    GpuPlatformData data = CpTestData();
+    A650Cp cp(io, smmu, data);
+    GpuCp &iface = cp;
+    Check(cp.Init() == Result::Ok, "stall: A650Cp::Init succeeds with fake IO");
+    Check(!cp.IsPoisoned(), "stall: CP starts unpoisoned");
+
+    const UINT32 diag_after_init = io.diag_reads;
+    cp.SetAsyncForTest(true);
+    /* 拨表：停滞判据要跨过 kAsyncStallNs，host 单测不能（也不应该）真等 1 秒。 */
+    cp.HostSetNowNsForTest(1000000000ull);
+
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence_out = 0;
+
+    /* ④ 第一笔：issued 前进、retired 还是 0 —— 这是"起点"，绝不能被判成停滞。 */
+    Check(iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence_out) == Result::Ok,
+          "stall: the first async submit succeeds");
+    Check(!cp.IsPoisoned(), "stall: the first pending submit is not a stall");
+    Check(io.diag_reads == diag_after_init, "stall: no RingTimeoutDiag on the first submit");
+
+    /* 推进时间越过门限，仍然没有任何人写 memptrs.fence。 */
+    cp.HostSetNowNsForTest(3000000000ull);
+    const UINT32 wptr_before_trip = io.wptr_writes;
+    Check(iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence_out) == Result::Timeout,
+          "stall: a stalled async submit returns Timeout (never Busy)");
+    Check(cp.IsPoisoned(), "stall: the stalled CP is latched poisoned");
+    Check(io.diag_reads == diag_after_init + 1u, "stall: RingTimeoutDiag ran exactly once");
+    Check(io.wptr_writes == wptr_before_trip + 1u,
+          "stall: the stalled submit still pushed CP_RB_WPTR once");
+
+    /* ③ 熔断后：快速失败，不再碰 WPTR，也不再重复诊断。 */
+    const UINT32 wptr_after_trip = io.wptr_writes;
+    const UINT32 diag_after_trip = io.diag_reads;
+    for (UINT32 i = 0; i < 4u; i++) {
+        Check(iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence_out) == Result::Fault,
+              "stall: submits after the breaker trips return Fault");
+    }
+    Check(io.wptr_writes == wptr_after_trip, "stall: a poisoned CP does not write WPTR");
+    Check(io.diag_reads == diag_after_trip, "stall: a poisoned CP does not re-run the diag");
+    Check(iface.WaitFenceTimeout(fence_out, 0ull) == Result::Fault,
+          "stall: a polling wait on a poisoned CP reports Fault");
+
+    /* ⑤ 纯轮询客户端：只调 WaitFenceTimeout(seq, 0) 也必须把挂死报出来。 */
+    ProgressCpIo io2;
+    GpuPlatformData data2 = CpTestData();
+    A650Cp cp2(io2, smmu, data2);
+    GpuCp &iface2 = cp2;
+    Check(cp2.Init() == Result::Ok, "stall: poll-only CP Init succeeds");
+    cp2.SetAsyncForTest(true);
+    cp2.HostSetNowNsForTest(1000000000ull);
+    UINT32 poll_fence = 0;
+    Check(iface2.SubmitIbs(&iova, &bytes, 1, 0u, &poll_fence) == Result::Ok,
+          "stall: poll-only first submit succeeds");
+    cp2.HostSetNowNsForTest(3000000000ull);
+    Check(iface2.WaitFenceTimeout(poll_fence, 0ull) == Result::Fault,
+          "stall: poll-only wait reports Fault instead of polling forever");
+    Check(cp2.IsPoisoned(), "stall: poll-only wait trips the breaker");
+}
+
+/* ---- 组 2a：rptr 越界 fail-closed --------------------------------------------------
+ * 越界 rptr 不是"环空"。旧代码按 in_ring = 0 处理，接着就会把新包写进 CP 还没读的
+ * 槽里（环内容被踩坏 = 不可恢复的 CP hang）。契约：返回 Fault、锁存 poisoned_、
+ * wptr_ 与环槽一个字节都不动、WPTR 不写、序号不消耗、诊断只跑一次（锁外）。 */
+static VOID A650CpRptrOutOfRangeFailsClosed()
+{
+    ProgressCpIo io;
+    MockSmmu smmu;
+    GpuPlatformData data = CpTestData();
+    A650Cp cp(io, smmu, data);
+    GpuCp &iface = cp;
+    Check(cp.Init() == Result::Ok, "rptr: A650Cp::Init succeeds with fake IO");
+    cp.SetAsyncForTest(true);
+
+    UINT32 *ring = cp.HostRingForTest();
+    Check(ring != nullptr, "rptr: the ring buffer view is available");
+    /* 环内容快照：fail-closed 的一部分契约就是"一个槽都不许被覆写"。 */
+    constexpr UINT32 kSnap = 64u;
+    UINT32 before[kSnap];
+    for (UINT32 i = 0; i < kSnap; i++) before[i] = ring[i];
+
+    cp.HostSetRptrForTest(0xffffffffu);   /* CP 不可能回出的 rptr */
+    const UINT32 wptr_before = cp.Wptr();
+    const UINT32 wptr_writes_before = io.wptr_writes;
+    const UINT32 diag_before = io.diag_reads;
+
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence_out = 0;
+    const Result r = iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence_out);
+    Check(r != Result::Ok, "rptr: an out-of-range rptr never lets a submit succeed");
+    Check(r == Result::Fault, "rptr: an out-of-range rptr is reported as Fault (fail-closed)");
+    Check(cp.IsPoisoned(), "rptr: an out-of-range rptr latches poisoned_");
+    Check(cp.Wptr() == wptr_before, "rptr: wptr did not advance (nothing was enqueued)");
+    Check(io.wptr_writes == wptr_writes_before, "rptr: CP_RB_WPTR was not written");
+    Check(fence_out == 0u, "rptr: no fence number was handed out");
+    Check(io.diag_reads == diag_before + 1u, "rptr: RingTimeoutDiag ran once, out of lock");
+
+    BOOL intact = true;
+    for (UINT32 i = 0; i < kSnap; i++) {
+        if (ring[i] != before[i]) intact = false;
+    }
+    Check(intact, "rptr: no ring slot was overwritten");
+
+    /* 环状态已不可信：同一 CP 上后续提交立刻 Fault。 */
+    Check(iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence_out) == Result::Fault,
+          "rptr: every later submit fails fast with Fault");
+}
+
+/* ---- 组 2b：WriteWptrFenced 持续 fenced 时不得报假 Ok -------------------------------
+ * GMU fenced 期间写 CP_RB_WPTR 是**静默丢弃**的（参考实现 writeWptr 的 200 次重试就是
+ * 为这个存在的）。旧代码重试到上限后 return Ok，调用方于是抬高 issued_seq_，
+ * "号发出去、fence 永远不来"。契约：回 Timeout，且 issued 不前进。 */
+struct FencedWptrCpIo final : GpuIo {
+    UINT32 last_wptr = 0;
+    UINT32 wptr_writes = 0;
+    Result Map(const GpuPlatformData &) override { return Result::Ok; }
+    VOID Unmap() override {}
+    UINT32 Read(Window w, UINT32 off) override
+    {
+        if (w == Window::Gpu && off == regs::kCpRbRptr * 4) return last_wptr;
+        /* GMU AHB_FENCE_STATUS 的 bit0 = fenced：永远置位 = WPTR 永远写不出去。 */
+        if (w == Window::Gmu && off == regs::kGmuAhbFenceStatus * 4) return 1u;
+        return 0;
+    }
+    VOID Write(Window w, UINT32 off, UINT32 v) override
+    {
+        if (w == Window::Gpu && off == regs::kCpRbWptr * 4) {
+            last_wptr = v;
+            ++wptr_writes;
+        }
+    }
+    VOID Barrier() override {}
+    VOID DelayUs(UINT32) override {}
+};
+
+static VOID A650CpWptrFencedFailsInsteadOfOk()
+{
+    FencedWptrCpIo io;
+    MockSmmu smmu;
+    GpuPlatformData data = CpTestData();
+    A650Cp cp(io, smmu, data);
+    GpuCp &iface = cp;
+    /* ME_INIT 走的是直写 CP_RB_WPTR（不经 fenced 协议）+ 等 rptr，所以 Init 仍能成功。 */
+    Check(cp.Init() == Result::Ok, "wptr: A650Cp::Init succeeds with fake IO");
+    cp.SetAsyncForTest(true);
+
+    UINT32 issued_before = 123, retired_before = 456;
+    Check(cp.FenceProgress(&issued_before, &retired_before),
+          "wptr: FenceProgress is available before the submit");
+    Check(issued_before == 0u, "wptr: nothing issued right after Init");
+
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence_out = 0;
+    const Result r = iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence_out);
+    Check(r == Result::Timeout,
+          "wptr: a permanently fenced CP_RB_WPTR write makes SubmitIbs return Timeout");
+    Check(!cp.IsPoisoned(), "wptr: a dropped WPTR write alone does not poison the CP");
+
+    UINT32 issued_after = 123, retired_after = 456;
+    Check(cp.FenceProgress(&issued_after, &retired_after),
+          "wptr: FenceProgress is available after the failed submit");
+    Check(issued_after == 0u, "wptr: the issued watermark did not advance on a dropped write");
+    Check(cp.WptrRetries() > 0, "wptr: the fenced retry counter recorded the attempts");
+}
+
+/* ---- 组 4：未 Init 时的 WaitFenceTimeout 必须返回 Argument 而不是段错 -----------------
+ * Turnip 会在 GPU 还没起来的窗口里就发 WaitFence；旧代码直接对 memptrs_.cpu（nullptr）
+ * 做指针运算 + 解引用。 */
+static VOID A650CpWaitFenceTimeoutUnready()
+{
+    ProgressCpIo io;
+    MockSmmu smmu;
+    GpuPlatformData data = CpTestData();
+    A650Cp cp(io, smmu, data);
+    GpuCp &iface = cp;
+
+    Check(!cp.Ready(), "unready wait: CP is not ready before Init");
+    Check(iface.WaitFenceTimeout(1, 0ull) == Result::Argument,
+          "unready wait: polling wait returns Argument (no null dereference)");
+    Check(iface.WaitFenceTimeout(1, 1000000000ull) == Result::Argument,
+          "unready wait: blocking wait returns Argument too");
+    Check(!cp.FenceProgress(nullptr, nullptr),
+          "unready wait: an unready CP still reports no trustworthy progress");
+
+    /* 没有 Init 就不该有任何副作用：准备就绪后同一接口正常工作。 */
+    Check(cp.Init() == Result::Ok, "unready wait: Init still succeeds afterwards");
+    Check(cp.Ready(), "unready wait: CP is ready after Init");
+}
+
 static VOID A650CpFenceProgressUnready()
 {
     ProgressCpIo io;
@@ -1362,6 +1564,10 @@ INT32 main()
     A650CpPoisonLatch();
     A650CpAsyncSubmitReturnsImmediately();
     A650CpAsyncRingBusyDoesNotBurnSeq();
+    A650CpAsyncStallTripsBreaker();
+    A650CpRptrOutOfRangeFailsClosed();
+    A650CpWptrFencedFailsInsteadOfOk();
+    A650CpWaitFenceTimeoutUnready();
     A650CpFenceProgressUnready();
     A650IrqLifecycle();
     A650CpStatusReportsIrqCounters();
