@@ -139,6 +139,22 @@ static inline VOID CopySnapshot(DaguSensorSnapshot *dst, const DaguSensorSnapsho
     dst->pmic.powerPath = src->pmic.powerPath;
     dst->pmic.chgrFault = src->pmic.chgrFault;
     dst->pmic.jeitaTemp = src->pmic.jeitaTemp;
+    dst->pmic.ccMode = src->pmic.ccMode;
+    dst->pmic.usbinCmdIl = src->pmic.usbinCmdIl;
+    dst->pmic.usbinIclOvr = src->pmic.usbinIclOvr;
+    dst->pmic.usbinLoadCfg = src->pmic.usbinLoadCfg;
+    dst->pmic.usbinIclOpt = src->pmic.usbinIclOpt;
+    dst->pmic.usbinAiclOpt = src->pmic.usbinAiclOpt;
+    dst->pmic.chgrJeitaCfg = src->pmic.chgrJeitaCfg;
+    dst->pmic.ownerChgr = src->pmic.ownerChgr;
+    dst->pmic.ownerDcdc = src->pmic.ownerDcdc;
+    dst->pmic.ownerUsbin = src->pmic.ownerUsbin;
+    dst->pmic.ownerTypec = src->pmic.ownerTypec;
+    dst->pmic.iclCfgMa = src->pmic.iclCfgMa;
+    dst->pmic.iclMaxMa = src->pmic.iclMaxMa;
+    dst->pmic.iclNowMa = src->pmic.iclNowMa;
+    dst->pmic.aiclMa = src->pmic.aiclMa;
+    dst->pmic.fccCfgMa = src->pmic.fccCfgMa;
 }
 
 /* ---- console helpers ------------------------------------------------------ */
@@ -267,6 +283,23 @@ static const CHAR8 *LidModeName(UINT8 mode)
     }
 }
 
+/* The four CC Rp classes the TYPEC peripheral decodes (DaguPmicPowerCore.h): none, standard 500 mA,
+ * 1.5 A, 3.0 A. Kept in the hub like LidModeName -- the PMIC layer decides the class, the hub is
+ * the only place that turns it into text. */
+static const CHAR8 *CcModeName(UINT8 mode)
+{
+    switch (mode) {
+    case 1u:
+        return "std";
+    case 2u:
+        return "1.5A";
+    case 3u:
+        return "3.0A";
+    default:
+        return "none";
+    }
+}
+
 /* ---- sensor.status -------------------------------------------------------- */
 
 static VOID EmitStatus(EmitFn emit, VOID *ctx)
@@ -317,6 +350,26 @@ static VOID EmitStatus(EmitFn emit, VOID *ctx)
                    (UINT32)snap.pmic.apsdStatus, (UINT32)snap.pmic.apsdResult,
                    (UINT32)snap.pmic.qcStatus, (UINT32)snap.pmic.powerPath,
                    (UINT32)snap.pmic.jeitaTemp);
+    emit(ctx, buf);
+
+    /* Charging Step 1: the read-only control mirror, so one status dump answers what the charger is
+     * actually programmed with. own is the cnfg ownership EE of each of the four smb5 peripherals
+     * (0 = this AP's EE0 already holds write ownership, 0xff = the table did not answer); cc is the
+     * CC Rp class the TYPEC peripheral decoded; icl is the programmed / DCDC-max / settled /
+     * AICL-settled limits in mA; the hex bytes are CMD_IL, CMD_ICL_OVERRIDE, ICL_OPTIONS,
+     * AICL_OPTIONS_CFG and JEITA_EN_CFG. Printing this cannot disturb charging: every byte came from
+     * an SPMI observer read, never a write. */
+    (VOID)snprintf(buf, sizeof(buf),
+                   "[sensor] chg  own=%u/%u/%u/%u cc=%s icl=%u/%u/%u/%u mA fcc=%u mA"
+                   " cmd=0x%02x ovr=0x%02x opt=0x%02x aicl=0x%02x jeita=0x%02x\r\n",
+                   (UINT32)snap.pmic.ownerChgr, (UINT32)snap.pmic.ownerDcdc,
+                   (UINT32)snap.pmic.ownerUsbin, (UINT32)snap.pmic.ownerTypec,
+                   CcModeName(snap.pmic.ccMode), (UINT32)snap.pmic.iclCfgMa,
+                   (UINT32)snap.pmic.iclMaxMa, (UINT32)snap.pmic.iclNowMa,
+                   (UINT32)snap.pmic.aiclMa, (UINT32)snap.pmic.fccCfgMa,
+                   (UINT32)snap.pmic.usbinCmdIl, (UINT32)snap.pmic.usbinIclOvr,
+                   (UINT32)snap.pmic.usbinIclOpt, (UINT32)snap.pmic.usbinAiclOpt,
+                   (UINT32)snap.pmic.chgrJeitaCfg);
     emit(ctx, buf);
 
     /* P0-4: the motion persona is a separate, optional link (DaguSensorHid.cpp), so this line
@@ -447,6 +500,38 @@ VOID dagu_sensor_hub_snapshot(DaguSensorSnapshot *out)
             return;
         }
     }
+}
+
+/* M5 charging (package/Power/charging): the battery temperature, read-only.
+ *
+ * The charger driver owns the PM8150B and must obey a software JEITA because this board runs with the
+ * PMIC's own JEITA disabled; the temperature it must react to is the pack's, which only the fuel gauge
+ * knows. Linking the charger against the Sensors archive would make two archives depend on each other,
+ * so the dependency is one-way and this is the whole surface: one read of the snapshot the hub already
+ * publishes, no allocation, no lock, no hardware access, and no change to any existing behaviour.
+ *
+ * Contract, matching DaguCharging.cpp's weak_import:
+ *   0  = *outDeciC holds 0.1 degC (signed; -5 C is -50)
+ *  -1  = no reading: hub not initialised, gauge never answered, or a null out pointer.
+ * A caller must treat -1 as "unknown", never as a temperature -- the charger then falls back to its
+ * conservative row instead of guessing. */
+extern "C" INT32 dagu_sensor_get_battery_temp_dc(INT32 *outDeciC)
+{
+    if (outDeciC == nullptr) {
+        return -1;
+    }
+    if (__atomic_load_n(&gInited, __ATOMIC_ACQUIRE) == 0u) {
+        return -1;
+    }
+
+    DaguSensorSnapshot snap;
+    dagu_sensor_hub_snapshot(&snap);
+    if (!snap.fuel.valid) {
+        return -1;
+    }
+
+    *outDeciC = (INT32)snap.fuel.tempDeciC;
+    return 0;
 }
 
 extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,

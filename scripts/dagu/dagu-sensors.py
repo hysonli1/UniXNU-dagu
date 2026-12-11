@@ -98,7 +98,8 @@ HID_HEADER = "IOKit/hid/IOHIDDevice.h"
 # What the hub, the probe, the collectors and the motion driver must export once the archive is built.
 REQUIRED = ["_dagu_sensors_probe", "_dagu_sensors_handle_command", "_dagu_power_source_start",
             "_dagu_hall_init", "_dagu_fuel_gauge_init", "_dagu_pmic_power_init",
-            "_dagu_sensor_hid_start", "_dagu_sensor_hid_tick", "_dagu_sensor_motion_set_orient"]
+            "_dagu_sensor_hid_start", "_dagu_sensor_hid_tick", "_dagu_sensor_motion_set_orient",
+            "_dagu_sensor_get_battery_temp_dc"]
 
 # The metaclass staging API only the late object may reference (v11 deadlock, docstring rule 2).
 STAGING = ("preModLoad", "postModLoad")

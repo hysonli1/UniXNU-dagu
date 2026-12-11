@@ -3957,6 +3957,13 @@ extern "C" BOOL dagu_epss_handle_command(const CHAR8 *cmd,
                                          VOID (*emit)(VOID *ctx, const CHAR8 *str),
                                          VOID *ctx) __attribute__((weak_import));
 
+// M5 charging: the `chg.*` family from package/Power/charging (scripts/dagu/dagu-charging.py, force-loaded
+// through CONFIG_XNU_EXTRA_LD_ARCHIVES). Weak like the three families above -- the console must answer
+// every command it already owns on a build without the charger, and this handler only claims `chg.`.
+extern "C" BOOL dagu_chg_handle_command(const CHAR8 *cmd,
+                                       VOID (*emit)(VOID *ctx, const CHAR8 *str),
+                                       VOID *ctx) __attribute__((weak_import));
+
 // Arguments of the destructive usb.* commands: an optional millisecond count and the `confirm`
 // token, in either order. A missing confirm token means the command does nothing at all — the
 // point of the token is that dropping the console must be typed twice.
@@ -5539,6 +5546,11 @@ static VOID daguHandleCommand(CHAR8 *raw)
     if (dagu_epss_handle_command && dagu_epss_handle_command(raw, usbLogCmdOut, &s.reply)) {
         return;
     }
+    // M5 charging: chg.status / chg.limit / chg.en / chg.apply / chg.help (package/Power/charging). Same
+    // weak shape and the same reason, and it only claims `chg.` commands.
+    if (dagu_chg_handle_command && dagu_chg_handle_command(raw, usbLogCmdOut, &s.reply)) {
+        return;
+    }
     if (daguStrEq(raw, "ping")) {
         s.reply.writeStr("[usb] PONG dagu\r\n");
     } else if (daguStrEq(raw, "features")) {
@@ -5550,6 +5562,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "sensor.status sensor.lid sensor.orient sensor.motion sensor.help "
             "audio.survey audio.amp audio.help "
             "cpu.freq cpu.lut cpu.help "
+            "chg.status chg.limit chg.en chg.apply chg.help "
             "screen.snapshot screen.start screen.stop screen.configure reboot.probe "
             "usb.smmu usb.teardown usb.reinit usb.selftest usb.desc usb.vendor(raw|log|ver|send) "
             "usb.echo usb.muxauto usb.mux usb.mux.conn usb.mux.rxtest usb.mux.trace usb.probe usb.procs "
@@ -5566,6 +5579,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "sensor.orient <p|ll|lr|ud|raw X Y Z> sensor.motion <on|off|ts 0|1|2> sensor.help "
             "audio.survey [run] audio.amp [probe|nopulse] audio.help "
             "cpu.freq [<0|1|2> <mhz> | <0|1|2> idx <N> | mode <0|1|2|3> | reset] cpu.lut [0|1|2] cpu.help "
+            "chg.status / chg.limit <mA> / chg.en <0|1> / chg.apply / chg.help "
             "screen.snapshot screen.start screen.stop screen.configure EDGE FPS "
             "usb.desc / usb.vendor [raw|log|ver <1..5>|send <hex>] / usb.echo <on|off> / "
             "usb.muxauto <on|off> / usb.mux (session table) / usb.mux conn (one real mux-path "

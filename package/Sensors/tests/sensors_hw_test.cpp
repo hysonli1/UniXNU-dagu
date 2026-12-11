@@ -198,6 +198,67 @@ static void test_pmic(VOID)
     dagu_smb5_decode(nullptr, nullptr);
 }
 
+/* 4. smb5 control mirror: CC Rp classes, the 50 mA/LSB conversion, raw bytes, boundaries. */
+static void test_pmic_ctrl(VOID)
+{
+    /* CC Rp: one-hot bits 3/2/1; bit 0 (non-compliant short) is not a class this board charges on. */
+    CHECK(dagu_smb5_cc_mode(0u) == DAGU_SMB5_CC_NONE);
+    CHECK(dagu_smb5_cc_mode(DAGU_SMB5_SNK_RP_STD) == DAGU_SMB5_CC_STD);
+    CHECK(dagu_smb5_cc_mode(DAGU_SMB5_SNK_RP_1P5) == DAGU_SMB5_CC_1P5);
+    CHECK(dagu_smb5_cc_mode(DAGU_SMB5_SNK_RP_3P0) == DAGU_SMB5_CC_3P0);
+    CHECK(dagu_smb5_cc_mode(0x01u) == DAGU_SMB5_CC_NONE);
+    CHECK(dagu_smb5_cc_mode(0xFFu) == DAGU_SMB5_CC_3P0); /* several Rp bits: strongest wins */
+
+    DaguSmb5CtrlRaw r{};
+    DaguPmicSample p{};
+
+    /* Zero: every byte converts to 0 mA and CC none, and the status decode is left alone. */
+    p.valid = true;
+    p.usbinPresent = true;
+    dagu_smb5_decode_ctrl(&r, &p);
+    CHECK(p.ccMode == DAGU_SMB5_CC_NONE && p.iclCfgMa == 0u && p.fccCfgMa == 0u);
+    CHECK(p.valid && p.usbinPresent);
+
+    /* One LSB = 50 mA on ICL and FCC alike (qpnp-smb5-dagu.c .step_u = 50000, not 25000). */
+    r.currentLimit = 1u;
+    r.iclMax = 1u;
+    r.iclStatus = 1u;
+    r.aiclIcl = 1u;
+    r.chgrFccCfg = 1u;
+    p = DaguPmicSample{};
+    dagu_smb5_decode_ctrl(&r, &p);
+    CHECK(p.iclCfgMa == 50u && p.iclMaxMa == 50u && p.iclNowMa == 50u && p.aiclMa == 50u &&
+          p.fccCfgMa == 50u);
+
+    /* Top boundary: 0xFF = 255 LSB = 12750 mA, still inside UINT16 (no wrap). */
+    r.currentLimit = 0xFFu;
+    r.iclMax = 0xFFu;
+    r.iclStatus = 0xFFu;
+    r.aiclIcl = 0xFFu;
+    r.chgrFccCfg = 0xFFu;
+    p = DaguPmicSample{};
+    dagu_smb5_decode_ctrl(&r, &p);
+    CHECK(p.iclCfgMa == 12750u && p.iclMaxMa == 12750u && p.iclNowMa == 12750u &&
+          p.aiclMa == 12750u && p.fccCfgMa == 12750u);
+
+    /* Raw control bytes pass through untouched, and a real CC byte decodes to its class. */
+    r.cmdIl = 0x01u;
+    r.iclOverride = 0x01u;
+    r.loadCfg = 0x10u;
+    r.iclOptions = 0x05u;
+    r.aiclOptions = 0x8Cu;
+    r.chgrJeitaCfg = 0x0Fu;
+    r.typecSnk = DAGU_SMB5_SNK_RP_1P5;
+    p = DaguPmicSample{};
+    dagu_smb5_decode_ctrl(&r, &p);
+    CHECK(p.usbinCmdIl == 0x01u && p.usbinIclOvr == 0x01u && p.usbinLoadCfg == 0x10u);
+    CHECK(p.usbinIclOpt == 0x05u && p.usbinAiclOpt == 0x8Cu && p.chgrJeitaCfg == 0x0Fu);
+    CHECK(p.ccMode == DAGU_SMB5_CC_1P5);
+
+    dagu_smb5_decode_ctrl(nullptr, &p); /* nulls tolerated */
+    dagu_smb5_decode_ctrl(&r, nullptr);
+}
+
 int main(VOID)
 {
     test_hall();
@@ -205,6 +266,7 @@ int main(VOID)
     test_fuel_units();
     test_fuel_combine();
     test_pmic();
+    test_pmic_ctrl();
     std::printf("sensors_hw_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

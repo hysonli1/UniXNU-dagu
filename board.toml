@@ -60,6 +60,10 @@ archives         = [
   "dagu/dagu-usb.py",
   "dagu/dagu-sensors.py",
   "dagu/dagu-audio.py",
+  # M5 charging: package/Power/charging/DaguCharging.cpp -> build/dagu-charging/libDaguCharging.a.
+  # Runs after dagu-sensors.py only so a full build amortises the XNU compile record the same way;
+  # the two archives are independent (the charger weak-imports the sensor hub's temperature hook).
+  "dagu/dagu-charging.py",
   "dagu/dagu-audio-hal.py",
 ]
 

@@ -889,6 +889,11 @@ extern "C" VOID dagu_sensors_probe(VOID) __attribute__((weak_import));
 /* M2 Audio Phase A (package/Audio, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): same weak
  * shape and the same reason as the sensors probe above, plus `dagu-audio=<mask>` inside it. */
 extern "C" VOID dagu_audio_probe(VOID) __attribute__((weak_import));
+/* M5 charging (package/Power/charging, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): weak like
+ * the two probes above, and gated by `dagu-chg` inside the driver (absent = on, 0 = probe only). It
+ * runs after the sensors probe because the battery temperature it obeys comes from the fuel gauge
+ * that probe starts -- with no reading it falls back to its conservative 1.5 A row, never to a guess. */
+extern "C" VOID dagu_charging_init(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_usb_debug_probe(void);
 extern "C" VOID dagu_power_halt_restart_init(void);
 
@@ -929,6 +934,10 @@ VOID native_legacy_display_late_probe(void)
 	if (dagu_sensors_probe) dagu_sensors_probe();
 	// M2 Audio Phase A: read-only ADSP + CS35L41 survey (package/Audio/), gated by dagu-audio=<mask>.
 	if (dagu_audio_probe) dagu_audio_probe();
+	// M5 charging: raise the input current limit under the board policy and arm the software JEITA
+	// (package/Power/charging/). Runs once here, then the sensors hub's poll thread ticks it; the
+	// boot cycle is the one that turns the v59 measurement (3.0 A port, 500 mA limit) into the policy.
+	if (dagu_charging_init) dagu_charging_init();
 	// Platform shutdown/restart via SM8250 PSCI 1.1 (package/Power/DaguPlatformReset.cpp).
 	dagu_power_halt_restart_init();
 

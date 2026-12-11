@@ -84,4 +84,13 @@ extern "C" VOID dagu_sensor_motion_set_ts_mode(UINT8 tsMode) __attribute__((weak
  * zeroes that would read as "device present but dead". */
 extern "C" BOOL dagu_sensor_motion_get_status(DaguMotionStatus *out) __attribute__((weak));
 
+/* ---- M5 charging: the one read-only hook the charger driver takes from here ------- */
+
+/* Battery temperature in 0.1 degC from the current valid fuel snapshot (signed: -50 = -5.0 C).
+ * Returns 0 when *outDeciC is valid, -1 when there is no reading (hub not initialised, gauge
+ * never answered, or a null out pointer). package/Power/charging weak-imports it, so the
+ * charger archive links on a build without Sensors and then falls back to its temp-na row.
+ * Reads the published snapshot only: no allocation, no lock, no hardware access. */
+extern "C" INT32 dagu_sensor_get_battery_temp_dc(INT32 *outDeciC);
+
 #endif /* DAGU_SENSOR_HUB_H */

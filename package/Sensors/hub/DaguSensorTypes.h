@@ -14,7 +14,10 @@
  *   - DaguFuelSample.voltageMv/currentMa/tempDeciC are the BQ27Z561 units (mV, mA signed,
  *     0.1 degC) with no rounding: the hub formats them, the collector never does.
  *   - DaguPmicSample.chgr/apsd/qc/powerPath/chgrFault/jeita registers are left as the raw
- *     bring-up session can compare them against the Android dump field by field.
+ *     values so the bring-up session can compare them against the Android dump field by field.
+ *   - The same holds for the appended control mirror (ccMode, the icl and fcc mA fields, the raw
+ *     CMD_IL/override/option bytes and the owner EE quad): read-only observations, copied verbatim
+ *     so a dump can be diffed against the PMIC's own view; nothing here is ever written back.
  *
  * This file is the P0 contract: fields may be appended at the end, existing fields may not
  * be reordered or repurposed without touching every collector at once.
@@ -65,7 +68,9 @@ struct DaguFuelSample {
     UINT16 flagsSlave;   /* raw Flags() of the slave gauge, 0 when absent */
 };
 
-/* One qpnp-smb5 (PM8150B) charger read. */
+/* One qpnp-smb5 (PM8150B) charger read. The first twelve fields are the P0 status decode and keep
+ * their original meanings; the control-mirror block below was appended by the charging Step 1 so the
+ * `sensor.status` line can show what the charger is programmed with without writing to it. */
 struct DaguPmicSample {
     BOOL  valid;
     BOOL  usbinPresent;
@@ -79,6 +84,25 @@ struct DaguPmicSample {
     UINT8 powerPath;
     UINT8 chgrFault;
     UINT8 jeitaTemp;
+    /* ---- Step 1: read-only control mirror (appended; see DaguPmicPowerCore.h) ---- */
+    UINT8 ccMode;        /* TYPEC 0x06 Rp class: 0 none, 1 std 500 mA, 2 1.5 A, 3 3.0 A */
+    UINT8 usbinCmdIl;    /* USBIN 0x40 CMD_IL raw */
+    UINT8 usbinIclOvr;   /* USBIN 0x42 CMD_ICL_OVERRIDE raw */
+    UINT8 usbinLoadCfg;  /* USBIN 0x65 LOAD_CFG raw */
+    UINT8 usbinIclOpt;   /* USBIN 0x66 ICL_OPTIONS raw */
+    UINT8 usbinAiclOpt;  /* USBIN 0x80 AICL_OPTIONS_CFG raw */
+    UINT8 chgrJeitaCfg;  /* CHGR 0x90 JEITA_EN_CFG raw */
+    /* Owning EE per peripheral, from the cnfg ownership table. 0 = this AP (EE0) holds write
+     * ownership; 0xff = the APID or the cnfg window itself was not found, so ownership is unknown. */
+    UINT8 ownerChgr;
+    UINT8 ownerDcdc;
+    UINT8 ownerUsbin;
+    UINT8 ownerTypec;
+    UINT16 iclCfgMa;     /* USBIN 0x70 CURRENT_LIMIT_CFG * 50 mA */
+    UINT16 iclMaxMa;     /* DCDC 0x06 ICL_MAX_STATUS * 50 mA */
+    UINT16 iclNowMa;     /* DCDC 0x07 ICL_STATUS * 50 mA */
+    UINT16 aiclMa;       /* DCDC 0x08 AICL_ICL_STATUS * 50 mA */
+    UINT16 fccCfgMa;     /* CHGR 0x61 FAST_CHARGE_CURRENT_CFG * 50 mA */
 };
 
 /* The merged view handed to the reporting layer and to `sensor.status`. Counters are

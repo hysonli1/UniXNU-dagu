@@ -88,6 +88,12 @@ int main(void)
     DaguPmicSample pmic = {};
     pmic.valid = true; pmic.usbinPresent = true; pmic.isCharging = true;
     pmic.chgrStatus = 0x3; pmic.powerPath = 0x1; pmic.apsdResult = 0x2;
+    /* Step 1 control mirror: a distinct value per field so the chg line can be pinned exactly. */
+    pmic.ccMode = 3; pmic.iclCfgMa = 1500; pmic.iclMaxMa = 3000; pmic.iclNowMa = 1000;
+    pmic.aiclMa = 500; pmic.fccCfgMa = 2000;
+    pmic.usbinCmdIl = 0x01; pmic.usbinIclOvr = 0x00; pmic.usbinLoadCfg = 0x10;
+    pmic.usbinIclOpt = 0x05; pmic.usbinAiclOpt = 0x0c; pmic.chgrJeitaCfg = 0x0f;
+    pmic.ownerChgr = 0; pmic.ownerDcdc = 0; pmic.ownerUsbin = 0; pmic.ownerTypec = 7;
 
     dagu_sensor_hub_update_hall(&hall);
     dagu_sensor_hub_update_fuel(&fuel, true);
@@ -113,12 +119,31 @@ int main(void)
     CHECK(snap.activeMask == (DAGU_SENS_P0_DEFAULT | DAGU_SENS_MOTION));
     CHECK(snap.pollCount == 1 && snap.fuel.valid && snap.fuelErrors == 1);
 
-    /* 3. Console command handler: sensor.status emits exactly 4 lines. */
+    /* 2b. M5 charging hook (package/Power/charging weak-imports this exact contract): the battery
+     * temperature out of the current valid fuel snapshot, -1 whenever there is no reading. */
+    INT32 tempDc = 0;
+    CHECK(dagu_sensor_get_battery_temp_dc(&tempDc) == 0 && tempDc == 312);
+    fuel.tempDeciC = -25; /* signed: -25 must not arrive as 65511 */
+    dagu_sensor_hub_update_fuel(&fuel, true);
+    CHECK(dagu_sensor_get_battery_temp_dc(&tempDc) == 0 && tempDc == -25);
+    DaguFuelSample lostGauge = {};
+    dagu_sensor_hub_update_fuel(&lostGauge, true); /* valid=false: "no gauge", not 0.0 C */
+    CHECK(dagu_sensor_get_battery_temp_dc(&tempDc) == -1);
+    CHECK(tempDc == -25); /* -1 is signalled by the return, the output is never half-written */
+    CHECK(dagu_sensor_get_battery_temp_dc(nullptr) == -1);
+    fuel.tempDeciC = 312; /* restore the good sample the console checks below expect */
+    dagu_sensor_hub_update_fuel(&fuel, true);
+    CHECK(dagu_sensor_get_battery_temp_dc(&tempDc) == 0 && tempDc == 312);
+
+    /* 3. Console command handler: sensor.status emits exactly 5 lines (hub, hall, fuel, pmic, chg). */
     Capture st = {};
     CHECK(dagu_sensors_handle_command("sensor.status", EmitLine, &st) != false);
-    CHECK(st.lines == 4);
+    CHECK(st.lines == 5);
     CHECK(Contains(st.text, "hall") && Contains(st.text, "fuel") && Contains(st.text, "pmic"));
     CHECK(Contains(st.text, "ps"));
+    /* The Step 1 line: 4 ownership EEs, the CC class string, the 50 mA/LSB limits and raw bytes. */
+    CHECK(Contains(st.text, "chg  own=0/0/0/7 cc=3.0A icl=1500/3000/1000/500 mA fcc=2000 mA"));
+    CHECK(Contains(st.text, "cmd=0x01 ovr=0x00 opt=0x05 aicl=0x0c jeita=0x0f"));
 
     /* 4. sensor.lid <open|close|auto> drives the (overridden) hall hook. */
     CHECK(dagu_sensors_handle_command("sensor.lid open", EmitLine, &st) != false);

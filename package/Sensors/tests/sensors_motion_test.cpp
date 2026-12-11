@@ -527,17 +527,18 @@ static VOID TestStatusLine(VOID)
 {
     Capture cap;
 
-    /* No motion answer: the hub must print its original four lines and stay silent about
-     * motion rather than inventing a row of zeroes. */
+    /* No motion answer: the hub must print its five base lines (the Step 1 chg line included) and
+     * stay silent about motion rather than inventing a row of zeroes. */
     gStatus = DaguMotionStatus();
     gStatusAnswer = false;
     const UINT32 callsBefore = gStatusCalls;
     CHECK(Run("sensor.status", &cap));
     CHECK(gStatusCalls == callsBefore + 1u);
-    CHECK(cap.lines == 4);
+    CHECK(cap.lines == 5);
+    CHECK(Contains(cap.text, "chg  own="));
     CHECK(!Contains(cap.text, "motion on="));
 
-    /* Driver answering: a fifth line, with every field where the format promises it. */
+    /* Driver answering: a sixth line, with every field where the format promises it. */
     gStatusAnswer = true;
     gStatus.enabled = true;
     gStatus.stamped = true;
@@ -551,7 +552,7 @@ static VOID TestStatusLine(VOID)
     gStatus.tsInjected = 4u;
 
     CHECK(Run("sensor.status", &cap));
-    CHECK(cap.lines == 5);
+    CHECK(cap.lines == 6);
     CHECK(Contains(cap.text, "motion on=1 st=1 ori=lr ts=2 gv=(1000,0,0) rep=9 err=1 tsi=4"));
 
     /* And the legacy lines are untouched by the extra one. */

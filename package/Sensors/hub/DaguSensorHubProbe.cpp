@@ -39,6 +39,11 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 
+/* M5 charging (package/Power/charging, scripts/dagu/dagu-charging.py): the periodic charger pass. Weak
+ * on purpose -- the charger archive weak-imports this hub's temperature hook, so the two edges stay
+ * one-way each, and a build that does not carry the charger runs this poll loop unchanged. */
+extern "C" VOID dagu_charging_tick(VOID) __attribute__((weak_import));
+
 /* 1 once a probe call has claimed the boot arg. Zero-initialised BSS: no constructor, and the CAS below is
  * the whole protocol -- the probe is called from one thread, but the guard is what makes a second call a
  * no-op rather than a second poll thread. */
@@ -129,6 +134,15 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
          * running it on the hall heartbeat. */
         if (motionOk && (tick % kMotionTicks) == 0u) {
             dagu_sensor_hid_tick();
+        }
+
+        /* M5 charging (package/Power/charging): one charger tick, counted from this heartbeat. On the
+         * ticks that do not poll it is a compare and an add; the pass that does run (every 100 ticks,
+         * 1 s) re-reads the four whitelisted registers, re-evaluates the software JEITA bands from the
+         * fuel snapshot above and writes only what changed. Weak like every other edge between these
+         * two archives: a build without the charger runs the sensors exactly as before. */
+        if (dagu_charging_tick != nullptr) {
+            dagu_charging_tick();
         }
 
         IOSleep(kTickMs);
