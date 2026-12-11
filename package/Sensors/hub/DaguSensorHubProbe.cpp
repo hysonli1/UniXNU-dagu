@@ -8,6 +8,12 @@
 // (Display/DaguDisplayGlue.cpp, next to dagu_buttons_probe) calls this from the display-late probe, and a
 // probe that returns quickly is what keeps that path short.
 //
+// One exception to "the thread does the work": the motion HID (DaguSensorHid.cpp) is staged by the probe
+// itself, before the thread exists, because its OSKextLoadKextWithIdentifier + preModLoad/postModLoad pair
+// has to stay serialized with every other staging pair of the boot -- running it from the poll thread is
+// what let it overlap the display/GPU kext loads (sKextLock vs sStalledClassesLock, AB-BA). The poll
+// thread therefore contains no kext load and no metaclass staging at all.
+//
 // D-019 gates this file is written against:
 //   - "types.h" only: UINT8/UINT16/UINT32/INT32/UINTN/BOOL/CHAR8/VOID;
 //   - DebugUtil v2 only: LOG_*(TAG_SENSOR, SENSOR_*, ...), never a direct console write;
@@ -49,6 +55,12 @@ extern "C" VOID dagu_charging_tick(VOID) __attribute__((weak_import));
  * no-op rather than a second poll thread. */
 static volatile UINT32 gProbeStarted = 0;
 
+/* What dagu_sensor_hid_start() returned, decided by the probe before the poll thread is started and read
+ * (never written) by it. Zero-initialised BSS like gProbeStarted: no constructor, so this object adds
+ * nothing to __DATA,__mod_init_func and defines no __GLOBAL__sub_I_*. FALSE means either the motion bit
+ * was not asked for or the staging failed; both are equally non-fatal to the rest of the hub. */
+static volatile BOOL gMotionOk = FALSE;
+
 /* ---- poll thread ---------------------------------------------------------- */
 
 /* 10 ms hall heartbeat, 200 ticks between the slow passes: the fuel gauge is an I2C transaction over two
@@ -77,12 +89,13 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
     /* One power source for both halves of the battery picture; it publishes nothing until the first real
      * fuel sample arrives, so starting it here is not the same as telling the UI anything. */
     const BOOL powerStarted = (fuelOk || pmicOk) && dagu_power_source_start();
-    /* The synthetic motion persona is the only IOKit class here besides DaguPowerSource, and it is by far
-     * the slowest to come up: it loads IOHIDFamily + IOHIDEventDriver, stages its metaclass between
-     * preModLoad/postModLoad and waits up to 5 s for IOHIDResource. So it starts after the collectors --
-     * that wait must not delay the hall heartbeat or the first battery publish -- and a false result is
-     * exactly as non-fatal as a dead gauge: the rest of the hub keeps running. */
-    const BOOL motionOk = ((mask & DAGU_SENS_MOTION) != 0u) && dagu_sensor_hid_start();
+    /* The synthetic motion persona is the only IOKit class here besides DaguPowerSource, and it is the
+     * one piece this thread must not stage: DaguSensorHid.cpp loads IOHIDFamily + IOHIDEventDriver and
+     * calls OSMetaClass::preModLoad()/postModLoad(), i.e. exactly the lock order that must never overlap
+     * an OSKextLoadKextWithIdentifier(). The probe staged it synchronously before this thread existed
+     * (same serialized sequence as the KeyStore/Display/Touch probes) and the answer travelled in through
+     * gMotionOk -- read-only here, and as non-fatal as a dead gauge when it is FALSE. */
+    const BOOL motionOk = __atomic_load_n(&gMotionOk, __ATOMIC_ACQUIRE);
 
     LOG_INFO(TAG_SENSOR, SENSOR_HUB, "probe started mask=0x%x hall=%u fuel=%u pmic=%u ps=%u motion=%u\n",
              (UINT32)mask, (UINT32)hallOk, (UINT32)fuelOk, (UINT32)pmicOk, (UINT32)powerStarted,
@@ -192,8 +205,20 @@ extern "C" VOID dagu_sensors_probe(VOID)
     /* DaguPowerSource is the only IOKit class in package/Sensors, and it needs no staging here: its
      * own __DATA,__mod_init_func entry (kept by scripts/dagu/dagu-sensors.py) registers the metaclass
      * during XNU's single-threaded early boot, right after IOPMPowerSource -- the DaguGpuBringUpService
-     * path. Calling OSMetaClass::preModLoad() from this thread is what deadlocked v11 against
-     * OSKext::load() (sStalledClassesLock vs sKextLock), so the probe only calls public entry points. */
+     * path. The one class here that does need a staging window is DaguSensorHid (its parent lives in
+     * IOHIDFamily); its preModLoad/postModLoad runs below, on this thread, in sequence with every other
+     * staging pair of the boot -- never on the poll thread. */
+
+    /* Motion HID is staged here, on this thread, and *before* the poll thread exists: it is the only
+     * collector that calls OSKextLoadKextWithIdentifier + OSMetaClass::preModLoad()/postModLoad(), and
+     * doing that from a background thread is what let it race the display/GPU kext loads (sKextLock vs
+     * sStalledClassesLock, AB-BA). This call site sits just below dagu_touch_probe(), which has already
+     * loaded IOHIDFamily, and inside the same display-late-probe sequence that runs every other staging
+     * pair, so those loads are strictly ordered. The answer goes to the thread through gMotionOk; the
+     * thread only reads it. */
+    if ((mask & DAGU_SENS_MOTION) != 0u) {
+        __atomic_store_n(&gMotionOk, dagu_sensor_hid_start() ? TRUE : FALSE, __ATOMIC_RELEASE);
+    }
 
     /* One background thread for every collector: the hall pads are polled on it, and the slower I2C/SPMI
      * passes ride the same loop, so the sensors never compete with each other for the two buses. */

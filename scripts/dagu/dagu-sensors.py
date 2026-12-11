@@ -66,7 +66,8 @@ ARCHIVE_NAME = "libDaguSensors.a"
 OUTPUT_DIR = "build/dagu-sensors"
 
 # (package/Sensors subdirectory, file) -- compiled in place, staged never. The probe is a plain TU:
-# it owns no OSMetaClass, and its only file-scope object is a zero-initialised UINT32.
+# it owns no OSMetaClass, and its file-scope objects are two zero-initialised scalars
+# (gProbeStarted, gMotionOk) -- no constructor, no __GLOBAL__sub_I_*.
 PLAIN_SOURCES = [
     ("hub", "DaguSensorHub.cpp"),
     ("hub", "DaguLidClamshell.cpp"),

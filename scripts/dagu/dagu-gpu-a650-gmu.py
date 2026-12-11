@@ -70,6 +70,7 @@ REQUIRED = ["A650GmuColdStart", "A650GmuLoadAndStartHfi", "A650GmuBuildStartup",
             "AdrenoFirmwarePlanGmu", "AdrenoHfiStartupRun", "AdrenoHfiArcVotes",
             "dagu_a650_gmu_firmware",
             "dagu_gpu_start_run",
+            "dagu_gpu_late_start",
             "dagu_platform_late_init"]
 
 

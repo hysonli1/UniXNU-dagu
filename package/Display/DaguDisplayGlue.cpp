@@ -908,8 +908,19 @@ extern "C" VOID dagu_bt_probe_init(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_wifi_phase_a_init(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_usb_debug_probe(void);
 extern "C" VOID dagu_power_halt_restart_init(void);
+/* GPU bring-up (package/Adreno650, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): weak like the
+ * probes above so the display archive still links when the GPU archive is dropped. DaguGpuBringUpService
+ * no longer starts it from IOKit matching or from a thread of its own: this file calls it at the very
+ * end of the late probe, after every preModLoad/postModLoad above has finished, because a concurrent
+ * OSKextLoadKextWithIdentifier (sKextLock) against one of those (sStalledClassesLock) is the AB-BA that
+ * froze the global IOService::doServiceMatch and left NativeUfs' IOMedia busy forever. */
+extern "C" VOID dagu_gpu_late_start(VOID) __attribute__((weak_import));
 
-VOID native_legacy_display_late_probe(void)
+/* The board probes and the display staging, i.e. everything XNU's late display entry has to do
+ * before it publishes a framebuffer. Split out of native_legacy_display_late_probe() below so the
+ * GPU hand-off can run on *every* exit path (the body returns early when the firmware console or
+ * the metaclass is missing) and still be the last thing that happens. */
+static VOID daguDisplayLateProbeBody(void)
 {
 	static bool once;
 	if (once) return;
@@ -1148,6 +1159,21 @@ fail:
 	OSSafeReleaseNULL(memory);
 	OSSafeReleaseNULL(nub);
 	LOG_ERROR(TAG_DISPLAY, DISP_SURF, "P2: no framebuffer node published\n");
+}
+
+/* The entry point XNU's bsd_init calls (bsd_init.c:1327), and the only place GPU bring-up is started
+ * from now on. The body above runs every board probe -- KeyStore, USB, Touch, Buttons, Sensors (which
+ * stages DaguSensorHid's metaclass inside its own preModLoad/postModLoad), the M2/M5 probes -- and
+ * then the display's own preModLoad/postModLoad staging. Each pair takes sStalledClassesLock and then
+ * sKextLock; the GPU path takes them in the opposite order (OSKextLoadKextWithIdentifier holds
+ * sKextLock and needs sStalledClassesLock). So the GPU call has to come *after* the last of them and
+ * on this same thread -- which is exactly why DaguGpuBringUpService stopped starting it on its own
+ * kernel thread in the IOKit match window. Weak and self-gated (`dagu-gpu-start=1`): a build without
+ * the GPU archive, or a boot that does not opt in, behaves exactly as before. */
+VOID native_legacy_display_late_probe(void)
+{
+	daguDisplayLateProbeBody();
+	if (dagu_gpu_late_start) dagu_gpu_late_start();
 }
 
 #pragma mark guarded backend leaves

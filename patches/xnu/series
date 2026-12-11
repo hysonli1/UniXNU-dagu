@@ -26,6 +26,7 @@ dagu-filecat-export.patch
 dagu-data-mount-wait.patch
 dagu-bt-addon-mount.patch
 dagu-wifi-addon-mount.patch
+dagu-premodload-lock-order.patch
 
 # ---- 生效条目说明 ----
 #
@@ -177,3 +178,24 @@ dagu-wifi-addon-mount.patch
 #     ⚠ QcaBTType0.dylib 与 BlueTool 从 owner Data 执行，CDHash 必须进 owner trust module：
 #     scripts/dagu/build-dagu-owner-trust.py --extra-cdhash <cdhash>（build-boot.sh 透传 GPU_EXTRA_CDHASH）。
 
+# dagu-premodload-lock-order.patch (158 行, 动 libkern/c++/{OSKext,OSMetaClass,OSRuntime}.cpp, +58/-1)
+#     移植自 UniXNU/patches/xnu-12377/native-modload-lock-order.patch（上游为同一死锁写的官方补丁，注释原文即
+#     "sheng macOS run24 and run27: no IOMedia finished matching, root never appeared"），命名与实现照抄上游：
+#     OSKextLockForModLoad/OSKextUnlockForModLoad/native_modload_kext_waits；上游只做到这里，本补丁另加两点加固（D1/D2）。
+#     根因（本板 v103 屏拍铁证）：XNU 加载任何原生 kext 走 OSKext::load -> OSRuntimeInitializeCPP，此时已持有递归锁
+#     sKextLock，preModLoad 再取 sStalledClassesLock，即「load 顺序 = sKextLock → sStalledClassesLock」
+#     （OSKext.cpp:6086 → 8446，OSMetaClass.cpp:782）；而在 kext load 之外自行注册类的调用者顺序相反：preModLoad 全程
+#     持有 sStalledClassesLock，postModLoad 里 OSKext::lookupKextWithIdentifier 再取 sKextLock（OSMetaClass.cpp:859 →
+#     OSKext.cpp:4257）。dagu 自注册 OSMetaClass 的驱动（KeyStore/Backlight/Touch/SensorHid/Display/AGXAccelerator/
+#     NativeUfs）正是后一种，于是 AB-BA 对本板是通用死锁、与具体 kext 无关：v103 摘掉早期 IOGPUFamily 后死锁点无缝转移到
+#     纯苹果原生 `com.apple.AppleFSCompression.AppleFSCompressionTypeZlib calling module start function`。
+#     修法：preModLoad 先取 sKextLock（递归锁，kext load 自己走这条就是加一层递归计数）再取 sStalledClassesLock；
+#     postModLoad 先放 sStalledClassesLock、后放 sKextLock（严格逆序）。所有调用者（load 与运行期注册）统一一个顺序。
+#     D1（postModLoad）：只有 loadHandle 与 preModLoad 交出的 sStalled 匹配时才消费解锁标志，非法/过期句柄直接
+#        kOSMetaClassInternal 返回、不碰 sKextLock，避免在未持锁线程上 IORecursiveLockUnlock（IOLocks.cpp:238
+#        assert(lock->thread == IOThreadSelf())）。
+#     D2（OSRuntime::OSRuntimeFinalizeCPP）：`if (metaHandle) { postModLoad(metaHandle); }`。preModLoad 的
+#        kalloc_type_tag 失败路径会返回 NULL（本补丁同时补上它漏放的 sStalledClassesLock/sKextLock），postModLoad(NULL)
+#        原本会走 mismatch 分支去放一把没持有的 sStalledClassesLock 并 kfree 别人的 sStalled。
+#     判读：native_modload_kext_waits 非 0 且日志出现 `OSKext: class registration waited for a kext load (<n>)` =
+#     补丁生效且当时确有 load 在飞（这正是修好旧死锁的那次等待）；若挂死而无此行，则卡点在 preModLoad 之上。

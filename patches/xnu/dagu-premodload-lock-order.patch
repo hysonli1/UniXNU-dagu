@@ -1,0 +1,158 @@
+# dagu: take sKextLock before sStalledClassesLock for every class registration (libkern/c++/OSKext.cpp,
+#       OSMetaClass.cpp, OSRuntime.cpp; +58/-1)
+#
+# Ported from UniXNU/patches/xnu-12377/native-modload-lock-order.patch, which upstream wrote for the same
+# deadlock on its own tree (sheng macOS run24 and run27: no IOMedia finished matching, root never appeared).
+# Only the reviewers' two hardening points differ (D1/D2, below); the fix itself is the upstream one, kept
+# verbatim in naming (OSKextLockForModLoad/OSKextUnlockForModLoad/native_modload_kext_waits) and ordering.
+#
+# Why this board needs it: XNU loads any native kext through OSKext::load -> OSRuntimeInitializeCPP while
+# already holding the recursive sKextLock, and OSMetaClass::preModLoad then takes sStalledClassesLock, i.e.
+# the load order is sKextLock -> sStalledClassesLock (OSKext.cpp:6086 -> 8446, OSMetaClass.cpp:782). A caller
+# that registers classes *outside* a kext load takes them the other way round: preModLoad holds
+# sStalledClassesLock across the module's constructors, and postModLoad looks the kext up under sKextLock
+# (OSMetaClass.cpp:859 -> OSKext.cpp:4257). The dagu drivers that drive their own OSMetaClass registration
+# (KeyStore, Backlight, Touch, SensorHid, Display, AGXAccelerator, NativeUfs) are exactly such callers, so an
+# AB-BA deadlock is generic here, not specific to any one kext. The v103 screen capture shows it landing on a
+# pure Apple kext once the early IOGPUFamily load was removed:
+#     com.apple.AppleFSCompression.AppleFSCompressionTypeZlib calling module start function
+# Fix: preModLoad takes sKextLock first (recursive, so a kext load that already holds it just bumps the
+# recursion count) and postModLoad releases it - one lock order for every caller, load or late registration.
+#
+# D1 (OSMetaClass::postModLoad): the sKextLock release flag is consumed only when the loadHandle is the one
+#     preModLoad handed out (sStalled && loadHandle == sStalled). An invalid or stale handle returns
+#     kOSMetaClassInternal without touching the flag, so it can never reach IORecursiveLockUnlock on a thread
+#     that does not hold the lock (iokit/Kernel/IOLocks.cpp:238 assert(lock->thread == IOThreadSelf())).
+# D2 (OSRuntime::OSRuntimeFinalizeCPP): postModLoad(NULL) is skipped entirely. preModLoad can return NULL (its
+#     kalloc_type_tag failure path, fixed here to also release both locks), and postModLoad(NULL) used to fall
+#     through its mismatch branch to IOLockUnlock(sStalledClassesLock) + a sStalled free it did not own.
+#
+# The helper is exported (C linkage) so the kext that a late registration is charged to can be identified from
+# a core: native_modload_kext_waits counts preModLoad calls that had to wait for a kext load, and each one
+# prints `OSKext: class registration waited for a kext load (<n>)`. A non-zero count means the fix is holding
+# and a load was already in flight; a hang with no such line means the wait was above preModLoad.
+
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -4254,6 +4254,38 @@ finish:
+ #endif
+ /*********************************************************************
+ *********************************************************************/
++/*
++ * OSMetaClass::preModLoad and postModLoad register a module's classes with sStalledClassesLock held between them, and
++ * postModLoad looks the module's kext up under sKextLock. A kext load registers its classes the same way while it already
++ * holds sKextLock (OSKext::load, OSRuntimeInitializeCPP), so the lock order there is sKextLock, then sStalledClassesLock.
++ * A caller outside a kext load (classes a driver registers late, at runtime) took them in the opposite order: it held
++ * sStalledClassesLock and waited for sKextLock in postModLoad while a concurrent kext load held sKextLock and waited for
++ * sStalledClassesLock in preModLoad, and from then on every kext load, and so every IOKit match that loads its driver, waited.
++ * On this board the dagu drivers (KeyStore, Backlight, Touch, SensorHid, Display, AGXAccelerator, NativeUfs) register their
++ * classes outside a load, so a load queued behind them never finished: dagu v103 wedged inside
++ * "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib calling module start function".
++ * preModLoad takes sKextLock first (recursively for a kext load) and postModLoad releases it, one order for every caller.
++ */
++volatile uint32_t native_modload_kext_waits = 0;   /* preModLoad calls that found sKextLock held by another thread */
++extern "C" bool
++OSKextLockForModLoad(void)
++{
++	if (!sKextLock) {
++		return false;   /* the kernel's own classes, before OSKext::initialize */
++	}
++	if (!IORecursiveLockTryLock(sKextLock)) {
++		native_modload_kext_waits = native_modload_kext_waits + 1;
++		IORecursiveLockLock(sKextLock);
++		printf("OSKext: class registration waited for a kext load (%u)\n", native_modload_kext_waits);
++	}
++	return true;
++}
++extern "C" void
++OSKextUnlockForModLoad(void)
++{
++	IORecursiveLockUnlock(sKextLock);
++}
++
+ OSSharedPtr<OSKext>
+ OSKext::lookupKextWithIdentifier(const char * kextIdentifier)
+ {
+diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -107,6 +107,10 @@ static struct StalledData {
+ 	OSMetaClass ** classes;
+ } * sStalled;
+ IOLock * sStalledClassesLock = NULL;
++/* Whether the module now in flight holds sKextLock (OSKextLockForModLoad, OSKext.cpp); guarded by sStalledClassesLock. */
++static bool sStalledKextLocked;
++extern "C" bool OSKextLockForModLoad(void);
++extern "C" void OSKextUnlockForModLoad(void);
+ 
+ struct ExpansionData {
+ 	OSOrderedSet    * instances;
+@@ -779,7 +783,9 @@ OSMetaClass::getClassSize() const
+ void *
+ OSMetaClass::preModLoad(const char * kextIdentifier)
+ {
++	const bool kextLocked = OSKextLockForModLoad();
+ 	IOLockLock(sStalledClassesLock);
++	sStalledKextLocked = kextLocked;
+ 
+ 	assert(sStalled == NULL);
+ 	sStalled = kalloc_type(StalledData, Z_WAITOK_ZERO_NOFAIL);
+@@ -788,6 +794,12 @@ OSMetaClass::preModLoad(const char * kextIdentifier)
+ 	    kKModCapacityIncrement, Z_WAITOK_ZERO, VM_KERN_MEMORY_OSKEXT);
+ 	if (!sStalled->classes) {
+ 		kfree_type(StalledData, sStalled);
++		sStalled = NULL;
++		sStalledKextLocked = false;
++		IOLockUnlock(sStalledClassesLock);
++		if (kextLocked) {
++			OSKextUnlockForModLoad();
++		}
+ 		return NULL;
+ 	}
+ 	OSMETA_ACCUMSIZE((kKModCapacityIncrement * sizeof(OSMetaClass *)) +
+@@ -820,12 +832,20 @@ OSMetaClass::postModLoad(void * loadHandle)
+ 	OSReturn         result     = kOSReturnSuccess;
+ 	OSSymbol       * myKextName = NULL;// must release
+ 	OSKext         * myKext     = NULL;// must release
++	bool             kextLocked = false;
+ 
+ 	if (!sStalled || loadHandle != sStalled) {
+ 		result = kOSMetaClassInternal;
+ 		goto finish;
+ 	}
+ 
++	/* Consume the paired sKextLock unlock flag only for the handle preModLoad handed out, so an
++	 * invalid or stale handle can never unlock a lock its thread does not hold (IOLocks.cpp
++	 * assert(lock->thread == IOThreadSelf())).
++	 */
++	kextLocked = sStalledKextLocked;
++	sStalledKextLocked = false;
++
+ 	if (sStalled->result) {
+ 		result = sStalled->result;
+ 	} else {
+@@ -974,6 +994,9 @@ finish:
+ 	}
+ 
+ 	IOLockUnlock(sStalledClassesLock);
++	if (kextLocked) {
++		OSKextUnlockForModLoad();
++	}
+ 
+ 	return result;
+ }
+diff --git a/libkern/c++/OSRuntime.cpp b/libkern/c++/OSRuntime.cpp
+--- a/libkern/c++/OSRuntime.cpp
++++ b/libkern/c++/OSRuntime.cpp
+@@ -331,7 +331,9 @@ OSRuntimeFinalizeCPP(
+ 		    sectionNames[kOSSectionNameFinalizer], textStart, textEnd);
+ 	}
+ 
+-	(void)OSMetaClass::postModLoad(metaHandle);
++	if (metaHandle) {
++		(void)OSMetaClass::postModLoad(metaHandle);
++	}
+ 
+ 	if (theKext) {
+ 		theKext->setCPPInitialized(false);
