@@ -18,7 +18,9 @@ Four things come out of this script, all under build/:
 The launchd cache is the only way to give the supplicant a launchd job on iPadOS 17: launchd loads every
 system job from /System/Library/xpc/launchd.plist at boot, and v47 proved that replacing a
 /System/Library/LaunchDaemons/*.plist after boot changes nothing. So the stock cache is merged here
-(one new job, plus the com.apple.BlueTool job promoted to root without pressure exit), signed as a 4 KiB
+(one new job, the com.apple.BlueTool job promoted to root without pressure exit, and the three
+com.apple.fairplayd* Mach names removed from the fairplayd.A2 job while every other key of that job --
+com.apple.unfreed with HostSpecialPort 17 above all -- stays untouched), signed as a 4 KiB
 detached CodeDirectory, and union-mounted over /System/Library/xpc by
 patches/xnu/dagu-wifi-addon-mount.patch on the next boot.
 
@@ -146,6 +148,25 @@ SUPPLICANT_JOB = {
 # sysctls C-1 registers, which needs root and a job launchd does not pressure-exit while it boots the
 # controller.
 BLUETOOL_OVERRIDES = {'UserName': 'root', 'EnablePressuredExit': False, 'ThrottleInterval': 3}
+
+# v108 pinned the hang down to one job: fairplayd.A2 registers four Mach names but dies on its own, so
+# launchd throttles every send to the three com.apple.fairplayd* names -- locationd's synchronous MIG
+# 0x1513 on com.apple.fairplayd.versioned and the eight processes on the same ports wait forever in a
+# small kalloc zone. The fix is the three Mach names, not the job: v105 deleted the whole job and lost
+# com.apple.unfreed (HostSpecialPort 17) with it, and the device came up with the grey wallpaper. So
+# the job keeps every key it has -- no Disabled, no KeepAlive/Program/UserName/GroupName edit -- and
+# only these three names leave its MachServices dictionary.
+FAIRPLAY_JOB_KEY = '/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist'
+FAIRPLAY_REMOVED_SERVICES = ('com.apple.fairplayd',
+                             'com.apple.fairplayd.versioned',
+                             'com.apple.fairplayd.xpc')
+UNFREED_SERVICE = 'com.apple.unfreed'
+UNFREED_SPECIAL_PORT = {'HostSpecialPort': 17}
+# The jobs the v108 stack names; they have to come out of the merge exactly as they went in.
+UNTOUCHED_JOBS = ('/System/Library/LaunchDaemons/com.apple.locationd.plist',
+                  '/System/Library/LaunchDaemons/com.apple.timed.plist',
+                  '/System/Library/LaunchDaemons/com.apple.wifid.plist',
+                  '/System/Library/LaunchDaemons/com.apple.bluetoothd.plist')
 
 WPA_CONF = b'ap_scan=1\n'
 
@@ -458,6 +479,95 @@ def wallpaper_overlay(directory, dmg):
 # --------------------------------------------------------------------------------------------------
 # Merge.
 # --------------------------------------------------------------------------------------------------
+def mach_service_providers(jobs, service):
+    """Every job whose MachServices dictionary declares `service`."""
+    return [key for key, job in jobs.items()
+            if isinstance(job, dict) and isinstance(job.get('MachServices'), dict)
+            and service in job['MachServices']]
+
+
+def hosts_special_port(jobs, port):
+    """Every job that hands com.apple.unfreed out as `port`."""
+    return [key for key, job in jobs.items()
+            if isinstance(job, dict) and isinstance(job.get('MachServices'), dict)
+            and job['MachServices'].get(UNFREED_SERVICE) == port]
+
+
+def strip_fairplay_services(jobs, stock_jobs):
+    """Drop only the three com.apple.fairplayd* Mach names; every other key of the job stays put."""
+    stock_job = stock_jobs.get(FAIRPLAY_JOB_KEY)
+    if not isinstance(stock_job, dict):
+        die('the stock cache has no %s job' % FAIRPLAY_JOB_KEY)
+    stock_mach = stock_job.get('MachServices')
+    if not isinstance(stock_mach, dict):
+        die('%s: the stock job carries no MachServices dictionary' % FAIRPLAY_JOB_KEY)
+    expected = set(FAIRPLAY_REMOVED_SERVICES) | {UNFREED_SERVICE}
+    if len(stock_mach) != 4 or set(stock_mach) != expected:
+        die('%s: the stock MachServices is %s, expected exactly the four names %s'
+            % (FAIRPLAY_JOB_KEY, sorted(stock_mach), sorted(expected)))
+    if stock_mach[UNFREED_SERVICE] != UNFREED_SPECIAL_PORT:
+        die('%s: stock %s is %r, expected %r'
+            % (FAIRPLAY_JOB_KEY, UNFREED_SERVICE, stock_mach[UNFREED_SERVICE],
+               UNFREED_SPECIAL_PORT))
+    job = dict(stock_job)
+    job['MachServices'] = {name: value for name, value in stock_mach.items()
+                           if name not in FAIRPLAY_REMOVED_SERVICES}
+    if job['MachServices'] != {UNFREED_SERVICE: UNFREED_SPECIAL_PORT}:
+        die('%s: stripping left %r, expected exactly %r'
+            % (FAIRPLAY_JOB_KEY, job['MachServices'],
+               {UNFREED_SERVICE: UNFREED_SPECIAL_PORT}))
+    if set(job) != set(stock_job):
+        die('%s: the strip added or dropped a job key (%s); the job itself has to survive verbatim'
+            % (FAIRPLAY_JOB_KEY, sorted(set(job) ^ set(stock_job))))
+    for key, value in stock_job.items():
+        if key != 'MachServices' and job[key] != value:
+            die('%s: %s changed; only MachServices may lose the three com.apple.fairplayd* names'
+                % (FAIRPLAY_JOB_KEY, key))
+    jobs[FAIRPLAY_JOB_KEY] = job
+    return job
+
+
+def verify_fairplay_identity(stock_jobs, jobs):
+    """The v105 regression gate; merge_launchd_cache, --check and --self-test all re-run it."""
+    stock_job = stock_jobs.get(FAIRPLAY_JOB_KEY)
+    job = jobs.get(FAIRPLAY_JOB_KEY)
+    if not isinstance(stock_job, dict) or not isinstance(job, dict):
+        die('the merged cache lost the %s job; v105 proved that takes com.apple.unfreed with it'
+            % FAIRPLAY_JOB_KEY)
+    if set(job) != set(stock_job):
+        die('%s: the merged job has keys %s, stock %s (nothing may be added or dropped)'
+            % (FAIRPLAY_JOB_KEY, sorted(job), sorted(stock_job)))
+    if job['MachServices'] != {UNFREED_SERVICE: UNFREED_SPECIAL_PORT}:
+        die('%s: merged MachServices is %r, expected exactly %r'
+            % (FAIRPLAY_JOB_KEY, job['MachServices'],
+               {UNFREED_SERVICE: UNFREED_SPECIAL_PORT}))
+    for key, value in stock_job.items():
+        if key != 'MachServices' and job[key] != value:
+            die('%s: merged %s is %r, stock %r (the job itself has to survive verbatim)'
+                % (FAIRPLAY_JOB_KEY, key, job[key], value))
+    for service in FAIRPLAY_REMOVED_SERVICES:
+        providers = mach_service_providers(jobs, service)
+        if providers:
+            die('%s still has a provider (%s) in the merged cache; every synchronous send on it '
+                'blocks' % (service, ', '.join(providers)))
+    providers = mach_service_providers(jobs, UNFREED_SERVICE)
+    if providers != [FAIRPLAY_JOB_KEY]:
+        die('%s has %d providers in the merged cache (%s), expected %s only'
+            % (UNFREED_SERVICE, len(providers), ', '.join(providers) or 'none', FAIRPLAY_JOB_KEY))
+    ported = hosts_special_port(jobs, UNFREED_SPECIAL_PORT)
+    if ported != [FAIRPLAY_JOB_KEY]:
+        die('%s with HostSpecialPort 17 has %d providers (%s), expected %s only'
+            % (UNFREED_SERVICE, len(ported), ', '.join(ported) or 'none', FAIRPLAY_JOB_KEY))
+    for key in UNTOUCHED_JOBS:
+        if key not in stock_jobs or key not in jobs:
+            die('%s is missing from the %s cache'
+                % (key, 'stock' if key not in stock_jobs else 'merged'))
+        if jobs[key] != stock_jobs[key]:
+            die('the merge changed %s, which has to stay byte-identical' % key)
+    if jobs.get(SUPPLICANT_JOB_KEY) != SUPPLICANT_JOB:
+        die('the merge lost %s' % SUPPLICANT_JOB_KEY)
+
+
 def merge_launchd_cache(stock_bytes):
     original = plistlib.loads(stock_bytes)
     if original.get('VersionNumber') != 7 or 'LaunchDaemons' not in original:
@@ -472,6 +582,7 @@ def merge_launchd_cache(stock_bytes):
     bluetool = dict(jobs[BLUETOOL_JOB_KEY])
     bluetool.update(BLUETOOL_OVERRIDES)
     jobs[BLUETOOL_JOB_KEY] = bluetool
+    strip_fairplay_services(jobs, original['LaunchDaemons'])
     merged = dict(original)
     merged['LaunchDaemons'] = jobs
 
@@ -485,9 +596,11 @@ def merge_launchd_cache(stock_bytes):
     for key, value in BLUETOOL_OVERRIDES.items():
         if verify['LaunchDaemons'][BLUETOOL_JOB_KEY].get(key) != value:
             die('merged cache did not promote com.apple.BlueTool: %s' % key)
+    # The fairplayd.A2 job survives with one Mach name; its four siblings stay byte-identical.
+    verify_fairplay_identity(original['LaunchDaemons'], verify['LaunchDaemons'])
     # Everything else has to survive verbatim, key by key.
     for key, job in original['LaunchDaemons'].items():
-        if key in (BLUETOOL_JOB_KEY,):
+        if key in (BLUETOOL_JOB_KEY, FAIRPLAY_JOB_KEY):
             continue
         if verify['LaunchDaemons'][key] != job:
             die('merged cache changed the unrelated job %s' % key)
@@ -658,8 +771,11 @@ def build(args):
 
     merged, jobs_before = merge_launchd_cache(stock_bytes)
     sig, cache_cdhash = build_detached_codesig(merged, CACHE_IDENT)
+    fairplay_job = plistlib.loads(merged)['LaunchDaemons'][FAIRPLAY_JOB_KEY]
     print('cache:  jobs %d -> %d (%d B plist, %d B sig, CDHash %s)'
           % (jobs_before, jobs_before + 1, len(merged), len(sig), cache_cdhash))
+    print('cache:  fairplayd.A2 kept (%d keys), MachServices -> %s'
+          % (len(fairplay_job), fairplay_job['MachServices']))
 
     base = pick_base(args.base_addon)
     output = args.addon or DEFAULT_ADDON
@@ -688,7 +804,14 @@ def build(args):
                        'version': CACHE_VERSION, 'flags': CACHE_FLAGS},
             'jobs_before': jobs_before, 'jobs_after': jobs_before + 1,
             'added_job': SUPPLICANT_JOB_KEY, 'promoted_job': BLUETOOL_JOB_KEY,
-            'promoted_fields': BLUETOOL_OVERRIDES},
+            'promoted_fields': BLUETOOL_OVERRIDES,
+            'fairplay_job': {'path': FAIRPLAY_JOB_KEY, 'kept': True,
+                             'removed_mach_services': list(FAIRPLAY_REMOVED_SERVICES),
+                             'kept_mach_services': {UNFREED_SERVICE: UNFREED_SPECIAL_PORT},
+                             'note': 'the job keeps every key (no Disabled); only the three '
+                                     'com.apple.fairplayd* Mach names go, because v105 dropped the '
+                                     'job and com.apple.unfreed/HostSpecialPort 17 with it, which '
+                                     'greyed the wallpaper'}},
         'entries': {name: {'mode': mode, 'bytes': len(bodies[name]), 'sha256': sha256(bodies[name])}
                     for name, mode in WIFI_ENTRIES},
         'wallpaper': {'dir': rel(wallpaper_dir),
@@ -749,8 +872,11 @@ def check(args):
         stock = find_stock(args.stock_launchd_plist)
         stock_bytes = Path(stock).read_bytes()
         check_stock_cdhash(stock_bytes)
+        stock_jobs = plistlib.loads(stock_bytes)['LaunchDaemons']
         merged, jobs_before = merge_launchd_cache(stock_bytes)
         _sig, cache_cdhash = build_detached_codesig(merged, CACHE_IDENT)
+        merged_jobs = plistlib.loads(merged)['LaunchDaemons']
+        verify_fairplay_identity(stock_jobs, merged_jobs)
         if jobs_before != meta['launchd_cache']['jobs_before']:
             die('the stock cache has %d jobs, meta.json says %d'
                 % (jobs_before, meta['launchd_cache']['jobs_before']))
@@ -761,6 +887,9 @@ def check(args):
             die('the merged cache bytes differ from meta.json')
         print('check:  stock %s, merged cache CDHash %s (%d -> %d jobs)'
               % (STOCK_LAUNCHD_CDHASH[:12], cache_cdhash, jobs_before, jobs_before + 1))
+        print('check:  fairplayd.A2 keeps its job (%d keys), MachServices %s'
+              % (len(merged_jobs[FAIRPLAY_JOB_KEY]),
+                 merged_jobs[FAIRPLAY_JOB_KEY]['MachServices']))
     output = REPO / meta['addon']['path'] if meta.get('addon') else None
     if output is not None:
         if not output.is_file():
@@ -823,6 +952,64 @@ def self_test(args):
     check(verify['LaunchDaemons'][BLUETOOL_JOB_KEY]['ProgramArguments'] ==
           original['LaunchDaemons'][BLUETOOL_JOB_KEY]['ProgramArguments'],
           'com.apple.BlueTool ProgramArguments')
+
+    # v109: the fairplayd.A2 job keeps every key; only the three com.apple.fairplayd* Mach names go.
+    stock_jobs = original['LaunchDaemons']
+    merged_jobs = verify['LaunchDaemons']
+    stock_fairplay = stock_jobs[FAIRPLAY_JOB_KEY]
+    merged_fairplay = merged_jobs[FAIRPLAY_JOB_KEY]
+    expected_mach = set(FAIRPLAY_REMOVED_SERVICES) | {UNFREED_SERVICE}
+    check(len(merged_jobs) == 562, 'merged job count %d, expected 562' % len(merged_jobs))
+    check(len(stock_fairplay['MachServices']) == 4 and
+          set(stock_fairplay['MachServices']) == expected_mach,
+          'the stock fairplayd.A2 MachServices is not the four pinned names')
+    check(stock_fairplay['MachServices'][UNFREED_SERVICE] == UNFREED_SPECIAL_PORT,
+          'stock com.apple.unfreed is not HostSpecialPort 17')
+    check(merged_fairplay['MachServices'] == {UNFREED_SERVICE: UNFREED_SPECIAL_PORT},
+          'merged fairplayd.A2 MachServices is not exactly com.apple.unfreed:HostSpecialPort 17')
+    check(set(merged_fairplay) == set(stock_fairplay) and 'Disabled' not in merged_fairplay,
+          'the merged fairplayd.A2 job added or dropped a key (Disabled above all)')
+    for key in sorted(set(stock_fairplay) - {'MachServices'}):
+        check(merged_fairplay[key] == stock_fairplay[key], 'fairplayd.A2 %s changed' % key)
+    for service in FAIRPLAY_REMOVED_SERVICES:
+        check(mach_service_providers(merged_jobs, service) == [],
+              '%s still has a provider in the merged cache' % service)
+    check(mach_service_providers(merged_jobs, UNFREED_SERVICE) == [FAIRPLAY_JOB_KEY],
+          'com.apple.unfreed has %d providers, expected only fairplayd.A2'
+          % len(mach_service_providers(merged_jobs, UNFREED_SERVICE)))
+    check(hosts_special_port(merged_jobs, UNFREED_SPECIAL_PORT) == [FAIRPLAY_JOB_KEY],
+          'HostSpecialPort 17 has %d providers, expected only fairplayd.A2'
+          % len(hosts_special_port(merged_jobs, UNFREED_SPECIAL_PORT)))
+    for key in UNTOUCHED_JOBS:
+        check(key in merged_jobs and merged_jobs[key] == stock_jobs[key], '%s changed' % key)
+    check(merged_jobs.get(SUPPLICANT_JOB_KEY) == SUPPLICANT_JOB,
+          'org.unixnu.wifi.supplicant is not in place')
+    verify_fairplay_identity(stock_jobs, merged_jobs)
+
+    # ... and the gate refuses the two mistakes: dropping the job (v105) and leaving a name behind.
+    lost = dict(stock_jobs)
+    lost.pop(FAIRPLAY_JOB_KEY)
+    failed = False
+    try:
+        verify_fairplay_identity(stock_jobs, lost)
+    except SystemExit:
+        failed = True
+    check(failed, 'a merged cache without the fairplayd.A2 job is accepted')
+    failed = False
+    try:
+        verify_fairplay_identity(stock_jobs, dict(stock_jobs))
+    except SystemExit:
+        failed = True
+    check(failed, 'a merged cache that still declares com.apple.fairplayd* is accepted')
+    disabled = dict(stock_jobs)
+    disabled[FAIRPLAY_JOB_KEY] = dict(stock_fairplay, Disabled=True,
+                                     MachServices={UNFREED_SERVICE: UNFREED_SPECIAL_PORT})
+    failed = False
+    try:
+        verify_fairplay_identity(stock_jobs, disabled)
+    except SystemExit:
+        failed = True
+    check(failed, 'a merged cache that disables the fairplayd.A2 job is accepted')
 
     sig, cdhash = build_detached_codesig(merged, CACHE_IDENT)
     check(len(cdhash) == 40 and bytes.fromhex(cdhash), 'cache CDHash is not 40 hex chars')
@@ -901,8 +1088,8 @@ def self_test(args):
         except SystemExit:
             failed = True
         check(failed, 'a total addon without wallpaper/main.caml is accepted')
-    print('self-test: %d checks passed (pins, wallpaper, merge, signature, addon round-trip, refusals)'
-          % checks)
+    print('self-test: %d checks passed (pins, wallpaper, merge, fairplay, signature, addon round-trip, '
+          'refusals)' % checks)
     return checks
 
 
