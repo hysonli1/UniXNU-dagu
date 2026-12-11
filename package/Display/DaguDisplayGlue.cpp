@@ -900,6 +900,12 @@ extern "C" VOID dagu_charging_init(VOID) __attribute__((weak_import));
  * controller is left alone until `bt.probe` arrives on the USB console, so this call site adds no
  * boot risk on a build that does not opt in. */
 extern "C" VOID dagu_bt_probe_init(VOID) __attribute__((weak_import));
+/* M5 Wi-Fi Phase A (package/Wifi, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): weak like the
+ * probes above, and gated by `dagu-wifi` inside it (absent or anything but 1 = the board default,
+ * where the call parses the argument and returns after one DEBUG line). PCIe0, the QMP PHY and the
+ * QCA6390 are left alone until `wifi.probe` arrives on the USB console, so this call site adds no
+ * boot risk on a build that does not opt in -- which is why it sits next to the Bluetooth hook. */
+extern "C" VOID dagu_wifi_phase_a_init(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_usb_debug_probe(void);
 extern "C" VOID dagu_power_halt_restart_init(void);
 
@@ -948,6 +954,12 @@ VOID native_legacy_display_late_probe(void)
 	// board, so the call only parses the argument and returns without touching GCC/SE5/TLMM -- the
 	// controller is driven only when `bt.probe` is typed on the USB console.
 	if (dagu_bt_probe_init) dagu_bt_probe_init();
+	// M5 Wi-Fi Phase A: the PCIe0 + QMP PHY + QCA6390 stop-loss probe (package/Wifi/). `dagu-wifi`
+	// is 0 on this board, so this call only parses the argument and returns after one DEBUG line --
+	// no GDSC, no PHY sequence, no TLMM pin -- and the endpoint is driven only when `wifi.probe`
+	// is typed on the USB console. It runs after the Bluetooth hook so the M5 probes start in the
+	// order their console families are documented in.
+	if (dagu_wifi_phase_a_init) dagu_wifi_phase_a_init();
 	// Platform shutdown/restart via SM8250 PSCI 1.1 (package/Power/DaguPlatformReset.cpp).
 	dagu_power_halt_restart_init();
 

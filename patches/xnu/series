@@ -25,6 +25,7 @@ dagu-procdiag-export.patch
 dagu-filecat-export.patch
 dagu-data-mount-wait.patch
 dagu-bt-addon-mount.patch
+dagu-wifi-addon-mount.patch
 
 # ---- 生效条目说明 ----
 #

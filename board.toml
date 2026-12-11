@@ -68,6 +68,11 @@ archives         = [
   # One TU, two plain-C entry points (dagu_bt_probe_init / dagu_bt_handle_command); it owns no other
   # module's symbol and weak-imports nothing, so it is independent of every archive above it.
   "dagu/dagu-bluetooth.py",
+  # M5 Wi-Fi Phase A: package/Wifi/DaguWifiPhaseA.cpp -> build/dagu-wifi/libDaguWifi.a.
+  # One TU, three plain-C entry points (dagu_wifi_phase_a_init / dagu_wifi_handle_command /
+  # dagu_wifi_phase_a_status), force-loaded, nothing weak-imported, so it is independent of every
+  # archive above it. Listed after the Bluetooth script only so the two M5 probes read in order.
+  "dagu/dagu-wifi.py",
   "dagu/dagu-audio-hal.py",
 ]
 
@@ -139,6 +144,9 @@ kernel_args     = [
   "audio-addon=1",
   "dagu-bt-sk=1",
   "bt-addon=1",
+  "dagu-wifi=1",
+  "dagu-wifi-auto=1",
+  "wifi-addon=1",
   "gpu-addon=1",
   "-v",
   "serial=3",

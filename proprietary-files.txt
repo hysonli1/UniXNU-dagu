@@ -27,3 +27,17 @@ gpu/device/a650_zap.elf  | tablet /vendor/firmware (HyperOS 2.0.10.0) | 8c914261
 # CAF/Hastings branch names that pair htbtfw20.tlv + htnv20.bin.
 bt/htbtfw20.tlv | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | 37293f3583b9ebbbb6e7b5db7f3c8265bf732e4d56e10901a3ea5d93b6cb8968 | QCA6390 ROM patch (TLV, download_mode at offset 14)
 bt/htnv20.bin   | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | 7357f445b61276093820c8ec4a53e4988be286bbbc728b3e3527c5f146cfc182 | QCA6390 NVM tag list (tag 17 HCI, tag 27 DeepSleep)
+
+# QCA6390 Wi-Fi firmware (M5 phase C). All four are read from the tablet's vendor partition
+# (/vendor/firmware_mnt/image, su) and are the images this very module was shipped with; that is why
+# they, and not a public build, are the baseline. They stay out of the repository -- the build turns
+# them into build/dagu-wifi/DaguWifiFirmwareBlob.S (`.incbin`, so one assembler pass and no text
+# blow-up) after checking every size and digest below (scripts/dagu/dagu-wifi.py, FIRMWARE).
+# The consumers are, in Phase C order: amss20.bin = SBL + AMSS (BHI then BHIe), m3.bin = the M3
+# sensor image (C-2 QMI M3_INFO), bd_l81a.elf = the BDF (C-2 QMI BDF_DOWNLOAD, type 1), regdb.bin =
+# the regulatory database (C-2 QMI BDF_DOWNLOAD, type 4). The QCA6390 identity (17cb:1101) and the
+# `board_id == 0xFF` path in cnss2 are what select the `_l81a` board file name.
+wifi/amss20.bin   | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | dd8d8355b368af77fefd25f7b8d5b66476a042427f98365242973f438577262e | QCA6390 AMSS+SBL (BHI/BHIe)
+wifi/m3.bin       | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | 936a00c4eb759caa321af63946cb2541bafee19f9066ca1af5dbf94e164ba61b | QCA6390 M3 sensor image
+wifi/bd_l81a.elf  | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | fc3100d41d81cf7ffc0cfe8cf80e3a4db2666fa433c75ab51c15df30da69896f | QCA6390 BDF (ELF, type 1)
+wifi/regdb.bin    | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | 501b25c39f9a5962fc21eb40cee47ab607fa7034cc5349a85a148738b316c102 | QCA6390 regulatory DB (type 4)
