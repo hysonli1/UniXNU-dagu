@@ -10,6 +10,9 @@
 /* ISR 记账（irq/A650Irq.cpp）：dagu_gpu_get_irq_stats() 的读源。本头不引 kern 头，
  * 所以两个构建（内核 / host 单测）都能直接用。 */
 #include "A650IrqShared.h"
+/* 插件槽 VA 的编译期守卫（下面 kPluginSlotSpecs 的 static_assert 要用 kL3Slots）：
+ * 13 槽共 2048 MiB 的插件窗必须装得进页表池的 2 MiB L3 槽位。 */
+#include "A650SmmuPageTable.h"
 
 #ifdef DAGU_GPU_KERNEL
 
@@ -64,24 +67,73 @@ UINT32 gFenceSeq = 0;
 extern "C" void proc_name(int pid, void *buf, int size);
 
 /* 多客户端插件槽位表（对齐 SM8250_UniXNU-tb371fc：单 CB0/TTBR0 + 驱动侧划窗隔离）。
- * 槽 0 优先给 backboardd（0x80000000 + 512 MiB），槽 1..3 给 SpringBoard/CollectionsPoster 等
- * （0xA0000000 / 0xA8000000 / 0xB0000000，各 128 MiB），全部落在 32-bit L1[2] 且避开内核/自检窗。 */
+ * 13 槽在 32 位 4 GiB GPU VA 内刚好铺满 0x80000000..0x1_00000000（= 32-bit L1[2]/L1[3]，
+ * 避开内核/自检低地址窗）：
+ *   slot 0     : 0x80000000 + 512 MiB → 0x80000000..0xA0000000（backboardd 优先）
+ *   slot 1..12 : 各 128 MiB，0xA0000000 连续排到 0xF8000000，末槽止于 0x1_00000000
+ * 总插件 VA = 512 + 12*128 = 2048 MiB = 1024 张 2 MiB L3 表。 */
 namespace {
 struct PluginSlotSpec {
     UINT64 vaStart;
     UINT64 vaSize;
 };
 constexpr PluginSlotSpec kPluginSlotSpecs[kMaxPluginClients] = {
-    { 0x80000000ull, 0x20000000ull }, /* slot 0: 512 MiB (preferred for backboardd) */
-    { 0xA0000000ull, 0x08000000ull }, /* slot 1: 128 MiB */
-    { 0xA8000000ull, 0x08000000ull }, /* slot 2: 128 MiB */
-    { 0xB0000000ull, 0x08000000ull }, /* slot 3: 128 MiB */
-    { 0xB8000000ull, 0x08000000ull }, /* slot 4: 128 MiB */
-    { 0xC0000000ull, 0x08000000ull }, /* slot 5: 128 MiB */
-    { 0xC8000000ull, 0x08000000ull }, /* slot 6: 128 MiB */
-    { 0xD0000000ull, 0x08000000ull }, /* slot 7: 128 MiB */
+    { 0x80000000ull, 512ull << 20 }, /* slot  0: 512 MiB (preferred for backboardd) */
+    { 0xA0000000ull, 128ull << 20 }, /* slot  1: 128 MiB */
+    { 0xA8000000ull, 128ull << 20 }, /* slot  2: 128 MiB */
+    { 0xB0000000ull, 128ull << 20 }, /* slot  3: 128 MiB */
+    { 0xB8000000ull, 128ull << 20 }, /* slot  4: 128 MiB */
+    { 0xC0000000ull, 128ull << 20 }, /* slot  5: 128 MiB */
+    { 0xC8000000ull, 128ull << 20 }, /* slot  6: 128 MiB */
+    { 0xD0000000ull, 128ull << 20 }, /* slot  7: 128 MiB */
+    { 0xD8000000ull, 128ull << 20 }, /* slot  8: 128 MiB */
+    { 0xE0000000ull, 128ull << 20 }, /* slot  9: 128 MiB */
+    { 0xE8000000ull, 128ull << 20 }, /* slot 10: 128 MiB */
+    { 0xF0000000ull, 128ull << 20 }, /* slot 11: 128 MiB */
+    { 0xF8000000ull, 128ull << 20 }, /* slot 12: 128 MiB → 止于 0x1_00000000 */
+};
+
+/* 编译期守卫（改动任一侧都会在这里断掉，而不是真机上跑出“槽位没覆盖/越界”）：
+ *  1) 表必须**完整补满** kMaxPluginClients 项（不靠隐式零初始化），否则 vaSize==0 的槽位
+ *     会拿到 0 长度窗口；
+ *  2) 每项非零、2 MiB 对齐、严格从 0x80000000 连续排布（无洞无重叠），收在 4 GiB；
+ *  3) 插件窗总 VA 必须是 2048 MiB，且换算成 2 MiB 块数装得进 A650SmmuPageTable::kL3Slots。 */
+constexpr bool PluginSlotSpecsValid(UINT32 i, UINT64 expect)
+{
+    return (i == kMaxPluginClients)
+               ? (expect == 0x100000000ull)
+               : (kPluginSlotSpecs[i].vaSize != 0 &&
+                  kPluginSlotSpecs[i].vaStart == expect &&
+                  (kPluginSlotSpecs[i].vaStart & 0x1fffffull) == 0 &&
+                  (kPluginSlotSpecs[i].vaSize & 0x1fffffull) == 0 &&
+                  PluginSlotSpecsValid(i + 1, expect + kPluginSlotSpecs[i].vaSize));
+}
+constexpr UINT64 PluginSlotSpecsTotal(UINT32 i)
+{
+    return (i == kMaxPluginClients) ? 0ull
+                                    : (UINT64)kPluginSlotSpecs[i].vaSize + PluginSlotSpecsTotal(i + 1);
+}
+static_assert(sizeof(kPluginSlotSpecs) / sizeof(kPluginSlotSpecs[0]) == kMaxPluginClients,
+              "kPluginSlotSpecs must be fully populated for every kMaxPluginClients slot");
+static_assert((UINT32)kMaxPluginClients == 13u,
+              "13 slots: 512 MiB + 12 x 128 MiB = 2048 MiB of plugin VA in 0x80000000..0x1_00000000");
+static_assert(PluginSlotSpecsValid(0, 0x80000000ull),
+              "plugin slot specs must be non-zero, 2 MiB aligned, gap-free/overlap-free, end at 4 GiB");
+static_assert(PluginSlotSpecsTotal(0) == (2048ull << 20),
+              "plugin VA total must be 2048 MiB (512 MiB + 12 x 128 MiB)");
+static_assert((PluginSlotSpecsTotal(0) >> 21) <= (UINT64)A650SmmuPageTable::kL3Slots,
+              "plugin VA needs more 2 MiB L3 tables than A650SmmuPageTable::kL3Slots provides");
+
+/* 占槽者与 VA 高水位诊断：受 gPluginSlotLock 保护，**零动态内存、零静态构造**
+ * （POD 数组零初始化，不产生 __GLOBAL__sub_I_*）。只服务于真机取证，不参与任何行为判定：
+ * 谁拿着槽（pid/comm）+ 该槽映射过的 VA 峰值，用来一眼区分“真并发爆槽”和“槽位泄漏”。 */
+struct PluginSlotDiag {
+    INT32  pid;
+    CHAR8  comm[20];
+    UINT64 va_peak_bytes;
 };
 bool gPluginSlotInUse[kMaxPluginClients]{};
+PluginSlotDiag gPluginSlotDiag[kMaxPluginClients]{};
 IOLock *gPluginSlotLock = nullptr;
 
 IOLock *PluginSlotLock()
@@ -97,9 +149,56 @@ IOLock *PluginSlotLock()
     IOLockFree(fresh);
     return expected;
 }
+
+/* 安全截断拷贝：不信任入参的终止符（proc_name 可能正好填满缓冲区），
+ * 最多写 cap-1 个字符并补 '\0'。 */
+void CopyPluginComm(CHAR8 *dst, UINT32 cap, const CHAR8 *src)
+{
+    if (!dst || !cap) return;
+    UINT32 n = 0;
+    if (src) {
+        while ((n + 1) < cap && src[n] != '\0') {
+            dst[n] = src[n];
+            ++n;
+        }
+    }
+    dst[n] = '\0';
+}
+
+/* 爆槽诊断（MakeUserClient 拒绝 open 时调用）：**锁内**快照全部槽位的占用状态，
+ * **锁外**逐行打印占槽者。每行固定格式、长度可控（≤ ~70 字符），13 槽全忙时恰好 13 行，
+ * 绝不会被日志行缓冲截断；只在错误路径出现。 */
+void LogPluginSlotHolders(void)
+{
+    bool inUse[kMaxPluginClients]{};
+    PluginSlotDiag diag[kMaxPluginClients]{};
+    IOLock *const lock = PluginSlotLock();
+    if (lock) IOLockLock(lock);
+    UINT32 used = 0;
+    for (UINT32 i = 0; i < kMaxPluginClients; ++i) {
+        inUse[i] = gPluginSlotInUse[i];
+        diag[i] = gPluginSlotDiag[i];
+        if (inUse[i]) ++used;
+    }
+    if (lock) IOLockUnlock(lock);
+    /* 槽 0 是 backboardd 专属：非 backboardd 客户端在槽 1..12 用尽时会被拒，
+     * 这里的 free 计数要把“槽 0 空着但不可用”与“13 槽真满”分开看。 */
+    LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+              "plugin slot holders: %u/%u in use (slot0 reserved for backboardd)\n",
+              used, kMaxPluginClients);
+    for (UINT32 i = 0; i < kMaxPluginClients; ++i) {
+        if (!inUse[i]) continue;
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+                  "  holder[%u]: pid=%d comm=%s va_peak=%lluMiB (%lluB)\n", i, diag[i].pid,
+                  diag[i].comm[0] ? diag[i].comm : "-",
+                  (unsigned long long)((diag[i].va_peak_bytes + ((1ull << 20) - 1u)) >> 20),
+                  (unsigned long long)diag[i].va_peak_bytes);
+    }
+}
 } // namespace
 
-bool PluginSlotAcquire(const CHAR8 *comm, UINT32 *outSlot, UINT64 *outVaStart, UINT64 *outVaSize)
+bool PluginSlotAcquire(const CHAR8 *comm, UINT32 *outSlot, UINT64 *outVaStart, UINT64 *outVaSize,
+                       INT32 pid)
 {
     if (!outSlot || !outVaStart || !outVaSize) return false;
     const bool isBackboard = comm && (__builtin_strcmp(comm, "backboardd") == 0);
@@ -117,10 +216,24 @@ bool PluginSlotAcquire(const CHAR8 *comm, UINT32 *outSlot, UINT64 *outVaStart, U
         }
     }
     if (chosen != kNoPluginSlot) {
+        const PluginSlotSpec &spec = kPluginSlotSpecs[chosen];
+        /* 硬防线：哪怕 static_assert 因构建方式没跑到，也绝不发 0 长度/非对齐窗口。 */
+        if (spec.vaSize == 0 || (spec.vaStart & 0x1fffffull) != 0) {
+            LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+                      "plugin slot %u has an empty/unaligned spec (va=0x%llx+0x%llx): refusing\n",
+                      chosen, (unsigned long long)spec.vaStart,
+                      (unsigned long long)spec.vaSize);
+            if (lock) IOLockUnlock(lock);
+            return false;
+        }
         gPluginSlotInUse[chosen] = true;
+        PluginSlotDiag &diag = gPluginSlotDiag[chosen];
+        diag.pid = pid;
+        CopyPluginComm(diag.comm, (UINT32)sizeof(diag.comm), comm);
+        diag.va_peak_bytes = 0;
         *outSlot = chosen;
-        *outVaStart = kPluginSlotSpecs[chosen].vaStart;
-        *outVaSize = kPluginSlotSpecs[chosen].vaSize;
+        *outVaStart = spec.vaStart;
+        *outVaSize = spec.vaSize;
     }
     if (lock) IOLockUnlock(lock);
     return chosen != kNoPluginSlot;
@@ -129,9 +242,43 @@ bool PluginSlotAcquire(const CHAR8 *comm, UINT32 *outSlot, UINT64 *outVaStart, U
 void PluginSlotRelease(UINT32 slot)
 {
     if (slot >= kMaxPluginClients) return;
+    PluginSlotDiag snap{};
+    bool held = false;
     IOLock *const lock = PluginSlotLock();
     if (lock) IOLockLock(lock);
-    gPluginSlotInUse[slot] = false;
+    if (gPluginSlotInUse[slot]) {
+        snap = gPluginSlotDiag[slot];        /* 锁内快照，锁外打印（日志不能持锁） */
+        gPluginSlotInUse[slot] = false;
+        gPluginSlotDiag[slot] = PluginSlotDiag{};
+        held = true;
+    }
+    if (lock) IOLockUnlock(lock);
+    if (!held) return;
+    /* VA 峰值 >= 32 MiB 的槽位才值得进 INFO（真机默认只开 INFO），小槽留 DEBUG。 */
+    const UINT64 peakMib = (snap.va_peak_bytes + ((1ull << 20) - 1u)) >> 20;
+    if (snap.va_peak_bytes >= (32ull << 20)) {
+        LOG_INFO(TAG_GPU, GPU_PUBLISH,
+                 "slot=%u pid=%d comm=%s released va_peak=%lluMiB (%lluB)\n", slot, snap.pid,
+                 snap.comm[0] ? snap.comm : "-", (unsigned long long)peakMib,
+                 (unsigned long long)snap.va_peak_bytes);
+    } else {
+        LOG_DEBUG(TAG_GPU, GPU_PUBLISH,
+                  "slot=%u pid=%d comm=%s released va_peak=%lluMiB (%lluB)\n", slot, snap.pid,
+                  snap.comm[0] ? snap.comm : "-", (unsigned long long)peakMib,
+                  (unsigned long long)snap.va_peak_bytes);
+    }
+}
+
+void PluginSlotNoteVaPeak(UINT32 slot, UINT64 peakBytes)
+{
+    if (slot >= kMaxPluginClients) return;
+    IOLock *const lock = PluginSlotLock();
+    if (lock) IOLockLock(lock);
+    /* 只在槽位仍被持有时记账：槽已释放说明上报方是迟到的旧客户端，不能污染下一个持有者
+     * （Acquire 也会把 va_peak_bytes 归零，这里再加一道保护）。 */
+    if (gPluginSlotInUse[slot] && peakBytes > gPluginSlotDiag[slot].va_peak_bytes) {
+        gPluginSlotDiag[slot].va_peak_bytes = peakBytes;
+    }
     if (lock) IOLockUnlock(lock);
 }
 
@@ -254,11 +401,14 @@ static IOReturn MakeUserClient(IOService *provider, task_t owningTask, void *sec
         proc_name(attemptPid, comm, (int)sizeof(comm));
         UINT32 slot = kNoPluginSlot;
         UINT64 vaStart = 0, vaSize = 0;
-        if (!PluginSlotAcquire(comm, &slot, &vaStart, &vaSize)) {
+        if (!PluginSlotAcquire(comm, &slot, &vaStart, &vaSize, attemptPid)) {
             client->release();
             LOG_ERROR(TAG_GPU, GPU_PUBLISH,
                 "refusing plugin client (pid=%d comm=%s): all %u slots busy\n",
                 attemptPid, comm[0] ? comm : "-", kMaxPluginClients);
+            /* 锁外快照：把每个占槽者（pid/comm/VA 峰值）打出来，真机上一眼区分
+             * “13 个客户端真并发”还是“槽位泄漏（pid 早死了还挂着槽）”。 */
+            LogPluginSlotHolders();
             return kIOReturnBusy;
         }
         client->setPluginSlot(slot, vaStart, vaSize);

@@ -7,7 +7,8 @@
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
-#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <kern/task.h>            /* kernel_task（Contig 背衬的物理掩码分配） */
 #include <arm/caches_internal.h>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-volatile"
@@ -94,9 +95,17 @@ VOID A650BoArena::LockRelease()
 #endif
 }
 
-Result A650BoArena::Init(GpuSmmu *smmu)
+Result A650BoArena::Init(GpuSmmu *smmu, UINT32 outputBits)
 {
     if (!smmu) return Result::Argument;
+    /* 物理地址位宽只用于段校验（paLimit = 1 << outputBits）。下限 32 是因为 SMMU 的
+     * TTBR 叶子至少覆盖 4 GiB 空间；上限 48 是 ARMv8 的物理地址上限（再大属于
+     * "客户端把 output_bits 传坏了"，宁可在 bring-up 就拒绝）。
+     * `outputBits` 有默认值，既有 `Init(smmu)` 调用点保持兼容。 */
+    if (outputBits < 32 || outputBits > 48) {
+        LOG_ERROR(TAG_GPU, GPU_BO, "arena Init: bad output_bits=%u (want 32..48)\n", outputBits);
+        return Result::Argument;
+    }
 #ifdef DAGU_GPU_KERNEL
     /* 锁在这里建一次：之后所有依赖它的路径（Alloc/Map/Free/Lookup…）都不做
      * 可能失败的懒初始化。建不起来是致命的（等于完全没有互斥），直接失败，
@@ -110,6 +119,7 @@ Result A650BoArena::Init(GpuSmmu *smmu)
     }
 #endif
     smmu_ = smmu;
+    output_bits_ = outputBits;
     return Result::Ok;
 }
 
@@ -118,10 +128,15 @@ Result A650BoArena::Init(GpuSmmu *smmu)
 A650BoArena::Entry *A650BoArena::SlotLocked(UINT64 handle)
 {
     if (!handle) return nullptr;
-    for (UINT32 i = 0; i < kMaxBo; i++) {
-        if (entries_[i].handle == handle) return &entries_[i];
-    }
-    return nullptr;
+    /* O(1)：handle 的低 32 位就是 slot + 1（MakeHandle 的编码），所以一次寻址，
+     * 再用**整 64 位**比较确认 generation（槽位复用后旧句柄必须失效）。
+     * low == 0 与 low > kMaxBo 都是伪造/越界句柄：直接拒绝，绝不拿它当下标。
+     * kMaxBo (2048) 远小于 0xC0DE（隧道 mailbox 的 clientMemoryForType type），
+     * 所以 token = slot + 1 永远撞不上 mailbox。 */
+    const UINT32 low = (UINT32)(handle & 0xFFFFFFFFull);
+    if (low == 0 || low > kMaxBo) return nullptr;
+    Entry &e = entries_[low - 1];
+    return e.handle == handle ? &e : nullptr;
 }
 
 /* F2：归属判定。`owner == nullptr` 只留给内核自检 / 诊断（Publish 的
@@ -155,6 +170,46 @@ VOID A650BoArena::MaintainEntryCache(const Entry &e)
     MaintainSpans(e.extents, e.extent_count, e.pa, e.bytes);
 }
 
+/* 纯逻辑段表构建（host 可编译、可单测）。逐页物理地址 → 相邻合并 → Extent[]。
+ * 三条判据都在这里：
+ *   ① 每个 pa 必须非 0、4 KiB 对齐（getPhysicalSegment 给 0 表示这页还没 wire）；
+ *   ② pa + 4 KiB 不得越过 paLimit（SMMU 叶子只有 output_bits 位，越界的 PTE 写不进）；
+ *   ③ 段数不得超过 cap（= 比 kMaxExtents 更碎就明确失败，而不是写爆段表）。
+ *
+ * v111：`out == nullptr` = **只校验 + 计数**模式。校验与合并逻辑只有这一份，所以
+ * “先数一遍 runs、再按 runs 精确分配段表写一遍”不可能数出与写不同的段数；
+ * 计数模式下 `cap` 判据照生效（runs > cap 仍返回 MemoryFailed）。 */
+Result A650BoArena::BuildSpans(const UINT64 *pas, UINT32 pages, UINT64 paLimit,
+                               Extent *out, UINT32 cap, UINT32 *outCount)
+{
+    if (!pas || !outCount || !pages || !cap) return Result::Argument;
+    if (paLimit <= (UINT64)kPageSize) return Result::Argument;
+    UINT32 n = 0;
+    UINT64 last_pa = 0;          /* 上一段的起点与长度（计数模式下 out 不可写，用它判合并） */
+    UINT32 last_bytes = 0;
+    for (UINT32 i = 0; i < pages; i++) {
+        const UINT64 pa = pas[i];
+        if (!pa || (pa & ((UINT64)kPageSize - 1))) return Result::Argument;
+        if (pa > paLimit - (UINT64)kPageSize) return Result::Argument;
+        if (n && pa == last_pa + (UINT64)last_bytes) {
+            last_bytes += (UINT32)kPageSize;
+            if (out) out[n - 1].bytes = last_bytes;
+            continue;
+        }
+        if (n >= cap) return Result::MemoryFailed;
+        if (out) {
+            out[n].pa       = pa;
+            out[n].bytes    = (UINT32)kPageSize;
+            out[n].reserved = 0;
+        }
+        last_pa    = pa;
+        last_bytes = (UINT32)kPageSize;
+        ++n;
+    }
+    *outCount = n;
+    return n ? Result::Ok : Result::Argument;
+}
+
 /* BO 分配参数的**唯一**校验入口（设备路径与 host 测试共用）。
  * 契约与官方 NativeAdrenoUserClient.cpp:250-252 完全一致：
  *   bytes 非 0 且 4 KiB 整数倍、不超过单 BO 上限、align_log2 ∈ [12,24]。
@@ -179,9 +234,12 @@ Result A650BoArena::ValidateImport(UINT64 address, BYTES bytes)
 }
 
 Result A650BoArena::Alloc(BYTES size, UINT32 align_log2, BOOL contiguous, UINT64 *handle,
-                          const VOID *owner, int pid)
+                          const VOID *owner, int pid, BOOL write_combined)
 {
-    (void)contiguous;   /* GAP-09：物理连续不再是硬需求（快路径仍连续，慢路径拆段） */
+    /* v110：`contiguous` 不再决定背衬 —— 用户 BO 一律 System（vm_object 持有页，
+     * 进程被 Jetsam 打死也不会留下指着裸物理页的 PTE）；需要内核 VA 的内部缓冲
+     * 走 AllocMapped 的 Contig。参数保留是为了调用点/ABI 兼容。 */
+    (void)contiguous;
     if (!smmu_ || !handle) return Result::Argument;
     /* 参数校验只有一个入口（ValidateAlloc），host 测试与设备路径走同一条判据。 */
     const Result valid = ValidateAlloc(size, align_log2);
@@ -189,100 +247,84 @@ Result A650BoArena::Alloc(BYTES size, UINT32 align_log2, BOOL contiguous, UINT64
 
     /* C4（crash-path-audit）：先把"用户映射已消失"的孤立 BO 回收掉，再找空槽。
      * 没有这一步，`ReleaseAllFor` 标记的 orphaned 条目永远不会被释放（Turnip 的
-     * never_unmap 让映射长期存活，但进程退出后映射会被拆掉），128 槽最终耗尽。 */
+     * never_unmap 让映射长期存活，但进程退出后映射会被拆掉），槽位最终耗尽。 */
     (void)ReapOrphans();
 
     /* ★ 字节数**原样**使用，绝不向上圆整：客户端请求 0x5000 就分配 0x5000。
      * R1 根因：这里原来按 0x4000 粒度圆整，把 Turnip 的 0x5000 静默变成 0x8000，
      * 而它的 VA 树只切走 0x5000，于是下一笔 BO 必然撞出 overlap=0x3000（fl34）。 */
     const UINT64 bytes = (UINT64)size;
-    const UINT64 phys_align = 1ull << align_log2;   /* 12 ⇒ 4 KiB；区间已由 ValidateAlloc 限定在 12..24 */
 
 #ifdef DAGU_GPU_KERNEL
     /* ---- 第一段：**锁外**把可能阻塞的东西全做掉 ----
-     * IOMallocContiguous / IODeviceMemory::map / IOMemoryDescriptor 全都会睡眠，
-     * 放在临界区里等于拿着锁睡。所以先拿到一个“未登记的临时 Entry”，再进锁找槽。 */
+     * bmd 分配 / prepare() / 逐页取物理段全都会睡眠，放进临界区就是拿着锁睡。
+     * 所以先建一个“未登记的临时 Entry”，再进锁找槽。 */
     Entry tmp{};
-    IOMemoryMap *map = nullptr;
-    BOOL fragmented = false;
-    {
-        IOPhysicalAddress phys = 0;
-        /* 物理对齐按客户端要求推导，不再写死；官方只要求 4 KiB（NativeAdrenoUserClient.cpp:250）。 */
-        void *raw = IOMallocContiguous((vm_size_t)bytes, (vm_size_t)phys_align, &phys);
-        if (!raw) {
-            /* ---- GAP-09 慢路径：连续物理拿不到，把同一字节数拆成多个物理段 ----
-             * 真机证据（gen/bootlog/boot-fl05-20261204-0445/untagged-042729/msgbuf.txt）：
-             *   2767/2770  213.812/213.845  found 0 pages（两次，靠 zone_gc 才在 213.921 成功）
-             *   3278/3280  246.691/246.712  found 0 pages（之后没有任何 6 MiB alloc 成功）
-             * 6 MiB BO 要 1536 页连续物理，内存压力下拿不到；失败会让客户端 vkCreateDevice
-             * 拿到 OUT_OF_DEVICE_MEMORY，于是从不提交。 */
-            /* C1：`bytes` 必须在 AllocFragmented 之前写进 Entry —— 它在内部调
-             * BuildDescriptor()，而单段描述符是用 `e->bytes` 建的长度；此前把赋值放在
-             * 调用之后，bytes 恰为 64 KiB/256 KiB/2 MiB 且快路径失败时，会得到一个
-             * **长度为 0** 的 descriptor 并被永久缓存，客户端映射随即失效。 */
-            tmp.bytes = (BYTES)bytes;
-            /* handle 还没生成（要先在锁内占槽才知道 slot/generation），传 0 只影响日志。 */
-            const Result fr = AllocFragmented(bytes, &tmp, 0);
-            if (fr != Result::Ok) { tmp.bytes = 0; return fr; }
-            fragmented = true;
-        } else {
-            /* 分配器的脏零行必须先清掉，否则脏行被驱逐时会把我们的写入覆盖成 0。 */
-            flush_dcache64((addr64_t)phys, (unsigned)bytes, 1);
-            IODeviceMemory *mem = IODeviceMemory::withRange((IOPhysicalAddress)phys, (IOByteCount)bytes);
-            if (!mem) { IOFreeContiguous(raw, (vm_size_t)bytes); return Result::MemoryFailed; }
-            map = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
-            mem->release();
-            if (!map) { IOFreeContiguous(raw, (vm_size_t)bytes); return Result::MemoryFailed; }
-            tmp.pa    = (UINT64)phys;
-            tmp.bytes = (BYTES)bytes;
-            tmp.raw   = raw;
-            tmp.map   = map;
-        }
-    }
+    const Result built = BuildOwned(bytes, align_log2, write_combined,
+                                    Entry::Backing::System, 1ull << output_bits_, &tmp);
+    if (built != Result::Ok) return built;
 
-    /* ---- 第二段：持锁找空槽并登记（纯元数据）---- */
+    /* ---- 第二段：持锁装槽（纯元数据）---- */
+    UINT64 h = 0;
+    const Result inserted = InsertEntry(&tmp, owner, pid, &h);
+    if (inserted != Result::Ok) {
+        /* 槽满：在锁外把刚建的描述符/段表还回去（锁内绝不碰 IOKit）。 */
+        (void)ReleaseEntryDescriptor(&tmp);
+        FreeExtents(&tmp);
+        LOG_ERROR(TAG_GPU, GPU_BO, "alloc refused: all %u slots are in use (live=%u)\n",
+                  kMaxBo, (UINT32)live_);
+        return inserted;
+    }
+    *handle = h;
+    LOG_VERBOSE(TAG_GPU, GPU_BO,
+                "alloc handle=0x%llx pa=0x%llx bytes=0x%llx backing=system wc=%u extents=%u "
+                "owner=%p pid=%d live=%u\n",
+                (unsigned long long)h, (unsigned long long)tmp.pa, (unsigned long long)bytes,
+                write_combined ? 1u : 0u, tmp.extent_count, owner, pid, (UINT32)live_);
+    return Result::Ok;
+#else
+    (void)owner;
+    (void)pid;
+    (void)write_combined;
+    (void)bytes;
+    return Result::Unsupported;   /* host 构建不分配物理内存 */
+#endif
+}
+
+/* 锁内把 `src` 装进一个空槽（纯元数据）+ 生成 handle。槽满返回 MemoryFailed，
+ * 由调用方在**锁外**释放 `src` 里已建好的 descriptor/段表。
+ * slot 查找是 O(kMaxBo)（2048 次指针比较），Alloc 不在热路径上，不值得再维护空闲链。 */
+Result A650BoArena::InsertEntry(Entry *src, const VOID *owner, int pid, UINT64 *outHandle)
+{
+    if (!src || !outHandle) return Result::Argument;
+    UINT64 h = 0;
+    BOOL full = false;
     LockAcquire();
     UINT32 slot = kMaxBo;
     for (UINT32 i = 0; i < kMaxBo; i++) {
-        if (entries_[i].handle == 0) { slot = i; break; }
+        if (!entries_[i].handle) { slot = i; break; }
     }
     if (slot == kMaxBo) {
-        LockRelease();
-        /* 槽满：在锁外把刚分配的内存还回去（锁内绝不 IOFree）。 */
-        if (fragmented) FreeExtents(&tmp);
-        if (tmp.descriptor) reinterpret_cast<IOMemoryDescriptor *>(tmp.descriptor)->release();
-        if (map) map->release();
-        if (tmp.raw) IOFreeContiguous(tmp.raw, (vm_size_t)bytes);
-        LOG_ERROR(TAG_GPU, GPU_BO, "alloc refused: all %u slots are in use (live=%u)\n",
-                    kMaxBo, (UINT32)live_);
-        return Result::MemoryFailed;   /* 槽位用完，明确失败不覆盖 */
+        full = true;
+    } else {
+        if (!generations_[slot]) generations_[slot] = 1;
+        h = MakeHandle(slot, generations_[slot]);
+        Entry &e = entries_[slot];
+        e = *src;                 /* descriptor/extents 的所有权转移给槽位 */
+        e.handle       = h;
+        /* 导入 BO 不分配 cpuToken（禁止 BoCpuMap，避免把调用方自己的页再映一遍）。 */
+        e.token        = e.imported ? 0 : (slot + 1);
+        e.iova         = 0;                /* 未映射：等客户端的 BoMap */
+        e.owner_client = owner;            /* F2：归属在分配时就定下，客户端无法改写 */
+        e.owner_pid    = pid;              /* 仅日志诊断 */
+        e.busy         = false;
+        e.pending_iova = 0;                /* 未映射、也不在 Map 中：没有在途区间 */
+        ++live_;
     }
-    Entry &e = entries_[slot];
-    const UINT64 h = MakeHandle(slot, generations_[slot]);
-    e = tmp;
-    e.handle       = h;
-    e.token        = slot + 1;          /* CPU 映射 token（slot + 1） */
-    e.iova         = 0;                 /* 未映射：等客户端的 BoMap */
-    e.owner_client = owner;             /* F2：归属在分配时就定下，客户端无法改写 */
-    e.owner_pid    = pid;               /* 仅日志诊断 */
-    e.busy         = false;
-    e.pending_iova = 0;                 /* 未映射、也不在 Map 中：没有在途区间 */
-    ++live_;
     LockRelease();
-
-    *handle = h;
-    LOG_VERBOSE(TAG_GPU, GPU_BO, "alloc handle=0x%llx pa=0x%llx bytes=0x%llx %s owner=%p pid=%d live=%u\n",
-               (unsigned long long)e.handle, (unsigned long long)e.pa,
-               (unsigned long long)e.bytes, fragmented ? "fragmented" : "contiguous",
-               owner, pid, (UINT32)live_);
+    if (full) return Result::MemoryFailed;
+    *outHandle = h;
     return Result::Ok;
-#else
-    (void)bytes;
-    (void)phys_align;
-    (void)owner;
-    (void)pid;
-    return Result::Unsupported;   /* host 构建不分配物理内存 */
-#endif
 }
 
 #ifndef DAGU_GPU_KERNEL
@@ -290,7 +332,8 @@ Result A650BoArena::Alloc(BYTES size, UINT32 align_log2, BOOL contiguous, UINT64
  * 整段是 IOKit 代码，直接返回 Unsupported，测试就没有条目去驱动 Map 的并发判据了。
  * 这里只登记元数据：pa/raw/extents 全 0，不分配任何物理内存，也不假装能当 BO 用
  * 做 IOFree（host 的 Free 本身就不碰 IOKit）。 */
-Result A650BoArena::SeedHostTestEntry(BYTES bytes, const VOID *owner, UINT64 *handle)
+Result A650BoArena::SeedHostTestEntry(BYTES bytes, const VOID *owner, UINT64 *handle,
+                                      VOID *descriptor, UINT32 leases)
 {
     if (!smmu_ || !handle) return Result::Argument;
     if (ValidateAlloc(bytes, kMinAlignLog2) != Result::Ok) return Result::Argument;
@@ -308,6 +351,10 @@ Result A650BoArena::SeedHostTestEntry(BYTES bytes, const VOID *owner, UINT64 *ha
     e.token        = slot + 1;   /* 与 Alloc 一致：CPU 映射 token = slot + 1 */
     e.bytes        = bytes;
     e.owner_client = owner;
+    /* 见头文件注释：这两个字段只让 host 用例能走到 Lease/Unlease/Free 的真分支。
+     * 设备构建不编译本函数，descriptor 的所有权/释放永远由 Alloc/BuildOwned 负责。 */
+    e.descriptor   = descriptor;
+    e.leases       = leases;
     e.busy         = false;
     e.pending_iova = 0;
     ++live_;
@@ -388,92 +435,36 @@ Result A650BoArena::ImportTask(void *task, UINT64 address, UINT64 bytes, const V
     }
 
     setDiag(17, 0);
-    const UINT32 pages = (UINT32)(bytes / kPageSize);
-    const UINT32 table_bytes = pages * (UINT32)sizeof(Extent);
-    Extent *ext = reinterpret_cast<Extent *>(IOMalloc((vm_size_t)table_bytes));
-    if (!ext) {
+    /* 逐 4 KiB 取物理段 + 相邻合并：与自有 BO 用**同一条**构建路径（WalkPages），
+     * 不再各写一遍合并逻辑。导入页不由本驱动分配，所以这里只建 pin 用的 descriptor。 */
+    Entry tmp{};
+    const Result walk = WalkPages(md, bytes, pa_limit, &tmp);
+    if (walk != Result::Ok) {
+        setDiag(18, walk == Result::Argument ? kIOReturnUnsupported : kIOReturnNoMemory);
+        FreeExtents(&tmp);
         (void)md->complete();
         md->release();
-        setDiag(17, kIOReturnNoMemory);
-        return Result::MemoryFailed;
+        return walk;
     }
+    tmp.descriptor     = md;                       /* pin 句柄：complete() 负责 unpin */
+    tmp.imported       = true;
+    tmp.backing        = Entry::Backing::Imported;
+    tmp.read_only      = read_only;
+    tmp.prepared       = true;
+    tmp.write_combined = false;
 
-    UINT32 n = 0;
-    for (UINT64 offset = 0; offset < bytes; offset += kPageSize) {
-        IOByteCount segLen = 0;
-        const addr64_t physical = md->getPhysicalSegment(
-            (IOByteCount)offset, &segLen, kIOMemoryMapperNone);
-        if (!physical || (physical & (kPageSize - 1)) || segLen < kPageSize ||
-            physical >= pa_limit || kPageSize > pa_limit - physical) {
-            LOG_ERROR(TAG_GPU, GPU_BO,
-                        "import bad phys: offset=0x%llx pa=0x%llx segLen=0x%llx limit=0x%llx\n",
-                        (unsigned long long)offset, (unsigned long long)physical,
-                        (unsigned long long)segLen, (unsigned long long)pa_limit);
-            IOFree(ext, (vm_size_t)table_bytes);
-            (void)md->complete();
-            md->release();
-            setDiag(18, kIOReturnUnsupported);
-            return Result::Unsupported;
-        }
-        if (n && (UINT64)physical == ext[n - 1].pa + (UINT64)ext[n - 1].bytes) {
-            ext[n - 1].bytes += (UINT32)kPageSize;
-        } else {
-            ext[n].raw      = nullptr;   /* 导入页不由本驱动分配，FreeExtents 不得 IOFreeContiguous */
-            ext[n].pa       = (UINT64)physical;
-            ext[n].bytes    = (UINT32)kPageSize;
-            ext[n].reserved = 0;
-            ++n;
-        }
-    }
-
-    Entry tmp{};
-    tmp.pa         = ext[0].pa;
-    tmp.bytes      = (BYTES)bytes;
-    tmp.raw        = nullptr;
-    tmp.map        = nullptr;            /* 导入 BO 不建内核 md->map() */
-    tmp.descriptor = md;
-    tmp.imported   = true;
-    tmp.read_only  = read_only;
-    tmp.prepared   = true;
-    if (n == 1) {
-        /* 单段连续物理：释放临时段表，后续 Map 直接走单段快路径。 */
-        IOFree(ext, (vm_size_t)table_bytes);
-        tmp.extents      = nullptr;
-        tmp.extent_count = 0;
-        tmp.extent_bytes = 0;
-    } else {
-        tmp.extents      = ext;
-        tmp.extent_count = n;
-        tmp.extent_bytes = table_bytes;
-    }
-
-    LockAcquire();
-    UINT32 slot = kMaxBo;
-    for (UINT32 i = 0; i < kMaxBo; i++) {
-        if (entries_[i].handle == 0) { slot = i; break; }
-    }
-    if (slot == kMaxBo) {
-        LockRelease();
+    setDiag(19, 0);
+    UINT64 h = 0;
+    const Result inserted = InsertEntry(&tmp, owner, pid, &h);
+    if (inserted != Result::Ok) {
         FreeExtents(&tmp);
         (void)md->complete();
         md->release();
         setDiag(19, kIOReturnNoResources);
         return Result::MemoryFailed;
     }
-    if (generations_[slot] == 0) generations_[slot] = 1;
-    const UINT64 h = MakeHandle(slot, generations_[slot]);
-    Entry &e = entries_[slot];
-    e = tmp;
-    e.handle       = h;
-    e.token        = 0;                  /* 导入 BO 不分配 cpuToken，禁止 BoCpuMap */
-    e.iova         = 0;
-    e.owner_client = owner;
-    e.owner_pid    = pid;
-    e.busy         = false;
-    e.pending_iova = 0;                  /* 同上：导入 BO 同样从“不忙 / 无在途区间”开始 */
-    ++live_;
+    const UINT32 n = tmp.extent_count;
     const UINT32 live_now = live_;
-    LockRelease();
 
     *outHandle = h;
     setDiag(19, kIOReturnSuccess);
@@ -491,156 +482,228 @@ Result A650BoArena::ImportTask(void *task, UINT64 address, UINT64 bytes, const V
 }
 
 #ifdef DAGU_GPU_KERNEL
-/* ---- GAP-09 慢路径：分段物理分配 ----
- * 块大小阶梯 2 MiB → 256 KiB → 64 KiB → 4 KiB，理由：
- *  - 2 MiB 命中时 6 MiB 只需 3 段，SMMU 也只 3 次 MapUnpriv，代价接近快路径；
- *  - 256 KiB / 64 KiB 覆盖“2 MiB 整块拿不到但仍有中等空闲”的压力区间；
- *  - 4 KiB 是兜底：kmem_alloc_contig(size=4096, max_pnum=0xfffff) 等价于
- *    “任意一枚 4 GiB 以下的空闲页”，仅在真的没有单页可用时才失败。
- * 每块仍用 IOMallocContiguous 拿连续物理，块内连续性由它保证。 */
-namespace {
-constexpr UINT64 kChunkBytes[] = { 2ull * 1024 * 1024, 256ull * 1024, 64ull * 1024, 4096ull };
-constexpr UINT32 kChunkLevels = (UINT32)(sizeof(kChunkBytes) / sizeof(kChunkBytes[0]));
-} // namespace
+/* ---- v110：背衬构建（用户 BO = System，内核缓冲 = Contig）-----------------
+ * 这里彻底取代了旧的 `IOMallocContiguous` + `IODeviceMemory::map` +
+ * `IOMemoryDescriptor::withPhysicalAddress()/withAddressRanges(task=null)` 三件套。
+ * 旧组合的病根：物理页归内核 kalloc，用户 PTE 却指着裸物理页；Jetsam Corpse 的
+ * `IOMemoryMap::taskDied()` 跳过 unmap → retain 归 1 但 pmap 仍留 PTE → 释放页时
+ * `pmap_assert_free` panic（v109 真机 291 s）。现在页由 descriptor 自己（vm_object）
+ * 持有，用户映射映的就是那个 vm_object，页不可能先于映射消失。 */
 
+/* 段表只是**布局描述**：没有任何物理内存归它所有（页属于 descriptor 的 vm_object）。
+ * 所以这里只还把表本身，v110 起没有 `IOFreeContiguous`。 */
 VOID A650BoArena::FreeExtents(Entry *e)
 {
     if (!e || !e->extents) return;
-    for (UINT32 i = 0; i < e->extent_count; i++) {
-        if (e->extents[i].raw) {
-            IOFreeContiguous(e->extents[i].raw, (vm_size_t)e->extents[i].bytes);
-        }
-    }
     /* IOFree 必须收到与 IOMalloc 相同的字节数（kheap 按原值记账/归还）。 */
     IOFree(e->extents, (vm_size_t)e->extent_bytes);
-    e->extents = nullptr;
+    e->extents      = nullptr;
     e->extent_count = 0;
     e->extent_bytes = 0;
 }
 
-Result A650BoArena::BuildDescriptor(Entry *e)
+/* 释放 descriptor。`complete()` 失败时**只记日志、绝不 release**：
+ * 那说明还有 IOMemoryMap 握着它（页仍可能被映射），把 descriptor 还给 allocator 会
+ * 在之后某次 pmap 回收时炸掉。宁可隔离泄漏一块内存 —— 对齐上游
+ * NativeAdrenoMemory.cpp:492-495 的 quarantined 处理。返回 true = 已 release。 */
+bool A650BoArena::ReleaseEntryDescriptor(Entry *e)
 {
-    if (!e) return Result::Argument;
-    if (e->descriptor) return Result::Ok;
-    if (e->extent_count <= 1) {
-        /* 单段（快路径，或慢路径只凑到一段）：沿用原来的方式。 */
-        IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(
-            (IOPhysicalAddress)e->pa, (IOByteCount)e->bytes, kIODirectionOutIn);
-        if (!d) return Result::MemoryFailed;
-        e->descriptor = d;
-        return Result::Ok;
+    if (!e || !e->descriptor) return false;
+    IOMemoryDescriptor *md = reinterpret_cast<IOMemoryDescriptor *>(e->descriptor);
+    if (e->prepared) {
+        const IOReturn st = md->complete();
+        if (st != kIOReturnSuccess) {
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                      "free: complete() failed (0x%x), descriptor quarantined (leaked on purpose, "
+                      "a live mapping still holds its pages)\n", (UINT32)st);
+            return false;
+        }
+        e->prepared = false;
     }
-    /* 多段：task=NULL ⇒ withAddressRanges 自己补 kIOMemoryTypePhysical64，与
-     * withPhysicalAddress 走的是同一条路径，只是段数从 1 变成 N。它会把 ranges
-     * **拷贝**一份（没传 kIOMemoryAsReference），所以临时数组传完就能释放。 */
-    const UINT32 n = e->extent_count;
-    const UINT32 range_bytes = n * (UINT32)sizeof(IOAddressRange);
-    IOAddressRange *ranges = reinterpret_cast<IOAddressRange *>(IOMalloc((vm_size_t)range_bytes));
-    if (!ranges) return Result::MemoryFailed;
-    for (UINT32 i = 0; i < n; i++) {
-        ranges[i].address = (mach_vm_address_t)e->extents[i].pa;
-        ranges[i].length  = (mach_vm_size_t)e->extents[i].bytes;
+    md->release();
+    e->descriptor = nullptr;
+    return true;
+}
+
+/* 逐 4 KiB 取物理地址 → BuildSpans 合并成段表 → 落进 e。
+ * 每条 `getPhysicalSegment` 的结果都要过三道校验（pa 非 0 / 4 KiB 对齐 / 页完整落在
+ * paLimit 之内）：prepare() 成功不代表每页都可翻译，System 背衬的页是按需 wire 的。 */
+Result A650BoArena::WalkPages(IOMemoryDescriptor *md, BYTES bytes, UINT64 pa_limit, Entry *e)
+{
+    if (!md || !e || !bytes || ((UINT64)bytes & (kPageSize - 1))) return Result::Argument;
+    if (pa_limit <= (UINT64)kPageSize) return Result::Argument;
+    const UINT32 pages = (UINT32)((UINT64)bytes / kPageSize);
+    if (!pages) return Result::Argument;
+
+    const UINT32 pas_bytes = pages * (UINT32)sizeof(UINT64);
+    UINT64 *pas = reinterpret_cast<UINT64 *>(IOMalloc((vm_size_t)pas_bytes));
+    if (!pas) {
+        LOG_ERROR(TAG_GPU, GPU_BO, "bo spans: page table IOMalloc(0x%x) failed\n", pas_bytes);
+        return Result::MemoryFailed;
     }
-    IOMemoryDescriptor *d = IOMemoryDescriptor::withAddressRanges(
-        ranges, n, kIODirectionOutIn, /* task */ nullptr);
-    IOFree(ranges, (vm_size_t)range_bytes);
-    if (!d) return Result::MemoryFailed;
-    e->descriptor = d;
+    Result r = Result::Ok;
+    for (UINT32 i = 0; i < pages; i++) {
+        IOByteCount segLen = 0;
+        const addr64_t physical = md->getPhysicalSegment((IOByteCount)((UINT64)i * kPageSize),
+                                                        &segLen, kIOMemoryMapperNone);
+        /* pa==0：这页还没 wire；非 4 KiB 对齐：描述符不是页对齐的；segLen 不足一页：
+         * 段在中途断开；pa+segLen 越界：物理地址超出 SMMU 叶子的位宽。 */
+        if (!physical || ((UINT64)physical & (kPageSize - 1)) || segLen < kPageSize ||
+            (UINT64)physical > pa_limit - (UINT64)kPageSize ||
+            (UINT64)segLen > pa_limit - (UINT64)physical) {
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                      "bo span bad phys: page=%u pa=0x%llx segLen=0x%llx limit=0x%llx\n",
+                      i, (unsigned long long)physical, (unsigned long long)segLen,
+                      (unsigned long long)pa_limit);
+            r = Result::Unsupported;
+            break;
+        }
+        pas[i] = (UINT64)physical;
+    }
+
+    /* v111：**两遍**构建段表。
+     *   第一遍 `out == nullptr` 只校验 + 数出合并后的**实际**段数 runs；
+     *   第二遍按 runs **精确**分配段表再写一遍。
+     * 旧实现固定按 cap = min(pages, kMaxExtents) 预留：kMaxExtents 提到 65536 后，
+     * 每个多段 BO 都要 1 MiB 的核堆（65536 × sizeof(Extent)=16），而真机上绝大多数
+     * BO 只有几段、全屏帧缓冲也不过 4000 段。精确分配把这段浪费彻底去掉：
+     *   - runs == 1（连续 / 只 1 段）→ 连临时 Extent[] 都不分配，直接 pa+bytes 快路径；
+     *   - runs > 1 → 分配 runs × sizeof(Extent)，写入 n（并且断言 n == runs：两遍
+     *     走的是同一个 BuildSpans，出现不一致只可能是将来有人把判据拆成两份，绝不放行）。 */
+    const UINT64 first_pa = pas[0];
+    Extent *ext         = nullptr;
+    UINT32 n            = 0;
+    UINT32 runs         = 0;
+    UINT32 table_bytes  = 0;
+    bool   alloc_failed = false;
+    const UINT32 cap = pages < kMaxExtents ? pages : kMaxExtents;
+    if (r == Result::Ok) r = BuildSpans(pas, pages, pa_limit, nullptr, cap, &runs);
+    if (r == Result::Ok && runs > 1) {
+        table_bytes = runs * (UINT32)sizeof(Extent);
+        ext = reinterpret_cast<Extent *>(IOMalloc((vm_size_t)table_bytes));
+        if (!ext) {
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                      "bo spans: extent table IOMalloc(0x%x for %u runs) failed\n",
+                      table_bytes, runs);
+            alloc_failed = true;
+            r = Result::MemoryFailed;
+            table_bytes = 0;
+        } else {
+            r = BuildSpans(pas, pages, pa_limit, ext, runs, &n);
+            if (r != Result::Ok || n != runs) {
+                if (r == Result::Ok) r = Result::Unsupported;
+                IOFree(ext, (vm_size_t)table_bytes);
+                ext = nullptr;
+                table_bytes = 0;
+            }
+        }
+    }
+    IOFree(pas, (vm_size_t)pas_bytes);
+    if (r != Result::Ok) {
+        if (r == Result::MemoryFailed && !alloc_failed) {
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                      "bo spans: %u pages fragment into more than kMaxExtents=%u runs\n",
+                      pages, kMaxExtents);
+        }
+        return r;
+    }
+
+    e->bytes        = bytes;
+    e->pa           = ext ? ext[0].pa : first_pa;
+    e->extents      = ext;
+    e->extent_count = ext ? n : 0;
+    e->extent_bytes = ext ? table_bytes : 0;
     return Result::Ok;
 }
 
-Result A650BoArena::AllocFragmented(BYTES bytes, Entry *e, UINT64 handle)
+/* 建背衬 + 解析段表 + 首次缓存维护。**全部在锁外调用**（prepare/wire 会睡眠）。
+ * 失败时它负责把建到一半的东西全部还掉，`e` 只在完全成功时被写入。 */
+Result A650BoArena::BuildOwned(BYTES bytes, UINT32 align_log2, BOOL write_combined,
+                               Entry::Backing backing, UINT64 pa_limit, Entry *e)
 {
     if (!e || !bytes) return Result::Argument;
-    /* 段表容量：最碎的拆法（全 4 KiB）所需页数，但不超过 kMaxExtents。 */
-    const UINT32 pages = (UINT32)(bytes / kPageSize);
-    const UINT32 cap = pages < kMaxExtents ? pages : kMaxExtents;
-    if (!cap) return Result::MemoryFailed;
+    (void)align_log2;   /* 物理对齐由掩码（pa_limit）与页粒度决定，不需要额外的 2^n 对齐 */
 
-    const UINT32 table_bytes = cap * (UINT32)sizeof(Extent);
-    Extent *ext = reinterpret_cast<Extent *>(IOMalloc((vm_size_t)table_bytes));
-    if (!ext) {
-        LOG_ERROR(TAG_GPU, GPU_BO, "fragmented alloc: extent table IOMalloc(0x%x) failed\n",
-                    table_bytes);
+    IOOptionBits options = static_cast<IOOptionBits>(kIODirectionInOut) |
+                           static_cast<IOOptionBits>(kIOMemoryMapperNone);
+    IOBufferMemoryDescriptor *bmd = nullptr;
+    void *cpu = nullptr;
+    if (backing == Entry::Backing::Contig) {
+        /* 内核要直接读写这块内存（自检/inner buffer）：必须落在 paLimit 之下且物理连续，
+         * 内核 VA 直接取 getBytesNoCopy()（**不再** IODeviceMemory::map 造第二个映射）。 */
+        options |= static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+        bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, options, (vm_size_t)bytes,
+            (pa_limit - 1ull) & ~(UINT64)(kPageSize - 1));
+    } else if (backing == Entry::Backing::System) {
+        /* 用户 BO：页来自 VM（按需 fault-in、自动零填充）。不映射内核 VA ⇒ 没有
+         * "<4 GiB 低端内存"限制，也没有 163 ms 的连续扫盘（上游 NativeAdrenoMemory.cpp
+         * :220-253 的 systemDescriptor 就是这条路径）。 */
+        options |= static_cast<IOOptionBits>(kIOMemoryPageable);
+        if (write_combined) options |= static_cast<IOOptionBits>(kIOMapWriteCombineCache);
+        bmd = IOBufferMemoryDescriptor::inTaskWithOptions(nullptr, options, (vm_size_t)bytes,
+                                                          (vm_size_t)kPageSize);
+    } else {
+        return Result::Argument;
+    }
+    if (!bmd) {
+        LOG_ERROR(TAG_GPU, GPU_BO, "bo backing alloc failed: bytes=0x%llx backing=%u wc=%u\n",
+                  (unsigned long long)bytes, (UINT32)backing, write_combined ? 1u : 0u);
         return Result::MemoryFailed;
     }
-
-    UINT64 got = 0;
-    UINT32 n = 0;
-    UINT32 level = 0;               /* 当前允许的最大块；失败后只降不升 */
-    while (got < bytes) {
-        const UINT64 remaining = bytes - got;
-        UINT32 pick = level;
-        while (pick < kChunkLevels && kChunkBytes[pick] > remaining) pick++;
-        /* bytes 已是 4 KiB 的倍数（Alloc 入口的 ValidateAlloc 保证），剩余量也一定是
-         * 4 KiB 的倍数且 ≥ 4 KiB；段表容量
-         * cap 已覆盖最碎拆法。两个 break 都是不变量被破坏时的保护，正常不会走到。 */
-        if (pick >= kChunkLevels || n >= cap) break;
-
-        IOPhysicalAddress phys = 0;
-        void *raw = IOMallocContiguous((vm_size_t)kChunkBytes[pick], kPageSize, &phys);
-        if (!raw) {
-            if (pick + 1 >= kChunkLevels) break;      /* 4 KiB 也拿不到：只能放弃 */
-            LOG_VERBOSE(TAG_GPU, GPU_BO,
-                        "fragmented alloc: chunk 0x%llx unavailable (have 0x%llx/0x%llx), "
-                        "degrade to 0x%llx\n",
-                        (unsigned long long)kChunkBytes[pick], (unsigned long long)got,
-                        (unsigned long long)bytes, (unsigned long long)kChunkBytes[pick + 1]);
-            level = pick + 1;
-            continue;
-        }
-        /* 与快路径同样的理由：分配器的脏零行必须清掉，否则驱逐时会覆盖我们的写入。 */
-        flush_dcache64((addr64_t)phys, (unsigned)kChunkBytes[pick], 1);
-        ext[n].raw      = raw;
-        ext[n].pa       = (UINT64)phys;
-        ext[n].bytes    = (UINT32)kChunkBytes[pick];
-        ext[n].reserved = 0;
-        ++n;
-        got += kChunkBytes[pick];
+    if ((UINT64)bmd->getLength() != (UINT64)bytes) {
+        bmd->release();
+        LOG_ERROR(TAG_GPU, GPU_BO, "bo backing length mismatch: got=0x%llx want=0x%llx\n",
+                  (unsigned long long)bmd->getLength(), (unsigned long long)bytes);
+        return Result::Unsupported;
     }
-
-    if (got < bytes) {
-        for (UINT32 i = 0; i < n; i++) {
-            if (ext[i].raw) IOFreeContiguous(ext[i].raw, (vm_size_t)ext[i].bytes);
-        }
-        IOFree(ext, (vm_size_t)table_bytes);
-        LOG_ERROR(TAG_GPU, GPU_BO,
-                    "fragmented alloc failed: got 0x%llx of 0x%llx in %u extents (cap=%u)\n",
-                    (unsigned long long)got, (unsigned long long)bytes, n, cap);
+    const IOReturn st = bmd->prepare();
+    if (st != kIOReturnSuccess) {
+        bmd->release();
+        LOG_ERROR(TAG_GPU, GPU_BO, "bo backing prepare failed: 0x%x bytes=0x%llx backing=%u\n",
+                  (UINT32)st, (unsigned long long)bytes, (UINT32)backing);
         return Result::MemoryFailed;
     }
-
-    e->extents      = ext;
-    e->extent_count = n;
-    e->extent_bytes = table_bytes;
-    e->pa           = ext[0].pa;   /* 只给日志/兼容看：真实布局在段表里 */
-    e->raw          = nullptr;     /* 慢路径没有“一整块”，释放走 FreeExtents */
-
-    if (BuildDescriptor(e) != Result::Ok) {
-        LOG_ERROR(TAG_GPU, GPU_BO, "fragmented alloc: descriptor for %u extents failed\n", n);
-        FreeExtents(e);
-        return Result::MemoryFailed;
-    }
-    /* 用户态分片 BO 不建内核 md->map() 别名映射：IOMemoryMap 会 retain 父 descriptor，
-     * 导致 md->getRetainCount() 永久 >= 2，触发 Free() 永久返回 kIOReturnBusy（fl51 实证）。
-     * 内核自检只走 AllocMapped 连续块，不需要分片 BO 的内核 CPU 视图。 */
-    e->map = nullptr;
-
-    UINT32 largest = 0;
-    for (UINT32 i = 0; i < n; i++) {
-        if (ext[i].bytes > largest) largest = ext[i].bytes;
-    }
-    /* 真机判据：出现这行就是慢路径命中（快路径打的是“alloc ... pa=... bytes=...”）。 */
-    LOG_VERBOSE(TAG_GPU, GPU_BO,
-                "alloc handle=0x%llx bytes=0x%llx fragmented: %u extents (largest=0x%x)\n",
-                (unsigned long long)handle, (unsigned long long)bytes, n, largest);
-    /* 段数少时把每段打出来（判读用）；最碎的情况（上千段）会刷屏，不打印。 */
-    if (n <= 8) {
-        for (UINT32 i = 0; i < n; i++) {
-            LOG_VERBOSE(TAG_GPU, GPU_BO, "  extent[%u] handle=0x%llx pa=0x%llx bytes=0x%x\n",
-                       i, (unsigned long long)handle, (unsigned long long)ext[i].pa, ext[i].bytes);
+    if (backing == Entry::Backing::Contig) {
+        cpu = bmd->getBytesNoCopy();
+        if (!cpu || ((uintptr_t)cpu & (uintptr_t)(kPageSize - 1))) {
+            LOG_ERROR(TAG_GPU, GPU_BO, "bo contig backing has no kernel VA (cpu=%p)\n", cpu);
+            (void)bmd->complete();
+            bmd->release();
+            return Result::Unsupported;
         }
     }
+
+    Entry tmp{};
+    const Result walk = WalkPages(bmd, bytes, pa_limit, &tmp);
+    if (walk != Result::Ok) {
+        FreeExtents(&tmp);
+        (void)bmd->complete();
+        bmd->release();
+        return walk;
+    }
+
+    /* 首次缓存维护。System 背衬的页可能带着上一任所有者的脏 D-cache 行（驱逐时会覆盖
+     * 我们的写入），必须清到 PoC；write-combined 的页不进 D-cache，跳过。
+     * Contig 的内核 VA 可写：先清零，再按段 dc civac。 */
+    if (backing == Entry::Backing::Contig) {
+        bzero(cpu, (size_t)bytes);
+        MaintainSpans(tmp.extents, tmp.extent_count, tmp.pa, tmp.bytes);
+    } else if (!write_combined) {
+        if (tmp.extents && tmp.extent_count) {
+            for (UINT32 i = 0; i < tmp.extent_count; i++) {
+                flush_dcache64((addr64_t)tmp.extents[i].pa, (unsigned)tmp.extents[i].bytes, 1);
+            }
+        } else {
+            flush_dcache64((addr64_t)tmp.pa, (unsigned)bytes, 1);
+        }
+    }
+
+    tmp.descriptor     = bmd;      /* owning descriptor：用户映射直接拿到它 */
+    tmp.prepared       = true;
+    tmp.backing        = backing;
+    tmp.write_combined = write_combined != 0;
+    *e = tmp;
     return Result::Ok;
 }
 
@@ -679,8 +742,23 @@ Result A650BoArena::AllocMapped(BYTES bytes, UINT64 *handle, UINT64 *iova)
 {
     if (!bytes || !handle || !iova) return Result::Argument;
     UINT64 h = 0;
-    Result r = Alloc(bytes, 12, true, &h);
+#ifndef DAGU_GPU_KERNEL
+    (void)h;
+    return Result::Unsupported;   /* host 构建无 IOKit 分配器 */
+#else
+    if (!smmu_) return Result::Argument;
+    if (ValidateAlloc(bytes, 12) != Result::Ok) return Result::Argument;
+    /* 内部缓冲必须能在内核里直接读写（icache / ring / 自检输出）：Contig 背衬，
+     * 内核 VA 取自 getBytesNoCopy()，与用户态映射共用同一份 descriptor。 */
+    Entry tmp{};
+    Result r = BuildOwned(bytes, 12, false, Entry::Backing::Contig, 1ull << output_bits_, &tmp);
     if (r != Result::Ok) return r;
+    const Result inserted = InsertEntry(&tmp, nullptr, 0, &h);   /* owner=nullptr：内核内部缓冲 */
+    if (inserted != Result::Ok) {
+        (void)ReleaseEntryDescriptor(&tmp);
+        FreeExtents(&tmp);
+        return inserted;
+    }
     BYTES mapped_bytes = 0;
     if (Lookup(h, nullptr, &mapped_bytes) != Result::Ok) { (void)Free(h); return Result::MemoryFailed; }
     if (next_kernel_iova_ < WindowStart() + mapped_bytes) { (void)Free(h); return Result::MemoryFailed; }
@@ -691,6 +769,7 @@ Result A650BoArena::AllocMapped(BYTES bytes, UINT64 *handle, UINT64 *iova)
     *handle = h;
     *iova = va;
     return Result::Ok;
+#endif
 }
 
 /* F2：token 反查**必须**带归属。token = slot + 1（1..128 可枚举），旧实现不带 owner
@@ -1085,13 +1164,26 @@ VOID A650BoArena::SetOwner(UINT64 handle, const void *client, int pid)
 
 /* F3：一次只摘一笔、解完锁再释放。
  * 旧实现是“持 entries_ 直接调 Free()”，而 Free 内部会 smmu_->Unmap（MMIO + 锁）
- * 与 IOFreeContiguous（阻塞）；而且它在遍历时改正在遍历的表。这里改成
+ * 与释放描述符（可能阻塞）；而且它在遍历时改正在遍历的表。这里改成
  * “锁内找下一个属于该 owner 的句柄 → 解锱 → Free → 再来一轮”。 */
 UINT32 A650BoArena::ReleaseAllFor(const void *client, int pid)
 {
     /* 保护内核内部缓冲：`owner_client == nullptr` 的条目不属于任何用户连接，
      * 任何 `ReleaseAllFor(nullptr, …)` 都必须是无操作（不能用 pid 兜底）。 */
     if (!client) return 0;
+
+    /* ---- v110：进循环前先把该 owner 名下所有条目的**映射租约清零** ----
+     * 前提（调用方契约）：clientClose / clientDied / free 已先调用 `dropViews()`，
+     * 用 `removeMappingForDescriptor()` 把 IOMemoryMap 全拆了。租约在这里只为
+     * "BoFree 时还有映射" 服务；连接已经在收尾，之后不会再有 BoCpuMap。
+     * 不清零的话 Free 一律回 Busy，BO 只能永久孤立（fl27 的 never_unmap 形态）。 */
+    LockAcquire();
+    for (UINT32 i = 0; i < kMaxBo; i++) {
+        Entry &e = entries_[i];
+        if (e.handle && e.owner_client == client && e.leases) e.leases = 0;
+    }
+    LockRelease();
+
     UINT32 released = 0, deferred = 0;
     for (;;) {
         UINT64 handle = 0;
@@ -1107,10 +1199,10 @@ UINT32 A650BoArena::ReleaseAllFor(const void *client, int pid)
         LockRelease();
         if (!handle) break;   /* 这个连接名下已经没有可回收的 BO */
 
-        const Result r = Free(handle, client);   /* Free 内部会 Unmap + 释放描述符/映射/物理页 */
+        const Result r = Free(handle, client);   /* Free 内部会 Unmap + 释放描述符/段表 */
         if (r == Result::Busy) {
-            /* 用户 PTE 还活着：只摘归属、做孤立标记，物理页留到下一次 Alloc 安全时回收。
-             * 详见 devcreate-audit F1（不能就地 IOFreeContiguous，否则 UAF）。 */
+            /* 仍然拒绝（unreleasable / 仍有租约）：只摘归属、做孤立标记，内存留到
+             * 下一次 Alloc 的 ReapOrphans 在安全时回收。 */
             LockAcquire();
             Entry *ep = SlotLocked(handle);
             if (ep && ep->owner_client == client) {
@@ -1133,13 +1225,18 @@ UINT32 A650BoArena::ReleaseAllFor(const void *client, int pid)
     LockRelease();
     if (released || deferred) {
         LOG_DEBUG(TAG_GPU, GPU_BO,
-                   "clientClose client=%p pid=%d released %u BO(s), deferred %u (user mapping alive), arena live=%u\n",
+                   "clientClose client=%p pid=%d released %u BO(s), deferred %u, arena live=%u\n",
                    (const void *)client, pid, released, deferred, live_now);
+    }
+    if (deferred) {
+        LOG_WARN(TAG_GPU, GPU_BO,
+                 "client %p pid=%d left %u BO(s) unreleased (orphaned); reaped on a later alloc\n",
+                 (const void *)client, pid, deferred);
     }
     return released;
 }
 
-/* 回收孤立 BO：只有 descriptor 的 retain 计数回到 1（仅我们持有的那份）时才安全释放。
+/* 回收孤立 BO：只有租约归零（用户映射已拆）时才安全释放。
  * 调用点：Alloc 入口（分配压力下自然回收）。同样“锁内取句柄、锁外 Free”。 */
 UINT32 A650BoArena::ReapOrphans()
 {
@@ -1156,12 +1253,8 @@ UINT32 A650BoArena::ReapOrphans()
         LockRelease();
         if (!handle) break;
         if (Free(handle) == Result::Ok) { ++reaped; continue; }
-        /* 还是 Busy（用户映射未消失）：把标记保留，等下一次 Alloc 再来；
-         * 但要跳出循环，否则这里会一直转（Free 不会改变 orphaned）。 */
-        LockAcquire();
-        Entry *ep = SlotLocked(handle);
-        if (ep) ep->orphaned = false;
-        LockRelease();
+        /* 还是 Busy（租约/在途映射没消失）：**保留 orphaned 标记**，等下一次 Alloc
+         * 再来；只跳出循环，否则这里会一直转（Free 不会改变 orphaned）。 */
         break;
     }
     if (reaped) {
@@ -1174,65 +1267,60 @@ UINT32 A650BoArena::ReapOrphans()
     return reaped;
 }
 
-/* ---- F3：两段式 Free ----
- * 锁内：校验归属/忙态、检查 descriptor retain、把整个 Entry **摘到局部副本**并把
- *       槽位清空（同时推进 generation）—— 这一步保证任何并发路径立刻看不到它，
- *       也保证**不会双释放**（旧实现是在释放**之后**才清槽，两次 Free 一模一样
- *       的句柄会各跑一遒 IOFreeContiguous → panic）。
- * 锁外：smmu_->Unmap / descriptor->release / IOFreeContiguous / LOG_*。 */
+/* ---- v110：两段式 Free ----
+ * 锁内：校验归属 / busy / unreleasable / **映射租约**，通过后把整个 Entry 摘到局部
+ *       副本并把槽位清空（同时推进 generation）—— 保证任何并发路径立刻看不到它，
+ *       也保证不会双释放。
+ * 锁外：smmu_->Unmap → descriptor->complete() → release() → 释放段表 → LOG_*。
+ *
+ * v110 起这里**没有** `IOFreeContiguous`，也**没有** `getRetainCount() > 1` 释放门禁：
+ * 用户映射的生命期由 `leases` 显式记录（BoCpuMap/BoCpuUnmap），关闭路径先
+ * `dropViews()` 再 `ReleaseAllFor()`。旧门禁之所以会失控，是因为它读的是按需创建的
+ * 描述符的引用计数 —— 而现在用户映射直接持有**本体** descriptor 的引用，释放只走
+ * complete()+release()，页由 vm_object 管，pmap 不会指着已回收的页。 */
 Result A650BoArena::Free(UINT64 handle, const VOID *owner)
 {
     if (!handle) return Result::Argument;
-    BOOL mismatch = false, busy = false;
+    BOOL mismatch = false, busy = false, unreleasable = false, deferred = false;
     const VOID *holder = nullptr;
+    UINT64 unmapped_iova = 0;
+    BYTES  unmapped_bytes = 0;
     Entry taken{};
     LockAcquire();
     Entry *ep = SlotLocked(handle);
     if (!ep) { LockRelease(); return Result::Argument; }
     if (!OwnedByLocked(*ep, owner)) { mismatch = true; holder = ep->owner_client; }
     else if (ep->busy) { busy = true; }
-    else {
-#ifdef DAGU_GPU_KERNEL
-        /* F1 防护：descriptor 的 retain 计数 > 1 说明**用户态还有 IOConnectMapMemory64 映射**
-         * 指着这块物理内存。此时释放物理页会让那些 PTE 悬空（UAF）。返回 Busy 让调用方
-         * （ReleaseAllFor）改为"孤立"而不是释放。
-         * 导入 BO 从不交出 descriptor 给 clientMemoryForType，必须立即 complete + release。 */
-        if (ep->descriptor && !ep->imported) {
-            IOMemoryDescriptor *md = reinterpret_cast<IOMemoryDescriptor *>(ep->descriptor);
-            if (md->getRetainCount() > 1) {
-                /* 用户态还有 IOConnectMapMemory64 映射指着这块物理内存 ⇒ 现在释放会 UAF，
-                 * 但**必须立刻把 GPU 侧的 iova 交还**。
-                 *
-                 * 为什么必须交还：客户端（Turnip）已经 Free 了这个 BO，它的 VA 分配器会认为
-                 * 那段地址可重用；若我们在 arena 里留着 iova，下一个同地址（或重叠区间）的
-                 * BoMap 会被重叠检查拒成 BadArgument —— 真机 fl27 就是这样：
-                 *   map refused (overlaps BO handle=0x100000001: [0x70000000,+0x8000)
-                 *                 vs requested [0x70005000,+0x20000))
-                 * 之后客户端在 789ms 后关闭连接并复位。
-                 *
-                 * 拆开"解除映射"与"释放内存"两件事：地址现在归还（iova 在锁内置 0，
-                 * SMMU Unmap 放到锁外），内存等映射消失后再释放。 */
-                const UINT64 unmapped_iova = ep->iova;
-                const BYTES unmapped_bytes = ep->bytes;
-                ep->iova = 0;
-                LockRelease();
-                if (unmapped_iova) {
-                    smmu_->Unmap(unmapped_iova, unmapped_bytes);
-                    LOG_DEBUG(TAG_GPU, GPU_BO,
-                                "free deferred (user mapping alive): released iova=0x%llx of "
-                                "handle=0x%llx, memory kept\n",
-                                (unsigned long long)unmapped_iova, (unsigned long long)handle);
-                }
-                return Result::Busy;
-            }
+    else if (ep->unreleasable) { unreleasable = true; }
+    else if (ep->leases > 0) {
+        /* **fl27 防回归**：客户端走了 never_unmap 直接 BoFree —— 用户 PTE 还活着，物理
+         * 页不能回收，但**必须立刻把 GPU 侧的 iova 交还**。客户端（Turnip）已经认为这段
+         * VA 可重用，我们留着它会让下一个同地址 BoMap 被重叠检查拒成 BadArgument
+         * （fl27：`map refused (overlaps BO handle=…: [0x70000000,+0x8000) vs requested
+         * [0x70005000,+0x20000))`，之后客户端关连接复位）。
+         * 拆开"解除映射"与"释放内存"两件事：iova 现在归还（锁内置 0，Unmap 在锁外），
+         * 内存等租约归零（ReleaseAllFor 或下一次 ReapOrphans）。
+         * 只有 `owner == nullptr`（内核回收路径）才打 orphaned；有归属时留给
+         * ReleaseAllFor 按**连接实例**回收，避免别的连接关掉时把活着的 BO 收走（fl36）。 */
+        unmapped_iova  = ep->iova;
+        unmapped_bytes = ep->bytes;
+        ep->iova = 0;
+        /* 与 Unmap() 同样的占位纪律：iova 已置 0，但 PTE 还在，直到锁外那次
+         * smmu_->Unmap 返回。把被拆的区间挂到 busy/pending_iova 上，否则并发 Map
+         * 会往正在被拆的页表里建新 PTE（留下一半的假映射）。 */
+        if (unmapped_iova) {
+            ep->busy        = true;
+            ep->pending_iova = unmapped_iova;
         }
-#endif
+        if (!owner) ep->orphaned = true;
+        deferred = true;
+    } else {
         /* 摘槽：之后任何并发路径都看不到这笔 BO，所以不可能双释放。 */
         taken = *ep;
         const UINT32 slot = (UINT32)(ep - entries_);
         if (++generations_[slot] == 0) generations_[slot] = 1;   /* generation 0 保留给"空槽" */
-        /* 整条清空：handle/iova/bytes 以外，`busy` 与 `pending_iova` 也一并归零
-         * （Entry{} 的默认成员初始化）——否则下一个抢占该槽的 BO 会带着“在途区间”。 */
+        /* 整条清空：handle/iova/bytes 以外，`busy`/`pending_iova`/`leases` 也一并归零
+         * （Entry{} 的默认成员初始化）—— 否则下一个抢占该槽的 BO 会带着“在途区间”。 */
         *ep = Entry{};
         if (live_) --live_;
     }
@@ -1250,6 +1338,30 @@ Result A650BoArena::Free(UINT64 handle, const VOID *owner)
                     (unsigned long long)handle);
         return Result::Busy;
     }
+    if (unreleasable) {
+        LOG_ERROR(TAG_GPU, GPU_BO, "free refused (unreleasable BO): handle=0x%llx owner=%p\n",
+                    (unsigned long long)handle, owner);
+        return Result::Busy;
+    }
+    if (deferred) {
+        if (unmapped_iova) {
+            smmu_->Unmap(unmapped_iova, unmapped_bytes);
+            /* 收尾：PTE 已拆完，区间真正释放（与 Unmap() 的收尾一致）。 */
+            LockAcquire();
+            if (Entry *done = SlotLocked(handle)) {
+                if (done->busy && done->pending_iova == unmapped_iova) {
+                    done->busy         = false;
+                    done->pending_iova = 0;
+                }
+            }
+            LockRelease();
+            LOG_DEBUG(TAG_GPU, GPU_BO,
+                        "free deferred (cpu mapping alive): released iova=0x%llx of handle=0x%llx, "
+                        "memory kept (leases pending)\n",
+                        (unsigned long long)unmapped_iova, (unsigned long long)handle);
+        }
+        return Result::Busy;
+    }
 
     /* ---- 锁外：所有可能阻塞 / 重新进入本类的动作 ----
      * taken 是槽位的**局部副本**（槽位已在锁内清空），所以这里怎么释放都不会
@@ -1259,14 +1371,10 @@ Result A650BoArena::Free(UINT64 handle, const VOID *owner)
         smmu_->Unmap(taken.iova, taken.bytes);   /* 释放前先把映射摘掉 */
     }
 #ifdef DAGU_GPU_KERNEL
-    if (taken.map) reinterpret_cast<IOMemoryMap *>(taken.map)->release();
-    if (taken.descriptor) {
-        IOMemoryDescriptor *md = reinterpret_cast<IOMemoryDescriptor *>(taken.descriptor);
-        if (taken.imported && taken.prepared) (void)md->complete();
-        md->release();
-    }
-    FreeExtents(&taken);   /* GAP-09 / BoImport：自有段释放页+段表；导入段 raw=null 只释段表 */
-    if (taken.raw) IOFreeContiguous(taken.raw, (vm_size_t)taken.bytes);
+    /* complete() 失败 ⇒ 说明还有 IOMemoryMap 握着它：**绝不 release**，隔离泄漏
+     * （对齐上游 NativeAdrenoMemory.cpp:492-495）。 */
+    (void)ReleaseEntryDescriptor(&taken);
+    FreeExtents(&taken);   /* 只还段表：页随 descriptor 的 vm_object 一起回去 */
 #endif
     LOG_VERBOSE(TAG_GPU, GPU_BO, "free handle=0x%llx iova=0x%llx bytes=0x%llx live=%u\n",
                (unsigned long long)handle, (unsigned long long)taken.iova,
@@ -1359,21 +1467,30 @@ Result A650BoArena::Mapping(UINT64 handle, void **cpu, BYTES *bytes, const VOID 
 {
     if (!handle || !cpu) return Result::Argument;
 #ifdef DAGU_GPU_KERNEL
-    void *map = nullptr;
+    void *va = nullptr;
     BYTES got = 0;
-    BOOL ok = false;
+    BOOL found = false;
     LockAcquire();
     if (Entry *ep = SlotLocked(handle)) {
         if (OwnedByLocked(*ep, owner)) {
-            map = ep->map;
+            found = true;
             got = ep->bytes;
-            ok = (map != nullptr);
+            /* 只有 Contig 背衬有内核 VA，而它的 descriptor 是 IOBufferMemoryDescriptor；
+             * System 背衬（kIOMemoryMapperNone）根本没有内核映射，导入 BO 的页属于
+             * 调用方任务、也不该拿内核 VA —— 这两种一律返回 MemoryFailed。
+             * getBytesNoCopy() 只读描述符里缓存的值，不阻塞；仍在锁内调用是为了避免
+             * ep 被并发 Free 摘掉。 */
+            if (ep->backing == Entry::Backing::Contig && ep->descriptor) {
+                IOBufferMemoryDescriptor *bmd =
+                    reinterpret_cast<IOBufferMemoryDescriptor *>(ep->descriptor);
+                va = bmd->getBytesNoCopy();
+            }
         }
     }
     LockRelease();
-    if (!ok) return map ? Result::Argument : Result::MemoryFailed;
-    /* getVirtualAddress() 只是读描述符里的缓存值，不会阻塞，留在锁外也无所谓。 */
-    *cpu = (void *)reinterpret_cast<IOMemoryMap *>(map)->getVirtualAddress();
+    if (!found) return Result::Argument;
+    if (!va) return Result::MemoryFailed;
+    *cpu = va;
     if (bytes) *bytes = got;
     return Result::Ok;
 #else
@@ -1389,61 +1506,169 @@ Result A650BoArena::Mapping(UINT64 handle, void **cpu, BYTES *bytes, const VOID 
 #endif
 }
 
+/* ---- v110：CPU 映射租约 ----
+ * 与上游 NativeAdrenoUserClient.cpp:802-827 的 `mapping_leases` 一一对应：
+ * BoCpuMap 取一份（`leases++`，token = slot + 1），BoCpuUnmap 还一份。
+ * 这样"用户 PTE 是否还指着这块内存"由**我们自己**记账，不再靠
+ * `md->getRetainCount() > 1` 去猜（旧门禁在 Corpse 场景下永远猜错）。 */
+Result A650BoArena::Lease(UINT64 handle, UINT32 *outToken, const VOID *owner)
+{
+    if (!handle || !outToken) return Result::Argument;
+    Result r = Result::Ok;
+    UINT32 token = 0;
+    const VOID *holder = nullptr;
+    LockAcquire();
+    Entry *ep = SlotLocked(handle);
+    if (!ep) {
+        r = Result::Argument;
+    } else if (!OwnedByLocked(*ep, owner)) {
+        holder = ep->owner_client;
+        r = Result::Argument;
+    } else if (ep->imported) {
+        r = Result::Unsupported;      /* 导入 BO 的页归调用方任务，禁止再映一遍 */
+    } else if (!ep->descriptor) {
+        r = Result::Argument;         /* 没有 owning descriptor 就交不出映射 */
+    } else if (ep->unreleasable) {
+        r = Result::Argument;         /* 上游同样把 unreleasable 拒成 BadArgument */
+    } else if (ep->leases == 0xFFFFFFFFu) {
+        r = Result::MemoryFailed;     /* 上游返回 kIOReturnNoResources */
+    } else {
+        ++ep->leases;
+        token = ep->token ? ep->token : ((UINT32)(ep - entries_) + 1);
+    }
+    LockRelease();
+    if (r != Result::Ok) {
+        if (holder) {
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                      "lease refused (F2: handle=0x%llx belongs to another connection owner=%p caller=%p)\n",
+                      (unsigned long long)handle, holder, owner);
+        }
+        return r;
+    }
+    *outToken = token;
+    return Result::Ok;
+}
+
+Result A650BoArena::Unlease(UINT64 handle, UINT32 token, const VOID *owner)
+{
+    if (!handle || !token) return Result::Argument;
+    Result r = Result::Argument;
+    const VOID *holder = nullptr;
+    LockAcquire();
+    if (Entry *ep = SlotLocked(handle)) {
+        if (!OwnedByLocked(*ep, owner)) {
+            holder = ep->owner_client;
+        } else if (token != (ep->token ? ep->token : ((UINT32)(ep - entries_) + 1))) {
+            /* token 不匹配：客户端拿错了钥匙 —— 绝不去减别人的计数。 */
+            r = Result::Argument;
+        } else if (ep->leases == 0) {
+            r = Result::Busy;         /* 没有可归还的租约（重复 unmap / 已回收） */
+        } else {
+            --ep->leases;
+            r = Result::Ok;
+        }
+    }
+    LockRelease();
+    if (r == Result::Argument && holder) {
+        LOG_ERROR(TAG_GPU, GPU_BO,
+                  "unlease refused (F2: handle=0x%llx belongs to another connection owner=%p caller=%p)\n",
+                  (unsigned long long)handle, holder, owner);
+    }
+    return r;
+}
+
 #ifdef DAGU_GPU_KERNEL
+/* 诊断/兼容入口：返回该 BO 的 owning descriptor（**不** retain；调用方只用它看长度/
+ * 打印）。clientMemoryForType 必须走 `DescriptorForToken`（那里锁内 retain）。 */
 Result A650BoArena::Descriptor(UINT64 handle, IOMemoryDescriptor **md, const VOID *owner)
 {
     if (!handle || !md) return Result::Argument;
     IOMemoryDescriptor *ready = nullptr;
-    BOOL build = false, denied = false, is_imported = false;
-    Entry snapshot{};
+    BOOL denied = false, is_imported = false;
+    const VOID *holder = nullptr;
     LockAcquire();
     if (Entry *ep = SlotLocked(handle)) {
-        if (!OwnedByLocked(*ep, owner)) denied = true;
-        else if (ep->imported) is_imported = true;   /* 导入 BO 禁止走 BoCpuMap / clientMemoryForType */
-        else if (ep->descriptor) ready = reinterpret_cast<IOMemoryDescriptor *>(ep->descriptor);
-        else if (ep->busy) build = false;   /* 正在 map：描述符不变，不必建 */
-        else {
-            /* 快路径（单段）→ withPhysicalAddress；慢路径（多段）→ withAddressRanges。
-             * 两路都只建一次并缓到 Free：IOConnectUnmapMemory64 会再次调
-             * clientMemoryForType，只有同一份描述符的映射才被它 unmap（见 F1）。
-             * 建描述符会分配内存（可能睡眠），所以先拷一份元数据，锁外建。 */
-            snapshot = *ep;
-            snapshot.extents = ep->extents;   /* 段表是稳定的（只有 Free 会动它） */
-            build = true;
-        }
+        if (!OwnedByLocked(*ep, owner)) { denied = true; holder = ep->owner_client; }
+        else if (ep->imported) is_imported = true;   /* 导入 BO 禁止走 clientMemoryForType */
+        else ready = reinterpret_cast<IOMemoryDescriptor *>(ep->descriptor);
     }
     LockRelease();
     if (is_imported) return Result::Unsupported;
     if (denied) {
-        LOG_ERROR(TAG_GPU, GPU_BO, "descriptor refused (F2): handle=0x%llx caller=%p\n",
-                    (unsigned long long)handle, owner);
+        LOG_ERROR(TAG_GPU, GPU_BO, "descriptor refused (F2): handle=0x%llx owner=%p caller=%p\n",
+                    (unsigned long long)handle, holder, owner);
         return Result::Argument;
     }
-    if (ready) { *md = ready; return Result::Ok; }
-    if (!build) return Result::Argument;
-
-    const Result r = BuildDescriptor(&snapshot);
-    if (r != Result::Ok) return r;
-    IOMemoryDescriptor *made = reinterpret_cast<IOMemoryDescriptor *>(snapshot.descriptor);
-    /* 锁内发布：如果别人先建好了，丢掉我们这一份（回到首次调用时描述的“只建一次”）。 */
-    LockAcquire();
-    Entry *ep = SlotLocked(handle);
-    if (!ep || ep->owner_client != snapshot.owner_client || ep->handle != snapshot.handle) {
-        LockRelease();
-        if (made) made->release();
-        return Result::Argument;
-    }
-    if (ep->descriptor) {
-        IOMemoryDescriptor *existing = reinterpret_cast<IOMemoryDescriptor *>(ep->descriptor);
-        LockRelease();
-        if (made) made->release();
-        *md = existing;
-        return Result::Ok;
-    }
-    ep->descriptor = made;
-    LockRelease();
-    *md = made;
+    if (!ready) return Result::Argument;
+    *md = ready;
     return Result::Ok;
+}
+
+/* `clientMemoryForType` 的唯一入口：token（= slot + 1）→ owning descriptor。
+ * 三重门禁，缺一不可：
+ *   ① OwnedByLocked —— 别的连接枚举 token 也拿不到；
+ *   ② leases > 0     —— 只有真的持有 BoCpuMap 租约的调用方可映（"token 是什么"
+ *                       不再是通行证，必须先在 BoCpuMap 里登记过）；
+ *   ③ !unreleasable  —— 永不上交的 BO 不给映射。
+ * `md->retain()` 在**锁内**做：返回后槽位可能被并发 Free 摘掉，引用已经把
+ * descriptor 钉住（调用方用完必须 release()，引用计数平衡）。 */
+Result A650BoArena::DescriptorForToken(UINT32 token, IOMemoryDescriptor **outMd,
+                                       BOOL *outWriteCombined, const VOID *owner)
+{
+    if (!token || !outMd) return Result::Argument;
+    *outMd = nullptr;
+    if (outWriteCombined) *outWriteCombined = false;
+    IOMemoryDescriptor *md = nullptr;
+    BOOL wc = false;
+    const VOID *holder = nullptr;
+    BOOL denied = false;
+    LockAcquire();
+    if (token <= kMaxBo) {
+        Entry &ep = entries_[token - 1];
+        if (ep.handle && ep.token == token) {
+            if (!OwnedByLocked(ep, owner)) {
+                denied = true;
+                holder = ep.owner_client;
+            } else if (!ep.unreleasable && ep.leases > 0 && ep.descriptor) {
+                md = reinterpret_cast<IOMemoryDescriptor *>(ep.descriptor);
+                md->retain();
+                wc = ep.write_combined;
+            }
+        }
+    }
+    LockRelease();
+    if (denied && holder) {
+        LOG_ERROR(TAG_GPU, GPU_BO,
+                  "descriptor refused (F2: token=%u belongs to another connection owner=%p caller=%p)\n",
+                  token, holder, owner);
+    }
+    if (!md) return Result::Argument;
+    *outMd = md;
+    if (outWriteCombined) *outWriteCombined = wc;
+    return Result::Ok;
+}
+
+/* dropViews() 的取数口：本连接名下**有 descriptor** 的 BO 快照，每个都 retain()。
+ * 调用方在锁外逐个 `removeMappingForDescriptor()` 拆用户映射，再 release()。
+ * `*cursor` 是 entries_ 游标（首调用传 0），返回 0 表示取完。 */
+UINT32 A650BoArena::SnapshotMappedDescriptors(const VOID *owner, IOMemoryDescriptor **outMds,
+                                              UINT32 cap, UINT32 *cursor)
+{
+    if (!outMds || !cap) return 0;
+    UINT32 at = cursor ? *cursor : 0;
+    UINT32 n = 0;
+    LockAcquire();
+    for (; at < kMaxBo && n < cap; ++at) {
+        Entry &e = entries_[at];
+        if (!e.handle || !e.descriptor) continue;
+        if (!OwnedByLocked(e, owner)) continue;
+        IOMemoryDescriptor *md = reinterpret_cast<IOMemoryDescriptor *>(e.descriptor);
+        md->retain();   /* 锁内 retain：返回后即使槽位被 Free 摘掉，引用仍然有效 */
+        outMds[n++] = md;
+    }
+    LockRelease();
+    if (cursor) *cursor = at;
+    return n;
 }
 #endif
 

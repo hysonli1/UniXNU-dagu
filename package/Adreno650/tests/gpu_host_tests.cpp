@@ -6,6 +6,7 @@
 #include "A650Irq.h"
 #include "A650IrqShared.h"
 #include "A650Layout.h"
+#include "A650LogPolicy.h"
 #include "A650Regs.h"
 #include "A650Io.h"
 #include "DebugUtil/DebugUtil.h"
@@ -673,6 +674,315 @@ static VOID A650BoArenaConcurrentMap()
     Check(arena.Live() == 0, "arena is empty after release");
 }
 
+/* ---- 组：物理段表构建（A650BoArena::BuildSpans）---------------------------
+ * BuildSpans 是 WalkPages / ImportTask 的**唯一**段表构建入口，三条判据缺一条都会
+ * 真机可见：
+ *   ① 相邻物理页必须合并 —— 否则 8 MiB 的表面按 4 KiB 拆出 2048 段，把段表撑到
+ *      上限甚至 MemoryFailed；
+ *   ② pa 必须非 0、4 KiB 对齐 —— `getPhysicalSegment` 返回 0 表示这页还没 wire；
+ *   ③ `pa + 4 KiB` 不得越过 paLimit（1 << output_bits = 1 << 36）—— 越界的 PTE
+ *      根本写不进 SMMU 叶子，写进去只会是截断后的垃圾地址。 */
+static VOID A650BoArenaBuildSpans()
+{
+    using Extent = A650BoArena::Extent;
+    Extent out[8]{};
+    UINT32 n = 0;
+    const UINT64 paLimit = 1ull << A650BoArena::kOutputBits;   /* 1 << 36 */
+
+    /* (a) 全连续：4 个相邻页必须合并成 1 段。 */
+    const UINT64 contiguous[4] = {0x10000, 0x11000, 0x12000, 0x13000};
+    n = 0;
+    Check(A650BoArena::BuildSpans(contiguous, 4, paLimit, out, 8, &n) == Result::Ok,
+          "BuildSpans: contiguous pages are accepted");
+    Check(n == 1 && out[0].pa == 0x10000ull && out[0].bytes == 0x4000u,
+          "BuildSpans: 4 contiguous pages merge into one 16 KiB span");
+
+    /* (b) 交替（不连续）：每页各成一段，段数 == 页数，且段序保持原序。 */
+    const UINT64 alternating[3] = {0x10000, 0x12000, 0x14000};
+    n = 0;
+    Check(A650BoArena::BuildSpans(alternating, 3, paLimit, out, 8, &n) == Result::Ok,
+          "BuildSpans: alternating pages are accepted");
+    Check(n == 3 && out[0].pa == 0x10000ull && out[1].pa == 0x12000ull &&
+              out[2].pa == 0x14000ull,
+          "BuildSpans: alternating pages split into N spans (order preserved)");
+    Check(out[0].bytes == 0x1000u && out[1].bytes == 0x1000u && out[2].bytes == 0x1000u,
+          "BuildSpans: every unmerged span is one 4 KiB page");
+
+    /* (c) 段数超过 cap：明确 MemoryFailed（比 kMaxExtents 更碎就失败，不写爆段表）。 */
+    n = 0;
+    Check(A650BoArena::BuildSpans(alternating, 3, paLimit, out, 2, &n) == Result::MemoryFailed,
+          "BuildSpans: more spans than the caller's cap fails with MemoryFailed");
+
+    /* (d) 位宽边界：pa == 1 << 36 必须拒绝（末页尾端正好越界）。 */
+    const UINT64 atLimit[1] = {paLimit};
+    n = 0;
+    Check(A650BoArena::BuildSpans(atLimit, 1, paLimit, out, 8, &n) == Result::Argument,
+          "BuildSpans: pa == 1 << 36 is rejected (page tail crosses output_bits)");
+
+    /* (e) 位宽边界内最后一页：pa == (1 << 36) - 4 KiB 必须接受。 */
+    const UINT64 lastPage[1] = {paLimit - 0x1000};
+    n = 0;
+    Check(A650BoArena::BuildSpans(lastPage, 1, paLimit, out, 8, &n) == Result::Ok,
+          "BuildSpans: pa == (1 << 36) - 4 KiB is accepted");
+    Check(n == 1 && out[0].pa == paLimit - 0x1000 && out[0].bytes == 0x1000u,
+          "BuildSpans: the top page becomes one 4 KiB span");
+
+    /* (f) 其余拒绝口径：0 页 / 未 wire 的页(pa==0) / 非 4 KiB 对齐 / paLimit 太小。 */
+    n = 7;
+    Check(A650BoArena::BuildSpans(contiguous, 0, paLimit, out, 8, &n) == Result::Argument,
+          "BuildSpans: zero pages is refused");
+    const UINT64 unwired[2] = {0x10000, 0};
+    Check(A650BoArena::BuildSpans(unwired, 2, paLimit, out, 8, &n) == Result::Argument,
+          "BuildSpans: an unwired page (pa == 0) is refused");
+    const UINT64 misaligned[1] = {0x10800};
+    Check(A650BoArena::BuildSpans(misaligned, 1, paLimit, out, 8, &n) == Result::Argument,
+          "BuildSpans: a non-4KiB-aligned pa is refused");
+    Check(A650BoArena::BuildSpans(contiguous, 1, 0x1000, out, 8, &n) == Result::Argument,
+          "BuildSpans: paLimit <= one page is refused");
+    Check(A650BoArena::BuildSpans(nullptr, 1, paLimit, out, 8, &n) == Result::Argument,
+          "BuildSpans: null page array is refused");
+    /* (g) v111 计数模式：`out == nullptr` 只校验 + 数段数，不写段表。
+     * WalkPages 靠它先算 runs 再按 runs 精确分配段表（不再固定按 kMaxExtents 预留）。 */
+    n = 0;
+    Check(A650BoArena::BuildSpans(contiguous, 1, paLimit, nullptr, 8, &n) == Result::Ok && n == 1,
+          "BuildSpans: count-only mode (out == nullptr) reports the merged run count");
+    n = 0;
+    Check(A650BoArena::BuildSpans(alternating, 3, paLimit, nullptr, 8, &n) == Result::Ok && n == 3,
+          "BuildSpans: count-only mode counts the alternating pages as 3 runs");
+    n = 7;
+    Check(A650BoArena::BuildSpans(alternating, 3, paLimit, nullptr, 2, &n) == Result::MemoryFailed,
+          "BuildSpans: count-only mode still enforces the cap");
+    n = 7;
+    Check(A650BoArena::BuildSpans(unwired, 2, paLimit, nullptr, 8, &n) == Result::Argument,
+          "BuildSpans: count-only mode still rejects an unwired page");
+    Check(A650BoArena::BuildSpans(contiguous, 1, paLimit, nullptr, 0, &n) == Result::Argument,
+          "BuildSpans: count-only mode still requires a non-zero cap");
+
+    /* (h) v111 回归：段表上限必须覆盖**整个**单 BO 上限（kMaxBoShift = 28 → 65536 页）。
+     * 旧 kMaxExtents = 2048 只够 8 MiB 全打散，真机上 backboardd 导入 0xfa0000
+     * （1600×2560×4 = 16 MiB = 4000 页）全屏帧缓冲时报
+     *   `4000 pages fragment into more than kMaxExtents=2048 runs` → 灰屏。 */
+    Check(A650BoArena::kMaxExtents == (1u << (A650BoArena::kMaxBoShift - 12)),
+          "kMaxExtents == one extent per 4 KiB page up to kMaxBoShift (256 MiB)");
+    Check(A650BoArena::kMaxExtents >= 4000,
+          "kMaxExtents covers the 4000-page full-screen framebuffer (0xfa0000)");
+
+    /* 4000 个**全打散**的 4 KiB 页（相邻页之间隔一页，永不合并）：
+     * 计数模式与写入模式必须都给出 runs == 4000 且 Ok。 */
+    enum : UINT32 { kScatteredPages = 4000 };
+    static UINT64 scattered[kScatteredPages];
+    static Extent scattered_ext[kScatteredPages];
+    for (UINT32 i = 0; i < (UINT32)kScatteredPages; i++) {
+        scattered[i] = 0x100000ull + (UINT64)i * 0x2000ull;   /* 每页间隔 4 KiB ⇒ 不合并 */
+    }
+    UINT32 runs = 0;
+    Check(A650BoArena::BuildSpans(scattered, (UINT32)kScatteredPages, paLimit, nullptr,
+                                  A650BoArena::kMaxExtents, &runs) == Result::Ok &&
+              runs == (UINT32)kScatteredPages,
+          "BuildSpans: count-only mode reports 4000 runs for a fully fragmented 16 MiB BO");
+    Check(A650BoArena::BuildSpans(scattered, (UINT32)kScatteredPages, paLimit, nullptr, 2048,
+                                  &runs) == Result::MemoryFailed,
+          "BuildSpans: the old 2048-extent cap still fails this BO (v110 grey-screen repro)");
+    UINT32 written = 0;
+    Check(A650BoArena::BuildSpans(scattered, (UINT32)kScatteredPages, paLimit, scattered_ext,
+                                  (UINT32)kScatteredPages, &written) == Result::Ok &&
+              written == (UINT32)kScatteredPages,
+          "BuildSpans: 4000 fragmented pages are written into exactly 4000 extents");
+    Check(scattered_ext[0].pa == 0x100000ull && scattered_ext[0].bytes == 0x1000u &&
+              scattered_ext[kScatteredPages - 1].pa ==
+                  scattered[kScatteredPages - 1] &&
+              scattered_ext[kScatteredPages - 1].bytes == 0x1000u,
+          "BuildSpans: fragmented spans keep page order and never merge");
+}
+
+/* ---- 组：映射租约契约（Lease / Unlease / Free）---------------------------
+ * v110 用 `leases` 显式记账"用户 PTE 是否还指着这块内存"，取代了旧的
+ * `md->getRetainCount() > 1` 猜测（Corpse 场景下旧门禁永远猜错）。
+ * 这里钉住三条真机后果：
+ *   ① 有租约时 Free 必须**立刻归还 iova**（fl27：Turnip 已经认为这段 VA 可重用，
+ *      留着它会让下一个同地址 BoMap 被重叠检查拒成 BadArgument）；
+ *   ② 同一笔 Free 必须把 `busy`/`pending_iova` 收干净 —— 否则下一次 Map 会被判成
+ *      “并发 map 在途”，而 ReleaseAllFor 会永远跳过它（BO 永久泄漏）；
+ *   ③ token 错了不许减别人的计数，计数到 0xFFFFFFFF 不许溢出。 */
+static VOID A650BoArenaLeaseContract()
+{
+    static int owner;             /* “连接实例”身份 */
+    static int fakeDescriptor;    /* host 只当 != nullptr 判据，不会被解引用 */
+    ReentrantSmmu smmu;
+    A650BoArena arena;
+    Check(arena.Init(&smmu) == Result::Ok, "lease arena ready");
+
+    /* Lease 要求拥有 owning descriptor（真机是 IOBufferMemoryDescriptor）。 */
+    UINT64 bare = 0;
+    UINT32 tok = 0;
+    Check(arena.SeedHostTestEntry(0x1000, &owner, &bare) == Result::Ok, "seed BO without descriptor");
+    Check(arena.Lease(bare, &tok, &owner) == Result::Argument,
+          "Lease refuses a BO without an owning descriptor");
+    Check(arena.Free(bare, &owner) == Result::Ok, "descriptor-less seed can still be freed");
+    Check(arena.Live() == 0, "arena is empty after the descriptor-less case");
+
+    UINT64 h = 0;
+    Check(arena.SeedHostTestEntry(0x4000, &owner, &h, &fakeDescriptor) == Result::Ok,
+          "seed 16 KiB BO with an owning descriptor");
+    UINT32 tok1 = 0, tok2 = 0;
+    Check(arena.Lease(h, &tok1, &owner) == Result::Ok, "first BoCpuMap takes a lease");
+    Check(arena.Lease(h, &tok2, &owner) == Result::Ok, "second BoCpuMap takes a lease");
+    Check(tok1 && tok1 == tok2, "both leases return the same CPU-mapping token");
+
+    const UINT64 va = A650BoArena::kBoWindowIova + 0x20000;
+    Check(arena.Map(h, va, 1, 1, 3, &owner) == Result::Ok, "leased BO maps into the GPU window");
+    UINT64 got = 0;
+    Check(arena.Lookup(h, &got, nullptr, &owner) == Result::Ok && got == va,
+          "leased BO reports its mapped iova");
+
+    /* ★ 核心用例一：有租约的 Free 只交还 iova、保留内存（Busy）。 */
+    Check(arena.Free(h, &owner) == Result::Busy,
+          "Free with live leases is deferred (Busy)");
+    Check(arena.Lookup(h, &got, nullptr, &owner) == Result::Ok && got == 0,
+          "deferred Free clears the iova synchronously (fl27: VA is reusable)");
+    Check(smmu.unmaps == 1, "deferred Free reaches the SMMU unmap path");
+    Check(arena.Live() == 1, "deferred Free keeps the entry (pages pinned by leases)");
+
+    /* ★ 核心用例二：deferred Free 必须清掉 busy/pending_iova。用同一段 VA 立刻
+     * 重映射来判定：busy 还挂着时 Map 会被 "concurrent map in flight" 直接拒掉；
+     * 而且不清 busy 的话 ReleaseAllFor 会永远跳过这笔 BO（真机泄漏形态）。 */
+    const UINT32 mapsBefore = smmu.maps;
+    Check(arena.Map(h, va, 1, 1, 3, &owner) == Result::Ok,
+          "deferred Free clears busy (re-map of the same VA succeeds)");
+    Check(smmu.maps == mapsBefore + 1, "the re-map really reached the SMMU");
+
+    /* 错误 token 不许消耗别人的租约：紧接着两次正确 token 都必须成功。 */
+    Check(arena.Unlease(h, tok1 + 1, &owner) == Result::Argument,
+          "Unlease with a wrong token is refused");
+    Check(arena.Unlease(h, tok1, &owner) == Result::Ok, "Unlease drops one lease");
+    Check(arena.Unlease(h, tok2, &owner) == Result::Ok,
+          "Unlease drops the last lease (the wrong-token call consumed nothing)");
+    Check(arena.Unlease(h, tok1, &owner) == Result::Busy,
+          "Unlease with no lease left is Busy");
+    Check(arena.Free(h, &owner) == Result::Ok, "Free after leases are gone reclaims the BO");
+    Check(arena.Live() == 0, "arena is empty after the lease contract");
+
+    /* ★ 核心用例三：租约计数溢出保护（上游对应 kIOReturnNoResources）。 */
+    UINT64 ceiling = 0;
+    Check(arena.SeedHostTestEntry(0x1000, &owner, &ceiling, &fakeDescriptor, 0xFFFFFFFFu) ==
+              Result::Ok,
+          "seed a BO sitting at the lease ceiling");
+    Check(arena.Lease(ceiling, &tok, &owner) == Result::MemoryFailed,
+          "Lease refuses to overflow UINT32_MAX leases (MemoryFailed)");
+    Check(arena.Lease(ceiling, &tok, &owner) == Result::MemoryFailed,
+          "the overflow guard is stable across retries");
+    /* 收尾：连接关闭路径负责把租约清零后回收（host 上 Free 只 Unmap + 清槽）。 */
+    Check(arena.ReleaseAllFor(&owner, 58) == 1, "release-all reclaims the ceiling BO");
+    Check(arena.Live() == 0, "arena is empty after the overflow case");
+}
+
+/* ---- 组：连接关闭回收（ReleaseAllFor）-----------------------------------
+ * 真机关闭链是 waitPendingWork() → dropViews() → ReleaseAllFor()。ReleaseAllFor 的
+ * 契约是**进循环前先把该 owner 名下的 leases 清零**：否则 fl27 的 never_unmap 形态
+ * 会让每笔 BO 都回 Busy，关闭后内存永远收不回来（且连接已死，再没人能还租约）。 */
+static VOID A650BoArenaReleaseAllFor()
+{
+    static int owner;
+    static int other;
+    static int fakeDescriptor;
+    ReentrantSmmu smmu;
+    A650BoArena arena;
+    Check(arena.Init(&smmu) == Result::Ok, "release-all arena ready");
+
+    UINT64 leasedA = 0, leasedB = 0, plain = 0, foreign = 0;
+    Check(arena.SeedHostTestEntry(0x1000, &owner, &leasedA, &fakeDescriptor, 2) == Result::Ok,
+          "seed leased BO A (2 leases)");
+    Check(arena.SeedHostTestEntry(0x1000, &owner, &leasedB, &fakeDescriptor, 1) == Result::Ok,
+          "seed leased BO B (1 lease)");
+    Check(arena.SeedHostTestEntry(0x2000, &owner, &plain) == Result::Ok, "seed unleleased BO C");
+    Check(arena.SeedHostTestEntry(0x1000, &other, &foreign, &fakeDescriptor, 1) == Result::Ok,
+          "seed another connection's leased BO");
+    Check(arena.Live() == 4, "four BOs are live");
+
+    /* 单笔 Free 面对租约只会延后 —— 这就是 ReleaseAllFor 必须先清零租约的原因。 */
+    Check(arena.Free(leasedA, &owner) == Result::Busy,
+          "a leased BO cannot be freed directly (Busy)");
+    Check(arena.ReleaseAllFor(&owner, 58) == 3,
+          "ReleaseAllFor clears leases and frees all owned BOs (mixed leased/unleased)");
+    Check(arena.Live() == 1, "only the other connection's BO survives");
+    Check(arena.ReleaseAllFor(&owner, 58) == 0,
+          "the second ReleaseAllFor (clientClose then free) is a no-op");
+    Check(arena.ReleaseAllFor(&other, 58) == 1,
+          "the other connection's BO is released on its own close");
+    Check(arena.Live() == 0, "arena is empty after both connections closed");
+}
+
+/* ---- 组：O(1) SlotLocked 的边界与代际校验 -------------------------------
+ * handle 是客户端给的 u64，旧实现 `HandleSlot(handle)` 对任意值都能算出一个下标，
+ * 0xFFFFFFFF 直接越界（GAP-01）。现在只做一次寻址：low ∈ (0, kMaxBo] 时才取
+ * `entries_[low - 1]`，再用**整 64 位**比较确认 generation。这里把已知的越界/伪造
+ * 形态全部走一遍公开入口，任何一个走到下标计算就是内存破坏。 */
+static VOID A650BoArenaSlotBounds()
+{
+    static int owner;
+    ReentrantSmmu smmu;
+    A650BoArena arena;
+    Check(arena.Init(&smmu) == Result::Ok, "slot-bounds arena ready");
+
+    const UINT64 bad[] = {
+        0ull,                                                            /* 空句柄 */
+        0xFFFFFFFFull,                                                   /* low 全 1 */
+        (UINT64)(A650BoArena::kMaxBo + 1),                               /* low 刚过上限 */
+        (1ull << 32) | (UINT64)(A650BoArena::kMaxBo + 1),                /* 过上限 + generation */
+        0xFFFFFFFF00000000ull | (UINT64)(A650BoArena::kMaxBo + 1),       /* 同上，高位也满 */
+        (0xFFFFFFFFull << 32) | 1ull,                                    /* 合法低位 + 伪造 generation */
+        0xFFFFFFFFFFFFFFFFull,                                           /* 全 1 */
+    };
+    for (UINT32 i = 0; i < (UINT32)(sizeof bad / sizeof bad[0]); ++i) {
+        const UINT64 h = bad[i];
+        UINT64 iova_out = 0xdeadbeefull;
+        BYTES bytes_out = 0xdeadbeefull;
+        Check(arena.Free(h) == Result::Argument, "Free on an out-of-range handle is refused");
+        Check(arena.Free(h, &owner) == Result::Argument,
+              "Free(owner) on an out-of-range handle is refused");
+        Check(arena.Lookup(h, &iova_out, &bytes_out) == Result::Argument,
+              "Lookup on an out-of-range handle is refused");
+        Check(arena.Unmap(h) == Result::Argument, "Unmap on an out-of-range handle is refused");
+        Check(arena.Map(h, A650BoArena::kBoWindowIova, 1, 1, 3) == Result::Argument,
+              "Map on an out-of-range handle is refused");
+        Check(arena.HandleForToken((UINT32)h, &iova_out) == Result::Argument,
+              "HandleForToken on an out-of-range token is refused");
+    }
+    Check(arena.Live() == 0, "out-of-range handles never register an entry");
+
+    /* 代际校验：槽位复用后旧句柄必须永久失效（否则旧客户端能操作新 BO）。 */
+    UINT64 h1 = 0, h2 = 0;
+    Check(arena.SeedHostTestEntry(0x1000, &owner, &h1) == Result::Ok, "seed slot 0");
+    Check((h1 & 0xFFFFFFFFull) == 1ull, "the first handle encodes slot 0 as low = 1");
+    Check(arena.Free(h1, &owner) == Result::Ok, "free the first handle");
+    Check(arena.Free(h1, &owner) == Result::Argument,
+          "the old handle is dead once its slot was freed");
+    Check(arena.SeedHostTestEntry(0x1000, &owner, &h2) == Result::Ok, "re-seed slot 0");
+    Check((h2 & 0xFFFFFFFFull) == 1ull, "the re-seeded BO reuses slot 0");
+    Check(h2 != h1, "a reused slot always gets a new generation");
+    Check(arena.Free(h1, &owner) == Result::Argument,
+          "a stale-generation handle is refused even though its slot is live");
+    Check(arena.Free(h2, &owner) == Result::Ok, "the fresh handle still works");
+    Check(arena.Live() == 0, "arena is empty after the generation checks");
+}
+
+/* ---- 组：容量常量契约 ---------------------------------------------------
+ * kMaxBo 同时被两条硬约束夹住：
+ *   ① token = slot + 1 会当作 clientMemoryForType 的 type 用，绝不能撞上隧道
+ *      mailbox 的 0xC0DE；
+ *   ② 槽位要能被 handle 的低 32 位 O(1) 反查（SlotLocked），上限之外的句柄一律拒绝。
+ * 1024 → 2048 是因为多客户端（backboardd/SpringBoard/Poster/Wallpaper）同时持几百
+ * 笔 BO 时 1024 会耗尽、Alloc 只能失败。SMMU 那边 kL3Slots 必须装得下 13 个插件槽
+ * 的 VA 总量（1024 张 2 MiB 表 + 内核/自检低地址区余量）。 */
+static VOID A650ArenaCapacityContract()
+{
+    Check(A650BoArena::kMaxBo == 2048, "the BO arena holds 2048 slots");
+    Check(A650BoArena::kMaxBo < 0xC0DE,
+          "the BO slot count stays below the tunnel mailbox type 0xC0DE");
+    Check(A650SmmuPageTable::kL3Slots == 1056,
+          "the SMMU L3 pool covers the 13 plugin slots (1056 tables)");
+}
+
 static VOID A650LayoutContract()
 {
     using namespace dagu_gpu;
@@ -692,6 +1002,70 @@ static VOID A650LayoutContract()
     Check(regs::kRbbmInt0Mask == 0x038 && regs::kRbbmInt0Status == 0x201,
           "rbbm interrupt registers");
     Check(regs::kCpIntStatus == 0x823 && regs::kCpHwFault == 0x821, "cp status registers");
+}
+
+/* ---- 组：出口日志降噪分类（service/A650LogPolicy.h）-----------------------
+ * v108 真机 klog 里 4,256 行刷屏的根因是「正常的非阻塞 fence 轮询被当成错误打印」。
+ * 这里钉住分类边界：只有 WaitFence + timeout_ns == 0 + kIOReturnTimeout 才允许把
+ * 出口日志降到 DEBUG；阻塞等待超时、其他方法、其他返回码一律不许静音。 */
+static VOID A650LogPolicyWaitFencePoll()
+{
+    using namespace dagu_gpu;
+    const UINT32 kTimeout = kIOReturnTimeoutValue;
+    const UINT32 kOtherError = 0xe00002c2u;   /* 任意非 timeout 的 IOReturn */
+
+    abi::WaitFence poll{};
+    poll.fence = 7;
+    poll.timeout_ns = 0;
+    Check(IsPureWaitFencePoll(abi::kMethodWaitFence, &poll, sizeof poll, kTimeout),
+          "log policy: non-blocking WaitFence timeout is quiet");
+    Check(!IsPureWaitFencePoll(abi::kMethodWaitFence, &poll, sizeof poll, kOtherError),
+          "log policy: WaitFence with any other error code stays loud");
+    Check(!IsPureWaitFencePoll(abi::kMethodWaitFence, &poll, sizeof poll, 0u),
+          "log policy: successful WaitFence is never classified as a poll timeout");
+
+    abi::WaitFence blocking{};
+    blocking.fence = 7;
+    blocking.timeout_ns = 1;
+    Check(!IsPureWaitFencePoll(abi::kMethodWaitFence, &blocking, sizeof blocking, kTimeout),
+          "log policy: blocking WaitFence timeout (timeout_ns > 0) stays WARN/ERROR");
+
+    /* selector 0 复用入口：输入 = {魔数, kMethodWaitFence} + WaitFence。 */
+    struct TunneledWaitFence {
+        UINT32 magic;
+        UINT32 method;
+        abi::WaitFence wait;
+    } tunnel{};
+    tunnel.magic = kTunnelMagic;
+    tunnel.method = abi::kMethodWaitFence;
+    tunnel.wait.fence = 9;
+    tunnel.wait.timeout_ns = 0;
+    Check(IsPureWaitFencePoll(0u, &tunnel, sizeof tunnel, kTimeout),
+          "log policy: tunneled non-blocking WaitFence poll is quiet");
+    Check(!IsPureWaitFencePoll(0u, &tunnel, sizeof tunnel, kOtherError),
+          "log policy: tunneled WaitFence with another error stays loud");
+
+    tunnel.wait.timeout_ns = 5;
+    Check(!IsPureWaitFencePoll(0u, &tunnel, sizeof tunnel, kTimeout),
+          "log policy: tunneled blocking wait stays loud");
+    tunnel.wait.timeout_ns = 0;
+
+    tunnel.method = abi::kMethodGetTimestamp;
+    Check(!IsPureWaitFencePoll(0u, &tunnel, sizeof tunnel, kTimeout),
+          "log policy: tunneled other method stays loud");
+    tunnel.method = abi::kMethodWaitFence;
+
+    tunnel.magic = 0x12345678u;
+    Check(!IsPureWaitFencePoll(0u, &tunnel, sizeof tunnel, kTimeout),
+          "log policy: selector 0 without the tunnel magic is not unwrapped");
+
+    /* 长度口径必须与 DAGU_ABI_IN 的严格检查一致：长度不对是 ABI 问题，不许静音。 */
+    Check(!IsPureWaitFencePoll(abi::kMethodWaitFence, &poll, sizeof poll - 4u, kTimeout),
+          "log policy: short WaitFence input stays loud (ABI length check)");
+    Check(!IsPureWaitFencePoll(abi::kMethodWaitFence, &tunnel, sizeof tunnel, kTimeout),
+          "log policy: tunnel-shaped input on a direct WaitFence call is not unwrapped");
+    Check(!IsPureWaitFencePoll(abi::kMethodWaitFence, nullptr, 0, kTimeout),
+          "log policy: null input stays loud");
 }
 
 static VOID A650PageTableContract()
@@ -1557,8 +1931,14 @@ INT32 main()
     A650SmmuStaticStart();
     A650MemoryRegions();
     A650LayoutContract();
+    A650LogPolicyWaitFencePoll();
     A650BoArenaContract();
     A650BoArenaConcurrentMap();
+    A650BoArenaBuildSpans();
+    A650BoArenaLeaseContract();
+    A650BoArenaReleaseAllFor();
+    A650BoArenaSlotBounds();
+    A650ArenaCapacityContract();
     A650PageTableContract();
     VtcrEncoding();
     A650CpPoisonLatch();

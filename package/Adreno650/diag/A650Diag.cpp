@@ -9,15 +9,18 @@
 
 namespace dagu_gpu {
 
-static OpenRecord gOpenTable[12]{};
+static OpenRecord gOpenTable[kMaxOpenRecords]{};
 UINT32 gOpenAttempts = 0;
 
 OpenRecord *OpenRecordFor(int pid, bool create)
 {
     if (pid <= 0) return nullptr;
-    for (UINT32 i = 0; i < 12; i++) if (gOpenTable[i].pid == pid) return &gOpenTable[i];
+    for (UINT32 i = 0; i < kMaxOpenRecords; i++) if (gOpenTable[i].pid == pid) return &gOpenTable[i];
     if (!create) return nullptr;
-    for (UINT32 i = 0; i < 12; i++) if (!gOpenTable[i].pid) { gOpenTable[i].pid = pid; return &gOpenTable[i]; }
+    for (UINT32 i = 0; i < kMaxOpenRecords; i++) if (!gOpenTable[i].pid) {
+        gOpenTable[i].pid = pid;
+        return &gOpenTable[i];
+    }
     return nullptr;
 }
 

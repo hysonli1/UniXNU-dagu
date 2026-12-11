@@ -169,10 +169,13 @@ A650SmmuPageTable::Table *A650SmmuPageTable::GetL3(UINT32 key)
 {
     for (UINT32 i = 0; i < l3_count_; i++) if (l3_key_[i] == key) return &l3_[i];
     if (l3_count_ >= kL3Slots) {
-        /* 槽位耗尽是最可能的失败原因：映射窗口 128 MiB 需要 64 个 2 MiB 块，
-         * 而这里固定 16 个槽位（=32 MiB）。把当前槽位表打出来便于一次看清。 */
-        LOG_ERROR(TAG_GPU, GPU_BO, "GetL3 slots exhausted: want key=0x%x l3_count=%u keys=[%x %x %x %x %x %x %x %x]\n",
-                  key, l3_count_,
+        /* 槽位耗尽是最可能的失败原因：每个 2 MiB 块占一张 L3 表，13 个插件槽的
+         * 2048 MiB 插件窗（0x80000000..0x1_00000000）= 1024 张，池上限 kL3Slots=1056。
+         * 这里打**实际**口径（l3_used / kL3Slots）加前 8 个样例 key，别再写死容量数字
+         * （旧版注释/日志停留在 "16 槽位"，与常量脱节，真机上会误导判断）。 */
+        LOG_ERROR(TAG_GPU, GPU_BO,
+                  "GetL3 slots exhausted: want key=0x%x l3_used=%u/%u keys=[%x %x %x %x %x %x %x %x]\n",
+                  key, l3_count_, kL3Slots,
                   l3_count_ > 0 ? l3_key_[0] : 0, l3_count_ > 1 ? l3_key_[1] : 0,
                   l3_count_ > 2 ? l3_key_[2] : 0, l3_count_ > 3 ? l3_key_[3] : 0,
                   l3_count_ > 4 ? l3_key_[4] : 0, l3_count_ > 5 ? l3_key_[5] : 0,

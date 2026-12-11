@@ -65,6 +65,15 @@ public:
     UINT64 RootPa() const { return root_.pa; }
     UINT64 *Root() const { return root_.virt; }
 
+    /* 容量常量（对 service/A650Publish.cpp 的编译期契约：那边的 static_assert 用
+     * kL3Slots 校验 13 个插件槽的 VA 总量装得进 L3 池，改这里必须同步那边的断言）。 */
+    static constexpr UINT32 kL2Slots = 8;
+    /* 多客户端并发（13 槽共 2048 MiB 插件窗 0x80000000..0x1_00000000 = 1024 张 2 MiB
+     * L3 页表，再加内核/自检低地址区）需要 1056 个 2 MiB L3 槽位：
+     *   1024 张覆盖插件窗 + 32 张留给内核/自检低地址区与扩容余量。
+     * 总页表池 (1 + 8 + 1056) * 4 KiB ≈ 4.16 MiB（1 张根表 + 最多 kL2Slots 张 L2 + L3）。 */
+    static constexpr UINT32 kL3Slots = 1056;
+
 private:
     /* 所有页表来自**一个物理连续、非缓存映射的池**（见 AllocTable）：
      * 每张表单独做 4KiB 物理区间映射时，清零会打到错误的页（真机表现为
@@ -89,10 +98,6 @@ private:
      * 原来是 0xE03（AP=0b00，EL1 专属）。CP 取指是非特权访问，会报
      * permission fault（CB0_FSR bit3=PF）；FSYNR0 的 IND=bit6 / PNU=bit5
      * 可以确认。ArmSmmu4K kit 的默认叶子与同型机参考实现都是 0xE43。 */
-    static constexpr UINT32 kL2Slots = 8;
-    /* 多客户端并发（8 槽共 1408 MiB + 内核/自检低地址区）需要 768 个 2 MiB L3 槽位
-     * （覆盖 1.5 GiB 映射范围；总页表池 (1 + 8 + 768) * 4 KiB ≈ 3.04 MiB）。 */
-    static constexpr UINT32 kL3Slots = 768;
     /* 池要装得下：根表 1 + 最多 kL2Slots 张 L2 + 最多 kL3Slots 张 L3。 */
     static constexpr UINT32 kPoolTables = 1 + kL2Slots + kL3Slots;
     static constexpr BYTES  kPoolBytes  = (BYTES)kPoolTables * 0x1000;

@@ -72,6 +72,42 @@ $CXX -std=c++17 -Wall -Wextra -Werror \
     "$OUT/A650GmuPower.o" -o "$OUT/gpu-host-tests"
 "$OUT/gpu-host-tests"
 
+# --- 静态守卫：v110 内存模型（页只能由 IOMemoryDescriptor 自己持有）----------
+# 旧实现是 IOMallocContiguous() 拿内核页 + withPhysicalAddress()/withAddressRanges()
+# 造一份不绑 vm_object 的描述符映进用户态：用户 PTE 指着裸物理页，Jetsam Corpse 的
+# taskDied 跳过 unmap 后释放页就是 pmap_assert_free panic（v109 真机 291 s）。
+# 这三个 API 一旦回流就说明内存模型被改回去了，所以在 host 测试里直接钉死。
+# 检测前必须过滤注释：源码里的历史说明（"不再有 IOFreeContiguous"）本身会命中这些词。
+ARENA=service/A650BoArena.cpp
+[ -f "$ARENA" ] || fail "static guard: $ARENA not found (run from package/Adreno650)"
+
+strip_cxx_comments() {
+    awk '
+        { line = $0; out = ""; i = 1; n = length(line)
+          while (i <= n) {
+              two = substr(line, i, 2)
+              if (inblock) {
+                  if (two == "*/") { inblock = 0; i += 2 } else { i += 1 }
+              } else if (two == "/*") {
+                  inblock = 1; i += 2
+              } else if (two == "//") {
+                  i = n + 1
+              } else {
+                  out = out substr(line, i, 1); i += 1
+              }
+          }
+          print out }
+    ' "$1"
+}
+
+for forbidden in 'IOFreeContiguous(' 'IOMallocContiguous(' 'withPhysicalAddress('; do
+    hits=$(strip_cxx_comments "$ARENA" | grep -Fn -- "$forbidden" || true)
+    if [ -n "$hits" ]; then
+        printf '%s\n' "$hits" >&2
+        fail "$ARENA still calls $forbidden; v110 requires IOBufferMemoryDescriptor-owned pages"
+    fi
+done
+
 # --- GMU startup table test (kit + firmware HFI startup/votes, C ABI). -------
 # tests/gmu_startup_host_test.c already stubs AdrenoFirmwarePlanGmu and the
 # AdrenoHfi send/poll/exchange calls because AdrenoHfi.c is AArch64-only

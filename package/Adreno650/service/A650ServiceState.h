@@ -39,11 +39,22 @@ extern GpuDevice *gDevice;
 extern UINT32 gFenceSeq;
 
 /* 多客户端插件槽位（对齐 SM8250_UniXNU-tb371fc：单 CB0/TTBR0 + 驱动侧划窗隔离）。
- * 槽 0 优先给 backboardd（512 MiB @ 0x80000000），槽 1..7 给 SpringBoard/Poster 等（各 128 MiB @ 0xA0000000..）。 */
-static constexpr UINT32 kMaxPluginClients = 8;
+ * 13 槽在 32 位 4 GiB GPU VA 内刚好覆盖 0x80000000..0x1_00000000：
+ *   槽 0      = 512 MiB @ 0x80000000（0x80000000..0xA0000000，优先给 backboardd）
+ *   槽 1..12  = 各 128 MiB，0xA0000000 连续排到 0xF8000000（末槽止于 0x1_00000000）
+ * 合计 512 + 12*128 = 2048 MiB，即 1024 张 2 MiB L3 页表；
+ * A650SmmuPageTable::kL3Slots(1056) 必须 >= 1024（A650Publish.cpp 有 static_assert）。
+ * 槽 0 是 backboardd 专属：非 backboardd 客户端只用槽 1..12。 */
+static constexpr UINT32 kMaxPluginClients = 13;
 static constexpr UINT32 kNoPluginSlot     = 0xffffffffu;
-bool PluginSlotAcquire(const CHAR8 *comm, UINT32 *outSlot, UINT64 *outVaStart, UINT64 *outVaSize);
+/* pid 仅用于占槽诊断（PluginSlotRelease / 爆槽快照会把持有者打出来）；
+ * 默认 0 保持旧调用点的两/四参调用形态不变。 */
+bool PluginSlotAcquire(const CHAR8 *comm, UINT32 *outSlot, UINT64 *outVaStart, UINT64 *outVaSize,
+                       INT32 pid = 0);
 void PluginSlotRelease(UINT32 slot);
+/* 本槽位映射过的 VA 高水位（BoMap 后由 A650UserClient 上报）：
+ * 锁保护下取 max()，槽释放时随持有者快照一起打印，用于区分“真并发爆槽”与“槽位泄漏”。 */
+void PluginSlotNoteVaPeak(UINT32 slot, UINT64 peakBytes);
 
 /* 队列：多客户端共享全局表，每条记录带 owner 连接校验，关闭连接时按 owner 回收。 */
 static constexpr UINT32 kTotalQueues = abi::kMaxQueues * kMaxPluginClients;
