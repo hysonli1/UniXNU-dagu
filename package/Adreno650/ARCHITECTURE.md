@@ -8,7 +8,12 @@
 > **维护约定**：改动属于架构级（入口、协议、模块边界、投递链、阻塞结论）时，**直接改对应
 > 章节**并更新 §12 变更记录；不要往文末追加"补充说明"——那是本文档反复失真的原因。
 >
-> 最后更新：2026-12-10（**M5-1 异步 `Submit` ✅ `v58`**：`dagu-gpu-async=1` 时 `SubmitIbs` 锁内只做
+> 最后更新：2026-12-12（**bring-up 时机改串行 `v104`**：`DaguGpuBringUpService::start()` 只做日志掩码/
+> boot-arg 初始化即返回，GPU 真正启动由 `dagu_gpu_late_start()` 在 `native_legacy_display_late_probe()` 末尾
+> 同步、串行执行，根除 `OSKext`/`OSMetaClass` 的 `sKextLock ↔ sStalledClassesLock` AB-BA 死锁（内核另带
+> `patches/xnu/dagu-premodload-lock-order.patch`；见 §1.1 与 §12）。
+>
+> 上一版 2026-12-10（**M5-1 异步 `Submit` ✅ `v58`**：`dagu-gpu-async=1` 时 `SubmitIbs` 锁内只做
 > 「判空间 → 签 seq → 入环 → 写 WPTR」，入环即返，完成等待交给客户端 `kMethodWaitFence`；显示端
 > 改问 `A650Cp::FenceProgress()` 的 `issued`/`retired`（`surf_target[0]` 不再填 0，进度不可信按
 > 未完成等）；cache 改提交前 clean+invalidate、retire 后复刷；BO 等不到 retire 就拒放/不回收。
@@ -44,6 +49,7 @@
 | 待补功能 | `GetSurfaceGen`(20)、`Status` 计数器语义、`gmem_base` | §11.2 |
 | GPU↔UFS 解耦 | ✅ 四层全部断开（符号/链接/执行时机/**触发源**） | §11.1 |
 | **架构审计** | ✅ 10 模块 + 主报告：43 条差距，行动项已基本结清 | `_work/modules/gpu/gpu-audit-master.md` |
+| **bring-up 时机** | ✅ **`v104`**：`start()` 只初始化日志掩码；GPU 在显示晚期探针末尾同步串行启动（`sKextLock ↔ sStalledClassesLock` AB-BA 死锁根除） | §1.1、§12 |
 
 **别再查**（已排除或已推翻）：`chip_id` 编码、`fd_dev_gen`、cache UUID、WSI、内核栈、`gDevice` 生命周期、
 页表 L3 槽位（96→768 已解决）；`AHB_FENCE_RANGE_0` 的 `0x802800A0` **不是错的**（magic register，
@@ -66,8 +72,10 @@ package/Adreno650/kernel/DaguGpuBringUpService.cpp   dagu_platform_late_init()
         │  只登记：gIOCatalogue->addDrivers({IOClass=DaguGpuBringUpService,
         │                                     IOProviderClass=IOResources})
         ▼   ⋮ IOKit 匹配（真机约 40 s）⋮
-DaguGpuBringUpService::start(provider=IOResources)
-        │  → dagu_gpu_start_run()（DaguGpuEntry.cpp：唯一生产入口，按 dagu-gpu-start=1 门控）
+DaguGpuBringUpService::start(provider=IOResources)   只做日志掩码/boot-arg 初始化即返回（不起线程）
+        ▼   native_legacy_display_late_probe() 末尾（Display/DaguDisplayGlue.cpp，弱符号）
+dagu_gpu_late_start()   同步、串行、幂等（按 dagu-gpu-start=1 门控）
+        │  → dagu_gpu_start_run()（DaguGpuEntry.cpp：唯一生产入口）
         │  （gDevice/GpuBoard/GpuTrace 堆分配，故意泄漏，与内核同生命周期）
         ▼
 core/GpuDevice ──┬── GpuIo      → A650KernelIo            （board/）
@@ -87,8 +95,20 @@ service/  IOKit 外壳（4 个 .cpp + 5 个头；diag/ 另有 2 个 .cpp，§10�
     └─ A650ServiceState.h    跨 TU 共享状态（gInfo/gArena/gDevice/gQueues/槽位表）；A650Abi.h 线协议
 ```
 
-**入口只有两个文件**：`DaguGpuBringUpService.cpp`（登记 + 触发）与 `DaguGpuEntry.cpp`（boot arg
-解析 + 启动序列）；历史的多入口分发与 stage 枚举已全部收敛到这两处。
+**入口只有两个文件**：`DaguGpuBringUpService.cpp`（登记 + `dagu_gpu_late_start`）与 `DaguGpuEntry.cpp`
+（boot arg 解析 + 启动序列）；历史的多入口分发与 stage 枚举已全部收敛到这两处。
+
+**为什么 bring-up 必须在显示探针末尾同步跑（`v104`，`9e240ef`）**：`OSKextLoadKextWithIdentifier()` 全程持全局
+`sKextLock`，再在 `OSRuntimeInitializeCPP` 里由 `OSMetaClass::preModLoad()` 去拿 `sStalledClassesLock`
+（`sKextLock → sStalledClassesLock`）；而自注册 `OSMetaClass` 的驱动（KeyStore/Backlight/Touch/SensorHid/
+Display/AGXAccelerator/NativeUfs）方向相反：`preModLoad` 先持 `sStalledClassesLock`，`postModLoad` 的
+`OSKext::lookupKextWithIdentifier` 再取 `sKextLock`。两边一旦并发即 AB-BA，`sKextLock` 永久卡死、全局
+`IOService::doServiceMatch` 冻结、`IOMedia` 永不 matched（v103 屏拍先落在早期 `IOGPUFamily`，摘掉后无缝转移到
+纯苹果原生 kext ⇒ 证明是本板通用死锁，与具体 kext 无关）。所以 `start()` 不再拉起 bring-up 线程：GPU 改由
+`native_legacy_display_late_probe()` 的最后一步同步调用，那一刻所有 preModLoad/postModLoad 都已在本线程上逐个
+结束，全程零并发（实测 bring-up ~84 ms，对启动路径可忽略）。内核同时带
+`patches/xnu/dagu-premodload-lock-order.patch`（移植上游 `native-modload-lock-order`：load 与运行期注册统一
+一个锁序，并把 `postModLoad` 的解锁改为严格逆序；另加 D1/D2 两处加固）作为第二道保险。
 
 ### 1.2 用户态三段与投递（不是我们的代码，但决定成败）
 
@@ -404,8 +424,10 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 
 **符号**：`NativeUfs.cpp` 只 weak_import 中性钩子 `dagu_platform_late_init()`，无任何 `dagu_gpu_*`。
 **链接**：归档脚本加 `--no-carrier`，GPU 经框架既有 `XNU_EXTRA_LD_ARCHIVES` 以 `-Wl,-force_load`
-独立链接（`libDaguA650Gmu.a` + `libDaguAccelerator.a`），未改框架仓。**执行时机**：bring-up 在
-`DaguGpuBringUpService::start()`（IOKit）里跑，中性钩子只做 `gIOCatalogue->addDrivers`。
+独立链接（`libDaguA650Gmu.a` + `libDaguAccelerator.a`），未改框架仓。
+**执行时机**：`DaguGpuBringUpService::start()`（IOKit）只初始化日志掩码即返回，bring-up 由
+`dagu_gpu_late_start()` 在 `native_legacy_display_late_probe()` 末尾同步执行（`v104`，§1.1）；中性钩子只做
+`gIOCatalogue->addDrivers`。
 **触发源**：`patches/xnu/dagu-gpu-bringup-register.patch` 让 `bsd_init.c` 在 `vfsinit()` 之后 weak 调用。
 
 验收：`ar t libShengUfs.a | grep -c "A650|DaguGpu|AGX|PlatformLate"` → `0`；`kernel.macho` 里
@@ -446,6 +468,7 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-12 | **bring-up 时机改串行（`v104`，提交 `9e240ef`）**：新增 `patches/xnu/dagu-premodload-lock-order.patch`（动 `libkern/c++/{OSKext,OSMetaClass,OSRuntime}.cpp`，移植上游 `native-modload-lock-order` 并加 D1/D2 加固——`postModLoad` 只消费 `preModLoad` 交出的句柄、`OSRuntimeFinalizeCPP` 不再 `postModLoad(NULL)`），把「kext load 的 `sKextLock → sStalledClassesLock`」与「自注册类的反向顺序」统一成一个锁序；`Display/DaguDisplayGlue.cpp` 把晚期探针拆成 `daguDisplayLateProbeBody()` + 薄壳 `native_legacy_display_late_probe()`，末尾弱符号调 `dagu_gpu_late_start()`；`package/Adreno650/kernel/DaguGpuBringUpService.cpp` 删除 bring-up 线程，`start()` 只做 `SetMasks`/`ApplyBootArgs` 后返回 `true`，`dagu_gpu_late_start()` 同步/幂等/受 `dagu-gpu-start=1` 门控（实测 bring-up ~84 ms）；§0/§1.1/§11.1 同步改写 |
 | 2026-12-10 | **M5-1 异步 `Submit` ✅（`v58`，提交 `3cde262`，11 文件 / +546 −60）**：`GpuCp` 增 `FenceProgress()`/`AsyncEnabled()`；`A650Cp` 读 `dagu-gpu-async`、维护 `issued_seq_`（release），`A650Ring` 抽出只读 `RingSpaceFor()` 供 `SubmitIbs` 先判空间再签 seq（防空号死锁）；`A650Submit` 入环成功即返回（不等 fence）；`A650UserClient` 提交前刷 cache / `WaitFence` retire 后复刷 / `BoFree` 在途 `Busy` / 关连接等不到 retire 跳过回收（红线 #4）；`A650Publish` 显示 fence 走 `FenceProgress`（`surf_target[0]=issued`，进度不可信一律未完成）、新增 `dagu_gpu_get_async_stats()`，USB `stats` 打 `async/iss/ret`；实机三采样 1:1:1、`sleeps` 约降 10×、零撕裂零故障；§0/§1.1/§2/§3.2/§4/§10/§11.2 同步改写 |
 | 2026-12-10 | **GPU M6 真中断 ✅（`v56b`，提交 `fde98c4`）**：`irq/A650Irq.{h,cpp}` 接 GIC **SPI 300 / INTID 332**（level-high，`armcpu_spi_attach`），attach 保持 masked、`Start()` 清旧位后 unmask；新增 `irq/A650IrqShared.h` 存 `gFenceEvent` 令牌与 `__atomic` 计数（SPI 表无 detach ⇒ ISR 只引用内核生命周期静态对象，且 ISR 内不打日志）；`cp/A650Submit.cpp` fence 等待改 `assert_wait_timeout`/`thread_block` 零忙等，`service/A650Publish.cpp` 导出 `dagu_gpu_get_irq_stats()`、USB `stats` 末尾新增 `GPU-IRQ:` 行；实机 `gpu_fence == count == wakes` 1:1:1、`sleeps=1982`、`errs=0 hangs=0`；§0/§1.1/§2/§3.2/§10/§11.2 同步改写 |
 | 2026-12-06 | **文档收敛到 A6**：`fl55` 全彩桌面后重写本文——§1.1 入口收敛为 `DaguGpuBringUpService.cpp` + `DaguGpuEntry.cpp`；§2 ZAP/`BoImport`/`SubmitManifest`/8 槽多客户端改为已实现；§6 订正 `AHB_FENCE_RANGE_0=0x802800A0` 并补 ZAP 事实；§9 历史压缩、§11 已结清项清空；`service/` 与 `diag/` 两份 README 已并入 §1.1/§10 后删除 |

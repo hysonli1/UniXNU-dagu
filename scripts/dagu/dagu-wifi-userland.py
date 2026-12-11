@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build and sign `unixnu-wpa_supplicant`, merge the launchd cache, and emit the Wi-Fi addon for dagu.
+"""Build and sign `unixnu-wpa_supplicant`, merge the launchd cache and the wallpaper, emit the Wi-Fi addon.
 
-Three things come out of this script, all under build/:
+Four things come out of this script, all under build/:
 
   build/dagu-wifi/unixnu-wpa_supplicant   the original wpa_supplicant 2.12 plus the workspace's native
                                           cfg80211 backend (`-Dsheng`, userspace/driver_sheng.c),
@@ -10,7 +10,10 @@ Three things come out of this script, all under build/:
   build/dagu-wifi/stock-launchd.plist     the 21H461 /System/Library/xpc/launchd.plist, copied read-only
                                           out of the OS image (never committed: it is an Apple artifact);
   build/dagu-plugin/…-wifi-addon.bin      the previous addon (GPU + audio + lockdownd + Bluetooth) plus
-                                          the Wi-Fi overlay and the merged launchd cache.
+                                          the Wi-Fi overlay, the merged launchd cache and the five
+                                          wallpaper files;
+  build/dagu-wallpaper/overlay            the five pinned wallpaper files, regenerated from --dmg when
+                                          missing (never committed: they are converted Apple media).
 
 The launchd cache is the only way to give the supplicant a launchd job on iPadOS 17: launchd loads every
 system job from /System/Library/xpc/launchd.plist at boot, and v47 proved that replacing a
@@ -25,25 +28,45 @@ The addon carries, beside the existing 18 entries:
   etc/wifi/wpa_supplicant.conf    -> /private/var/ngpu/etc/wifi/wpa_supplicant.conf  (0644, ap_scan=1)
   xpc/launchd.plist               -> /private/var/ngpu/xpc/launchd.plist             (0644)
   xpc/launchd.plist.sig           -> /private/var/ngpu/xpc/launchd.plist.sig         (0644)
+  wallpaper/J120.png              -> /Library/Wallpaper/.../7570...J120.png          (0644)
+  wallpaper/J120-Dark.png             the other four are the same wallpaper's Dark
+  wallpaper/main.caml                 image, its CAML and XML index and the asset
+  wallpaper/index.xml                 manifest
+  wallpaper/assetManifest.caml
+
+The base addon is the Bluetooth one: whenever the lockdown addon moves, re-run
+`dagu-bt-userland.py --addon-only` first, because this script inherits every entry it does not own
+byte for byte -- a stale bt addon would ship the previous lockdownd without a word.
 
 Both executables run from owner Data, so AMFI needs their CDHashes in the owner trust module:
 `scripts/dagu/build-dagu-owner-trust.py --extra-cdhash <supplicant> --extra-cdhash <cache>`. Both keep
 the historic constraintCategory 0 (no GPU_TC_CATEGORY): the supplicant is a fresh ad-hoc binary and the
 cache is a data file, and neither has shown a launch constraint that category 7 would relax.
 
+The five wallpaper entries are what the GPU addon already mounts over the sealed 7570 animation
+(dagu-audio-addon-mount.patch, native_gpu_addon_prepare): the animation's images are HEIC, which
+ImageIO cannot decode without the hardware HEVC decoder, so ../UniXNU/scripts/make-wallpaper-overlay.py
+converts them to PNGs. Those bytes are pinned here to the v107/v108 set. The overlay is a build
+product in build/dagu-wallpaper/overlay, regenerated from --dmg when it is missing and refused -- never
+silently dropped -- when neither the files nor the image are available.
+
 Usage (host, macOS):
 
-    # build the supplicant, merge the cache, write the addon + meta.json
+    # build the supplicant, merge the cache and the wallpaper, write the addon + meta.json
     scripts/dagu/dagu-wifi-userland.py
+
+    # the same, regenerating a missing wallpaper overlay from the OS component (mounted read-only
+    # for this run and always detached again)
+    scripts/dagu/dagu-wifi-userland.py --dmg .cache/firmware/target-volumes/044-76040-038.dmg
 
     # re-verify what a previous run left behind (no compiler, no addon rewrite)
     scripts/dagu/dagu-wifi-userland.py --check
 
     # host test: the pinned stock cache reproduces its Apple CDHash, the merge is deterministic,
-    # the addon round-trips and keeps every entry it did not own
+    # the addon round-trips, keeps every entry it did not own and never ships without its wallpapers
     scripts/dagu/dagu-wifi-userland.py --self-test
 
-Nothing here writes outside build/dagu-wifi and build/dagu-plugin.
+Nothing here writes outside build/dagu-wifi, build/dagu-wallpaper and build/dagu-plugin.
 """
 from __future__ import annotations
 
@@ -65,6 +88,8 @@ REPO = Path(__file__).resolve().parents[2]                 # UniXNU-dagu
 UNIXNU = REPO.parent / 'UniXNU'                            # official checkout (read-only for us)
 BUILD = REPO / 'build/dagu-wifi'
 PLUGIN = REPO / 'build/dagu-plugin'
+WALLPAPER = REPO / 'build/dagu-wallpaper/overlay'           # the five pinned wallpaper files
+DEFAULT_DMG = REPO / '.cache/firmware/target-volumes/044-76040-038.dmg'   # IPSW component "OS"
 WORKSPACE = BUILD / 'Ath12kWifi'                           # upstream Ath12kWifi checkout
 SUPPLICANT = BUILD / 'unixnu-wpa_supplicant'
 SUPPLICANT_REPORT = BUILD / 'supplicant-build.json'
@@ -129,6 +154,22 @@ WIFI_ENTRIES = (('wifi-bin/unixnu-wpa_supplicant', 0o755),
                 ('etc/wifi/wpa_supplicant.conf', 0o644),
                 ('xpc/launchd.plist', 0o644),
                 ('xpc/launchd.plist.sig', 0o644))
+
+# The wallpaper overlay the kernel mounts over the sealed layered animation. Pinned to the v107/v108
+# bytes: the PNGs are a converted artifact, so a different image, CAML or index is a deliberate act --
+# verify it on the device and bump the digests here together.
+WALLPAPER_FILES = (('J120.png', '2c7ea57f0d13032d463628c99e7ee41947666fd71053f85874e6d1406e532d63'),
+                   ('J120-Dark.png', '40fc2bdeae7f37656a963545a552f7d9880e7a9ce4ad6000d3c673299b319e6e'),
+                   ('main.caml', '37dc1f451be2bf57f1957e906146aeb2670d5ecfff42697ad466eac539483a62'),
+                   ('index.xml', '66eea29ec1de3057a0504abf5e05b90f4bf522d330de45bf2a7939a303c29b12'),
+                   ('assetManifest.caml', '0b5d74fe5cf879d832fb8b29c8141954a86eb90e275dd848344c83cd952cf744'))
+WALLPAPER_MODE = 0o644
+WALLPAPER_ENTRIES = tuple(('wallpaper/' + name, WALLPAPER_MODE) for name, _digest in WALLPAPER_FILES)
+WALLPAPER_SHA256 = {'wallpaper/' + name: digest for name, digest in WALLPAPER_FILES}
+
+# Every entry this script owns. The addon keeps everything else byte-identical, and --check refuses a
+# total archive that lacks any of these -- above all one of the five wallpapers.
+OWNED_ENTRIES = WIFI_ENTRIES + WALLPAPER_ENTRIES
 
 MH_MAGIC_64 = 0xFEEDFACF
 LC_CODE_SIGNATURE = 0x1D
@@ -332,6 +373,89 @@ def check_stock_cdhash(data):
 
 
 # --------------------------------------------------------------------------------------------------
+# Wallpaper overlay: pinned inputs, generated on demand from the mounted OS image.
+# --------------------------------------------------------------------------------------------------
+def mount_image(dmg):
+    """Attach the OS component read-only; the caller detaches by device (and removes the directory)."""
+    mountpoint = Path(tempfile.mkdtemp(prefix='dagu-wallpaper-os-'))
+    out = run(['hdiutil', 'attach', '-readonly', '-noverify', '-noautofsck', '-mountpoint',
+               str(mountpoint), str(dmg)]).stdout
+    device = None
+    for line in out.splitlines():
+        match = re.match(r'(/dev/disk\d+)\s', line)
+        if match:
+            device = match.group(1)
+            break
+    if device is None:
+        die('hdiutil attach %s printed no device; the image may be left mounted at %s'
+            % (dmg, mountpoint))
+    return mountpoint, device
+
+
+def detach_image(mountpoint, device):
+    subprocess.run(['hdiutil', 'detach', device or str(mountpoint)], capture_output=True)
+    try:
+        mountpoint.rmdir()
+    except OSError:
+        pass
+
+
+def load_wallpaper(directory):
+    """Read the five overlay files and prove each one is the pinned v107/v108 image, byte for byte."""
+    directory = Path(directory)
+    bodies = {}
+    for name, digest in WALLPAPER_FILES:
+        path = directory / name
+        if not path.is_file():
+            die('%s is missing %s: the total addon always carries all five wallpaper entries'
+                % (rel(directory), name))
+        data = path.read_bytes()
+        if sha256(data) != digest:
+            die('%s: sha256 %s is not the pinned %s; the wallpaper overlay is a converted artifact, '
+                'so replacing it is a deliberate act -- verify the image on the device and bump '
+                'WALLPAPER_FILES' % (rel(path), sha256(data), digest))
+        bodies['wallpaper/' + name] = data
+    return bodies
+
+
+def wallpaper_overlay(directory, dmg):
+    """Return the overlay directory, generating it from the mounted OS image when it is incomplete."""
+    directory = Path(directory)
+    if directory.exists() and not directory.is_dir():
+        die('%s is not a directory' % rel(directory))
+    missing = [name for name, _digest in WALLPAPER_FILES if not (directory / name).is_file()]
+    if not missing:
+        return directory
+    detail = ('%s does not exist' % rel(directory) if not directory.is_dir()
+              else '%s lacks %s' % (rel(directory), ', '.join(missing)))
+    if dmg is None:
+        die('%s, and the total addon is never written without its five wallpaper entries: pass '
+            '--dmg %s to regenerate them with %s, or restore the pinned files'
+            % (detail, rel(DEFAULT_DMG), rel(UNIXNU / 'scripts/make-wallpaper-overlay.py')))
+    maker = UNIXNU / 'scripts/make-wallpaper-overlay.py'
+    if not maker.is_file():
+        die('missing %s (keep the official checkout beside this one)' % maker)
+    if not Path(dmg).is_file():
+        die('--dmg %s does not exist' % dmg)
+    print('wallpaper: %s; generating it from %s' % (detail, rel(dmg)))
+    mountpoint, device = mount_image(dmg)
+    try:
+        with tempfile.TemporaryDirectory(prefix='dagu-wallpaper-') as work:
+            output = Path(work) / 'overlay'
+            run([sys.executable, str(maker), str(mountpoint), str(output)])
+            bodies = load_wallpaper(output)
+    finally:
+        detach_image(mountpoint, device)
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, _digest in WALLPAPER_FILES:
+        path = directory / name
+        data = bodies['wallpaper/' + name]
+        if not path.is_file() or path.read_bytes() != data:
+            path.write_bytes(data)
+    return directory
+
+
+# --------------------------------------------------------------------------------------------------
 # Merge.
 # --------------------------------------------------------------------------------------------------
 def merge_launchd_cache(stock_bytes):
@@ -452,20 +576,22 @@ def pick_base(explicit):
         '--base-addon' % (rel(PLUGIN), ', '.join(BASE_PREFERENCE)))
 
 
-def wifi_entry_bodies(plist_bytes, sig_bytes):
+def owned_entry_bodies(plist_bytes, sig_bytes, wallpaper):
     return {'wifi-bin/unixnu-wpa_supplicant': SUPPLICANT.read_bytes(),
             'etc/wifi/wpa_supplicant.conf': WPA_CONF,
             'xpc/launchd.plist': plist_bytes,
-            'xpc/launchd.plist.sig': sig_bytes}
+            'xpc/launchd.plist.sig': sig_bytes,
+            **wallpaper}
 
 
 def merge_addon(base, output, bodies):
     module = addon_module()
     archive = module.read(base)
     before = {name: (mode, body) for name, mode, body in archive}
-    for name, mode in WIFI_ENTRIES:
-        body = bodies[name]
-        archive = [item for item in archive if item[0] != name] + [(name, mode, body)]
+    for name, mode in OWNED_ENTRIES:
+        if name not in bodies:
+            die('no staged body for the owned entry %s' % name)
+        archive = [item for item in archive if item[0] != name] + [(name, mode, bodies[name])]
     output.parent.mkdir(parents=True, exist_ok=True)
     module.write(output, archive)
     return verify_addon(output, base, bodies)
@@ -477,30 +603,48 @@ def verify_addon(path, base, bodies):
         die('missing addon %s' % rel(path))
     files = module.read(path)
     archive = {name: (mode, body) for name, mode, body in files}
-    for name, mode in WIFI_ENTRIES:
+    for name, mode in OWNED_ENTRIES:
+        if name not in bodies:
+            die('%s: no staged body for the owned entry %s' % (rel(path), name))
         if name not in archive:
             die('%s: missing entry %s' % (rel(path), name))
         got_mode, got_body = archive[name]
         if got_mode != mode or got_body != bodies[name]:
             die('%s: entry %s is not the staged file (mode %o vs %o)'
                 % (rel(path), name, got_mode, mode))
+    # The five wallpaper entries are the pinned bytes whatever staged them: --check reads them back
+    # out of the archive, and this gate still refuses a foreign image.
+    for name, digest in WALLPAPER_SHA256.items():
+        if sha256(bodies[name]) != digest:
+            die('%s: the wallpaper entry %s is not the pinned %s image'
+                % (rel(path), name, digest[:16]))
+    stray = sorted(name for name in archive if name.startswith('wallpaper/') and name not in bodies)
+    if stray:
+        die('%s: the wallpaper overlay carries %s; only the five pinned files ship'
+            % (rel(path), stray))
     base_archive = {name: (mode, body) for name, mode, body in module.read(base)}
-    for name, _mode in WIFI_ENTRIES:
+    for name, _mode in OWNED_ENTRIES:
         base_archive.pop(name, None)
         archive.pop(name, None)
     if archive != base_archive:
         die('%s: rebuilding changed entries that are not ours' % rel(path))
-    if len(files) != len(base_archive) + len(WIFI_ENTRIES):
+    if len(files) != len(base_archive) + len(OWNED_ENTRIES):
         die('%s: %d entries, expected %d' % (rel(path), len(files),
-                                             len(base_archive) + len(WIFI_ENTRIES)))
+                                             len(base_archive) + len(OWNED_ENTRIES)))
     return {name: {'bytes': len(bodies[name]), 'sha256': sha256(bodies[name]),
-                   'mode': mode} for name, mode in WIFI_ENTRIES}
+                   'mode': mode} for name, mode in OWNED_ENTRIES}
 
 
 # --------------------------------------------------------------------------------------------------
 # Modes.
 # --------------------------------------------------------------------------------------------------
 def build(args):
+    wallpaper_dir = wallpaper_overlay(args.wallpaper_dir, args.dmg)
+    wallpaper = load_wallpaper(wallpaper_dir)
+    print('wallpaper: %s (%d pinned files, %d B)'
+          % (rel(wallpaper_dir), len(WALLPAPER_ENTRIES),
+             sum(len(body) for body in wallpaper.values())))
+
     stock = find_stock(args.stock_launchd_plist)
     stock_bytes = stage_stock_launchd(stock)
     stock_cdhash = check_stock_cdhash(stock_bytes)
@@ -521,12 +665,12 @@ def build(args):
     output = args.addon or DEFAULT_ADDON
     if output.resolve() == Path(base).resolve():
         die('refusing to overwrite the base addon %s; pick another --addon' % rel(base))
-    bodies = wifi_entry_bodies(merged, sig)
+    bodies = owned_entry_bodies(merged, sig, wallpaper)
     entries = merge_addon(base, output, bodies)
     module = addon_module()
     total = len(module.read(output))
     print('addon:  %s (%d entries = %d kept + %d new, %d B)'
-          % (rel(output), total, total - len(WIFI_ENTRIES), len(WIFI_ENTRIES),
+          % (rel(output), total, total - len(OWNED_ENTRIES), len(OWNED_ENTRIES),
              output.stat().st_size))
 
     meta = {
@@ -547,8 +691,15 @@ def build(args):
             'promoted_fields': BLUETOOL_OVERRIDES},
         'entries': {name: {'mode': mode, 'bytes': len(bodies[name]), 'sha256': sha256(bodies[name])}
                     for name, mode in WIFI_ENTRIES},
+        'wallpaper': {'dir': rel(wallpaper_dir),
+                      'entries': {name: {'mode': mode, 'bytes': len(bodies[name]),
+                                         'sha256': sha256(bodies[name])}
+                                  for name, mode in WALLPAPER_ENTRIES},
+                      'note': 'mounted by native_gpu_addon_prepare over the sealed 7570 Flat '
+                              'animation (dagu-audio-addon-mount.patch), so the boot args keep '
+                              'gpu-addon=1'},
         'addon': {'path': rel(output), 'base': rel(base), 'total': total,
-                  'base_total': total - len(WIFI_ENTRIES)},
+                  'base_total': total - len(OWNED_ENTRIES)},
         'overlays': {
             'wifi-bin': {'source': '/private/var/ngpu/wifi-bin', 'point': '/usr/libexec',
                          'keeper': '/usr/libexec/launchd_cache_loader',
@@ -614,14 +765,19 @@ def check(args):
     if output is not None:
         if not output.is_file():
             die('missing %s; re-run the script' % rel(output))
-        # The four entries come back out of the archive itself, then verify_addon proves they are the
-        # staged supplicant/conf and that every other entry still equals the base addon.
+        # The nine owned entries come back out of the archive itself; verify_addon then proves the
+        # five wallpapers are the pinned bytes and that every entry this script does not own still
+        # equals the base addon. A total package without a wallpaper is refused here.
         module = addon_module()
         archive = {name: (mode, body) for name, mode, body in module.read(output)}
-        bodies = {name: archive[name][1] for name, _mode in WIFI_ENTRIES if name in archive}
-        if len(bodies) != len(WIFI_ENTRIES):
-            die('%s does not carry all four Wi-Fi entries' % rel(output))
+        bodies = {name: archive[name][1] for name, _mode in OWNED_ENTRIES if name in archive}
+        if len(bodies) != len(OWNED_ENTRIES):
+            missing = [name for name, _mode in OWNED_ENTRIES if name not in bodies]
+            die('%s does not carry all %d owned entries (missing %s)'
+                % (rel(output), len(OWNED_ENTRIES), ', '.join(missing)))
         verify_addon(output, REPO / meta['addon']['base'], bodies)
+        print('check:  %s carries all %d wallpaper entries at the pinned digests'
+              % (rel(output), len(WALLPAPER_ENTRIES)))
         print('check:  %s (%d entries, base %s preserved)'
               % (rel(output), meta['addon']['total'], meta['addon']['base']))
     print('check:  %s matches %s (CDHash %s)'
@@ -637,6 +793,12 @@ def self_test(args):
         checks += 1
         if not condition:
             die('self-test FAILED (%d checks): %s' % (checks, message))
+
+    wallpaper_dir = wallpaper_overlay(args.wallpaper_dir, args.dmg)
+    wallpaper = load_wallpaper(wallpaper_dir)
+    check(len(wallpaper) == len(WALLPAPER_ENTRIES), 'the overlay does not carry five files')
+    for name, digest in WALLPAPER_SHA256.items():
+        check(sha256(wallpaper[name]) == digest, '%s is not the pinned wallpaper file' % name)
 
     stock_path = find_stock(args.stock_launchd_plist)
     stock_bytes = Path(stock_path).read_bytes()
@@ -674,16 +836,23 @@ def self_test(args):
     bodies = {'wifi-bin/unixnu-wpa_supplicant': b'\xcf\xfa\xed\xfe' + bytes(900),
               'etc/wifi/wpa_supplicant.conf': WPA_CONF,
               'xpc/launchd.plist': merged, 'xpc/launchd.plist.sig': sig}
+    bodies.update(wallpaper)
     with tempfile.TemporaryDirectory(prefix='dagu-wifi-self-') as directory:
         first = Path(directory) / 'one.bin'
         second = Path(directory) / 'two.bin'
         entries = merge_addon(base, first, bodies)
         merge_addon(base, second, bodies)
         check(first.read_bytes() == second.read_bytes(), 'the second merge is not byte-identical')
-        check(len(entries) == len(WIFI_ENTRIES), 'merge did not report four entries')
+        check(len(entries) == len(OWNED_ENTRIES), 'merge did not report all owned entries')
         module = addon_module()
-        check(len(module.read(first)) == len(module.read(base)) + len(WIFI_ENTRIES),
-              'merge entry count')
+        merged_files = module.read(first)
+        check(len(merged_files) == len(module.read(base)) + len(OWNED_ENTRIES), 'merge entry count')
+        produced = {name: body for name, _mode, body in merged_files}
+        for name, _mode in WALLPAPER_ENTRIES:
+            check(name in produced and produced[name] == wallpaper[name],
+                  'the merge did not carry %s' % name)
+        for name, digest in WALLPAPER_SHA256.items():
+            check(sha256(produced[name]) == digest, '%s is not the pinned wallpaper file' % name)
         tampered = dict(bodies)
         tampered['xpc/launchd.plist'] = merged + b'\x00'
         failed = False
@@ -692,10 +861,47 @@ def self_test(args):
         except SystemExit:
             failed = True
         check(failed, 'a tampered plist entry is accepted')
+
+        tampered = dict(bodies)
+        tampered['wallpaper/main.caml'] = wallpaper['wallpaper/main.caml'] + b'\n'
+        failed = False
+        try:
+            verify_addon(first, base, tampered)
+        except SystemExit:
+            failed = True
+        check(failed, 'a tampered wallpaper entry is accepted')
+
+        failed = False
+        try:
+            wallpaper_overlay(Path(directory) / 'absent', None)
+        except SystemExit:
+            failed = True
+        check(failed, 'a missing wallpaper overlay without --dmg is accepted')
+
+        foreign = Path(directory) / 'foreign-wallpaper'
+        foreign.mkdir()
+        for name, _digest in WALLPAPER_FILES:
+            (foreign / name).write_bytes(wallpaper['wallpaper/' + name])
+        (foreign / 'main.caml').write_bytes(wallpaper['wallpaper/main.caml'] + b'\n')
+        failed = False
+        try:
+            load_wallpaper(foreign)
+        except SystemExit:
+            failed = True
+        check(failed, 'a wallpaper overlay with a foreign main.caml is accepted')
+
         if SUPPLICANT.is_file():
             check(code_directory(signature_blobs(SUPPLICANT), SUPPLICANT)['page_size'] == PAGE_SIZE,
                   'the built supplicant does not use 4 KiB pages')
-    print('self-test: %d checks passed (pins, merge, signature, addon round-trip, refusals)'
+
+        module.write(first, [entry for entry in merged_files if entry[0] != 'wallpaper/main.caml'])
+        failed = False
+        try:
+            verify_addon(first, base, bodies)
+        except SystemExit:
+            failed = True
+        check(failed, 'a total addon without wallpaper/main.caml is accepted')
+    print('self-test: %d checks passed (pins, wallpaper, merge, signature, addon round-trip, refusals)'
           % checks)
     return checks
 
@@ -714,6 +920,12 @@ def main():
     parser.add_argument('--stock-launchd-plist', type=Path,
                         help='stock 21H461 /System/Library/xpc/launchd.plist (default: the pinned '
                              'copy in %s or any mounted 21H461 volume)' % rel(STOCK_LAUNCHD))
+    parser.add_argument('--wallpaper-dir', type=Path, default=WALLPAPER,
+                        help='the five pinned wallpaper files (default: %s); regenerated with '
+                             'make-wallpaper-overlay.py when missing and --dmg is given' % rel(WALLPAPER))
+    parser.add_argument('--dmg', type=Path,
+                        help='OS component image (this tree keeps %s); a missing wallpaper overlay is '
+                             'regenerated from it under a read-only mount' % rel(DEFAULT_DMG))
     parser.add_argument('--jobs', type=int, default=8)
     args = parser.parse_args()
     if args.check and args.self_test:
