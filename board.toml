@@ -147,6 +147,7 @@ kernel_args     = [
   "dagu-wifi=1",
   "dagu-wifi-auto=1",
   "wifi-addon=1",
+  "no-lc=1",
   "gpu-addon=1",
   "-v",
   "serial=3",
@@ -233,15 +234,6 @@ lba_bytes = 4096
 ["adt"."product"."string"]
 "artwork-display-gamut" = "sRGB"
 
-["adt"."root"."string"]
-# lockdownd's own create_cesm_context() has a skip branch guarded by a once-block that is satisfied
-# when CFPreferencesCopyValue("MachineHack", "com.apple.mobile.lockdownd", ...) is NULL (we have no
-# such preference) and CFStringFind(MGCopyAnswer("ProductType"), "iFPGA") != kCFNotFound -- a
-# substring test. ProductType comes from the ADT root "model" (the OS profile sets "iPad7,1" and
-# sysctl hw.product / MobileGestalt's DeviceClass classification derive from it), so the suffix is
-# what turns the branch on while the "iPad" prefix keeps DeviceClass unchanged.
-"model" = "iPad7,1iFPGA"
-
 [adt.product.u32]
 "thin-bezel" = 1
 
@@ -258,3 +250,4 @@ lba_bytes = 4096
 [adt.defaults.u32]
 "vmm-present"    = 1
 "sleep-disabled" = 1
+"kern.maxvnodes" = 70656

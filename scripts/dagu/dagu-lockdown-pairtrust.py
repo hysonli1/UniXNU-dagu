@@ -19,9 +19,21 @@ so the function reports approval without building a prompt, dispatching its bloc
 stack. Three BL sites reach it -- 0x100018618 (function 0x1000181dc), 0x10002a760 and 0x10002a8a0
 (both inside handle_pair, the second one followed by `cbz x0, 0x10002a630`, the "store the record and
 answer success" tail). The first two discard x0, the third only tests it for NULL, so one patch at the
-entry covers every trust decision and no caller loses an output it reads. Nothing else in the binary
-is touched: re-signing rewrites only the load-command words that size __LINKEDIT, plus the embedded
-signature (see --self-test check 2).
+entry covers every trust decision and no caller loses an output it reads.
+
+Second patch -- the `create_cesm_context` iFPGA gate (VA 0x100011b1c, file offset 0x11b1c). The routine
+asks whether the SoC is the iFPGA bring-up board; the 4-byte conditional at the end of that test is
+what routes the answer into the iFPGA branch. With a real product string back in board.toml we want the
+normal bring-up answer, so the conditional becomes the unconditional branch the `bringup_stuff_ok`
+path already takes:
+
+    before                                   after
+    100011b1c: 20020034  cbz w0, 0x100011b60 01000014  b 0x100011b20
+
+The `dispatch_once` at 0x100011b18 still runs; only the gate below it is skipped.
+
+Nothing else in the binary is touched: re-signing rewrites only the load-command words that size
+__LINKEDIT, plus the embedded signature (see --self-test check 2).
 
 Delivery (mirrors what this device already does for owner code):
 
@@ -105,7 +117,20 @@ PLIST_PROGRAM = '/usr/libexec/lockdownd'
 TRUST_OFFSET = 0x16278
 ORIGINAL_ENTRY = bytes.fromhex('ff8302d1f85f06a9')   # sub sp, sp, #0xa0 ; stp x24, x23, [sp, #0x60]
 PATCHED_ENTRY = bytes.fromhex('000080d2c0035fd6')    # mov x0, #0          ; ret
-PATCHED_CDHASH = '09ef339b9318174cebe36acfb7afe8ab03e761cc'
+PATCHED_CDHASH = '9bcb6afdcc10351b3e7a1c025a9edf71472d22e4'
+
+# create_cesm_context: the gate is 4 bytes and word-aligned, so no trampoline is needed either.
+CESM_OFFSET = 0x11b1c
+CESM_ORIGINAL = bytes.fromhex('20020034')            # cbz w0, 0x100011b60
+CESM_PATCHED = bytes.fromhex('01000014')             # b 0x100011b20
+
+# Every patch this script applies; --self-test proves these are the only executable bytes that move.
+PATCHES = (
+    {'symbol': 'ask_user_to_trust', 'address': '0x100016278', 'file_offset': TRUST_OFFSET,
+     'before': ORIGINAL_ENTRY, 'after': PATCHED_ENTRY},
+    {'symbol': 'create_cesm_context', 'address': '0x100011b1c', 'file_offset': CESM_OFFSET,
+     'before': CESM_ORIGINAL, 'after': CESM_PATCHED},
+)
 
 IDENTIFIER = 'com.apple.lockdownd'
 PAGE_SIZE = 4096                 # the original's CodeDirectory says 4K, and so does the kernel
@@ -132,6 +157,25 @@ def run(command, **kwargs):
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def patch_records():
+    """PATCHES as json-ready records (meta.json 'patch' and 'patches')."""
+    return [{'symbol': item['symbol'], 'address': item['address'],
+             'file_offset': '0x%x' % item['file_offset'],
+             'before': item['before'].hex(), 'after': item['after'].hex(),
+             'bytes': len(item['after'])} for item in PATCHES]
+
+
+def patched_indices():
+    """The file offsets whose byte actually differs once PATCHES is applied.
+
+    A window can hold a byte that reads the same before and after (0x00 in the middle of the
+    create_cesm_context branch), and such a byte cannot show up as "changed"."""
+    return sorted(item['file_offset'] + offset
+                  for item in PATCHES
+                  for offset, (before, after) in enumerate(zip(item['before'], item['after']))
+                  if before != after)
 
 
 def signature_blobs(path):
@@ -227,9 +271,12 @@ def load_source(root):
     if len(original) != ORIGINAL_BYTES or sha256(original) != ORIGINAL_SHA256:
         die('%s is not the pinned 21H461 lockdownd\n  want sha256 %s (%d bytes)\n  got  sha256 %s (%d bytes)'
             % (binary, ORIGINAL_SHA256, ORIGINAL_BYTES, sha256(original), len(original)))
-    if original[TRUST_OFFSET:TRUST_OFFSET + len(ORIGINAL_ENTRY)] != ORIGINAL_ENTRY:
-        die('%s: entry bytes at 0x%x are %s, not the pinned %s'
-            % (binary, TRUST_OFFSET, original[TRUST_OFFSET:TRUST_OFFSET + 8].hex(), ORIGINAL_ENTRY.hex()))
+    for item in PATCHES:
+        start = item['file_offset']
+        got = original[start:start + len(item['before'])]
+        if got != item['before']:
+            die('%s: %s bytes at 0x%x are %s, not the pinned %s'
+                % (binary, item['symbol'], start, got.hex(), item['before'].hex()))
     info = code_directory(signature_blobs(binary), binary)
     if info['cdhash'] != ORIGINAL_CDHASH:
         die('%s: original CDHash %s != pinned %s' % (binary, info['cdhash'], ORIGINAL_CDHASH))
@@ -244,15 +291,17 @@ def load_source(root):
 
 
 def patched_binary(original, destination, entitlements, control):
-    """Patch the entry, sign, and prove that nothing else in the executable moved.
+    """Patch every pinned window, sign, and prove that nothing else in the executable moved.
 
     The control is the *unpatched* copy signed the same way. codesign rewrites the __LINKEDIT sizes
     and the signature itself (that is where the new CDHash comes from), so the comparison that means
     something is "patched vs control": inside the executable region the two may differ in exactly the
-    8 patched bytes, and in one 32-byte page hash that lives past executable_limit (the first page's
-    CodeDirectory slot, changed by the patch by construction)."""
+    patched bytes, and in one 32-byte page hash that lives past executable_limit (the CodeDirectory
+    slot of each touched page, changed by the patch by construction)."""
     data = bytearray(original)
-    data[TRUST_OFFSET:TRUST_OFFSET + len(PATCHED_ENTRY)] = PATCHED_ENTRY
+    for item in PATCHES:
+        start = item['file_offset']
+        data[start:start + len(item['after'])] = item['after']
     destination.write_bytes(bytes(data))
     destination.chmod(0o755)
     control.write_bytes(original)
@@ -273,12 +322,17 @@ def patched_binary(original, destination, entitlements, control):
     if len(a) < limit or len(b) < limit:
         die('signed binary is shorter than its executable limit')
     changed = [index for index in range(limit) if a[index] != b[index]]
-    allowed = list(range(TRUST_OFFSET, TRUST_OFFSET + len(PATCHED_ENTRY)))
+    allowed = patched_indices()
     if changed != allowed:
-        die('signed output changed bytes %s in the executable; only %s (0x%x..0x%x) may change'
-            % ([hex(i) for i in changed], [hex(i) for i in allowed], allowed[0], allowed[-1]))
-    if a[TRUST_OFFSET:TRUST_OFFSET + len(PATCHED_ENTRY)] != PATCHED_ENTRY:
-        die('patched entry bytes do not read back')
+        windows = ', '.join('0x%x..0x%x' % (item['file_offset'],
+                                            item['file_offset'] + len(item['after']) - 1)
+                            for item in PATCHES)
+        die('signed output changed bytes %s in the executable; only %s may change'
+            % ([hex(i) for i in changed], windows))
+    for item in PATCHES:
+        start = item['file_offset']
+        if a[start:start + len(item['after'])] != item['after']:
+            die('patched %s bytes at 0x%x do not read back' % (item['symbol'], start))
     return info
 
 
@@ -321,8 +375,12 @@ def verify_addon(path, binary, job):
         if got_mode != mode or got_body != body:
             die('%s: entry %s does not match the staged file (mode %o vs %o)'
                 % (path, name, got_mode, mode))
-        if name == ADDON_BINARY and got_body[TRUST_OFFSET:TRUST_OFFSET + len(PATCHED_ENTRY)] != PATCHED_ENTRY:
-            die('%s: archived lockdownd does not carry the patched entry' % path)
+        if name == ADDON_BINARY:
+            for item in PATCHES:
+                start = item['file_offset']
+                if got_body[start:start + len(item['after'])] != item['after']:
+                    die('%s: archived lockdownd does not carry the patched %s at 0x%x'
+                        % (path, item['symbol'], start))
     # The overlay is mounted over the whole /usr/libexec directory, so anything else below
     # lockdown/ would hide a sealed daemon: the directory must carry this one file only.
     extra = sorted(name for name in entries if name.startswith('lockdown/') and name != ADDON_BINARY)
@@ -372,9 +430,8 @@ def build(root, base, output, stage):
     build_addon(base, output, binary.read_bytes(), job_bytes)
     meta = {
         'source': {'path': str(root / BINARY), 'sha256': ORIGINAL_SHA256, 'bytes': ORIGINAL_BYTES},
-        'patch': {'symbol': 'ask_user_to_trust', 'address': '0x100016278',
-                  'file_offset': '0x%x' % TRUST_OFFSET,
-                  'before': ORIGINAL_ENTRY.hex(), 'after': PATCHED_ENTRY.hex()},
+        'patch': patch_records()[0],
+        'patches': patch_records(),
         'binary': {'path': str(binary), 'sha256': sha256(binary.read_bytes()),
                    'bytes': binary.stat().st_size, 'cdhash': info['cdhash'],
                    'page_size': info['page_size'], 'identifier': info['identifier'],
@@ -397,8 +454,10 @@ def check(stage, base, output):
         if not path.is_file():
             die('missing %s; run the script without --check first' % path)
     binary = binary_path.read_bytes()
-    if binary[TRUST_OFFSET:TRUST_OFFSET + len(PATCHED_ENTRY)] != PATCHED_ENTRY:
-        die('%s does not carry the patched entry' % binary_path)
+    for item in PATCHES:
+        start = item['file_offset']
+        if binary[start:start + len(item['after'])] != item['after']:
+            die('%s does not carry the patched %s at 0x%x' % (binary_path, item['symbol'], start))
     info = code_directory(signature_blobs(binary_path), binary_path)
     if info['cdhash'] != PATCHED_CDHASH:
         die('%s: CDHash %s != pinned %s' % (binary_path, info['cdhash'], PATCHED_CDHASH))
@@ -443,9 +502,12 @@ def self_test(root, base, stage):
         check(meta['launchd']['label'] == 'com.apple.mobile.lockdown', 'launchd label')
         check(meta['launchd']['program'] == PROGRAM, 'launchd program')
 
-        # 1. The executable changed in exactly the 8 patched bytes (patched vs re-signed control).
+        # 1. The executable changed in exactly the patched bytes (patched vs re-signed control).
         binary = (work / 'stage' / ADDON_BINARY).read_bytes()
-        check(binary[TRUST_OFFSET:TRUST_OFFSET + len(PATCHED_ENTRY)] == PATCHED_ENTRY, 'patched entry')
+        for item in PATCHES:
+            start = item['file_offset']
+            check(binary[start:start + len(item['after'])] == item['after'],
+                  'patched %s at 0x%x reads back' % (item['symbol'], start))
         # The control is the unpatched original signed the same way, so the only difference left
         # between the two is the patch itself; the __LINKEDIT sizes and the signature move in both.
         control = work / 'control'
@@ -456,9 +518,9 @@ def self_test(root, base, stage):
         limit = code_directory(signature_blobs(signed), signed)['executable_limit']
         reference = control.read_bytes()
         changed = [index for index in range(limit) if binary[index] != reference[index]]
-        check(changed == list(range(TRUST_OFFSET, TRUST_OFFSET + len(PATCHED_ENTRY))),
-              'only the 8 patch bytes changed inside the executable (%d bytes differ)'
-              % len(changed))
+        check(changed == patched_indices(),
+              'only the %d patch bytes changed inside the executable (%d bytes differ)'
+              % (len(patched_indices()), len(changed)))
 
         # 2. Entitlements survive: the DER blob AMFI reads must be byte-identical to the original's.
         original_der = signature_blobs(root / BINARY)[CS_SLOT_DER_ENTITLEMENTS]

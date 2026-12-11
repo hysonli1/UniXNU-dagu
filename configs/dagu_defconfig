@@ -32,11 +32,18 @@ CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 # Owner Data: mount the packed scratch seed as /private/var through RamBlock. The
 # UUID is the APFS volume UUID inside UniXNU/.cache/firmware/data-21H461.dbr
 # (volume "Data"); rebuild the seed -> measure it again.
+# MEASURED 2026-12-10 from the seed this tree actually builds with: the APFS volume
+# superblock at .cache/firmware/data-21H461.dbr carries 31F4E510-89B3-4156-9374-1001A5C7B100
+# (three occurrences, big-endian uuid_t). It is also the value compiled into
+# gen/img/boot-v59-*.img, which mounted /private/var ("mount-complete volume Data").
+# The previous 054CA4E3-... in this line does not appear anywhere in that seed, so a
+# kernel built from it answers ENOENT in native_owner_data_prepare and never mounts
+# /private/var. Change both this line AND the seed together, never one of the two.
 # Off while the GPU probes run: the payload then carries no Data seed, so a regenerated
 # seed can never panic the boot at mount time.  Turn it back on for userland work.
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_NATIVE_RAM_BLOCK=y
-CONFIG_XNU_OWNER_DATA_VOLUME_UUID="054CA4E3-EF41-4B15-B869-0E8113AA52E0"
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="31F4E510-89B3-4156-9374-1001A5C7B100"
 CONFIG_XNU_SOURCE_STORAGE=y
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-bundle/libVirtioMmioBlock.a"
 # GPU（dagu）：GPU 目标文件不再并入 UFS 的静态库，改由内核独立 force_load。
