@@ -24,6 +24,7 @@ dagu-death-report.patch
 dagu-procdiag-export.patch
 dagu-filecat-export.patch
 dagu-data-mount-wait.patch
+dagu-bt-addon-mount.patch
 
 # ---- 生效条目说明 ----
 #
@@ -155,3 +156,23 @@ dagu-data-mount-wait.patch
 #     buflen 上限 DAGU_CAT_MAX=8192（内核与驱动两侧都 clamp）；每次调用只做一次 vn_rdwr，
 #     大文件由控制台按 offset 分段读，不在持 vnode 锁时循环。
 #     返回 0 时 *outlen=实读字节、*filesize=整文件长度；失败返回 vnode 调用的 errno，并把两者清 0。
+
+# dagu-bt-addon-mount.patch (45 行, 只动 kern_exec.c)
+#     Bluetooth Phase C-2：在 native_gpu_addon_prepare() 里（紧随 lockdown 挂载块、native_cryptex_os_view()
+#     之前）按 `bt-addon=1` 把 boot addon 带的两块用户态 overlay 联合挂到系统目录：
+#       M1 /private/var/ngpu/bt-lib → /usr/lib     keeper /usr/lib/dyld（sealed 下层仍可见），
+#                                                 上层校验 /usr/lib/QcaBTType0.dylib
+#       M2 /private/var/ngpu/bt-bin → /usr/sbin    keeper /usr/sbin/bluetoothd（stock 仍可见，即 C-2 没有换
+#                                                 bluetoothd），上层校验 /usr/sbin/BlueTool
+#     两个挂载共用 0x600 暂存（与 audio 同 offset；native_cryptex_os_view 从 0xa00 起，不冲突）。
+#     stage 语义沿用 native_gpu_addon_mount：1=源目录缺失直接返回（自门控，GPU/audio-only addon 零影响）、
+#     3=挂载完成、4=keeper 可见、5=上层件可见（M1/M2 期望都是 5/0）。
+#     四个全局 int dagu_bt_lib_stage / dagu_bt_lib_status / dagu_bt_bin_stage / dagu_bt_bin_status（非 static）
+#     供 USB 控制台诊断读取，经内核符号表导出；构建自检：xcrun nm -g bsd/kern/kern_exec.o 应为
+#     S _dagu_bt_lib_stage（同 audio 的 S _dagu_audio_hal_stage）。
+#     内核日志一行：`[dagu bt] mount lib=%d/%d bin=%d/%d`（grep "\[dagu bt\]"）。
+#     ⚠ 门控耦合：该块在 native_gpu_addon_prepare() 的 gpu-addon 早退之后，内核参数必须同时带 gpu-addon=1
+#     与 bt-addon=1；bt-addon 默认 0 = 整块完全跳过，镜像行为与 C-1 一致（回退只需去掉该 boot arg）。
+#     ⚠ QcaBTType0.dylib 与 BlueTool 从 owner Data 执行，CDHash 必须进 owner trust module：
+#     scripts/dagu/build-dagu-owner-trust.py --extra-cdhash <cdhash>（build-boot.sh 透传 GPU_EXTRA_CDHASH）。
+

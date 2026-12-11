@@ -16,3 +16,14 @@ gpu/a650_zap.mbn | firmware-qcom-soc_20261019-1_all.deb (Debian) | 0624d84e0ecc5
 gpu/device/a650_gmu.bin  | tablet /vendor/firmware (HyperOS 2.0.10.0) | df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c | Adreno740 GMU
 gpu/device/a650_sqe.fw   | tablet /vendor/firmware (HyperOS 2.0.10.0) | b4c27420fd6a5c6b511b254cc0fad8cdd40eea38ceb3418f895a1084f4460487 | Adreno740 CP/SQE
 gpu/device/a650_zap.elf  | tablet /vendor/firmware (HyperOS 2.0.10.0) | 8c914261b415a183cb0a22bb3892d1b2100aec101515a4e114b16a294afa4112 | ZAP (device signed)
+
+# QCA6390 Bluetooth firmware (M5 phase B). Both are read from the tablet's vendor partition
+# (/vendor/firmware_mnt/image, su) and are the only baseline this project accepts: they are the
+# pair the controller in this tablet was shipped with, so a patch that does not take is a fact
+# about our download and not about a third-party build. They stay out of the repository; the
+# build turns them into build/dagu-bluetooth/DaguBtFirmwareBlob.cpp after checking the digests
+# below (scripts/dagu/dagu-bluetooth.py, FIRMWARE_TLV_SHA256 / FIRMWARE_NVM_SHA256).
+# The names are derived, not guessed: soc 0x400a0200 -> rom_ver 0x20 (btqca.c:351-352), and the
+# CAF/Hastings branch names that pair htbtfw20.tlv + htnv20.bin.
+bt/htbtfw20.tlv | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | 37293f3583b9ebbbb6e7b5db7f3c8265bf732e4d56e10901a3ea5d93b6cb8968 | QCA6390 ROM patch (TLV, download_mode at offset 14)
+bt/htnv20.bin   | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | 7357f445b61276093820c8ec4a53e4988be286bbbc728b3e3527c5f146cfc182 | QCA6390 NVM tag list (tag 17 HCI, tag 27 DeepSleep)

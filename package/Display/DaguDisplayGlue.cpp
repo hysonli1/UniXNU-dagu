@@ -894,6 +894,12 @@ extern "C" VOID dagu_audio_probe(VOID) __attribute__((weak_import));
  * runs after the sensors probe because the battery temperature it obeys comes from the fuel gauge
  * that probe starts -- with no reading it falls back to its conservative 1.5 A row, never to a guess. */
 extern "C" VOID dagu_charging_init(VOID) __attribute__((weak_import));
+/* M5 Bluetooth Phase A (package/Bluetooth, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): weak
+ * like the three probes above, and gated by `dagu-bt` inside the probe (absent or 0 = the board
+ * default, where the call only records that the probe is available and touches no hardware). The
+ * controller is left alone until `bt.probe` arrives on the USB console, so this call site adds no
+ * boot risk on a build that does not opt in. */
+extern "C" VOID dagu_bt_probe_init(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_usb_debug_probe(void);
 extern "C" VOID dagu_power_halt_restart_init(void);
 
@@ -938,6 +944,10 @@ VOID native_legacy_display_late_probe(void)
 	// (package/Power/charging/). Runs once here, then the sensors hub's poll thread ticks it; the
 	// boot cycle is the one that turns the v59 measurement (3.0 A port, 500 mA limit) into the policy.
 	if (dagu_charging_init) dagu_charging_init();
+	// M5 Bluetooth Phase A: the SE5 UART stop-loss probe (package/Bluetooth/). `dagu-bt` is 0 on this
+	// board, so the call only parses the argument and returns without touching GCC/SE5/TLMM -- the
+	// controller is driven only when `bt.probe` is typed on the USB console.
+	if (dagu_bt_probe_init) dagu_bt_probe_init();
 	// Platform shutdown/restart via SM8250 PSCI 1.1 (package/Power/DaguPlatformReset.cpp).
 	dagu_power_halt_restart_init();
 

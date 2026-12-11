@@ -53,7 +53,12 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-
 # are only ever reached through weak imports (dagu_charging_init from Display/DaguDisplayGlue.cpp,
 # dagu_chg_handle_command from UsbDagu/DaguUsbCdc.cpp), so without -force_load the archive links and
 # every `chg.*` console command silently falls back to the null import.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a -Wl,-force_load,{tree}/build/dagu-sensors/libDaguSensors.a -Wl,-force_load,{tree}/build/dagu-charging/libDaguCharging.a -Wl,-force_load,{tree}/build/sheng-platform-power/libDaguPowerReset.a -Wl,-force_load,{tree}/build/dagu-audio/libDaguAudio.a -Wl,-force_load,{tree}/build/dagu-audio-hal/libDaguAudioHal.a"
+# M5 Bluetooth Phase A (package/Bluetooth, built by scripts/dagu/dagu-bluetooth.py): its two entry
+# points are only ever reached through weak imports (dagu_bt_probe_init from Display/DaguDisplayGlue.cpp,
+# dagu_bt_handle_command from UsbDagu/DaguUsbCdc.cpp), so without -force_load the archive links and
+# every `bt.*` console command silently falls back to the null import. `dagu-bt` stays 0 in
+# board.toml: the probe never touches the controller at boot, `bt.probe` runs it on demand.
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a -Wl,-force_load,{tree}/build/dagu-sensors/libDaguSensors.a -Wl,-force_load,{tree}/build/dagu-charging/libDaguCharging.a -Wl,-force_load,{tree}/build/dagu-bluetooth/libDaguBluetooth.a -Wl,-force_load,{tree}/build/sheng-platform-power/libDaguPowerReset.a -Wl,-force_load,{tree}/build/dagu-audio/libDaguAudio.a -Wl,-force_load,{tree}/build/dagu-audio-hal/libDaguAudioHal.a"
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
 # Bisect 2026-11-18: off again until the owner-cache round is understood; the
 # PMGR shim (ApplePMGRNub) had never actually been compiled into this board.

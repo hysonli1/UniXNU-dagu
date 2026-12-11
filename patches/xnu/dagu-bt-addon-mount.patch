@@ -1,0 +1,45 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7652,6 +7652,12 @@ int dagu_audio_hal_status = 0;
+  * as the two words above (the console kext reaches kernel globals by symbol) and printed once per mount. */
+ int dagu_lockdown_pairtrust_stage = 0;
+ int dagu_lockdown_pairtrust_status = 0;
++/* Bluetooth (phase C-2) union mount diagnostics: the USB console reaches these four words through the
++ * kernel symbol table, for the same reason as the pairs above. */
++int dagu_bt_lib_stage = 0;
++int dagu_bt_lib_status = 0;
++int dagu_bt_bin_stage = 0;
++int dagu_bt_bin_status = 0;
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -7714,6 +7720,29 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 		printf("[dagu pairtrust] /usr/libexec/lockdownd stage=%d status=%d\n",
+ 		    dagu_lockdown_pairtrust_stage, dagu_lockdown_pairtrust_status);
+ 	}
++	/* Bluetooth (phase C-2): the owner userland of the Bluetooth controller -- QcaBTType0.dylib, which
++	 * the Apple stack loads by name out of /usr/lib, and the patched bluetoothd plus BlueTool out of
++	 * /usr/sbin -- over the sealed system directories. The unions keep the sealed lower entries visible,
++	 * /usr/lib/dyld and /usr/sbin/notifyd: the one entry bt-bin deliberately shadows is bluetoothd, whose
++	 * stock 21H461 image tests kern.hv_vmm_present and has no LC_LOAD_DYLIB for QcaBTType0.dylib, so the
++	 * keeper probe has to name an entry this overlay never replaces. The overlay comes from the boot addon
++	 * (/private/var/ngpu/bt-lib and /private/var/ngpu/bt-bin, from native_gpu_addon_install) and both
++	 * mounts are self-gating: a source directory only exists when the addon really carried it, so a
++	 * GPU/audio-only addon is unaffected. The block sits after the gpu-addon gate, so the boot args carry
++	 * gpu-addon=1 next to bt-addon=1; without bt-addon=1 it is skipped and the image behaves like C-1. */
++	uint32_t bt_addon = 0;
++	if (PE_parse_boot_argn("bt-addon", &bt_addon, sizeof(bt_addon)) && bt_addon == 1) {
++		static const char bt_lib_source[] = "/private/var/ngpu/bt-lib", bt_lib_point[] = "/usr/lib";
++		static const char bt_bin_source[] = "/private/var/ngpu/bt-bin", bt_bin_point[] = "/usr/sbin";
++		native_gpu_addon_mount(p, scratch, 0x600, bt_lib_source, sizeof(bt_lib_source), bt_lib_point,
++		    sizeof(bt_lib_point), "/usr/lib/dyld", "/usr/lib/QcaBTType0.dylib", &dagu_bt_lib_stage,
++		    &dagu_bt_lib_status);
++		native_gpu_addon_mount(p, scratch, 0x600, bt_bin_source, sizeof(bt_bin_source), bt_bin_point,
++		    sizeof(bt_bin_point), "/usr/sbin/notifyd", "/usr/sbin/BlueTool", &dagu_bt_bin_stage,
++		    &dagu_bt_bin_status);
++		printf("[dagu bt] mount lib=%d/%d bin=%d/%d\n", dagu_bt_lib_stage, dagu_bt_lib_status,
++		    dagu_bt_bin_stage, dagu_bt_bin_status);
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
