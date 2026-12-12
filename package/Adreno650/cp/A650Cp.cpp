@@ -7,6 +7,14 @@
 #include "A650SmmuRegs.h"
 #include "A650Hwcg.h"
 #include "DebugUtil/DebugUtil.h"
+#include "DebugUtil/DebugTrace.h"
+
+#ifndef DAGU_GPU_KERNEL
+/* host 构建的缓冲区是按页对齐的 posix_memalign（见 AllocBuffer）：需要 <cstdlib> 与
+ * <cstring>。内核构建走 IOMallocContiguous，不需要这两个头。 */
+#include <cstdlib>
+#include <cstring>
+#endif
 
 #ifdef DAGU_GPU_KERNEL
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -168,6 +176,21 @@ constexpr UINT32 kA650Protect[39] = {
 static_assert(sizeof(kA650Protect) / sizeof(kA650Protect[0]) == 39, "a650_protect must have 39 entries");
 static_assert(sizeof(kAddrModeCntl) / sizeof(kAddrModeCntl[0]) == 12, "a650 has 12 *_ADDR_MODE_CNTL");
 
+#ifdef DAGU_GPU_KERNEL
+/* v116：boot-arg 的字符串比较。内核构建里 <cstring> 不一定在 include 路径上，而
+ * PE_parse_boot_argn 的字符串形式只会写出裸 token（"cpu"/"cp"/"0"/"1"），逐字
+ * 比较就够了。 */
+BOOL BootArgIs(const CHAR8 *value, const char *want)
+{
+    if (!value || !want) return FALSE;
+    UINT32 i = 0;
+    for (; want[i]; i++) {
+        if (value[i] != want[i]) return FALSE;
+    }
+    return value[i] == '\0';
+}
+#endif
+
 } // namespace
 
 A650Cp::A650Cp(GpuIo &io, GpuSmmu &smmu, const GpuPlatformData &data)
@@ -179,6 +202,13 @@ A650Cp::A650Cp(GpuIo &io, GpuSmmu &smmu, const GpuPlatformData &data)
      * 无锁（只会在并发提交时回到 P1-7 之前的老行为），但要大声报出来。 */
     ring_lock_ = IOLockAlloc();
     if (!ring_lock_) LOG_ERROR(TAG_GPU, GPU_CP, "IOLockAlloc(ring) failed; submit path is unlocked\n");
+    /* GAP-22 Phase 2：提交侧的串行化（切 CB0.TTBR0 + 入环 + 推 WPTR）。
+     * 与 ring_lock_ 分开是**故意**的：切表必须在"拿 ring 锁之前"完成（它要先等在途
+     * 工作退休，而等待期间不能霸占 ring 锁，否则自检/诊断路径会被一起堵住）。 */
+    dispatch_lock_ = IOLockAlloc();
+    if (!dispatch_lock_) {
+        LOG_ERROR(TAG_GPU, GPU_CP, "IOLockAlloc(dispatch) failed; per-VM submit is un-serialized\n");
+    }
 #endif
 }
 
@@ -196,10 +226,29 @@ VOID A650Cp::RingUnlock()
 #endif
 }
 
+VOID A650Cp::DispatchLock()
+{
+    /* 0x30 = 等 dispatch 锁的耗时：它把“切表 + 入环 + 推 WPTR 串行化”的开销直接
+     * 暴露成一条 trace（正常路径 ~0，跨 VM 时能看见真实排队）。 */
+    TRACE_SPAN_BEGIN(tDispatch);
+#ifdef DAGU_GPU_KERNEL
+    if (dispatch_lock_) IOLockLock(static_cast<IOLock *>(dispatch_lock_));
+#endif
+    TRACE_SPAN_END(tDispatch, TAG_GPU, GPU_CP, 0x30u, 0ull);
+}
+
+VOID A650Cp::DispatchUnlock()
+{
+#ifdef DAGU_GPU_KERNEL
+    if (dispatch_lock_) IOLockUnlock(static_cast<IOLock *>(dispatch_lock_));
+#endif
+}
+
 A650Cp::~A650Cp()
 {
 #ifdef DAGU_GPU_KERNEL
     if (ring_lock_) { IOLockFree(static_cast<IOLock *>(ring_lock_)); ring_lock_ = nullptr; }
+    if (dispatch_lock_) { IOLockFree(static_cast<IOLock *>(dispatch_lock_)); dispatch_lock_ = nullptr; }
 #endif
     FreeBuffer(&sqe_);
     FreeBuffer(&ring_);
@@ -232,7 +281,13 @@ BOOL A650Cp::AllocBuffer(Buffer *b, BYTES bytes, UINT64 iova)
     b->cpu = (void *)map->getVirtualAddress();
     b->pa = (UINT64)phys;
 #else
-    void *cpu = calloc(1, bytes);   /* host: WC has no meaning, plain memory stands in */
+    /* host: WC 没有意义，普通内存即可 —— 但**必须 4 KiB 对齐**：这个 pa 会真的写进
+     * 页表叶子，而 A650SmmuPageTable::Map 会拒绝非页对齐的 pa。以前的 calloc 因为
+     * host 单测一直用 MockSmmu（不看对齐）而没暴露；GAP-22 Phase 2 的切表单测需要
+     * 真 A650Smmu，所以这里按页表的要求给对齐内存。 */
+    void *cpu = nullptr;
+    if (posix_memalign(&cpu, (size_t)0x1000, (size_t)bytes) != 0 || !cpu) return false;
+    memset(cpu, 0, (size_t)bytes);
     if (!cpu) return false;
     b->cpu = cpu;
     b->pa = (UINT64)(UINTPTR)cpu;
@@ -437,9 +492,18 @@ Result A650Cp::SubmitMeInit()
     /* 入环 + kick 走同一把 ring 锁（此时 ready_ 尚为 false，SubmitGate 不适用）。
      * 注意：me_init 是**第一条** CP 包，想要它按顺序执行就必须等它被消费，
      * 所以这里既不能走 RingKick（带 fence 重试）也不能只写 WPTR 不等。 */
+    /* GAP-22 Phase 2：初始化阶段 active_vm_ 一定是 kKernelVm，这里的
+     * EnsureVmLocked 走快路径（零 MMIO）；写它是为了守住不变量：任何一次
+     * "把包塞进环"都必须在 dispatch_lock 下、且 CB0 已指向该包的地址空间。 */
+    DispatchLock();
+    Result r = EnsureVmLocked(kKernelVm);
+    if (r != Result::Ok) {
+        DispatchUnlock();
+        return r;
+    }
     RingLock();
     UINT32 end_wptr = 0;
-    Result r = RingEnqueue(packet, dwords, &end_wptr);
+    r = RingEnqueue(packet, dwords, &end_wptr);
     if (r == Result::Ok) {
         /* 只有写 CP_RB_WPTR 寄存器；memptrs 里没有 wptr 字段。 */
         io_.Barrier();
@@ -447,6 +511,7 @@ Result A650Cp::SubmitMeInit()
         io_.Barrier();
     }
     RingUnlock();
+    DispatchUnlock();
     if (r != Result::Ok) return r;
     LOG_DEBUG(TAG_GPU, GPU_CP, "me_init submitted: %u dwords, wptr=%u\n", dwords, end_wptr);
 
@@ -527,6 +592,425 @@ Result A650Cp::SubmitMeInit()
     return Result::Timeout;
 }
 
+/* ---- GAP-22 Phase 2：每进程地址空间的切表 ---------------------------------- */
+
+/* 把 CP 锁存成 poisoned_。**必须**在 dispatch_lock 外或内层锁内调用（这里只拿
+ * ring_lock_，锁序 dispatch → ring 合法）。dz 用它的场景都只有一个：切表/排空
+ * 出现了不能恢复的错误，之后任何提交都不能再发出去。 */
+Result A650Cp::EnsureVmLocked(UINT32 vm)
+{
+    /* kGmuVm 是 CB1 的地址空间，不能作为 CB0 的切表目标；未知的高位 VM 也不能
+     * （smmu_.ActivateVm 会拒，但这里先退一个明确的 Argument）。 */
+    if (vm != kKernelVm && vm < kFirstProcVm) return Result::Argument;
+
+    /* ---- v116：Cp 模式（CP_SMMU_TABLE_UPDATE 环内切表）---------------------
+     * 判据是 **ring_vm_**（环里已排队的最新目标 VM）而不是 active_vm_（CPU 上次写
+     * 进 CB0.TTBR0 的 VM）：环里可能已经排着"切到 X"的前导、CP 还没执行到它，此时
+     * 再排一笔到 X 的提交就是快路径（零前导、零 MMIO、零 drain）。
+     * 关键差别：这里**不**等 fence、**不**写 CB0.TTBR0 —— 表由 CP 在环内切，所以
+     * 跨进程提交不再有 5–8 ms 的 VmDrain 同步排空停顿。 */
+    if (ttbr_mode_ == TtbrSwitchMode::Cp) {
+        if (ring_vm_ == vm) return Result::Ok;
+        const UINT64 ttbr0 = smmu_.VmTtbr0(vm);
+        if (!ttbr0) {
+            /* 拿不到可编程的 TTBR0（VM 不存在 / 单 CB 回退）。**不要**在这里悄悄
+             * fallback 到 CPU 切表：模式是启动自检定下的，运行中换语义会让两种切表
+             * 记账互相矛盾，而且失败会让包在错误的地址空间里执行。 */
+            LOG_ERROR(TAG_GPU, GPU_CP,
+                      "cp table switch refused: vm=%u has no TTBR0 (unknown vm or single CB)\n",
+                      vm);
+            return Result::Argument;
+        }
+        pending_ttbr0_ = ttbr0;
+        pending_vm_ = vm;
+        cp_switch_pending_ = true;
+        LOG_DEBUG(TAG_GPU, GPU_CP,
+                  "cp table switch queued: %u -> %u ttbr0=0x%llx\n",
+                  ring_vm_, vm, (unsigned long long)ttbr0);
+        return Result::Ok;
+    }
+
+    /* Cpu 模式（默认）：快路径 = CB0 已经在该地址空间上 —— 零等待、零 MMIO、零 TLBI。
+     * 这是真机最热的一条路（同一进程连发几十笔），跨进程才走下面的慢路径。 */
+    if (active_vm_ == vm) return Result::Ok;
+
+    const UINT32 from_vm = active_vm_;
+    const UINT64 t0 = NowNs();
+    /* 0x31 = 慢路径（一次真实切表）耗时，arg0 = (from_vm << 16) | vm。 */
+    TRACE_SPAN_BEGIN(tSwitch);
+    /* 慢路径第 1 步：等**全部**在途工作退休。
+     * 为什么是"全部"而不是"最后一笔"：CB0.TTBR0 一换，之后所有翻译都走新表；而
+     * CP 可能还在执行上一笔提交里的 IB/ring 包（它们引用的是旧地址空间）。
+     * 只有 retired >= issued 才能保证"环里没有任何指向旧表的活跃工作"。
+     * WaitFenceTimeout 用的是 memptrs.fence（CP 写、CPU 只读），不读 GPU 寄存器，
+     * 所以 CP 挂死时这里也不会把 CPU 一起挂住。 */
+    const UINT32 issued = __atomic_load_n(&issued_seq_, __ATOMIC_ACQUIRE);
+    if (issued && memptrs_.cpu) {
+        const UINT32 retired = static_cast<const volatile UINT32 *>(memptrs_.cpu)[kFenceOffset / 4];
+        if (retired < issued) {
+            const Result drained = WaitFenceTimeout(issued, 2000000000ull);
+            if (drained != Result::Ok) {
+                RingLock();
+                __atomic_store_n(&poisoned_, true, __ATOMIC_RELEASE);
+                RingUnlock();
+                LOG_ERROR(TAG_GPU, GPU_CP,
+                          "vm switch refused: drain timed out (issued=%u retired=%u vm=%u %s) "
+                          "-> CB0.TTBR0 left untouched, CP poisoned\n",
+                          issued, retired, vm, ResultName(drained));
+                return drained;
+            }
+        }
+    }
+
+    /* 慢路径第 2 步：切 CB0.TTBR0（smmu 内部回读比对；**不做 TLBIALL**）。 */
+    const Result switched = smmu_.ActivateVm(vm);
+    if (switched != Result::Ok) {
+        RingLock();
+        __atomic_store_n(&poisoned_, true, __ATOMIC_RELEASE);
+        RingUnlock();
+        LOG_ERROR(TAG_GPU, GPU_CP,
+                  "vm switch failed: vm=%u (%s) -> CB0.TTBR0 write/readback broken, CP poisoned\n",
+                  vm, ResultName(switched));
+        return Result::SmmuFailed;
+    }
+    active_vm_ = vm;
+    /* 切表栅栏（P0）：CB0.TTBR0 已经换掉，CP 的 PFP 预取可能还停在旧地址空间。
+     * 下一笔入环的首包必须带 CP_WAIT_FOR_IDLE + CP_WAIT_FOR_ME。 */
+    vm_just_switched_ = true;
+    ++switch_count_;
+    (void)__atomic_add_fetch(&cpu_table_switches_, 1ull, __ATOMIC_RELAXED);
+    const UINT64 dt_ns = NowNs() - t0;
+    const UINT64 dt_us = dt_ns / 1000ull;
+    drain_us_total_ += dt_us;
+    if (dt_us > drain_us_max_) drain_us_max_ = dt_us;
+    LOG_DEBUG(TAG_GPU, GPU_CP,
+              "vm switch: %u -> %u in %llu us (switches=%llu)\n",
+              from_vm, vm, (unsigned long long)dt_us, (unsigned long long)switch_count_);
+    TRACE_SPAN_END(tSwitch, TAG_GPU, GPU_CP, 0x31u,
+                   ((UINT64)from_vm << 16) | (UINT64)vm);
+    return Result::Ok;
+}
+
+/* 关连接时把 CB0 从该 VM 上切走。调用点（A650UserClient 的销毁链）保证：
+ * 此时该连接的 BO 已经全部解映射、且 waitPendingWork 已经等过它的 lastFence_。
+ * 这里再兜一次底：只要还有未退休的 issued 就等 2 s；**无论等没等到**都尝试把
+ * TTBR0 切回 kernel_vm_ —— 绝不能让它指着即将被 DestroyVm 释放的根表
+ * （那会让下一次任何提交在已释放的物理页上走表）。 */
+VOID A650Cp::QuiesceAndDetachVm(UINT32 vm)
+{
+    DispatchLock();
+    /* 只要**任何一个**软件视角认为硬件还可能停在该 VM 上，就必须切走：
+     *   ring_vm_        — Cp 模式：环里最后一笔 CP_SMMU_TABLE_UPDATE 的目标；
+     *   active_vm_      — Cpu 模式：CPU 上次写进 CB0.TTBR0 的 VM；
+     *   smmu_.ActiveVm()— SMMU 自己记的活跃 VM（NoteActiveVm / ActivateVm 都会更新）。
+     * 三处取并集是**故意**冗余：任何一处漏判，DestroyVm 就会在硬件还指着该 VM 根表时
+     * 把表还给池（跨进程串显存 / panic）。 */
+    if (ring_vm_ == vm || active_vm_ == vm || smmu_.ActiveVm() == vm) {
+        if (!__atomic_load_n(&poisoned_, __ATOMIC_ACQUIRE) && memptrs_.cpu) {
+            const UINT32 issued = __atomic_load_n(&issued_seq_, __ATOMIC_ACQUIRE);
+            if (issued) {
+                const UINT32 retired =
+                    static_cast<const volatile UINT32 *>(memptrs_.cpu)[kFenceOffset / 4];
+                /* 还有未退休的提交：先等（最多 2 s）。等不到也照样切 —— 让 TTBR0
+                 * 继续指着一个马上要被释放的根表是更坏的结果。 */
+                if (retired < issued) {
+                    (void)WaitFenceTimeout(issued, 2000000000ull);
+                }
+            }
+        }
+        /* 环里所有引用该 VM 的包（Cp 模式的 CP_SMMU_TABLE_UPDATE + IB）此刻都已经
+         * 执行完毕，所以**只能**用 CPU MMIO 回切内核表：再往环里送一个切表包毫无
+         * 意义（正要 stop 这条连接），而且 CPU 写是唯一与"硬件此刻空闲"同步的手段。 */
+        const Result back = smmu_.ActivateVm(kKernelVm);
+        smmu_.NoteActiveVm(kKernelVm);
+        active_vm_ = kKernelVm;
+        ring_vm_ = kKernelVm;
+        pending_ttbr0_ = 0;
+        pending_vm_ = kKernelVm;
+        cp_switch_pending_ = false;
+        /* 回切内核表也是一次切表：下一笔入环首包同样需要栅栏。 */
+        vm_just_switched_ = true;
+        if (back == Result::Ok) {
+            ++switch_count_;
+            (void)__atomic_add_fetch(&cpu_table_switches_, 1ull, __ATOMIC_RELAXED);
+            LOG_DEBUG(TAG_GPU, GPU_CP, "vm detach: %u -> kernel (switches=%llu)\n",
+                      vm, (unsigned long long)switch_count_);
+        } else {
+            LOG_ERROR(TAG_GPU, GPU_CP,
+                      "vm detach failed: %u -> kernel (%s); CB0.TTBR0 may still point at a "
+                      "released root table\n", vm, ResultName(back));
+        }
+    }
+    DispatchUnlock();
+}
+
+VOID A650Cp::VmSwitchStats(UINT64 *switches, UINT64 *drain_us_total, UINT64 *drain_us_max) const
+{
+    if (switches) *switches = switch_count_;
+    if (drain_us_total) *drain_us_total = drain_us_total_;
+    if (drain_us_max) *drain_us_max = drain_us_max_;
+}
+
+/* ---- v116（Phase 2）：CP_SMMU_TABLE_UPDATE(0x53) 硬件环内切表 ---------------- */
+
+VOID A650Cp::SetTtbrSwitchMode(TtbrSwitchMode mode)
+{
+    /* 只在启动自检阶段定模式（发布边界之前、没有任何用户连接）。之后线程只读，
+     * 所以这里不需要原子写；真正并发的是两个统计计数器（见 CpTableSwitchStats）。 */
+    if (ttbr_mode_ == mode) return;
+    ttbr_mode_ = mode;
+    LOG_INFO(TAG_GPU, GPU_CP, "ttbr switch mode: %s\n",
+             mode == TtbrSwitchMode::Cp ? "cp (CP_SMMU_TABLE_UPDATE in ring)" : "cpu (drain + CPU MMIO)");
+}
+
+A650Cp::TtbrSwitchMode A650Cp::GetTtbrSwitchMode() const
+{
+    return ttbr_mode_;
+}
+
+VOID A650Cp::CpTableSwitchStats(UINT64 *cp_switches, UINT64 *cpu_switches) const
+{
+    if (cp_switches) {
+        *cp_switches = __atomic_load_n(const_cast<UINT64 *>(&cp_table_switches_), __ATOMIC_RELAXED);
+    }
+    if (cpu_switches) {
+        *cpu_switches = __atomic_load_n(const_cast<UINT64 *>(&cpu_table_switches_), __ATOMIC_RELAXED);
+    }
+}
+
+/* 9 词前导精确形状（dword 0..8）：
+ *   [0] CP_WAIT_FOR_IDLE(0x26, count=0)
+ *   [1] CP_WAIT_FOR_ME(0x13, count=0)
+ *   [2] CP_SMMU_TABLE_UPDATE(0x53, count=4)      ← 头字由 Pm4Type7 生成（含两段奇偶校验）
+ *   [3] lower_32_bits(ttbr0)
+ *   [4] upper_32_bits(ttbr0)                      ← [63:48] 是 ASID（SM8250 TCR.A1=0）
+ *   [5] contextidr = 0                            ← 与 kgsl / Adreno740 实现一致（ASID 在 TTBR0）
+ *   [6] cb_num     = 0                            ← GPU 用 CB0
+ *   [7] CP_WAIT_FOR_ME(0x13, count=0)
+ *   [8] CP_WAIT_FOR_IDLE(0x26, count=0)
+ * 依据：refs/.../adreno_iommu.c:254-303 _adreno_iommu_set_pt_v2_a6xx
+ * （_adreno_iommu_add_idle_cmds + cp_wait_for_me + cp_packet(CP_SMMU_TABLE_UPDATE,4)
+ *  [lo, hi, contextidr, cb_num] + cp_wait_for_me + _adreno_iommu_add_idle_cmds），
+ * 以及 UniXNU/drivers/Adreno740/NativeAdrenoRing.cpp:225-227 的同一编码
+ * （update = {ttbr0 lo, ttbr0 hi, 0, 0}）。头字一律走 A650Pm4.h 的 Pm4Type7，
+ * 绝不手写，保证与其余包的奇偶校验位完全同源。 */
+UINT32 A650Cp::BuildCpTableUpdate(UINT32 *pkt, UINT64 ttbr0) const
+{
+    UINT32 n = 0;
+    pkt[n++] = Pm4Type7(0x26u, 0);      /* CP_WAIT_FOR_IDLE */
+    pkt[n++] = Pm4Type7(0x13u, 0);      /* CP_WAIT_FOR_ME   */
+    pkt[n++] = Pm4Type7(0x53u, 4);      /* CP_SMMU_TABLE_UPDATE：ttbr0 lo/hi + contextidr + cb_num */
+    pkt[n++] = (UINT32)(ttbr0 & 0xffffffffull);
+    pkt[n++] = (UINT32)(ttbr0 >> 32);   /* 高 32 位里含 [63:48] 的 ASID */
+    pkt[n++] = 0u;                      /* contextidr */
+    pkt[n++] = 0u;                      /* cb_num（CB0） */
+    pkt[n++] = Pm4Type7(0x13u, 0);      /* CP_WAIT_FOR_ME   */
+    pkt[n++] = Pm4Type7(0x26u, 0);      /* CP_WAIT_FOR_IDLE */
+    return n;
+}
+
+VOID A650Cp::CommitCpTableUpdateLocked()
+{
+    if (!cp_switch_pending_) return;
+    const UINT32 vm = pending_vm_;
+    const UINT64 ttbr0 = pending_ttbr0_;
+    ring_vm_ = vm;
+    cp_switch_pending_ = false;
+    pending_ttbr0_ = 0;
+    pending_vm_ = kKernelVm;
+    /* 9 词前导自带首尾 WAIT_FOR_IDLE/ME，所以这里**不再**需要 Cpu 模式的 2 词栅栏。 */
+    vm_just_switched_ = false;
+    ++switch_count_;
+    (void)__atomic_add_fetch(&cp_table_switches_, 1ull, __ATOMIC_RELAXED);
+    /* 软件侧"当前活跃 VM"跟着 CP 走：只更新记录，**不写 MMIO**。 */
+    smmu_.NoteActiveVm(vm);
+    /* 0x31 的 GPU_CP 号段（0x30-0x3f）：Cpu 模式下 arg0 = 一次 drain 的微秒数；
+     * Cp 模式没有 drain，这里 arg0 记本次由 CP 写进 CB0.TTBR0 的 64 位值。 */
+    TRACE_MARK(TAG_GPU, GPU_CP, 0x31u, ttbr0);
+    LOG_DEBUG(TAG_GPU, GPU_CP,
+              "cp table switch: -> vm=%u ttbr0=0x%llx (cp_switches=%llu)\n",
+              vm, (unsigned long long)ttbr0,
+              (unsigned long long)__atomic_load_n(&cp_table_switches_, __ATOMIC_RELAXED));
+}
+
+Result A650Cp::FlushPendingCpTableUpdateLocked()
+{
+    if (!cp_switch_pending_) return Result::Ok;
+    UINT32 pkt[9] = {0};
+    const UINT32 dwords = BuildCpTableUpdate(pkt, pending_ttbr0_);
+    const Result r = SubmitGate(pkt, dwords);
+    if (r == Result::Ok) {
+        CommitCpTableUpdateLocked();
+    } else {
+        /* 没进环 / CP 没消费：硬件没有任何变化，撤销 pending 即可（下一笔重发）。 */
+        cp_switch_pending_ = false;
+        pending_ttbr0_ = 0;
+        pending_vm_ = kKernelVm;
+    }
+    return r;
+}
+
+/* ---------------------------------------------------------------------------
+ * v116 实证探针：只跑一次（启动自检），失败不污染引擎。
+ * 为什么必须"回读硬件"而不是"信任我们写进去了"：CP_SMMU_TABLE_UPDATE 是 SQE 解码
+ * 的包，CP 完全可能因为固件版本 / 权限 / 包形状而静默丢弃它（rptr 照常前进、没有
+ * fault）。只有 CB0.TTBR0 的实时回读能证明表真的换了 —— 否则我们会把一个永远不切表
+ * 的 Cp 模式带到用户态，比 5–8 ms 的 drain 糟糕得多。
+ * ------------------------------------------------------------------------ */
+BOOL A650Cp::ProbeCpTableSwitch(UINT32 test_vm)
+{
+    if (!ready_) return false;
+    const UINT64 target = smmu_.VmTtbr0(test_vm);
+    const UINT64 kern = smmu_.VmTtbr0(kKernelVm);
+    if (!target || !kern || target == kern) {
+        LOG_WARN(TAG_GPU, GPU_CP,
+                 "cp: CP_SMMU_TABLE_UPDATE probe skipped (vm=%u ttbr0=0x%llx kern=0x%llx%s)\n",
+                 test_vm, (unsigned long long)target, (unsigned long long)kern,
+                 (target && kern) ? " (identical encodings)" : " (no TTBR0 encoding)");
+        return false;
+    }
+
+    DispatchLock();
+    /* ① 先让流水线空下来：在途 IB 必须在切表之前执行完，否则它们会在**新表**下被
+     *    解释（探针只跑一次，慢一点无所谓，正确性优先）。 */
+    const UINT32 issued = __atomic_load_n(&issued_seq_, __ATOMIC_ACQUIRE);
+    if (issued && memptrs_.cpu) {
+        const UINT32 retired =
+            static_cast<const volatile UINT32 *>(memptrs_.cpu)[kFenceOffset / 4];
+        if (retired < issued) {
+            const Result drained = WaitFenceTimeout(issued, 2000000000ull);
+            if (drained != Result::Ok) {
+                DispatchUnlock();
+                LOG_WARN(TAG_GPU, GPU_CP,
+                         "cp: CP_SMMU_TABLE_UPDATE probe FAILED (pipeline did not drain: %s), "
+                         "fallback to CPU switch\n", ResultName(drained));
+                return false;
+            }
+        }
+    }
+
+    /* ② 把 9 词切表包送进环并等 CP 消费。这里用 RingEnqueue/RingKick 而不是
+     *    SubmitGate：SubmitGate 在超时会顺手锁存 poisoned_ 并跑一次 MMIO 诊断，而
+     *    探针失败**不能**污染引擎（失败只是安全地退回 CPU 模式）。 */
+    UINT32 pkt[9] = {0};
+    const UINT32 dwords = BuildCpTableUpdate(pkt, target);
+    Result r;
+    RingLock();
+    {
+        UINT32 want = 0;
+        r = RingEnqueue(pkt, dwords, &want);
+        if (r == Result::Ok) r = RingKick(want);
+    }
+    RingUnlock();
+
+    /* ③ 回读硬件 CB0.TTBR0 —— 唯一实证。 */
+    const UINT64 observed = (r == Result::Ok) ? smmu_.ReadCbTtbr0() : 0ull;
+
+    /* ④ 无论匹配与否，立刻恢复内核页表：临时 VM 马上要被销毁，CB0 绝不能留在它上面。
+     *    走 CPU MMIO（ActivateVm 自带写后回读比对），即使 CP 路径坏了也有兜底。 */
+    const Result back = smmu_.ActivateVm(kKernelVm);
+    smmu_.NoteActiveVm(kKernelVm);
+    active_vm_ = kKernelVm;
+    ring_vm_ = kKernelVm;
+    pending_ttbr0_ = 0;
+    pending_vm_ = kKernelVm;
+    cp_switch_pending_ = false;
+    vm_just_switched_ = false;
+    if (back == Result::Ok) {
+        (void)__atomic_add_fetch(&cpu_table_switches_, 1ull, __ATOMIC_RELAXED);
+    }
+    DispatchUnlock();
+
+    if (r != Result::Ok) {
+        LOG_WARN(TAG_GPU, GPU_CP,
+                 "cp: CP_SMMU_TABLE_UPDATE probe FAILED (submit %s), fallback to CPU switch\n",
+                 ResultName(r));
+        return false;
+    }
+    if (back != Result::Ok) {
+        /* 内核页表都没能恢复：这已经不是"切表包不支持"，而是 SMMU 写口坏了。
+         * 失败关闭 —— 绝不把引擎交给 Cp 模式。 */
+        LOG_ERROR(TAG_GPU, GPU_CP,
+                  "cp: probe could not restore kernel TTBR0 (%s); keeping CPU switch mode\n",
+                  ResultName(back));
+        return false;
+    }
+    if (observed == target) {
+        (void)__atomic_add_fetch(&cp_table_switches_, 1ull, __ATOMIC_RELAXED);
+        LOG_INFO(TAG_GPU, GPU_CP,
+                 "cp: CP_SMMU_TABLE_UPDATE probe PASSED (ttbr0=0x%llx)\n",
+                 (unsigned long long)observed);
+        return true;
+    }
+    LOG_WARN(TAG_GPU, GPU_CP,
+             "cp: CP_SMMU_TABLE_UPDATE probe FAILED (want=0x%llx got=0x%llx), "
+             "fallback to CPU switch\n",
+             (unsigned long long)target, (unsigned long long)observed);
+    return false;
+}
+
+/* 启动自检入口。语义：**只有实证通过才用 CP 切表**。
+ *   dagu-gpu-ttbr=cpu / =0        → 强制 Cpu（不探测，旧路径 100% 保持）；
+ *   dagu-gpu-ttbr=cp  / =1 / 缺省 → 建临时 VM → ProbeCpTableSwitch → 销毁；
+ *   任何一步失败（建不出 VM、探针失败、回读不匹配）→ fail-closed 维持 Cpu。
+ * 临时 VM 用 CreateVm("ttbr-probe") 分配、DestroyVm 回收：它只含共享的内核子树，
+ * 但已经是一份**独立根表 + 独立 ASID**，足以验证"CP 能把 CB0 切到另一张表"。 */
+BOOL A650Cp::StartupTtbrProbe()
+{
+#ifdef DAGU_GPU_KERNEL
+    if (!ready_) return false;
+    /* 已有的显式选择（重复调用时）：已经定成 Cp 就直接返回，不重复建/销 VM。 */
+    if (ttbr_mode_ == TtbrSwitchMode::Cp) return true;
+
+    CHAR8 want[16] = {0};
+    const BOOL has_arg = PE_parse_boot_argn("dagu-gpu-ttbr", want, sizeof(want));
+    if (has_arg && (BootArgIs(want, "cpu") || BootArgIs(want, "0"))) {
+        SetTtbrSwitchMode(TtbrSwitchMode::Cpu);
+        LOG_INFO(TAG_GPU, GPU_CP,
+                 "dagu-gpu-ttbr=%s: CPU table switching forced (no probe)\n", want);
+        return false;
+    }
+    if (has_arg && !BootArgIs(want, "cp") && !BootArgIs(want, "1")) {
+        LOG_WARN(TAG_GPU, GPU_CP,
+                 "dagu-gpu-ttbr=%s unknown (cpu|cp|0|1); probing CP table switch anyway\n", want);
+    }
+
+    UINT32 probe_vm = kKernelVm;
+    const Result created = smmu_.CreateVm(0, "ttbr-probe", &probe_vm);
+    if (created != Result::Ok || probe_vm == kKernelVm) {
+        SetTtbrSwitchMode(TtbrSwitchMode::Cpu);
+        LOG_WARN(TAG_GPU, GPU_CP,
+                 "cp table switch probe skipped (temporary vm unavailable: %s); CPU mode stays\n",
+                 ResultName(created));
+        return false;
+    }
+    const BOOL ok = ProbeCpTableSwitch(probe_vm);
+    smmu_.DestroyVm(probe_vm);
+    if (ok) {
+        SetTtbrSwitchMode(TtbrSwitchMode::Cp);
+        LOG_INFO(TAG_GPU, GPU_CP,
+                 "ttbr switch mode: cp (probe vm=%u passed; VmDrain removed from cross-process submit)\n",
+                 probe_vm);
+    } else {
+        SetTtbrSwitchMode(TtbrSwitchMode::Cpu);
+        LOG_INFO(TAG_GPU, GPU_CP, "ttbr switch mode: cpu (fail-closed after failed probe)\n");
+    }
+    return ok;
+#else
+    /* host 构建没有 PE、也没有真正的 CB0.TTBR0 写口：不探测，行为与 v115b 一致。 */
+    return false;
+#endif
+}
+
+/* P0 止血遥测：WPTR 写 / fenced 重试 / 最终失败。三个计数器都由 __atomic_add_fetch
+ * 递增，这里只取一份 relaxed 快照（遥测不要求跨字段一致，也不许在这条路径上加锁）。 */
+VOID A650Cp::WptrRetryStats(UINT64 *writes, UINT64 *retries, UINT64 *fails) const
+{
+    if (writes) *writes = __atomic_load_n(const_cast<UINT64 *>(&wptr_writes_), __ATOMIC_RELAXED);
+    if (retries) *retries = __atomic_load_n(const_cast<UINT64 *>(&wptr_retries_), __ATOMIC_RELAXED);
+    if (fails) *fails = __atomic_load_n(const_cast<UINT64 *>(&wptr_fails_), __ATOMIC_RELAXED);
+}
+
 Result A650Cp::Init()
 {
     if (ready_) return Result::Ok;
@@ -581,7 +1065,8 @@ Result A650Cp::Init()
 
     r = SubmitMeInit();
     if (r != Result::Ok) return r;
-    poisoned_ = false;
+    __atomic_store_n(&poisoned_, false, __ATOMIC_RELEASE);
+    vm_just_switched_ = false;   /* 初始化期的 TTBR0 写入不需要栅栏 */
     poison_rejects_ = 0;
     ring_full_logs_ = 0;
     /* M5 补强：异步停滞诊断状态必须从"没有任何未退休提交"起步。上一次生命周期

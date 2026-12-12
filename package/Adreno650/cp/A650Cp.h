@@ -22,11 +22,52 @@ public:
     /* True when CP_RB_RPTR reached CP_RB_WPTR: the CP really executed the ring. */
     BOOL Consumed() const { return consumed_; }
     UINT32 Wptr() const { return wptr_; }
-    /* CP_RB_WPTR 的 GMU fenced-write 重试计数（只读诊断）。
-     * 读不到 GMU_AHB_FENCE_STATUS（例如与 GMU 一起崩溃）时为 -1。 */
-    INT32 WptrRetries() const { return wptr_retries_; }
+    /* CP_RB_WPTR 的 GMU fenced-write 重试计数（单次诊断值）。
+     * 读不到 GMU_AHB_FENCE_STATUS（GMU/AHB 失联）时为 -1；生命周期累计量见
+     * WptrRetryStats()。 */
+    INT32 WptrRetries() const { return wptr_retries_diag_; }
     UINT32 RptrReadback() const { return rptr_; }
-    bool IsPoisoned() const override { return poisoned_; }
+    /* S-9：poisoned_ 是跨线程熔断位（提交者 / 销毁链 / 诊断都读），必须原子访问。 */
+    bool IsPoisoned() const override
+    {
+        return __atomic_load_n(const_cast<bool *>(&poisoned_), __ATOMIC_ACQUIRE);
+    }
+    /* ---- GAP-22 Phase 2：每进程地址空间（VM）------------------------------
+     * SubmitIbsVm 在 dispatch_lock 下把 CB0.TTBR0 切到目标 VM 再入环：
+     *   - 同一 VM 连发：快路径，零 MMIO、零 TLBI（switch_count 不增）；
+     *   - 跨 VM：先等上一笔 issued 的全部工作 retire，再写 TTBR0（不做 TLBIALL，
+     *     每进程独立 ASID 由硬件隔离 TLB）；drain 超时/切表失败一律 fail-closed
+     *     （poisoned_ = true，绝不把包发进错误的地址空间）。
+     * 锁序铁律（永远从上往下）：dispatch_lock_ → ring_lock_ → A650Smmu::lock_
+     *   → A650SmmuPageTable::lock_ → A650PtPool::lock_。 */
+    Result SubmitIbsVm(UINT32 vm, const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
+                       UINT32 seq, UINT32 *fence_out) override;
+    VOID QuiesceAndDetachVm(UINT32 vm) override;
+    VOID VmSwitchStats(UINT64 *switches, UINT64 *drain_us_total,
+                       UINT64 *drain_us_max) const override;
+    /* P0 止血遥测：CP_RB_WPTR 写入 / fenced 重试 / 最终失败的生命周期计数。 */
+    VOID WptrRetryStats(UINT64 *writes, UINT64 *retries, UINT64 *fails) const override;
+    VOID DumpTimeoutDiag() override { RingTimeoutDiag(wptr_); }
+    /* 当前 CB0.TTBR0 指向的 VM（kKernelVm = 没有连接在提交）。 */
+    UINT32 ActiveVmForTest() const { return active_vm_; }
+    /* ---- v116（Phase 2）：CP_SMMU_TABLE_UPDATE(0x53) 硬件环内切表 ------------
+     * Cpu 模式（默认，v115b 语义 100% 不变）：跨 VM 提交先 drain（等 issued 全部
+     * retire）再由 CPU 写 CB0.TTBR0；
+     * Cp 模式（启动自检实证通过才启用）：跨 VM 提交**不 drain、不写 MMIO**，而是把
+     * 9 词 CP_SMMU_TABLE_UPDATE 前导塞进本次提交的 PM4 包最前面，由 CP 在取新地址
+     * 空间的 IB 之前自己切表（adreno_iommu.c:254-303 的 _adreno_iommu_set_pt_v2_a6xx）。
+     * 收益：消除跨进程提交时 5–8 ms 的 VmDrain 同步排空停顿。 */
+    VOID SetTtbrSwitchMode(TtbrSwitchMode mode) override;
+    TtbrSwitchMode GetTtbrSwitchMode() const override;
+    /* 实证探针：单次 CP_SMMU_TABLE_UPDATE(test_vm) → 回读 CB0.TTBR0 → 无论成败
+     * 立刻 CPU 切回内核页表。仅当回读逐位等于目标 TTBR0 才返回 true。 */
+    BOOL ProbeCpTableSwitch(UINT32 test_vm) override;
+    VOID CpTableSwitchStats(UINT64 *cp_switches, UINT64 *cpu_switches) const override;
+    /* 启动自检（幂等）：解析 dagu-gpu-ttbr（cpu/0 强制 CPU；cp/1/缺省启用探测）→
+     * 建临时 VM → ProbeCpTableSwitch → 销毁临时 VM。成功才切 Cp 模式；任何一步失败
+     * 都 fail-closed 维持 Cpu 模式。RingStart 里自动跑一次；发布路径若想在 per-proc
+     * 隔离自检之后再确认一次，也可以直接调它。 */
+    BOOL StartupTtbrProbe();
     /* 异步停滞判据（M5 补强）：issued 水位在前进、CP 却这么久一次 fence 都没写回，
      * 视为异步挂死。**这是熔断门限，不是等待时间**：正常帧的 fence 是毫秒级。 */
     static constexpr UINT64 kAsyncStallNs = 1000000000ull;
@@ -51,6 +92,13 @@ public:
     /* 拨表：> 0 = 用这个纳秒值当"现在"（0 = 恢复真实时钟）。停滞判据要跨过
      * kAsyncStallNs，host 上既没有 1 秒可等，也不该真等。 */
     VOID HostSetNowNsForTest(UINT64 now_ns) { host_now_ns_ = now_ns; }
+    /* v116：Cp 模式的快路径判据（环里已排队的最新目标 VM）。 */
+    UINT32 RingVmForTest() const { return ring_vm_; }
+    /* 假 CP：让 RingKick 在写 WPTR 之后立刻把 memptrs[0]（CP 写的 rptr shadow）推到
+     * want，等价于"CP 已经把这一包消费完"。host 没有 CP，而 ProbeCpTableSwitch 的
+     * 入环等待走的是 RingKick（不是 SubmitMeInit 的双读判据）；不注入这一步，任何
+     * "强制等 CP 消费"的路径在 host 上都只能超时。默认关闭。 */
+    VOID SetHostAutoConsumeForTest(BOOL on) { host_auto_consume_ = on; }
 #endif
 
 private:
@@ -71,6 +119,12 @@ private:
     Result SubmitMeInit();
     /* 把一段 PM4 追加到 ring、推进 wptr 并等 CP 消费。 */
     Result RingSubmit(const UINT32 *pkt, UINT32 dwords);
+    /* 构造一笔 SubmitIbs 的完整 PM4 包（含切表栅栏）。**dispatch_lock_ 内、
+     * EnsureVmLocked 之后**调用（那时 vm_just_switched_ 才是本次切表的真实结果）；
+     * 返回词数，容量上限见 A650Submit.cpp 的 kPktWords。 */
+    UINT32 BuildSubmitPacket(UINT32 *pkt, BOOL vm_fence, const UINT64 *iovas,
+                             const UINT32 *bytes, UINT32 count, UINT32 seq,
+                             UINT32 *scratch_seq_idx, UINT32 *fence_seq_idx);
     /* 自检：让 CP 真的写一块内存（CP_MEM_WRITE），CPU 读回校验。
      * 这一步证明的不只是"CP 会消费 ring"，而是"CP 能取指、解码、并访问内存"。 */
     Result SelfTest() override;
@@ -96,8 +150,38 @@ private:
      * 超时 MMIO 诊断一律在锁**外**做（见 SubmitGate），避免诊断卡总线时死锁。 */
     VOID RingLock();
     VOID RingUnlock();
+    /* 提交侧的串行化（GAP-22 Phase 2）：保证「切 CB0.TTBR0」与「入环 + 推 WPTR」
+     * 是一个原子步骤。IOLock 在 XNU 里**非递归**，所以它有一条硬纪律：只允许
+     * "入口拿一次、出口放一次"，任何路径都不得在持锁期间再次调用带 DispatchLock
+     * 的函数（SelfTest → RingSubmit → SubmitFence → RingSubmit 是**串行**的两次
+     * 加锁，不是嵌套）。 */
+    VOID DispatchLock();
+    VOID DispatchUnlock();
+    /* **调用方已持 dispatch_lock_、且未持 ring_lock_**：
+     *   快路径：active_vm_ == vm → 立刻返回（零等待 / 零 MMIO / 零 TLBI）；
+     *   慢路径：等 issued 水位上的全部工作 retire → smmu_.ActivateVm(vm)。
+     * 任何一步失败都把 CP 锁存成 poisoned_ 并返回错误 —— 绝不写一半 TTBR0 就继续
+     * 往环里塞包（那会让包在**别人的**地址空间里执行）。 */
+    Result EnsureVmLocked(UINT32 vm);
+    /* v116：把 9 词 CP_SMMU_TABLE_UPDATE 前导写进 pkt，返回词数（恒 9）。
+     * 逐字对应 adreno_iommu.c:254-303 的 a6xx 序列：WAIT_FOR_IDLE / WAIT_FOR_ME /
+     * (0x53, count=4)[ttbr0 lo, hi, contextidr, cb_num] / WAIT_FOR_ME / WAIT_FOR_IDLE。
+     * （kgsl 在切表前还夹一条 perfctr SRAM init 的 TYPE4；那是"清性能计数器"的路由，
+     * 与切表本身无关，A650 的 perfctr 由 hw_init 配。） */
+    UINT32 BuildCpTableUpdate(UINT32 *pkt, UINT64 ttbr0) const;
+    /* **dispatch_lock_ 内、前导已成功入环且 WPTR 已推出去之后**调用：把 ring_vm_ 记成
+     * 新的目标 VM、清 pending、抬 cp 切表计数并同步 smmu 的软件活跃 VM。 */
+    VOID CommitCpTableUpdateLocked();
+    /* Cp 模式下把待发前导作为**独立包**先入环并等 CP 消费（RingSubmit 的"任意包"
+     * 路径没有 prologue 可以插）。**dispatch_lock_ 内**调用。 */
+    Result FlushPendingCpTableUpdateLocked();
     /* 锁内只做内存部分：搬词、推 wptr_。不碰寄存器、不等待。 */
     Result RingEnqueue(const UINT32 *pkt, UINT32 dwords, UINT32 *end_wptr);
+    /* 切表栅栏（P0）：刚切完 CB0.TTBR0 时，把 CP_WAIT_FOR_IDLE(0x26) + CP_WAIT_FOR_ME(0x13)
+     * 作为一个 2 词同步包先入环，让 PFP/ME 在取**新地址空间**的 IB 之前严格同步。
+     * SubmitIbs 把它接在自己的 prologue 里；本函数是给 RingSubmit（自检/诊断“任意包”）
+     * 用的独立同步包。**调用方已持 dispatch_lock_、未持 ring_lock_**；成功才清标志。 */
+    Result EmitVmSwitchFence();
     /* 环空间判据（**持 RingLock 调用**）：够 dwords 返回 Ok，满返回 Busy，
      * 参数/缓冲区未就绪返回 Argument；rptr 越界返回 Fault（并锁存 poisoned_）。
      * 除了故障锁存之外不推进任何状态。
@@ -138,7 +222,7 @@ private:
     UINT32 rptr_ = 0;
     BOOL consumed_ = false;
     BOOL ready_ = false;
-    bool poisoned_ = false;
+    bool poisoned_ = false;            /* 只经 __atomic_* 访问（S-9 数据竞争） */
     UINT32 poison_rejects_ = 0;
     UINT32 ring_full_logs_ = 0;
     UINT32 last_seq_ = 0;
@@ -155,6 +239,7 @@ private:
     bool stall_diag_done_ = false;
 #ifndef DAGU_GPU_KERNEL
     UINT64 host_now_ns_ = 0;   /* host 单测拨表；内核没有这个成员 */
+    BOOL host_auto_consume_ = false;   /* 见 SetHostAutoConsumeForTest */
 #endif
     UINT32 last_ib_count_ = 0;
     UINT64 last_ib0_iova_ = 0;
@@ -162,8 +247,33 @@ private:
     /* ring 互斥。kernel 下是 IOLock，host 测试下为 nullptr（单线程，不需要）。
      * 构造/析构对称分配/释放（见 A650Cp.cpp）。 */
     void *ring_lock_ = nullptr;
-    /* WPTR 写重试计数（诊断用）；-1 = 读不到 GMU fence 状态。 */
-    INT32 wptr_retries_ = 0;
+    /* GAP-22 Phase 2：提交侧串行化（切表 + 入环 + WPTR）。同一套构造/析构纪律。 */
+    void *dispatch_lock_ = nullptr;
+    /* CB0.TTBR0 当前指向的 VM（受 dispatch_lock_ 保护）与切换遥测。 */
+    UINT32 active_vm_ = kKernelVm;
+    UINT64 switch_count_ = 0;
+    UINT64 drain_us_total_ = 0;
+    UINT64 drain_us_max_ = 0;
+    /* ---- v116：CP 环内切表 ------------------------------------------------
+     * ttbr_mode_ 在发布边界之前由 StartupTtbrProbe 定下（此后不再改）；
+     * ring_vm_/pending_* 全部受 dispatch_lock_ 保护。 */
+    TtbrSwitchMode ttbr_mode_ = TtbrSwitchMode::Cpu;
+    UINT32 ring_vm_ = kKernelVm;       /* 环里已排队的最新目标 VM（Cp 快路径判据） */
+    UINT64 pending_ttbr0_ = 0;         /* Cp 模式：本笔提交要切的 64 位 TTBR0 */
+    UINT32 pending_vm_ = kKernelVm;    /* pending_ttbr0_ 对应的 VM */
+    bool cp_switch_pending_ = false;   /* Cp 模式：BuildSubmitPacket 要插 9 词前导 */
+    UINT64 cp_table_switches_ = 0;     /* 只经 __atomic_* 递增/读取 */
+    UINT64 cpu_table_switches_ = 0;
+    /* WPTR 写重试计数（单次诊断值）；-1 = 读不到 GMU fence 状态。 */
+    INT32 wptr_retries_diag_ = 0;
+    /* P0 止血遥测：累计写入 / fenced 重试 / 最终失败次数（__atomic 递增，锁外可读）。 */
+    UINT64 wptr_writes_ = 0;
+    UINT64 wptr_retries_ = 0;
+    UINT64 wptr_fails_ = 0;
+    /* 切表栅栏：EnsureVmLocked / QuiesceAndDetachVm 刚改过 CB0.TTBR0 就置位，下一笔
+     * 入环的首包必须带 CP_WAIT_FOR_IDLE + CP_WAIT_FOR_ME，入环完毕后清零。
+     * 受 dispatch_lock_ 保护（读写都在该锁内）。 */
+    bool vm_just_switched_ = false;
 };
 
 } // namespace dagu_gpu

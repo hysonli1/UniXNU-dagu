@@ -15,6 +15,7 @@
 #include "A650Regs.h"
 #include "A650IrqShared.h"
 #include "DebugUtil/DebugUtil.h"
+#include "DebugUtil/DebugTrace.h"
 
 namespace dagu_gpu {
 
@@ -38,11 +39,25 @@ using regs::kGmuAhbFenceStatus;
 using regs::kGmuAhbFenceClear;
 using layout::kRingBytes;
 
-/* AHB_FENCE_STATUS 的 bit0 = “fenced”（GPU 把 AHB 关了）。参考实现同样只读 bit0。 */
+/* AHB_FENCE_STATUS 的 bit0 = “writedropped0”（GPU 把 AHB 关了，写被丢弃）。参考实现
+ * 同样只读 bit0；kgsl 的判据就是 FENCE_STATUS_WRITEDROPPED0_MASK = 0x1
+ * （kgsl_gmu_core.h:106）。bit1 是**另一个 AHB master** 的 dropped 位
+ * （WRITEDROPPED1 = 0x2），混进来会把“别人被丢”误判成本次 WPTR 写失败。 */
 constexpr UINT32 kAhbFenced        = 1u;
-/* 重试上限：与参考实现 writeWptr 的 `tries == 200` 对齐。每次重试前清一次
- * fence 并重写 WPTR，所以 200 次已经覆盖了正常情况下 GMU 重新放开 AHB 的时延。 */
+/* 重试上限：与参考实现 writeWptr 的 `tries == 200` 以及 kgsl
+ * adreno_gmu_fenced_write 的 GMU_CORE_LONG_WAKEUP_RETRY_LIMIT = 200 对齐。
+ * 每次重试前清一次 fence 并重写 WPTR，200 次已经覆盖正常情况下 GMU 重新放开 AHB
+ * 的时延；间隔取 20 us（上游 GMU_CORE_WAKEUP_DELAY_US = 10，这里留一倍余量）。 */
 constexpr UINT32 kFenceRetryLimit  = 200;
+/* fenced 重写之间的间隔：给 GMU 一个时隙重新打开 AHB（旧代码是无延时盲读）。 */
+constexpr UINT32 kFenceRetryDelayUs = 20;
+/* 0xffffffff（GMU/AHB 总线失联）的短重试：4 次 x 25 us 之后立刻 fail-closed，
+ * 不再像旧代码那样在这条已经死掉的窗口上硬顶满 200 次。 */
+constexpr UINT32 kFenceBlindRetryLimit = 4;
+constexpr UINT32 kFenceBlindDelayUs    = 25;
+/* fenced 重写的总时间预算，与 200 次共同封顶：正常 GMU 放开 AHB 是微秒级，
+ * 10 ms 还没放开说明 GMU 已经不响应了，继续重写只是把 CPU 钉死在这条路径上。 */
+constexpr UINT64 kFenceBudgetNs = 10ull * 1000ull * 1000ull;
 
 } // namespace
 
@@ -67,7 +82,7 @@ Result A650Cp::RingSpaceFor(UINT32 dwords)
      * 把新包写进 CP 还没读的槽（环内容被踩坏 = 不可恢复的 CP hang），或者干脉拒掉
      * 所有提交。这里锁存 poisoned_ 并返回 Fault：**绝不**在越界 rptr 上覆写环槽。 */
     if (rptr_now >= ring_dwords) {
-        poisoned_ = true;
+        __atomic_store_n(&poisoned_, true, __ATOMIC_RELEASE);
         return Result::Fault;
     }
     const UINT32 in_ring = (wptr_ - rptr_now) & (ring_dwords - 1);
@@ -86,6 +101,7 @@ Result A650Cp::RingEnqueue(const UINT32 *pkt, UINT32 dwords, UINT32 *end_wptr)
     /* SubmitMeInit 在 ready_ 置位之前调用本函数，所以这里校验缓冲区已就绪，
      * 而不检查 ready_（SubmitGate 自己在入口校验 ready_）。 */
     if (!pkt || !dwords || !end_wptr) return Result::Argument;
+    TRACE_MARK(TAG_GPU, GPU_CP, 0x32u, (UINT64)dwords);
     /* 空间判据与 SubmitIbs 的预检共用一份（见 RingSpaceFor）：两处各写一套的话，
      * “放得下”的定义迟早分叉（环尾被截包 / Busy 误报）。 */
     const Result space = RingSpaceFor(dwords);
@@ -119,38 +135,89 @@ Result A650Cp::RingEnqueue(const UINT32 *pkt, UINT32 dwords, UINT32 *end_wptr)
 Result A650Cp::WriteWptrFenced(UINT32 value)
 {
     io_.Write(Window::Gpu, kCpRbWptr * 4, value);
-    for (UINT32 tries = 0;; tries++) {
+    (void)__atomic_add_fetch(&wptr_writes_, 1ull, __ATOMIC_RELAXED);
+    TRACE_MARK(TAG_GPU, GPU_CP, 0x33u, (UINT64)value);
+    /* 总时间预算的起点。NowNs() 在两个构建里都是单调纳秒（内核 = mach 绝对时间，
+     * host = steady_clock），所以这条判据两条路径用同一份口径。 */
+    const UINT64 t0_ns = NowNs();
+    UINT32 tries = 0;   /* 有效 fenced 重写次数 */
+    UINT32 blind = 0;   /* 连续读到 0xffffffff 的次数（GMU/AHB 失联） */
+    for (;;) {
         io_.Barrier();
         const UINT32 status = io_.Read(Window::Gmu, kGmuAhbFenceStatus * 4);
-        /* 读回全 0/全 1 说明 GMU 窗口本身没映射好（或 GMU 已死）。这不是 fence
-         * 语义，继续重写也修不好；退回“按参考实现的宽容路径”并记一次 -1。 */
         if (status == 0xffffffffu) {
-            wptr_retries_ = -1;
-            LOG_WARN(TAG_GPU, GPU_CP, "GMU AHB_FENCE_STATUS reads 0xffffffff; WPTR fenced-write unknown\n");
+            /* 全 1 = GMU 窗口没映射好，或 GMU 已经死了。这不是 fence 语义，重写修不好；
+             * 而且每次读都可能卡在总线上，所以只给 4 次短重试就放弃。 */
+            if (blind < kFenceBlindRetryLimit) {
+                ++blind;
+                io_.DelayUs(kFenceBlindDelayUs);
+                continue;
+            }
+            wptr_retries_diag_ = -1;
+            const UINT64 fails = __atomic_add_fetch(&wptr_fails_, 1ull, __ATOMIC_RELAXED);
+            if (fails <= 3ull || (fails % 64ull) == 0ull) {
+                LOG_ERROR(TAG_GPU, GPU_CP,
+                          "wptr %u: GMU AHB_FENCE_STATUS reads 0xffffffff after %u retries; "
+                          "GMU/AHB link is gone, WPTR write dropped (fails=%llu)\n",
+                          value, blind, (unsigned long long)fails);
+            }
             io_.Barrier();
-            return Result::Ok;
+            return Result::Timeout;
         }
+        blind = 0;
         if (!(status & kAhbFenced)) {
-            wptr_retries_ += (INT32)tries;
+            wptr_retries_diag_ += (INT32)tries;
             if (tries) {
                 LOG_DEBUG(TAG_GPU, GPU_CP, "wptr %u fenced-write took %u retries\n", value, tries);
             }
             io_.Barrier();
             return Result::Ok;
         }
-        if (tries == kFenceRetryLimit) {
-            wptr_retries_ += (INT32)tries;
-            LOG_ERROR(TAG_GPU, GPU_CP, "wptr %u still fenced after %u retries (status=0x%x)\n",
-                      value, kFenceRetryLimit, status);
+        /* 仍在 fenced：先清 fence 位（STATUS+1 写 1，参考实现 GpuProbe.cpp:899-906），
+         * 再原样重写；两次动作之间留 20 us 给 GMU 一个时隙。 */
+        const BOOL over_limit = (tries >= kFenceRetryLimit);
+        /* 双重上限：次数（200）与总时间（10 ms）任意一条到顶就 fail-closed。
+         * 只靠次数的话，DelayUs 被实现成一个真的会睡、或总线每次读都很慢时，
+         * 重试循环仍旧能把提交者钉住几十毫秒以上。 */
+        const BOOL over_budget = ((NowNs() - t0_ns) >= kFenceBudgetNs);
+        if (over_limit || over_budget) {
+            wptr_retries_diag_ += (INT32)tries;
+            const UINT64 fails = __atomic_add_fetch(&wptr_fails_, 1ull, __ATOMIC_RELAXED);
+            if (fails <= 3ull || (fails % 64ull) == 0ull) {
+                LOG_ERROR(TAG_GPU, GPU_CP,
+                          "wptr %u still fenced after %u retries%s (status=0x%x, fails=%llu)\n",
+                          value, tries, over_budget ? " / 10 ms budget" : "",
+                          status, (unsigned long long)fails);
+            }
             io_.Barrier();
             /* 写被 GMU 丢掉了：这一笔没交给 CP。回 Timeout 让调用方（RingKick /
              * SubmitIbs）不要抬高 issued、不要当成功（见函数头注释）。 */
             return Result::Timeout;
         }
-        /* 先清 fence 位（STATUS+1 写 1，参考实现 GpuProbe.cpp:899-906），再原样重写。 */
+        ++tries;
+        (void)__atomic_add_fetch(&wptr_retries_, 1ull, __ATOMIC_RELAXED);
         io_.Write(Window::Gmu, kGmuAhbFenceClear * 4, 1u);
         io_.Write(Window::Gpu, kCpRbWptr * 4, value);
+        io_.DelayUs(kFenceRetryDelayUs);
     }
+}
+
+/* ---------------------------------------------------------------------------
+ * 切表栅栏（P0）：见 A650Cp.h 的声明。SubmitIbs 把同样两个包接在自己的 prologue
+ * 里（零额外 round-trip）；本函数是 RingSubmit（自检/诊断的“任意包”路径）用的
+ * 独立 2 词同步包。依据：refs/.../drivers/gpu/msm/adreno_iommu.c 的
+ * _adreno_iommu_add_idle_cmds / adreno_iommu_set_apriv 在写 CP/SMMU 侧状态之前
+ * 都是 cp_wait_for_idle + cp_wait_for_me：切完 CB0.TTBR0 必须让 PFP 的预取与 ME
+ * 都停在旧上下文里，再用新表取指。
+ * ------------------------------------------------------------------------ */
+Result A650Cp::EmitVmSwitchFence()
+{
+    if (!vm_just_switched_) return Result::Ok;
+    /* CP_WAIT_FOR_IDLE(0x26) 在前、CP_WAIT_FOR_ME(0x13) 在后，与 kgsl 的顺序一致。 */
+    const UINT32 pkt[2] = { Pm4Type7(0x26u, 0), Pm4Type7(0x13u, 0) };
+    const Result r = SubmitGate(pkt, 2);
+    if (r == Result::Ok) vm_just_switched_ = false;
+    return r;
 }
 
 /* ---------------------------------------------------------------------------
@@ -165,6 +232,10 @@ Result A650Cp::RingKick(UINT32 want)
     const Result wr = WriteWptrFenced(want);
     if (wr != Result::Ok) return wr;
     auto *mp = static_cast<volatile UINT32 *>(memptrs_.cpu);
+#ifndef DAGU_GPU_KERNEL
+    /* host 单测假 CP（默认关闭）：见 A650Cp.h 的 SetHostAutoConsumeForTest。 */
+    if (host_auto_consume_) mp[0] = want;
+#endif
     for (UINT32 i = 0; i < kPollCount; i++) {
         if (mp[0] == want) {
             /* Clear sticky RBBM_INT_0_STATUS bits only when true GIC IRQ is NOT active.
@@ -190,7 +261,7 @@ Result A650Cp::RingKick(UINT32 want)
             }
             LOG_VERBOSE(TAG_GPU, GPU_CP,
                         "ring submit: consumed (rptr=%u polls=%u wptr_retries=%d rbbm_int=0x%x)\n",
-                        want, i + 1, wptr_retries_, rbbm_st);
+                        want, i + 1, wptr_retries_diag_, rbbm_st);
             return Result::Ok;
         }
         io_.DelayUs(kPollDelayUs);
@@ -252,6 +323,10 @@ VOID A650Cp::RingTimeoutDiag(UINT32 want)
               (unsigned long long)(((UINT64)cb_far_hi << 32) | cb_far_lo), cb_fsynr0,
               (UINT32)((cb_fsynr0 >> 6) & 1u), (UINT32)((cb_fsynr0 >> 5) & 1u),
               (UINT32)((cb_fsynr0 >> 4) & 1u));
+    /* GAP-22 Phase 2：第一时间把"CB0.TTBR0 现在到底指向谁"对质出来。
+     * 切表错了（写不进 / 切晚了 / ASID 撞车）在真机上的症状与"IB 取指失败/环满"
+     * 完全一样（CP 停在某处不动），唯一的区分证据就是这一行。 */
+    smmu_.DumpActiveFault(((UINT64)cb_far_hi << 32) | cb_far_lo);
     io_.Write(Window::Smmu, 0x8058, 0xffffffffu);   /* FSR 是 W1C */
     /* RBBM_INT_0_STATUS(0x201) 不能用写清，唯一清位口是 RBBM_INT_CLEAR_CMD(0x37)。
      * 不在这里清，每个 fence 包带的 IRQ 位（kEventIrq）会永久粘在状态寄存器里，
@@ -271,7 +346,7 @@ Result A650Cp::SubmitGate(const UINT32 *pkt, UINT32 dwords,
 {
     if (!ready_ || !pkt || !dwords) return Result::Argument;
     RingLock();
-    if (poisoned_) {
+    if (__atomic_load_n(&poisoned_, __ATOMIC_ACQUIRE)) {
         const UINT32 rejects = ++poison_rejects_;
         RingUnlock();
         if (rejects <= 3u || (rejects % 1024u) == 0u) {
@@ -289,7 +364,7 @@ Result A650Cp::SubmitGate(const UINT32 *pkt, UINT32 dwords,
     Result r = RingEnqueue(pkt, dwords, &want);
     if (r == Result::Ok) {
         r = RingKick(want);
-        if (r == Result::Timeout) poisoned_ = true;
+        if (r == Result::Timeout) __atomic_store_n(&poisoned_, true, __ATOMIC_RELEASE);
     } else {
         want = wptr_;
     }
@@ -306,7 +381,40 @@ Result A650Cp::SubmitGate(const UINT32 *pkt, UINT32 dwords,
 /* RingSubmit：自检 / 诊断路径（SelfTest、SubmitDirect）用的入口，语义同 SubmitGate。 */
 Result A650Cp::RingSubmit(const UINT32 *pkt, UINT32 dwords)
 {
-    return SubmitGate(pkt, dwords);
+    /* GAP-22 Phase 2：所有"把包塞进环"的路径都要经过同一道 dispatch 门 ——
+     * 自检 / 诊断 / fence 提交都不例外。它们的目标地址空间固定是内核（CB0 +
+     * kernel_vm_），所以这里恒 EnsureVmLocked(kKernelVm)：
+     *   - 如果 CB0 正被某个进程 VM 占着，这里会把它切回内核（一次 drain + 一次
+     *     TTBR0 写）—— 这是**正确**行为：自检的输出区（scratch）在内核子树里，
+     *     在别人的地址空间里根本不可见；
+     *   - 平时（没有进程在提交）走快路径，零 MMIO。
+     * 嵌套核查：SelfTest → RingSubmit（拿/放 dispatch）→ SelfTestFence →
+     * SubmitFence → RingSubmit（再拿/放 dispatch）是**串行**两次加锁，不是嵌套；
+     * SubmitGate 自身不再取 dispatch 锁。 */
+    DispatchLock();
+    const Result staged = EnsureVmLocked(kKernelVm);
+    if (staged != Result::Ok) {
+        DispatchUnlock();
+        return staged;
+    }
+    /* v116 Cp 模式：这条路径的包是调用方给的任意 PM4，没有 prologue 可以插 9 词
+     * 前导，所以先把待发的 CP_SMMU_TABLE_UPDATE 作为**独立包**发出去并等 CP 消费
+     * （环顺序保证它先于下面的包执行）。Cpu 模式下这是 no-op。 */
+    const Result table = FlushPendingCpTableUpdateLocked();
+    if (table != Result::Ok) {
+        DispatchUnlock();
+        return table;
+    }
+    /* 切表栅栏（P0）：这条路径的包是调用方给的任意 PM4，没有 prologue 可以插，
+     * 所以先单独发一个 2 词同步包（WAIT_FOR_IDLE + WAIT_FOR_ME）把 CP 钉在新表上。 */
+    const Result fenced = EmitVmSwitchFence();
+    if (fenced != Result::Ok) {
+        DispatchUnlock();
+        return fenced;
+    }
+    const Result r = SubmitGate(pkt, dwords);
+    DispatchUnlock();
+    return r;
 }
 
 Result A650Cp::RingStart()
@@ -314,14 +422,32 @@ Result A650Cp::RingStart()
     if (!ready_) return Result::Argument;
     /* Nothing queued yet: re-kick the write pointer so a later submit starts from
      * a known state, and report whether the CP is up to date. */
+    /* GAP-22 Phase 2：初始化阶段（active_vm_ == kKernelVm）走快路径；保留这道
+     * dispatch 门是为了守住不变量"写 WPTR 前 CB0 已在该包的地址空间上"。 */
+    DispatchLock();
+    const Result staged = EnsureVmLocked(kKernelVm);
+    if (staged != Result::Ok) {
+        DispatchUnlock();
+        return staged;
+    }
     RingLock();
     (void)WriteWptrFenced(wptr_);
     RingUnlock();
+    /* 这里只重推 WPTR、不塞新包，所以即使刚切过表也不清 vm_just_switched_：
+     * 栅栏必须由**下一笔真正带 IB 的包**来发。 */
+    DispatchUnlock();
     io_.Barrier();
     const UINT32 rptr = io_.Read(Window::Gpu, kCpRbRptr * 4);
     LOG_DEBUG(TAG_GPU, GPU_CP, "ring start: wptr=%u rptr=%u wptr_retries=%d\n",
-              wptr_, rptr, wptr_retries_);
-    return rptr == wptr_ ? Result::Ok : Result::Timeout;
+              wptr_, rptr, wptr_retries_diag_);
+    const BOOL started = (rptr == wptr_);
+    /* v116：启动自检 —— 只有 CP 真的跑起来（上面的 rptr 追平判据）之后才去实证
+     * CP_SMMU_TABLE_UPDATE(0x53)。探测本身会建/销一个临时 VM，所以它不依赖任何
+     * 用户连接或发布阶段的自检；失败一律 fail-closed 维持 Cpu 模式（旧路径 100% 保持）。
+     * 发布路径若想在 per-proc 隔离自检之后再确认一次，可以直接调 StartupTtbrProbe()
+     * （幂等：Cp 模式已生效时直接返回）。 */
+    if (started) (void)StartupTtbrProbe();
+    return started ? Result::Ok : Result::Timeout;
 }
 
 } // namespace dagu_gpu

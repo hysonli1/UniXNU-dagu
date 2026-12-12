@@ -153,6 +153,9 @@ Result A650Cp::WaitFence(UINT32 seq)
         LOG_VERBOSE(TAG_GPU, GPU_CP, "fence %u already complete\n", seq);
         return Result::Ok;
     }
+    /* 0x35 = fence 的真实等待（快速路径不打点：正常成功是零延迟，打点只会把
+     * trace 环淹掉）。arg0 = seq。 */
+    TRACE_SPAN_BEGIN(tFenceWait);
 #ifdef DAGU_GPU_KERNEL
     /* 总预算 200 ms（等价旧版 RingKick 100 ms + WaitFence 100 ms 合计预算），按**实际
      * 经过的纳秒**算：正常帧由 SPI 300 微秒级唤醒，不会增加任何延迟；降级轮询档也不会
@@ -166,6 +169,7 @@ Result A650Cp::WaitFence(UINT32 seq)
         if (*fence >= seq) {
             LOG_VERBOSE(TAG_GPU, GPU_CP, "fence %u seen after %llu us\n", seq,
                         (unsigned long long)((now_ns - start_ns) / 1000ull));
+            TRACE_SPAN_END(tFenceWait, TAG_GPU, GPU_CP, 0x35u, (UINT64)seq);
             return Result::Ok;
         }
         absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
@@ -182,6 +186,7 @@ Result A650Cp::WaitFence(UINT32 seq)
                 absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
                 LOG_VERBOSE(TAG_GPU, GPU_CP, "fence %u seen (irq wake, %llu us)\n", seq,
                             (unsigned long long)((now_ns - start_ns) / 1000ull));
+                TRACE_SPAN_END(tFenceWait, TAG_GPU, GPU_CP, 0x35u, (UINT64)seq);
                 return Result::Ok;
             }
         } else {
@@ -195,6 +200,7 @@ Result A650Cp::WaitFence(UINT32 seq)
     for (UINT32 i = 0; i < kPollCount; i++) {
         if (*fence >= seq) {
             LOG_VERBOSE(TAG_GPU, GPU_CP, "fence %u seen after %u polls\n", seq, i + 1);
+            TRACE_SPAN_END(tFenceWait, TAG_GPU, GPU_CP, 0x35u, (UINT64)seq);
             return Result::Ok;
         }
         io_.DelayUs(kPollDelayUs);
@@ -202,6 +208,7 @@ Result A650Cp::WaitFence(UINT32 seq)
 #endif
     LOG_ERROR(TAG_GPU, GPU_CP, "fence %u not written (memptrs.fence=0x%x)\n",
               seq, (UINT32)*fence);
+    TRACE_SPAN_END(tFenceWait, TAG_GPU, GPU_CP, 0x35u, (UINT64)seq);
     return Result::Timeout;
 }
 
@@ -217,9 +224,14 @@ Result A650Cp::WaitFenceTimeout(UINT32 seq, UINT64 timeout_ns)
         if (*fence >= seq) return Result::Ok;
         /* 纯轮询客户端（Turnip 的 vkWaitForFences 每帧用 0 超时查一次）只查不等：
          * 没有这一条，异步挂死后它只能永远看到"还没好"，熔断逻辑一次都不会跑。 */
-        if (async_ && (poisoned_ || CheckAsyncStall(*fence))) return Result::Fault;
+        if (async_ && (__atomic_load_n(&poisoned_, __ATOMIC_ACQUIRE) ||
+                       CheckAsyncStall(*fence))) {
+            return Result::Fault;
+        }
         return Result::Timeout;
     }
+    /* 0x35：真正会阻塞的等待才打点（timeout_ns == 0 的“只轮询一次”已在上面返回）。 */
+    TRACE_SPAN_BEGIN(tFenceWait);
     /* 上限钳制：timeout_ns 是客户端给的 u64，UINT64_MAX 表示"无限等"。
      * 直接拿它和当前时间相加会 u64 回绕 → 立刻判超时（GAP-02），所以先封顶。
      * 10 s 远大于任何一次正常提交（fence 正常是毫秒级），也不会让客户端线程
@@ -235,18 +247,30 @@ Result A650Cp::WaitFenceTimeout(UINT32 seq, UINT64 timeout_ns)
     UINT64 now_ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
     const UINT64 deadline = now_ns + wait_ns;
-    if (*fence >= seq) return Result::Ok;
+    if (*fence >= seq) {
+        TRACE_SPAN_END(tFenceWait, TAG_GPU, GPU_CP, 0x35u, (UINT64)seq);
+        return Result::Ok;
+    }
     for (;;) {
-        if (*fence >= seq) return Result::Ok;
+        if (*fence >= seq) {
+            TRACE_SPAN_END(tFenceWait, TAG_GPU, GPU_CP, 0x35u, (UINT64)seq);
+            return Result::Ok;
+        }
         absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-        if (now_ns >= deadline) return Result::Timeout;
+        if (now_ns >= deadline) {
+            TRACE_SPAN_END(tFenceWait, TAG_GPU, GPU_CP, 0x35u, (UINT64)seq);
+            return Result::Timeout;
+        }
         const UINT64 left_us = (deadline - now_ns) / 1000ull;
         if (__atomic_load_n(&irq::gIrqReady, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&irq::gIrqMasked, __ATOMIC_ACQUIRE) == 0u &&
             preemption_enabled()) {
             UINT32 slice = kFenceSleepUs;
             if (left_us < (UINT64)kFenceSleepUs) slice = left_us ? (UINT32)left_us : 1u;
-            if (FenceSleepOnce(fence, seq, slice)) return Result::Ok;
+            if (FenceSleepOnce(fence, seq, slice)) {
+                TRACE_SPAN_END(tFenceWait, TAG_GPU, GPU_CP, 0x35u, (UINT64)seq);
+                return Result::Ok;
+            }
         } else {
             io_.DelayUs(kPollDelayUs);
         }
@@ -256,9 +280,13 @@ Result A650Cp::WaitFenceTimeout(UINT32 seq, UINT64 timeout_ns)
      * 用钳制后的 wait_ns：否则 UINT64_MAX 会折算成 ~1.8e13 轮，测试直接挂死。 */
     const UINT64 rounds = wait_ns / (UINT64)kPollDelayUs / 1000u + 1u;
     for (UINT64 i = 0; i < rounds; i++) {
-        if (*fence >= seq) return Result::Ok;
+        if (*fence >= seq) {
+            TRACE_SPAN_END(tFenceWait, TAG_GPU, GPU_CP, 0x35u, (UINT64)seq);
+            return Result::Ok;
+        }
         io_.DelayUs(kPollDelayUs);
     }
+    TRACE_SPAN_END(tFenceWait, TAG_GPU, GPU_CP, 0x35u, (UINT64)seq);
     return Result::Timeout;
 #endif
 }
@@ -269,7 +297,10 @@ Result A650Cp::WaitFenceTimeout(UINT32 seq, UINT64 timeout_ns)
  * 未完成处理 —— 显示端宁停不撕，BoFree 守卫宁拒不放。 */
 BOOL A650Cp::FenceProgress(UINT32 *issued, UINT32 *retired) const
 {
-    if (!ready_ || poisoned_ || !memptrs_.cpu) return false;
+    if (!ready_ || __atomic_load_n(const_cast<bool *>(&poisoned_), __ATOMIC_ACQUIRE) ||
+        !memptrs_.cpu) {
+        return false;
+    }
     if (issued) {
         *issued = __atomic_load_n(const_cast<UINT32 *>(&issued_seq_), __ATOMIC_ACQUIRE);
     }
@@ -367,28 +398,36 @@ BOOL A650Cp::CheckAsyncStall(UINT32 retired)
         RingTimeoutDiag(wptr_);
     }
     RingLock();
-    poisoned_ = true;
+    __atomic_store_n(&poisoned_, true, __ATOMIC_RELEASE);
     RingUnlock();
     return true;
 }
 
-Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
-                         UINT32 seq, UINT32 *fence_out)
+/* ---------------------------------------------------------------------------
+ * 构造一笔 SubmitIbs 的完整 PM4 包（含切表栅栏），返回词数。
+ * **必须在 dispatch_lock_ 内、EnsureVmLocked 之后调用**：只有那时 vm_just_switched_
+ * 才是本次切表的真实结果（在锁外读到的很可能还是"切表前"的旧值）。
+ * IB 的合法性（非 0、4 字节对齐）由调用方先校验，这里只管编码。
+ * ------------------------------------------------------------------------ */
+UINT32 A650Cp::BuildSubmitPacket(UINT32 *pkt, BOOL vm_fence, const UINT64 *iovas,
+                                 const UINT32 *bytes, UINT32 count, UINT32 seq,
+                                 UINT32 *scratch_seq_idx, UINT32 *fence_seq_idx)
 {
-    if (!ready_ || (count && (!iovas || !bytes))) return Result::Argument;
-    /* 容量账（**每个 IB 占 4 词**，不是注释里曾经写的 3 词）：
-     *   1  (CP_WAIT_FOR_ME)
-     * + 3 x 2  (prologue 三条 CP_EVENT_WRITE，每条头+1 数据)
-     * + 128 x 4 (CP_INDIRECT_BUFFER：头 + [lo, hi, dwords])
-     * + 2      (CP_SCRATCH(2) TYPE4：头 + seq，诊断用，见下)
-     * + 5      (fence：CP_EVENT_WRITE 头 + [event, lo, hi, seq])
-     * = 526 词。定义成具名常量并在下面 static_assert，改任何一项都会在编译期爆。 */
-    constexpr UINT32 kMaxIbs = abi::kMaxBuffers;
-    constexpr UINT32 kPktWords = 1 + 3 * 2 + kMaxIbs * (1 + kIndirectPayload) + 2 + 5;
-    static_assert(kPktWords == 526, "SubmitIbs packet size drifted; update the comment above");
-    if (count > kMaxIbs) return Result::Argument;
-    UINT32 pkt[kPktWords] = {0};
     UINT32 n = 0;
+    /* v116 Cp 模式：第一笔跨 VM 提交把 9 词 CP_SMMU_TABLE_UPDATE 前导放在**最前面**
+     * （IB 之前），由 CP 在取新地址空间的 IB 之前自己切表。前导首尾各带
+     * WAIT_FOR_IDLE/ME，所以它同时取代了下面 Cpu 模式的 2 词切表栅栏。
+     * 这一步零 drain、零 MMIO —— 跨进程提交的 5–8 ms 停顿就消失在这里。 */
+    if (cp_switch_pending_) {
+        n += BuildCpTableUpdate(pkt, pending_ttbr0_);
+    } else if (vm_fence) {
+        /* 切表栅栏（P0）：EnsureVmLocked 刚写过 CB0.TTBR0 时，在 prologue **最前面**插
+         * CP_WAIT_FOR_IDLE(0x26) + CP_WAIT_FOR_ME(0x13)。它们让 CP 的 PFP 预取与 ME 在
+         * 取**新地址空间**的 IB 之前严格同步（adreno_iommu.c 在写 TTBR0 前后同样是
+         * cp_wait_for_idle + cp_wait_for_me），而这两个包就是 ring 里的普通包 ——
+         * 零额外 round-trip、零 MMIO。 */
+        pkt[n++] = Pm4Type7(0x26u, 0);
+    }
     /* CP_WAIT_FOR_ME（0x13，count=0）：kgsl 在切页表与发 IB 之前都先等 ME 空闲
      * （adreno_pm4types.h:339 的 cp_wait_for_me）。 */
     pkt[n++] = Pm4Type7(0x13u, 0);
@@ -399,7 +438,6 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
                   : (i == 1) ? kEventCcuInvalDepth : kEventCcuInvalColor;
     }
     for (UINT32 i = 0; i < count; i++) {
-        if (!bytes[i] || (bytes[i] & 3u)) return Result::Argument;   /* 必须 4 字节对齐 */
         /* 明确打出每个 IB 的长度：IB 传大了会把后面的 0 当 type-0 执行，CP 只报
          * opcode error 且 rptr 不推进，很难从症状反推回"长度写错了"。 */
         LOG_DEBUG(TAG_GPU, GPU_CP, "ib[%u] iova=0x%llx bytes=%u dwords=%u\n",
@@ -415,7 +453,7 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
      * J716fA650Cp.c:464 / J716fA650Ring.cpp:216 emitFence。
      * 超时时 RingTimeoutDiag 读回它：等于本次 seq = CP 已走到 fence；
      * 是上一次的 seq = CP 卡在 IB 段之前。 */
-    const UINT32 scratch_seq_idx = n + 1;
+    if (scratch_seq_idx) *scratch_seq_idx = n + 1;
     pkt[n++] = Pm4Type4(kCpScratch2, 1);
     pkt[n++] = seq;
     const UINT64 fence_iova = kMemptrsIova + kFenceOffset;
@@ -423,8 +461,48 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
     pkt[n++] = kEventCacheFlush | kEventIrq;
     pkt[n++] = (UINT32)(fence_iova & 0xffffffffull);
     pkt[n++] = (UINT32)(fence_iova >> 32);
-    const UINT32 fence_seq_idx = n;
+    if (fence_seq_idx) *fence_seq_idx = n;
     pkt[n++] = seq;
+    return n;
+}
+
+Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
+                         UINT32 seq, UINT32 *fence_out)
+{
+    /* GAP-22 Phase 1/2：无 VM 参数的提交 = 内核地址空间（CB0 上的 kernel_vm_）。 */
+    return SubmitIbsVm(kKernelVm, iovas, bytes, count, seq, fence_out);
+}
+
+Result A650Cp::SubmitIbsVm(UINT32 vm, const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
+                           UINT32 seq, UINT32 *fence_out)
+{
+    if (!ready_ || (count && (!iovas || !bytes))) return Result::Argument;
+    /* 容量账（**每个 IB 占 4 词**，不是注释里曾经写的 3 词）：
+     *   1        (CP_WAIT_FOR_IDLE，**仅切表后的首个包**，见 BuildSubmitPacket)
+     * + 1        (CP_WAIT_FOR_ME)
+     * + 9        (v116 CP_SMMU_TABLE_UPDATE 前导，**仅 Cp 模式跨 VM 的首个包**；
+     *             它与上面两个同步词互斥，但它们各自最多出现一次，所以按最坏情况
+     *             叠加取上界 —— 见下面 static_assert 的第二条栈上限)
+     * + 3 x 2    (prologue 三条 CP_EVENT_WRITE，每条头+1 数据)
+     * + 128 x 4  (CP_INDIRECT_BUFFER：头 + [lo, hi, dwords])
+     * + 2        (CP_SCRATCH(2) TYPE4：头 + seq，诊断用，见下)
+     * + 5        (fence：CP_EVENT_WRITE 头 + [event, lo, hi, seq])
+     * = 536 词 = 2144 B（内核栈 2.5 KiB 预算内）。定义成具名常量并在下面
+     * static_assert，改任何一项都会在编译期爆。 */
+    constexpr UINT32 kMaxIbs = abi::kMaxBuffers;
+    constexpr UINT32 kPktWords = 1 + 1 + 9 + 3 * 2 + kMaxIbs * (1 + kIndirectPayload) + 2 + 5;
+    static_assert(kPktWords == 536, "SubmitIbs packet size drifted; update the comment above");
+    /* 栈包硬上限：2.5 KiB（与 A650BoArena::LookupMany 的栈预算同一口径）。 */
+    static_assert(kPktWords * 4 <= 2560, "SubmitIbs packet exceeds the 2.5 KiB stack budget");
+    if (count > kMaxIbs) return Result::Argument;
+    /* IB 合法性校验必须**先于任何副作用**：建包已经挪到 EnsureVmLocked（可能切表）
+     * 之后，这条判据留在这里，保证坏参数不会先切一次表再报错。 */
+    for (UINT32 i = 0; i < count; i++) {
+        if (!bytes[i] || (bytes[i] & 3u)) return Result::Argument;   /* 必须 4 字节对齐 */
+    }
+    UINT32 pkt[kPktWords] = {0};
+    UINT32 scratch_seq_idx = 0;
+    UINT32 fence_seq_idx = 0;
 
     /* P0-2：**不要**清零 memptrs.fence（旧代码在此写 `mp[kFenceOffset/4] = 0;`）。
      * 每次 Submit 都把上一次已完成的 fence 抹回 0，会：① 让并发 WaitFence 的
@@ -457,14 +535,32 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
         /* M6 真中断直推路径：RingLock 内仅做“确认有空间 → 分配单调 seq → 入环 → 写 WPTR”，
          * 零忙等立刻释放 RingLock；完成等待交给锁外 WaitFence()（同步）或客户端自己的
          * WaitFence（异步）。 */
+        /* GAP-22 Phase 2：切表 + 入环 + 推 WPTR 必须是一个原子步骤 —— 否则另一个
+         * 连接的 EnsureVmLocked 可能在本包入环之后、CP 取指之前把 CB0.TTBR0 换走，
+         * 这个包就会在**别人的**地址空间里被解释（跨进程读显存/随机 fault）。
+         * 锁序：dispatch → ring，与 Map/Unmap 的 smmu→pt→pool 严格同向。 */
+        DispatchLock();
+        {
+            const Result staged = EnsureVmLocked(vm);
+            if (staged != Result::Ok) {
+                DispatchUnlock();
+                TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_CP, 0x34u, (UINT64)seq);
+                return staged;
+            }
+        }
+        /* 包必须在切表**之后**构造：切表栅栏（CP_WAIT_FOR_IDLE）要跟着本次切表的
+         * 真实结果走，而 vm_just_switched_ 只在 dispatch_lock_ 内才可信。 */
+        const UINT32 n = BuildSubmitPacket(pkt, vm_just_switched_, iovas, bytes, count,
+                                           seq, &scratch_seq_idx, &fence_seq_idx);
         RingLock();
-        if (poisoned_) {
+        if (__atomic_load_n(&poisoned_, __ATOMIC_ACQUIRE)) {
             const UINT32 rejects = ++poison_rejects_;
             RingUnlock();
+            DispatchUnlock();
             if (rejects <= 3u || (rejects % 1024u) == 0u) {
                 LOG_ERROR(TAG_GPU, GPU_CP, "submit rejected: CP poisoned (rejects=%u)\n", rejects);
             }
-            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 2u, (UINT64)seq);
+            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_CP, 0x34u, (UINT64)seq);
             return Result::Fault;
         }
         /* 红线 #1（防空号死锁）：**先确认环里有空间再签 seq**。
@@ -476,6 +572,7 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
         Result r = RingSpaceFor(n);
         if (r != Result::Ok) {
             RingUnlock();
+            DispatchUnlock();
             if (r == Result::Busy) {
                 const UINT32 full = ++ring_full_logs_;
                 if (full <= 3u || (full % 1024u) == 0u) {
@@ -489,7 +586,7 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
                           (UINT32)(layout::kRingBytes / 4));
                 RingTimeoutDiag(wptr_);
             }
-            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 2u, (UINT64)seq);
+            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_CP, 0x34u, (UINT64)seq);
             return r;
         }
         if (seq == 0u) {
@@ -508,13 +605,27 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
             r = WriteWptrFenced(want);
         }
         if (r == Result::Ok) {
+            /* 切表栅栏/前导已随首包入环：清标志，后续包不再带 CP_WAIT_FOR_IDLE。 */
+            vm_just_switched_ = false;
+            /* v116：包真的进环且 WPTR 推出去了 —— 切表前导也随之排队，现在才把
+             * ring_vm_ 记成新的目标 VM（失败则保持旧值，下一笔会重发前导）。 */
+            CommitCpTableUpdateLocked();
             /* 只有包**真的进了环、WPTR 也推出去**之后，才抬 issued 水位（release）。
              * 读者看到 issued 即代表“这个 seq 的包一定在环里且已交给 CP”。 */
             __atomic_store_n(&issued_seq_, seq, __ATOMIC_RELEASE);
+        } else {
+            /* 没进环：前导还留在本地 pkt 里，硬件没有任何变化 —— 撤销 pending 即可。 */
+            cp_switch_pending_ = false;
+            pending_ttbr0_ = 0;
+            pending_vm_ = kKernelVm;
         }
         RingUnlock();
+        /* 到这里“切表 + 入环 + 推 WPTR”已经完成：dispatch 锁可以放了。
+         * 之后的异步停滞检查（可能跑 RingTimeoutDiag 读 MMIO）与同步 WaitFence
+         * 都在锁外，绝不把 dispatch_lock_ 带进外部等待。 */
+        DispatchUnlock();
         if (r != Result::Ok) {
-            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 2u, (UINT64)seq);
+            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_CP, 0x34u, (UINT64)seq);
             return r;
         }
         if (fence_out) *fence_out = seq;
@@ -530,10 +641,10 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
                 static_cast<const volatile UINT32 *>(memptrs_.cpu)[kFenceOffset / 4];
             if (CheckAsyncStall(retired)) {
                 LOG_ERROR(TAG_GPU, GPU_CP, "async submit: CP stalled, submit %u failed\n", seq);
-                TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 3u, (UINT64)seq);
+                TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_CP, 0x34u, (UINT64)seq);
                 return Result::Timeout;
             }
-            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 1u, (UINT64)seq);
+            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_CP, 0x34u, (UINT64)seq);
             return Result::Ok;
         }
         const Result wr = WaitFence(seq);
@@ -544,15 +655,30 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
             const BOOL async_issued =
                 async_ && seq <= __atomic_load_n(&issued_seq_, __ATOMIC_ACQUIRE);
             RingLock();
-            poisoned_ = true;
+            __atomic_store_n(&poisoned_, true, __ATOMIC_RELEASE);
             RingUnlock();
             RingTimeoutDiag(async_issued ? wptr_ : want);
         }
-        TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, wr == Result::Ok ? 1u : 3u, (UINT64)seq);
+        TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_CP, 0x34u, (UINT64)seq);
         return wr;
     }
 
-    /* 降级/轮询路径（dagu-gpu-irq=0、attach 失败或 host 单测）：沿用原 SubmitGate 消费等待。 */
+    /* 降级/轮询路径（dagu-gpu-irq=0、attach 失败或 host 单测）：沿用原 SubmitGate 消费等待。
+     * GAP-22 Phase 2：dispatch_lock 包住「EnsureVmLocked + SubmitGate」——
+     * SubmitGate 会一直忙等到 CP 消费完（rptr 追上 wptr），这段时间里 CB0.TTBR0 必须
+     * 钉死在本 VM 上，否则另一个连接的提交会把表切走而本包还在执行。 */
+    DispatchLock();
+    {
+        const Result staged = EnsureVmLocked(vm);
+        if (staged != Result::Ok) {
+            DispatchUnlock();
+            TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_CP, 0x34u, (UINT64)seq);
+            return staged;
+        }
+    }
+    /* 同 irq 分支：包在切表之后构造，栅栏跟着本次切表的真实结果走。 */
+    const UINT32 n = BuildSubmitPacket(pkt, vm_just_switched_, iovas, bytes, count,
+                                       seq, &scratch_seq_idx, &fence_seq_idx);
     if (seq == 0u) {
         seq = NextFenceSeq();
         pkt[scratch_seq_idx] = seq;
@@ -561,8 +687,19 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
     const Result r = SubmitGate(pkt, n, seq, count,
                                 count ? iovas[0] : 0ull,
                                 count ? bytes[0] : 0u);
+    if (r == Result::Ok) {
+        /* SubmitGate 返回 Ok 时 CP 已经消费完整条包（栅栏/切表前导生效），清标志；
+         * 仍在 dispatch_lock_ 内。 */
+        vm_just_switched_ = false;
+        CommitCpTableUpdateLocked();
+    } else {
+        cp_switch_pending_ = false;
+        pending_ttbr0_ = 0;
+        pending_vm_ = kKernelVm;
+    }
+    DispatchUnlock();
     if (r != Result::Ok) {
-        TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, 2u, (UINT64)seq);
+        TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_CP, 0x34u, (UINT64)seq);
         return r;
     }
     /* 降级路径没有中断，但 issued 水位同样只反映“已入环”：SubmitGate 返回 Ok 之前
@@ -570,7 +707,7 @@ Result A650Cp::SubmitIbs(const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
     __atomic_store_n(&issued_seq_, seq, __ATOMIC_RELEASE);
     if (fence_out) *fence_out = seq;
     const Result wr = WaitFence(seq);
-    TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_TRACE, wr == Result::Ok ? 1u : 3u, (UINT64)seq);
+    TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_CP, 0x34u, (UINT64)seq);
     return wr;
 }
 

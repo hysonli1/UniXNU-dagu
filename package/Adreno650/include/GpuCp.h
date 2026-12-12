@@ -21,6 +21,35 @@ public:
         (void)iovas; (void)bytes; (void)count; (void)seq; (void)fence_out;
         return Result::Unsupported;
     }
+    /* GAP-22 Phase 2：在指定地址空间（VM）里提交。默认实现退化成 VM 无关的老签名，
+     * 所以只支持单地址空间的后端（host mock）一行都不用改。A650 的 CP 覆写它：
+     * 在 dispatch_lock 下切 CB0.TTBR0（同一 VM 走快路径、零 MMIO），再入环。 */
+    virtual Result SubmitIbsVm(UINT32 vm, const UINT64 *iovas, const UINT32 *bytes, UINT32 count,
+                               UINT32 seq, UINT32 *fence_out)
+    {
+        (void)vm;
+        return SubmitIbs(iovas, bytes, count, seq, fence_out);
+    }
+    /* 关连接时把 CB0 从该 VM 上切走（drain 后切回 kKernelVm）。默认无操作：
+     * 没有多 VM 的后端本来就不存在"切表"这件事。 */
+    virtual VOID QuiesceAndDetachVm(UINT32 vm) { (void)vm; }
+    /* 遥测：CB0.TTBR0 的切换次数、累计/最大 drain 耗时（微秒）。默认全 0。 */
+    virtual VOID VmSwitchStats(UINT64 *switches, UINT64 *drain_us_total,
+                               UINT64 *drain_us_max) const
+    {
+        if (switches) *switches = 0;
+        if (drain_us_total) *drain_us_total = 0;
+        if (drain_us_max) *drain_us_max = 0;
+    }
+    /* 遥测（P0 止血）：CP_RB_WPTR 的写入次数 / fenced 重试次数 / 最终失败次数。
+     * 默认全 0 —— 没有 GMU fenced-write 协议的后端（host mock）行为不变。
+     * A650 的 CP 覆写它，供 A650Publish.cpp 导出到串口与诊断面板。 */
+    virtual VOID WptrRetryStats(UINT64 *writes, UINT64 *retries, UINT64 *fails) const
+    {
+        if (writes) *writes = 0;
+        if (retries) *retries = 0;
+        if (fails) *fails = 0;
+    }
     virtual Result WaitFence(UINT32 seq) { (void)seq; return Result::Unsupported; }
     /* 带超时的等待：timeout_ns == 0 表示只轮询一次（官方 NativeAdrenoAbiWaitFence 语义）。 */
     virtual Result WaitFenceTimeout(UINT32 seq, UINT64 timeout_ns)
@@ -52,6 +81,21 @@ public:
         (void)pkt; (void)dwords;
         return Result::Unsupported;
     }  /* ringbuffer start */
+    /* 超时/异常诊断转储（必须在锁外调用）：打印 CP rptr/wptr/int/fault 与 SMMU 活跃 VM。 */
+    virtual VOID DumpTimeoutDiag() {}
+
+    /* ---- v116（Phase 2）：CP_SMMU_TABLE_UPDATE(0x53) 硬件环内切表 --------- */
+    enum class TtbrSwitchMode : UINT32 { Cpu = 0u, Cp = 1u };
+    virtual VOID SetTtbrSwitchMode(TtbrSwitchMode mode) { (void)mode; }
+    virtual TtbrSwitchMode GetTtbrSwitchMode() const { return TtbrSwitchMode::Cpu; }
+    /* 启动自检：用单次 CP_SMMU_TABLE_UPDATE 切到 test_vm 并回读 CB0.TTBR0 实证，
+     * 再切回 kKernelVm；成功返回 true，失败则 fail-closed 维持 Cpu 模式。 */
+    virtual BOOL ProbeCpTableSwitch(UINT32 test_vm) { (void)test_vm; return false; }
+    virtual VOID CpTableSwitchStats(UINT64 *cp_switches, UINT64 *cpu_switches) const
+    {
+        if (cp_switches) *cp_switches = 0;
+        if (cpu_switches) *cpu_switches = 0;
+    }
 };
 
 } // namespace dagu_gpu

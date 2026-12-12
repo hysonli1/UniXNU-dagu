@@ -4,7 +4,10 @@
 #include "DebugUtil/DebugUtil.h"
 
 #ifdef DAGU_GPU_KERNEL
-extern "C" BOOL PE_parse_boot_argn(const CHAR8 *arg_string, VOID *arg_ptr, UINT32 max_len);
+/* `dagu-gpu-selftest` 的读取入口。签名按 pexpert/pexpert.h:347 的官方声明
+ * （boolean_t = int / const char* / void* / int）：若 IOKit 头把 pexpert.h
+ * 拉进来，旧的 extern "C" BOOL + UINT32 形式会与它冲突（只差返回值不能重载）。 */
+extern "C" int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 #endif
 
 namespace dagu_gpu {

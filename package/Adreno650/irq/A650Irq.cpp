@@ -6,6 +6,7 @@
 #include "A650IrqShared.h"
 #include "A650Regs.h"
 #include "DebugUtil/DebugUtil.h"
+#include "DebugUtil/DebugTrace.h"
 
 #ifdef DAGU_GPU_KERNEL
 #include <IOKit/IOReturn.h>     /* IOReturn / kIOReturn*（armcpu_spi_* 的返回码） */
@@ -14,9 +15,9 @@
 
 /* `dagu-gpu-irq`：缺省 1（接真中断）；显式 0 = 不接 SPI，回到状态轮询。
  * 内核签名是 `boolean_t PE_parse_boot_argn(const char *, void *, int)`
- * （pexpert/pexpert.h:347）；这里沿用 GpuDevice.cpp 的 extern "C" BOOL 形式
- * （extern "C" 是 XNU ABI 例外，不属于本包的类型纪律）。 */
-extern "C" BOOL PE_parse_boot_argn(const CHAR8 *arg_string, VOID *arg_ptr, UINT32 max_len);
+ * （pexpert/pexpert.h:347）。这里按官方类型声明：IOKit 头可能把 pexpert.h 拉进来，
+ * extern "C" 下参数相同、只差返回值（BOOL/UINT32 旧写法）不能重载，会编译失败。 */
+extern "C" int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 
 /* armcpu 的 SPI 接线 API（tree/drivers/ArmCpu/ArmCpu.cpp:1319-1327、1356-1363）。
  * weak_import：内核里没有这份实现时这里解析成 0，靠 &函数 判空降级为轮询
@@ -185,12 +186,18 @@ void A650IrqIsr(void *)
     /* bit20 CP_CACHE_FLUSH_TS = fence 落地：每个提交的 fence 包都带 IRQ 位
      * （cp/A650Pm4.h 的 kEventCacheFlush | kEventIrq）。 */
     if (status & kBitCpCacheFlushTs) {
+        /* 0x40：fence 落地打点。TRACE_MARK 是固定 40 B 槽的无锁环形写
+         * （__atomic_add_fetch 分配槽 + RELEASE 发布 seq）：**零 MMIO 读、零锁**，
+         * 所以可以在 primary interrupt 上下文里打。 */
+        TRACE_MARK(TAG_GPU, GPU_IRQ, 0x40u, 0ull);
         __atomic_add_fetch(&irq::gIrqFenceWakes, 1u, __ATOMIC_RELAXED);
     }
 
     /* bit9 CP_HW_ERROR：只读快照 0x823 / 0x821 / 0x824 供线程上下文解码。
      * kgsl 的 a6xx_cp_hw_err_callback 正是读这三个且只读不写（adreno_a6xx.c:1172-1211）。 */
     if (status & kBitCpHwError) {
+        /* 0x41：CP 硬件错误（随后三读是仅有的 MMIO，打点排在它们前面）。 */
+        TRACE_MARK(TAG_GPU, GPU_IRQ, 0x41u, 0ull);
         __atomic_add_fetch(&irq::gIrqCpHwErrors, 1u, __ATOMIC_RELAXED);
         __atomic_store_n(&irq::gIrqCpInt, io->Read(Window::Gpu, kCpIntStatus * 4),
                          __ATOMIC_RELAXED);
@@ -202,6 +209,8 @@ void A650IrqIsr(void *)
 
     /* bit23 RBBM_HANG_DETECT：门限由 A650Cp::HwInit 配（0x1f），触发即关 mask。 */
     if (status & kBitRbbmHangDetect) {
+        /* 0x42：RBBM 检测到挂死（随后关 mask）。 */
+        TRACE_MARK(TAG_GPU, GPU_IRQ, 0x42u, 0ull);
         __atomic_add_fetch(&irq::gIrqHangs, 1u, __ATOMIC_RELAXED);
         io->Write(Window::Gpu, kRbbmInt0Mask * 4, 0);
         io->Barrier();

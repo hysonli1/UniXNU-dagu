@@ -7,7 +7,10 @@
 #include "DebugUtil/DebugUtil.h"
 
 extern "C" {
-BOOL PE_parse_boot_argn(const CHAR8 *arg_string, VOID *arg_ptr, UINT32 max_len);
+/* 官方声明见 pexpert/pexpert.h:347（boolean_t = int）。
+ * 按官方类型写：若 IOKit 头把 pexpert.h 拉进来，只差返回值的同名 extern "C"
+ * 声明会编译失败（BOOL=bool vs boolean_t）。 */
+int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 }
 
 namespace {
