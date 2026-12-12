@@ -4,13 +4,17 @@
 
 状态：**A6 达成**——`fl55` 出全彩 iPadOS 17.7.11 桌面（`backboardd`/`SpringBoard`/`WidgetRenderer_Default` 并发，0 崩溃 0 fault）。
 架构与判据见 [`ARCHITECTURE.md`](ARCHITECTURE.md)；计划、验收阶梯、镜像谱系见 [`PLAN.md`](PLAN.md)。
+`v115`/`v116` 起目录与架构基线是 **5 块**（`include/` `services/` `kernel/` `diag/` `tests/`，另 `docs/` `firmware/`），
+GAP-22 Phase 2 每进程 SMMU + `CP_SMMU_TABLE_UPDATE(0x53)` 环内切表 + 方法 19/20/21 + `DebugTrace v2` 已真机验收
+（`ARCHITECTURE.md` §0.1）。
 
 | 目录 | 内容 |
 |---|---|
-| `include/` `board/` `core/` | 纯接口；`A650Board`/`A650PlatformData`/`A650KernelIo`；`GpuDevice` 组合根（唯一启动序列） |
-| `power/ smmu/ memory/ gmu/ cp/ irq/` | 各 layer 实现（中断仍轮询，见 `ARCHITECTURE.md` §11.2） |
-| `zap/` `service/` | `A650Zap`（SCM PAS 13 + `CP_SET_SECURE_MODE(0)`）；IOKit 外壳：`A650AcceleratorService`、`AGXDeviceUserClient`、`A650BoArena`、ABI |
-| `kernel/` `diag/` `firmware/` `tests/` | 唯一入口（BringUpService + Entry）；`DaguTrace`/取证表；GMU/SQE/ZAP 固件；host 测试 |
+| `include/` | 纯接口：`Gpu*.h` 抽象 + `A650Abi.h`/`A650Layout.h`/`A650Regs.h`/`A650SmmuRegs.h` 契约 |
+| `services/`（含 `services/bo/`） | IOKit 外壳与用户可见协议：`A650Publish.cpp`、`A650UserClient.cpp`、`AGXDeviceUserClient`、`A650StatusPage.h`、`A650Retire.h`、`A650LogPolicy.h`；`bo/A650BoArena.*` + `bo/A650BoCache.*`（`v111` 拆成两个编译单元） |
+| `kernel/` | 组合根 + 唯一入口：`GpuDevice.cpp`/`GpuPlatformData.cpp`/`DaguGpuEntry.cpp`/`DaguGpuBringUpService.cpp`；下分 `board/ smmu/ gmu/ cp/ irq/ zap/ memory/`（无 `bringup/`；`A650Power.*` 在 `board/`，原 `A650Vm` 接缝已并入 `smmu/A650Smmu`） |
+| `diag/` `firmware/` `docs/` | `DaguTrace` 真机 trace + `A650Diag` 取证表；GMU/SQE/ZAP 固件；`docs/ioaccelerator-base-abi.json`（官方 ABI 基线快照） |
+| `tests/` | host 测试（不需要设备）：`GpuMock.h` + `test_common.h` + 按域拆分的 `test_main/test_smmu/test_cp/test_bo/test_publish.cpp` + `run-host-tests.sh`；70 个用例、`-Wall -Wextra -Werror` 零警告，另有 kit HFI 启动表用例 `gmu_startup_host_test.c` |
 
 ## 四条硬规则
 

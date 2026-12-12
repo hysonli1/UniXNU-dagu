@@ -54,19 +54,25 @@ printf 'run-host-tests: fw=%s\n' "$FW"
 $CC -std=c11 -Wall -Wextra -Werror -I"$KIT" \
     -c "$KIT/A650GmuPower.c" -o "$OUT/A650GmuPower.o"
 
-# --- Core host tests (stage runner, board adapters, memory, SMMU, page table).
+# --- Core host tests: 5 TU (test_main + one TU per domain: SMMU, CP, BO,
+# publish/platform). The domains are linked into one binary so the historical
+# "gpu M0 host tests: ok" contract and the -Werror gate stay unchanged.
 # -include cstdlib: package/common/DebugUtil/DebugUtil.cpp calls abort() in its
 # DEBUGUTIL_HOSTED branch without including <cstdlib>; that is product code
 # (out of scope here), so the host build supplies the declaration.
 $CXX -std=c++17 -Wall -Wextra -Werror \
-    -Iinclude -Icore -Ipower -Ismmu -Imemory -Igmu -Iboard -Idiag -Itests -Icp -Iirq -Iservice \
+    -Iinclude -Ikernel -Ikernel/board -Ikernel/smmu -Ikernel/memory -Ikernel/gmu \
+    -Ikernel/cp -Ikernel/irq -Ikernel/zap -Idiag -Itests -Iservices -Iservices/bo \
     -I"$KIT" -I"$FW" -I"$GPU/.." -I"$GPU/../common" \
-    tests/gpu_host_tests.cpp core/GpuPlatformData.cpp core/GpuDevice.cpp \
-    power/A650Power.cpp smmu/A650Smmu.cpp smmu/A650SmmuPageTable.cpp smmu/A650PtPool.cpp \
-    memory/A650Memory.cpp \
-    board/A650PlatformData.cpp board/A650Io.cpp board/A650Hwcg.cpp \
-    diag/DaguTrace.cpp irq/A650Irq.cpp cp/A650Cp.cpp cp/A650Ring.cpp cp/A650Submit.cpp \
-    service/A650Publish.cpp service/A650UserClient.cpp diag/A650Diag.cpp service/A650BoArena.cpp \
+    tests/test_main.cpp tests/test_smmu.cpp tests/test_cp.cpp tests/test_bo.cpp \
+    tests/test_publish.cpp \
+    kernel/GpuPlatformData.cpp kernel/GpuDevice.cpp \
+    kernel/board/A650Power.cpp kernel/smmu/A650Smmu.cpp kernel/smmu/A650SmmuPageTable.cpp \
+    kernel/smmu/A650PtPool.cpp kernel/memory/A650Memory.cpp \
+    kernel/board/A650PlatformData.cpp kernel/board/A650Io.cpp kernel/board/A650Hwcg.cpp \
+    diag/DaguTrace.cpp kernel/irq/A650Irq.cpp kernel/cp/A650Cp.cpp kernel/cp/A650Ring.cpp \
+    kernel/cp/A650Submit.cpp services/A650Publish.cpp services/A650UserClient.cpp \
+    diag/A650Diag.cpp services/bo/A650BoArena.cpp services/bo/A650BoCache.cpp \
     ../common/DebugUtil/DebugUtil.cpp ../common/DebugUtil/DebugConsole.cpp \
     ../common/DebugUtil/DebugTrace.cpp \
     -DDEBUGUTIL_HOSTED -include cstdlib \
@@ -79,8 +85,11 @@ $CXX -std=c++17 -Wall -Wextra -Werror \
 # taskDied 跳过 unmap 后释放页就是 pmap_assert_free panic（v109 真机 291 s）。
 # 这三个 API 一旦回流就说明内存模型被改回去了，所以在 host 测试里直接钉死。
 # 检测前必须过滤注释：源码里的历史说明（"不再有 IOFreeContiguous"）本身会命中这些词。
-ARENA=service/A650BoArena.cpp
+# Phase 3 拆分后 BO 竞技场有两个编译单元，守卫对两者都跑。
+ARENA=services/bo/A650BoArena.cpp
+CACHE=services/bo/A650BoCache.cpp
 [ -f "$ARENA" ] || fail "static guard: $ARENA not found (run from package/Adreno650)"
+[ -f "$CACHE" ] || fail "static guard: $CACHE not found (run from package/Adreno650)"
 
 strip_cxx_comments() {
     awk '
@@ -101,12 +110,15 @@ strip_cxx_comments() {
     ' "$1"
 }
 
-for forbidden in 'IOFreeContiguous(' 'IOMallocContiguous(' 'withPhysicalAddress('; do
-    hits=$(strip_cxx_comments "$ARENA" | grep -Fn -- "$forbidden" || true)
-    if [ -n "$hits" ]; then
-        printf '%s\n' "$hits" >&2
-        fail "$ARENA still calls $forbidden; v110 requires IOBufferMemoryDescriptor-owned pages"
-    fi
+for source in "$ARENA" "$CACHE"; do
+    for forbidden in 'IOFreeContiguous(' 'IOMallocContiguous(' 'withPhysicalAddress(' \
+                     'MaintainByDescriptor'; do
+        hits=$(strip_cxx_comments "$source" | grep -Fn -- "$forbidden" || true)
+        if [ -n "$hits" ]; then
+            printf '%s\n' "$hits" >&2
+            fail "$source still calls $forbidden; v110 requires IOBufferMemoryDescriptor-owned pages"
+        fi
+    done
 done
 
 # --- GMU startup table test (kit + firmware HFI startup/votes, C ABI). -------

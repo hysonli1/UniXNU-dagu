@@ -167,7 +167,7 @@ git diff -- <改过的文件> > ../../../../../../patches/xnu/dagu-xxx.patch
   右半屏 `vigAddrOff` 自动适配。`BOARD_PATCHES` 现已 5 个，顺序固定（见第四节第 6 条）。
 - 同批显示组件脚本的 `ADRENO_STUBS_SOURCE` 弱桩从“一律返回 false”改为“返回 true + 全 0”：
   显示驱动的 `gpuWrote()` 在 provider 返回 false 时会每 200 µs 轮询到 5 s swap 超时（每帧 5 秒死锁）；
-  GPU 构建下列表中 `package/Adreno650/service/A650Publish.cpp` 的强符号（`native_adreno_fences`、
+  GPU 构建下列表中 `package/Adreno650/services/A650Publish.cpp` 的强符号（`native_adreno_fences`、
   `_fences_detail`、`_surface_fence`，读 `gFenceSeq`、不加锁不阻塞）覆盖弱桩。
 - 验证：5 个补丁按序打到 `UniXNU/drivers/GopFramebuffer` 副本全部干净应用，结果与用内核编译 recipe 做
   `-fsyntax-only` 通过的源码逐字节一致。
