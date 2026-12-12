@@ -243,9 +243,15 @@ public:
      *
      * **只处理 `access & 2u`（GPU WRITE）的 BO** —— 纯 READ 的纹理/壁纸/图标
      * 100% 跳过（累加 `cache_skips_`）；这是与上面那个入口互补的另一半节省。
-     * 命中条目递增 `surface_gen`（供方法 20 `GetSurfaceGen`）并清掉
-     * `last_cleaned_cpu_tag`：GPU 覆写过这批字节，下一次 CPU 改同样的 seed
-     * 绝不能因为 tag 相同就误判"没脏"。 */
+     * 命中条目递增 `surface_gen`（供方法 20 `GetSurfaceGen`）。`last_cleaned_cpu_tag`
+     * 的处置由 `dagu-gpu-keep-clean-tag` 决定（v118 起默认 1）：
+     *   - =1（默认）：`dc civac` 之后**保留** tag，并把这次刷过的区间并进
+     *     `[cleaned_lo_page, cleaned_hi_page]` —— `dc civac` = clean + invalidate，
+     *     执行完这段字节在 CPU cache 里既没有脏行也没有残留行，所以"同 tag ⇒ 没脏"
+     *     的断言成立，下一帧同一个 seed 才能真的命中 Seed-Skip；
+     *   - =0：无条件清 0，精确回退 v117 语义（旧注释描述的就是这一支：v117 里
+     *     acquire 每次都清零，Seed-Skip 在 acquire 侧因此永远失效，每帧多一次 clean）。
+     * 无论哪一支，tag 变了／cpu_tag == 0（未跟踪）都必须照刷。 */
     VOID AcquireImportedScoped(const VOID *owner, const ScopedAccess *accesses,
                                UINT32 count, BOOL complete);
 
@@ -419,6 +425,25 @@ public:
             return;
         }
     }
+    /* ---- v119：owner_uncached 判据的可观测面（host 单测专用）----
+     * `dagu-gpu-uncached-gate` 的**输入**在 host 上只能靠 PagesUncachedSetForTest()
+     * 注入（host 没有 pmap），所以判据的**输出**必须能直接读：否则"混合页 fail-closed"
+     * 与"gate=0 精确回退 v118"这两条断言只能从 care_ 的副作用里猜。
+     * 两个字段都是 Map 锁内写一次的纯元数据，产品代码不得调用。 */
+    BOOL NeedsCacheMaintForTest(UINT64 handle) const
+    {
+        for (UINT32 i = 0; i < kMaxBo; ++i) {
+            if (entries_[i].handle == handle) return entries_[i].needs_cache_maint;
+        }
+        return false;
+    }
+    BOOL OwnerUncachedForTest(UINT64 handle) const
+    {
+        for (UINT32 i = 0; i < kMaxBo; ++i) {
+            if (entries_[i].handle == handle) return entries_[i].owner_uncached;
+        }
+        return false;
+    }
     /* ---- v115b：`maint_pins` 的注入 / 读取面（host 单测专用）----
      * 真机上 `maint_pins` 只由 AcquireImportedWritesFor 在**锁内** ++/--，而该函数整段
      * 在 `#ifdef DAGU_GPU_KERNEL` 里，host 构建根本没有这条路径。没有注入面就无法
@@ -482,6 +507,14 @@ private:
         /* 非一致可写导入 BO（imported && !read_only && (eff_perms & 2u) && eff_wb == 0）：
          * Map / Submit 完成 / Unmap / Free 时通过 phystokv + dc civac 维护 CPU D-cache。 */
         bool   needs_cache_maint = false;
+        /* ---- v119：这笔 BO 的页是不是**全部**非可缓存 ----
+         * 移植上游 Adreno740 `NativeAdrenoPagesUncached()`（NativeAdrenoCpu.cpp:28-41）
+         * 的结论：Map 时锁外逐页探一次（全 BO 4000 页都是 write-combined 时，
+         * `dc civac` 一个字节都不需要刷，正是每帧 1.56 ms `CacheMaintAcq` 的来源）。
+         * 纯诊断字段：真正的维护决策看 `needs_cache_maint`，这里只记录判据输入，
+         * 让 msgbuf / 单测能区分"判成可缓存"与"gate 关掉"。
+         * fail-closed：只要有一页可缓存就是 false；`Entry{}` 清零。 */
+        bool   owner_uncached = false;
         /* ---- v115b：cache 维护期间对“段表 + 已钉物理页”的租借计数 ----
          * `AcquireImportedWritesFor` 的锁外维护阶段只持有 `extents` 指针与物理页快照，
          * **不** `descriptor->retain()`：retain 只保 C++ 对象、不保 `prepare()` 的钉页

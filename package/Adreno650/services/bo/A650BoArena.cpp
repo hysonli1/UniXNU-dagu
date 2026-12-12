@@ -25,6 +25,26 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/task.h>            /* kernel_task（Contig 背衬的物理掩码分配） */
+#include <vm/memory_types.h>     /* VM_MEM_NOT_CACHEABLE（v119 owner_uncached 判据） */
+/* ---- v119：页缓存属性探测的两个内核符号（原型与上游 Adreno740/NativeAdrenoCpu.cpp:12-15
+ * 逐字同源）。故意**不** include <vm/pmap.h>：那份 KPI 头会拖进 machine/pmap.h、
+ * kern/trustcache.h 与 TrustedExecutionMonitor/API.h，和本 TU 的 IOKit 头互相污染。
+ *
+ * 与 EXPORT_HDRS 的逐字核对（out/dagu/ipados-17.7.11-21H461/dagu/tree/build/xnu/
+ * ios-obj/EXPORT_HDRS/）：
+ *   - osfmk/vm/pmap.h:355        `extern unsigned int (pmap_cache_attributes)(ppnum_t pn);`
+ *   - osfmk/mach/vm_types.h:71   `typedef uint32_t ppnum_t __kernel_ptr_semantics;`
+ *   - pmap.o（nm -m）：`_pmap_valid_address` / `_pmap_cache_attributes` 都是
+ *     external __TEXT 定义，返回 boolean_t == int（mach/boolean.h）。
+ * ⇒ 形参写 `unsigned int`、返回值写 `int`，与 `ppnum_t`（uint32_t ≡ unsigned int）
+ *   和 `boolean_t`（≡ int）**完全同型**，因此不可能出现同符号不同声明的 overload
+ *   冲突；这与 A650BoCache.cpp:34 对 `PE_parse_boot_argn` 的处理是同一条理由
+ *   （老写法用 BOOL/UINT32 才真的会撞）。 */
+extern "C" int pmap_valid_address(uint64_t physical);
+extern "C" unsigned int pmap_cache_attributes(unsigned int pn);
+/* `dagu-gpu-uncached-gate` 的读取入口，签名与 pexpert/pexpert.h 官方声明逐字同型
+ * （boolean_t 就是 int）—— 与 A650BoCache.cpp:34 的同一段说明一致。 */
+extern "C" int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 #endif
 
 namespace dagu_gpu {
@@ -40,6 +60,116 @@ constexpr UINT64 kPageSize = 0x1000;   /* 4 KiB —— 本内核 ARM_PGBYTES=409
  * 0xFFFFFFFF 这类值，是 GAP-01 越界访问的来源。所有查找一律走 SlotLocked()
  * 的整 64 位比较。 */
 } // namespace
+
+/* ============================================================================
+ * v119：`owner_uncached` —— 移植上游 Adreno740 的 NativeAdrenoPagesUncached 判据
+ *
+ * 症状：16 MiB 非可缓存扫描面（imported && 可写 && writeback == 0）每帧在
+ * CacheMaintPub / CacheMaintAcq 里白扫 4000 页 ≈ 1.56 ms。这类页在 pmap 里本来
+ * 就是 write-combined（带 VM_MEM_NOT_CACHEABLE），`dc civac` 对它们没有任何东西
+ * 可维护 —— 上游 Adreno740 正是靠 `NativeAdrenoPagesUncached()`
+ * （drivers/Adreno740/NativeAdrenoCpu.cpp:28-41）把这种 BO 整个排除在维护之外。
+ *
+ * 判据（与上游逐字同构 + fail-closed）：**只要有一页可缓存，整笔 BO 照旧维护**；
+ * 只有每 4 KiB 页都非可缓存（或落在内核 DRAM 之外 —— 设备/固件帧缓冲，那本身就
+ * 不经过 CPU cache）才允许跳过。代价是每笔导入 BO 在 Map 时锁外做一次
+ * 页数×pmap 查表（BO 通常只 Map 一次），换来每帧省掉同样页数的 `dc civac`。
+ *
+ * 回退开关：`dagu-gpu-uncached-gate`（默认 1）。=0 时**连探测都不做**，行为与
+ * v118 逐字一致（不需要重新编译）。
+ * ==========================================================================*/
+namespace {
+/* POD + 常量初始化 ⇒ 不产生任何 __GLOBAL__sub_I_ 静态构造器（v119 硬红线）。 */
+BOOL  gUncachedGate      = true;
+UINT8 gUncachedGateKnown = 0;
+#ifdef DAGU_GPU_KERNEL
+/* 首次大面诊断的原子门闩：一次开机只打 1 行，绝不逐帧刷 msgbuf。 */
+UINT32 gV119Logged = 0;
+#else
+/* host 单测钩子：内核分支里 `pmap_valid_address` + `pmap_cache_attributes` 两件事
+ * 压成一个调用 —— 返回 true 表示"这页归内核 DRAM 管"，并填 `*attr_out`；返回 false
+ * 表示"在内核管辖之外"（设备/固件帧缓冲），探测函数跳过它。
+ * 默认 nullptr ⇒ 探测函数立刻返回 false（= 全部当可缓存）⇒ 既有 70+ 个 host 用例的
+ * `needs_cache_maint` 语义**一字不改**（v118 零回归）。 */
+BOOL (*gPagesUncachedHook)(UINT64 pa, UINT64 bytes, UINT32 *attr_out) = nullptr;
+#endif
+/* 「非可缓存」的 WIMG 位。内核构建直接用 KPI 宏；host 构建没有 osfmk 头
+ * （<machine/memory_types.h> 不在这条 include 路径上），照抄
+ * EXPORT_HDRS/osfmk/vm/memory_types.h:37 的字面值 —— 这一位必须与内核逐位一致。
+ * 注意本仓库的 common/types.h 不提供 TRUE/FALSE（只有 qcom 头里有），所以布尔
+ * 一律写 true/false，两态构建同源。 */
+#ifdef DAGU_GPU_KERNEL
+constexpr UINT32 kWimgNotCacheable = (UINT32)VM_MEM_NOT_CACHEABLE;
+#else
+constexpr UINT32 kWimgNotCacheable = 0x4u;   /* VM_MEM_NOT_CACHEABLE */
+#endif
+
+/* `dagu-gpu-uncached-gate`（默认 1）。与 KeepCleanTagEnabled() 同型：首次读
+ * boot-arg 后缓存结论；host 侧只由 UncachedGateSetForTest() 注入。 */
+BOOL UncachedGateEnabled()
+{
+    if (!gUncachedGateKnown) {
+#ifdef DAGU_GPU_KERNEL
+        INT32 want = 1;
+        if (PE_parse_boot_argn("dagu-gpu-uncached-gate", &want, sizeof(want))) {
+            gUncachedGate = (want != 0);
+        }
+#endif
+        gUncachedGateKnown = 1;
+    }
+    return gUncachedGate;
+}
+
+/* 物理段表 → "全部 4 KiB 页都非可缓存"。返回 true 才允许跳过 cache 维护。
+ * `*sample_attr_out`（可空）：首个看到的 attr；提前返回 false 时写的是**那一页**
+ * 的 attr —— 只服务 v119 的那一行诊断日志。 */
+BOOL ExtentsPagesUncached(const A650BoArena::Extent *extents, UINT32 count,
+                          UINT32 *sample_attr_out)
+{
+    if (sample_attr_out) *sample_attr_out = 0;
+    if (!extents || !count) return false;   /* 没有段表 = 判断不了 = 保守维护 */
+    UINT32 sample = 0;
+    for (UINT32 i = 0; i < count; ++i) {
+        const UINT64 base = extents[i].pa;
+        const UINT64 bytes = (UINT64)extents[i].bytes;
+        for (UINT64 off = 0; off < bytes; off += kPageSize) {
+            const UINT64 pa = base + off;
+            UINT32 attr = 0;
+#ifdef DAGU_GPU_KERNEL
+            /* 设备/固件帧缓冲不在内核 DRAM 管辖内，本身非可缓存，跳过 —— 与上游
+             * NativeAdrenoCpu.cpp:38 的 `if(!kernelPage(page))continue;` 逐字一致。 */
+            if (!pmap_valid_address(pa)) continue;
+            attr = (UINT32)pmap_cache_attributes((unsigned int)(pa >> 12));
+#else
+            if (!gPagesUncachedHook) return false;   /* 无钩子：一律按可缓存（保守） */
+            if (!gPagesUncachedHook(pa, (UINT64)kPageSize, &attr)) continue;
+#endif
+            if (!sample) sample = attr;
+            if (!(attr & kWimgNotCacheable)) {
+                /* fail-closed：哪怕只有 1 页可缓存，整笔 BO 照旧维护。 */
+                if (sample_attr_out) *sample_attr_out = attr;
+                return false;
+            }
+        }
+    }
+    if (sample_attr_out) *sample_attr_out = sample;
+    return true;
+}
+} // namespace
+
+#ifndef DAGU_GPU_KERNEL
+/* host 单测专用入口（设备构建不编译）：注入页属性钩子 / 强制开关。
+ * 设备上两者分别只由 pmap 与 boot-arg 决定。产品代码不得调用。 */
+VOID PagesUncachedSetForTest(BOOL (*fn)(UINT64 pa, UINT64 bytes, UINT32 *attr_out))
+{
+    gPagesUncachedHook = fn;
+}
+VOID UncachedGateSetForTest(INT32 on)
+{
+    gUncachedGate = (on != 0);
+    gUncachedGateKnown = 1;
+}
+#endif
 
 /* ---- F3 / C2：元数据锁 ----------------------------------------------------
  * 只在内核构建里有实体；host 构建是空实现（单线程单测，且不能链接 IOKit）。
@@ -986,13 +1116,17 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
     /* 登记属性并占位（**所有**拒绝分支都已在上面返回，这里之后必须走到收尾）。
      * `pending_iova` 与 `busy` 必须**同一处**置位：重叠检查靠它看这段在途区间，
      * 否则中间态的区间起点就丢了（旧实现只能拿本次请求的 iova 顶替 ⇒ 恒真误拒）。 */
-    const bool needs_maint = me.imported && !me.read_only && ((permissions & 2u) != 0) && (writeback == 0);
+    /* v119：`base_` = v118 及以前的原判据。是否再被 owner_uncached 免掉维护，要等
+     * 锁外那次页属性探测（见下面「第二段」之前的 v119 段）定下来。这里先按原判据
+     * 登记，让在途窗口内的对外语义与 v118 逐字一致，第三步锁内再用最终值覆盖。 */
+    const bool base_needs_maint =
+        me.imported && !me.read_only && ((permissions & 2u) != 0) && (writeback == 0);
     me.busy              = true;
     me.pending_iova      = iova;
     me.vm_id             = vm_id;   /* Unmap/Free 必须按同一 VM 拆表 */
     me.writeback         = writeback;
     me.shareability      = shareability;
-    me.needs_cache_maint = needs_maint;
+    me.needs_cache_maint = base_needs_maint;
     map_pa               = me.pa;
     extented             = (me.extent_count > 1);
 #ifdef DAGU_GPU_KERNEL
@@ -1011,12 +1145,64 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
 #endif
     LockRelease();
 
+    /* ---- v119：owner_uncached 探测（**锁外**）----
+     * 只探 `base_needs_maint` 为真的 BO：其余 BO 本来就不做维护，探测纯属浪费。
+     *
+     * 锁粒度（绝不用 4000 次 pmap 查表拉长 lock_ 持锁时间）：
+     *   - `WalkPages` 在 Import 阶段就完成了、而且本来就在**锁外**；段表落进 Entry
+     *     之后不再变化（A650BoArena::WalkPages，本文件 :520）；
+     *   - 这里读 `me.extents` / `me.pa` / `me.bytes` 与既有代码在锁外读
+     *     `me.bytes` 调 `smmu_->MapUnprivAttrsVm(...)` 是**同一套前提**：第一步已在
+     *     锁内置位 `me.busy`，Free/Unmap 在 busy 期间一律返回 Busy，所以段表与
+     *     descriptor 都不可能被释放（这正是 v116 `maint_pins` 之外的另一条钉子）。 */
+    const BOOL gate_on = UncachedGateEnabled();
+    BOOL  owner_uncached = false;
+    UINT32 sample_attr = 0;
+    if (base_needs_maint && gate_on) {
+        Extent one{};
+        const Extent *scan = nullptr;
+        UINT32 scan_count = 0;
+        if (me.extents && me.extent_count) {
+            scan = me.extents;
+            scan_count = me.extent_count;
+        } else if (me.pa && me.bytes <= (BYTES)0xFFFFFFFFull) {
+            /* 单段 BO：extents == nullptr，用 pa/bytes 造一段（与下面
+             * `MaintainSpans(nullptr, 0, map_pa, bo_bytes)` 的单段路径同源）。
+             * me.bytes 超出 Extent::bytes 的 32 位宽度时不做快路径 —— 截断会少
+             * 扫页 ⇒ 可能误判"全部非可缓存"，那种 BO 一律按保守路径维护。 */
+            one.pa = me.pa;
+            one.bytes = (UINT32)me.bytes;
+            scan = &one;
+            scan_count = 1;
+        }
+        owner_uncached = ExtentsPagesUncached(scan, scan_count, &sample_attr);
+    }
+    /* fail-closed 的最终判据：只有「开关开 且 整笔 BO 每页都非可缓存」才免维护。 */
+    const bool do_maint = base_needs_maint && !(gate_on && (owner_uncached != false));
+#ifdef DAGU_GPU_KERNEL
+    /* 首次大面诊断：一次开机只打 1 行（>= 1000 页 = 4 MiB 以上的"大面"）。用原子 CAS
+     * 做门闩，只服务二分，不在每帧路径上留任何分支代价。 */
+    if (base_needs_maint && bo_bytes >= (UINT64)kPageSize * 1000u) {
+        UINT32 expected = 0;
+        if (__atomic_compare_exchange_n(&gV119Logged, &expected, 1u, false, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED)) {
+            LOG_INFO(TAG_GPU, GPU_BO,
+                     "v119 uncached-gate: gate=%u owner_uncached=%u pages=%u attr=0x%x "
+                     "needs_maint=%u\n",
+                     (unsigned)(gate_on ? 1u : 0u),
+                     (unsigned)((owner_uncached != false) ? 1u : 0u),
+                     (unsigned)((UINT32)((UINT64)bo_bytes / kPageSize)),
+                     (unsigned)sample_attr, (unsigned)(do_maint ? 1u : 0u));
+        }
+    }
+#endif
+
     /* ---- 第二段：锁外清刷非一致可写导入 BO + 做 SMMU 映射（GAP-10：叶子带 wb/share）---- */
     Result r = Result::Ok;
 #ifdef DAGU_GPU_KERNEL
     /* 可写非一致导入 BO（如 scanout IOSurface）：在 GPU 见到映射前先 dc civac 清刷 CPU
      * 残留脏零/脏行到 DRAM，防止后续 CPU 缓存行逐出覆盖 GPU 写入。 */
-    if (needs_maint) {
+    if (do_maint) {
         if (extented) {
             if (segs) MaintainSpans(segs, seg_count, 0, 0);
         } else {
@@ -1062,12 +1248,22 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
      * 漏清会让下一次 Map 的重叠检查把一段已释放的 VA 当成在途区间，把别人误拒。 */
     const UINT32 me_slot = (UINT32)(&me - entries_);
     LockAcquire();
+    me.owner_uncached = (owner_uncached != false);
     if (r == Result::Ok) {
         me.iova = iova;
         /* P0：映射成功且需要 cache 维护 ⇒ 登记进 care 索引（AcquireImportedWritesFor
          * 之后只扫这几个槽，不再 O(kMaxBo) 扫全表）。busy 在锁内置位期间 Free 一律
          * 返回 Busy，所以这里 me 一定还是同一个 BO。 */
-        if (me.needs_cache_maint) CareAddLocked(me_slot);
+        /* v119：这里写的是**最终**判据（base 判据 + gate + owner_uncached），和
+         * 上面锁外那段 MaintainSpans 用的是同一个 `do_maint`，两处绝不会分叉。 */
+        me.needs_cache_maint = do_maint;
+        if (do_maint) {
+            CareAddLocked(me_slot);
+        } else {
+            /* gate 判成免维护 ⇒ 绝不在册：care_ 是 Publish/Acquire（含全量回退路径）
+             * 唯一的入口，不登记就等于这笔 BO 对整个维护体系不存在。 */
+            CareRemoveLocked(me_slot);
+        }
     } else {
         me.needs_cache_maint = false;
         CareRemoveLocked(me_slot);   /* 失败即"未映射"：不在册，免得被 0x11 刷到 */

@@ -12,6 +12,10 @@
  * 桩恒答"不存在"，没有它就没法给"=0 精确回退 v117"那一半写反向断言。 */
 namespace dagu_gpu {
 VOID KeepCleanTagSetForTest(INT32 on);
+/* v119：`dagu-gpu-uncached-gate` 的强制开关与页属性钩子（A650BoArena.cpp 的 host-only
+ * 入口，设备构建不编译）。设备上前者只由 boot-arg 决定、后者就是 pmap 本身。 */
+VOID UncachedGateSetForTest(INT32 on);
+VOID PagesUncachedSetForTest(BOOL (*fn)(UINT64 pa, UINT64 bytes, UINT32 *attr_out));
 }
 
 /* The page table is only observable through Alloc/Map/Free/Root/RootPa: the
@@ -1147,6 +1151,210 @@ static VOID A650BoArenaScopedTrace()
           "v118 trace: both imports free cleanly");
 }
 
+/* ---- v119：页属性钩子（A650BoArena.cpp 的 ExtentsPagesUncached host 替身）----
+ * 钩子语义与内核那段**逐项对应**：返回 true = "这页归内核 DRAM 管"，并填 *attr；
+ * 返回 false = "在内核管辖之外"（设备/固件帧缓冲），探测函数跳过它。
+ * attr 位与 EXPORT_HDRS/osmfs/vm/memory_types.h 一致：0x6 = COHERENT|NOT_CACHEABLE
+ * （write-combined），0x0 = 默认可缓存。 */
+
+/* 16 MiB 扫描面的真实形态：每一页都是 write-combined ⇒ 整笔 BO 非可缓存。 */
+static BOOL PagesUncachedAllWcHook(UINT64 pa, UINT64 bytes, UINT32 *attr_out)
+{
+    (void)pa;
+    (void)bytes;
+    if (attr_out) *attr_out = 0x6u;
+    return true;
+}
+
+/* 设备/固件帧缓冲：整段都在内核 DRAM 之外（pmap_valid_address == false）⇒ 跳过。 */
+static BOOL PagesUncachedOutsideDramHook(UINT64 pa, UINT64 bytes, UINT32 *attr_out)
+{
+    (void)pa;
+    (void)bytes;
+    (void)attr_out;
+    return false;
+}
+
+/* 混合页：pa < 阈值的是 WC，最后一页是默认可缓存 ⇒ 必须 fail-closed。 */
+static UINT64 gV119CacheableFromPa = 0;
+static BOOL PagesUncachedMixedHook(UINT64 pa, UINT64 bytes, UINT32 *attr_out)
+{
+    (void)bytes;
+    if (attr_out) *attr_out = (pa < gV119CacheableFromPa) ? 0x6u : 0x0u;
+    return true;
+}
+
+/* 9) v119：`owner_uncached`（移植上游 Adreno740 `NativeAdrenoPagesUncached`）。
+ *
+ * 判据 fail-closed：**每一页**都非可缓存才免维护；只要有一页可缓存，整笔 BO 照旧
+ * 维护。开关 `dagu-gpu-uncached-gate`（默认 1）=0 时连探测都不做，行为精确回退
+ * v118。这里逐条钉住四件事，每条都配一条反向断言：
+ *   ① 无钩子（= v118 的所有既有宿主用例）⇒ 仍维护、仍进 care_、Publish 照刷；
+ *   ② 全非可缓存 + gate=1 ⇒ needs_cache_maint=false、**不进** care_，
+ *      Publish 与 Acquire 都是 0 刷（0 CacheMaintPub / 0 CacheMaintAcq）；
+ *   ③ 全非可缓存但 gate=0（回退开关）⇒ 强制 needs_cache_maint=true、正常刷；
+ *   ④ 混合页（尾页可缓存）⇒ fail-closed 判 owner_uncached=false、照常维护；
+ *   ⑤ 额外：全部页落在内核 DRAM 之外（固件帧缓冲形态）⇒ 同②，免维护。
+ * 收尾必须把钩子与开关都还原，否则后面（以及重跑）所有用例都会被污染。 */
+static VOID V119OwnerUncachedGate()
+{
+    static const UINT8 owner_storage = 0x7Cu;
+    const VOID *const owner = &owner_storage;
+    UINT64 flushes = 0;
+    UINT64 skips = 0;
+
+    /* ① 默认：没有钩子 ⇒ 探测一律返回"可缓存"，v118 语义零回归。 */
+    {
+        PagesUncachedSetForTest(nullptr);
+        UncachedGateSetForTest(1);
+        MockSmmu smmu;
+        A650BoArena arena;
+        Check(arena.Init(&smmu) == Result::Ok, "v119 gate: arena init (default, no hook)");
+        UINT64 h = 0;
+        Check(arena.ScopedSeedForTest(0x10000u, owner, 0x40000000ull, &h) == Result::Ok,
+              "v119 gate: imported writable BO seeded (16 pages, default path)");
+        Check(arena.Map(h, 0x70001000ull, 3u, 0u, 2u, owner) == Result::Ok,
+              "v119 gate: the import maps as a non-coherent writable BO");
+        Check(arena.OwnerUncachedForTest(h) == false,
+              "v119 gate: with no probe the BO is classified as cacheable");
+        Check(arena.NeedsCacheMaintForTest(h) == true,
+              "v119 gate: ... so it still needs cache maintenance (v118 unchanged)");
+        Check(arena.CareCountForTest() == 1u && arena.CareHasHandleForTest(h),
+              "v119 gate: ... and still enters the care index");
+        arena.CacheMaintStats(&flushes, &skips);
+        const UINT64 f0 = flushes;
+        ScopedAccess pub[1] = {{h, 0u, 16u, 1u, 0xA1ull}};
+        arena.PublishImportedScoped(owner, pub, 1u, true, true);
+        arena.CacheMaintStats(&flushes, &skips);
+        Check(flushes == f0 + 1ull, "v119 gate: Publish still flushes it (no regression)");
+        Check(arena.Unmap(h, owner) == Result::Ok && arena.Free(h, owner) == Result::Ok,
+              "v119 gate: the default-path BO unmaps and frees cleanly");
+    }
+
+    /* ② 全非可缓存（16 MiB 扫描面形态）+ gate=1 ⇒ 整笔 BO 免维护。 */
+    {
+        PagesUncachedSetForTest(PagesUncachedAllWcHook);
+        UncachedGateSetForTest(1);
+        MockSmmu smmu;
+        A650BoArena arena;
+        Check(arena.Init(&smmu) == Result::Ok, "v119 gate: arena init (all write-combined)");
+        UINT64 h = 0;
+        Check(arena.ScopedSeedForTest(0x1000000u, owner, 0x48000000ull, &h) == Result::Ok,
+              "v119 gate: the 16 MiB scanout import is seeded (4096 pages)");
+        Check(arena.Map(h, 0x70100000ull, 3u, 0u, 2u, owner) == Result::Ok,
+              "v119 gate: it maps as a non-coherent writable import");
+        Check(arena.OwnerUncachedForTest(h) == true,
+              "v119 gate: every page is write-combined => owner_uncached");
+        Check(arena.NeedsCacheMaintForTest(h) == false,
+              "v119 gate: gate=1 clears needs_cache_maint for the whole BO");
+        Check(arena.CareCountForTest() == 0u && !arena.CareHasHandleForTest(h),
+              "v119 gate: an exempt BO never enters the care index");
+        arena.CacheMaintStats(&flushes, &skips);
+        const UINT64 f0 = flushes, s0 = skips;
+        /* Publish 与 Acquire 各走一遍：care_ 是这两条（以及全量回退）唯一的入口，
+         * 不在册 ⇒ 一个字节都不刷。 */
+        ScopedAccess pub[1] = {{h, 0u, 4096u, 3u, 0xB2ull}};
+        arena.PublishImportedScoped(owner, pub, 1u, true, true);
+        ScopedAccess acq[1] = {{h, 0u, 4096u, 2u, 0ull}};
+        arena.AcquireImportedScoped(owner, acq, 1u, true);
+        arena.CacheMaintStats(&flushes, &skips);
+        Check(flushes == f0 && skips == s0,
+              "v119 gate: 0 CacheMaintPub / 0 CacheMaintAcq for the exempt BO (4096 pages)");
+        UINT64 gen = 99;
+        Check(arena.SurfaceGen(owner, h, &gen) == Result::Ok && gen == 0ull,
+              "v119 gate: a retire that never flushes does not advance the generation");
+        Check(arena.Unmap(h, owner) == Result::Ok && arena.Free(h, owner) == Result::Ok,
+              "v119 gate: the exempt BO unmaps and frees cleanly");
+    }
+
+    /* ③ 同样的页属性，但 `dagu-gpu-uncached-gate=0`：连探测都不做，精确回退 v118。 */
+    {
+        PagesUncachedSetForTest(PagesUncachedAllWcHook);
+        UncachedGateSetForTest(0);
+        MockSmmu smmu;
+        A650BoArena arena;
+        Check(arena.Init(&smmu) == Result::Ok, "v119 gate: arena init (gate=0 fallback)");
+        UINT64 h = 0;
+        Check(arena.ScopedSeedForTest(0x1000000u, owner, 0x4C000000ull, &h) == Result::Ok,
+              "v119 gate: the fallback-path import is seeded");
+        Check(arena.Map(h, 0x70200000ull, 3u, 0u, 2u, owner) == Result::Ok,
+              "v119 gate: it maps under gate=0");
+        Check(arena.OwnerUncachedForTest(h) == false,
+              "v119 gate: gate=0 does not even run the probe");
+        Check(arena.NeedsCacheMaintForTest(h) == true,
+              "v119 gate: gate=0 forces needs_cache_maint back on");
+        Check(arena.CareCountForTest() == 1u && arena.CareHasHandleForTest(h),
+              "v119 gate: gate=0 puts the BO back into the care index");
+        arena.CacheMaintStats(&flushes, &skips);
+        const UINT64 f0 = flushes;
+        ScopedAccess pub[1] = {{h, 0u, 4096u, 3u, 0xC3ull}};
+        arena.PublishImportedScoped(owner, pub, 1u, true, true);
+        arena.CacheMaintStats(&flushes, &skips);
+        Check(flushes == f0 + 1ull, "v119 gate: gate=0 flushes exactly like v118");
+        Check(arena.Unmap(h, owner) == Result::Ok && arena.Free(h, owner) == Result::Ok,
+              "v119 gate: the fallback BO unmaps and frees cleanly");
+    }
+
+    /* ④ 混合页：尾页可缓存 ⇒ fail-closed，整笔 BO 照旧维护（这是这条判据的安全边界，
+     * 单独一页可缓存就跳维护会让那条 CPU 脏行永远刷不出去）。 */
+    {
+        UncachedGateSetForTest(1);
+        const UINT64 pa = 0x50000000ull;
+        gV119CacheableFromPa = pa + 0xF000ull;   /* 16 页里的最后一页 */
+        PagesUncachedSetForTest(PagesUncachedMixedHook);
+        MockSmmu smmu;
+        A650BoArena arena;
+        Check(arena.Init(&smmu) == Result::Ok, "v119 gate: arena init (mixed pages)");
+        UINT64 h = 0;
+        Check(arena.ScopedSeedForTest(0x10000u, owner, pa, &h) == Result::Ok,
+              "v119 gate: the mixed-page import is seeded");
+        Check(arena.Map(h, 0x70300000ull, 3u, 0u, 2u, owner) == Result::Ok,
+              "v119 gate: the mixed-page import maps");
+        Check(arena.OwnerUncachedForTest(h) == false,
+              "v119 gate: one cacheable page makes the whole BO cacheable (fail-closed)");
+        Check(arena.NeedsCacheMaintForTest(h) == true,
+              "v119 gate: the mixed-page BO keeps its cache maintenance");
+        Check(arena.CareCountForTest() == 1u && arena.CareHasHandleForTest(h),
+              "v119 gate: the mixed-page BO stays in the care index");
+        arena.CacheMaintStats(&flushes, &skips);
+        const UINT64 f0 = flushes;
+        ScopedAccess pub[1] = {{h, 0u, 16u, 1u, 0xD4ull}};
+        arena.PublishImportedScoped(owner, pub, 1u, true, true);
+        arena.CacheMaintStats(&flushes, &skips);
+        Check(flushes == f0 + 1ull, "v119 gate: the mixed-page BO is flushed normally");
+        Check(arena.Unmap(h, owner) == Result::Ok && arena.Free(h, owner) == Result::Ok,
+              "v119 gate: the mixed-page BO unmaps and frees cleanly");
+    }
+
+    /* ⑤ 全部页都在内核 DRAM 之外（固件帧缓冲形态）⇒ pmap_valid_address 全 false
+     * ⇒ 非可缓存 ⇒ 免维护。这条与上游 `if (!kernelPage(page)) continue;` 逐字对应。 */
+    {
+        PagesUncachedSetForTest(PagesUncachedOutsideDramHook);
+        UncachedGateSetForTest(1);
+        MockSmmu smmu;
+        A650BoArena arena;
+        Check(arena.Init(&smmu) == Result::Ok, "v119 gate: arena init (outside kernel DRAM)");
+        UINT64 h = 0;
+        Check(arena.ScopedSeedForTest(0x10000u, owner, 0x60000000ull, &h) == Result::Ok,
+              "v119 gate: the firmware-framebuffer-shaped import is seeded");
+        Check(arena.Map(h, 0x70400000ull, 3u, 0u, 2u, owner) == Result::Ok,
+              "v119 gate: it maps as a non-coherent writable import");
+        Check(arena.OwnerUncachedForTest(h) == true,
+              "v119 gate: pages outside kernel DRAM are never cached => owner_uncached");
+        Check(arena.NeedsCacheMaintForTest(h) == false,
+              "v119 gate: ... so the BO is exempt from maintenance as well");
+        Check(arena.CareCountForTest() == 0u, "v119 gate: ... and stays out of care_");
+        Check(arena.Unmap(h, owner) == Result::Ok && arena.Free(h, owner) == Result::Ok,
+              "v119 gate: the device-memory BO unmaps and frees cleanly");
+    }
+
+    /* 收尾：钩子与开关都还原（等价于"没有 boot-arg"的出厂态），不污染后续用例。 */
+    PagesUncachedSetForTest(nullptr);
+    UncachedGateSetForTest(1);
+    gV119CacheableFromPa = 0;
+    Check(true, "v119 gate: hook and gate restored to the shipped defaults");
+}
+
 VOID RunBoTests()
 {
     A650BoArenaContract();
@@ -1162,4 +1370,5 @@ VOID RunBoTests()
     A650BoArenaScopedManifest();
     A650BoArenaScopedKeepCleanTag();
     A650BoArenaScopedTrace();
+    V119OwnerUncachedGate();
 }
