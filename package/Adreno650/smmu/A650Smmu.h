@@ -13,12 +13,35 @@
  *    must run after Start() (CACHE_LOCK gates those writes).
  *
  * GAP-22 Phase 1（双 context bank）：
- *  - kernel_vm_（CB0）承载 GPU/CP 侧流 0x0/0x400/0x1/0x401
- *  - gmu_vm_（CB1）承载 GMU 侧流 0x5/0x405
+ *  - kernel_vm_（CB0）承载 GPU/CP 侧流 SMR {id=0,mask=0x401}、{id=2,mask=0x400}
+ *    （即 0/1/0x400/0x401 与 2/0x402）
+ *  - gmu_vm_（CB1）承载 GMU 侧流 SMR {id=4,mask=0x400}、{id=5,mask=0x400}
+ *    （即 4/0x404 与 5/0x405）；未拆分时这 4 条全部落到 CB0
  *  - 两个 VM 共用同一个按需页表池 pt_pool_（A650PtPool），各有独立根表
  *  - 是否真的拆开由硬件探针 ProbeCb1AndAsid() 决定：CB1 不可写 / ASID 位宽读不出
  *    就 fail-closed 回退单 CB0（与 v111 完全等价，绝不写任何 cbndx=1 路由）
- *  - dagu-gpu-smmu-split=0 可一键强制走单 CB0（内核构建）。 */
+ *  - dagu-gpu-smmu-split=0 可一键强制走单 CB0（内核构建）。
+ *
+ * GAP-22 Phase 2（每进程地址空间）：
+ *  - kKernelVm（CB0）ASID 固定 **2**、kGmuVm（CB1）ASID 固定 **1** —— 跨 bank 全局
+ *    唯一，规避 SCTLR.ASIDPNE 读回 0 的硬件坑；
+ *  - 每个插件连接由 CreateVm 拿到一个 proc_vms_[i]（id >= kFirstProcVm=16、ASID 从
+ *    [16..max_asid] 单调游标分配），它拥有用户窗 0x80000000..0x1_0000_0000 的
+ *    **完整 2 GiB** 独立页表 + 独立 ASID；内核固定映射经 BindSharedL1 共享
+ *    kernel_vm_ 的 L1[1] 子树（SQE/ring/memptrs/scratch/内核 BO 窗）；
+ *  - TLBI 永远是"够用就停"的三级阶梯（P0）：
+ *      ① 进程 VM 的**全新**映射免 TLBI（SMMUv2 不缓存"未映射"的走表结果）；
+ *      ② 进程 VM 撤销 <= 512 页用 VA 级 TLBIVAL（CB0+0x620，只丢这几页）；
+ *      ③ 其余情况进程 VM 发 TLBIASID（CB0+0x610，只丢自己那个 ASID）；
+ *    绝不对进程 VM 做 TLBIALL：那会把**所有** ASID 的走表结果一起作废，等于每笔
+ *    BO 操作都拖死其他 63 个进程；内核子树变更才用 TLBIALL（它被所有进程共享）；
+ *  - 批量多段 BO 走 GpuSmmu::MapExtentsVm（A650Smmu 覆写）：N 段一个临界区、
+ *    至多一次 TLBI，中途失败整段回滚（不留指向已释放物理页的有效叶子）；
+ *  - CB0.TTBR0 的实时切换由 A650Smmu::ActivateVm 完成（调用方 A650Cp 必须先在
+ *    dispatch_lock 下把在途工作 drain 干净）；
+ *  - 锁序铁律（永远从上往下，绝不反向）：
+ *      A650Cp::dispatch_lock_ → A650Cp::ring_lock_ → A650Smmu::lock_
+ *        → A650SmmuPageTable::lock_ → A650PtPool::lock_ */
 #ifndef DAGU_GPU_A650_SMMU_H
 #define DAGU_GPU_A650_SMMU_H
 #include "GpuIo.h"
@@ -58,6 +81,10 @@ public:
     Result MapVm(UINT32 vm, UINT64 iova, UINT64 pa, BYTES bytes) override;
     Result MapUnprivAttrsVm(UINT32 vm, UINT64 iova, UINT64 pa, BYTES bytes,
                             UINT32 writeback, UINT32 shareability) override;
+    /* P0：批量多段映射（段在 IOVA 紧邻）。一次加锁、一次 TLBI、失败整段回滚。
+     * 与 GpuSmmu::MapExtentsVm 的默认实现语义相同，但把 N 段压进同一个临界区。 */
+    Result MapExtentsVm(UINT32 vm, UINT64 iova, const SmmuExtent *extents,
+                        UINT32 count, UINT32 writeback, UINT32 shareability) override;
     VOID UnmapVm(UINT32 vm, UINT64 iova, BYTES bytes) override;
     Result DescribeVm(UINT32 vm, UINT64 iova, UINT64 *leaf) override;
     BOOL IsSplitCb() const override { return split_cb_; }
@@ -65,33 +92,117 @@ public:
     /* 真机非破坏性验收：CB0.TTBR0 的 ASID 1→2→1 往返切换 + CB1 故障位复核。 */
     Result VerifyCb0Ttbr0Switch() override;
 
+    /* ---- GAP-22 Phase 2：每进程 VM ---------------------------------------- */
+    /* 建一个进程地址空间（CB0、独立根表、独立 ASID）。要求双 CB 已拆分且上下文
+     * 已使能；失败时完整回滚（表还给 pt_pool_、槽位清空）。返回 vm_id >= 16。 */
+    Result CreateVm(INT32 pid, const CHAR8 *comm, UINT32 *out_vm) override;
+    /* 释放一个进程地址空间。顺序是硬约束：先 TLBIASID（此时页表页与 ASID 都还
+     * 有效！），再逐张表还给池，最后清槽。 */
+    VOID DestroyVm(UINT32 vm) override;
+    /* 切 CB0.TTBR0 到该 VM 并回读比对（ASID[63:48] + PA[39:12]）。**不做 TLBIALL**。 */
+    Result ActivateVm(UINT32 vm) override;
+    UINT32 ActiveVm() const override { return active_cb0_vm_; }
+    VOID DumpActiveFault(UINT64 fault_va) override;
+    UINT32 LiveProcVmCount() const override { return live_proc_vms_; }
+    UINT32 PtPoolUsedTables() const override { return pt_pool_.UsedTables(); }
+
+    /* ---- v116：CP 环内切表（CP_SMMU_TABLE_UPDATE 0x53）需要的只读/回读接口 ----
+     * 全部是 GpuSmmu 的虚函数兑现，语义与注释见 include/GpuSmmu.h。
+     * 共同点：**只读**（不写任何 SMMU MMIO），因此可以在 CP 侧持有 dispatch_lock
+     * 的路径上调用，也可以由诊断路径随时调用。 */
+    /* vm 的完整 64 位 TTBR0 = ASID[63:48] | L1 PA[47:0]；无效 VM / 根表未建 = 0。 */
+    UINT64 VmTtbr0(UINT32 vm) const override;
+    /* vm 的 16 位 ASID；无效 VM = 0。 */
+    UINT32 VmAsid(UINT32 vm) const override;
+    /* 硬件 CB0.TTBR0 的实时回读（未 Start 时返回 0）。 */
+    UINT64 ReadCbTtbr0() const override;
+    /* CP 在环内切表后同步软件记录（**不写 SMMU MMIO**）：只更新 active_cb0_vm_，
+     * 让 DumpActiveFault / ActiveVm() 的归因跟上硬件。 */
+    VOID NoteActiveVm(UINT32 vm) override;
+    /* 遥测：2 MiB 大页数 / 空 L3 回收数 / TLBIVAL·TLBIASID 发射次数。 */
+    VOID SmmuStats(UINT64 *large_maps, UINT64 *l3_reclaimed,
+                   UINT64 *tlbi_val, UINT64 *tlbi_asid) const override;
+
+    /* v116：单变量 A/B 的编程入口（boot-arg 之外，host 单测/调试直接可用）。
+     * 只影响**之后**新建的映射；已写入的描述符不迁移（2 MiB 与 4 KiB 混合映射
+     * 是合法的，Unmap/Describe 两种都认）。 */
+    VOID EnableLargePages(BOOL on);
+    VOID EnableL3Reclaim(BOOL on);
+
     /* 硬件探针：CB1 可写性 + ASID 位宽。Start() 里自动调用；host 单测可直接调。 */
     Result ProbeCb1AndAsid();
     /* 单测入口（与上面同一个实现，名字更明确）。 */
     Result ProbeCb1ForTest() { return ProbeCb1AndAsid(); }
     /* 诊断：某 VM 的 TTBR0 编码（ASID<<48 | RootPa）。host 单测用它核对 CB1 编程值。 */
     UINT64 VmTtbr0ForTest(UINT32 vm) const;
+#ifndef DAGU_GPU_KERNEL
+    /* host 单测入口（不参与内核构建）：直接取某 VM 根表的某一项。共享内核子树的
+     * 断言（进程表 root[1] == kernel root[1]、root[2] 各自不同）只能靠它观测 ——
+     * 内核里没有“读别人页表”的需求。 */
+    UINT64 VmRootEntryForTest(UINT32 vm, UINT32 index) const;
+    /* 该 VM 的 ASID（诊断/断言用；不存在返回 0）。 */
+    UINT32 VmAsidForTest(UINT32 vm) const;
+#endif
 
 private:
+    /* 一个进程地址空间的槽位。空 A650SmmuPageTable 只有 ~112 字节，64 槽约 8 KiB。 */
+    struct ProcVmSlot {
+        bool in_use = false;
+        UINT32 vm_id = 0;
+        UINT16 asid = 0;
+        INT32 pid = 0;
+        CHAR8 comm[20]{};
+        A650Vm vm{};
+    };
+
     GpuIo &io_;
     GpuPlatformData data_{};
     /* 两个地址空间的页表共用一块按需池（GAP-22 Phase 1）。 */
     A650PtPool pt_pool_{};
-    A650Vm kernel_vm_{};   /* id=0 asid=1 bank=0 —— GPU/CP 侧流 */
+    A650Vm kernel_vm_{};   /* id=0 asid=2 bank=0 —— GPU/CP 侧流 */
     A650Vm gmu_vm_{};      /* id=1 asid=1 bank=1 —— GMU 侧流 */
+    ProcVmSlot proc_vms_[kMaxProcVms]{};
+    UINT32 next_asid_ = kFirstProcVm;   /* 单调游标（跳过活跃槽位已用的 ASID） */
+    UINT32 live_proc_vms_ = 0;
+    UINT32 active_cb0_vm_ = kKernelVm;  /* CB0.TTBR0 当前指向谁（用户空间侧） */
 
     A650Vm *ResolveVm(UINT32 vm);
     const A650Vm *ResolveVm(UINT32 vm) const;
+    ProcVmSlot *FindProcSlot(UINT32 vm_id);
+    const ProcVmSlot *FindProcSlot(UINT32 vm_id) const;
+    /* 清空一个槽位。注意**不能**写 `slot = ProcVmSlot{}`：A650Vm 内含
+     * A650SmmuPageTable，后者的拷贝赋值是 delete 的（页表不能浅拷贝，否则两张表会
+     * 归还同一批页表页）。所以一律逐字段重置 + vm.Free()。 */
+    static VOID ClearProcSlot(ProcVmSlot &slot);
     Result MapWithBits(UINT32 vm, UINT64 iova, UINT64 pa, BYTES bytes, UINT64 leaf_bits);
+    /* v116：锁外预扩容。返回本次调用**最多**需要的新表数（上界，已按 2 MiB 段估算），
+     * 调用方在拿 lock_ **之前**调它，锁内分配就退化成 O(1) 弹栈。
+     * 预扩容失败不致命：锁内的 AllocTable 会如实报 MemoryFailed（与旧行为一致）。 */
+    VOID PreGrowPtPool(BYTES bytes);
     /* CB(n) 的 TLBIALL + TLBSYNC（含 TLBSTATUS.SACTIVE 轮询）。**无锁**：调用方
      * 要么在 InitContext/ProgramBank 的独占路径里，要么已持有 Map/Unmap 的临界区。
      * 不要在这里取页表锁（非递归 IOLock 会自死锁）。 */
     VOID TlbiAllBank(UINT32 bank, UINT32 *status_out = nullptr);
+    /* 单 ASID 的 TLBI（CB(n)+0x610 = TLBIASID）+ TLBSYNC + SACTIVE 轮询。**无锁**，
+     * 调用约束与 TlbiAllBank 完全相同（调用方已在 A650Smmu::lock_ 的临界区里，
+     * 或处在 InitContext/ProgramBank 那种独占路径上）。 */
+    VOID TlbiAsidBank(UINT32 bank, UINT16 asid, UINT32 *status_out = nullptr);
+    /* VA 级 TLBI（ARM_SMMU_CB_S1_TLBIVAL = CB+0x620，逐页写 (asid<<48)|VA[51:0]），
+     * 最后**统一一次** TLBSYNC。只在"段内页数 <= kTlbiVaMaxPages"时使用，更长的
+     * 区间仍然一次 TLBIASID（写 512 个寄存器比一次 ASID 失效更贵）。**无锁**，
+     * 调用约束与 TlbiAllBank 完全相同。 */
+    VOID TlbiVaRangeBank(UINT32 bank, UINT16 asid, UINT64 iova, BYTES bytes);
+    /* TLBSYNC + TLBSTATUS.SACTIVE 轮询（前 kTlbiSpinTries 次紧循环直读，未落 0 才
+     * DelayUs(10) 继续等）。**无锁**，三个 Tlbi* 系列共用。 */
+    VOID TlbiSyncBank(UINT32 bank, UINT32 *status_out);
     /* 编一个 context bank 的完整 stage-1 映像（TCR2/TCR/TTBR0/TTBR1/MAIR/SCTLR）。 */
     Result ProgramBank(UINT32 bank, A650Vm &vm);
     /* 探针失败/结束时的清态：CB1.TTBR0 与 CBAR/CBA2R 归零，不留脏态。 */
     VOID ClearCb1();
     VOID ParseSplitBootArg();
+    /* v116：dagu-gpu-large-pages / dagu-gpu-l3-reclaim / dagu-gpu-actlr（默认全 0 =
+     * 与 v115 行为逐位一致）。 */
+    VOID ParseV116BootArgs();
     /* 本对象所有“页表写 + CB TLBI”的串行区。**不得**在锁内做阻塞或外部调用：
      * Map/Unmap 进来之前所有可能睡眠的分配已完成（页表池按需 chunk 由页表锁 +
      * 池锁串行化，BO 的内存在 Alloc 里已建好）。
@@ -106,6 +217,13 @@ private:
     BOOL split_cb_ = false;        /* 探针通过才为 true */
     UINT32 asid_bits_ = 0;         /* 探针实测的 ASID 位宽（0/8/16） */
     UINT32 num_cb_ = 0;            /* ID1.NUMCB */
+    /* ---- v116 ------------------------------------------------------------- */
+    BOOL large_pages_ = false;     /* dagu-gpu-large-pages（缺省 0） */
+    BOOL l3_reclaim_ = false;      /* dagu-gpu-l3-reclaim（缺省 0，且只对进程 VM） */
+    UINT32 actlr_override_ = 0;    /* dagu-gpu-actlr（缺省 0 = 维持现状） */
+    /* 遥测：TLBI 发射次数（SmmuStats 用；block/l3 计数按 VM 汇总页表侧计数器）。 */
+    UINT64 tlbi_val_ = 0;
+    UINT64 tlbi_asid_ = 0;
 };
 
 } // namespace dagu_gpu

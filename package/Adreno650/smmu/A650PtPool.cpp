@@ -246,6 +246,62 @@ Result A650PtPool::FreeTable(const PtTable &table)
     return result;
 }
 
+/* v116：还能立刻分配的表数。取池锁读，避免与并发 AllocTable/FreeTable 交错
+ * （读一个正在被改的计数只会得到“过期但无害”的估计，而预扩容判据宁可低估）。 */
+UINT32 A650PtPool::FreeCount()
+{
+#ifdef DAGU_GPU_KERNEL
+    IOLock *const lock = static_cast<IOLock *>(EnsureLock());
+    if (lock) IOLockLock(lock);
+#endif
+    UINT32 free_tables = 0;
+    for (UINT32 c = 0; c < chunk_count_; c++) {
+        free_tables += (UINT32)__builtin_popcountll(~chunks_[c].used_mask);
+    }
+#ifdef DAGU_GPU_KERNEL
+    if (lock) IOLockUnlock(lock);
+#endif
+    return free_tables;
+}
+
+/* v116：锁外预扩容。调用点在 **A650Smmu::lock_ 之外**（MapWithBits / MapExtentsVm /
+ * CreateVm 拿到锁之前），所以这里的 IOMallocContiguous 允许睡眠。
+ * 只增加 chunk、不动 used_tables_ —— 因此它对 UsedTables()/PeakTables() 完全透明。 */
+Result A650PtPool::EnsureCapacity(UINT32 min_free_tables)
+{
+    if (!min_free_tables) return Result::Ok;
+#ifdef DAGU_GPU_KERNEL
+    IOLock *const lock = static_cast<IOLock *>(EnsureLock());
+    if (lock) IOLockLock(lock);
+#endif
+    Result result = Result::Ok;
+    UINT32 free_tables = 0;
+    for (UINT32 c = 0; c < chunk_count_; c++) {
+        free_tables += (UINT32)__builtin_popcountll(~chunks_[c].used_mask);
+    }
+    while (free_tables < min_free_tables) {
+        if (chunk_count_ >= max_chunks_) {
+            /* 上限打满：不扩容。调用方仍然可以继续（锁内的 AllocTable 会如实报
+             * MemoryFailed），这里只留痕，不当成致命错误。 */
+            LOG_DEBUG(TAG_GPU, GPU_SMMU,
+                      "pt pool: ensure(%u) capped at %u chunks (free=%u)\n",
+                      min_free_tables, chunk_count_, free_tables);
+            result = Result::MemoryFailed;
+            break;
+        }
+        const Result added = AddChunk();
+        if (added != Result::Ok) {
+            result = added;
+            break;
+        }
+        free_tables += kTablesPerChunk;
+    }
+#ifdef DAGU_GPU_KERNEL
+    if (lock) IOLockUnlock(lock);
+#endif
+    return result;
+}
+
 VOID A650PtPool::Destroy()
 {
 #ifdef DAGU_GPU_KERNEL

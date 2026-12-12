@@ -12,6 +12,13 @@
 #include "DebugUtil/DebugUtil.h"
 #include <mach/mach_time.h>
 
+/* `dagu-gpu-ddr-vote`：GMU 是否替 GPU 向 RPMh 投 DDR 带宽（缺省 1 = 开，0 = 回退旧的
+ * vote=0 行为）。内核签名是 `boolean_t PE_parse_boot_argn(const char *, void *, int)`
+ * （pexpert/pexpert.h:347）；本仓其它 GPU 文件（irq/A650Irq.cpp、cp/A650Cp.cpp）
+ * 也走同一个入口。用官方类型声明，避免与经 IOKit 头进入的 pexpert.h 重声明冲突
+ * （extern "C" 下只差返回值的同名声明不能重载）。 */
+extern "C" int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+
 namespace dagu_gpu {
 
 namespace {
@@ -117,6 +124,26 @@ UINT32 BlockRegister(const AdrenoFirmwareBlock &b)
                                     : kGmuCm3DtcmStart + (b.address - kDtcmBase) / 4;
 }
 
+/* GMU DDR 带宽投票（kit A650Gmu.c 的 `unsigned A650GmuDdrVote`）。
+ *
+ * 这个变量**真的有人消费**，不是假开关：
+ *   ① `A650GmuBuildStartup`（kit，链接进本 kext 的 libDaguA650Gmu.a；调用点
+ *      A650GmuAdapter::BuildConfig）用它决定 BW 表是否建第二个 DDR 档
+ *      （`bandwidth_count = A650GmuDdrVote ? 2 : 1`，第二档 mc0/sh0 =
+ *      0x60000000 | (0x3fff << 14) | 0x3fff、acv = 0x60000008，即 BCM_TCS_CMD
+ *      commit+valid、vote_x = vote_y = 0x3fff 顶到最高档，sm8250 的 bcm_acv
+ *      enable_mask bit3）；
+ *   ② kit `A650GmuPowerGx` 把它写进 HFI msg 30 GX_BW_PERF_VOTE 的第三字。本类自己
+ *      实现 GX 上电（OobSet），所以那边也必须用同一个取值 —— 否则"建了第二档却投
+ *      0 档"，等于白建表。
+ * 必须在 BuildConfig（→ A650GmuBuildStartup）之前写；PlanBlocks 是冷启动第一步。 */
+UINT32 DdrVoteLevel()
+{
+    UINT32 want = 1;        /* 缺省开：Linux 由内核 icc 投票，本内核没有 RPMh voter */
+    if (PE_parse_boot_argn("dagu-gpu-ddr-vote", &want, sizeof(want))) return want ? 1u : 0u;
+    return 1u;
+}
+
 } // namespace
 
 /* ---------------------------------------------------------------- 原语 */
@@ -169,6 +196,11 @@ VOID A650GmuAdapter::ResetAfterFailure()
 Result A650GmuAdapter::PlanBlocks()
 {
     if (block_count_) return Result::Ok;
+    /* 冷启动第一步：先把 DDR 带宽投票开关落进 kit 的全局，再让 BuildConfig 建表
+     * （A650GmuBuildStartup 会据此决定 BW 表是否带第二档；晚于这一步写就等于没写）。 */
+    ::A650GmuDdrVote = DdrVoteLevel();
+    LOG_INFO(TAG_GPU, GPU_GMU, "cold: ddr_vote=%u (dagu-gpu-ddr-vote, 0=off)\n",
+             (UINT32)::A650GmuDdrVote);
     A650GmuConfig cfg{};
     AdrenoHfiStartupConfig startup{};
     A650GmuStartupLimits limits{};
@@ -692,7 +724,11 @@ Result A650GmuAdapter::OobSet(BOOL enable)
     const UINT32 before = CoreRead(kGmuSptpracPwrClkStatus);
     LOG_DEBUG(TAG_GPU, GPU_GMU, "gx-1: sptprac before=0x%x\n", before);
     const UINT32 perf = (data_.perf_index >= 1 && data_.perf_index <= 7) ? data_.perf_index : 7u;
-    const UINT32 vote[3] = {1u, perf, 0u};
+    /* 第三字 = DDR 带宽投票（kit A650Gmu.c 的 `{1, perf_index, A650GmuDdrVote ? 1 : 0}`）。
+     * 它必须与 A650GmuBuildStartup 建表时的取值一致：BW 表的第二档只在 ddr_vote=1
+     * 时下发，GX 上电就必须投同一档，否则 GMU 手里那张表形同虚设。 */
+    const UINT32 ddr_vote = ::A650GmuDdrVote ? 1u : 0u;
+    const UINT32 vote[3] = {1u, perf, ddr_vote};
     uint32_t reply[16] = {0};
     size_t reply_words = 0;
     uint32_t fw_error = 0;
@@ -749,8 +785,8 @@ Result A650GmuAdapter::OobSet(BOOL enable)
 
     const UINT32 after = CoreRead(kGmuSptpracPwrClkStatus);
     const BOOL gx_on = (after & kGxOffBits) == 0u;
-    LOG_INFO(TAG_GPU, GPU_GMU, "GX rail on (sptprac=0x%x, oob ack took %u polls)\n",
-             after, polls);
+    LOG_INFO(TAG_GPU, GPU_GMU, "GX rail on (sptprac=0x%x, ddr_vote=%u, oob ack took %u polls)\n",
+             after, ddr_vote, polls);
     if (!acked) return Result::Timeout;
     return gx_on ? Result::Ok : Result::GxFailed;
 }

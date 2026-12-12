@@ -57,6 +57,20 @@ public:
     /* 释放全部 chunk（含锁）；可重复调用。 */
     VOID Destroy();
 
+    /* ---- v116：锁外预扩容（Reserve / Commit 两段式）------------------------
+     * 背景：AllocTable 在池内没有空位时会**就地 AddChunk()**，而 AddChunk 走的是
+     * IOMallocContiguous + IODeviceMemory::map（可能睡眠）。一旦它发生在
+     * A650Smmu::lock_ / A650SmmuPageTable::lock_ 的临界区里，就等于在非睡眠锁里
+     * 做可能睡眠的分配。v116 起调用方在**拿锁之前**用 EnsureCapacity() 把需要的
+     * chunk 预先扩好，锁内的 AllocTable 退化成纯 O(1) 弹栈。
+     *
+     * FreeCount()：当前还能立刻分配的表数（池锁内读，避免与并发 Alloc/Free 交错）。
+     * EnsureCapacity(min_free_tables)：保证至少 min_free_tables 张可立刻分配；
+     *   返回 Ok / MemoryFailed（chunk 上限打满或申请失败）。
+     * 本函数自己取池锁，**不得**在已持有池锁的调用点里调用。 */
+    UINT32 FreeCount();
+    Result EnsureCapacity(UINT32 min_free_tables);
+
     UINT32 UsedTables() const { return used_tables_; }
     UINT32 ChunkCount() const { return chunk_count_; }
     UINT32 PeakTables() const { return peak_tables_; }

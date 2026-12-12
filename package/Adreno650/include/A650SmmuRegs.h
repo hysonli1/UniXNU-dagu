@@ -85,8 +85,21 @@ inline constexpr UINT32 kCbFarHi = 0x64u;
 inline constexpr UINT32 kCbFsynr0 = 0x68u;
 inline constexpr UINT32 kCbTlbiasid = 0x610u;
 inline constexpr UINT32 kCbTlbiall = 0x618u;  /* ARM_SMMU_CB_S1_TLBIALL */
+/* VA 级 TLBI（ARM SMMU-500 的 stage-1 VA 失效对）：
+ *   S1_TLBIVA  (0x600) —— 非叶子/单条 VA 失效形式；
+ *   S1_TLBIVAL (0x620) —— 叶子（valid=1 的 L3 描述符）VA 失效形式，与 Linux
+ *                        arm-smmu.c 的 arm_smmu_tlb_inv_range_s1(leaf=1) 同一个寄存器。
+ * 两者都按 64-bit 值编码：ASID 在 [63:48]、VA[63:12] 在 [51:0]，写的时候必须拆成
+ * lo/hi 两次 32-bit 访问（本驱动的 io_.Write 只有 32-bit 口）。
+ * 只做 VA 级失效才能避免"某个进程撤销 4 KiB 映射 → 全 bank TLBIASID → 63 个进程
+ * 一起重走表"的放大效应（P0 性能项）。 */
+inline constexpr UINT32 kCbTlbiva = 0x600u;   /* ARM_SMMU_CB_S1_TLBIVA */
+inline constexpr UINT32 kCbTlbival = 0x620u;  /* ARM_SMMU_CB_S1_TLBIVAL */
 inline constexpr UINT32 kCbTlbsync = 0x7f0u;
 inline constexpr UINT32 kCbTlbstatus = 0x7f4u;
+/* CB 上的 64-bit 寄存器都是 lo/hi 两个相邻 32-bit 口（TTBR0 = 0x20/0x24）。
+ * TLBIVA/TLBIVAL 同样是 64-bit 语义，hi 半字就在 lo+4。 */
+inline constexpr UINT32 kCbReg64Hi = 0x4u;
 
 /* ---- CB 常用值（与 ArmSmmu4K kit / 同型机真机工作实现逐位一致） ---------- */
 inline constexpr UINT32 kCbActlrCpre = 1u << 1;          /* MMU-500 errata 841119/826419 */
@@ -104,8 +117,14 @@ inline constexpr UINT32 kMair0NcWb = 0x0000ff44u;
 inline constexpr UINT32 kSctlrStage1Enable = 0x00001167u;
 
 /* ---- bank 编号（Phase 1 固定分配） -------------------------------------- */
-inline constexpr UINT32 kSmmuCbGpu = 0u;   /* GPU/CP 侧流：0x0 0x400 0x1 0x401 */
-inline constexpr UINT32 kSmmuCbGmu = 1u;   /* GMU 侧流：0x5 0x405 */
+/* 流路由（对照 vendor DT kona-gpu.dtsi 的 <&kgsl_smmu id mask>）：
+ *   CB0：SMR {id=0, mask=0x401} → 覆盖 0/1/0x400/0x401；SMR {id=2, mask=0x400} → 2/0x402
+ *   CB1：SMR {id=4, mask=0x400} → 4/0x404；            SMR {id=5, mask=0x400} → 5/0x405
+ *        （未拆分/回退单 CB0 时这两条也落到 CB0。）
+ * 0x400 是 TBU1 选择位：硬件用 MASK 做"比较时忽略该位"，所以 2/0x402、4/0x404
+ * 这类原先漏登记的变体现在被同一条 SMR 覆盖，槽位从 6 条降到 4 条（余 2 槽 FAULT）。 */
+inline constexpr UINT32 kSmmuCbGpu = 0u;   /* GPU/CP 侧流：{0,0x401}、{2,0x400} */
+inline constexpr UINT32 kSmmuCbGmu = 1u;   /* GMU 侧流：{4,0x400}、{5,0x400}（split 时） */
 
 } // namespace dagu_gpu
 #endif
