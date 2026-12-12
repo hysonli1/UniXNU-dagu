@@ -26,6 +26,7 @@
 #include "A650BoArena.h"
 #include "GpuDevice.h"
 #include "DebugUtil/DebugUtil.h"
+#include "DebugUtil/DebugTrace.h"   /* 方法级 TRACE_SPAN（TAG_GPU/GPU_CLIENT） */
 #ifdef DAGU_GPU_KERNEL
 /* proc_find / proc_rele / p_stat / p_xstat / P_WEXIT：用于记录客户端"为什么退出"。
  * 这组头会带进 osfmk 的 smr.h，它在 clang-20 的 -Werror 下会报 -Wdeprecated-volatile
@@ -43,6 +44,23 @@ extern "C" int boot_log_step(uint32_t id, uint64_t arg) __attribute__((weak_impo
 #include "AGXDeviceUserClient.h"
 
 namespace dagu_gpu {
+
+namespace {
+/* 方法级 Trace 跨度（RAII）：每个分发 case 一个，析构时落一条事件 —— 这样**每条**
+ * return 路径（含早退/参数拒绝/异常）都恰好产生一条，不会漏、也不会重复计数。
+ * 构造里的 `IsEnabled() ? NowTicks() : 0` 就是 TRACE_SPAN_BEGIN 的展开；
+ * 关闭时 t0 == 0，TRACE_SPAN_END 直接跳过（零虚假耗时）。
+ * `arg0` 由调用点在拿到有意义的值后补（handle / fence / 结果码）。 */
+struct ClientSpan {
+    UINT64 t0;
+    UINT32 event;
+    UINT64 arg0;
+    explicit ClientSpan(UINT32 ev)
+        : t0(::DebugTrace::IsEnabled() ? ::DebugTrace::NowTicks() : 0ULL), event(ev), arg0(0) {}
+    VOID Arg(UINT64 a) { arg0 = a; }
+    ~ClientSpan() { TRACE_SPAN_END(t0, TAG_GPU, GPU_CLIENT, event, arg0); }
+};
+} // namespace
 
 /* A650LogPolicy.h 固定了 kIOReturnTimeout 的数值（host 侧没有 IOReturn.h 可引用）；
  * 这里保证它和内核真值一致，否则「纯非阻塞轮询」的分类判据整体失效。 */
@@ -143,6 +161,28 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
 {
     if (!memory) return kIOReturnBadArgument;
     *memory = nullptr;
+
+    /* ---- v116：4 KiB 只读共享状态页（'STAT'）----
+     * 用户态 IOConnectMapMemory64(kStatusPageType) 拿一页只读映射，直接读
+     * submitted / global_retired / flags / fault_epoch，**零陷入**。
+     * 内核只在退休锁内按 seqlock 写它（见 A650Publish.cpp 的 PublishSharedStatusLocked），
+     * 所以用户态永远读到自洽快照；`kIOMapReadOnly` 保证它不能反过来伪造进度
+     * （否则显示端会拿一个假的"已完成"去换帧 —— 红线 #2 撕屏）。
+     * 未启用（dagu-gpu-status-page=0）或分配失败时返回 Unsupported，客户端退回轮询。 */
+    if (type == abi::kStatusPageType) {
+        IOMemoryDescriptor *status = nullptr;
+        IOOptionBits status_options = 0;
+        if (!StatusPageDescriptor(&status, &status_options) || !status) {
+            LOG_VERBOSE(TAG_GPU, GPU_PUBLISH,
+                        "clientMemoryForType: status page requested but disabled (pid=%d)\n", pid_);
+            return kIOReturnUnsupported;
+        }
+        if (options) *options = status_options;
+        *memory = status;   /* 引用是 StatusPageDescriptor 里 retain 的那一份，交给 IOKit 消费 */
+        LOG_DEBUG(TAG_GPU, GPU_PUBLISH,
+                  "clientMemoryForType: status page handed out (pid=%d, 4096 B RO)\n", pid_);
+        return kIOReturnSuccess;
+    }
 
     /* ---- 隧道 mailbox（0xC0DE）----
      * 客户端的 openMailbox() 用 IOConnectMapMemory64(0xC0DE) 拿一页，并要求首字是 'MAIL'
@@ -322,6 +362,51 @@ BOOL AGXDeviceUserClient::waitPendingWork()
  * （v109 真机 291 s）。所以关闭路径必须是：
  *     waitPendingWork() → dropViews() → ReleaseAllFor()
  * 顺带解决 fl27 的 never_unmap：租约清零后 Free 才能真的回收条目。 */
+/* GAP-22 Phase 2：拆掉本连接的 SMMU 地址空间（幂等）。
+ *
+ * 顺序是硬铁律（见各调用点的销毁链）：
+ *   ① `QuiesceAndDetachVm` —— 若 CB0.TTBR0 还指着本 VM，先 drain 在途工作再切回
+ *      kernel_vm_。**必须先切开**，否则 DestroyVm 释放根表后硬件还在用它走表。
+ *   ② `DestroyVm` —— 内部先 TLBIASID（页表页与 ASID 都还活着），再逐张还表，
+ *      最后清槽让 ASID 可被游标重新命中。
+ * `vmId_` 先摘成 kKernelVm 再动手：这样哪怕 QuiesceAndDetachVm 里 sleep 很久、
+ * 期间重入 free()/clientClose()，第二次调用也直接返回（不会二次 DestroyVm，
+ * 更不会去拆一个已经复用的 vm 号）。 */
+void AGXDeviceUserClient::releaseVm()
+{
+    if (vmId_ < kFirstProcVm) return;
+    const UINT32 vm = vmId_;
+    vmId_ = kKernelVm;
+    GpuCp *const cp = ServiceCp();
+    GpuSmmu *const smmu = gDevice ? gDevice->Smmu() : nullptr;
+    /* ---- 双 2 s 排空合一（P0，Jetsam/退出停顿）----
+     * waitPendingWork() 已经是一次权威的排空：quiesce_ == 1 表示"这个连接没有在途
+     * 工作"，== -1 表示"2 s 内没等到"（CP 上有一笔永不退休的提交）。
+     * 下面这第二个 2 s 来自 cp->QuiesceAndDetachVm 内部的 drain（同一个 issued_seq_）：
+     * 结论不可能与上一次不同，只会把进程终止的停顿从 2 s 拉成 4 s。所以：
+     *   - 已知静默（quiesce_ == 1）：正常路径 —— 切离 CB0.TTBR0 → DestroyVm（顺序不可
+     *     颠倒：先释放根表而硬件还在走表 = 页表级 UAF）；
+     *   - 已知未静默（quiesce_ == -1）且 CP 尚未锁存中毒：**整个地址空间原地泄漏** ——
+     *     CB0.TTBR0 / cp->active_vm_ / 页表三者继续彼此一致（谁都不用改），vm 槽位不复用
+     *     因此 cp 里那个 active_vm_ 不会被新连接误命中。第二轮 2 s 只会在"CP 已挂死"
+     *     的现场出现，此时宁可漏 1 个 root 表 + 1/64 槽位，也不拿硬件正在走表的页去
+     *     还池子（leak beats SMMU fault，与红线 #4 同一取舍）；
+     *     想让这条路径也回收，需要 A650Cp::QuiesceAndDetachVm 增加"drain 已做过"参数
+     *     （cp/ 不在本次改动边界内）。
+     *   - CP 已中毒：QuiesceAndDetachVm 内部本来就会跳过 drain（它检查 !poisoned_），
+     *     所以照常走"切离 + DestroyVm"，既不卡也不漏。 */
+    if (quiesce_ < 0 && cp && !cp->IsPoisoned()) {
+        LOG_ERROR(TAG_GPU, GPU_LIFE,
+                  "releaseVm pid=%d vm=%u: pending fence never retired; keeping the address "
+                  "space (CB0 stays on a live table, no 2nd 2s drain)\n", pid_, vm);
+        return;
+    }
+    if (cp) cp->QuiesceAndDetachVm(vm);
+    if (smmu) smmu->DestroyVm(vm);
+    LOG_DEBUG(TAG_GPU, GPU_LIFE, "releaseVm pid=%d vm=%u live_vms=%u\n",
+              pid_, vm, smmu ? smmu->LiveProcVmCount() : 0u);
+}
+
 void AGXDeviceUserClient::dropViews()
 {
     UINT32 cursor = 0;
@@ -352,13 +437,22 @@ void AGXDeviceUserClient::dropViews()
 
 IOReturn AGXDeviceUserClient::clientDied()
 {
-    /* 顺序是硬约束：GPU 停用（waitPendingWork）→ 拆用户映射（dropViews）→ 释放 BO。
-     * Jetsam 打死进程走的就是这条路（真机 panic 的那条），所以这里也做完整回收：
-     * free() 随后的 ReleaseAllFor 会是空操作（幂等）。 */
+    /* 顺序是硬约束（GAP-22 Phase 2 的销毁链）：
+     *   ① GPU 停用（waitPendingWork）— 等本连接最后一个 fence retire；
+     *   ② 拆用户映射（dropViews）— Corpse 的 taskDied 可能不拆 PTE；
+     *   ③ 释放 BO（ReleaseAllFor）— 用 **TLBIASID** 解映本客户端全部 BO；
+     *   ④ 拆地址空间（releaseVm）— 先切离 CB0 再销毁页表；
+     *   ⑤ 还插件槽（noteClose 内）。
+     * 只有这一步对：BO 必须在页表还在的时候解映射；页表必须在 TTBR0 已经切走之后
+     * 才能释放；槽位必须最后还（它只是记账，但早还会让槽号被复用而日志错位）。
+     * Jetsam 打死进程走的就是这条路，所以这里做完整回收：free() 随后的同名调用
+     * 全部幂等（quiesce_/closed_/vmId_ 三个闩）。 */
     const BOOL quiesced = waitPendingWork();
     dropViews();
-    noteClose("clientDied");
-    logExitReason("clientDied");
+    /* v116：先把退休环里属于本连接的作业作废（对象马上要销毁，环里不能留它的指针）。
+     * 必须在 ReleaseAllFor **之前** —— 之后 arena 里已经没有这些 BO，作废后那几笔的
+     * cache 维护也就无从谈起（而且连接已死，没人会读那些字节）。 */
+    CancelOwnerRetireJobs(this);
     if (quiesced) {
         gArena.ReleaseAllFor(this, pid_);
     } else {
@@ -366,6 +460,9 @@ IOReturn AGXDeviceUserClient::clientDied()
                   "clientDied pid=%d: GPU still owns this client's BOs; skipping release (leak beats SMMU fault)\n",
                   pid_);
     }
+    releaseVm();
+    noteClose("clientDied");
+    logExitReason("clientDied");
     return IOUserClient::clientDied();
 }
 
@@ -379,8 +476,9 @@ IOReturn AGXDeviceUserClient::clientClose()
     /* 用户映射必须在释放 BO **之前**拆掉（见 dropViews 注释）：Corpse 的 taskDied 可能
      * 不拆 PTE，留着它去释放页就是 pmap_assert_free。顺序：wait → dropViews → release。 */
     dropViews();
-    noteClose("clientClose");   /* 在 terminate() 之前，保证这条一定落地 */
-    logExitReason("clientClose");
+    /* v116：释放 BO 之前先撤掉本连接的退休作业（否则环里留着一个即将销毁的 owner
+     * 指针；虽然退休路径只做指针比较不会 UAF，但地址被新连接复用时会计错账）。 */
+    CancelOwnerRetireJobs(this);
     if (quiesced) {
         gArena.ReleaseAllFor(this, pid_);
     } else {
@@ -388,6 +486,10 @@ IOReturn AGXDeviceUserClient::clientClose()
                   "clientClose pid=%d: GPU still owns this client's BOs; skipping release (leak beats SMMU fault)\n",
                   pid_);
     }
+    /* GAP-22 Phase 2：BO 全部解映射之后才拆地址空间（先切离 CB0，再销毁页表）。 */
+    releaseVm();
+    noteClose("clientClose");   /* 在 terminate() 之前，保证这条一定落地 */
+    logExitReason("clientClose");
     task_ = nullptr;
     if (const UINT32 queues = QueueReleaseAllOf(this)) {
         LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "clientClose released %u queue id(s)\n", queues);
@@ -404,9 +506,9 @@ void AGXDeviceUserClient::free()
 {
     live_ = false;
     const BOOL quiesced = waitPendingWork();
-    /* 同 clientClose：先拆用户映射，再清租约/释放 BO。 */
+    /* 同 clientClose：先拆用户映射，再撤退休作业，最后清租约/释放 BO。 */
     dropViews();
-    noteClose("free");          /* 覆盖不经 clientClose 的销毁路径 */
+    CancelOwnerRetireJobs(this);
     if (quiesced) {
         gArena.ReleaseAllFor(this, pid_);   /* GAP-07 兜底回收；G2：按连接实例，不用 pid 门控 */
     } else {
@@ -414,6 +516,10 @@ void AGXDeviceUserClient::free()
                   "free pid=%d: GPU still owns this client's BOs; skipping release (leak beats SMMU fault)\n",
                   pid_);
     }
+    /* GAP-22 Phase 2：销毁链最后两步（幂等：clientClose 通常已经做过）。
+     * 覆盖**不经 clientClose** 的销毁路径（attach/start 失败后的 release 等）。 */
+    releaseVm();
+    noteClose("free");
     task_ = nullptr;
     (void)QueueReleaseAllOf(this);      /* C2：同上，队列 id 也要还 */
     IOUserClient::free();
@@ -634,10 +740,18 @@ void AGXDeviceUserClient::noteClose(const CHAR8 *how)
     }
 }
 
-/* Submit 与 SubmitManifest 共用的核心：校验 IB 范围 → 喂给 CP。
- * 参数校验（buffer_count / queue / reserved）也在这里，调用者只需提供记录。 */
+/* Submit 与 SubmitManifest 共用的核心：校验 IB 范围 → 刷 cache → 喂给 CP → 登记退休作业。
+ * 参数校验（buffer_count / queue / reserved）也在这里，调用者只需提供记录。
+ *
+ * v116：`accesses`/`access_count`/`manifest_complete` 是**方法 19 解析出来的访问清单**
+ * （普通 Submit 传 nullptr/0，于是走 v115b 的全量路径）。清单带进来的两个能力：
+ *   ① 提交前只刷"这一笔真的写过"的子区间（`PublishImportedScoped`）；
+ *   ② 把"这一笔写了哪些 BO 的哪些页"登记进退休环，等 GPU 真的退休了只刷那一部分
+ *      （`RecordSubmittedJob` → RetireCompletedJobs）。 */
 IOReturn AGXDeviceUserClient::SubmitCore(IOExternalMethodArguments *args, const abi::Submit *in,
-                                         abi::SubmitReply *out)
+                                         abi::SubmitReply *out, const ScopedAccess *accesses,
+                                         UINT32 access_count, BOOL manifest_complete,
+                                         BOOL has_cpu_tags)
 {
     (void)args;
         if (!in->buffer_count || in->buffer_count > abi::kMaxBuffers || in->reserved)
@@ -654,41 +768,50 @@ IOReturn AGXDeviceUserClient::SubmitCore(IOExternalMethodArguments *args, const 
             if (c->WaitFenceTimeout((UINT32)in->wait_fence, in->wait_timeout_ns) != Result::Ok)
                 return kIOReturnBusy;   /* 见下方 SubmitCore 的错误码说明 */
         }
+        /* P0 `LookupMany`：**一次** arena 加锁校验全部 N 个 IB —— 句柄归属、地址空间
+         * （GAP-22 Phase 2）、以及"IB 区间必须落在该 BO 内"三条判据都在同一把锁里。
+         * 旧路径每块 IB 3 次加锁（Lookup + VmOf + 失败日志里再 VmOf），128 块就是
+         * 384 次互斥进出，且在 CP 提交热路径上与 Alloc/Free 抢同一把锁。
+         *
+         * 栈预算（XNU arm64 内核栈 16 KiB，红线）：
+         *   v114: handles[128]×8 + vas[128]×8 + bo_bytes[128]×8 + bo_vms[128]×4
+         *         + lens[128]×4 = **4096 B**
+         *   v115: 区间校验挪进 LookupMany 之后只剩 vas[128]×8 + lens[128]×4
+         *         = **1536 B**（省 2560 B）
+         * SubmitIbs 自己还有一条 527 词的 PM4 包缓冲（2108 B），所以这一层瘦身把
+         * Submit 路径的栈峰值从 ~6.1 KiB 压到 ~3.6 KiB。
+         *
+         * 客户端发的是 **BO 基址 + 块内偏移**（Turnip：`iova = bo->iova + offset`，
+         * tu_knl_darwin.cc:1612-1617），不是 BO 基址本身 —— 早期用 `mapped != iova`
+         * 严格相等，会把所有 suballoc BO 里的命令流判成 BadArgument。区间包含 +
+         * 块长校验现在由 A650BoArena::LookupMany 在锁内完成（语义逐字同构）。 */
         UINT64 vas[abi::kMaxBuffers]{};
         UINT32 lens[abi::kMaxBuffers]{};
-        for (UINT32 i = 0; i < in->buffer_count; i++) {
-            /* 每块 IB 必须落在我们自己映射过的 BO 内。这样 userland 无法让 CP 去读任意地址。
-             *
-             * 关键：客户端发的是 **BO 基址 + 块内偏移**（Turnip：
-             * `iova = entries[i].bo->iova + entries[i].offset`，tu_knl_darwin.cc:1612-1617），
-             * 不是 BO 基址本身。早期写成 `mapped != iova` 的严格相等，会把所有落在
-             * suballoc BO 里的命令流判成 BadArgument（Turnip 大量使用 suballoc）。
-             * 正确做法：区间包含 + 块长校验。 */
-            UINT64 mapped = 0;
-            BYTES bo_bytes = 0;
-            /* F2：只能提交**本连接**的 BO。否则一个连接可以用别人的 handle 让 CP
-             * 去读另一进程的显存（IB 内容由 CP 执行，等价于任意读 GPU 内存）。 */
-            if (gArena.Lookup(in->buffers[i].handle, &mapped, &bo_bytes, this) != Result::Ok)
-                return kIOReturnBadArgument;
-            const UINT64 start = in->buffers[i].iova;
-            const UINT64 len = in->buffers[i].bytes;
-            if (!len || (len & 3)) return kIOReturnBadArgument;
-            if (start < mapped || start - mapped > bo_bytes) return kIOReturnBadArgument;
-            if (len > bo_bytes - (start - mapped)) return kIOReturnBadArgument;
-            vas[i] = start;
-            lens[i] = (UINT32)len;
+        /* 编译期栈预算锁：这两个数组加起来必须停在 1.5 KiB（见上面的账）。谁再往
+         * 这里塞第三个 128 元数组，提交路径就会重新逼近 16 KiB 内核栈的一半。 */
+        static_assert(sizeof(vas) + sizeof(lens) <= 1536u,
+                      "SubmitCore stack budget: vas/lens must stay at 1.5 KiB total");
+        if (gArena.LookupMany(in->buffers, in->buffer_count, this, vmId_, vas, lens) !=
+            Result::Ok) {
+            return kIOReturnBadArgument;
         }
         /* 红线 #3（Cache）：**提交之前**先把本连接可写非一致导入 BO 的 CPU 脏行
          * clean+invalidate 掉。旧的“提交后”时机在同步模式下碰巧能用（反正已经等完），
          * 但异步提交一开，GPU 可能在包入环后立刻取指/写内存，此时 CPU 的脏 cache
          * 行还没刷出 —— GPU 读到旧 IB/旧描述符是必然事件。先清后提才是正确顺序；
-         * 完成后的那次 flush 交给 kMethodWaitFence（post-retire，第二条防线）。 */
-        gArena.AcquireImportedWritesFor(this);
+         * 完成后的那次 flush 交给 kMethodWaitFence / 退休线程（post-retire，第二条防线）。
+         *
+         * v116：manifest 完整时走**子区间**版本 —— 只刷这一笔命中（且被 CPU 改过）的
+         * 页；纯 READ 的纹理/壁纸、以及 Seed-Skip 命中的表面一个字节都不碰。不完整
+         * （或普通 Submit）时 `PublishImportedScoped` 内部自己退回全量，语义等价 v115b。 */
+        gArena.PublishImportedScoped(this, accesses, access_count, manifest_complete, has_cpu_tags);
         /* C2/M6：传 seq=0 让 A650Cp::SubmitIbs 在 RingLock 内原子递增 gFenceSeq，
          * 保证“分配 seq 顺序”与“入环顺序”严格一致，并发多连接提交时 memptrs.fence
          * 永不倒退、且不会早醒；返回值 done 即实际签发的单调序号。 */
         UINT32 done = 0;
-        const Result r = c->SubmitIbs(vas, lens, in->buffer_count, 0u, &done);
+        /* GAP-22 Phase 2：把提交投进本连接自己的地址空间（A650Cp 在 dispatch_lock 下
+         * 切 CB0.TTBR0；同一连接连发走快路径，零 MMIO）。 */
+        const Result r = c->SubmitIbsVm(vmId_, vas, lens, in->buffer_count, 0u, &done);
         /* 错误码语义（`submit-audit` 报告 §2.3，带行号；fl53 事故修正）：
          * Turnip 只在 **kIOReturnBusy** 上重试；其它任何错误都会走
          * vk_device_set_lost("submit failed")（tu_knl_darwin.cc:2227-2228）。
@@ -714,7 +837,12 @@ IOReturn AGXDeviceUserClient::SubmitCore(IOExternalMethodArguments *args, const 
             return kIOReturnError;
         }
         /* 完成后的 cache 维护**不在这里**做：异步提交时此刻 GPU 还没写完，做了也是白做；
-         * 它发生在 kMethodWaitFence 真正等到 fence 之后（post-retire，第二条防线）。 */
+         * 它发生在 kMethodWaitFence 真正等到 fence 之后 / 退休线程被中断唤醒时
+         * （post-retire，第二条防线）。
+         *
+         * v116：把"这一笔写了哪些 BO 的哪些页"登记进退休环。非 manifest 提交（或写条目
+         * 超过环槽上限）记成 full_acquire，退休时退回全量 —— 正确性优先。 */
+        RecordSubmittedJob(done, this, manifest_complete, accesses, access_count);
         lastFence_ = done;
         const UINT32 sc = ++submits_;
         if (sc == 1 || sc == 2 || sc == 4 || sc == 8 || sc == 16 || sc == 32 || (sc % 64u) == 0u) {
@@ -784,6 +912,7 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         return kIOReturnSuccess;
     }
     case abi::kMethodBoAlloc: {
+        ClientSpan spTrace(0x01u);   /* 0x01 BoAlloc：arg0 = 返回的 handle */
         DAGU_ABI_IN(0, abi::BoAlloc, in);
         DAGU_ABI_OUT(0, abi::BoAllocReply, out);
         /* 参数契约与官方 NativeAdrenoUserClient.cpp:250-252 一致：bytes 非 0 且 4 KiB 对齐、
@@ -814,12 +943,16 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
                 in->contiguous, gArena.Live());
             return kIOReturnNoMemory;
         }
-        gArena.SetOwner(handle, this, pid_);   /* GAP-07/G2：按连接实例记归属（Alloc 已记过，这里幂等） */
+        /* 归属已在 Alloc 里落定（Alloc(..., this, pid_, ...) 把 owner_client/owner_pid
+         * 一起写进条目），这里不再补一次 SetOwner：它现在要拿 arena 锁，而在
+         * Alloc 刚放锁之后又抢一次纯属多余（旧代码是"Alloc 没记归属"时代的补丁）。 */
         out.handle = handle;
+        spTrace.Arg(handle);
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
         return kIOReturnSuccess;
     }
     case abi::kMethodBoMap: {
+        ClientSpan spTrace(0x03u);   /* 0x03 BoMap：arg0 = iova */
         /* 这里的两个长度校验以前用宏（静默返回），结果只能看到一个 BadArgument：
          * 到底是"输入长度不对"还是"输出缓冲没给"，现场分不出来。显式检查 + 日志。 */
         if (!args->structureInput || args->structureInputSize != sizeof(abi::BoMap)) {
@@ -889,7 +1022,7 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         /* eff_perms / eff_wb 原样传入 Map：当 imported && !read_only && (eff_perms & 2u) &&
          * eff_wb == 0 时，A650BoArena::Map 会标记 needs_cache_maint 并在映射前清刷 CPU D-cache。 */
         const Result r = gArena.Map(in->handle, in->iova, eff_perms, eff_wb, eff_share, this,
-                                    win_start, win_bytes);
+                                    win_start, win_bytes, vmId_);
         if (r != Result::Ok) return kIOReturnBadArgument;
         /* ---- 插件窗口用量峰值（v110）----
          * 客户端自选 iova，所以我们只能在 Map 成功后才知道它用到哪：peak =
@@ -907,10 +1040,12 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
             }
         }
         out.iova = in->iova;
+        spTrace.Arg(in->iova);
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
         return kIOReturnSuccess;
     }
     case abi::kMethodBoFree: {
+        ClientSpan spTrace(0x04u);   /* 0x04 BoFree：arg0 = 释放结果码 */
         DAGU_ABI_IN(0, abi::BoFree, in);
         /* Result::Busy = 用户态映射还活着，物理页暂时不能回收（防 UAF）。这**不是**客户端的
          * 错误，必须回 kIOReturnBusy：Turnip 的 BoFree 只把 kIOReturnBusy 当"稍后重试"
@@ -955,25 +1090,40 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
             }
         }
         const Result r = gArena.Free(in->handle, this);
+        spTrace.Arg((UINT64)(UINT32)r);
         if (r == Result::Ok) return kIOReturnSuccess;
         if (r == Result::Busy) return kIOReturnBusy;
         return kIOReturnBadArgument;
     }
     case abi::kMethodSubmit: {
+        ClientSpan spTrace(0x05u);   /* 0x05 Submit：arg0 = 实际签发的 fence（done） */
         DAGU_ABI_IN(0, abi::Submit, in);
         DAGU_ABI_OUT(0, abi::SubmitReply, out);
-        const IOReturn sr = SubmitCore(args, in, &out);
+        /* 普通 Submit 没有访问清单：传 nullptr/0，SubmitCore 内部退回 v115b 的全量路径。 */
+        const IOReturn sr = SubmitCore(args, in, &out, nullptr, 0, FALSE, FALSE);
         if (sr != kIOReturnSuccess) return sr;
+        spTrace.Arg(out.fence);
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
         return kIOReturnSuccess;
     }
     case abi::kMethodSubmitManifest: {
         /* Manifest 是 Submit 的超集：前 3104 字节必须是精确的 Submit 前缀，后面跟访问清单。
-         * 语义上比 Submit 更严格：清单里每一条 (handle, iova, bytes) 都必须落在我们映射过的
-         * BO 内，否则拒绝——这样 userland 无法让 CP 去读任意内存。 */
+         * 语义上比 Submit 更严格：清单里每一条 (handle, offset_pages, page_count) 都必须落在
+         * 我们映射过的 BO 内，否则拒绝——这样 userland 无法让 CP 去读任意内存。
+         *
+         * v116：这里从"就绪但未启用"变成**真正启用**。清单解析出的 `ScopedAccess[]`
+         * 放在本连接的成员缓冲上（`manifestAccess_`，40×32 B = 1280 B）——
+         * 不能放内核栈：这条路径已经压着 vas/lens 1.5 KiB，再加 1280 B 就会把 16 KiB
+         * 内核栈顶穿（v113 真机复现过 "Invalid kernel stack pointer"）。
+         * 4080 B 的 SubmitManifest 记录本身始终只取指针（`DAGU_ABI_IN`），绝不拷贝。 */
         DAGU_ABI_IN(sizeof(abi::SubmitManifest), abi::SubmitManifest, in);
         DAGU_ABI_OUT(0, abi::SubmitReply, out);
+        /* 未知标志位一律拒绝（ABI 铁律）：kManifestFlagKnownMask 之外的位我们看不懂，
+         * 静默忽略会让客户端以为某个语义生效了。 */
+        if (in->manifest_flags & ~(UINT32)abi::kManifestFlagKnownMask) return kIOReturnBadArgument;
         if (in->access_count > abi::kMaxManifestAccesses) return kIOReturnBadArgument;
+        const BOOL complete = (in->manifest_flags & abi::kManifestFlagComplete) != 0;
+        const BOOL has_tags = (in->manifest_flags & abi::kManifestFlagHasCpuTags) != 0;
         for (UINT32 i = 0; i < in->access_count; i++) {
             UINT64 mapped = 0;
             BYTES bo_bytes = 0;
@@ -982,26 +1132,44 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
             /* 页粒度：offset_pages 是从 BO 基址起的页偏移。
              * pages_and_flags 的位布局已由 `turnip-abi` 专家报告核实（带行号）：
              *   bit[29:0] = 页数，bit30 = READ，bit31 = WRITE
-             *   （NativeAdrenoABI.h:179-181、tu_knl_darwin.cc:1563-1565,1616）。
-             * 注意：这一段只有在 Params.flags 宣告 kParamsSubmitManifest(bit3) 后才会被调用；
-             * 我们目前只宣告 kParamsOwnedCoherent(bit1)，所以它是"就绪但未启用"。 */
+             *   （NativeAdrenoABI.h:179-181、tu_knl_darwin.cc:1563-1565,1616）。 */
             const UINT64 offset_bytes = (UINT64)in->accesses[i].offset_pages * 4096ull;
             const UINT64 pages = (UINT64)(in->accesses[i].pages_and_flags & 0x3fffffffu);
             if (offset_bytes >= bo_bytes) return kIOReturnBadArgument;
             if (pages && pages * 4096ull > bo_bytes - offset_bytes) return kIOReturnBadArgument;
+            /* 解析成 arena 的轻量描述：只留 cache 维护需要的 5 个字段。
+             * access 的位映射：bit0 = READ（pages_and_flags 的 bit30）、
+             * bit1 = WRITE（bit31）—— 高位右移 30 位后低 2 位正好是我们要的形状。 */
+            ScopedAccess &a = manifestAccess_[i];
+            a.handle      = in->accesses[i].handle;
+            a.offset_pages = in->accesses[i].offset_pages;
+            a.page_count  = (UINT32)pages;
+            a.access      = (UINT8)((in->accesses[i].pages_and_flags >> 30) & 3u);
+            /* 客户端不带 tag（或宣告 has_cpu_tags=0）时一律填 0 = "未跟踪"，
+             * Seed-Skip 因此不会命中（保守：该刷就刷）。 */
+            a.cpu_tag     = has_tags ? in->accesses[i].cpu_tag : 0;
         }
-        const IOReturn sr = SubmitCore(args, &in->base, &out);
+        const IOReturn sr = SubmitCore(args, &in->base, &out, manifestAccess_, in->access_count,
+                                       complete, has_tags);
         if (sr != kIOReturnSuccess) return sr;
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
-        LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "SubmitManifest -> fence=%llu accesses=%u flags=0x%x seq=%llu\n",
+        LOG_VERBOSE(TAG_GPU, GPU_CLIENT,
+            "SubmitManifest -> fence=%llu accesses=%u flags=0x%x complete=%u tags=%u seq=%llu\n",
             (unsigned long long)out.fence, in->access_count, in->manifest_flags,
-            (unsigned long long)in->manifest_seq);
+            complete ? 1u : 0u, has_tags ? 1u : 0u, (unsigned long long)in->manifest_seq);
         return kIOReturnSuccess;
     }
     case abi::kMethodWaitFence: {
         DAGU_ABI_IN(0, abi::WaitFence, in);
+        /* 0x06 WaitFence：**只记有信息量的调用** —— timeout_ns != 0（真阻塞等）、
+         * 失败、或实际耗时 > 50 µs。Turnip/显示端在 0-timeout 轮询下每秒能打几千次，
+         * 无条件打点会把这一个通道（4096 槽）整个冲爆，反而丢掉别的证据。 */
+        TRACE_SPAN_BEGIN(tWf);
         GpuCp *c = ServiceCp();
-        if (!c) return kIOReturnNotReady;
+        if (!c) {
+            TRACE_SPAN_END(tWf, TAG_GPU, GPU_CLIENT, 0x06u, 0u);
+            return kIOReturnNotReady;
+        }
         const Result wr = c->WaitFenceTimeout((UINT32)in->fence, in->timeout_ns);
         if (wr != Result::Ok) {
             /* 出口日志（run / externalMethod）把「timeout_ns == 0 的纯轮询」降到了
@@ -1030,12 +1198,25 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
                     }
                 }
             }
+            TRACE_SPAN_END(tWf, TAG_GPU, GPU_CLIENT, 0x06u, (UINT64)(UINT32)wr);
             return kIOReturnTimeout;
         }
-        /* 红线 #3（Cache，第二条防线）：fence 已 retire = GPU 真的写完了。这时再对本连接
-         * 可写非一致导入 BO 做一次 clean+invalidate，保障 CPU/显示端读到的是 DRAM 里的
-         * 真实像素而非陈旧 cache 行。异步提交下这是**唯一**正确的 flush 时机。 */
-        gArena.AcquireImportedWritesFor(this);
+        /* 红线 #3（Cache，第二条防线）：fence 已 retire = GPU 真的写完了，这时必须让
+         * CPU/显示端读到 DRAM 里的真实像素而非陈旧 cache 行。异步提交下这是**唯一**
+         * 正确的 flush 时机。
+         *
+         * v116：**不再**无条件 `AcquireImportedWritesFor(this)`（那会对本连接全部导入
+         * BO 做一遍全量 dc civac，而一帧里 WaitFence 会被调 3~4 次 ⇒ 同一批像素刷 4 遍，
+         * Perfetto 上就是 CacheMaint 占 85%+ CPU 的那 2.63 s）。
+         * 改成驱动退休队列：
+         *   - 退休线程（中断唤醒）通常已经把这一笔做完 ⇒ 这里一次整数比较 0 µs 返回；
+         *   - 还没做完时由当前线程推进（或等正在做的线程），**返回前一定已经可见**；
+         *   - 只有 manifest 里的 GPU-WRITE 子区间会被刷，纯读纹理一个字都不碰。 */
+        RetireCompletedJobs();
+        if (tWf != 0ULL && (in->timeout_ns != 0ULL ||
+                            ::DebugTrace::TicksToUs(::DebugTrace::NowTicks() - tWf) > 50u)) {
+            TRACE_SPAN_END(tWf, TAG_GPU, GPU_CLIENT, 0x06u, (UINT64)in->timeout_ns);
+        }
         return kIOReturnSuccess;
     }
     case abi::kMethodGetTimestamp: {
@@ -1103,6 +1284,7 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         return kIOReturnSuccess;
     }
     case abi::kMethodBoCpuMap: {
+        ClientSpan spTrace(0x07u);   /* 0x07 BoCpuMap：arg0 = CPU 映射 token */
         DAGU_ABI_IN(0, abi::BoCpuMap, in);
         DAGU_ABI_OUT(0, abi::BoCpuMapReply, out);
         /* 导入 BO 本身就是调用方地址空间的页，禁止再走 BoCpuMap
@@ -1126,6 +1308,7 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         }
         out.token = token;      /* IOConnectMapMemory64 的 type 就是它 */
         out.bytes = bytes;
+        spTrace.Arg(token);
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
         LOG_VERBOSE(TAG_GPU, GPU_BO, "BoCpuMap handle=0x%llx token=%u bytes=0x%llx\n",
             (unsigned long long)in->handle, token, (unsigned long long)bytes);
@@ -1164,6 +1347,7 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         return kIOReturnSuccess;
     }
     case abi::kMethodBoImport: {
+        ClientSpan spTrace(0x02u);   /* 0x02 BoImport：arg0 = 返回的 handle */
         DAGU_ABI_IN(0, abi::BoImport, in);
         DAGU_ABI_OUT(0, abi::BoAllocReply, out);
         if (!task_) {
@@ -1209,10 +1393,24 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
                 ro ? 1u : 0u, (unsigned long long)handle);
         }
         out.handle = handle;
+        spTrace.Arg(handle);
         __builtin_memcpy(args->structureOutput, &out, sizeof(out));
         return kIOReturnSuccess;
     }
-    case abi::kMethodGetSurfaceGen:
+    case abi::kMethodGetSurfaceGen: {
+        /* 方法 20：查本连接某笔 BO 的"表面代际"（每次 GPU 写退休 +1）。客户端用它判断
+         * "GPU 到底有没有写过这块表面"，避免再为一个可能没动静的表面去 WaitFence。 */
+        DAGU_ABI_IN(0, abi::SurfaceGenQuery, in);
+        DAGU_ABI_OUT(0, abi::SurfaceGenReply, out);
+        out.gen = 0;
+        /* 未找到 / 归属不符一律回 gen=0（官方语义：允许"未知"），只有入参类型错误才拒绝。 */
+        if (gArena.SurfaceGen(this, in->handle, &out.gen) != Result::Ok)
+            return kIOReturnBadArgument;
+        __builtin_memcpy(args->structureOutput, &out, sizeof(out));
+        LOG_VERBOSE(TAG_GPU, GPU_CLIENT, "GetSurfaceGen handle=0x%llx -> gen=%llu\n",
+            (unsigned long long)in->handle, (unsigned long long)out.gen);
+        return kIOReturnSuccess;
+    }
     default:
         LOG_ERROR(TAG_GPU, GPU_PUBLISH,
             "externalMethod %u (%s) not implemented yet\n", method, MethodName(method));

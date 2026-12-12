@@ -28,5 +28,14 @@ BOOL AcceleratorPublished();
  * 与 CP 自检（SelfTest）互补：那个验证 CP 能力，这个验证 IOKit 提交链路。 */
 Result SelfTestSubmitPath();
 
+/* GAP-22 Phase 2：真机开机隔离自检（每台真机开机只跑一次，约 2 ms）。
+ *
+ * 建两个进程 VM（vmA/vmB），把它们各自的 4 KiB 页映射到**同一个用户 VA
+ * 0x80000000**，再各跑一笔 CP_MEM_WRITE 写不同魔数，最后 CPU 读回两块内存断言
+ * 互不串扰。一次覆盖四件事：真硬件每进程页表隔离、共享内核子树（IB 在内核窗
+ * L1[1] 里仍可被 CP 取指）、跨 VM 的 CB0.TTBR0 实时切换、TLBIASID 回收零泄漏。
+ * 需要双 CB 已拆分；单 CB0 回退/host 构建返回 Unsupported。 */
+Result SelfTestPerProcIsolation();
+
 } // namespace dagu_gpu
 #endif

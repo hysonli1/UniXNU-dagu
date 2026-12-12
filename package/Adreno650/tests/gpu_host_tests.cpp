@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* M0 host tests: the stage runner must be ordered, stop on failure, and unwind. */
 #include "A650Accelerator.h"
+#include "A650Abi.h"
 #include "A650BoArena.h"
 #include "A650Cp.h"
 #include "A650Irq.h"
 #include "A650IrqShared.h"
 #include "A650Layout.h"
 #include "A650LogPolicy.h"
+#include "A650Pm4.h"
 #include "A650Regs.h"
 #include "A650Io.h"
 #include "DebugUtil/DebugUtil.h"
@@ -18,18 +20,22 @@
 #include "A650SmmuPageTable.h"
 #include "A650SmmuRegs.h"
 #include "A650PtPool.h"
+#include "A650Retire.h"
+#include "A650StatusPage.h"
 #include "A650Memory.h"
 #include "DaguTrace.h"
 #include "GpuDevice.h"
 #include "GpuMock.h"
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 
 /* DebugUtil asks the kernel boot-arg parser for "debug-point-value". Host builds
- * have no PE, so the parser must answer "not present" (BOOL false) and must not
- * write through the value pointer. This is the host stand-in for
- * PE_parse_boot_argn (declared extern "C" by DebugUtil.cpp). */
-extern "C" BOOL PE_parse_boot_argn(const CHAR8 *arg_string, VOID *arg_ptr, UINT32 max_len)
+ * have no PE, so the parser must answer "not present" (0) and must not write through
+ * the value pointer. This is the host stand-in for PE_parse_boot_argn (declared
+ * extern "C" by DebugUtil.cpp). 返回类型用官方 `boolean_t` 的同一类型 int：
+ * arm64 XNU 的 boolean_t 就是 typedef int（mach/arm/boolean.h:70），不是 unsigned。 */
+extern "C" int PE_parse_boot_argn(const CHAR8 *arg_string, VOID *arg_ptr, int max_len)
 {
     (VOID)arg_string;
     (VOID)arg_ptr;
@@ -45,6 +51,11 @@ using namespace dagu_gpu;
 extern "C" void dagu_gpu_get_irq_stats(UINT32 *attached, UINT32 *masked, UINT32 *count,
                                        UINT32 *wakes, UINT32 *sleeps, UINT32 *errs,
                                        UINT32 *hangs, UINT32 *seen);
+/* v116 遥测出口（package/Adreno650/service/A650Publish.cpp）：host 构建必须存在、
+ * 返回 false 并把每个槽清零（串口行照常打印，不允许打印上一轮的脏值）。 */
+extern "C" BOOL dagu_gpu_get_v116_stats(UINT64 *cp_sw, UINT64 *cache_flushes,
+                                        UINT64 *cache_skips, UINT64 *retire_jobs,
+                                        UINT64 *status_pub, UINT32 *flags);
 
 /* Register field masks for the SMMU and stage-2 assertions below. The values come
  * from the vendor arm-smmu-regs.h
@@ -320,22 +331,29 @@ static VOID A650SmmuStaticStart()
     Check(smmu.Map(0x60001000ull, 0x100000ull, 0x1000) == Result::Ok, "smmu map");
     Check(smmu.InitContext() == Result::Ok, "smmu init context");
 
-    /* SMR/S2CR 契约（对照参考项目：精确匹配 + 两路 TBU 变体）：
-     * DT 的 <&kgsl_smmu 4/5 0x400> 里 0x400 是 TBU 选择位，SMR.MASK 只有 5 位，
-     * 装不下它，所以每条流按精确匹配登记，并且 4/0x404、5/0x405 都要有。
-     * S2CR 不能写 TYPE=BYPASS：本 SoC 家族固件上 BYPASS 读回是 FAULT。 */
-    const UINT32 gmuSids[6] = {0, 0x400, 1, 0x401, 5, 0x405};
-    for (UINT32 i = 0; i < 6; i++) {
+    /* SMR/S2CR 契约（v115：4 条**带 mask** 的路由，对照 vendor DT 的
+     * <&kgsl_smmu id mask>）：
+     *   {0,0x401} → 0/1/0x400/0x401（gfx3d_user + TBU1 变体）
+     *   {2,0x400} → 2/0x402（旧 6 条精确匹配里漏掉的一条）
+     *   {4,0x400} → 4/0x404、{5,0x400} → 5/0x405（GMU；未拆分时回退 CB0）
+     * MASK 位 0x400 是 TBU1 选择位，硬件匹配时忽略它（SMR = id | mask<<16），所以
+     * 一条条目同时覆盖 TBU0 与 TBU1。S2CR 不能写 TYPE=BYPASS：本 SoC 家族固件上
+     * BYPASS 读回也是 FAULT。 */
+    const UINT32 routeIds[4] = {0u, 2u, 4u, 5u};
+    const UINT32 routeMasks[4] = {0x401u, 0x400u, 0x400u, 0x400u};
+    for (UINT32 i = 0; i < 4; i++) {
         const UINT32 smr = io.Read(Window::Smmu, 0x800 + i * 4);
         const UINT32 s2cr = io.Read(Window::Smmu, 0xc00 + i * 4);
         Check((smr & kSmrValid) != 0, "GMU SMR valid");
-        Check((smr & kSmrIdMask) == gmuSids[i], "SMR is exact for its stream ID");
-        Check(((smr >> kSmrMaskShift) & kSmrMaskMask) == 0, "GMU SMR uses exact match (mask 0)");
+        Check((smr & kSmrIdMask) == routeIds[i], "SMR carries the vendor DT stream ID");
+        Check(((smr >> kSmrMaskShift) & kSmrMaskMask) == routeMasks[i],
+              "SMR carries the vendor DT mask (0x401 / 0x400)");
         Check(((s2cr >> kS2crTypeShift) & kS2crTypeMask) == kS2crTypeTrans, "stream uses TRANS");
-        Check(((s2cr >> kS2crCbndxShift) & kS2crCbndxMask) == 0, "stream uses CB0");
+        Check(((s2cr >> kS2crCbndxShift) & kS2crCbndxMask) == 0, "stream uses CB0 (no split)");
     }
-    /* 6 个槽全用上了（GPU 4 + GMU 2）；没有多余槽位可查，逻辑保留以便将来槽数变化。 */
-    for (UINT32 idx = 6; idx < 6; idx++) {
+    /* 这颗 SMMU 有 6 个 SMR 槽，v115 只用掉 4 条：剩下两个必须保持"不匹配 + FAULT"，
+     * 否则未匹配的流会落进某个地址空间。 */
+    for (UINT32 idx = 4; idx < 6; idx++) {
         Check((io.Read(Window::Smmu, 0x800 + idx * 4) & kSmrValid) == 0, "unused SMR slot is invalid");
         const UINT32 s2cr = io.Read(Window::Smmu, 0xc00 + idx * 4);
         Check(((s2cr >> kS2crTypeShift) & kS2crTypeMask) == kS2crTypeFault, "unused S2CR is FAULT");
@@ -352,7 +370,9 @@ static VOID A650SmmuStaticStart()
     Check(io.Read(Window::Smmu, 0x8010) == 0x00038011u, "CB0 TCR2 PS/flags");
     Check(io.Read(Window::Smmu, 0x8038) == 0x0000ff44u, "CB0 MAIR0 attr0 = Normal NC");
     const UINT64 ttbr0 = ((UINT64)io.Read(Window::Smmu, 0x8024) << 32) | io.Read(Window::Smmu, 0x8020);
-    Check((ttbr0 >> 48) == 1ull, "CB0 TTBR0 carries ASID 1");
+    /* GAP-22 Phase 2：CB0 的 ASID 是 **2**（不是 1）—— ASID 必须跨 bank 全局唯一，
+     * 因为 CB1（GMU）固定用 1，而 SCTLR.ASIDPNE 在本机硬件上读回 0。 */
+    Check((ttbr0 >> 48) == 2ull, "CB0 TTBR0 carries ASID 2 (CB1 keeps 1)");
     Check((ttbr0 & 0xfffu) == 0u, "CB0 TTBR0 root is 4K aligned");
     const UINT32 sctlr = io.Read(Window::Smmu, 0x8000);
     Check((sctlr & kSctlrM) != 0, "CB0 SCTLR.M set");
@@ -1779,13 +1799,35 @@ static VOID TestDebugUtilV2()
 }
 
 
-/* DebugTrace 契约：32 B 固定事件、默认关闭、开关可逆、环形覆盖、Snapshot 旧→新、
- * 读侧不输出半个事件，且 trace.* 串口命令真的能改到 enabled/dump。 */
+/* DebugTrace 契约（v2）：40 B 定宽事件、默认关闭、开关可逆、环形覆盖、Snapshot 旧→新、
+ * 读侧不输出半个事件，且 trace.* 串口命令真的能改到 enabled/dump。
+ * v2 的机读出口是 DumpPage（定宽 86 B 的 E 行 + CRC16），host 侧 dagu-trace.py 按
+ * 40 B 步进切片，所以字节布局与页头字段在这里钉死。 */
 static constexpr size_t kTraceOutCap = 8192;
+/* 一页 160 条 E 行 ≈ 13.8 KiB + 头尾；留足余量给 DumpPage 用例。 */
+static constexpr size_t kTracePageOutCap = 24576;
+
+/* 与 DebugTrace.cpp 的 Crc16Ccitt 逐位一致（poly=0x1021、init=0xFFFF、MSB first）。 */
+static UINT16 TestCrc16Ccitt(UINT16 crc, const CHAR8 *s, size_t len)
+{
+    for (size_t i = 0; i < len; ++i) {
+        crc = (UINT16)(crc ^ (UINT16)((UINT16)(UINT8)s[i] << 8));
+        for (UINT32 bit = 0; bit < 8u; ++bit) {
+            crc = (crc & 0x8000u) ? (UINT16)((UINT16)(crc << 1) ^ 0x1021u)
+                                  : (UINT16)(crc << 1);
+        }
+    }
+    return crc;
+}
+
 static VOID TestDebugTrace()
 {
-    Check(sizeof(TraceEvent) == 32, "TraceEvent stays 32 B (512 slots = 16 KiB)");
-    Check(kTraceCapacity == 512u, "trace ring capacity is 512 entries");
+    Check(sizeof(TraceEvent) == 40, "TraceEvent stays 40 B (4096 slots = 160 KiB)");
+    Check(kTraceCapacity == 4096u, "trace ring capacity is 4096 entries");
+    Check(offsetof(TraceEvent, seq) == 36 && offsetof(TraceEvent, ticks) == 0 &&
+              offsetof(TraceEvent, arg0) == 8 && offsetof(TraceEvent, durUs) == 16,
+          "TraceEvent keeps the host decoder's byte offsets (+0/+8/+16/+36)");
+    Check(kTracePageMax == 160u, "a dump page is capped at 160 events");
 
     /* 默认关闭：IsEnabled false，Record 不分配槽。 */
     DebugTrace::Clear();
@@ -1865,7 +1907,7 @@ static VOID TestDebugTrace()
         }
     };
     DebugTrace::Dump(4, sink, outBuf);
-    Check(std::strstr(outBuf, "[trace] enabled=0 cap=512 count=512 shown=4") != nullptr,
+    Check(std::strstr(outBuf, "[trace] enabled=0 cap=4096 count=4096 shown=4") != nullptr,
           "Dump prints the summary header");
     Check(std::strstr(outBuf, "GPU::trace ev=") != nullptr, "Dump resolves module/submodule names");
     Check(std::strstr(outBuf, "arg=0x%llx") == nullptr, "Dump does not leak a raw format string");
@@ -1878,7 +1920,7 @@ static VOID TestDebugTrace()
 
     outBuf[0] = '\0';
     Check(DebugUtil::HandleCommand("trace.status", sink, outBuf) &&
-              std::strstr(outBuf, "[trace] enabled=1 cap=512 count=512") != nullptr,
+              std::strstr(outBuf, "[trace] v=2 enabled=1 cap=4096 count=4096") != nullptr,
           "trace.status reports enabled/cap/count");
 
     outBuf[0] = '\0';
@@ -1888,8 +1930,86 @@ static VOID TestDebugTrace()
 
     outBuf[0] = '\0';
     Check(DebugUtil::HandleCommand("trace.dump 9999", sink, outBuf) &&
-              std::strstr(outBuf, "shown=512") != nullptr,
+              std::strstr(outBuf, "shown=4096") != nullptr,
           "trace.dump clamps N to the ring capacity");
+
+    /* ---- v2 机读分页 DumpPage：页头 + 定宽 E 行 + CRC16 尾 ----
+     * 这是 host 侧 dagu-trace.py 的解码入口：脚本按 40 B 步进切片、按 E 行定宽
+     * (86 B) 解析、并校验尾行的 CRC16。三件事都在这里钉住。 */
+    static CHAR8 pageBuf[kTracePageOutCap];
+    static size_t pageLen;
+    pageLen = 0;
+    pageBuf[0] = '\0';
+    /* 无捕获 lambda 可以直接用文件级 static（不需要 capture）。 */
+    auto pageSink = [](VOID *, const CHAR8 *str) {
+        if (str == nullptr) return;
+        const size_t n = std::strlen(str);
+        if (pageLen + n + 1u >= kTracePageOutCap) return;
+        std::memcpy(pageBuf + pageLen, str, n);
+        pageLen += n;
+        pageBuf[pageLen] = '\0';
+    };
+
+    DebugTrace::DumpPage(0u, 0u, pageSink, nullptr);   /* (0,0) = 从环内最老开始、满页 */
+    Check(std::strstr(pageBuf, "[trace] page v=2 cap=4096 freq=") != nullptr,
+          "DumpPage prints the v2 page header");
+    Check(std::strstr(pageBuf, " first=51 n=160 ") != nullptr,
+          "DumpPage starts at the oldest live seq and plans a full page");
+    Check(std::strstr(pageBuf, "total=4146 lost=50 dropped=0") != nullptr,
+          "DumpPage header carries total/lost/dropped");
+
+    /* 逐行累计 CRC16：覆盖 E 行原文（含 '\n'、不含 '\r'），与尾行比对。 */
+    {
+        UINT16 crc = 0xFFFFu;
+        UINT32 lines = 0;
+        UINT32 badWidth = 0;
+        UINT32 tailN = 0xffffffffu;
+        UINT32 tailCrc = 0xffffffffu;
+        size_t pos = 0;
+        while (pos < pageLen) {
+            const CHAR8 *nl = std::strchr(pageBuf + pos, '\n');
+            if (nl == nullptr) break;
+            const size_t len = (size_t)(nl - (pageBuf + pos)) + 1u;   /* 含 '\n' */
+            if (pageBuf[pos] == 'E' && pageBuf[pos + 1] == ' ') {
+                crc = TestCrc16Ccitt(crc, pageBuf + pos, len);
+                if (len != 86u) ++badWidth;
+                ++lines;
+            } else if (std::strncmp(pageBuf + pos, "[trace] end n=", 14) == 0) {
+                unsigned n = 0, c = 0;
+                if (std::sscanf(pageBuf + pos, "[trace] end n=%u crc=0x%x", &n, &c) == 2) {
+                    tailN = n;
+                    tailCrc = c;
+                }
+            }
+            pos += len;
+        }
+        Check(lines == 160u, "DumpPage emits exactly one page of E lines");
+        Check(badWidth == 0u, "every E line is the fixed 86-byte record the decoder slices on");
+        Check(tailN == 160u, "the page tail reports the printed count");
+        Check(tailCrc == (UINT32)crc, "the tail CRC16 matches the E lines byte-for-byte");
+    }
+
+    /* 分页续读：脚本按 first+n 往后走，第二页必须正好从 211 开始。 */
+    pageLen = 0;
+    pageBuf[0] = '\0';
+    DebugTrace::DumpPage(211u, 0u, pageSink, nullptr);
+    Check(std::strstr(pageBuf, " first=211 n=160 ") != nullptr,
+          "DumpPage continues at first + n");
+
+    /* 钳位：firstSeq 比环内最老的还老 ⇒ 上钳到最老；count > 160 ⇒ 上钳到一页。 */
+    pageLen = 0;
+    pageBuf[0] = '\0';
+    DebugTrace::DumpPage(1u, 4096u, pageSink, nullptr);
+    Check(std::strstr(pageBuf, " first=51 n=160 ") != nullptr,
+          "DumpPage clamps an over-old firstSeq and an oversized count");
+
+    /* 串口入口：trace.dump <first> <count> 必须走 v2 分页（不是人读格式）。 */
+    pageLen = 0;
+    pageBuf[0] = '\0';
+    Check(DebugUtil::HandleCommand("trace.dump 211 2", pageSink, nullptr) &&
+              std::strstr(pageBuf, " first=211 n=2 ") != nullptr &&
+              std::strstr(pageBuf, "[trace] end n=2 crc=0x") != nullptr,
+          "trace.dump <first> <count> routes to the v2 paged encoder");
 
     outBuf[0] = '\0';
     Check(DebugUtil::HandleCommand("trace.clear", sink, outBuf) &&
@@ -1970,12 +2090,22 @@ static VOID A650SmmuSplitRouting()
     Check(smmu.AsidBits() == 16u, "split: probe reports a 16-bit ASID");
     Check(smmu.InitContext() == Result::Ok, "split: init context");
 
-    /* 路由：[0,0x400,1,0x401] → CB0（GPU/CP），[5,0x405] → CB1（GMU）。 */
-    for (UINT32 i = 0; i < 4u; i++) {
+    /* 路由（v115：4 条带 mask 的条目，索引 = 条目序号而不是 stream ID）：
+     *   SMR[0]={0,0x401} → CB0、SMR[1]={2,0x400} → CB0（GPU/CP）
+     *   SMR[2]={4,0x400} → CB1、SMR[3]={5,0x400} → CB1（GMU）
+     * SMR[4..5] 保持"不匹配 + FAULT"。 */
+    for (UINT32 i = 0; i < 2u; i++) {
         Check(SmmuS2crCbndx(io, i) == 0u, "split: GPU/CP streams route to CB0");
     }
-    for (UINT32 i = 4u; i < 6u; i++) {
+    for (UINT32 i = 2u; i < 4u; i++) {
         Check(SmmuS2crCbndx(io, i) == 1u, "split: GMU streams route to CB1");
+    }
+    for (UINT32 i = 4u; i < 6u; i++) {
+        Check(io.Value(Window::Smmu, kSmmuSmrBase + i * 4) == 0u,
+              "split: unused SMR slot stays invalid");
+        const UINT32 s2cr = io.Value(Window::Smmu, kSmmuS2crBase + i * 4);
+        Check(((s2cr >> kS2crTypeShift) & kS2crTypeMask) == kS2crTypeFault,
+              "split: unused S2CR stays FAULT");
     }
 
     Check(smmu.MapVm(kGmuVm, 0x4000ull, 0x200000ull, 0x4000) == Result::Ok,
@@ -2231,7 +2361,9 @@ static VOID A650SmmuLiveVerifyAndFaultDump()
         io.Preset(Window::Smmu, cb1 + kCbFsr, 0u);
         const UINT64 asid1 = smmu.VmTtbr0ForTest(kKernelVm);
         const UINT64 root_pa = asid1 & 0xffffffffffffull;
-        const UINT64 asid2 = (2ull << 48) | root_pa;
+        /* GAP-22 Phase 2：kernel_vm_ 的 ASID 是 2，探针用的是"既不是 1（CB1）也不是
+         * 2（CB0 常态）"的 3 —— 2→3→2 才是一次真正的往返切换。 */
+        const UINT64 asid2 = (3ull << 48) | root_pa;
         const UINT32 cb1_snapshot[6] = {
             io.Value(Window::Smmu, SmmuCbarOffset(kSmmuCbGmu)),
             io.Value(Window::Smmu, SmmuCba2rOffset(kSmmuCbGmu)),
@@ -2242,12 +2374,12 @@ static VOID A650SmmuLiveVerifyAndFaultDump()
         };
 
         Check(smmu.VerifyCb0Ttbr0Switch() == Result::Ok,
-              "live-verify: cb0 ttbr0 ASID 1->2->1 round trip succeeds");
+              "live-verify: cb0 ttbr0 ASID 2->3->2 round trip succeeds");
         Check(io.WasWritten(Window::Smmu, cb0 + kCbTtbr0Lo, (UINT32)asid2) &&
                   io.WasWritten(Window::Smmu, cb0 + kCbTtbr0Hi, (UINT32)(asid2 >> 32)),
-              "live-verify: ASID 2 was really written into CB0.TTBR0");
+              "live-verify: ASID 3 (probe, != CB0's 2 and != CB1's 1) was really written into CB0.TTBR0");
         Check(SmmuReadTtbr0(io, kSmmuCbGpu) == asid1,
-              "live-verify: CB0.TTBR0 is restored to ASID 1");
+              "live-verify: CB0.TTBR0 is restored to ASID 2");
         Check(io.Value(Window::Smmu, SmmuCbarOffset(kSmmuCbGmu)) == cb1_snapshot[0] &&
                   io.Value(Window::Smmu, SmmuCba2rOffset(kSmmuCbGmu)) == cb1_snapshot[1] &&
                   io.Value(Window::Smmu, cb1 + kCbTcr2) == cb1_snapshot[2] &&
@@ -2286,6 +2418,1950 @@ static VOID A650SmmuLiveVerifyAndFaultDump()
     }
 }
 
+/* ======================================================================== *
+ * GAP-22 Phase 2：每进程（每连接）地址空间
+ *   - 跨 bank 全局唯一 ASID + 单调分配器
+ *   - 进程表共享内核子树 L1[1]（只读）+ 各自拥有用户窗 L1[2..3]
+ *   - Submit 侧 CB0.TTBR0 切换（同 VM 快路径 / 跨 VM drain）
+ *   - 单进程只发 TLBIASID，绝不 TLBIALL
+ *   - A650BoArena 按 VM 隔离（跨 VM 同 VA 放行、同 VM 重叠仍拒）
+ *   - 64 并发与反复 open/close 零泄漏
+ * ======================================================================== */
+
+/* 一张"既能当 SMMU、又能当 CP"的寄存器文件：写进去的能读回来（SMMU 编程/回读比对
+ * 需要），并且按 CP 的语义回读 rptr/WPTR（A650Cp::Init 的 ME_INIT 存活判据）。
+ * 另外记录每条写了什么 —— 这是"CB0.TTBR0 到底被写了几次"与"TLBI 用的是 ASID 还是
+ * ALL"唯一能在 host 上观测到的证据。 */
+struct Phase2Io final : GpuIo {
+    struct Rec {
+        Window w;
+        UINT32 off;
+        UINT32 value;
+    };
+    std::vector<Rec> regs;
+    std::vector<Rec> writes;
+    UINT32 last_wptr = 0;
+    UINT32 wptr_writes = 0;
+    UINT32 diag_reads = 0;
+    /* 页表池观测（T1 的"TLBI 先于页表释放"判据）：写 TLBIASID 的那一刻把池里已用表
+     * 数量记下来 —— 它必须等于销毁前的值，证明页表页那时还活着。 */
+    const GpuSmmu *smmu_probe = nullptr;
+    UINT32 tables_at_tlbi = 0xffffffffu;
+    /* v116：CP 环内切表的假 CP 执行。真机上 WPTR 一推，CP 取到 0x53 包就把
+     * CB0.TTBR0 换成 TTBR0。host 没有 CP，测试在 kick 之前设置"CP 这次会把 CB0
+     * 写成什么"：正向 = target（探针应通过）；反向 = 旧内核表（模拟 0x53 被静默
+     * 丢弃，探针应 fail-closed）。 */
+    BOOL cp_exec_update = false;
+    UINT64 cp_exec_ttbr0 = 0;
+
+    Result Map(const GpuPlatformData &) override { return Result::Ok; }
+    VOID Unmap() override {}
+    UINT32 Read(Window w, UINT32 off) override
+    {
+        if (w == Window::Gpu && off == regs::kCpRbRptr * 4) return last_wptr;
+        if (w == Window::Gpu && off == regs::kCpIntStatus * 4) { ++diag_reads; return 0; }
+        /* GMU 窗口恒 0 = AHB 未 fence（WPTR 写一次就成功）。 */
+        if (w == Window::Gmu) return 0;
+        for (const auto &r : regs) {
+            if (r.w == w && r.off == off) return r.value;
+        }
+        return 0;
+    }
+    VOID Write(Window w, UINT32 off, UINT32 v) override
+    {
+        writes.push_back({w, off, v});
+        if (w == Window::Gpu && off == regs::kCpRbWptr * 4) {
+            last_wptr = v;
+            ++wptr_writes;
+            if (cp_exec_update) {
+                /* 一次 kick 只执行一次 0x53（与环里的 9 词包一一对应）。 */
+                cp_exec_update = false;
+                const UINT32 cb0 = SmmuCbOffset(kSmmuCbGpu);
+                Preset(Window::Smmu, cb0 + kCbTtbr0Lo, (UINT32)(cp_exec_ttbr0 & 0xffffffffull));
+                Preset(Window::Smmu, cb0 + kCbTtbr0Hi, (UINT32)(cp_exec_ttbr0 >> 32));
+            }
+        }
+        if (w == Window::Smmu && off == SmmuCbOffset(kSmmuCbGpu) + kCbTlbiasid && smmu_probe) {
+            tables_at_tlbi = smmu_probe->PtPoolUsedTables();
+        }
+        for (auto &r : regs) {
+            if (r.w == w && r.off == off) { r.value = v; return; }
+        }
+        regs.push_back({w, off, v});
+    }
+    VOID Barrier() override {}
+    VOID DelayUs(UINT32) override {}
+
+    VOID Preset(Window w, UINT32 off, UINT32 v) { Write(w, off, v); }
+    UINT32 Value(Window w, UINT32 off) const
+    {
+        for (const auto &r : regs) {
+            if (r.w == w && r.off == off) return r.value;
+        }
+        return 0;
+    }
+    UINT32 CountWrites(Window w, UINT32 off) const
+    {
+        UINT32 n = 0;
+        for (const auto &r : writes) {
+            if (r.w == w && r.off == off) ++n;
+        }
+        return n;
+    }
+    BOOL WasWritten(Window w, UINT32 off, UINT32 value) const
+    {
+        for (const auto &r : writes) {
+            if (r.w == w && r.off == off && r.value == value) return true;
+        }
+        return false;
+    }
+    /* 某次写（最后一次命中的）在写序列里的下标；-1 = 没有。 */
+    INT32 LastWriteIndex(Window w, UINT32 off) const
+    {
+        for (INT32 i = (INT32)writes.size() - 1; i >= 0; --i) {
+            if (writes[(size_t)i].w == w && writes[(size_t)i].off == off) return i;
+        }
+        return -1;
+    }
+};
+
+static VOID Phase2PresetSmmu(Phase2Io &io)
+{
+    io.Preset(Window::Smmu, kSmmuId0, kSplitId0);
+    io.Preset(Window::Smmu, kSmmuId1, kSplitId1);
+    io.Preset(Window::Smmu, kSmmuId2, 0u);
+    io.Preset(Window::Smmu, kSmmuSAcr, kSmmuAcrCacheLock | 0x1u);
+    io.Preset(Window::Smmu, kSmmuSCr0, 0xffffffffu);
+    io.Preset(Window::Smmu, kSmmuSmrBase, 0xdeadbeefu);
+}
+
+/* 一个已经起来的分裂 SMMU（CB0 + CB1 + 上下文使能）。 */
+struct Phase2SmmuRig {
+    Phase2Io io;
+    GpuPlatformData data;
+    A650Smmu smmu;
+
+    Phase2SmmuRig() : data(SmmuTestData()), smmu(io, data)
+    {
+        Phase2PresetSmmu(io);
+        (void)smmu.Start();
+        (void)smmu.InitContext();
+        io.smmu_probe = &smmu;
+    }
+};
+
+/* 一个已经起来的分裂 SMMU + 一个跑起来的 CP（两者共用同一张寄存器文件，就像真机）。 */
+struct Phase2CpRig {
+    Phase2Io io;
+    GpuPlatformData smmuData;
+    GpuPlatformData cpData;
+    A650Smmu smmu;
+    A650Cp cp;
+
+    Phase2CpRig()
+        : smmuData(SmmuTestData()), cpData(CpTestData()), smmu(io, smmuData),
+          cp(io, smmu, cpData)
+    {
+        Phase2PresetSmmu(io);
+        (void)smmu.Start();
+        (void)smmu.InitContext();
+        io.smmu_probe = &smmu;
+    }
+};
+
+/* 1) ASID 唯一性与回收顺序：30 个 VM 的 ASID 互不相同、都 >= 16、不与 1/2 冲突；
+ *    销毁时 TLBIASID 必须发生在页表页归还**之前**，池用量精确回落 1。 */
+static VOID A650SmmuProcVmAsidAllocator()
+{
+    Phase2SmmuRig rig;
+    Check(rig.smmu.IsSplitCb(), "phase2 asid: dual CB is up");
+
+    constexpr UINT32 kCount = 30u;
+    UINT32 vms[kCount] = {0};
+    for (UINT32 i = 0; i < kCount; i++) {
+        Check(rig.smmu.CreateVm((INT32)(100 + i), "proc", &vms[i]) == Result::Ok,
+              "phase2 asid: CreateVm succeeds");
+        Check(vms[i] >= kFirstProcVm, "phase2 asid: vm id starts at kFirstProcVm");
+    }
+    Check(rig.smmu.LiveProcVmCount() == kCount, "phase2 asid: 30 live process VMs");
+
+    /* 互不相同 + 不撞固定身份（kernel=2 / gmu=1）。 */
+    for (UINT32 i = 0; i < kCount; i++) {
+        const UINT32 asidi = rig.smmu.VmAsidForTest(vms[i]);
+        Check(asidi >= kFirstProcVm, "phase2 asid: every process ASID is >= 16");
+        Check(asidi != 1u && asidi != 2u,
+              "phase2 asid: no process ASID collides with CB1 (1) or CB0 kernel (2)");
+        for (UINT32 j = i + 1u; j < kCount; j++) {
+            Check(asidi != rig.smmu.VmAsidForTest(vms[j]),
+                  "phase2 asid: process ASIDs are globally unique");
+        }
+    }
+    /* 根表各不相同（每连接一张）。 */
+    Check(rig.smmu.VmTtbr0ForTest(vms[0]) != rig.smmu.VmTtbr0ForTest(vms[1]),
+          "phase2 asid: two process VMs never share a root table");
+
+    const UINT32 used_before = rig.smmu.PtPoolUsedTables();
+    const UINT32 asid0 = rig.smmu.VmAsidForTest(vms[0]);
+    /* 基线：InitContext 的 ProgramBank 自己会发两次 TLBIALL（内核/GMU 上下文编程），
+     * 所以"进程 VM 从不 TLBIALL"必须相对**销毁之前**计数，而不是绝对 0。 */
+    const UINT32 all_before = rig.io.CountWrites(Window::Smmu, SmmuCbOffset(kSmmuCbGpu) + kCbTlbiall);
+    rig.io.tables_at_tlbi = 0xffffffffu;
+    rig.smmu.DestroyVm(vms[0]);
+    Check(rig.io.WasWritten(Window::Smmu, SmmuCbOffset(kSmmuCbGpu) + kCbTlbiasid, asid0),
+          "phase2 asid: destroy issues TLBIASID with the VM's own ASID");
+    Check(rig.io.tables_at_tlbi == used_before,
+          "phase2 asid: TLBIASID happens BEFORE the page tables are returned to the pool");
+    Check(rig.io.CountWrites(Window::Smmu, SmmuCbOffset(kSmmuCbGpu) + kCbTlbiall) == all_before,
+          "phase2 asid: destroying a process VM never issues TLBIALL");
+    Check(rig.smmu.PtPoolUsedTables() == used_before - 1u,
+          "phase2 asid: exactly one root table goes back to the pool");
+    Check(rig.smmu.LiveProcVmCount() == kCount - 1u, "phase2 asid: live count follows destroy");
+}
+
+/* 2) 共享内核子树 L1[1]：两张进程表的 L1[1] 都等于 kernel_vm_ 的，L1[2] 各自不同；
+ *    先建 VM 再往 kernel_vm_ 映射，两张表立即可见；进程表不许写/拆内核区间；
+ *    DestroyVm(A) 之后 kernel_vm_ 与 VM B 的 L1[1] 完整无损。 */
+static VOID A650SmmuSharedKernelSubtree()
+{
+    Phase2SmmuRig rig;
+    UINT32 vmA = 0, vmB = 0;
+    Check(rig.smmu.CreateVm(11, "A", &vmA) == Result::Ok, "shared l1: vm A created");
+    Check(rig.smmu.CreateVm(12, "B", &vmB) == Result::Ok, "shared l1: vm B created");
+
+    /* 各自映射一块用户窗内存，逼出各自的 L2（L1[2]）。 */
+    Check(rig.smmu.MapUnprivAttrsVm(vmA, 0x80000000ull, 0x400000ull, 0x1000, 0u, 2u) == Result::Ok,
+          "shared l1: vm A maps in its own user window");
+    Check(rig.smmu.MapUnprivAttrsVm(vmB, 0x80000000ull, 0x500000ull, 0x1000, 0u, 2u) == Result::Ok,
+          "shared l1: vm B maps the SAME user VA (different page)");
+
+    const UINT64 kern_l1 = rig.smmu.VmRootEntryForTest(kKernelVm, 1u);
+    Check(kern_l1 != 0ull, "shared l1: kernel L1[1] subtree exists");
+    Check(rig.smmu.VmRootEntryForTest(vmA, 1u) == kern_l1,
+          "shared l1: vm A's root[1] is the kernel L2 (shared, not copied)");
+    Check(rig.smmu.VmRootEntryForTest(vmB, 1u) == kern_l1,
+          "shared l1: vm B's root[1] is the same kernel L2");
+    Check(rig.smmu.VmRootEntryForTest(vmA, 2u) != rig.smmu.VmRootEntryForTest(vmB, 2u),
+          "shared l1: each process VM owns its own L1[2] (private user window)");
+    Check(rig.smmu.VmRootEntryForTest(vmA, 2u) != 0ull &&
+              rig.smmu.VmRootEntryForTest(vmB, 2u) != 0ull,
+          "shared l1: the private L1[2] tables are really allocated");
+
+    /* 先建 VM、后映射内核 BO：两张进程表立即可见（共享 L2 的直接后果）。 */
+    Check(rig.smmu.Map(0x70000000ull, 0x600000ull, 0x1000) == Result::Ok,
+          "shared l1: map a kernel BO into the kernel window after the VMs exist");
+    UINT64 leafA = 0, leafB = 0, leafK = 0;
+    Check(rig.smmu.DescribeVm(vmA, 0x70000000ull, &leafA) == Result::Ok && leafA != 0ull,
+          "shared l1: the new kernel mapping is immediately visible to vm A");
+    Check(rig.smmu.DescribeVm(vmB, 0x70000000ull, &leafB) == Result::Ok && leafB != 0ull,
+          "shared l1: ... and to vm B");
+    Check(rig.smmu.DescribeVm(kKernelVm, 0x70000000ull, &leafK) == Result::Ok && leafK == leafA,
+          "shared l1: the leaf is literally the same PTE (one table, not a copy)");
+
+    /* 进程表对内核区间只读：Map / Unmap 都必须被拒（CB0 的 SQE 就在 0x61000000）。 */
+    Check(rig.smmu.Map(0x61000000ull, 0x610000ull, 0x1000) == Result::Ok,
+          "shared l1: map the CP SQE block in the kernel VM");
+    UINT64 sqe_before = 0;
+    Check(rig.smmu.DescribeVm(kKernelVm, 0x61000000ull, &sqe_before) == Result::Ok &&
+              sqe_before != 0ull,
+          "shared l1: the SQE leaf exists before the hostile attempt");
+    Check(rig.smmu.MapVm(vmA, 0x61000000ull, 0x700000ull, 0x1000) != Result::Ok,
+          "shared l1: a process VM cannot Map over the shared kernel subtree");
+    rig.smmu.UnmapVm(vmA, 0x61000000ull, 0x1000);
+    UINT64 sqe_after = 0;
+    Check(rig.smmu.DescribeVm(kKernelVm, 0x61000000ull, &sqe_after) == Result::Ok &&
+              sqe_after == sqe_before,
+          "shared l1: a process VM cannot Unmap the shared kernel subtree either");
+
+    /* 销毁 A：内核子树与 B 的视图都必须原样完好。 */
+    rig.smmu.DestroyVm(vmA);
+    Check(rig.smmu.VmRootEntryForTest(kKernelVm, 1u) == kern_l1,
+          "shared l1: DestroyVm(A) leaves the kernel L1[1] intact");
+    Check(rig.smmu.VmRootEntryForTest(vmB, 1u) == kern_l1,
+          "shared l1: ... and VM B still points at it");
+    UINT64 leafB_after = 0;
+    Check(rig.smmu.DescribeVm(vmB, 0x70000000ull, &leafB_after) == Result::Ok &&
+              leafB_after == leafB,
+          "shared l1: VM B's kernel-window mapping survives A's destruction");
+    rig.smmu.DestroyVm(vmB);
+    Check(rig.smmu.LiveProcVmCount() == 0u, "shared l1: both VMs destroyed");
+}
+
+/* 3) 同 VM 零切表快路径：连续 20 次提交只写一次 CB0.TTBR0。 */
+static VOID A650CpSameVmFastPath()
+{
+    Phase2CpRig rig;
+    Check(rig.cp.Init() == Result::Ok, "fast path: CP init on a live SMMU");
+    rig.cp.SetAsyncForTest(true);
+
+    UINT32 vmA = 0;
+    Check(rig.smmu.CreateVm(21, "fastpath", &vmA) == Result::Ok, "fast path: vm created");
+
+    /* 计数基线取在"Init 已经把内核 TTBR0 写进去"之后。 */
+    const UINT32 cb0_ttbr0_lo = SmmuCbOffset(kSmmuCbGpu) + kCbTtbr0Lo;
+    const UINT32 ttbr0_writes_before = rig.io.CountWrites(Window::Smmu, cb0_ttbr0_lo);
+
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence = 0;
+    for (UINT32 i = 0; i < 20u; i++) {
+        const Result r = rig.cp.SubmitIbsVm(vmA, &iova, &bytes, 1u, 0u, &fence);
+        Check(r == Result::Ok, "fast path: every submit to the same VM succeeds");
+        /* 立刻让 fence 退休，避免异步停滞判据跨过 1 s 门限（host 上是真实时钟）。 */
+        rig.cp.HostWriteFenceForTest(fence);
+    }
+    Check(rig.io.CountWrites(Window::Smmu, cb0_ttbr0_lo) == ttbr0_writes_before + 1u,
+          "fast path: 20 submits to one VM write CB0.TTBR0 exactly once");
+
+    UINT64 switches = 0, drain_total = 0, drain_max = 0;
+    rig.cp.VmSwitchStats(&switches, &drain_total, &drain_max);
+    Check(switches == 1ull, "fast path: VmSwitchStats reports exactly one switch");
+    Check(rig.cp.ActiveVmForTest() == vmA, "fast path: the active VM stayed on A");
+    Check(rig.smmu.ActiveVm() == vmA, "fast path: the SMMU agrees on the active VM");
+    rig.cp.QuiesceAndDetachVm(vmA);
+    rig.smmu.DestroyVm(vmA);
+}
+
+/* 4) 跨 VM 切表：kernel→A→B→A 共 3 次，且每次切表前上一笔 fence 都已退休。 */
+static VOID A650CpCrossVmSwitching()
+{
+    Phase2CpRig rig;
+    Check(rig.cp.Init() == Result::Ok, "cross vm: CP init");
+    rig.cp.SetAsyncForTest(true);
+
+    UINT32 vmA = 0, vmB = 0;
+    Check(rig.smmu.CreateVm(31, "A", &vmA) == Result::Ok, "cross vm: vm A created");
+    Check(rig.smmu.CreateVm(32, "B", &vmB) == Result::Ok, "cross vm: vm B created");
+
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    const UINT32 cb0_ttbr0_lo = SmmuCbOffset(kSmmuCbGpu) + kCbTtbr0Lo;
+    const UINT32 base = rig.io.CountWrites(Window::Smmu, cb0_ttbr0_lo);
+    UINT32 fence = 0;
+
+    const UINT32 order[3] = {vmA, vmB, vmA};
+    for (UINT32 i = 0; i < 3u; i++) {
+        const Result r = rig.cp.SubmitIbsVm(order[i], &iova, &bytes, 1u, 0u, &fence);
+        Check(r == Result::Ok, "cross vm: submit succeeds after the previous work retired");
+        /* 关键：把上一笔 fence 写回，保证下一次 EnsureVmLocked 的 drain 立刻满足。
+         * 若实现没有等 fence 就切表，r == Ok 也不会暴露 —— 但 T5 用"不退休"的形态
+         * 钉住了 fail-closed 那一侧。 */
+        rig.cp.HostWriteFenceForTest(fence);
+        Check(rig.cp.ActiveVmForTest() == order[i], "cross vm: the active VM follows the submit");
+    }
+    UINT64 switches = 0, drain_total = 0, drain_max = 0;
+    rig.cp.VmSwitchStats(&switches, &drain_total, &drain_max);
+    Check(switches == 3ull, "cross vm: kernel->A->B->A is exactly 3 switches");
+    Check(rig.io.CountWrites(Window::Smmu, cb0_ttbr0_lo) == base + 3u,
+          "cross vm: every switch really wrote CB0.TTBR0 once");
+    Check(rig.smmu.ActiveVm() == vmA, "cross vm: SMMU active VM is A at the end");
+
+    rig.cp.QuiesceAndDetachVm(vmA);
+    rig.smmu.DestroyVm(vmA);
+    rig.smmu.DestroyVm(vmB);
+}
+
+/* 5) Drain 超时 fail-closed：上一笔没退休就跨 VM → Timeout + poisoned，
+ *    **且绝不把新 VM 的 TTBR0 写进 CB0**（否则包会在错误的地址空间里执行）。 */
+static VOID A650CpDrainTimeoutFailClosed()
+{
+    Phase2CpRig rig;
+    Check(rig.cp.Init() == Result::Ok, "drain timeout: CP init");
+    rig.cp.SetAsyncForTest(true);
+
+    UINT32 vmA = 0, vmB = 0;
+    Check(rig.smmu.CreateVm(41, "A", &vmA) == Result::Ok, "drain timeout: vm A created");
+    Check(rig.smmu.CreateVm(42, "B", &vmB) == Result::Ok, "drain timeout: vm B created");
+
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence = 0;
+    Check(rig.cp.SubmitIbsVm(vmA, &iova, &bytes, 1u, 0u, &fence) == Result::Ok,
+          "drain timeout: the first submit (to A) goes out");
+    Check(!rig.cp.IsPoisoned(), "drain timeout: CP is healthy before the bad switch");
+
+    const UINT64 ttbr0_b = rig.smmu.VmTtbr0ForTest(vmB);
+    const UINT32 cb0_ttbr0_lo = SmmuCbOffset(kSmmuCbGpu) + kCbTtbr0Lo;
+    const UINT32 cb0_ttbr0_hi = SmmuCbOffset(kSmmuCbGpu) + kCbTtbr0Hi;
+
+    /* **不**退休 A 的 fence，直接跨到 B：drain 必然超时。 */
+    const Result r = rig.cp.SubmitIbsVm(vmB, &iova, &bytes, 1u, 0u, &fence);
+    Check(r == Result::Timeout, "drain timeout: the cross-VM submit fails with Timeout");
+    Check(rig.cp.IsPoisoned(), "drain timeout: the CP is latched into poisoned state");
+    Check(!rig.io.WasWritten(Window::Smmu, cb0_ttbr0_lo, (UINT32)ttbr0_b) &&
+              !rig.io.WasWritten(Window::Smmu, cb0_ttbr0_hi, (UINT32)(ttbr0_b >> 32)),
+          "drain timeout: CB0.TTBR0 was NEVER overwritten with the new VM's root");
+    Check(rig.cp.ActiveVmForTest() == vmA,
+          "drain timeout: the active VM stays on A (no half-switch)");
+}
+
+/* 6) A650BoArena 跨 VM 同 VA 放行 + 同 VM 重叠仍拒。 */
+static VOID A650BoArenaPerVmIsolation()
+{
+    Phase2SmmuRig rig;
+    A650BoArena arena;
+    Check(arena.Init(&rig.smmu) == Result::Ok, "arena vm: init against a live SMMU");
+
+    UINT32 vmA = 0, vmB = 0;
+    Check(rig.smmu.CreateVm(51, "A", &vmA) == Result::Ok, "arena vm: vm A created");
+    Check(rig.smmu.CreateVm(52, "B", &vmB) == Result::Ok, "arena vm: vm B created");
+
+    static const UINT8 ownerA_storage = 0x11u;
+    static const UINT8 ownerB_storage = 0x22u;
+    const VOID *const ownerA = &ownerA_storage;
+    const VOID *const ownerB = &ownerB_storage;
+    UINT64 hA = 0, hB = 0;
+    Check(arena.SeedHostTestEntry(0x10000, ownerA, &hA) == Result::Ok,
+          "arena vm: BO A registered");
+    Check(arena.SeedHostTestEntry(0x10000, ownerB, &hB) == Result::Ok,
+          "arena vm: BO B registered");
+
+    const UINT64 win = 0x80000000ull;
+    const BYTES  winBytes = 0x80000000ull;
+    Check(arena.Map(hA, win, 3u, 0u, 2u, ownerA, win, winBytes, vmA) == Result::Ok,
+          "arena vm: VM A maps 64 KiB at 0x80000000");
+    Check(arena.Map(hB, win, 3u, 0u, 2u, ownerB, win, winBytes, vmB) == Result::Ok,
+          "arena vm: VM B maps the SAME VA at 0x80000000 (cross-VM is allowed)");
+
+    UINT64 leafA = 0, leafB = 0;
+    Check(rig.smmu.DescribeVm(vmA, win, &leafA) == Result::Ok && leafA != 0ull,
+          "arena vm: VM A's mapping is in VM A's page table");
+    Check(rig.smmu.DescribeVm(vmB, win, &leafB) == Result::Ok && leafB != 0ull,
+          "arena vm: VM B's mapping is in VM B's page table");
+
+    /* 同一 VM 内的重叠仍然必须拒绝（fl27 / C6 回归用例）。用**另一笔** BO 去撞：
+     * 若用已经映射过的 hA，拒绝理由会退化成"already mapped"，测不到重叠判据。 */
+    UINT64 hA2 = 0;
+    Check(arena.SeedHostTestEntry(0x10000, ownerA, &hA2) == Result::Ok,
+          "arena vm: a second BO for the same owner registered");
+    Check(arena.Map(hA2, win + 0x8000ull, 3u, 0u, 2u, ownerA, win, winBytes, vmA) == Result::Argument,
+          "arena vm: an overlapping map inside the same VM is still refused");
+    Check(arena.Map(hA2, win + 0x10000ull, 3u, 0u, 2u, ownerA, win, winBytes, vmA) == Result::Ok,
+          "arena vm: a non-overlapping map right after BO A is accepted");
+
+    /* ReleaseAllFor(ownerA) 用 UnmapVm(vmA) 拆表：B 的映射必须毫发无损。 */
+    Check(arena.ReleaseAllFor(ownerA, 0) == 2u, "arena vm: both of owner A's BOs released");
+    UINT64 leafA2 = 0, leafB2 = 0;
+    Check(rig.smmu.DescribeVm(vmA, win, &leafA2) == Result::Ok && leafA2 == 0ull,
+          "arena vm: VM A's mapping is gone after ReleaseAllFor(A)");
+    Check(rig.smmu.DescribeVm(vmB, win, &leafB2) == Result::Ok && leafB2 == leafB,
+          "arena vm: VM B's mapping is untouched by A's teardown");
+    Check(arena.ReleaseAllFor(ownerB, 0) == 1u, "arena vm: owner B's BO released");
+
+    rig.smmu.DestroyVm(vmA);
+    rig.smmu.DestroyVm(vmB);
+    Check(rig.smmu.LiveProcVmCount() == 0u, "arena vm: all VMs destroyed");
+}
+
+/* 7) v115 TLBI 阶梯（够用就停，按代价从低到高）：
+ *      ① 进程 VM 的全新映射**免 TLBI**（SMMUv2 不缓存"未映射"的走表结果）；
+ *      ② 覆盖已有效叶子 ⇒ 一次 TLBIASID（只丢本 VM 的 ASID）；
+ *      ③ <= 512 页的撤销 ⇒ VA 级 TLBIVAL（CB0+0x620，逐页 lo/hi）；
+ *      ④ > 512 页的撤销 ⇒ 一次 TLBIASID；
+ *    进程 VM 永不发 TLBIALL（那会把另外 63 个进程的走表结果一起作废）；
+ *    内核子树被所有 ASID 共享，变更时才用 TLBIALL。 */
+static VOID A650SmmuTlbiAsidOnly()
+{
+    Phase2SmmuRig rig;
+    UINT32 vmA = 0;
+    Check(rig.smmu.CreateVm(61, "tlbi", &vmA) == Result::Ok, "tlbi: vm created");
+    const UINT32 asid = rig.smmu.VmAsidForTest(vmA);
+    const UINT32 cb0 = SmmuCbOffset(kSmmuCbGpu);
+    const UINT32 asid_reg = cb0 + kCbTlbiasid;
+    const UINT32 all_reg = cb0 + kCbTlbiall;
+    const UINT32 val_reg = cb0 + kCbTlbival;
+
+    const UINT32 asid_before = rig.io.CountWrites(Window::Smmu, asid_reg);
+    const UINT32 all_before = rig.io.CountWrites(Window::Smmu, all_reg);
+    const UINT32 val_before = rig.io.CountWrites(Window::Smmu, val_reg);
+
+    /* ① 首次 invalid→valid：硬件从未见过这段 VA 的翻译，0 次 TLBI。 */
+    Check(rig.smmu.MapUnprivAttrsVm(vmA, 0x80000000ull, 0x700000ull, 0x1000, 0u, 2u) == Result::Ok,
+          "tlbi: the first process map succeeds");
+    Check(rig.io.CountWrites(Window::Smmu, asid_reg) == asid_before,
+          "tlbi: a brand-new process mapping issues ZERO TLBIASID");
+    Check(rig.io.CountWrites(Window::Smmu, all_reg) == all_before,
+          "tlbi: a brand-new process mapping issues ZERO TLBIALL");
+    Check(rig.io.CountWrites(Window::Smmu, val_reg) == val_before,
+          "tlbi: a brand-new process mapping issues ZERO TLBIVAL");
+
+    /* ② 覆盖同一页（叶子已经有效）⇒ 必须失效，且只作废本 VM 的 ASID。 */
+    Check(rig.smmu.MapUnprivAttrsVm(vmA, 0x80000000ull, 0x710000ull, 0x1000, 0u, 2u) == Result::Ok,
+          "tlbi: remapping over a valid leaf succeeds");
+    Check(rig.io.CountWrites(Window::Smmu, asid_reg) == asid_before + 1u,
+          "tlbi: overwriting a valid leaf issues exactly one TLBIASID");
+    Check(rig.io.WasWritten(Window::Smmu, asid_reg, asid),
+          "tlbi: TLBIASID carries the VM's own ASID");
+    Check(rig.io.CountWrites(Window::Smmu, all_reg) == all_before,
+          "tlbi: a process remap never issues TLBIALL");
+
+    /* ③ 小范围撤销（<= 512 页）走 VA 级 TLBIVAL，绝不退回 TLBIALL。 */
+    const UINT32 asid_at_small = rig.io.CountWrites(Window::Smmu, asid_reg);
+    rig.smmu.UnmapVm(vmA, 0x80000000ull, 0x1000);
+    Check(rig.io.CountWrites(Window::Smmu, val_reg) == val_before + 1u,
+          "tlbi: a one-page unmap writes TLBIVAL (CB0+0x620) once");
+    Check(rig.io.CountWrites(Window::Smmu, val_reg + kCbReg64Hi) ==
+              rig.io.CountWrites(Window::Smmu, val_reg),
+          "tlbi: every TLBIVAL writes the matching hi word (lo/hi stay paired)");
+    Check(rig.io.CountWrites(Window::Smmu, all_reg) == all_before,
+          "tlbi: a small process unmap never issues TLBIALL");
+    Check(rig.io.CountWrites(Window::Smmu, asid_reg) == asid_at_small,
+          "tlbi: a small process unmap does not fall back to TLBIASID");
+
+    /* ④ 大范围撤销（> 512 页）改成一次 TLBIASID：512 次 MMIO 已经比一次 ASID
+     * 失效更贵，再长就纯亏。这里不需要真的先映射 513 页 —— UnmapVm 只要页表
+     * 层返回 Ok 就会发失效（撤销一个未映射区间是合法的 no-op）。 */
+    const UINT32 asid_at_big = rig.io.CountWrites(Window::Smmu, asid_reg);
+    const UINT32 val_at_big = rig.io.CountWrites(Window::Smmu, val_reg);
+    rig.smmu.UnmapVm(vmA, 0x90000000ull, 513ull * 0x1000ull);
+    Check(rig.io.CountWrites(Window::Smmu, asid_reg) == asid_at_big + 1u,
+          "tlbi: a >512-page unmap collapses to exactly one TLBIASID");
+    Check(rig.io.CountWrites(Window::Smmu, val_reg) == val_at_big,
+          "tlbi: a >512-page unmap writes no TLBIVAL at all");
+    Check(rig.io.WasWritten(Window::Smmu, asid_reg, asid),
+          "tlbi: the range-collapsed TLBIASID carries the VM's own ASID");
+
+    Check(rig.io.WasWritten(Window::Smmu, all_reg, 1u),
+          "tlbi: TLBIALL was only ever issued by the earlier kernel-side programming");
+
+    /* 内核 VM 的映射变更必须 TLBIALL（L1[1] 内核子树被所有进程 ASID 共享）。 */
+    const UINT32 all_kernel = rig.io.CountWrites(Window::Smmu, all_reg);
+    Check(rig.smmu.Map(0x70000000ull, 0x710000ull, 0x1000) == Result::Ok,
+          "tlbi: kernel map succeeds");
+    Check(rig.io.CountWrites(Window::Smmu, all_reg) == all_kernel + 1u,
+          "tlbi: a kernel map issues TLBIALL (shared by every process ASID)");
+
+    rig.smmu.DestroyVm(vmA);
+}
+
+/* 8) QuiesceAndDetachVm：把 CB0 从该 VM 上安全切离，DestroyVm 之后不留悬空 TTBR0。 */
+static VOID A650CpQuiesceDetach()
+{
+    Phase2CpRig rig;
+    Check(rig.cp.Init() == Result::Ok, "detach: CP init");
+    rig.cp.SetAsyncForTest(true);
+
+    UINT32 vmA = 0;
+    Check(rig.smmu.CreateVm(71, "detach", &vmA) == Result::Ok, "detach: vm created");
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence = 0;
+    Check(rig.cp.SubmitIbsVm(vmA, &iova, &bytes, 1u, 0u, &fence) == Result::Ok,
+          "detach: submit to the VM");
+    rig.cp.HostWriteFenceForTest(fence);
+    Check(rig.cp.ActiveVmForTest() == vmA, "detach: CB0 is on the process VM");
+
+    rig.cp.QuiesceAndDetachVm(vmA);
+    const UINT32 cb0 = SmmuCbOffset(kSmmuCbGpu);
+    const UINT64 ttbr0_rb = ((UINT64)rig.io.Value(Window::Smmu, cb0 + kCbTtbr0Hi) << 32) |
+                            (UINT64)rig.io.Value(Window::Smmu, cb0 + kCbTtbr0Lo);
+    Check(ttbr0_rb == rig.smmu.VmTtbr0ForTest(kKernelVm),
+          "detach: CB0.TTBR0 is back on kernel_vm_ (same ASID, same root)");
+    Check(rig.cp.ActiveVmForTest() == kKernelVm, "detach: the CP reports the kernel VM");
+    Check(rig.smmu.ActiveVm() == kKernelVm, "detach: the SMMU reports the kernel VM");
+
+    rig.smmu.DestroyVm(vmA);
+    const UINT64 ttbr0_after = ((UINT64)rig.io.Value(Window::Smmu, cb0 + kCbTtbr0Hi) << 32) |
+                               (UINT64)rig.io.Value(Window::Smmu, cb0 + kCbTtbr0Lo);
+    Check(ttbr0_after == rig.smmu.VmTtbr0ForTest(kKernelVm),
+          "detach: destroying the VM leaves no dangling TTBR0");
+    Check(rig.smmu.LiveProcVmCount() == 0u, "detach: no live VM left");
+}
+
+/* 9) 64 并发全成功 + 第 65 个被拒；反复建/映射/拆 100 次零泄漏。 */
+static VOID A650SmmuProcVmCapacityAndChurn()
+{
+    Phase2SmmuRig rig;
+    UINT32 vms[kMaxProcVms] = {0};
+    for (UINT32 i = 0; i < kMaxProcVms; i++) {
+        const Result r = rig.smmu.CreateVm((INT32)(200 + i), "churn", &vms[i]);
+        Check(r == Result::Ok, "capacity: all 64 concurrent process VMs are created");
+        if (r != Result::Ok) return;
+    }
+    Check(rig.smmu.LiveProcVmCount() == kMaxProcVms, "capacity: 64 live VMs");
+    UINT32 overflow = 0;
+    const Result r65 = rig.smmu.CreateVm(999, "overflow", &overflow);
+    Check(r65 == Result::MemoryFailed || r65 == Result::Busy,
+          "capacity: the 65th concurrent VM is refused");
+    Check(rig.smmu.LiveProcVmCount() == kMaxProcVms, "capacity: the refusal did not leak a slot");
+    for (UINT32 i = 0; i < kMaxProcVms; i++) rig.smmu.DestroyVm(vms[i]);
+    Check(rig.smmu.LiveProcVmCount() == 0u, "capacity: all 64 destroyed");
+
+    /* 基线：内核子树（L1[1] 的 L2 + 根表）已经建好，之后每次 churn 必须精确回到这里。 */
+    const UINT32 baseline = rig.smmu.PtPoolUsedTables();
+    for (UINT32 i = 0; i < 100u; i++) {
+        UINT32 vm = 0;
+        if (rig.smmu.CreateVm((INT32)(300 + i), "cycle", &vm) != Result::Ok) {
+            Check(false, "churn: CreateVm must succeed on every cycle");
+            break;
+        }
+        if (rig.smmu.MapUnprivAttrsVm(vm, 0x80000000ull, 0x800000ull + (UINT64)i * 0x1000ull,
+                                      0x1000, 0u, 2u) != Result::Ok) {
+            Check(false, "churn: per-cycle map must succeed");
+        }
+        rig.smmu.UnmapVm(vm, 0x80000000ull, 0x1000);
+        rig.smmu.DestroyVm(vm);
+        if (rig.smmu.LiveProcVmCount() != 0u) {
+            Check(false, "churn: live VM count must return to 0 every cycle");
+            break;
+        }
+    }
+    Check(rig.smmu.LiveProcVmCount() == 0u, "churn: 100 create/map/destroy cycles leak no VM");
+    Check(rig.smmu.PtPoolUsedTables() == baseline,
+          "churn: the page-table pool returns to its baseline (no table leak)");
+}
+
+/* ======================================================================== *
+ * v115 新特性回归
+ *   - MapExtentsVm：N 段一个临界区、至多一次 TLBI、中途失败整段回滚
+ *   - A650SmmuPageTable：O(1) L3 索引（LUT）+ 2 MiB 段式 Unmap
+ *   - WriteWptrFenced：GMU/AHB 失联（0xffffffff）1+4 次即 fail-closed
+ *   - 切表栅栏：切表后首包 CP_WAIT_FOR_IDLE(0x26) + CP_WAIT_FOR_ME(0x13)
+ *   - A650BoArena::LookupMany（锁内区间/归属/ASID 校验）+ care_ 索引不变式
+ * ======================================================================== */
+
+/* 10) MapExtentsVm：批量多段映射的 TLBI 账与失败回滚。 */
+static VOID A650SmmuMapExtentsVm()
+{
+    Phase2SmmuRig rig;
+    UINT32 vmA = 0;
+    Check(rig.smmu.CreateVm(81, "extents", &vmA) == Result::Ok, "extents: vm created");
+    const UINT32 asid = rig.smmu.VmAsidForTest(vmA);
+    const UINT32 cb0 = SmmuCbOffset(kSmmuCbGpu);
+    const UINT32 asid_reg = cb0 + kCbTlbiasid;
+    const UINT32 all_reg = cb0 + kCbTlbiall;
+    UINT64 leaf = 0;
+
+    const UINT32 asid_before = rig.io.CountWrites(Window::Smmu, asid_reg);
+    const UINT32 all_before = rig.io.CountWrites(Window::Smmu, all_reg);
+
+    /* 三段首尾紧邻：pa/bytes 各不相同，IOVA 上必须按累计偏移落位。 */
+    SmmuExtent segs[3] = {{0x700000ull, 0x10000u}, {0x900000ull, 0x20000u}, {0xC00000ull, 0x1000u}};
+    Check(rig.smmu.MapExtentsVm(vmA, 0x80000000ull, segs, 3u, 0u, 2u) == Result::Ok,
+          "extents: three segments map in one call");
+    Check(rig.smmu.DescribeVm(vmA, 0x80000000ull, &leaf) == Result::Ok &&
+              leaf == (0x700000ull | A650SmmuPageTable::kLeafUnpriv),
+          "extents: segment 0 lands at the requested iova");
+    Check(rig.smmu.DescribeVm(vmA, 0x80010000ull, &leaf) == Result::Ok &&
+              leaf == (0x900000ull | A650SmmuPageTable::kLeafUnpriv),
+          "extents: segment 1 lands right after segment 0 (contiguous iova)");
+    Check(rig.smmu.DescribeVm(vmA, 0x80030000ull, &leaf) == Result::Ok &&
+              leaf == (0xC00000ull | A650SmmuPageTable::kLeafUnpriv),
+          "extents: segment 2 lands at the accumulated offset");
+    Check(rig.io.CountWrites(Window::Smmu, asid_reg) == asid_before,
+          "extents: a fresh batch issues ZERO TLBIASID (SMMUv2 caches no negatives)");
+    Check(rig.io.CountWrites(Window::Smmu, all_reg) == all_before,
+          "extents: a fresh batch issues ZERO TLBIALL");
+
+    /* 覆盖同一批段（叶子已有效）：整批只发一次 TLBIASID，且带本 VM 的 ASID。 */
+    SmmuExtent over[2] = {{0x1000000ull, 0x1000u}, {0x1010000ull, 0x1000u}};
+    Check(rig.smmu.MapExtentsVm(vmA, 0x80000000ull, over, 2u, 1u, 3u) == Result::Ok,
+          "extents: two segments remap over valid leaves");
+    Check(rig.io.CountWrites(Window::Smmu, asid_reg) == asid_before + 1u,
+          "extents: an overwriting batch issues exactly ONE TLBIASID");
+    Check(rig.io.WasWritten(Window::Smmu, asid_reg, asid),
+          "extents: the batch TLBI carries the VM's own ASID");
+    Check(rig.io.CountWrites(Window::Smmu, all_reg) == all_before,
+          "extents: a batch never issues TLBIALL");
+    Check(rig.smmu.DescribeVm(vmA, 0x80000000ull, &leaf) == Result::Ok &&
+              leaf == (0x1000000ull | A650SmmuPageTable::LeafUnprivFor(1, 3)),
+          "extents: the remap encodes the new (writeback, shareability) leaf");
+
+    /* ---- 中途失败整段回滚 ----
+     * 把这张表的 L3 槽位烧到 kL3Slots-1，再交一批 2 段：第 1 段吃掉最后一个槽，
+     * 第 2 段建表失败（MemoryFailed）⇒ 已映射的第 1 段也必须被撤销，绝不留
+     * 指向已释放物理页的有效 PTE。 */
+    const UINT32 kL3Slots = A650SmmuPageTable::kL3Slots;
+    UINT32 burnt = 1u;   /* 0x80000000 那一段已经占了一张 L3 */
+    for (UINT32 i = 1u; burnt + 1u < kL3Slots; ++i) {
+        const UINT64 iova = 0x80000000ull + (UINT64)i * 0x200000ull;
+        if (rig.smmu.MapUnprivAttrsVm(vmA, iova, 0x2000000ull + (UINT64)i * 0x1000ull,
+                                      0x1000u, 0u, 2u) != Result::Ok) {
+            Check(false, "extents: burning L3 slots must keep succeeding");
+            break;
+        }
+        ++burnt;
+    }
+    const UINT64 failIova = 0x80000000ull + (UINT64)burnt * 0x200000ull;
+    /* 第 1 段铺满一整个 2 MiB 块（吃掉最后一个 L3 槽），第 2 段落在**下一个块**：
+     * 那一段的 Pass 1 必须再要一张 L3，拿不到就整批失败。 */
+    SmmuExtent bad[2] = {{0x3000000ull, 0x200000u}, {0x3200000ull, 0x1000u}};
+    const UINT32 asid_at_bad = rig.io.CountWrites(Window::Smmu, asid_reg);
+    Check(rig.smmu.MapExtentsVm(vmA, failIova, bad, 2u, 0u, 2u) == Result::MemoryFailed,
+          "extents: the 2nd segment cannot get an L3 table (MemoryFailed)");
+    Check(rig.smmu.DescribeVm(vmA, failIova, &leaf) == Result::Ok && leaf == 0ull,
+          "extents: a mid-batch failure rolls back the already mapped segment");
+    Check(rig.smmu.DescribeVm(vmA, failIova + 0x1000ull, &leaf) == Result::Ok && leaf == 0ull,
+          "extents: every page of the rolled-back segment is cleared");
+    Check(rig.smmu.DescribeVm(vmA, failIova + 0x200000ull, &leaf) == Result::Ok && leaf == 0ull,
+          "extents: the failing segment leaves no leaf either");
+    Check(rig.io.CountWrites(Window::Smmu, asid_reg) == asid_at_bad + 1u,
+          "extents: the rollback issues exactly one TLBIASID");
+    Check(rig.io.CountWrites(Window::Smmu, all_reg) == all_before,
+          "extents: the rollback never issues TLBIALL");
+
+    /* 回滚只清叶子、不还表（表在 DestroyVm 时才回池）：失败段的那个块仍然没有 L3，
+     * 再交一次必须**继续失败**，绝不能悄悄报 Ok（否则等于"叶子没写进去却成功"）。 */
+    Check(rig.smmu.MapExtentsVm(vmA, failIova + 0x200000ull, &bad[1], 1u, 0u, 2u) ==
+              Result::MemoryFailed,
+          "extents: the L3 budget stays exhausted after a rollback");
+    rig.smmu.DestroyVm(vmA);
+    Check(rig.smmu.LiveProcVmCount() == 0u, "extents: the VM tears down cleanly");
+}
+
+/* 11) A650SmmuPageTable：O(1) L3 索引（每个 L2 槽一张 512 项 UINT16 表）+
+ *     2 MiB 段式 Unmap（每段一次 FindL3，而不是逐页线性扫描）。 */
+static VOID A650SmmuPageTableLut()
+{
+    Check(A650SmmuPageTable::kFastL1 == 4u,
+          "pt lut: the O(1) window covers L1[0..3] (first 4 GiB)");
+    Check(A650SmmuPageTable::kL3Slots == 1056u && A650SmmuPageTable::kL2Slots == 8u,
+          "pt lut: slot capacities are unchanged");
+
+    A650SmmuPageTable pt;
+    Check(pt.Alloc() == Result::Ok, "pt lut: root allocated");
+    const UINT64 priv = A650SmmuPageTable::kLeafPriv;
+    UINT64 l1 = 0, l2 = 0, l3 = 0;
+
+    Check(pt.Map(0x80000000ull, 0x1000000ull, 0x2000, priv) == Result::Ok,
+          "pt lut: two pages in the first 2 MiB block");
+    /* 208 个 2 MiB 块（= 208 张 L3，l3_ 会扩容若干次）：每块一页，PA 互不相同。
+     * 扩容后 LUT 里存的是**下标**（不是指针），所以扩容不影响命中。 */
+    BOOL bulk_ok = true;
+    for (UINT32 i = 1u; i < 208u; ++i) {
+        const UINT64 iova = 0x80000000ull + (UINT64)i * 0x200000ull;
+        if (pt.Map(iova, 0x2000000ull + (UINT64)i * 0x200000ull, 0x1000, priv) != Result::Ok) {
+            bulk_ok = false;
+            break;
+        }
+    }
+    Check(bulk_ok, "pt lut: mapping one page per 2 MiB block must succeed");
+    Check(pt.Map(0x100000000ull, 0x40000000ull, 0x1000, priv) == Result::Ok,
+          "pt lut: a page above 4 GiB falls back to the linear scan");
+
+    BOOL lut_hits = true;
+    for (UINT32 i = 0u; i < 208u; ++i) {
+        const UINT64 iova = 0x80000000ull + (UINT64)i * 0x200000ull;
+        UINT64 el1 = 0, el2 = 0, el3 = 0;
+        const UINT64 want = (i == 0u) ? 0x1000000ull
+                                      : (0x2000000ull + (UINT64)i * 0x200000ull);
+        if (pt.Describe(iova, &el1, &el2, &el3) != Result::Ok || el3 != (want | priv)) {
+            lut_hits = false;
+            break;
+        }
+    }
+    Check(lut_hits, "pt lut: every block resolves to its own leaf after the LUT grew");
+    Check(pt.Describe(0x100000000ull, &l1, &l2, &l3) == Result::Ok &&
+              l3 == (0x40000000ull | priv),
+          "pt lut: the linear-scan fallback above 4 GiB is correct too");
+
+    /* 2 MiB 段式 Unmap：一段只查一次 L3，只清这一段覆盖的叶子。 */
+    Check(pt.Unmap(0x80000000ull, 0x400000ull) == Result::Ok, "pt lut: a 4 MiB unmap succeeds");
+    Check(pt.Describe(0x80000000ull, &l1, &l2, &l3) == Result::Ok && l3 == 0ull,
+          "pt lut: block 0's first leaf is cleared");
+    Check(pt.Describe(0x80001000ull, &l1, &l2, &l3) == Result::Ok && l3 == 0ull,
+          "pt lut: block 0's second leaf is cleared");
+    Check(pt.Describe(0x80200000ull, &l1, &l2, &l3) == Result::Ok && l3 == 0ull,
+          "pt lut: the next block is cleared as well");
+    Check(pt.Describe(0x80400000ull, &l1, &l2, &l3) == Result::Ok && l3 != 0ull,
+          "pt lut: the block past the requested range is untouched");
+
+    /* 跨段撤销：结束点落在下一段的第 1 页之后 ⇒ 只清到那里，不能多清一页。 */
+    Check(pt.Map(0x80400000ull, 0x1040000ull, 0x2000, priv) == Result::Ok,
+          "pt lut: block 2 re-mapped with two pages");
+    Check(pt.Map(0x80600000ull, 0x1060000ull, 0x2000, priv) == Result::Ok,
+          "pt lut: block 3 mapped with two pages");
+    Check(pt.Unmap(0x80400000ull, 0x201000ull) == Result::Ok,
+          "pt lut: a range crossing a 2 MiB boundary unmaps");
+    Check(pt.Describe(0x80400000ull, &l1, &l2, &l3) == Result::Ok && l3 == 0ull,
+          "pt lut: the crossed block is cleared");
+    Check(pt.Describe(0x80600000ull, &l1, &l2, &l3) == Result::Ok && l3 == 0ull,
+          "pt lut: the range's last page is cleared");
+    Check(pt.Describe(0x80601000ull, &l1, &l2, &l3) == Result::Ok && l3 != 0ull,
+          "pt lut: the page right after the range survives");
+
+    /* 共享内核子树（L1[1]）的叶子归 kernel_vm_ 所有：撤销必须整段拒绝。 */
+    A650SmmuPageTable proc;
+    Check(proc.Alloc() == Result::Ok, "pt lut: process table allocated");
+    Check(proc.BindSharedL1(1u, 0x40000000ull | 3ull) == Result::Ok,
+          "pt lut: the kernel subtree is bound as a shared L1 slot");
+    Check(proc.Unmap(0x40000000ull, 0x1000) == Result::Argument,
+          "pt lut: unmapping inside the shared kernel subtree is refused");
+    Check(proc.Map(0x40000000ull, 0x100000ull, 0x1000, priv) == Result::Argument,
+          "pt lut: mapping inside the shared kernel subtree is refused");
+    pt.Free();
+    proc.Free();
+}
+
+/* 12) WriteWptrFenced：GMU/AHB 失联（A_FENCE_STATUS 读回 0xffffffff）时只给
+ *     1 次探测 + 4 次短重试就 fail-closed —— 每次读都可能卡总线，不能当 fence
+ *     语义无限重写。失败要记进 WptrRetryStats().fails，且不 poison 整个 CP。 */
+struct GmuLostCpIo final : GpuIo {
+    UINT32 last_wptr = 0;
+    UINT32 wptr_writes = 0;
+    UINT32 fence_status_reads = 0;
+    Result Map(const GpuPlatformData &) override { return Result::Ok; }
+    VOID Unmap() override {}
+    UINT32 Read(Window w, UINT32 off) override
+    {
+        if (w == Window::Gpu && off == regs::kCpRbRptr * 4) return last_wptr;
+        /* 全 1 = GMU 窗口没映射好/已经死了。 */
+        if (w == Window::Gmu && off == regs::kGmuAhbFenceStatus * 4) {
+            ++fence_status_reads;
+            return 0xffffffffu;
+        }
+        return 0;
+    }
+    VOID Write(Window w, UINT32 off, UINT32 v) override
+    {
+        if (w == Window::Gpu && off == regs::kCpRbWptr * 4) {
+            last_wptr = v;
+            ++wptr_writes;
+        }
+    }
+    VOID Barrier() override {}
+    VOID DelayUs(UINT32) override {}
+};
+
+static VOID A650CpWptrGmuLostFailsClosed()
+{
+    GmuLostCpIo io;
+    MockSmmu smmu;
+    GpuPlatformData data = CpTestData();
+    A650Cp cp(io, smmu, data);
+    GpuCp &iface = cp;
+    Check(cp.Init() == Result::Ok, "gmu lost: CP init succeeds on the fake IO");
+    cp.SetAsyncForTest(true);
+
+    UINT64 writes0 = 0, retries0 = 0, fails0 = 0;
+    cp.WptrRetryStats(&writes0, &retries0, &fails0);
+    const UINT32 reads0 = io.fence_status_reads;
+    const UINT32 wptr0 = io.wptr_writes;
+
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence = 0;
+    Check(iface.SubmitIbs(&iova, &bytes, 1u, 0u, &fence) == Result::Timeout,
+          "gmu lost: a dead GMU/AHB link makes the submit fail closed with Timeout");
+    Check(io.fence_status_reads - reads0 == 5u,
+          "gmu lost: exactly one probe plus four blind retries (1 + 4)");
+    Check(io.wptr_writes == wptr0 + 1u,
+          "gmu lost: the WPTR write itself is attempted once and then dropped");
+
+    UINT64 writes1 = 0, retries1 = 0, fails1 = 0;
+    cp.WptrRetryStats(&writes1, &retries1, &fails1);
+    Check(fails1 == fails0 + 1ull, "gmu lost: WptrRetryStats().fails counts exactly one");
+    Check(retries1 == retries0, "gmu lost: the blind path is not a fenced retry");
+    Check(writes1 == writes0 + 1ull, "gmu lost: the write counter still advances");
+    Check(!cp.IsPoisoned(), "gmu lost: one dropped WPTR write does not poison the CP");
+    Check(cp.WptrRetries() == -1, "gmu lost: the per-call diag reads -1 (link gone)");
+}
+
+/* 13) 切表栅栏：CB0.TTBR0 刚被写过之后的首个包必须以
+ *     CP_WAIT_FOR_IDLE(0x26) + CP_WAIT_FOR_ME(0x13) 开头；同 VM 的续包不得再插 0x26。 */
+static VOID A650CpVmSwitchFence()
+{
+    Phase2CpRig rig;
+    Check(rig.cp.Init() == Result::Ok, "vm fence: CP init on a live SMMU");
+    rig.cp.SetAsyncForTest(true);
+
+    UINT32 vmA = 0;
+    Check(rig.smmu.CreateVm(91, "fence", &vmA) == Result::Ok, "vm fence: vm created");
+    UINT32 *const ring = rig.cp.HostRingForTest();
+    Check(ring != nullptr, "vm fence: the ring has a CPU view");
+
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence = 0;
+    const UINT32 idle_hdr = Pm4Type7(0x26u, 0);
+    const UINT32 me_hdr = Pm4Type7(0x13u, 0);
+
+    const UINT32 start = rig.cp.Wptr();
+    Check(rig.cp.SubmitIbsVm(vmA, &iova, &bytes, 1u, 0u, &fence) == Result::Ok,
+          "vm fence: the first submit after the switch goes out");
+    UINT32 end = rig.cp.Wptr();
+    Check(end > start, "vm fence: the switched packet does not wrap the ring");
+    if (end > start) {
+        Check(ring[start] == idle_hdr,
+              "vm fence: the first packet starts with CP_WAIT_FOR_IDLE(0x26)");
+        Check(ring[start + 1u] == me_hdr,
+              "vm fence: CP_WAIT_FOR_ME(0x13) follows it (kgsl order)");
+        UINT32 idle_count = 0;
+        for (UINT32 i = start; i < end; ++i) {
+            if (ring[i] == idle_hdr) ++idle_count;
+        }
+        Check(idle_count == 1u, "vm fence: the switch fence appears exactly once");
+    }
+    rig.cp.HostWriteFenceForTest(fence);
+
+    /* 同 VM 续包：快路径不切表 ⇒ 只保留 CP_WAIT_FOR_ME，没有多余 0x26。 */
+    const UINT32 start2 = rig.cp.Wptr();
+    Check(rig.cp.SubmitIbsVm(vmA, &iova, &bytes, 1u, 0u, &fence) == Result::Ok,
+          "vm fence: the same-VM continuation submit goes out");
+    end = rig.cp.Wptr();
+    Check(end > start2, "vm fence: the continuation packet does not wrap the ring");
+    if (end > start2) {
+        Check(ring[start2] == me_hdr,
+              "vm fence: the continuation packet starts with CP_WAIT_FOR_ME");
+        UINT32 idle_count = 0;
+        for (UINT32 i = start2; i < end; ++i) {
+            if (ring[i] == idle_hdr) ++idle_count;
+        }
+        Check(idle_count == 0u,
+              "vm fence: the same-VM continuation carries no extra CP_WAIT_FOR_IDLE");
+    }
+    rig.cp.HostWriteFenceForTest(fence);
+
+    rig.cp.QuiesceAndDetachVm(vmA);
+    rig.smmu.DestroyVm(vmA);
+}
+
+/* 14) A650BoArena::LookupMany（v115：锁内区间 + 地址空间校验）与 care_ 索引。
+ *     旧签名要求调用方把 BO 基址/BO 长度/vm_id 三个数组带回内核栈（2.5 KiB），
+ *     新签名只需要 vas/lens；语义必须一点不松。 */
+static VOID A650BoArenaLookupMany()
+{
+    MockSmmu smmu;
+    A650BoArena arena;
+    Check(arena.Init(&smmu) == Result::Ok, "lookupmany: arena ready");
+    static const UINT8 ownerTag = 0x5a;
+    static const UINT8 otherTag = 0x5b;
+    const VOID *const owner = &ownerTag;
+    const VOID *const other = &otherTag;
+
+    UINT64 h[3] = {0, 0, 0};
+    Check(arena.SeedHostTestEntry(0x4000, owner, &h[0]) == Result::Ok, "lookupmany: BO 0 seeded");
+    Check(arena.SeedHostTestEntry(0x4000, owner, &h[1]) == Result::Ok, "lookupmany: BO 1 seeded");
+    Check(arena.SeedHostTestEntry(0x2000, owner, &h[2]) == Result::Ok, "lookupmany: BO 2 seeded");
+
+    abi::SubmitBuffer req[3] = {};
+    req[0].handle = h[0];
+    req[0].iova = 0x1000ull;
+    req[0].bytes = 0x1000ull;
+    req[1].handle = h[1];
+    req[1].iova = 0x0ull;
+    req[1].bytes = 0x2000ull;
+    req[2].handle = h[2];
+    req[2].iova = 0x1000ull;
+    req[2].bytes = 0x1000ull;
+
+    UINT64 iovas[3] = {};
+    UINT32 lens[3] = {};
+    Check(arena.LookupMany(req, 3u, owner, kKernelVm, iovas, lens) == Result::Ok,
+          "lookupmany: a batch of three resolves in one lock");
+    Check(iovas[0] == 0x1000ull && lens[0] == 0x1000u,
+          "lookupmany: out_iovas is the requested block start, not the BO base");
+    Check(iovas[1] == 0x0ull && lens[1] == 0x2000u, "lookupmany: a zero-offset IB is legal");
+    Check(iovas[2] == 0x1000ull && lens[2] == 0x1000u, "lookupmany: the last entry is filled in order");
+
+    /* ---- 拒绝面：任何一条不满足都必须整批 Argument ---- */
+    abi::SubmitBuffer bad = req[0];
+    bad.handle = 0xdead0001ull;
+    Check(arena.LookupMany(&bad, 1u, owner, kKernelVm, iovas, lens) == Result::Argument,
+          "lookupmany: an unknown handle rejects the batch");
+    Check(arena.LookupMany(req, 1u, other, kKernelVm, iovas, lens) == Result::Argument,
+          "lookupmany: a foreign owner rejects the batch");
+    Check(arena.LookupMany(req, 1u, owner, kFirstProcVm, iovas, lens) == Result::Argument,
+          "lookupmany: a BO from another address space rejects the batch");
+
+    bad = req[0];
+    bad.bytes = 0x4000ull;    /* 0x1000 + 0x4000 > BO 的 0x4000 */
+    Check(arena.LookupMany(&bad, 1u, owner, kKernelVm, iovas, lens) == Result::Argument,
+          "lookupmany: an IB running past the end of its BO is refused");
+    bad = req[0];
+    bad.iova = 0x4000ull;
+    bad.bytes = 0x1000ull;    /* 起点正好在 BO 末尾 */
+    Check(arena.LookupMany(&bad, 1u, owner, kKernelVm, iovas, lens) == Result::Argument,
+          "lookupmany: an IB starting at the BO end is refused");
+    bad = req[0];
+    bad.bytes = 0u;
+    Check(arena.LookupMany(&bad, 1u, owner, kKernelVm, iovas, lens) == Result::Argument,
+          "lookupmany: a zero-length IB is refused");
+    bad = req[0];
+    bad.bytes = 0x2ull;
+    Check(arena.LookupMany(&bad, 1u, owner, kKernelVm, iovas, lens) == Result::Argument,
+          "lookupmany: a non-dword-aligned IB is refused");
+    Check(arena.LookupMany(req, 0u, owner, kKernelVm, iovas, lens) == Result::Argument,
+          "lookupmany: an empty batch is refused");
+    Check(arena.LookupMany(nullptr, 1u, owner, kKernelVm, iovas, lens) == Result::Argument,
+          "lookupmany: a null buffer array is refused");
+
+    /* 整批拒绝：第 3 条坏的，前两条不能"半通过"被提交。 */
+    abi::SubmitBuffer mixed[3] = {req[0], req[1], req[2]};
+    mixed[2].handle = 0xdead0002ull;
+    Check(arena.LookupMany(mixed, 3u, owner, kKernelVm, iovas, lens) == Result::Argument,
+          "lookupmany: one bad entry rejects the whole batch");
+
+    /* ---- 真实映射后的 BO：IB 区间以 BO 基址为原点 ---- */
+    const UINT64 base = A650BoArena::kBoWindowIova + 0x10000ull;
+    Check(arena.Map(h[0], base, 1u, 1u, 3u, owner) == Result::Ok, "lookupmany: BO 0 mapped");
+    abi::SubmitBuffer mapped = req[0];
+    mapped.iova = base + 0x800ull;
+    mapped.bytes = 0x800ull;
+    Check(arena.LookupMany(&mapped, 1u, owner, kKernelVm, iovas, lens) == Result::Ok &&
+              iovas[0] == base + 0x800ull && lens[0] == 0x800u,
+          "lookupmany: an in-BO suballocation resolves to base + offset");
+    mapped.iova = base - 0x1000ull;
+    Check(arena.LookupMany(&mapped, 1u, owner, kKernelVm, iovas, lens) == Result::Argument,
+          "lookupmany: an IB starting before the BO is refused");
+    Check(arena.Unmap(h[0], owner) == Result::Ok, "lookupmany: BO 0 unmapped");
+
+    /* ---- care_ 索引：登记 / 去重 / swap-remove / Free 摘除 ----
+     * host 没有 BoImport，needs_cache_maint 恒 false，真实登记点不可达；这四条不变式
+     * 通过 host 专用入口直接驱动（纯元数据）。 */
+    Check(arena.CareCountForTest() == 0u, "care: the index starts empty");
+    arena.CareSeedForTest(h[0], true);
+    Check(arena.CareCountForTest() == 1u && arena.CareHasHandleForTest(h[0]),
+          "care: a mapped BO is registered");
+    arena.CareSeedForTest(h[0], true);
+    Check(arena.CareCountForTest() == 1u, "care: re-registering the same slot is a no-op");
+    arena.CareSeedForTest(h[1], true);
+    Check(arena.CareCountForTest() == 2u, "care: a second BO is appended");
+    arena.CareSeedForTest(h[0], false);
+    Check(arena.CareCountForTest() == 1u && !arena.CareHasHandleForTest(h[0]) &&
+              arena.CareHasHandleForTest(h[1]),
+          "care: swap-remove drops only the requested slot");
+    arena.CareSeedForTest(h[0], false);
+    Check(arena.CareCountForTest() == 1u, "care: removing an absent slot is a no-op");
+    Check(arena.Free(h[1]) == Result::Ok, "care: freeing a registered BO succeeds");
+    Check(arena.CareCountForTest() == 0u, "care: Free() removes the slot from the index");
+}
+
+/* ---- v115b：`maint_pins` 的排他契约（Free / Unmap 必须 Busy）---------------
+ * v115 真机 t=197.19s 的 panic：
+ *   `panic: IOGMD: not wired for the IODMACommand @IOMemoryDescriptor.cpp:3252`
+ * 根因：AcquireImportedWritesFor 在锁外还握着“段表 + prepare() 钉住的物理页”，
+ * 而并发 BoFree 只做了 `md->retain()`（保对象、**不保钉页计数**）就把它 complete()
+ * 了，锁外一调 getPhysicalSegment 就 panic。
+ * 修法把这份引用显式化成 `Entry::maint_pins`：>0 时 Free / Unmap 一律 Busy，
+ * **不摘槽、不 FreeExtents、不 complete()**，于是锁外那段读到的段表一定有效。
+ * host 没有 IOKit（needs_cache_maint 恒 false、care 的真实登记点不可达），
+ * 所以这里用 host 专用注入面直接钉住这条排他判据。 */
+static VOID A650BoArenaMaintPins()
+{
+    static int owner;
+    ReentrantSmmu smmu;
+    A650BoArena arena;
+    Check(arena.Init(&smmu) == Result::Ok, "maintpins arena ready");
+
+    UINT64 h = 0;
+    Check(arena.SeedHostTestEntry(0x4000, &owner, &h) == Result::Ok, "maintpins: seed a BO");
+    const UINT64 va = A650BoArena::kBoWindowIova + 0x30000;
+    Check(arena.Map(h, va, 1, 1, 3, &owner) == Result::Ok, "maintpins: the BO is mapped");
+    Check(arena.MaintPinsForTest(h) == 0u,
+          "maintpins: a fresh entry carries no maintenance loan");
+    Check(arena.MaintPinSeedForTest(0xdeadbeefull, 1) == Result::Argument,
+          "maintpins: seeding an unknown handle is refused");
+
+    /* ★ 核心用例：maint_pins > 0 = cache 维护正在锁外引用段表与已钉页。 */
+    Check(arena.MaintPinSeedForTest(h, 1) == Result::Ok, "maintpins: take a maintenance loan");
+    UINT64 got = 0;
+    Check(arena.Free(h, &owner) == Result::Busy,
+          "maintpins: Free during cache maintenance is refused (Busy)");
+    Check(arena.Live() == 1u, "maintpins: the refused Free keeps the entry alive");
+    Check(arena.Lookup(h, &got, nullptr, &owner) == Result::Ok && got == va,
+          "maintpins: the refused Free leaves the mapping untouched");
+    Check(smmu.unmaps == 0u, "maintpins: the refused Free never reaches the SMMU");
+
+    Check(arena.Unmap(h, &owner) == Result::Busy,
+          "maintpins: Unmap during cache maintenance is refused (Busy)");
+    Check(arena.Lookup(h, &got, nullptr, &owner) == Result::Ok && got == va,
+          "maintpins: the refused Unmap keeps the iova (no half-torn mapping)");
+    Check(smmu.unmaps == 0u, "maintpins: the refused Unmap never reaches the SMMU");
+    Check(arena.MaintPinsForTest(h) == 1u,
+          "maintpins: both refusals leave the loan count intact");
+
+    /* ★ 归还租借后一切恢复正常：Unmap → Free 都成功。 */
+    Check(arena.MaintPinSeedForTest(h, 0) == Result::Ok, "maintpins: return the loan");
+    Check(arena.Unmap(h, &owner) == Result::Ok,
+          "maintpins: Unmap succeeds after the loan is returned");
+    Check(smmu.unmaps == 1u, "maintpins: the accepted Unmap reaches the SMMU");
+    Check(arena.Free(h, &owner) == Result::Ok,
+          "maintpins: Free succeeds after the loan is returned");
+    Check(arena.Live() == 0u, "maintpins: the arena is empty");
+
+    /* 槽位复用必须从 0 起算：否则新 BO 会继承上一笔的租借，永久 Free 不掉。 */
+    UINT64 again = 0;
+    Check(arena.SeedHostTestEntry(0x1000, &owner, &again) == Result::Ok,
+          "maintpins: re-seed the recycled slot");
+    Check(arena.MaintPinsForTest(again) == 0u, "maintpins: InsertEntry zeroes the loan count");
+    Check(arena.Free(again, &owner) == Result::Ok, "maintpins: the recycled BO frees cleanly");
+}
+
+/* ======================================================================== *
+ * v116（GPU Phase 2）联调契约：CP_SMMU_TABLE_UPDATE 环内切表 + SMMU 只读编码
+ * ======================================================================== */
+
+/* 统计环切片里出现了几次某个词（真机包都是数据+头混合，只有精确计数能区分
+ * "前导存在"与"数据里恰好等于某个头"）。 */
+static UINT32 CountRingWord(const UINT32 *ring, UINT32 begin, UINT32 end, UINT32 value)
+{
+    UINT32 n = 0;
+    for (UINT32 i = begin; i < end; ++i) {
+        if (ring[i] == value) ++n;
+    }
+    return n;
+}
+
+/* 1) 真实 A650Smmu 的只读编码面：VmTtbr0 / VmAsid / ReadCbTtbr0 / NoteActiveVm。
+ *    这四条是 CP 环内切表的全部输入与唯一实证，任何一条编码漂移都会让包发进错误
+ *    的地址空间（跨进程串显存 / 随机 translation fault）。 */
+static VOID A650SmmuCpTableEncoding()
+{
+    /* ① 未 Start：CB0.TTBR0 是上电/固件残留值，必须按 0 报；根表未建时 VmTtbr0
+     *    也必须 fail-closed 返回 0（只回 ASID 的编码会让硬件从物理 0 走表）。 */
+    {
+        Phase2Io io;
+        GpuPlatformData data = SmmuTestData();
+        A650Smmu cold(io, data);
+        Check(cold.ReadCbTtbr0() == 0ull, "v116 enc: ReadCbTtbr0 is 0 before Start()");
+        Check(cold.VmAsid(kKernelVm) == 2u, "v116 enc: the kernel identity is ASID 2 from construction");
+        Check(cold.VmTtbr0(kKernelVm) == 0ull,
+              "v116 enc: a VM without a root table encodes TTBR0 = 0 (fail-closed)");
+    }
+
+    Phase2SmmuRig rig;
+    const UINT64 kern = rig.smmu.VmTtbr0(kKernelVm);
+    Check(kern != 0ull, "v116 enc: the kernel TTBR0 is programmable after InitContext");
+    Check(((kern >> 48) & 0xffffull) == (UINT64)rig.smmu.VmAsid(kKernelVm),
+          "v116 enc: TTBR0[63:48] carries the ASID");
+    Check(rig.smmu.VmAsid(kKernelVm) == 2u, "v116 enc: CB0 kernel ASID is 2");
+    Check((kern & 0xfffull) == 0ull, "v116 enc: TTBR0's root PA is 4 KiB aligned");
+    Check(rig.smmu.VmAsid(kGmuVm) == 1u && rig.smmu.VmTtbr0(kGmuVm) != kern,
+          "v116 enc: CB1 keeps its own identity (ASID 1, different root)");
+
+    /* ② 低编号 VM 一律折到 CB0 的 kernel_vm_（fail-safe），绝不折成 GMU；
+     *    高位但未建的进程 VM 一律 0（fail-closed）。 */
+    Check(rig.smmu.VmTtbr0(2u) == kern && rig.smmu.VmAsid(2u) == 2u,
+          "v116 enc: a low VM id folds onto the CB0 kernel space (never onto CB1)");
+    Check(rig.smmu.VmTtbr0(0xffffffffu) == 0ull,
+          "v116 enc: VM 0xffffffff has no encoding (no out-of-bounds slot read)");
+    Check(rig.smmu.VmTtbr0(kFirstProcVm) == 0ull && rig.smmu.VmAsid(kFirstProcVm) == 0u,
+          "v116 enc: an unallocated process VM id encodes no TTBR0 (fail-closed)");
+
+    UINT32 vmA = 0;
+    Check(rig.smmu.CreateVm(0, "enc", &vmA) == Result::Ok, "v116 enc: process VM created");
+    const UINT64 ttbrA = rig.smmu.VmTtbr0(vmA);
+    const UINT32 asidA = rig.smmu.VmAsid(vmA);
+    Check(ttbrA != 0ull && asidA >= kFirstProcVm, "v116 enc: a process VM has its own ASID >= 16");
+    Check(((ttbrA >> 48) & 0xffffull) == (UINT64)asidA,
+          "v116 enc: a process VM's TTBR0 also encodes its ASID in the top 16 bits");
+    Check(rig.smmu.VmTtbr0ForTest(vmA) == ttbrA,
+          "v116 enc: VmTtbr0 agrees with the diagnostic encoding");
+
+    /* ③ NoteActiveVm 只改软件记录，零 MMIO。 */
+    const size_t writes0 = rig.io.writes.size();
+    rig.smmu.NoteActiveVm(vmA);
+    Check(rig.smmu.ActiveVm() == vmA, "v116 enc: NoteActiveVm updates the software active VM");
+    Check(rig.io.writes.size() == writes0,
+          "v116 enc: NoteActiveVm performs zero SMMU MMIO writes");
+    rig.smmu.NoteActiveVm(kGmuVm);   /* CB1 的地址空间不是 CB0 的目标 */
+    Check(rig.smmu.ActiveVm() == vmA, "v116 enc: NoteActiveVm refuses the GMU (CB1) space");
+    rig.smmu.NoteActiveVm(40u);      /* 不存在的高位 VM */
+    Check(rig.smmu.ActiveVm() == vmA, "v116 enc: NoteActiveVm refuses an unknown VM id");
+    Check(rig.io.writes.size() == writes0,
+          "v116 enc: every refused NoteActiveVm is still zero-MMIO");
+
+    /* ④ ReadCbTtbr0 是硬件的实时回读：ActivateVm 之后必须逐位等于编码值。 */
+    Check(rig.smmu.ActivateVm(vmA) == Result::Ok, "v116 enc: ActivateVm(A) succeeds");
+    Check(rig.smmu.ReadCbTtbr0() == ttbrA,
+          "v116 enc: ReadCbTtbr0 returns exactly what was programmed");
+    Check(rig.smmu.ActivateVm(kKernelVm) == Result::Ok, "v116 enc: restore the kernel VM");
+    Check(rig.smmu.ReadCbTtbr0() == kern, "v116 enc: the kernel table is back on CB0");
+
+    rig.smmu.DestroyVm(vmA);
+    Check(rig.smmu.VmTtbr0(vmA) == 0ull && rig.smmu.VmAsid(vmA) == 0u,
+          "v116 enc: a destroyed VM stops encoding a TTBR0 (no dangling root PA)");
+}
+
+/* 2) Cp 模式联调：环内 9 词前导的形状 / 同 VM 零前导 / 切回内核表 / 强制 CPU 回切 /
+ *    计数。host 没有 PE 也没有真 SMMU 切表包，所以模式在这里显式拨到 Cp
+ *    （StartupTtbrProbe 在 host 恒 false，见 A650Cp.cpp:999-1002）。 */
+static VOID A650CpInRingTableSwitch()
+{
+    Phase2CpRig rig;
+    Check(rig.cp.Init() == Result::Ok, "v116 cp: CP init on a live split SMMU");
+    rig.cp.SetAsyncForTest(true);
+
+    UINT32 vmA = 0, vmB = 0;
+    Check(rig.smmu.CreateVm(61, "cp-A", &vmA) == Result::Ok, "v116 cp: VM A created");
+    Check(rig.smmu.CreateVm(62, "cp-B", &vmB) == Result::Ok, "v116 cp: VM B created");
+    const UINT64 ttbrA = rig.smmu.VmTtbr0(vmA);
+    const UINT64 ttbrB = rig.smmu.VmTtbr0(vmB);
+    const UINT64 ttbrK = rig.smmu.VmTtbr0(kKernelVm);
+
+    rig.cp.SetTtbrSwitchMode(GpuCp::TtbrSwitchMode::Cp);
+    Check(rig.cp.GetTtbrSwitchMode() == GpuCp::TtbrSwitchMode::Cp,
+          "v116 cp: the CP table-switch mode is armed");
+
+    UINT32 *const ring = rig.cp.HostRingForTest();
+    Check(ring != nullptr, "v116 cp: the ring has a CPU view");
+    const UINT32 idle = Pm4Type7(0x26u, 0);
+    const UINT32 me = Pm4Type7(0x13u, 0);
+    const UINT32 update = Pm4Type7(0x53u, 4);
+    const UINT32 evwrite = Pm4Type7(kCpEventWrite, 1);
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+    UINT32 fence = 0;
+
+    const UINT32 cb0_lo = SmmuCbOffset(kSmmuCbGpu) + kCbTtbr0Lo;
+    const UINT32 ttbr0_writes0 = rig.io.CountWrites(Window::Smmu, cb0_lo);
+    UINT64 cp0 = 0, cpu0 = 0;
+    rig.cp.CpTableSwitchStats(&cp0, &cpu0);
+
+    /* ① 跨 VM（kernel -> A）：9 词前导 + IB 包自己只剩 WAIT_FOR_ME。 */
+    const UINT32 s1 = rig.cp.Wptr();
+    Check(rig.cp.SubmitIbsVm(vmA, &iova, &bytes, 1u, 0u, &fence) == Result::Ok,
+          "v116 cp: the first cross-VM submit goes out");
+    const UINT32 e1 = rig.cp.Wptr();
+    Check(e1 - s1 >= 9u, "v116 cp: the packet carries the full 9-word prologue");
+    if (e1 - s1 >= 9u) {
+        Check(ring[s1 + 0] == idle, "v116 cp: prologue[0] is CP_WAIT_FOR_IDLE(0x26)");
+        Check(ring[s1 + 1] == me, "v116 cp: prologue[1] is CP_WAIT_FOR_ME(0x13)");
+        Check(ring[s1 + 2] == update, "v116 cp: prologue[2] is CP_SMMU_TABLE_UPDATE(0x53,4)");
+        Check(ring[s1 + 3] == (UINT32)(ttbrA & 0xffffffffull) &&
+                  ring[s1 + 4] == (UINT32)(ttbrA >> 32),
+              "v116 cp: prologue[3..4] carry the target TTBR0 (lo/hi incl. ASID)");
+        Check(ring[s1 + 5] == 0u && ring[s1 + 6] == 0u,
+              "v116 cp: contextidr and cb_num are zero (ASID lives in TTBR0)");
+        Check(ring[s1 + 7] == me && ring[s1 + 8] == idle,
+              "v116 cp: the prologue is closed by WAIT_FOR_ME + WAIT_FOR_IDLE");
+        Check(ring[s1 + 9] == me,
+              "v116 cp: the IB packet keeps its own WAIT_FOR_ME (prologue replaced the 2-word fence)");
+        Check(ring[s1 + 10] == evwrite, "v116 cp: the IB prologue's event writes follow");
+        Check(CountRingWord(ring, s1, e1, update) == 1u,
+              "v116 cp: exactly one CP_SMMU_TABLE_UPDATE per cross-VM packet");
+        Check(CountRingWord(ring, s1 + 9u, e1, idle) == 0u,
+              "v116 cp: no second WAIT_FOR_IDLE after the prologue");
+    }
+    Check(rig.cp.RingVmForTest() == vmA, "v116 cp: the ring records A as the queued target VM");
+    Check(rig.smmu.ActiveVm() == vmA, "v116 cp: the SMMU's software active VM follows the CP");
+    Check(rig.io.CountWrites(Window::Smmu, cb0_lo) == ttbr0_writes0,
+          "v116 cp: a CP table switch performs zero CPU TTBR0 writes");
+    rig.cp.HostWriteFenceForTest(fence);
+    UINT64 cp1 = 0, cpu1 = 0;
+    rig.cp.CpTableSwitchStats(&cp1, &cpu1);
+    Check(cp1 == cp0 + 1ull, "v116 cp: CpTableSwitchStats counts the CP switch");
+    Check(cpu1 == cpu0, "v116 cp: no CPU switch was counted");
+
+    /* ② 同 VM 续包：零前导、零 0x53、零 0x26。 */
+    const UINT32 s2 = rig.cp.Wptr();
+    Check(rig.cp.SubmitIbsVm(vmA, &iova, &bytes, 1u, 0u, &fence) == Result::Ok,
+          "v116 cp: the same-VM continuation goes out");
+    const UINT32 e2 = rig.cp.Wptr();
+    Check(rig.cp.RingVmForTest() == vmA,
+          "v116 cp: a same-VM submit leaves the queued target unchanged");
+    if (e2 > s2) {
+        Check(ring[s2] == me, "v116 cp: the continuation starts with WAIT_FOR_ME");
+        Check(CountRingWord(ring, s2, e2, update) == 0u,
+              "v116 cp: the same-VM continuation carries no CP_SMMU_TABLE_UPDATE");
+        Check(CountRingWord(ring, s2, e2, idle) == 0u,
+              "v116 cp: the same-VM continuation carries no WAIT_FOR_IDLE");
+    }
+    rig.cp.HostWriteFenceForTest(fence);
+    rig.cp.CpTableSwitchStats(&cp1, &cpu1);
+    Check(cp1 == cp0 + 1ull, "v116 cp: the same-VM fast path does not bump the CP switch count");
+
+    /* ③ 跨到 B：新前导 + B 的 TTBR0。 */
+    const UINT32 s3 = rig.cp.Wptr();
+    Check(rig.cp.SubmitIbsVm(vmB, &iova, &bytes, 1u, 0u, &fence) == Result::Ok,
+          "v116 cp: the cross-VM submit to B goes out");
+    const UINT32 e3 = rig.cp.Wptr();
+    if (e3 - s3 >= 9u) {
+        Check(ring[s3 + 2] == update && ring[s3 + 3] == (UINT32)(ttbrB & 0xffffffffull) &&
+                  ring[s3 + 4] == (UINT32)(ttbrB >> 32),
+              "v116 cp: the second cross-VM packet switches to B's TTBR0");
+    }
+    Check(rig.cp.RingVmForTest() == vmB, "v116 cp: the ring target VM is now B");
+    rig.cp.HostWriteFenceForTest(fence);
+    rig.cp.CpTableSwitchStats(&cp1, &cpu1);
+    Check(cp1 == cp0 + 2ull, "v116 cp: A -> B is a second CP switch");
+
+    /* ④ 切回 kernel VM 也带前导（ring_vm_ 是判据，不是 active_vm_）。 */
+    const UINT32 s4 = rig.cp.Wptr();
+    Check(rig.cp.SubmitIbsVm(kKernelVm, &iova, &bytes, 1u, 0u, &fence) == Result::Ok,
+          "v116 cp: the submit back to the kernel VM goes out");
+    const UINT32 e4 = rig.cp.Wptr();
+    if (e4 - s4 >= 9u) {
+        Check(ring[s4 + 2] == update && ring[s4 + 3] == (UINT32)(ttbrK & 0xffffffffull) &&
+                  ring[s4 + 4] == (UINT32)(ttbrK >> 32),
+              "v116 cp: switching back to the kernel VM emits the prologue with its TTBR0");
+    }
+    Check(rig.cp.RingVmForTest() == kKernelVm, "v116 cp: the ring target is the kernel VM again");
+    rig.cp.HostWriteFenceForTest(fence);
+    rig.cp.CpTableSwitchStats(&cp1, &cpu1);
+    Check(cp1 == cp0 + 3ull, "v116 cp: B -> kernel is the third CP switch");
+
+    /* ⑤ QuiesceAndDetachVm 在 Cp 模式下**必须**用 CPU MMIO 回切内核表（没有"往环里再送
+     *    一个切表包"这条路：正要关这条连接，且只有 CPU 写与"硬件此刻空闲"同步）。 */
+    Check(rig.cp.SubmitIbsVm(vmA, &iova, &bytes, 1u, 0u, &fence) == Result::Ok,
+          "v116 cp: re-enter A before detaching it");
+    rig.cp.HostWriteFenceForTest(fence);
+    Check(rig.cp.RingVmForTest() == vmA, "v116 cp: A is the queued target before the detach");
+    rig.cp.QuiesceAndDetachVm(vmA);
+    Check(rig.smmu.ReadCbTtbr0() == ttbrK,
+          "v116 cp: QuiesceAndDetachVm forces CB0.TTBR0 back to the kernel table via CPU MMIO");
+    Check(rig.cp.ActiveVmForTest() == kKernelVm && rig.cp.RingVmForTest() == kKernelVm,
+          "v116 cp: the detach clears both the CPU and the ring view");
+    Check(rig.cp.GetTtbrSwitchMode() == GpuCp::TtbrSwitchMode::Cp,
+          "v116 cp: detaching a VM does not change the switch mode");
+    Check(!rig.cp.IsPoisoned(), "v116 cp: the CP stayed healthy through the whole sequence");
+    rig.cp.CpTableSwitchStats(&cp1, &cpu1);
+    Check(cpu1 == cpu0 + 1ull,
+          "v116 cp: the detach is counted as exactly one CPU switch (5th CP switch also counted)");
+    Check(cp1 == cp0 + 4ull, "v116 cp: only the in-ring switches bump the CP counter");
+
+    rig.smmu.DestroyVm(vmA);
+    rig.smmu.DestroyVm(vmB);
+}
+
+/* 3) 实证探针：正向（假硬件回写 CB0.TTBR0 -> true，且无论成败都切回内核表）与反向
+ *    fail-closed（CP 静默丢弃 0x53、回读停在旧表 -> false，停在 Cpu、不污染引擎）。 */
+static VOID A650CpTableSwitchProbe()
+{
+    const UINT32 idle = Pm4Type7(0x26u, 0);
+    const UINT32 me = Pm4Type7(0x13u, 0);
+    const UINT32 update = Pm4Type7(0x53u, 4);
+
+    /* ---- 正向 ---- */
+    {
+        Phase2CpRig rig;
+        Check(rig.cp.Init() == Result::Ok, "v116 probe: CP init");
+        UINT32 vm = 0;
+        Check(rig.smmu.CreateVm(0, "ttbr-probe", &vm) == Result::Ok, "v116 probe: temp VM created");
+        const UINT64 target = rig.smmu.VmTtbr0(vm);
+        const UINT64 kern = rig.smmu.VmTtbr0(kKernelVm);
+        Check(target != 0ull && kern != 0ull && target != kern,
+              "v116 probe: the temp VM has a distinct programmable TTBR0");
+        UINT64 cp0 = 0, cpu0 = 0;
+        rig.cp.CpTableSwitchStats(&cp0, &cpu0);
+        UINT32 *const ring = rig.cp.HostRingForTest();
+        /* 假 CP：写 WPTR 时执行环里的 0x53（把 CB0.TTBR0 写成 target）。 */
+        rig.cp.SetHostAutoConsumeForTest(true);
+        rig.io.cp_exec_update = true;
+        rig.io.cp_exec_ttbr0 = target;
+        const UINT32 start = rig.cp.Wptr();
+
+        Check(rig.cp.ProbeCpTableSwitch(vm),
+              "v116 probe: a matching CB0.TTBR0 readback makes the probe pass");
+        const UINT32 end = rig.cp.Wptr();
+        if (end - start >= 9u) {
+            Check(ring[start + 0] == idle && ring[start + 1] == me && ring[start + 2] == update &&
+                      ring[start + 3] == (UINT32)(target & 0xffffffffull) &&
+                      ring[start + 4] == (UINT32)(target >> 32),
+                  "v116 probe: the empirical packet is the exact 9-word 0x53 sequence");
+        }
+        Check(rig.smmu.ReadCbTtbr0() == kern,
+              "v116 probe: the kernel table is restored after a passing probe");
+        Check(rig.cp.ActiveVmForTest() == kKernelVm && rig.cp.RingVmForTest() == kKernelVm,
+              "v116 probe: both software views point back at the kernel VM");
+        Check(rig.cp.GetTtbrSwitchMode() == GpuCp::TtbrSwitchMode::Cpu,
+              "v116 probe: ProbeCpTableSwitch itself does not flip the mode (only StartupTtbrProbe does)");
+        Check(!rig.cp.IsPoisoned(), "v116 probe: a passing probe leaves the engine unpoisoned");
+        UINT64 cp1 = 0, cpu1 = 0;
+        rig.cp.CpTableSwitchStats(&cp1, &cpu1);
+        Check(cp1 == cp0 + 1ull, "v116 probe: the observed 0x53 switch is counted as one CP switch");
+        Check(cpu1 == cpu0 + 1ull, "v116 probe: the restore is counted as one CPU switch");
+
+        /* 同一编码（kernel VM）与无效 VM 都必须在**入环之前**拒绝。 */
+        const UINT32 w = rig.cp.Wptr();
+        Check(!rig.cp.ProbeCpTableSwitch(kKernelVm),
+              "v116 probe: probing the kernel VM itself is refused (identical encodings)");
+        Check(!rig.cp.ProbeCpTableSwitch(40u), "v116 probe: probing an unknown VM is refused");
+        Check(rig.cp.Wptr() == w, "v116 probe: a refused probe never enqueues anything");
+        rig.io.cp_exec_update = false;
+
+        /* host 构建没有 PE / 没有真硬件：StartupTtbrProbe 必须恒 false 且不改模式。 */
+        Check(!rig.cp.StartupTtbrProbe(),
+              "v116 probe: StartupTtbrProbe is a no-op on host (no PE, no real CB0 write path)");
+        Check(rig.cp.GetTtbrSwitchMode() == GpuCp::TtbrSwitchMode::Cpu,
+              "v116 probe: the host startup probe keeps CPU mode");
+        Check(rig.smmu.LiveProcVmCount() == 1u,
+              "v116 probe: the host startup probe creates no temporary VM");
+        rig.smmu.DestroyVm(vm);
+    }
+
+    /* ---- 反向 fail-closed ---- */
+    {
+        Phase2CpRig rig;
+        Check(rig.cp.Init() == Result::Ok, "v116 probe-: CP init");
+        UINT32 vm = 0;
+        Check(rig.smmu.CreateVm(0, "ttbr-probe-neg", &vm) == Result::Ok,
+              "v116 probe-: temp VM created");
+        const UINT64 target = rig.smmu.VmTtbr0(vm);
+        const UINT64 kern = rig.smmu.VmTtbr0(kKernelVm);
+        /* 假硬件：0x53 被静默丢弃 ⇒ CB0.TTBR0 停在旧的内核表（rptr 照常前进、无 fault）。 */
+        rig.cp.SetHostAutoConsumeForTest(true);
+        rig.io.cp_exec_update = true;
+        rig.io.cp_exec_ttbr0 = kern;
+
+        UINT64 cp0 = 0, cpu0 = 0;
+        rig.cp.CpTableSwitchStats(&cp0, &cpu0);
+        const UINT32 start = rig.cp.Wptr();
+        Check(!rig.cp.ProbeCpTableSwitch(vm),
+              "v116 probe-: a CB0.TTBR0 readback that does not match the target fails the probe");
+        Check(target != 0ull && target != kern, "v116 probe-: the target really was a different table");
+        Check(rig.cp.Wptr() > start,
+              "v116 probe-: the probe still tried the hardware packet (failure is not assumed)");
+        Check(rig.cp.RingVmForTest() == kKernelVm && rig.cp.ActiveVmForTest() == kKernelVm,
+              "v116 probe-: the failed probe rolls both software views back to the kernel VM");
+        Check(!rig.cp.IsPoisoned(),
+              "v116 probe-: a failed probe must not poison the engine (fallback is safe)");
+        Check(rig.cp.GetTtbrSwitchMode() == GpuCp::TtbrSwitchMode::Cpu,
+              "v116 probe-: the mode stays CPU after a failed probe");
+        Check(rig.smmu.ReadCbTtbr0() == kern,
+              "v116 probe-: the kernel table is still the active one after the failure");
+        UINT64 cp1 = 0, cpu1 = 0;
+        rig.cp.CpTableSwitchStats(&cp1, &cpu1);
+        Check(cp1 == cp0, "v116 probe-: an unobserved switch is never counted as a CP switch");
+        Check(cpu1 == cpu0 + 1ull, "v116 probe-: the CPU restore is still counted");
+
+        Check(rig.smmu.ReadCbTtbr0() == kern,
+              "v116 probe-: the kernel TTBR0 write really landed (hardware readback)");
+        rig.io.cp_exec_update = false;
+        rig.smmu.DestroyVm(vm);
+    }
+}
+
+/* 4) SMMU P1：2 MiB Block 大页（独立实例上显式打开；默认配置一个字节都不动）。
+ *    32 MiB 双对齐 -> root + 1 张 L2 / 16 个 Block / 0 张 L3；部分 Unmap 拆块后
+ *    余下 511 页逐页等价；整块 Unmap 只发 TLBIASID。 */
+static VOID A650SmmuLargePages()
+{
+    Phase2SmmuRig rig;
+    const UINT32 pool_base = rig.smmu.PtPoolUsedTables();
+    rig.smmu.EnableLargePages(true);
+    rig.smmu.EnableL3Reclaim(true);
+    Check(rig.smmu.IsSplitCb(), "v116 large: dual CB is up");
+
+    UINT32 vm = 0;
+    Check(rig.smmu.CreateVm(0, "large", &vm) == Result::Ok, "v116 large: VM created");
+    const UINT32 pool_vm = rig.smmu.PtPoolUsedTables();
+    Check(pool_vm == pool_base + 2u,
+          "v116 large: VM creation costs the shared kernel L2 + its own root (2 tables)");
+
+    const UINT64 va = 0x80000000ull;
+    const UINT64 pa = 0x40000000ull;
+    const BYTES bytes = 0x2000000ull;   /* 32 MiB = 16 x 2 MiB */
+    UINT64 large0 = 0, l3r0 = 0, tval0 = 0, tasid0 = 0;
+    rig.smmu.SmmuStats(&large0, &l3r0, &tval0, &tasid0);
+    Check(rig.smmu.MapUnprivAttrsVm(vm, va, pa, bytes, 0u, 2u) == Result::Ok,
+          "v116 large: 32 MiB maps in one call");
+    Check(rig.smmu.PtPoolUsedTables() == pool_vm + 1u,
+          "v116 large: 32 MiB of blocks costs exactly one L2 and zero L3 tables");
+    UINT64 large1 = 0, l3r1 = 0, tval1 = 0, tasid1 = 0;
+    rig.smmu.SmmuStats(&large1, &l3r1, &tval1, &tasid1);
+    Check(large1 - large0 >= 16ull, "v116 large: SmmuStats reports at least 16 block mappings");
+
+    const UINT64 attrs = A650SmmuPageTable::LeafUnprivFor(0u, 2u) & 0xffcull;
+    BOOL blocksOk = true;
+    for (UINT32 i = 0; i < 16u; ++i) {
+        UINT64 leaf = 0;
+        if (rig.smmu.DescribeVm(vm, va + (UINT64)i * 0x200000ull, &leaf) != Result::Ok ||
+            (leaf & 3ull) != 1ull ||
+            (leaf & 0x0000ffffffe00000ull) != (pa + (UINT64)i * 0x200000ull) ||
+            (leaf & 0xffcull) != attrs) {
+            blocksOk = false;
+        }
+    }
+    Check(blocksOk, "v116 large: every 2 MiB L2 entry is a block leaf with the right PA/attrs");
+
+    /* Describe 落在块内部（非块首）必须返回同一条 Block 描述符，绝不当 L3 指针解引用。 */
+    UINT64 leaf_head = 0, leaf_inside = 0;
+    Check(rig.smmu.DescribeVm(vm, va + 4ull * 0x200000ull, &leaf_head) == Result::Ok &&
+              rig.smmu.DescribeVm(vm, va + 4ull * 0x200000ull + 0x1234ull, &leaf_inside) ==
+                  Result::Ok,
+          "v116 large: Describe works at and inside a block");
+    Check(leaf_inside == leaf_head,
+          "v116 large: an address inside a block describes the same block leaf (no L3 deref)");
+
+    /* 部分 Unmap（块内第 4 KiB 页）必须拆块：余下 511 页 PA/属性逐页等价。 */
+    const UINT64 block0 = pa;
+    Check(rig.smmu.PtPoolUsedTables() == pool_vm + 1u, "v116 large: split baseline before the unmap");
+    rig.smmu.UnmapVm(vm, va + 0x3000ull, 0x1000ull);
+    Check(rig.smmu.PtPoolUsedTables() == pool_vm + 2u,
+          "v116 large: a partial unmap splits the block into one L3 table");
+    BOOL splitOk = true;
+    UINT32 kept = 0;
+    for (UINT32 k = 0; k < 512u; ++k) {
+        UINT64 leaf = 0;
+        if (rig.smmu.DescribeVm(vm, va + (UINT64)k * 0x1000ull, &leaf) != Result::Ok) {
+            splitOk = false;
+            continue;
+        }
+        if (k == 3u) {
+            if (leaf != 0ull) splitOk = false;       /* 被撤的那一页 */
+            continue;
+        }
+        if ((leaf & 3ull) != 3ull ||
+            (leaf & 0x0000fffffffff000ull) != (block0 + (UINT64)k * 0x1000ull) ||
+            (leaf & 0xffcull) != attrs) {
+            splitOk = false;
+        } else {
+            ++kept;
+        }
+    }
+    Check(splitOk && kept == 511u,
+          "v116 large: after the split all 511 remaining pages keep their PA and attributes");
+
+    /* 整块 Unmap：Block 的覆盖面是 2 MiB，逐页 TLBIVAL 不足 ⇒ 必须升级为一次 TLBIASID。 */
+    UINT64 tv0 = 0, ta0 = 0;
+    rig.smmu.SmmuStats(nullptr, nullptr, &tv0, &ta0);
+    rig.smmu.UnmapVm(vm, va + 0x200000ull, 0x200000ull);   /* 第 2 个块，完整 2 MiB */
+    UINT64 tv1 = 0, ta1 = 0;
+    rig.smmu.SmmuStats(nullptr, nullptr, &tv1, &ta1);
+    Check(ta1 == ta0 + 1ull, "v116 large: a whole-block unmap emits exactly one TLBIASID");
+    Check(tv1 == tv0, "v116 large: a whole-block unmap emits zero per-page TLBIVAL");
+    {
+        UINT64 leaf = 1ull;
+        Check(rig.smmu.DescribeVm(vm, va + 0x200000ull + 0x1000ull, &leaf) == Result::Ok &&
+                  leaf == 0ull,
+              "v116 large: the whole 2 MiB block is gone after the block unmap");
+    }
+
+    /* 默认配置回归：另起一个实例、**不打开**大页，同一段地址必须逐页 4 KiB 叶子。 */
+    {
+        Phase2SmmuRig def;
+        UINT32 vm2 = 0;
+        Check(def.smmu.CreateVm(0, "default", &vm2) == Result::Ok, "v116 large: default VM created");
+        Check(def.smmu.MapUnprivAttrsVm(vm2, 0x80000000ull, 0x40000000ull, 0x200000ull, 0u, 2u) ==
+                  Result::Ok,
+              "v116 large: default (large pages off) maps 2 MiB");
+        UINT64 leaf = 0;
+        Check(def.smmu.DescribeVm(vm2, 0x80000000ull, &leaf) == Result::Ok &&
+                  (leaf & 3ull) == 3ull,
+              "v116 large: the default path still produces 4 KiB leaf descriptors (v115 behavior)");
+        UINT64 n = 0;
+        def.smmu.SmmuStats(&n, nullptr, nullptr, nullptr);
+        Check(n == 0ull, "v116 large: the default path records no block mappings");
+        def.smmu.DestroyVm(vm2);
+    }
+
+    rig.smmu.DestroyVm(vm);
+    /* 销毁只归还**本 VM 自有**的表（root + L2 + 拆出来的 L3）；共享的内核 L1[1] 子树
+     * 必须留给后续进程 VM，所以基线是 pool_vm - 1。再跑一轮 open/close 证明没有泄漏。 */
+    Check(rig.smmu.PtPoolUsedTables() == pool_vm - 1u,
+          "v116 large: destroying the VM returns its root/L2/L3 to the pool (no leak)");
+    {
+        UINT32 again = 0;
+        Check(rig.smmu.CreateVm(0, "large-again", &again) == Result::Ok,
+              "v116 large: a second VM can be created");
+        Check(rig.smmu.PtPoolUsedTables() == pool_vm,
+              "v116 large: the second VM reuses the shared kernel subtree (same footprint)");
+        Check(rig.smmu.MapUnprivAttrsVm(again, 0x80000000ull, 0x40000000ull, 0x200000ull, 0u, 2u) ==
+                  Result::Ok,
+              "v116 large: the second VM maps a block");
+        rig.smmu.DestroyVm(again);
+        Check(rig.smmu.PtPoolUsedTables() == pool_vm - 1u,
+              "v116 large: open/close cycles leave the pool at the same baseline");
+    }
+}
+
+/* 5) 空 L3 回收的三步纪律（UAF 红线）：解链 → TLBI → DrainRetiredL3 才还池。
+ *    用独立页表 + 外部池，直接观测"父 L2 项清零但表还在池里"。 */
+static VOID A650SmmuL3Reclaim()
+{
+    A650PtPool pool;
+    Check(pool.EnsureCapacity(16u) == Result::Ok, "v116 l3: pool pre-grow");
+    A650SmmuPageTable pt;
+    pt.SetPool(&pool);
+    Check(pt.Alloc() == Result::Ok, "v116 l3: page table allocated");
+    pt.SetReclaimEmptyL3(true);
+    const UINT32 base = pool.UsedTables();
+
+    const UINT64 va = 0x80000000ull;
+    const UINT64 pa = 0x40000000ull;
+    Check(pt.Map(va, pa, 0x1000ull, A650SmmuPageTable::LeafUnprivFor(0u, 2u)) == Result::Ok,
+          "v116 l3: 4 KiB mapping created");
+    Check(pool.UsedTables() == base + 2u, "v116 l3: mapping costs one L2 + one L3");
+    Check((pt.L2EntryForTest(va) & 3ull) == 3ull,
+          "v116 l3: the parent L2 entry points at the L3 table");
+
+    Check(pt.Unmap(va, 0x1000ull) == Result::Ok, "v116 l3: the only page is unmapped");
+    Check(pt.L2EntryForTest(va) == 0ull,
+          "v116 l3: the empty L3 is de-linked from its parent L2 (entry cleared)");
+    Check(pool.UsedTables() == base + 2u,
+          "v116 l3: the de-linked table is NOT returned to the pool before TLBI");
+    Check(pt.RetiredL3Pending() == 1u, "v116 l3: exactly one table waits in the retired queue");
+    Check(pt.ReclaimedL3Count() == 0ull, "v116 l3: nothing is counted as reclaimed yet");
+
+    Check(pt.DrainRetiredL3() == 1u, "v116 l3: drain retires the table after TLBI");
+    Check(pt.RetiredL3Pending() == 0u && pool.UsedTables() == base + 1u,
+          "v116 l3: only after the drain does the L3 table go back to the pool");
+    Check(pt.ReclaimedL3Count() == 1ull, "v116 l3: the reclaim telemetry advances");
+
+    /* 回收后同一地址可以重新映射（新 L3 而不是复用已归还的表）。 */
+    Check(pt.Map(va, pa, 0x1000ull, A650SmmuPageTable::LeafUnprivFor(0u, 2u)) == Result::Ok,
+          "v116 l3: remapping after reclaim succeeds");
+    Check((pt.L2EntryForTest(va) & 3ull) == 3ull && pool.UsedTables() == base + 2u,
+          "v116 l3: the remap allocates a fresh L3 table");
+    Check(pt.Unmap(va, 0x1000ull) == Result::Ok && pt.DrainRetiredL3() == 1u,
+          "v116 l3: the second cycle drains cleanly too");
+    Check(pool.UsedTables() == base + 1u, "v116 l3: the pool is back to the L2-only footprint");
+    pt.Free();
+    Check(pool.UsedTables() == 0u, "v116 l3: Free() returns the remaining L2 + root");
+}
+
+/* 6) A650PtPool::EnsureCapacity：锁外预扩容后 FreeCount 达标，且不增加 UsedTables。 */
+static VOID A650PtPoolPreGrow()
+{
+    A650PtPool pool;
+    Check(pool.FreeCount() == 0u && pool.UsedTables() == 0u,
+          "v116 ptpool: a fresh pool has no chunk and no used table");
+    Check(pool.EnsureCapacity(0u) == Result::Ok, "v116 ptpool: ensure(0) is a no-op");
+    Check(pool.ChunkCount() == 0u, "v116 ptpool: ensure(0) allocates nothing");
+
+    Check(pool.EnsureCapacity(130u) == Result::Ok, "v116 ptpool: ensure(130) pre-grows");
+    Check(pool.FreeCount() >= 130u, "v116 ptpool: FreeCount meets the requested minimum");
+    Check(pool.UsedTables() == 0u && pool.PeakTables() == 0u,
+          "v116 ptpool: pre-growing never counts as a used/peak table");
+
+    const UINT32 free_before = pool.FreeCount();
+    PtTable tables[70]{};
+    BOOL allocOk = true;
+    for (UINT32 i = 0; i < 70u; ++i) {
+        if (pool.AllocTable(&tables[i]) != Result::Ok) allocOk = false;
+    }
+    Check(allocOk, "v116 ptpool: 70 tables allocate from the pre-grown chunks");
+    Check(pool.UsedTables() == 70u, "v116 ptpool: UsedTables tracks the allocations");
+    Check(pool.FreeCount() == free_before - 70u, "v116 ptpool: FreeCount drops by exactly 70");
+    for (UINT32 i = 0; i < 70u; ++i) (void)pool.FreeTable(tables[i]);
+    Check(pool.UsedTables() == 0u, "v116 ptpool: every table is returned");
+
+    /* 上限打满：不扩容、不假装成功（锁内 AllocTable 会如实报 MemoryFailed）。 */
+    A650PtPool capped;
+    capped.SetMaxChunks(2u);
+    Check(capped.EnsureCapacity(200u) == Result::MemoryFailed,
+          "v116 ptpool: ensure() reports MemoryFailed at the chunk cap");
+    Check(capped.ChunkCount() == 2u && capped.FreeCount() == 128u,
+          "v116 ptpool: the capped pool stops at two chunks (128 free tables)");
+    Check(capped.UsedTables() == 0u, "v116 ptpool: a failed pre-grow still uses no table");
+}
+
+/* 7) 方法 19（SubmitManifest）的 arena 侧语义：子区间定向维护 + cpu_tag Seed-Skip +
+ *    方法 20 的代际。这是 v116 根治 120 fps CacheMaint 的入口，host 构建跑完整决策
+ *    （只有最后的 dc civac 是空操作），所以 skip/flush 计数就是真机上的命中集合。 */
+static VOID A650BoArenaScopedManifest()
+{
+    Check(abi::kMethodSubmitManifest == 19u && abi::kMethodGetSurfaceGen == 20u,
+          "v116 manifest: method numbers match the official ABI (19/20)");
+    Check(sizeof(abi::SubmitAccess) == 24u && sizeof(abi::SubmitManifest) == 4080u,
+          "v116 manifest: the access record is 24 B and the manifest record is 4080 B");
+    Check(((abi::kAccessFlagRead >> 30) & 3u) == 1u &&
+              ((abi::kAccessFlagWrite >> 30) & 3u) == 2u &&
+              (((abi::kAccessFlagRead | abi::kAccessFlagWrite) >> 30) & 3u) == 3u,
+          "v116 manifest: pages_and_flags[31:30] maps to (READ, WRITE) = (bit0, bit1)");
+    Check(abi::kManifestFlagKnownMask == 0x0000ff07u &&
+              (abi::kManifestFlagComplete & ~abi::kManifestFlagKnownMask) == 0u,
+          "v116 manifest: unknown flag bits are rejected by the known mask");
+
+    MockSmmu smmu;
+    A650BoArena arena;
+    Check(arena.Init(&smmu) == Result::Ok, "v116 manifest: arena init");
+    static const UINT8 owner_storage = 0x7Au;
+    static const UINT8 other_storage = 0x7Bu;
+    const VOID *const owner = &owner_storage;
+    const VOID *const other = &other_storage;
+
+    UINT64 hA = 0, hB = 0;
+    Check(arena.ScopedSeedForTest(0x10000u, owner, 0x40000000ull, &hA) == Result::Ok,
+          "v116 manifest: imported BO A seeded (16 pages)");
+    Check(arena.ScopedSeedForTest(0x10000u, owner, 0x50000000ull, &hB) == Result::Ok,
+          "v116 manifest: imported BO B seeded (16 pages)");
+    Check(arena.Map(hA, 0x70001000ull, 3u, 0u, 2u, owner) == Result::Ok,
+          "v116 manifest: A maps as a non-coherent writable import (needs cache maint)");
+    Check(arena.Map(hB, 0x70020000ull, 3u, 0u, 2u, owner) == Result::Ok,
+          "v116 manifest: B maps as well");
+    Check(arena.CareCountForTest() == 2u, "v116 manifest: both imports enter the care index");
+
+    UINT64 flushes = 0, skips = 0;
+    arena.CacheMaintStats(&flushes, &skips);
+    const UINT64 f0 = flushes, s0 = skips;
+
+    /* ① 只报 A 的 [1,3) 页、READ、tag=0xAA：A 刷一次；没被 manifest 点名的 B 跳过。 */
+    ScopedAccess pubA[1] = {{hA, 1u, 2u, 1u, 0xAAull}};
+    arena.PublishImportedScoped(owner, pubA, 1u, true, true);
+    arena.CacheMaintStats(&flushes, &skips);
+    Check(flushes == f0 + 1ull, "v116 manifest: the submitted sub-range is flushed once");
+    Check(skips == s0 + 1ull, "v116 manifest: the untouched BO is skipped (not fully flushed)");
+
+    /* ② 同 tag、同区间、GPU 不写 ⇒ Seed-Skip（A 也跳过）。 */
+    arena.PublishImportedScoped(owner, pubA, 1u, true, true);
+    arena.CacheMaintStats(&flushes, &skips);
+    Check(flushes == f0 + 1ull, "v116 manifest: an unchanged cpu_tag does not flush again");
+    Check(skips == s0 + 3ull, "v116 manifest: the Seed-Skip counts A and B as skips");
+
+    /* ③ GPU 这次要**写**同一区间 ⇒ 绝不能跳（CPU 脏行必须先落到 DRAM）。 */
+    ScopedAccess pubW[1] = {{hA, 1u, 2u, 3u, 0xAAull}};
+    arena.PublishImportedScoped(owner, pubW, 1u, true, true);
+    arena.CacheMaintStats(&flushes, &skips);
+    Check(flushes == f0 + 2ull, "v116 manifest: a GPU-write access is never seed-skipped");
+    Check(skips == s0 + 4ull, "v116 manifest: B is still skipped");
+
+    /* ④ tag 变了 ⇒ 必须重刷（这是"CPU 改过这批字节"的唯一信号）。 */
+    ScopedAccess pubB[1] = {{hA, 1u, 2u, 1u, 0xBBull}};
+    arena.PublishImportedScoped(owner, pubB, 1u, true, true);
+    arena.CacheMaintStats(&flushes, &skips);
+    Check(flushes == f0 + 3ull, "v116 manifest: a new cpu_tag forces a flush");
+
+    /* ⑤ 客户端宣告没有 tag（has_cpu_tags=0）⇒ 保守路径：照刷，并清掉历史。 */
+    arena.PublishImportedScoped(owner, pubB, 1u, true, false);
+    arena.CacheMaintStats(&flushes, &skips);
+    Check(flushes == f0 + 4ull, "v116 manifest: without cpu tags the range is always flushed");
+    arena.PublishImportedScoped(owner, pubB, 1u, true, true);
+    arena.CacheMaintStats(&flushes, &skips);
+    Check(flushes == f0 + 5ull,
+          "v116 manifest: a no-tag pass invalidates the seed history (no false skip afterwards)");
+
+    /* ⑥ 不完整 manifest / 没有清单 ⇒ 退回 v115b 全量路径（host 是空操作），
+     *    绝不能把它当成"什么都没脏"而跳过。 */
+    const UINT64 f1 = flushes, s1 = skips;
+    arena.PublishImportedScoped(owner, nullptr, 0u, false, false);
+    arena.PublishImportedScoped(owner, pubA, 1u, false, false);
+    arena.CacheMaintStats(&flushes, &skips);
+    Check(flushes == f1 && skips == s1,
+          "v116 manifest: incomplete/absent manifests take the full fallback (not the scoped path)");
+
+    /* ⑦ 方法 20：只有 GPU WRITE 的退休才会推进表面代际。 */
+    UINT64 genA = 99, genB = 99, genOther = 99;
+    Check(arena.SurfaceGen(owner, hA, &genA) == Result::Ok && genA == 0ull,
+          "v116 manifest: a fresh surface starts at generation 0");
+    Check(arena.SurfaceGen(owner, hB, &genB) == Result::Ok && genB == 0ull,
+          "v116 manifest: B's generation is independent");
+    ScopedAccess acqA[1] = {{hA, 0u, 16u, 2u, 0ull}};
+    arena.AcquireImportedScoped(owner, acqA, 1u, true);
+    arena.CacheMaintStats(&flushes, &skips);
+    Check(flushes == f1 + 1ull, "v116 manifest: a GPU-write retire flushes its BO");
+    Check(skips == s1 + 1ull, "v116 manifest: the pure-READ BO is skipped on retire");
+    Check(arena.SurfaceGen(owner, hA, &genA) == Result::Ok && genA == 1ull,
+          "v116 manifest: the generation advances exactly once per retire pass");
+    Check(arena.SurfaceGen(owner, hB, &genB) == Result::Ok && genB == 0ull,
+          "v116 manifest: only the written surface's generation moves");
+    Check(arena.SurfaceGen(other, hA, &genOther) == Result::Ok && genOther == 0ull,
+          "v116 manifest: another owner cannot read our surface generation");
+
+    /* ⑧ 纯 READ 的退休不刷、不推进代际（这正是缓存省下来的另一半）。 */
+    ScopedAccess acqR[1] = {{hA, 0u, 16u, 1u, 0ull}};
+    const UINT64 f2 = flushes;
+    arena.AcquireImportedScoped(owner, acqR, 1u, true);
+    arena.CacheMaintStats(&flushes, &skips);
+    Check(flushes == f2, "v116 manifest: a READ-only retire flushes nothing");
+    Check(arena.SurfaceGen(owner, hA, &genA) == Result::Ok && genA == 1ull,
+          "v116 manifest: a READ-only retire does not bump the generation");
+
+    /* 收尾：释放两条导入 BO（host 只清元数据）。 */
+    Check(arena.Unmap(hA, owner) == Result::Ok && arena.Free(hA, owner) == Result::Ok,
+          "v116 manifest: A unmaps and frees cleanly");
+    Check(arena.Unmap(hB, owner) == Result::Ok && arena.Free(hB, owner) == Result::Ok,
+          "v116 manifest: B unmaps and frees cleanly");
+    Check(arena.CareCountForTest() == 0u, "v116 manifest: the care index is empty again");
+}
+
+/* 8) 状态页（方法 21 / IOConnectMapMemory64('STAT')）：魔数 + seqlock 偶版本号 +
+ *    fence 发布 + 单调水位。用户态只认偶数 seq 的快照，所以这条契约错一位就是
+ *    "显示端读到半帧"或"永远看不到进度"。 */
+static VOID A650StatusPageSeqlock()
+{
+    Check(abi::kStatusPageType == 0x53544154u, "v116 stat: the mapping type is 'STAT'");
+    Check(abi::kStatusPageMagic == 0x41445253u, "v116 stat: the page magic is 'ADRS'");
+    Check(abi::kStatusPageVer == 1u, "v116 stat: the page version is 1");
+    Check(sizeof(abi::SharedStatus) == 64u, "v116 stat: the shared line is exactly 64 B");
+    Check(abi::kParamsStatusPage == 32u && abi::kParamsSubmitManifest == 8u &&
+              abi::kParamsSubmitManifestSeed == 16u,
+          "v116 stat: the three v116 capability bits are 8/16/32 (no overlap)");
+    Check((abi::kStatusPageType & 0x00ffffffu) == 0x00544154u,
+          "v116 stat: 'STAT' keeps the official low-24-bit ASCII layout");
+
+    static abi::SharedStatus page;
+    std::memset(&page, 0, sizeof(page));
+    page.magic = (UINT32)abi::kStatusPageMagic;
+    page.version = (UINT32)abi::kStatusPageVer;
+
+    PublishStatusSnapshot(&page, abi::kStatusIrqRetire, 7u, 5u, 2u, 1u);
+    Check(page.seq == 2u && (page.seq & 1u) == 0u,
+          "v116 stat: a completed publish leaves an even seqlock value");
+    Check(page.magic == (UINT32)abi::kStatusPageMagic &&
+              page.version == (UINT32)abi::kStatusPageVer,
+          "v116 stat: publishing a snapshot never rewrites magic/version");
+    Check(page.flags == (UINT32)abi::kStatusIrqRetire,
+          "v116 stat: the retire flag is published");
+    Check(page.submitted == 7u && page.global_retired == 5u,
+          "v116 stat: submitted/retired fences are published");
+    Check(page.ring_retired[0] == 5u && page.ring_retired[1] == 0u,
+          "v116 stat: ring 0 mirrors the retired watermark, ring 1 is parked at 0");
+    Check(page.fault_epoch == 2u && page.suspends == 1u && page.recovery_epoch == 0u,
+          "v116 stat: fault/suspend epochs are published (no recovery channel yet)");
+
+    PublishStatusSnapshot(&page, abi::kStatusPoisoned, 9u, 9u, 3u, 0u);
+    Check(page.seq == 4u && (page.seq & 1u) == 0u,
+          "v116 stat: every publish advances seq by exactly 2 (odd is only a transient)");
+    Check(page.flags == (UINT32)abi::kStatusPoisoned && page.submitted == 9u &&
+              page.global_retired == 9u,
+          "v116 stat: the second snapshot replaces every payload field");
+    Check(page.fault_epoch == 3u && page.suspends == 0u,
+          "v116 stat: counters are not sticky across snapshots");
+
+    /* 去重水位的用户态形态：同一个 retired 反复发布不会倒退。 */
+    PublishStatusSnapshot(&page, 0u, 9u, 9u, 0u, 0u);
+    Check(page.seq == 6u && page.global_retired == 9u,
+          "v116 stat: republishing the same watermark keeps it monotonic");
+    PublishStatusSnapshot(nullptr, 0u, 0u, 0u, 0u, 0u);   /* 未分配状态页 = 空操作 */
+    Check(page.seq == 6u, "v116 stat: a null status page is a safe no-op");
+}
+
+/* 9) 退休去重 + WaitFence：同一 fence 第二次等必须 0 工作返回；水位只前进。
+ *    真机上的退休环（A650Publish.cpp）只在设备构建里编译，host 用它的共用判据
+ *    （A650Retire.h）+ CP 侧 WaitFence 语义把这两条契约钉死。 */
+static VOID A650CpRetireDedup()
+{
+    /* ---- 判据本身（内核退休环用的就是这两个函数） ---- */
+    Check(!RetireTargetAdvanced(5u, 5u),
+          "v116 retire: the same fence means zero maintenance (0 us fast path)");
+    Check(!RetireTargetAdvanced(5u, 4u), "v116 retire: an older target never re-runs");
+    Check(RetireTargetAdvanced(5u, 6u), "v116 retire: a newer retired fence does work");
+    Check(RetireWatermarkNext(5u, 4u) == 5u, "v116 retire: the watermark never goes backwards");
+    Check(RetireWatermarkNext(5u, 6u) == 6u, "v116 retire: the watermark advances to the target");
+    Check(RetireWatermarkNext(5u, 5u) == 5u, "v116 retire: an equal target is a no-op");
+    /* seq 是 UINT32：回绕必须仍可比较（有符号差值）。 */
+    Check(RetireTargetAdvanced(0xfffffff0u, 0x10u),
+          "v116 retire: the signed compare survives a UINT32 fence wrap-around");
+    Check(RetireWatermarkNext(0xfffffff0u, 0x10u) == 0x10u,
+          "v116 retire: the wrapped watermark moves forward, not backward");
+
+    /* ---- WaitFence：同一个已退休 fence 重复等待都是 Ok，且不产生新的工作 ---- */
+    ProgressCpIo io;
+    MockSmmu smmu;
+    GpuPlatformData data = CpTestData();
+    A650Cp cp(io, smmu, data);
+    GpuCp &cpIf = cp;
+    Check(cp.Init() == Result::Ok, "v116 retire: CP init on the fake IO");
+    cp.SetAsyncForTest(true);
+    cp.HostWriteFenceForTest(5u);
+    Check(cpIf.WaitFence(5u) == Result::Ok, "v116 retire: waiting on a retired fence succeeds");
+    Check(cpIf.WaitFence(5u) == Result::Ok,
+          "v116 retire: the second wait for the same fence is also immediately Ok");
+    Check(cpIf.WaitFence(3u) == Result::Ok,
+          "v116 retire: an older, already retired fence is Ok (no re-wait)");
+    UINT32 issued = 99, retired = 0;
+    Check(cp.FenceProgress(&issued, &retired) && retired == 5u,
+          "v116 retire: FenceProgress keeps reporting the same retired watermark");
+    cp.HostWriteFenceForTest(6u);
+    Check(cpIf.WaitFenceTimeout(6u, 0ull) == Result::Ok,
+          "v116 retire: a 0-timeout poll sees the newly retired fence");
+    Check(cp.FenceProgress(&issued, &retired) && retired == 6u,
+          "v116 retire: the watermark advanced exactly once");
+    Check(!RetireTargetAdvanced(retired, retired),
+          "v116 retire: after the advance the same fence is again a no-op");
+
+    /* v116 遥测出口在 host 上必须"存在但明确未就绪"（串口行仍可打印，不误导）。 */
+    UINT64 cp_sw = 1, flushes = 1, skips = 1, jobs = 1, pubs = 1;
+    UINT32 flags = 1;
+    Check(!dagu_gpu_get_v116_stats(&cp_sw, &flushes, &skips, &jobs, &pubs, &flags),
+          "v116 retire: the stats export reports 'no CP published' on host");
+    Check(cp_sw == 0ull && flushes == 0ull && skips == 0ull && jobs == 0ull &&
+              pubs == 0ull && flags == 0u,
+          "v116 retire: every stats slot is zeroed before the export returns false");
+}
+
+/* 10) Trace v2：v116 新增的 4 条事件 ID 能 Record、能进定宽分页 dump、CRC 通过。
+ *     TraceEvents.def 是内核与 host 解码器共用的唯一真源，编号漂移等于让历史 dump 说谎。 */
+static VOID TestTraceV116Events()
+{
+    Check(sizeof(TraceEvent) == 40u, "v116 trace: a slot stays 40 B");
+    Check((UINT32)TraceEv_GPU_CLIENT_RetirePass == 0x08u,
+          "v116 trace: GPU_CLIENT/RetirePass is 0x08");
+    Check((UINT32)TraceEv_GPU_CLIENT_StatusPagePub == 0x09u,
+          "v116 trace: GPU_CLIENT/StatusPagePub is 0x09");
+    Check((UINT32)TraceEv_GPU_BO_CacheMaintSkip == 0x16u,
+          "v116 trace: GPU_BO/CacheMaintSkip is 0x16");
+    Check((UINT32)TraceEv_GPU_CP_CpTableSwitch == 0x36u,
+          "v116 trace: GPU_CP/CpTableSwitch is 0x36");
+    /* 号段不重叠（同子模块内），否则解码器无法区分。 */
+    Check((UINT32)TraceEv_GPU_CLIENT_RetirePass != (UINT32)TraceEv_GPU_CLIENT_BoAlloc &&
+              (UINT32)TraceEv_GPU_CLIENT_StatusPagePub != (UINT32)TraceEv_GPU_CLIENT_RetirePass &&
+              (UINT32)TraceEv_GPU_CP_CpTableSwitch != (UINT32)TraceEv_GPU_CP_FenceWait &&
+              (UINT32)TraceEv_GPU_BO_CacheMaintSkip != (UINT32)TraceEv_GPU_BO_Free,
+          "v116 trace: the new ids do not collide with the existing v115 events");
+
+    DebugTrace::Clear();
+    DebugTrace::Enable(true);
+    TRACE_MARK(TAG_GPU, GPU_CLIENT, TraceEv_GPU_CLIENT_RetirePass, 42ull);
+    TRACE_MARK(TAG_GPU, GPU_CLIENT, TraceEv_GPU_CLIENT_StatusPagePub, 7ull);
+    TRACE_MARK(TAG_GPU, GPU_BO, TraceEv_GPU_BO_CacheMaintSkip, 9ull);
+    TRACE_MARK(TAG_GPU, GPU_CP, TraceEv_GPU_CP_CpTableSwitch, 0x1234ull);
+    Check(DebugTrace::GetTotalCount() == 4u,
+          "v116 trace: all four v116 events are recorded");
+
+    TraceEvent snap[4]{};
+    Check(DebugTrace::Snapshot(snap, 4) == 4u, "v116 trace: the four events snapshot back");
+    Check(snap[0].mod == (UINT16)TAG_GPU && snap[0].sub == (UINT16)GPU_CLIENT &&
+              snap[0].eventId == (UINT16)TraceEv_GPU_CLIENT_RetirePass &&
+              snap[0].arg0 == 42ull,
+          "v116 trace: RetirePass keeps its module/sub/id/arg");
+    Check(snap[1].sub == (UINT16)GPU_CLIENT &&
+              snap[1].eventId == (UINT16)TraceEv_GPU_CLIENT_StatusPagePub,
+          "v116 trace: StatusPagePub keeps its module/sub/id");
+    Check(snap[2].sub == (UINT16)GPU_BO &&
+              snap[2].eventId == (UINT16)TraceEv_GPU_BO_CacheMaintSkip,
+          "v116 trace: CacheMaintSkip keeps its module/sub/id");
+    Check(snap[3].sub == (UINT16)GPU_CP &&
+              snap[3].eventId == (UINT16)TraceEv_GPU_CP_CpTableSwitch &&
+              snap[3].arg0 == 0x1234ull,
+          "v116 trace: CpTableSwitch keeps its module/sub/id/arg");
+    Check(snap[1].seq == snap[0].seq + 1u && snap[2].seq == snap[1].seq + 1u &&
+              snap[3].seq == snap[2].seq + 1u,
+          "v116 trace: the four events stay in one contiguous sequence");
+
+    /* v2 分页 dump：E 行定宽 86 B + 尾行 CRC16。 */
+    static CHAR8 pageBuf[kTracePageOutCap];
+    static size_t pageLen;
+    pageLen = 0;
+    pageBuf[0] = '\0';
+    auto pageSink = [](VOID *, const CHAR8 *str) {
+        if (str == nullptr) return;
+        const size_t n = std::strlen(str);
+        if (pageLen + n + 1u >= kTracePageOutCap) return;
+        std::memcpy(pageBuf + pageLen, str, n);
+        pageLen += n;
+        pageBuf[pageLen] = '\0';
+    };
+    DebugTrace::DumpPage(0u, 0u, pageSink, nullptr);
+    Check(std::strstr(pageBuf, "[trace] page v=2 cap=4096 freq=") != nullptr,
+          "v116 trace: the paged dump header is v2");
+    Check(std::strstr(pageBuf, " n=4 ") != nullptr,
+          "v116 trace: the page plans the four recorded events");
+    {
+        UINT16 crc = 0xFFFFu;
+        UINT32 lines = 0;
+        UINT32 badWidth = 0;
+        UINT32 tailN = 0xffffffffu;
+        UINT32 tailCrc = 0xffffffffu;
+        size_t pos = 0;
+        while (pos < pageLen) {
+            const CHAR8 *nl = std::strchr(pageBuf + pos, '\n');
+            if (nl == nullptr) break;
+            const size_t len = (size_t)(nl - (pageBuf + pos)) + 1u;
+            if (pageBuf[pos] == 'E' && pageBuf[pos + 1] == ' ') {
+                crc = TestCrc16Ccitt(crc, pageBuf + pos, len);
+                if (len != 86u) ++badWidth;
+                ++lines;
+            } else if (std::strncmp(pageBuf + pos, "[trace] end n=", 14) == 0) {
+                unsigned n = 0, c = 0;
+                if (std::sscanf(pageBuf + pos, "[trace] end n=%u crc=0x%x", &n, &c) == 2) {
+                    tailN = n;
+                    tailCrc = c;
+                }
+            }
+            pos += len;
+        }
+        Check(lines == 4u, "v116 trace: the page prints exactly the four v116 events");
+        Check(badWidth == 0u, "v116 trace: every v116 event stays an 86-byte E line");
+        Check(tailN == 4u, "v116 trace: the tail reports the printed count");
+        Check(tailCrc == (UINT32)crc, "v116 trace: the tail CRC16 matches the v116 E lines");
+    }
+    DebugTrace::Enable(false);
+    DebugTrace::Clear();
+}
+
 INT32 main()
 {
     AdapterCallsKit();
@@ -2308,6 +4384,23 @@ INT32 main()
     A650SmmuPageTableOnDemand();
     A650SmmuPageTableMidMapExhaustion();
     A650SmmuLiveVerifyAndFaultDump();
+    /* GAP-22 Phase 2：每进程地址空间 */
+    A650SmmuProcVmAsidAllocator();
+    A650SmmuSharedKernelSubtree();
+    A650CpSameVmFastPath();
+    A650CpCrossVmSwitching();
+    A650CpDrainTimeoutFailClosed();
+    A650BoArenaPerVmIsolation();
+    A650SmmuTlbiAsidOnly();
+    A650CpQuiesceDetach();
+    A650SmmuProcVmCapacityAndChurn();
+    /* v115 新特性回归 */
+    A650SmmuMapExtentsVm();
+    A650SmmuPageTableLut();
+    A650CpWptrGmuLostFailsClosed();
+    A650CpVmSwitchFence();
+    A650BoArenaLookupMany();
+    A650BoArenaMaintPins();
     A650MemoryRegions();
     A650LayoutContract();
     A650LogPolicyWaitFencePoll();
@@ -2330,6 +4423,17 @@ INT32 main()
     A650CpFenceProgressUnready();
     A650IrqLifecycle();
     A650CpStatusReportsIrqCounters();
+    /* v116（GPU Phase 2）：CP 环内切表 + SMMU P1 + manifest/状态页/退休去重 + trace */
+    A650SmmuCpTableEncoding();
+    A650CpInRingTableSwitch();
+    A650CpTableSwitchProbe();
+    A650SmmuLargePages();
+    A650SmmuL3Reclaim();
+    A650PtPoolPreGrow();
+    A650BoArenaScopedManifest();
+    A650StatusPageSeqlock();
+    A650CpRetireDedup();
+    TestTraceV116Events();
     PublishIrqStatsExport();
     TestDebugUtilV2();
     TestDebugTrace();

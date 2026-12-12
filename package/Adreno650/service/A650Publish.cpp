@@ -5,15 +5,15 @@
 #include "A650Accelerator.h"
 #include "A650Abi.h"
 #include "A650BoArena.h"
+#include "A650StatusPage.h"   /* v116 seqlock 写入器：内核与 host 单测共用的唯一实现 */
+#include "A650Retire.h"       /* v116 退休去重判据：内核与 host 单测共用的唯一实现 */
 #include "GpuDevice.h"
 #include "DebugUtil/DebugUtil.h"
 /* ISR 记账（irq/A650Irq.cpp）：dagu_gpu_get_irq_stats() 的读源。本头不引 kern 头，
  * 所以两个构建（内核 / host 单测）都能直接用。 */
 #include "A650IrqShared.h"
-/* 插件槽 VA 的编译期守卫（下面 kPluginSlotSpecs 的 static_assert 要用 kL3Slots）：
- * 13 槽共 2048 MiB 的插件窗必须装得进页表池的 2 MiB L3 槽位。 */
-#include "A650SmmuPageTable.h"
-
+/* GAP-22 Phase 2：每连接 VA 窗的编译期守卫只需要 A650ServiceState.h 里的
+ * kClientVaStart/kClientVaSize（13 槽切窗时代对 kL3Slots 的依赖已随切窗一起删除）。 */
 #ifdef DAGU_GPU_KERNEL
 
 #ifdef DAGU_GPU_KERNEL
@@ -31,6 +31,17 @@
 #include <kern/task.h>                          /* task_pid()                    —— kern/task.h:1261 */
 #include <mach/mach_time.h>                     /* mach_absolute_time()          —— mach_time.h:55 */
 #include <kern/clock.h>                         /* absolutetime_to_nanoseconds() —— clock.h:242 */
+/* v116：退休线程与等待者的阻塞原语（assert_wait_timeout / thread_block /
+ * kernel_thread_start / IOLockSleep）。风格照 cp/A650Submit.cpp 的 FenceSleepOnce。 */
+#include <kern/sched_prim.h>                    /* assert_wait_timeout / thread_block */
+#include <kern/thread.h>                        /* kernel_thread_start / thread_deallocate */
+#include <mach/clock_types.h>                   /* NSEC_PER_MSEC */
+/* 启动参数解析 **不要在这里重复声明**：上面的 <IOKit/IOPlatformExpert.h> 已经把
+ * <pexpert/pexpert.h> 的官方声明拉进来（pexpert.h:347
+ * `extern boolean_t PE_parse_boot_argn(const char *, void *, int)`）。
+ * extern "C" 下参数相同、只差返回值（BOOL=bool vs boolean_t=int）不能重载，
+ * 本地再声明一次会直接编译失败（内核实测：functions that differ only in their
+ * return type cannot be overloaded）。 */
 #endif
 #include "A650ServiceState.h"
 #include "A650Diag.h"
@@ -64,65 +75,549 @@ A650BoArena gArena{};
 GpuDevice *gDevice = nullptr;
 UINT32 gFenceSeq = 0;
 
-extern "C" void proc_name(int pid, void *buf, int size);
-
-/* 多客户端插件槽位表（对齐 SM8250_UniXNU-tb371fc：单 CB0/TTBR0 + 驱动侧划窗隔离）。
- * 13 槽在 32 位 4 GiB GPU VA 内刚好铺满 0x80000000..0x1_00000000（= 32-bit L1[2]/L1[3]，
- * 避开内核/自检低地址窗）：
- *   slot 0     : 0x80000000 + 512 MiB → 0x80000000..0xA0000000（backboardd 优先）
- *   slot 1..12 : 各 128 MiB，0xA0000000 连续排到 0xF8000000，末槽止于 0x1_00000000
- * 总插件 VA = 512 + 12*128 = 2048 MiB = 1024 张 2 MiB L3 表。 */
+/* =====================================================================================
+ * v116 Phase 2：每作业退休队列 + WaitFence 去重 + 4 KiB 只读状态页
+ * =====================================================================================
+ * v115b 真机 Perfetto 的头号瓶颈：`CacheMaint` 在 3.3 s 窗口里占 2.63 s（85%+ CPU）。
+ * 结构原因是三件事叠在一起：
+ *   ① 每次 Submit 之前无条件对**本连接全部**导入 BO 做全量 `dc civac`；
+ *   ② Submit 之后 Turnip/显示端每帧还要调 3~4 次 WaitFence，每次又全量刷一遍；
+ *   ③ 这几次调用之间没有任何去重，同一批像素可能被刷 4 遍。
+ * v116 的对策，一一对应：
+ *   ① manifest（方法 19）在提交时就把"这一笔碰了哪些 BO 的哪些页、是读还是写"给全，
+ *      于是只需按子区间刷（A650BoArena::PublishImportedScoped / AcquireImportedScoped）；
+ *   ② 退休时按**作业**处理：提交时登记、退休时执行，一条提交只刷一次；
+ *   ③ `gSoftwareRetired` 水位 + 单线程串行标志：同一批 fence 只做一次，
+ *      后到的线程做一次整数比较就 0 µs 返回。
+ *
+ * 锁序（这条是死锁红线，必须记牢）：
+ *   `gRetireLock` 是**叶子之后的第一层**：进它之前先读 `cp->FenceProgress()` /
+ *   `cp->IsPoisoned()`（两者都不拿任何锁，只做 atomic/volatile 读），并且**绝不**
+ *   在持有 `gRetireLock` 的情况下进 `cp.dispatch_lock_`。真正的 cache 维护
+ *   （`gArena.AcquireImportedScoped`，内部会拿 arena 锁）一律在锁**外**做。
+ *   这样 arena 锁 / dispatch 锁 / retire 锁三者之间不存在任何反向边，AB-BA 不可能。
+ */
 namespace {
-struct PluginSlotSpec {
-    UINT64 vaStart;
-    UINT64 vaSize;
-};
-constexpr PluginSlotSpec kPluginSlotSpecs[kMaxPluginClients] = {
-    { 0x80000000ull, 512ull << 20 }, /* slot  0: 512 MiB (preferred for backboardd) */
-    { 0xA0000000ull, 128ull << 20 }, /* slot  1: 128 MiB */
-    { 0xA8000000ull, 128ull << 20 }, /* slot  2: 128 MiB */
-    { 0xB0000000ull, 128ull << 20 }, /* slot  3: 128 MiB */
-    { 0xB8000000ull, 128ull << 20 }, /* slot  4: 128 MiB */
-    { 0xC0000000ull, 128ull << 20 }, /* slot  5: 128 MiB */
-    { 0xC8000000ull, 128ull << 20 }, /* slot  6: 128 MiB */
-    { 0xD0000000ull, 128ull << 20 }, /* slot  7: 128 MiB */
-    { 0xD8000000ull, 128ull << 20 }, /* slot  8: 128 MiB */
-    { 0xE0000000ull, 128ull << 20 }, /* slot  9: 128 MiB */
-    { 0xE8000000ull, 128ull << 20 }, /* slot 10: 128 MiB */
-    { 0xF0000000ull, 128ull << 20 }, /* slot 11: 128 MiB */
-    { 0xF8000000ull, 128ull << 20 }, /* slot 12: 128 MiB → 止于 0x1_00000000 */
+
+constexpr UINT32 kRetireRingCap   = 128;   /* 退休环槽位（静态 BSS，**绝不放内核栈**） */
+constexpr UINT32 kRetireWritesMax = 16;    /* 每作业记录的 GPU-WRITE 条目上限 */
+constexpr UINT32 kRetireCompCap   = 8;     /* 环满时降级补偿表的槽位 */
+constexpr UINT32 kRetireSliceMs   = 20;    /* 退休线程的兜底节拍（被 ISR 唤醒则立刻提前） */
+
+/* 一笔已签发、尚未做退休后 cache 维护的作业。
+ * `writes[]` 只存 `access & 2u`（GPU WRITE）的条目 —— 纯读的东西在退休时不需要让
+ * CPU 看见任何变化，存进来只是浪费空间。 */
+struct PendingRetireJob {
+    BOOL valid;
+    UINT32 fence;
+    const VOID *owner;           /* AGXDeviceUserClient*，只做**指针比较**，绝不解引用 */
+    BOOL full_acquire;           /* 非 manifest 提交 / 写条目超上限 ⇒ 退回全量路径 */
+    UINT32 write_count;          /* 0..kRetireWritesMax */
+    ScopedAccess writes[kRetireWritesMax];
 };
 
-/* 编译期守卫（改动任一侧都会在这里断掉，而不是真机上跑出“槽位没覆盖/越界”）：
- *  1) 表必须**完整补满** kMaxPluginClients 项（不靠隐式零初始化），否则 vaSize==0 的槽位
- *     会拿到 0 长度窗口；
- *  2) 每项非零、2 MiB 对齐、严格从 0x80000000 连续排布（无洞无重叠），收在 4 GiB；
- *  3) 插件窗总 VA 必须是 2048 MiB，且换算成 2 MiB 块数装得进 A650SmmuPageTable::kL3Slots。 */
-constexpr bool PluginSlotSpecsValid(UINT32 i, UINT64 expect)
+/* 环满时的降级补偿：那一笔的精确写集合已经丢了，退休到它的 fence 时退回**全量**
+ * acquire（全量是精确的超集，所以正确；代价只是那一笔多刷一点）。 */
+struct RetireComp {
+    BOOL valid;
+    const VOID *owner;
+    UINT32 fence;                /* 触发点：hw_retired 越过它时做一次全量 */
+};
+
+PendingRetireJob gRetireRing[kRetireRingCap]{};
+RetireComp       gRetireComp[kRetireCompCap]{};
+UINT32 gRetireHead      = 0;     /* 最老作业的下标（FIFO：fence 单调递增） */
+UINT32 gRetireCount     = 0;
+UINT32 gSoftwareRetired = 0;     /* 已完成 cache 维护的最高 fence（水位） */
+BOOL   gRetireInFlight  = FALSE; /* 有线程正在锁外做维护：其它线程等它，别重复刷 */
+UINT64 gRetireJobs      = 0;     /* 真正处理过的作业数（遥测） */
+UINT64 gStatusPub       = 0;     /* 状态页 seqlock 发布次数（遥测） */
+UINT32 gRetireDegraded  = 0;     /* 环满而降级为全量补偿的作业数（正常应为 0） */
+IOLock *gRetireLock     = nullptr;
+volatile UINT32 gRetireWorkerRun = 0;   /* 退休线程的存活标志 */
+volatile UINT32 gRetireWake      = 0;   /* 退休线程/等待者的事件令牌（只取地址用） */
+
+/* 特性开关（`dagu-gpu-manifest` / `-manifest-seed` / `-status-page`，默认全开）。 */
+BOOL gManifestOn    = TRUE;
+BOOL gManifestSeedOn = TRUE;
+BOOL gStatusPageOn  = TRUE;
+
+/* 4 KiB 只读状态页：内核自己分配、清零，`clientMemoryForType` 只读映射出去。
+ * `gStatusLine` 是同一块内存的字/结构视图（seqlock 写）。 */
+IOBufferMemoryDescriptor *gStatusPage = nullptr;
+volatile abi::SharedStatus *gStatusLine = nullptr;
+
+VOID RetireLockAcquire()
 {
-    return (i == kMaxPluginClients)
-               ? (expect == 0x100000000ull)
-               : (kPluginSlotSpecs[i].vaSize != 0 &&
-                  kPluginSlotSpecs[i].vaStart == expect &&
-                  (kPluginSlotSpecs[i].vaStart & 0x1fffffull) == 0 &&
-                  (kPluginSlotSpecs[i].vaSize & 0x1fffffull) == 0 &&
-                  PluginSlotSpecsValid(i + 1, expect + kPluginSlotSpecs[i].vaSize));
+    if (gRetireLock) IOLockLock(gRetireLock);
 }
-constexpr UINT64 PluginSlotSpecsTotal(UINT32 i)
+
+VOID RetireLockRelease()
 {
-    return (i == kMaxPluginClients) ? 0ull
-                                    : (UINT64)kPluginSlotSpecs[i].vaSize + PluginSlotSpecsTotal(i + 1);
+    if (gRetireLock) IOLockUnlock(gRetireLock);
 }
-static_assert(sizeof(kPluginSlotSpecs) / sizeof(kPluginSlotSpecs[0]) == kMaxPluginClients,
-              "kPluginSlotSpecs must be fully populated for every kMaxPluginClients slot");
-static_assert((UINT32)kMaxPluginClients == 13u,
-              "13 slots: 512 MiB + 12 x 128 MiB = 2048 MiB of plugin VA in 0x80000000..0x1_00000000");
-static_assert(PluginSlotSpecsValid(0, 0x80000000ull),
-              "plugin slot specs must be non-zero, 2 MiB aligned, gap-free/overlap-free, end at 4 GiB");
-static_assert(PluginSlotSpecsTotal(0) == (2048ull << 20),
-              "plugin VA total must be 2048 MiB (512 MiB + 12 x 128 MiB)");
-static_assert((PluginSlotSpecsTotal(0) >> 21) <= (UINT64)A650SmmuPageTable::kL3Slots,
-              "plugin VA needs more 2 MiB L3 tables than A650SmmuPageTable::kL3Slots provides");
+
+/* 把当前水位按 seqlock 严格顺序写进状态页。**必须在 gRetireLock 内调用**：
+ * 这样"seq 变奇 → 写 payload → seq 变偶"与软件水位的推进是同一批原子事件的顺序，
+ * 用户态永远读不到"半个快照"。
+ *
+ * 顺序参考官方 NativeAdrenoPublish.cpp:254-274：seq+1（奇）→ RELEASE 栅栏 →
+ * 逐字段 RELAXED 写 → seq+2（偶）RELEASE。用户态看到**偶数** seq 才算有效快照。 */
+VOID PublishSharedStatusLocked(UINT32 issued, UINT32 retired, bool poisoned)
+{
+    volatile abi::SharedStatus *p = gStatusLine;
+    if (!p) return;
+    UINT32 flags = 0;
+    if (poisoned) {
+        flags |= (UINT32)abi::kStatusPoisoned;
+    } else if (__atomic_load_n(&irq::gIrqReady, __ATOMIC_RELAXED)) {
+        /* 真中断在供 retire 事件：用户态可以据此决定"继续睡/改为轮询"。 */
+        flags |= (UINT32)abi::kStatusIrqRetire;
+    }
+    /* fault_epoch / suspends 直接取 CP 的计数器（纯 CPU 侧计数，不碰 MMIO）。
+     * recovery_epoch 这一代还没有 GPU 复位通道，按官方语义填 0 = 从未恢复过。 */
+    UINT64 faults = 0, suspends = 0;
+    GpuDevice *dev = __atomic_load_n(&gDevice, __ATOMIC_ACQUIRE);
+    GpuCp *cp = dev ? dev->Cp() : nullptr;
+    if (cp) cp->Status(&faults, &suspends);
+
+    /* 顺序（seq 奇 → payload → seq 偶）只有一个实现：A650StatusPage.h 的
+     * PublishStatusSnapshot()。host 单测直接对同一函数钉时序，避免"两处拷贝各写一遍"。 */
+    PublishStatusSnapshot(p, flags, issued, retired,
+                          (UINT32)faults, (UINT32)suspends);
+    ++gStatusPub;
+}
+
+/* 登记一条"这一笔的精确写集合丢了"的降级记录（**锁内**调用）。
+ * 同一个 owner 多条合并到**最小**的 fence：全量 acquire 与 fence 无关（它刷的是
+ * 全部映射），所以在最早的那个 fence 触发最保守。 */
+VOID AddCompensationLocked(const VOID *owner, UINT32 fence)
+{
+    if (!owner) return;
+    for (UINT32 i = 0; i < kRetireCompCap; ++i) {
+        if (gRetireComp[i].valid && gRetireComp[i].owner == owner) {
+            if ((INT32)(fence - gRetireComp[i].fence) < 0) gRetireComp[i].fence = fence;
+            return;
+        }
+    }
+    for (UINT32 i = 0; i < kRetireCompCap; ++i) {
+        if (gRetireComp[i].valid) continue;
+        gRetireComp[i].valid = TRUE;
+        gRetireComp[i].owner = owner;
+        gRetireComp[i].fence = fence;
+        return;
+    }
+    /* 补偿表也满了（128 笔在途 + 9 个不同 owner 同时溢出 ⇒ CP 已经死到不行）。
+     * 丢掉**最晚**的触发点（保留最早的，最保守），并把这件事计数暴露出去。 */
+    UINT32 pick = 0;
+    for (UINT32 i = 1; i < kRetireCompCap; ++i) {
+        if ((INT32)(gRetireComp[i].fence - gRetireComp[pick].fence) > 0) pick = i;
+    }
+    gRetireComp[pick].owner = owner;
+    gRetireComp[pick].fence = fence;
+    ++gRetireDegraded;
+}
+
+/* 退休线程：被 ISR（`&irq::gFenceEvent` 的 thread_wakeup）或 20 ms 兜底节拍唤醒，
+ * 醒来就推进一次退休。这样每次 CP_CACHE_FLUSH_TS 一响，scoped 维护在几十微秒内
+ * 就做完了，用户态读状态页 0 陷入即可见。 */
+VOID GpuRetireThread(VOID *, wait_result_t)
+{
+    while (__atomic_load_n(&gRetireWorkerRun, __ATOMIC_ACQUIRE)) {
+        assert_wait_timeout((event_t)(UINTPTR)&irq::gFenceEvent, THREAD_UNINT,
+                            kRetireSliceMs, NSEC_PER_MSEC);
+        (void)thread_block(THREAD_CONTINUE_NULL);
+        RetireCompletedJobs();
+    }
+    __atomic_store_n(&gRetireWake, 0u, __ATOMIC_RELEASE);
+}
+
+/* 读三个 boot-arg（默认全开），并建退休锁、分配状态页。只调用一次（PublishAccelerator）。 */
+VOID InitV116RetireQueue()
+{
+    INT32 v = 0;
+    gManifestOn = PE_parse_boot_argn("dagu-gpu-manifest", &v, sizeof(v)) ? (v != 0) : TRUE;
+    /* seed 依赖 manifest：manifest 一关，方法 19 根本不会被调用，seed 也就没有意义。 */
+    gManifestSeedOn = gManifestOn &&
+                      (PE_parse_boot_argn("dagu-gpu-manifest-seed", &v, sizeof(v)) ? (v != 0)
+                                                                                  : TRUE);
+    gStatusPageOn = PE_parse_boot_argn("dagu-gpu-status-page", &v, sizeof(v)) ? (v != 0) : TRUE;
+
+    if (!gRetireLock) {
+        gRetireLock = IOLockAlloc();
+        if (!gRetireLock) {
+            LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+                      "v116: retire lock allocation failed; falling back to full cache maint\n");
+        }
+    }
+    /* ---- 4 KiB 只读状态页 ----
+     * `inTaskWithOptions(kernel_task, InOut, 4096, 4096)`：页归这个描述符自己
+     * （v110 的 pmap_assert_free 教训：绝不用裸物理页去建用户映射）。
+     * 分配后**必须清零**：getBytesNoCopy() 拿到的是未初始化的页缓存，magic/version
+     * 之后写，其余字段必须先是 0（用户态可能在我们写第一版之前就来读）。 */
+    if (gStatusPageOn && !gStatusPage) {
+        IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, kIODirectionInOut, 4096, 4096);
+        if (!bmd) {
+            gStatusPageOn = FALSE;
+            LOG_WARN(TAG_GPU, GPU_PUBLISH,
+                     "v116: status page allocation failed; disabling dagu-gpu-status-page\n");
+        } else {
+            void *bytes = bmd->getBytesNoCopy();
+            if (!bytes) {
+                bmd->release();
+                gStatusPageOn = FALSE;
+                LOG_WARN(TAG_GPU, GPU_PUBLISH, "v116: status page has no kernel view; disabled\n");
+            } else {
+                __builtin_memset(bytes, 0, 4096);
+                volatile abi::SharedStatus *line =
+                    static_cast<volatile abi::SharedStatus *>(bytes);
+                /* 首页即整块结构（64 B）；其余页保持 0，留给后续版本扩字段。 */
+                line->magic   = (UINT32)abi::kStatusPageMagic;
+                line->version = (UINT32)abi::kStatusPageVer;
+                line->seq     = 0;
+                gStatusPage = bmd;
+                gStatusLine = line;
+            }
+        }
+    }
+    LOG_INFO(TAG_GPU, GPU_PUBLISH,
+             "v116: manifest=%u seed=%u status_page=%u retire_ring=%u (dagu-gpu-manifest/-manifest-seed/-status-page)\n",
+             gManifestOn ? 1u : 0u, gManifestSeedOn ? 1u : 0u, gStatusPageOn ? 1u : 0u,
+             (UINT32)kRetireRingCap);
+}
+
+/* 起退休线程（PublishService 成功之后调，只起一次）。 */
+VOID StartV116RetireWorker()
+{
+    if (__atomic_exchange_n(&gRetireWorkerRun, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    thread_t worker = THREAD_NULL;
+    const kern_return_t created = kernel_thread_start(GpuRetireThread, nullptr, &worker);
+    if (created != KERN_SUCCESS) {
+        __atomic_store_n(&gRetireWorkerRun, 0u, __ATOMIC_RELEASE);
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+                  "v116: retire worker refused rc=%d; WaitFence will retire inline\n",
+                  (INT32)created);
+        return;
+    }
+    /* 启动者的引用立刻交还：停止路径靠 gRetireWorkerRun，不做 join（XNU 没有这个 API）。 */
+    thread_deallocate(worker);
+    LOG_INFO(TAG_GPU, GPU_PUBLISH,
+             "v116: retire worker started (slice=%u ms, event=irq::gFenceEvent)\n",
+             (UINT32)kRetireSliceMs);
+}
+
+} // namespace
+
+/* 提交登记：把"这一笔写了哪些 BO 的哪些页"记进退休环。
+ * 调用点：SubmitCore 成功拿到 out.fence 之后（**在** gArena 的锁之外）。 */
+VOID RecordSubmittedJob(UINT32 fence, const VOID *owner, BOOL manifest_complete,
+                        const ScopedAccess *accesses, UINT32 access_count)
+{
+    if (!fence || !owner) return;   /* fence 0 = 没签出去；owner 0 = 内核内部缓冲 */
+
+    /* 先把"这一笔会不会退化"算清楚：写条目计数在锁外做，避免占着锁扫 40 条。 */
+    BOOL full = FALSE;
+    UINT32 writes = 0;
+    if (!manifest_complete || !accesses || !access_count) {
+        full = TRUE;
+    } else {
+        for (UINT32 i = 0; i < access_count; ++i) {
+            if (!(accesses[i].access & 2u)) continue;
+            if (++writes > kRetireWritesMax) { full = TRUE; break; }
+        }
+        if (full) writes = 0;
+    }
+
+    RetireLockAcquire();
+    if (gRetireCount < kRetireRingCap) {
+        PendingRetireJob &j = gRetireRing[(gRetireHead + gRetireCount) % kRetireRingCap];
+        j.valid        = TRUE;
+        j.fence        = fence;
+        j.owner        = owner;
+        j.full_acquire = full;
+        j.write_count  = 0;
+        if (!full) {
+            UINT32 k = 0;
+            for (UINT32 i = 0; i < access_count && k < writes; ++i) {
+                if (!(accesses[i].access & 2u)) continue;
+                j.writes[k++] = accesses[i];
+            }
+            j.write_count = k;
+        }
+        ++gRetireCount;
+        RetireLockRelease();
+        return;
+    }
+    RetireLockRelease();
+
+    /* 环满：先**同步推进一次退休**腾槽（这是正常路径：GPU 稍微落后一点就能腾出）。 */
+    RetireCompletedJobs();
+
+    RetireLockAcquire();
+    if (gRetireCount < kRetireRingCap) {
+        PendingRetireJob &j = gRetireRing[(gRetireHead + gRetireCount) % kRetireRingCap];
+        j.valid        = TRUE;
+        j.fence        = fence;
+        j.owner        = owner;
+        j.full_acquire = full;
+        j.write_count  = 0;
+        if (!full) {
+            UINT32 k = 0;
+            for (UINT32 i = 0; i < access_count && k < writes; ++i) {
+                if (!(accesses[i].access & 2u)) continue;
+                j.writes[k++] = accesses[i];
+            }
+            j.write_count = k;
+        }
+        ++gRetireCount;
+        RetireLockRelease();
+        return;
+    }
+    /* 推进之后仍然满（128 笔在途 ⇒ CP 已经落后一秒以上）：这一笔降级为全量补偿。
+     * 精确写集合丢掉，但退休到它的 fence 时会做一次全量 acquire（超集 ⇒ 正确）。 */
+    AddCompensationLocked(owner, fence);
+    RetireLockRelease();
+}
+
+/* 退休：把 `fence <= hw_retired` 的作业逐个做 scoped cache 维护。
+ *
+ * 这是 v116 的核心去重点。三个调用点（SubmitCore 登记前腾槽 / WaitFence 等完 /
+ * 退休线程被中断唤醒）都走它，而它在"已经追平"时只做一次整数比较就返回。 */
+VOID RetireCompletedJobs()
+{
+    GpuDevice *dev = __atomic_load_n(&gDevice, __ATOMIC_ACQUIRE);
+    GpuCp *cp = dev ? dev->Cp() : nullptr;
+    UINT32 issued = 0;
+    UINT32 hw = 0;
+    const BOOL have = (cp != nullptr) && cp->FenceProgress(&issued, &hw);
+    const bool poisoned = (cp != nullptr) && cp->IsPoisoned();
+    if (!have) {
+        /* 给不出可信进度（未就绪 / 已中毒 / memptrs 没分配）：**绝不推进水位**，
+         * 只把当前快照发布出去 —— 用户态因此能看到"卡在哪一个 fence"。 */
+        RetireLockAcquire();
+        const UINT32 sw = gSoftwareRetired;
+        PublishSharedStatusLocked(issued, sw, TRUE);
+        RetireLockRelease();
+        return;
+    }
+
+    RetireLockAcquire();
+    /* ---- 快路径：0 µs ----
+     * 3~4 次 WaitFence 里只有第一次真的需要做事；后面几次 hw 没前进、或者退休线程
+     * 已经把它做完了，这里一次比较就返回（v115b 每次都要全量刷一遍）。 */
+    if (!RetireTargetAdvanced(gSoftwareRetired, hw)) {
+        const UINT32 sw = gSoftwareRetired;
+        PublishSharedStatusLocked(issued, sw, poisoned);
+        RetireLockRelease();
+        return;
+    }
+    /* ---- 单线程串行 ----
+     * 4 个 WaitFence 线程同时醒来时只让一个真的做；其余在这个事件上等它做完，
+     * 然后回到上面的快路径 0 µs 返回。没有这一步，4 个线程会对同一批 fence 各刷一遍
+     * —— 正是 v115b 2.63 s 的复现条件。 */
+    while (gRetireInFlight) {
+        /* 锁没建起来（IOLockAlloc 失败，已经 ERROR 过一次）⇒ 退化成并发做：
+         * 重复刷 cache 只是慢，不会错（每次刷都是幂等的 clean+invalidate）。 */
+        if (!gRetireLock) break;
+        IOLockSleep(gRetireLock, (void *)&gRetireInFlight, THREAD_UNINT);
+    }
+    gRetireInFlight = TRUE;
+    /* 变成领导线程之后**立刻重读一次水位**：等锁的这一段时间里，退休线程或前一个
+     * 领导线程可能已经把它的 target 处理完了。不重读会用过时的 target 白跑一轮，
+     * 更糟的是收尾时可能把已经推进的水位往回拨。 */
+    {
+        UINT32 i3 = 0, r3 = 0;
+        if (cp->FenceProgress(&i3, &r3)) {
+            issued = i3;
+            hw = r3;
+        }
+    }
+    if (!RetireTargetAdvanced(gSoftwareRetired, hw)) {
+        const UINT32 sw = gSoftwareRetired;
+        gRetireInFlight = FALSE;
+        PublishSharedStatusLocked(issued, sw, poisoned);
+        IOLockWakeup(gRetireLock, (void *)&gRetireInFlight, false);
+        RetireLockRelease();
+        return;
+    }
+
+    UINT32 target = hw;
+    for (;;) {
+        BOOL consumed   = FALSE;
+        BOOL have_job   = FALSE;
+        BOOL full       = FALSE;
+        const VOID *owner = nullptr;
+        UINT32 wcount   = 0;
+        const VOID *comp_owner = nullptr;
+        BOOL have_comp  = FALSE;
+        /* 一次只摘一笔作业：ScopedAccess[16] = 512 B 是这条路径的**全部**栈开销
+         * （8 笔一起拷会是 4.3 KiB，足够把 16 KiB 内核栈顶掉三分之一）。 */
+        ScopedAccess writes[kRetireWritesMax];
+
+        /* 顺手重读一次水位：这一轮里 GPU 可能又完成了几笔，省掉后面的轮次。 */
+        UINT32 i2 = 0, r2 = 0;
+        if (cp->FenceProgress(&i2, &r2) && (INT32)(r2 - target) > 0) {
+            issued = i2;
+            target = r2;
+        }
+
+        if (gRetireCount) {
+            const PendingRetireJob &j = gRetireRing[gRetireHead];
+            if ((INT32)(target - j.fence) >= 0) {
+                consumed = TRUE;
+                have_job = j.valid;
+                owner    = j.owner;
+                full     = j.full_acquire;
+                wcount   = j.write_count > kRetireWritesMax ? kRetireWritesMax : j.write_count;
+                if (have_job && !full && wcount) {
+                    for (UINT32 k = 0; k < wcount; ++k) writes[k] = j.writes[k];
+                }
+                /* 出环。**作废的作业也必须出环**，否则它会卡住水位（CancelOwnerRetireJobs
+                 * 只是把 valid 清掉，不能从环中间摘）。 */
+                gRetireRing[gRetireHead].valid = FALSE;
+                gRetireHead = (gRetireHead + 1u) % kRetireRingCap;
+                --gRetireCount;
+            }
+        }
+        if (!consumed) {
+            /* 环里已经没有可退休的作业：先看降级补偿表，再决定推进水位。 */
+            for (UINT32 i = 0; i < kRetireCompCap; ++i) {
+                if (!gRetireComp[i].valid) continue;
+                if ((INT32)(target - gRetireComp[i].fence) < 0) continue;
+                comp_owner = gRetireComp[i].owner;
+                gRetireComp[i].valid = FALSE;
+                have_comp = TRUE;
+                break;
+            }
+            if (!have_comp) {
+                /* 所有 fence <= target 的作业都处理完了（环里剩下的 fence 都 > target，
+                 * 降级表也没有到期项）⇒ 水位推进到 target。
+                 * **单调**：任何情况下都不允许把水位往回拨（并发的 follower 可能带着
+                 * 一个更早读到的 target 走到这里，回拨会让已经刷过的 fence 再被"未完成"）。 */
+                gSoftwareRetired = RetireWatermarkNext(gSoftwareRetired, target);
+                break;
+            }
+        }
+        RetireLockRelease();
+        /* ---- 锁外做真正的 cache 维护（可能阻塞、可能抢占、可能刷几万页） ---- */
+        if (consumed) {
+            if (have_job) {
+                if (full) {
+                    /* 非 manifest 提交：退回 v115b 的全量路径（正确性优先）。 */
+                    gArena.AcquireImportedWritesFor(owner);
+                } else if (wcount) {
+                    /* 只刷这一笔真的写过的页 —— v116 省下来的主要部分。 */
+                    gArena.AcquireImportedScoped(owner, writes, wcount, TRUE);
+                }
+                /* wcount == 0：这一笔没有任何 GPU 写（纯读提交）⇒ 0 维护，什么都不做。 */
+            }
+            /* have_job == FALSE（owner 已关闭 / 被作废）：什么都不用做。 */
+        } else {
+            gArena.AcquireImportedWritesFor(comp_owner);   /* 降级：全量超集 */
+        }
+        RetireLockAcquire();
+        ++gRetireJobs;
+    }
+    gRetireInFlight = FALSE;
+    PublishSharedStatusLocked(issued, gSoftwareRetired, poisoned);
+    /* 唤醒等待者（follower 与退休线程共用这个条件变量；广播是安全的）。 */
+    IOLockWakeup(gRetireLock, (void *)&gRetireInFlight, false);
+    RetireLockRelease();
+}
+
+/* 关连接**之前**调：把这个 owner 名下还没退休的作业全部作废并清掉降级补偿项。
+ *
+ * 为什么不能省：`owner` 是 AGXDeviceUserClient*，对象 free 之后环里那条记录就是一个
+ * 悬空指针。虽然退休路径只做**指针比较**（不解引用，所以不会 UAF），但地址被新连接
+ * 复用时会拿别人的写集合去刷别人的 BO —— 刷是安全的，只是白干活且日志会骗人。
+ * 顺手推进一次退休，让"这个连接最后的几笔"有机会正常做完。 */
+VOID CancelOwnerRetireJobs(const VOID *owner)
+{
+    if (!owner) return;
+    RetireLockAcquire();
+    for (UINT32 i = 0; i < kRetireRingCap; ++i) {
+        if (gRetireRing[i].valid && gRetireRing[i].owner == owner) {
+            gRetireRing[i].valid = FALSE;
+            gRetireRing[i].write_count = 0;
+        }
+    }
+    for (UINT32 i = 0; i < kRetireCompCap; ++i) {
+        if (gRetireComp[i].valid && gRetireComp[i].owner == owner) gRetireComp[i].valid = FALSE;
+    }
+    RetireLockRelease();
+    /* 环外推进一次：GPU 已经完成的那些笔现在就该刷（否则这个连接关完以后，
+     * 那些 fence 永远不会再有人来退休）。 */
+    RetireCompletedJobs();
+    LOG_DEBUG(TAG_GPU, GPU_PUBLISH, "v116: retire jobs cancelled for owner=%p\n", owner);
+}
+
+/* 遥测读源（dagu_gpu_get_v116_stats 用）。 */
+VOID RetireQueueStats(UINT64 *retire_jobs, UINT64 *status_pub, UINT32 *pending,
+                      UINT32 *software_retired, UINT32 *degraded)
+{
+    RetireLockAcquire();
+    const UINT64 jobs = gRetireJobs;
+    const UINT64 pubs = gStatusPub;
+    const UINT32 pend = gRetireCount;
+    const UINT32 sw   = gSoftwareRetired;
+    RetireLockRelease();
+    if (retire_jobs) *retire_jobs = jobs;
+    if (status_pub) *status_pub = pubs;
+    if (pending) *pending = pend;
+    if (software_retired) *software_retired = sw;
+    if (degraded) *degraded = __atomic_load_n(&gRetireDegraded, __ATOMIC_RELAXED);
+}
+
+/* 特性位（`dagu_gpu_get_v116_stats` 的 flags）：
+ *   bit0 status_page_on, bit1 manifest_on, bit2 manifest_seed_on。 */
+UINT32 V116FeatureFlags()
+{
+    return (gStatusPageOn ? 1u : 0u) | (gManifestOn ? 2u : 0u) | (gManifestSeedOn ? 4u : 0u);
+}
+
+/* `clientMemoryForType` 的 4 KiB 只读状态页入口（`abi::kStatusPageType` = 'STAT'）。
+ * 成功时**已经** retain 过一次，引用交给 IOKit 消费（与 mailbox 那条路径同一套规矩）。 */
+BOOL StatusPageDescriptor(IOMemoryDescriptor **md, IOOptionBits *options)
+{
+    if (!md) return FALSE;
+    *md = nullptr;
+    if (!gStatusPageOn || !gStatusPage || !gStatusLine) return FALSE;
+    gStatusPage->retain();
+    *md = gStatusPage;
+    /* 只读 + anywhere：状态页是内核单方面写的，用户态拿到的绝不能是可写映射
+     * （否则用户态可以伪造"某个 fence 已完成"，显示端会拿去换帧）。 */
+    if (options) *options = (IOOptionBits)(kIOMapAnywhere | kIOMapReadOnly);
+    return TRUE;
+}
+
+/* 官方声明见 bsd/sys/proc.h:281 `void proc_name(int pid, char *buf, int size)`。
+ * 这里逐字照抄：一旦某个 XNU 头把 bsd/sys/proc.h 拉进来，`void *buf` 的旧写法
+ * 会与它冲突（同名 extern "C" 函数不能只靠参数类型重载）。 */
+extern "C" void proc_name(int pid, char *buf, int size);
+
+/* 多客户端插件槽位表。GAP-22 Phase 2：**13 槽切窗已彻底拆除**。
+ *
+ * 旧模型是"单 CB0/TTBR0 + 驱动侧划窗"：整个 32 位 GPU VA 只有 2048 MiB 的插件窗，
+ * 13 个连接按 512 MiB / 128 MiB 切开，第 14 个连接只能被拒（kIOReturnBusy）。
+ * 现在每个连接有自己的 SMMU 地址空间（A650Smmu::CreateVm），于是：
+ *   - 每个连接都能用**完整 2 GiB**（kClientVaStart=0x80000000、kClientVaSize=2 GiB，
+ *     即页表 L1[2]/L1[3]），连接之间在页表层面隔离，同一 VA 互不冲突；
+ *   - 并发上限从 13 提到 64（= A650Smmu::kMaxProcVms）；
+ *   - 槽位退化成纯记账（pid/comm/VA 峰值），不再决定地址；
+ *   - 不再有 backboardd 专属槽位。 */
+namespace {
+
+/* 编译期守卫（替代已删除的 13 槽表）：每连接窗口必须是 2 MiB 对齐、非零、且整体
+ * 落在用户 L1[2..3]（0x80000000..0x1_0000_0000）之内。这三条一改就在编译期断掉。 */
+static_assert((kClientVaStart & 0x1fffffull) == 0ull,
+              "per-client VA window must be 2 MiB aligned");
+static_assert(kClientVaSize == (2ull << 30),
+              "each client gets the full 2 GiB user window (L1[2..3])");
+static_assert(kClientVaStart == 0x80000000ull,
+              "per-client window starts at 0x80000000: below that is the shared kernel subtree L1[1]");
+static_assert(kClientVaStart + kClientVaSize <= 0x100000000ull,
+              "the whole per-client window must stay inside the 32-bit GPU VA space");
 
 /* 占槽者与 VA 高水位诊断：受 gPluginSlotLock 保护，**零动态内存、零静态构造**
  * （POD 数组零初始化，不产生 __GLOBAL__sub_I_*）。只服务于真机取证，不参与任何行为判定：
@@ -166,8 +661,8 @@ void CopyPluginComm(CHAR8 *dst, UINT32 cap, const CHAR8 *src)
 }
 
 /* 爆槽诊断（MakeUserClient 拒绝 open 时调用）：**锁内**快照全部槽位的占用状态，
- * **锁外**逐行打印占槽者。每行固定格式、长度可控（≤ ~70 字符），13 槽全忙时恰好 13 行，
- * 绝不会被日志行缓冲截断；只在错误路径出现。 */
+ * **锁外**逐行打印占槽者。每行固定格式、长度可控（≤ ~70 字符），只在错误路径出现
+ * （64 槽全忙时最多 64 行，正常启动不会走到这里）。 */
 void LogPluginSlotHolders(void)
 {
     bool inUse[kMaxPluginClients]{};
@@ -181,10 +676,10 @@ void LogPluginSlotHolders(void)
         if (inUse[i]) ++used;
     }
     if (lock) IOLockUnlock(lock);
-    /* 槽 0 是 backboardd 专属：非 backboardd 客户端在槽 1..12 用尽时会被拒，
-     * 这里的 free 计数要把“槽 0 空着但不可用”与“13 槽真满”分开看。 */
+    /* GAP-22 Phase 2：没有 backboardd 专属槽了，64 个槽位完全对等。
+     * 这里列出全部持有者，用来区分"真 64 并发"与"槽位泄漏（pid 早死了还挂着）"。 */
     LOG_ERROR(TAG_GPU, GPU_PUBLISH,
-              "plugin slot holders: %u/%u in use (slot0 reserved for backboardd)\n",
+              "plugin slot holders: %u/%u in use\n",
               used, kMaxPluginClients);
     for (UINT32 i = 0; i < kMaxPluginClients; ++i) {
         if (!inUse[i]) continue;
@@ -201,39 +696,27 @@ bool PluginSlotAcquire(const CHAR8 *comm, UINT32 *outSlot, UINT64 *outVaStart, U
                        INT32 pid)
 {
     if (!outSlot || !outVaStart || !outVaSize) return false;
-    const bool isBackboard = comm && (__builtin_strcmp(comm, "backboardd") == 0);
     IOLock *const lock = PluginSlotLock();
     if (lock) IOLockLock(lock);
     UINT32 chosen = kNoPluginSlot;
-    if (isBackboard && !gPluginSlotInUse[0]) {
-        chosen = 0;
-    } else {
-        for (UINT32 i = 1; i < kMaxPluginClients; ++i) {
-            if (!gPluginSlotInUse[i]) {
-                chosen = i;
-                break;
-            }
+    /* 纯并发槽位分配（GAP-22 Phase 2）：64 个槽位无差别，谁先来谁先拿。
+     * 不再按 comm 挑槽（旧模型的 backboardd 专属槽是"划窗"时代的产物）。 */
+    for (UINT32 i = 0; i < kMaxPluginClients; ++i) {
+        if (!gPluginSlotInUse[i]) {
+            chosen = i;
+            break;
         }
     }
     if (chosen != kNoPluginSlot) {
-        const PluginSlotSpec &spec = kPluginSlotSpecs[chosen];
-        /* 硬防线：哪怕 static_assert 因构建方式没跑到，也绝不发 0 长度/非对齐窗口。 */
-        if (spec.vaSize == 0 || (spec.vaStart & 0x1fffffull) != 0) {
-            LOG_ERROR(TAG_GPU, GPU_PUBLISH,
-                      "plugin slot %u has an empty/unaligned spec (va=0x%llx+0x%llx): refusing\n",
-                      chosen, (unsigned long long)spec.vaStart,
-                      (unsigned long long)spec.vaSize);
-            if (lock) IOLockUnlock(lock);
-            return false;
-        }
         gPluginSlotInUse[chosen] = true;
         PluginSlotDiag &diag = gPluginSlotDiag[chosen];
         diag.pid = pid;
         CopyPluginComm(diag.comm, (UINT32)sizeof(diag.comm), comm);
         diag.va_peak_bytes = 0;
         *outSlot = chosen;
-        *outVaStart = spec.vaStart;
-        *outVaSize = spec.vaSize;
+        /* 每个连接独享完整 2 GiB（GAP-22 Phase 2：页表按 VM 隔离，不再划窗）。 */
+        *outVaStart = kClientVaStart;
+        *outVaSize = kClientVaSize;
     }
     if (lock) IOLockUnlock(lock);
     return chosen != kNoPluginSlot;
@@ -411,10 +894,28 @@ static IOReturn MakeUserClient(IOService *provider, task_t owningTask, void *sec
             LogPluginSlotHolders();
             return kIOReturnBusy;
         }
-        client->setPluginSlot(slot, vaStart, vaSize);
+        /* GAP-22 Phase 2：为这个连接建一个**独立 SMMU 地址空间**（CB0 上的独立根表
+         * + 独立 ASID，用户窗 0x80000000..0x1_0000_0000 完整 2 GiB）。
+         * 失败必须立刻把槽位还回去并拒绝 open —— 没有页表的连接只会把每一笔 BoMap
+         * 变成 BadArgument，不如在这里就失败（现场还能看到原因）。 */
+        UINT32 vmId = kKernelVm;
+        GpuDevice *const dev = gDevice;
+        GpuSmmu *const smmu = dev ? dev->Smmu() : nullptr;
+        const Result vmResult = smmu ? smmu->CreateVm(attemptPid, comm, &vmId)
+                                     : Result::Unsupported;
+        if (vmResult != Result::Ok) {
+            PluginSlotRelease(slot);
+            client->release();
+            LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+                "refusing plugin client (pid=%d comm=%s): smmu vm create failed (%s)\n",
+                attemptPid, comm[0] ? comm : "-", ResultName(vmResult));
+            return kIOReturnNoMemory;
+        }
+        client->setPluginSlot(slot, vaStart, vaSize, vmId);
         LOG_DEBUG(TAG_GPU, GPU_PUBLISH,
-            "=== IOServiceOpen: AGXDeviceUserClient (type=0x%x pid=%d comm=%s slot=%u va=0x%llx+0x%llx) ===\n",
-            type, attemptPid, comm[0] ? comm : "-", slot,
+            "=== IOServiceOpen: AGXDeviceUserClient (type=0x%x pid=%d comm=%s slot=%u "
+            "vm=%u va=0x%llx+0x%llx) ===\n",
+            type, attemptPid, comm[0] ? comm : "-", slot, vmId,
             (unsigned long long)vaStart, (unsigned long long)vaSize);
     } else {
         LOG_DEBUG(TAG_GPU, GPU_PUBLISH, "=== IOServiceOpen: AGXDeviceUserClient (type=0x%x pid=%d) ===\n",
@@ -479,6 +980,7 @@ Result SelfTestSubmitPath()
     auto *res = static_cast<volatile UINT32 *>(out_cpu);
     res[0] = 0;
     res[1] = 0;
+    (void)gArena.MaintainCache(out_handle);
 
     /* 第一段（诊断）：**把 CP_MEM_WRITE 直接放进 ring**，目标就是 arena 里的 BO。
      * 它单独验证"BO 的物理内存 + SMMU 映射 + 写入可见性"这条路——不涉及 IB 间接跳转。
@@ -497,6 +999,7 @@ Result SelfTestSubmitPath()
         UINT32 seen = 0;
         if (dr == Result::Ok) {
             for (UINT32 i = 0; i < 1000; i++) {
+                (void)gArena.MaintainCache(out_handle);
                 seen = res[0];   /* 目标地址是 out_va+0；之前误读 res[1] 才误判失败 */
                 if (seen == kProbeMagic) break;
 #ifdef DAGU_GPU_KERNEL
@@ -525,11 +1028,11 @@ Result SelfTestSubmitPath()
     ib[1] = (UINT32)(out_va & 0xffffffffull);
     ib[2] = (UINT32)(out_va >> 32);
     ib[3] = kMagic;
-    /* IB 数据先排空到内存，再让 CP 看到 ring（顺序反了会取到旧 IB）。
-     * host 构建是 x86，没有 dsb sy，故只在内核构建里加。 */
-#ifdef DAGU_GPU_KERNEL
-    __asm__ __volatile__("dsb sy" ::: "memory");
-#endif
+    /* v110 起 AllocMapped(Contig) 经 getBytesNoCopy() 返回可缓存内核映射，而 GPU PTE
+     * 为非缓存（writeback=0）：仅 dsb sy 不会把脏 cache 行刷回 DRAM，必须 dc civac。 */
+    (void)gArena.MaintainCache(ib_handle);
+    res[0] = 0;
+    (void)gArena.MaintainCache(out_handle);
 
     /* **IB 长度必须是实际命令长度（4 dwords = 16 字节）**。
      * 传整个 BO（0x1000 = 1024 dwords）会让 CP 执行完 4 个有效词后读到全 0 →
@@ -551,6 +1054,7 @@ Result SelfTestSubmitPath()
         /* IB 真的被执行了吗？看结果区是否出现 magic。 */
         UINT32 seen = 0;
         for (UINT32 i = 0; i < 1000; i++) {
+            (void)gArena.MaintainCache(out_handle);
             seen = res[0];
             if (seen == kMagic) break;
             /* 只等内存，不读 GPU 寄存器（总线挂死时读寄存器会卡死 CPU）。 */
@@ -598,11 +1102,211 @@ Result SelfTestSubmitPath()
 #endif
 }
 
+/* GAP-22 Phase 2：真机开机隔离自检。
+ *
+ * 目的（"只耗 ~2 ms，却能在开机瞬间 100% 实锤"）：
+ *   ① 两个进程 VM 各自的页表真的隔离 —— 同一个用户 VA 0x80000000 在两块页表里
+ *      指向不同物理页，CP 的两次 CP_MEM_WRITE 互不串扰；
+ *   ② 共享内核子树（L1[1]）真的生效 —— IB 放在内核 BO 窗（AllocMapped 的
+ *      0x7xxxxxxx，属于 kernel_vm_ 的 L1[1]），两个进程的 CB0 页表都能取到它；
+ *   ③ 跨 VM 的 CB0.TTBR0 实时切换（A650Cp::EnsureVmLocked → A650Smmu::ActivateVm）
+ *      与 per-ASID TLBI 回收（DestroyVm 先 TLBIASID 再还表）零泄漏。
+ *
+ * 结构：两个 4 KiB "用户页"（AllocMapped 拿到内核 CPU 视图 + PA，再手动映进两个
+ * 进程 VM 的同一个 VA），一个 4 KiB IB。任何一步失败都走 cleanup（逆序拆），
+ * 失败也会把 live_vms 收回 0，不污染后续的用户连接。 */
+Result SelfTestPerProcIsolation()
+{
+#ifdef DAGU_GPU_KERNEL
+    if (!gDevice || !gDevice->Smmu() || !gDevice->Cp() || !gArena.Ready()) {
+        return Result::Unsupported;
+    }
+    GpuSmmu *const smmu = gDevice->Smmu();
+    GpuCp *const cp = gDevice->Cp();
+    if (!smmu->IsSplitCb()) {
+        LOG_INFO(TAG_GPU, GPU_SELFTEST,
+                 "per-proc SMMU isolation self-test skipped: single CB0 (no per-proc page tables)\n");
+        return Result::Unsupported;
+    }
+
+    constexpr UINT32 kPage = 0x1000u;
+    constexpr UINT64 kSameVa = 0x80000000ull;      /* 两个 VM 刻意用同一个用户 VA */
+    constexpr UINT32 kMagicA = 0x1111AAAAu;
+    constexpr UINT32 kMagicB = 0x2222BBBBu;
+    constexpr UINT32 kCpMemWrite = 0x3du;
+    /* owner 用两个静态对象的地址：ReleaseAllFor 按连接实例比较，这里自造两个
+     * "实例"即可（它们的生命周期覆盖整个自检）。 */
+    static const UINT8 kOwnerAStorage = 0xA1u;
+    static const UINT8 kOwnerBStorage = 0xB2u;
+    const VOID *const ownerA = &kOwnerAStorage;
+    const VOID *const ownerB = &kOwnerBStorage;
+
+    Result r = Result::Ok;
+    UINT32 vmA = kKernelVm, vmB = kKernelVm;
+    UINT64 tokA = 0, tokB = 0, ibTok = 0;
+    UINT64 vaA = 0, vaB = 0, ibIova = 0;
+    void *cpuA = nullptr, *cpuB = nullptr, *cpuIb = nullptr;
+    BYTES szA = 0, szB = 0, szIb = 0;
+    UINT64 paA = 0, paB = 0;
+    UINT32 magicA_seen = 0, magicB_seen = 0;
+    INT32 stage = 0;   /* 记录已经走到哪一步，cleanup 只拆已经做出来的东西 */
+
+    do {
+        /* --- 1. 两个进程地址空间 --- */
+        r = smmu->CreateVm(0, "selftest-A", &vmA);
+        if (r != Result::Ok) { stage = 1; break; }
+        r = smmu->CreateVm(0, "selftest-B", &vmB);
+        if (r != Result::Ok) { stage = 2; break; }
+        stage = 3;
+
+        /* --- 2. 两块 4 KiB BO（内核 CPU 视图 + 物理页）--- */
+        r = gArena.AllocMapped(kPage, &tokA, &vaA);
+        if (r != Result::Ok) { stage = 4; break; }
+        gArena.SetOwner(tokA, ownerA, 0);
+        r = gArena.AllocMapped(kPage, &tokB, &vaB);
+        if (r != Result::Ok) { stage = 5; break; }
+        gArena.SetOwner(tokB, ownerB, 0);
+        r = gArena.AllocMapped(kPage, &ibTok, &ibIova);
+        if (r != Result::Ok) { stage = 6; break; }
+        stage = 7;
+
+        if (gArena.Mapping(tokA, &cpuA, &szA) != Result::Ok ||
+            gArena.Mapping(tokB, &cpuB, &szB) != Result::Ok ||
+            gArena.Mapping(ibTok, &cpuIb, &szIb) != Result::Ok ||
+            !cpuA || !cpuB || !cpuIb || szA < kPage || szB < kPage || szIb < 16u ||
+            gArena.PaOf(tokA, &paA, ownerA) != Result::Ok ||
+            gArena.PaOf(tokB, &paB, ownerB) != Result::Ok) {
+            r = Result::MemoryFailed;
+            stage = 8;
+            break;
+        }
+
+        /* --- 3. 两块物理页分别映进**两个不同 VM 的同一个 VA** --- */
+        *(volatile UINT32 *)cpuA = 0;
+        *(volatile UINT32 *)cpuB = 0;
+        /* AllocMapped(Contig) 的 getBytesNoCopy() 是可缓存内核视图，而两份 VM 映射均为
+         * 非缓存（writeback=0）：必须先 clean+invalidate，清掉 CPU 里的脏零行。 */
+        (void)gArena.MaintainCache(tokA, ownerA);
+        (void)gArena.MaintainCache(tokB, ownerB);
+        r = smmu->MapUnprivAttrsVm(vmA, kSameVa, paA, kPage, 0u, 2u);
+        if (r != Result::Ok) { stage = 9; break; }
+        r = smmu->MapUnprivAttrsVm(vmB, kSameVa, paB, kPage, 0u, 2u);
+        if (r != Result::Ok) { stage = 10; break; }
+        stage = 11;
+
+        /* --- 4. 两个小 IB：CP_MEM_WRITE(0x80000000, magic)，分别投到两个 VM ---
+         * PM4 type-7 头：count 在 bits[13:0]、奇校验 bit15、opcode 在 bits[22:16]、
+         * 校验 bit23（与 cp/A650Cp.cpp 的 Pm4Type7 同一规则内联构造）。 */
+        {
+            auto *ib = static_cast<UINT32 *>(cpuIb);
+            const UINT32 count = 3u, opcode = kCpMemWrite;
+            UINT32 hdr = 0x70000000u | count | (opcode << 16);
+            if ((__builtin_popcount(count) & 1) == 0) hdr |= (1u << 15);
+            if ((__builtin_popcount(opcode) & 1) == 0) hdr |= (1u << 23);
+            const UINT32 ibBytes = 4u * 4u;
+            const UINT64 *const ibIovaArg = &ibIova;
+
+            ib[0] = hdr;
+            ib[1] = (UINT32)(kSameVa & 0xffffffffull);
+            ib[2] = (UINT32)(kSameVa >> 32);
+            ib[3] = kMagicA;
+            /* IB 在可缓存内核映射上写入、GPU 非缓存取指：不刷 cache 则 GPU 读到全 0 → CP_OPCODE_ERROR 挂死！ */
+            (void)gArena.MaintainCache(ibTok);
+            UINT32 seq = 0;
+            r = cp->SubmitIbsVm(vmA, ibIovaArg, &ibBytes, 1u, 0u, &seq);
+            if (r != Result::Ok) { stage = 12; break; }
+            if (cp->WaitFenceTimeout(seq, 200000000ull) != Result::Ok) {
+                cp->DumpTimeoutDiag();
+                r = Result::Timeout;
+                stage = 13;
+                break;
+            }
+            stage = 14;
+
+            ib[3] = kMagicB;
+            (void)gArena.MaintainCache(ibTok);
+            seq = 0;
+            r = cp->SubmitIbsVm(vmB, ibIovaArg, &ibBytes, 1u, 0u, &seq);
+            if (r != Result::Ok) { stage = 15; break; }
+            if (cp->WaitFenceTimeout(seq, 200000000ull) != Result::Ok) {
+                cp->DumpTimeoutDiag();
+                r = Result::Timeout;
+                stage = 16;
+                break;
+            }
+            stage = 17;
+        }
+
+        /* --- 5. CPU 读回：A 的页只有 A 的魔数，B 的页只有 B 的魔数 --- */
+        /* 先作废 CPU cache 行，避免读回阶段 3 留下的旧 0 而不是 GPU 刚写进 DRAM 的魔数。 */
+        (void)gArena.MaintainCache(tokA, ownerA);
+        (void)gArena.MaintainCache(tokB, ownerB);
+        magicA_seen = *(volatile UINT32 *)cpuA;
+        magicB_seen = *(volatile UINT32 *)cpuB;
+        if (magicA_seen != kMagicA || magicB_seen != kMagicB) {
+            LOG_ERROR(TAG_GPU, GPU_SELFTEST,
+                      "per-proc isolation FAILED: A=0x%x (want 0x%x) B=0x%x (want 0x%x) "
+                      "same_va=0x%llx paA=0x%llx paB=0x%llx\n",
+                      magicA_seen, kMagicA, magicB_seen, kMagicB,
+                      (unsigned long long)kSameVa,
+                      (unsigned long long)paA, (unsigned long long)paB);
+            r = Result::Fault;
+            stage = 18;
+            break;
+        }
+        stage = 19;
+    } while (0);
+
+    /* --- cleanup：逆序拆（BO → 切离 VM → 销毁 VM）。**永远**执行。 --- */
+    /* 先摘掉 0x80000000 的用户映射：接着就要把这两块 BO 的物理页还给系统，不能让
+     * 进程页表里还留着指向它们的有效叶子（哪怕只差几微秒，也是页表级 UAF）。 */
+    if (vmA >= kFirstProcVm) smmu->UnmapVm(vmA, kSameVa, kPage);
+    if (vmB >= kFirstProcVm) smmu->UnmapVm(vmB, kSameVa, kPage);
+    if (stage >= 4 && tokA) (void)gArena.ReleaseAllFor(ownerA, 0);
+    if (stage >= 5 && tokB) (void)gArena.ReleaseAllFor(ownerB, 0);
+    if (stage >= 6 && ibTok) (void)gArena.Free(ibTok);
+    if (vmA >= kFirstProcVm) {
+        cp->QuiesceAndDetachVm(vmA);
+        smmu->DestroyVm(vmA);
+    }
+    if (vmB >= kFirstProcVm) {
+        cp->QuiesceAndDetachVm(vmB);
+        smmu->DestroyVm(vmB);
+    }
+
+    const UINT32 live = smmu->LiveProcVmCount();
+    if (live != 0) {
+        LOG_ERROR(TAG_GPU, GPU_SELFTEST,
+                  "per-proc isolation self-test leaked %u VM(s) after cleanup\n", live);
+        if (r == Result::Ok) r = Result::MemoryFailed;
+    }
+    if (r != Result::Ok) {
+        LOG_ERROR(TAG_GPU, GPU_SELFTEST,
+                  "per-proc SMMU isolation self-test FAILED at stage %d (%s), live_vms=%u\n",
+                  (INT32)stage, ResultName(r), live);
+        return r;
+    }
+    LOG_INFO(TAG_GPU, GPU_SELFTEST,
+             "per-proc SMMU isolation self-test PASSED: vmA=%u(0x%x) vmB=%u(0x%x) "
+             "same VA=0x%llx, live_vms=%u, pt_used=%u\n",
+             vmA, magicA_seen, vmB, magicB_seen,
+             (unsigned long long)kSameVa, live, smmu->PtPoolUsedTables());
+    return Result::Ok;
+#else
+    /* host 构建没有 IOKit 分配器（AllocMapped 返回 Unsupported），本自检不适用。 */
+    return Result::Unsupported;
+#endif
+}
+
 Result PublishAccelerator(GpuDevice *device)
 {
 #ifdef DAGU_GPU_KERNEL
     if (!device) return Result::Argument;
     if (gService) return Result::Ok;   /* 幂等 */
+
+    /* v116：先读 boot-arg + 建退休锁 + 分配 4 KiB 状态页。必须在 gInfo.params.flags
+     * 之前 —— 那三个能力位就是由这里的开关决定的，晚一步宣告出去就是错的。 */
+    InitV116RetireQueue();
 
     A650AcceleratorService *service = new A650AcceleratorService;
     if (!service) return Result::MemoryFailed;
@@ -770,15 +1474,36 @@ Result PublishAccelerator(GpuDevice *device)
         }
         if (sym) sym->release();
     }
-    /* 把我们的 user client 创建逻辑交给加速器类：它 open 进来后照样得到
-     * AGXDeviceUserClient（16 方法 ABI），而不是走 Apple 的默认实现。 */
-    if (&dagu_accelerator_set_new_user_client) {
-        dagu_accelerator_set_new_user_client(reinterpret_cast<void *>(&MakeUserClient));
-    }
-
     gDevice = device;
     if (device->Smmu() && gArena.Init(device->Smmu()) != Result::Ok) {
         LOG_ERROR(TAG_GPU, GPU_PUBLISH, "bo arena init failed\n");
+    }
+    /* GAP-22 Phase 2 真机开机隔离自检：此时 GMU/CP 都活着、split_cb_ 已定、arena 已
+     * 初始化，且**还没有任何用户连接**。跑一次双 VM + 同 VA 的 CP_MEM_WRITE 互不
+     * 串扰自检（约 2 ms），失败只记日志、不阻断发布（引擎本身是好的，只是每进程
+     * 页表隔离出了问题 —— 之后每个连接的 BoMap 都会自己报错，现场能对上）。 */
+    {
+        const Result iso = SelfTestPerProcIsolation();
+        if (iso == Result::Ok) {
+            LOG_INFO(TAG_GPU, GPU_SELFTEST, "per-proc SMMU isolation verified at boot\n");
+        } else if (iso != Result::Unsupported) {
+            /* v116 fail-closed：per-proc 自检是比 StartupTtbrProbe 更强的端到端证据 ——
+             * 它在 **Cp 模式**下把 9 词 CP_SMMU_TABLE_UPDATE 前导 + 真实 IB + fence
+             * 打进同一笔提交，跨两个 VM 各跑一次，再 CPU 读回魔数。这里失败而仍留在
+             * Cp 模式，等于把一个"跨进程切表不可靠"的引擎交给用户态（包可能在错误
+             * 的页表里执行）。所以**降级回 Cpu 模式**：多花 5–8 ms drain，但 v115b
+             * 语义 100% 保持。此时还没有任何用户连接，改模式是安全的。 */
+            GpuCp *const cp = device ? device->Cp() : nullptr;
+            if (cp && cp->GetTtbrSwitchMode() == GpuCp::TtbrSwitchMode::Cp) {
+                cp->SetTtbrSwitchMode(GpuCp::TtbrSwitchMode::Cpu);
+                LOG_ERROR(TAG_GPU, GPU_SELFTEST,
+                          "per-proc isolation failed under Cp table switch -> demoted to CPU "
+                          "TTBR0 switch (fail-closed)\n");
+            }
+            LOG_ERROR(TAG_GPU, GPU_SELFTEST,
+                      "per-proc SMMU isolation self-test failed: %s (engine stays up)\n",
+                      ResultName(iso));
+        }
     }
 
     gInfo.params.abi_version = abi::kVersion;
@@ -796,8 +1521,26 @@ Result PublishAccelerator(GpuDevice *device)
      *    统一给非缓存映射，后续要按 writeback 参数区分（已记在 ARCHITECTURE 待办）。
      *  - **HostImport(16) 已实现**：支持 AdrenoMetal 导入 IOSurface / host 页
      *    （VK_EXT_external_memory_host）。
-     *  - SubmitManifest(19) / SurfaceGen(20) 仍未实现，**不宣告**。 */
-    gInfo.params.flags = abi::kParamsHostImport | abi::kParamsOwnedCoherent;
+     *  - **SubmitManifest(19) / SurfaceGen(20)：v116 起实现并宣告**（bit3）。
+     *    Turnip 看到这一位才会走方法 19（manifest），我们才能按子区间刷 cache、
+     *    而不是每次 Submit/WaitFence 全量 dc civac —— 这是 v116 根治 120 fps
+     *    `CacheMaint` 瓶颈的入口。`dagu-gpu-manifest=0` 时**不宣告**，行为退回 v115b。
+     *  - **SubmitManifestSeed(bit4)**：manifest 里带 24 B `cpu_tag`（客户端用来标记
+     *    "这批字节是谁改的"），我们据此做 Seed-Skip（同 tag + 同区间 = 没脏，不用刷）。
+     *    依赖 manifest；`dagu-gpu-manifest-seed=0` 时不宣告。
+     *  - **StatusPage(bit5)**：方法 21 的 4 KiB 只读共享状态页（这里通过
+     *    `IOConnectMapMemory64(kStatusPageType='STAT')` 映射）。用户态用它零陷入地
+     *    看 submitted/retired/fault_epoch，不必再靠 WaitFence 轮询去"问进度"。
+     *    `dagu-gpu-status-page=0` 时不宣告。 */
+    {
+        /* 三个开关由 InitV116RetireQueue() 一次性读好（boot-arg 默认全开）。 */
+        UINT32 flags = abi::kParamsHostImport | abi::kParamsOwnedCoherent;
+        const UINT32 v116 = V116FeatureFlags();
+        if (v116 & 2u) flags |= abi::kParamsSubmitManifest;
+        if (v116 & 4u) flags |= abi::kParamsSubmitManifestSeed;
+        if (v116 & 1u) flags |= abi::kParamsStatusPage;
+        gInfo.params.flags = flags;
+    }
     gInfo.params.max_bo_bytes = 1ull << A650BoArena::kMaxBoShift;
     /* chip_id 必须是硬件/DTS 的 ADRENO_CHIPID，而不是 freedreno 设备表的编码：
      * SM8250 的 qcom,chipid = 0x06050002（参考实现 A650Gmu.h:21 注释 "DTS qcom,chipid"；
@@ -835,8 +1578,19 @@ Result PublishAccelerator(GpuDevice *device)
     gInfo.info.flags = abi::kDeviceClientIova;   /* 客户端自己选 BO 地址（BoMap 的 iova） */
     gInfo.info.reserved = 0;
 
+    /* 把我们的 user client 创建逻辑交给加速器类（放在自检与 gInfo 填完之后，
+     * 避免早到的用户进程在 SelfTestPerProcIsolation / gInfo 完成前抢进 MakeUserClient）。 */
+    if (&dagu_accelerator_set_new_user_client) {
+        dagu_accelerator_set_new_user_client(reinterpret_cast<void *>(&MakeUserClient));
+    }
+
     service->registerService();
     gService = service;
+
+    /* v116：退休线程。放在 registerService 之后 —— 服务已经可以被打开，但从这一刻起
+     * 每一次 CP_CACHE_FLUSH_TS 中断都会把它唤醒，把 scoped cache 维护和状态页
+     * 更新在几十微秒内做完（WaitFence 因此几乎总是走 0 µs 快路径）。 */
+    StartV116RetireWorker();
 
     /* GPU addon 的写入/挂载结果（kern_exec.c 里的全局计数器，非 static，可直接读）。
      * 这是"addon 到底装没装上、daemons 挂没挂上"的唯一现成证据：
@@ -865,6 +1619,24 @@ Result PublishAccelerator(GpuDevice *device)
 }
 
 } // namespace dagu_gpu
+
+#ifndef DAGU_GPU_KERNEL
+/* host 构建：没有 CP、没有状态页、也没有退休线程。三个退休入口退化成空操作，
+ * 但仍然**定义**出来 —— host 单测链接同名符号不会失败，行为上是"无事可做"。 */
+namespace dagu_gpu {
+VOID RecordSubmittedJob(UINT32 fence, const VOID *owner, BOOL manifest_complete,
+                        const ScopedAccess *accesses, UINT32 access_count)
+{
+    (void)fence;
+    (void)owner;
+    (void)manifest_complete;
+    (void)accesses;
+    (void)access_count;
+}
+VOID RetireCompletedJobs() {}
+VOID CancelOwnerRetireJobs(const VOID *owner) { (void)owner; }
+} // namespace dagu_gpu
+#endif
 
 extern "C" void dagu_gpu_get_monitor_stats(uint32_t *active, uint32_t *req_mhz,
                                            uint64_t *busy_ticks, uint32_t *fences)
@@ -975,6 +1747,36 @@ extern "C" void dagu_gpu_get_async_stats(uint32_t *async_on, uint32_t *issued, u
 #endif
 }
 
+/* ---- GPU 性能遥测：VM 切表 + CP_RB_WPTR 重试 ------------------------------------------
+ * 给 package/UsbDagu/DaguUsbCdc.cpp 的性能行用（weak_import；符号不在就不打印）。
+ * 数据全部来自 A650Cp 的记账（cp/A650Cp.cpp），这里只做无锁读，**不碰 MMIO**：
+ *   vm_switches                CB0.TTBR0 真正切表的次数（同 VM 连发走快路径，不计数）
+ *   vm_drain_us_total / _max   切表前"等全部在途工作 retire"的累计 / 最大微秒数
+ *                              —— 真机上它直接等于跨进程提交的停顿，perf 里要能看见
+ *   wptr_writes                CP_RB_WPTR 写入尝试次数
+ *   wptr_retries               GMU AHB fence 没放开导致的 fenced 重试次数
+ *   wptr_fails                 最终写不出去（fail-closed）的次数，非 0 即 CP 侧故障
+ * 任何一项都可以传 NULL；未 publish / 无 Cp 时全部为 0（与"没开"同语义，串口行仍出现）。 */
+extern "C" void dagu_gpu_get_perf_stats(uint64_t *vm_switches, uint64_t *vm_drain_us_total,
+                                        uint64_t *vm_drain_us_max, uint64_t *wptr_writes,
+                                        uint64_t *wptr_retries, uint64_t *wptr_fails)
+{
+    if (vm_switches) *vm_switches = 0;
+    if (vm_drain_us_total) *vm_drain_us_total = 0;
+    if (vm_drain_us_max) *vm_drain_us_max = 0;
+    if (wptr_writes) *wptr_writes = 0;
+    if (wptr_retries) *wptr_retries = 0;
+    if (wptr_fails) *wptr_fails = 0;
+#ifdef DAGU_GPU_KERNEL
+    dagu_gpu::GpuDevice *dev = __atomic_load_n(&dagu_gpu::gDevice, __ATOMIC_ACQUIRE);
+    if (!dev) return;
+    dagu_gpu::GpuCp *cp = dev->Cp();
+    if (!cp) return;
+    cp->VmSwitchStats(vm_switches, vm_drain_us_total, vm_drain_us_max);
+    cp->WptrRetryStats(wptr_writes, wptr_retries, wptr_fails);
+#endif
+}
+
 #ifdef DAGU_GPU_KERNEL
 /* ---- Display-side GPU fence queries (NativeLegacyDisplay's gpuWrote) ------------------------
  * The display driver asks from its work loop while a swap is waiting for validation, so these
@@ -1075,3 +1877,58 @@ extern "C" bool native_adreno_surface_fence(UINT64 first_pa, UINT64 mid_pa, UINT
     return true;
 }
 #endif
+
+/* ---- v116 遥测：定向 cache 维护 / 退休队列 / 状态页 --------------------------------
+ * 给 package/UsbDagu/DaguUsbCdc.cpp 的 v116 统计行与 Perfetto 对照用（weak_import；
+ * 符号不在就不打印）。全部是计数器/水位，无锁读，**绝不碰 MMIO**：
+ *   cp_sw         CP_SMMU_TABLE_UPDATE 硬件切表的累计次数
+ *   cache_flushes 真的做过 dc civac 的 BO 次数（v116 起只刷命中 manifest 的子区间）
+ *   cache_skips   因为"没命中 / 纯 READ / Seed-Skip 命中"而一个字节都没碰的 BO 次数
+ *   retire_jobs   退休队列真正处理过的作业数（一条提交只算一次）
+ *   status_pub    4 KiB 状态页的 seqlock 发布次数
+ *   flags         bit0 status_page_on, bit1 manifest_on, bit2 manifest_seed_on,
+ *                 bit3 cp_ttbr_mode（1 = CB0 切表已经用 CP_SMMU_TABLE_UPDATE 硬件完成）
+ * 任何一项都可以传 NULL；未 publish / 无 Cp 时置 0（与既有几个遥测出口同语义：
+ * 串口行仍然会出现，方便区分"没开"与"没读到"）。返回值 = 是否真的读到了 CP。
+ */
+extern "C" BOOL dagu_gpu_get_v116_stats(UINT64 *cp_sw, UINT64 *cache_flushes,
+                                        UINT64 *cache_skips, UINT64 *retire_jobs,
+                                        UINT64 *status_pub, UINT32 *flags)
+{
+    if (cp_sw) *cp_sw = 0;
+    if (cache_flushes) *cache_flushes = 0;
+    if (cache_skips) *cache_skips = 0;
+    if (retire_jobs) *retire_jobs = 0;
+    if (status_pub) *status_pub = 0;
+    if (flags) *flags = 0;
+    BOOL ok = false;
+#ifdef DAGU_GPU_KERNEL
+    UINT64 flushes = 0, skips = 0;
+    dagu_gpu::gArena.CacheMaintStats(&flushes, &skips);
+    if (cache_flushes) *cache_flushes = flushes;
+    if (cache_skips) *cache_skips = skips;
+
+    UINT32 feat = dagu_gpu::V116FeatureFlags();
+    UINT32 out_flags = feat & 7u;
+    UINT64 jobs = 0, pubs = 0;
+    dagu_gpu::RetireQueueStats(&jobs, &pubs, nullptr, nullptr, nullptr);
+    if (retire_jobs) *retire_jobs = jobs;
+    if (status_pub) *status_pub = pubs;
+
+    dagu_gpu::GpuDevice *dev = __atomic_load_n(&dagu_gpu::gDevice, __ATOMIC_ACQUIRE);
+    dagu_gpu::GpuCp *cp = dev ? dev->Cp() : nullptr;
+    if (cp) {
+        ok = TRUE;
+        UINT64 cp_switches = 0, cpu_switches = 0;
+        cp->CpTableSwitchStats(&cp_switches, &cpu_switches);
+        if (cp_sw) *cp_sw = cp_switches;
+        /* bit3：CB0 切表是走 CP 硬件（CP_SMMU_TABLE_UPDATE）还是 CPU 写 TTBR0。
+         * 这是 v116 另一个 phase 的成果，放这里是为了 Perfetto 上能一眼对上。 */
+        if (cp->GetTtbrSwitchMode() == dagu_gpu::GpuCp::TtbrSwitchMode::Cp) out_flags |= 8u;
+    }
+    if (flags) *flags = out_flags;
+#else
+    (void)ok;
+#endif
+    return ok;
+}

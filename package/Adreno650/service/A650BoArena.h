@@ -10,7 +10,9 @@
  *    悬空句柄；`token` 只保留给 CPU 映射（IOConnectMapMemory64 的 type）。
  *  - 每 BO 带 64 B metadata（官方方法 9/10）。
  *
- * 仍是**单 GPU 地址空间**（所有 BO 进同一张 SMMU 页表）；多客户端/每进程页表留到后面。
+ * GAP-22 Phase 2：**每进程地址空间**。`Map(..., vm_id)` 把 BO 映射进某个 VM 的页表
+ * （默认 kKernelVm 保持旧行为），重叠检查只在同一 VM 内比较，Unmap/Free 一律走
+ * `UnmapVm(e.vm_id, …)` —— 单个进程的映射变更只发 TLBIASID，绝不用 TLBIALL 打断别人。
  *
  * ---- v110：pmap_assert_free 根治 ----
  * v109 真机 291 s panic：`pmap_assert_free: Found at least one mapping to 0xf1c14000
@@ -31,6 +33,7 @@
  */
 #ifndef DAGU_GPU_A650_BO_ARENA_H
 #define DAGU_GPU_A650_BO_ARENA_H
+#include "A650Abi.h"
 #include "GpuSmmu.h"
 #include "GpuTypes.h"
 
@@ -41,6 +44,31 @@ class IOMemoryDescriptor;   /* 全局类型的前向声明：**不要**写成 `s
 #endif
 
 namespace dagu_gpu {
+
+/* ---- v116：manifest 的**单条只读访问描述** -----------------------------------
+ * 方法 19（SubmitManifest）把"这一次提交里每个 BO 的哪一段、要读还是要写、以及
+ * CPU 侧改过这批字节的种子标签"一次性告诉我们。这里只搬 ABI 记录里需要的字段，
+ * **不带任何指针/所有权**，所以它既能在栈上放几个、也能挂在
+ * `AGXDeviceUserClient` 的成员缓冲上（40 条 = 1280 B，绝不放内核栈）。
+ *
+ * 语义与官方 NativeAdrenoSubmitManifest 的 entry 逐项对应：
+ *   handle        —— 客户端给的 BO 句柄（= arena 的 handle，含 generation）；
+ *   offset_pages  —— 从 BO 基址起的页偏移；
+ *   page_count    —— 覆盖页数（0 表示"没有区间"，调用方按不命中处理）；
+ *   access        —— bit0 = READ（GPU 读，CPU 写要可见）、bit1 = WRITE（GPU 写，
+ *                    退休后要让 CPU 看见）；
+ *   cpu_tag       —— CPU 侧"这批字节被谁改过"的种子标签，0 = 未跟踪。
+ *
+ * 为什么单独一个结构：cache 维护的**唯一**判据是"这次提交碰了哪些字节"，
+ * 而 `SubmitBuffer`（IB 列表）说的是"CP 要取指哪些字节"，两者不是一回事
+ * （纹理读、scanout 写都不会出现在 IB 列表里）。 */
+struct ScopedAccess {
+    UINT64 handle;
+    UINT32 offset_pages;
+    UINT32 page_count;
+    UINT8  access;   /* bit0=READ, bit1=WRITE */
+    UINT64 cpu_tag;  /* 0=未跟踪 */
+};
 
 class A650BoArena {
 public:
@@ -147,17 +175,99 @@ public:
     Result Unlease(UINT64 handle, UINT32 token, const VOID *owner);
 
     /* 把 BO 映射到客户端指定的 GPU 地址（4 KiB 对齐、必须落在调用方窗口内）。
-     * writeback / shareability 原样透传给 SMMU 叶子（GAP-10：LeafUnprivFor）。 */
+     * writeback / shareability 原样透传给 SMMU 叶子（GAP-10：LeafUnprivFor）。
+     *
+     * **GAP-22 Phase 2：vm_id** —— 映射落到哪个地址空间（A650Smmu 的 VM）。
+     * 默认 kKernelVm 保持所有既有调用点/单测的行为不变。两个语义变化：
+     *   - 重叠检查只与**同一个 vm_id** 的条目比较：VM 16 与 VM 17 同时映射
+     *     0x80000000 必须全部放行（每进程独享完整 2 GiB VA），
+     *     同一 VM 内重叠仍然拒绝（保留 fl27/C6 回归用例）；
+     *   - 解除映射（Unmap / Free / ReleaseAllFor）走 UnmapVm(e.vm_id, …)，即
+     *     单进程只发 TLBIASID。 */
     Result Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 writeback,
                UINT32 shareability, const VOID *owner = nullptr,
-               UINT64 window_iova = kBoWindowIova, BYTES window_bytes = kBoWindowBytes);
+               UINT64 window_iova = kBoWindowIova, BYTES window_bytes = kBoWindowBytes,
+               UINT32 vm_id = kKernelVm);
     /* 取消映射（保留物理内存，可再次 Map 到别处）。 */
     Result Unmap(UINT64 handle, const VOID *owner = nullptr);
+    /* 该 BO 属于哪个地址空间（不存在/归属不符返回 kKernelVm）。Submit 侧用它把
+     * "IB 必须落在本连接自己的 VM 里"这条判据钉死：BO 是 A 的、提交走 B 的 VM
+     * 等于让 CP 在 B 的页表里取 A 的 VA（翻译失败或读到 B 的页）。 */
+    UINT32 VmOf(UINT64 handle, const VOID *owner = nullptr);
+    /* BO 的物理基址（单段 BO 的 `pa`；多段 BO 返回第一段的 pa）。**只给内核自检
+     * 用**（GAP-22 Phase 2 的开机隔离自检要把同一块物理页映射进两个进程 VM 的
+     * 同一个 VA）。正常路径不要用它：映射一律走 Map()，PA 不应泄漏到调用方。 */
+    Result PaOf(UINT64 handle, UINT64 *pa, const VOID *owner = nullptr);
+
+    /* 对指定 BO 的物理页执行 CPU D-cache clean+invalidate（dc civac + dsb sy）。
+     * AllocMapped(Contig) 返回的 getBytesNoCopy() 是普通可缓存内核视图，而 GPU PTE
+     * 用非缓存（writeback=0）：CPU 写完 IB / 读回 GPU 写入前必须显式刷清 cache，
+     * 否则 GPU 读到全 0 IB（CP_OPCODE_ERROR 挂死）或 CPU 读回旧缓存值。host 为空操作。 */
+    Result MaintainCache(UINT64 handle, const VOID *owner = nullptr);
 
     /* GPU 提交完成后，对归属 `owner` 的所有已映射非一致可写导入 BO（如 scanout IOSurface）
      * 执行 CPU D-cache clean+invalidate（dc civac + dsb sy），确保 CPU / 显示读取到
      * GPU 写入 DRAM 的最新像素。host 构建为空操作。 */
     VOID AcquireImportedWritesFor(const VOID *owner);
+
+    /* ---- v116 Phase 2：按 manifest 的**子区间**做定向 cache 维护 ----------------
+     *
+     * v115b 真机 Perfetto 的头号瓶颈：`CacheMaint` 在 3.3 s 窗口里占 2.63 s（85%+），
+     * 根源是旧 `AcquireImportedWritesFor` 对客户端**全部** 8~17 个导入 IOSurface
+     * 无条件整块 `dc civac`，且被 Submit + 3~4 次 WaitFence 反复调用。真机上
+     * backboardd 一次提交只碰 1~2 个表面、每个表面只有几十~几百 KB 的脏区间，
+     * 其余全是纯 READ 的壁纸/图标纹理 —— 它们一个字节都不用刷。
+     *
+     * 两个新入口都保留旧的 `AcquireImportedWritesFor(owner)` 作为 `!complete` 时的
+     * 完整回退路径（客户端不发 manifest / manifest 自报不完整 ⇒ 行为与 v115b 完全一致）。 */
+
+    /* Submit **之前**调用：把 CPU 写过的字节刷到 DRAM 给 GPU 读。
+     *
+     * 只处理 `accesses[]` 里命中（`handle == e.handle` 且 `access & 3`）的 BO，
+     * 合并命中区间成 `[min_lo, max_hi)`；未命中的 BO **一个字节都不碰**
+     * （累加 `cache_skips_`：壁纸/图标/纯 READ 纹理全走这条）。
+     *
+     * `has_cpu_tags` 为真且 manifest 带 `cpu_tag` 时启用 Seed-Skip：
+     * 同一个 BO、同一个 tag、且这次要刷的页区间已被上次刷过的
+     * `[cleaned_lo_page, cleaned_hi_page]` 完全覆盖、且 GPU 这次**不写**它 ⇒
+     * 说明这批字节从上次刷完至今没人改过，直接跳过（再累加 `cache_skips_`）。
+     * 这正是 120 fps 下"逐帧反复提交同一个表面"的主要浪费来源。
+     *
+     * 铁律（v115 panic 的教训）：锁外刷 cache 只允许通过 `Entry::maint_pins`
+     * 租借 + `e.extents` 完成，**绝不** `MaintainByDescriptor`、**绝不**在锁外
+     * `getPhysicalSegment()`。 */
+    VOID PublishImportedScoped(const VOID *owner, const ScopedAccess *accesses,
+                               UINT32 count, BOOL complete, BOOL has_cpu_tags);
+
+    /* GPU 写退休**之后**调用：让 CPU 看到 GPU 写进 DRAM 的字节。
+     *
+     * **只处理 `access & 2u`（GPU WRITE）的 BO** —— 纯 READ 的纹理/壁纸/图标
+     * 100% 跳过（累加 `cache_skips_`）；这是与上面那个入口互补的另一半节省。
+     * 命中条目递增 `surface_gen`（供方法 20 `GetSurfaceGen`）并清掉
+     * `last_cleaned_cpu_tag`：GPU 覆写过这批字节，下一次 CPU 改同样的 seed
+     * 绝不能因为 tag 相同就误判"没脏"。 */
+    VOID AcquireImportedScoped(const VOID *owner, const ScopedAccess *accesses,
+                               UINT32 count, BOOL complete);
+
+    /* 方法 20：本连接某笔 BO 的表面代际（每次 GPU 写退休 +1）。
+     * 未找到 / 归属不符返回 0（客户端按"未知"处理，不报错 —— 官方语义允许）。 */
+    Result SurfaceGen(const VOID *owner, UINT64 handle, UINT64 *gen_out);
+
+    /* v116 遥测：累计的定向维护次数与跳过次数（原子读，锁外可调）。 */
+    VOID CacheMaintStats(UINT64 *flushes, UINT64 *skips);
+
+    /* `dagu-gpu-manifest-seed`（默认 1）：Seed-Skip 是否启用。首次调用时读 boot-arg，
+     * 无 boot-arg 时保持默认开启。 */
+    BOOL SeedSkipEnabled();
+
+    /* 子区间维护：只对 `[byte_off, byte_off + byte_len)` 覆盖到的物理段做
+     * `dc civac` + `dsb sy`。支持：
+     *   - 全范围（byte_off == 0 && byte_len == total_bytes）；
+     *   - 子区间（按段裁剪，段内再按 4 KiB 圆整到页边界）；
+     *   - `extents == nullptr` 的单段 BO（用 base_pa/total_bytes 描述）。
+     * host 构建为空操作（没有 phystokv）。 */
+    static VOID MaintainSpansRange(const Extent *extents, UINT32 count, UINT64 base_pa,
+                                   UINT64 total_bytes, UINT64 byte_off, UINT64 byte_len);
 
     /* 释放一笔 BO。
      *  - `leases > 0`（客户端走了 never_unmap 直接 BoFree）⇒ **先把 iova 交还**（锁内摘
@@ -193,6 +303,26 @@ public:
     /* 回收孤立 BO（用户映射已消失的）。Alloc 内部会先调它。 */
     UINT32 ReapOrphans();
     Result Lookup(UINT64 handle, UINT64 *iova, BYTES *bytes, const VOID *owner = nullptr);
+    /* Submit 的**批量**校验（v115）：一次加锁把 N 个 IB 的归属 / 地址空间 / BO 区间
+     * 全查完，`out_iovas` / `out_lens` 按输入顺序填。
+     *
+     * `bufs[i]` 就是客户端发来的 {handle, iova, bytes} 原样记录：
+     *   - handle 必须存在且归属 owner（语义与 Lookup 完全一致）；
+     *   - BO 必须落在 `want_vm` 这个地址空间里（IB 只能在本连接自己的页表里取指，
+     *     否则 CP 会在 B 的页表里取 A 的 VA：要么 SMMU TF 挂死，要么读到别人的显存）；
+     *   - bytes 非 0、4 字节对齐；[iova, iova+bytes) 必须完全被该 BO 的
+     *     [BO 基址, BO 基址+BO 字节数) 覆盖（客户端发的是"BO 基址 + 块内偏移"）。
+     * 全部通过才填 out_iovas[i]（= 客户端请求的块起点，CP 真正要取的 IOVA）与
+     * out_lens[i]（块长）；任一不满足整体返回 Argument —— 调用方必须整笔提交失败，
+     * 不能挑着校验。调用者保证两个输出数组各至少 count 个元素。
+     *
+     * v115 为什么改签名：旧版把 BO 基址/BO 长度/vm_id 三个数组输出回调用方，光这三
+     * 个临时数组就是 handles[128]×8 + bo_bytes[128]×8 + bo_vms[128]×4 = **2.5 KiB**
+     * 内核栈（XNU arm64 内核栈只有 16 KiB）。区间校验在同一把锁里做掉之后，调用方
+     * 只需要 vas/lens（128×8 + 128×4 = 1.5 KiB）。语义不变：仍然一次加锁、仍然
+     * 要么整批通过、要么整笔拒绝。 */
+    Result LookupMany(const abi::SubmitBuffer *bufs, UINT32 count, const VOID *owner,
+                      UINT32 want_vm, UINT64 *out_iovas, UINT32 *out_lens);
     /* 查询 BO 是否为 BoImport 导入 / 是否只读（未找到或归属不匹配返回 false）。 */
     BOOL IsImported(UINT64 handle, const VOID *owner = nullptr);
     BOOL IsReadOnly(UINT64 handle, const VOID *owner = nullptr);
@@ -258,6 +388,58 @@ public:
      * 根本不编译这个入口。 */
     Result SeedHostTestEntry(BYTES bytes, const VOID *owner, UINT64 *handle,
                              VOID *descriptor = nullptr, UINT32 leases = 0);
+    /* v116 host 单测入口：把一条宿主条目伪装成"可写、非一致、已导入"的 BO（带 pa），
+     * 让随后真正的 Map() 命中 `needs_cache_maint` 分支（iova + care 索引），从而可以
+     * 驱动 PublishImportedScoped / AcquireImportedScoped 的**完整决策**（子区间命中、
+     * Seed-Skip、surface_gen）。纯元数据，不分配任何物理页；host 的
+     * MaintainSpansRange 是空操作，所以这里绝不会碰真内存。产品代码不得调用。 */
+    Result ScopedSeedForTest(BYTES bytes, const VOID *owner, UINT64 pa, UINT64 *handle);
+    /* ---- v115：`care_` 活跃槽位索引的可观测面（host 单测专用）----
+     * `care_` 只登记"已映射进 GPU 且需要 CPU D-cache 维护"的条目，而 host 构建没有
+     * BoImport 路径（`needs_cache_maint` 恒 false），真实登记点在 host 上不可达。
+     * 这两个入口让 swap-remove 的四个不变式（登记 / 去重 / 换位 / 摘除）可以在 host
+     * 上直接钉住，纯元数据操作，不碰任何物理页。产品代码不得调用。 */
+    UINT32 CareCountForTest() const { return care_count_; }
+    BOOL CareHasHandleForTest(UINT64 handle) const
+    {
+        for (UINT32 i = 0; i < care_count_; ++i) {
+            if (entries_[care_slots_[i]].handle == handle) return true;
+        }
+        return false;
+    }
+    VOID CareSeedForTest(UINT64 handle, BOOL on)
+    {
+        for (UINT32 i = 0; i < kMaxBo; ++i) {
+            if (entries_[i].handle != handle) continue;
+            if (on) {
+                CareAddLocked(i);
+            } else {
+                CareRemoveLocked(i);
+            }
+            return;
+        }
+    }
+    /* ---- v115b：`maint_pins` 的注入 / 读取面（host 单测专用）----
+     * 真机上 `maint_pins` 只由 AcquireImportedWritesFor 在**锁内** ++/--，而该函数整段
+     * 在 `#ifdef DAGU_GPU_KERNEL` 里，host 构建根本没有这条路径。没有注入面就无法
+     * 钉住“maint_pins > 0 时 Free/Unmap 必须返回 Busy 且不销毁条目”这条并发契约
+     * （v115 的 panic 正是它被破）。纯元数据，不碰任何物理页。产品代码不得调用。 */
+    UINT32 MaintPinsForTest(UINT64 handle) const
+    {
+        for (UINT32 i = 0; i < kMaxBo; ++i) {
+            if (entries_[i].handle == handle) return entries_[i].maint_pins;
+        }
+        return 0;
+    }
+    Result MaintPinSeedForTest(UINT64 handle, UINT32 pins)
+    {
+        for (UINT32 i = 0; i < kMaxBo; ++i) {
+            if (entries_[i].handle != handle) continue;
+            entries_[i].maint_pins = pins;
+            return Result::Ok;
+        }
+        return Result::Argument;
+    }
 #endif
 
 private:
@@ -269,6 +451,10 @@ private:
         UINT64 handle = 0;      /* 0 = 空槽 */
         UINT32 token = 0;       /* CPU 映射 token（slot + 1） */
         UINT64 iova = 0;        /* 0 = 未映射 */
+        /* GAP-22 Phase 2：这笔 BO 映射在哪个 VM 的地址空间里（默认 kKernelVm =
+         * 无 VM 语义的后端/内核窗）。Unmap 必须带着它走 UnmapVm，否则会去拆
+         * 另一张（甚至已经不存在的）页表。 */
+        UINT32 vm_id = kKernelVm;
         UINT64 pa = 0;
         BYTES  bytes = 0;
         Backing backing = Backing::None;
@@ -296,6 +482,32 @@ private:
         /* 非一致可写导入 BO（imported && !read_only && (eff_perms & 2u) && eff_wb == 0）：
          * Map / Submit 完成 / Unmap / Free 时通过 phystokv + dc civac 维护 CPU D-cache。 */
         bool   needs_cache_maint = false;
+        /* ---- v115b：cache 维护期间对“段表 + 已钉物理页”的租借计数 ----
+         * `AcquireImportedWritesFor` 的锁外维护阶段只持有 `extents` 指针与物理页快照，
+         * **不** `descriptor->retain()`：retain 只保 C++ 对象、不保 `prepare()` 的钉页
+         * 计数 —— v115 真机正是因此 panic：锁外 `MaintainByDescriptor` 调
+         * `getPhysicalSegment` 时并发 Free 已 `complete()` 解钉，立刻
+         * `IOGMD: not wired for the IODMACommand @IOMemoryDescriptor.cpp:3252`。
+         * 正确做法：>0 时 Free / Unmap / ReapOrphans 一律返回 Busy —— 不摘槽、
+         * 不 `FreeExtents`、不 `complete()`，锁外那段读到的一定是活着的段表与页。
+         * 只在锁内 ++/--（AcquireImportedWritesFor），清槽与 InsertEntry 时置 0。 */
+        UINT32 maint_pins = 0;
+        /* ---- v116：Seed-Skip 的"上次刷过的区间"与表面代际 ----
+         * `last_cleaned_cpu_tag` 是**上一次真的做过 dc civac 时**客户端给的 cpu_tag，
+         * `[cleaned_lo_page, cleaned_hi_page]` 是那次刷过的页区间（闭区间、页号是
+         * BO 内偏移）。三者一起回答一个只有 manifest 才能回答的问题：
+         *   "这次要刷的这批字节，从我上次刷完到现在，有没有被 CPU 改过？"
+         * tag 相同且区间被覆盖 ⇒ 没改过 ⇒ 再刷一遍纯属浪费（120 fps 下正是主要开销）。
+         * 语义与官方 NativeAdrenoVm.cpp:716-743 的 last_cleaned_cpu_tag/cleaned_lo_page/
+         * cleaned_hi_page 一一对应，包括"不相交的子区间就整体替换、不夸大覆盖范围"。
+         * 清槽 / InsertEntry / SeedHostTestEntry 一律清 0（新 BO 没有任何"已刷过"
+         * 的历史，第一次必须老老实实刷）。
+         * `surface_gen`：每次 GPU 写退休 +1，方法 20（GetSurfaceGen）读它。放在
+         * Entry 里而不是单独一张表，是因为它就是这笔 BO 的属性，清槽时自然归零。 */
+        UINT64 last_cleaned_cpu_tag = 0;
+        UINT32 cleaned_lo_page = 0;
+        UINT32 cleaned_hi_page = 0;
+        UINT64 surface_gen = 0;
         /* 分配时按客户端宣告的 OwnedCoherent **反向**选定的缓存属性（非一致 ⇒ write
          * combined）。`clientMemoryForType` 用它校正用户映射的 cache mode。 */
         bool   write_combined = false;
@@ -349,6 +561,15 @@ private:
     static VOID MaintainSpans(const Extent *segs, UINT32 seg_count, UINT64 pa, BYTES bytes);
     static VOID MaintainEntryCache(const Entry &e);
 
+    /* ---- P0：`care_` 活跃槽位索引（把 AcquireImportedWritesFor 的 O(kMaxBo) 降成
+     * O(care_count_)，典型 1–4 个）----
+     * 语义：只有"已映射进 GPU 且需要 CPU D-cache 维护"的条目在册。登记/摘除都只在
+     * 持锁的元数据区做 O(1)（swap-remove），并把槽位自身的位置缓存在 care_pos_，
+     * 摘除不需要扫描。所有调用点都已在锁内，故这些函数**不加锁**（名字带 Locked）。 */
+    static constexpr UINT16 kNoCare = 0xFFFFu;
+    VOID CareAddLocked(UINT32 slot);
+    VOID CareRemoveLocked(UINT32 slot);
+
 #ifdef DAGU_GPU_KERNEL
     /* ---- v110：背衬构建（只有内核构建才有 IOKit 分配器）---- */
     /* 建 bmd（System/Contig）→ prepare() → 逐 4 KiB `getPhysicalSegment` 校验 →
@@ -369,7 +590,7 @@ private:
      * 段表**副本**（调用方在锁内拷好、锁外传入）：arena 元数据不出临界区，
      * 避免“SMMU 锁内读 arena”与 Free 的 arena→SMMU 顺序形成反向锁。 */
     Result MapExtents(const Extent *segs, UINT32 count, UINT64 iova,
-                      UINT32 writeback, UINT32 shareability);
+                      UINT32 writeback, UINT32 shareability, UINT32 vm_id);
 #endif
     GpuSmmu *smmu_ = nullptr;
     /* 段校验用的物理地址位宽（`Init` 的第二参数，默认 kOutputBits）。 */
@@ -381,6 +602,22 @@ private:
     UINT32 generations_[kMaxBo]{};
     [[maybe_unused]] UINT64 next_kernel_iova_ = kBoWindowIova + kBoWindowBytes;   /* 向下分配 */
     UINT32 live_ = 0;
+    /* 活跃 `care` 槽位表（见 CareAddLocked）：care_slots_[0..care_count_) 是槽号，
+     * care_pos_[slot] 是它在里面的下标（kNoCare = 不在册）。4 KiB + 4 KiB BSS，
+     * 相对每 BO 元数据可以忽略。 */
+    UINT16 care_slots_[kMaxBo]{};
+    UINT16 care_pos_[kMaxBo]{};
+    UINT32 care_count_ = 0;
+    /* ---- v116 遥测：定向维护 vs 跳过（原子读写，锁外可读）----
+     * `cache_flushes_` = 真的做了 dc civac 的 BO 次数；`cache_skips_` = 因为
+     * "没命中 manifest / 纯 READ / Seed-Skip 命中"而一个字节都没碰的 BO 次数。
+     * 两者的比值就是 v116 相对 v115b 省下的比例（Perfetto 上的直接对照）。 */
+    UINT64 cache_flushes_ = 0;
+    UINT64 cache_skips_ = 0;
+    /* `dagu-gpu-manifest-seed`（默认开）：Seed-Skip 开关与其"只读一次"的门闩。
+     * 读 boot-arg 是幂等且极便宜的，门闩只为了避免锁外并发首读时反复解析字符串。 */
+    BOOL seed_skip_ = true;
+    BOOL seed_skip_known_ = false;
 };
 
 } // namespace dagu_gpu
