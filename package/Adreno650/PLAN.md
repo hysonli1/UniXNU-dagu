@@ -2,24 +2,30 @@
 
 > 这是**计划与进度**的唯一权威文档；架构、模块划分、调用链见 [`ARCHITECTURE.md`](ARCHITECTURE.md)。
 > 规则：每次推进**就地修订**对应小节，并在 §7 变更记录留一行；**不要只在文末追加**。
-> 时间基准：北京时间。最近更新：2026-12-10（**M5-1 / 异步 `Submit` ✅ `v58`**：`dagu-gpu-async=1` 时
-> `SubmitIbs` 入环即返、完成等待交给客户端 `kMethodWaitFence`，显示端改问 `A650Cp::FenceProgress()`
-> 的 `issued`/`retired`；补齐显示 fence（`surf_target[0]` 不再填 0、进度不可信按未完成等）、
-> cache（提交前 clean+invalidate + retire 后复刷）、BO-drain（等不到 retire 就拒放/不回收）三道护栏。
-> 实机 `gpu_fence == count == wakes == iss == ret`（`314/314`、`427/427`、`594/594`）、
-> 阻塞等待 `sleeps=76` vs `v56b` 同步 `766`（同 `count=314`，约 10×）、`errs=0 hangs=0`；提交
-> `3cde262`（11 文件 / +546 −60），镜像 `gen/img/boot-v58-gpu-async-m5-20261210.img`
-> （SHA-256 `89eaf424…6ef6a7`）。A6 全彩桌面基线仍为 `fl55`；M4-C / GPU M6 真中断 `v56b`（`fde98c4`）
-> 为其前置。下一步 GPU M5 余项：每进程页表（GAP-22）、`GetSurfaceGen`(20)）。
+> 时间基准：北京时间。最近更新：**2026-12-12**（**GPU 架构优化四阶段全部收官 `v117`**：
+> Phase 0 只读体检 → Phase 1 **`v115b`** 观测底座 + P0 止血（`DebugTrace v2` + `dagu-trace.py`/`dagu-cdc.py`、
+> `ddr_vote=1`、4 条带 SMR、O(1) L3 LUT、批量 `MapExtentsVm`、`maint_pins` 锁外刷 cache）→
+> Phase 2 **`v116`** 缓存/清单/状态页 + **CP 环内硬件切表 `0x53`**（首跑 PASSED、`CacheMaint` 2,629 → 292 ms
+> = **9.0×**、`WaitFence` −48.5%、`VmDrain` 归零、退休 skip 87.9%、**21 分钟零故障**）→
+> Phase 3 **`v117`** 目录收拢 5 块 + 70 用例按域拆 5 TU（真机冒烟 `up=642.2 s` 全 PASS）。代码仓 `f39f27f`
+> 已推 `origin/main`。**下一里程碑 = M7 余项**：动态频率 DCVS + 显示帧率 **73.8 → 120 Hz** 冲刺
+> （`v116` 后新 #1 瓶颈是 `FenceWait`，每帧均 5.25 ms 等 GPU 渲染）。
+> 上一版（2026-12-10）：**M5-1 / 异步 `Submit` ✅ `v58`**（提交 `3cde262`，11 文件 / +546 −60）——
+> `dagu-gpu-async=1` 时 `SubmitIbs` 入环即返、完成等待交给客户端 `kMethodWaitFence`，显示端改问
+> `A650Cp::FenceProgress()` 的 `issued`/`retired`，配 cache / 显示 fence / BO-drain 三道护栏；
+> `gpu_fence == count == wakes == iss == ret`、`sleeps=76`（同 `count=314` 时同步 `766`）、`errs=0 hangs=0`。
+> A6 全彩桌面基线仍为 `fl55`；M4-C / GPU M6 真中断 `v56b`（`fde98c4`）为其前置。
 
 ---
 
 ## 0. 一句话现状
 
-**GPU 全链路可用并已出桌面**：GMU 冷启动 → CP 自检 → SMMU → **ZAP(PAS 13)** → IOKit 发布 →
-8 槽多客户端 → `BoAlloc/BoMap/BoCpuMap` → `Submit`（M5-1 起异步）/ `WaitFence` → 合成器 swap。
-`fl55` 实机：`backboardd` 建长连接后持续提交，`SpringBoard` 与 `WidgetRenderer_Default` 各自领槽并
-各自完成 submit/fence，18 次 `1600×2560` swap 全 `accepted=1`，内核侧零 `ring timeout`、零 SMMU fault、零客户端崩溃。
+**GPU 全链路可用、已出全彩桌面，并跑完一轮「量化调优」**：GMU 冷启动 → CP 自检 → SMMU（**每进程页表**）→
+**ZAP(PAS 13)** → IOKit 发布 → 13 槽多客户端 → `BoAlloc/BoMap/BoCpuMap` → `Submit`（异步）/ `WaitFence`（真中断）
+→ 合成器 swap。`v117` 起 `package/Adreno650/` 定型 5 块（`include/ services/ kernel/ diag/ tests/`，见 §5.5）。
+`v117` 真机冒烟 `up=642.2 s`：零 err / hang / fault / poison，`cp_sw=143`、skip 率 89.3%、`iss=ret=2708`、
+`disp_dir=disp_ret=3002`。**帧率仍是未结项**：稳态 **73.7~73.8 FPS**（`disp_hz=120`），瓶颈已由
+`CacheMaint`（`v116` 降 9.0×）转移到 **`FenceWait`**（897.91 ms / 171 次、均 5.25 ms 等 GPU 渲染）⇒ M7 冲刺 120 Hz。
 
 | 项 | 状态 |
 |---|---|
@@ -32,11 +38,18 @@
 | 帧缓冲改 sRGB BGRA8（M3.7） | ✅ fl43：`crashed: backboardd = 0`，logo 消失由 GPU 合成器接管 |
 | 稳定性（`uptime ≈ 80 s` 假超时） | ✅ fl48（commit `2c831dd`）：`TransferPoll.h` 重查 + 5 s 超时 |
 | `AppleKeyStoreState` / `liveactivitiesd` | ✅ fl49：崩溃归零，`SpringBoard` 解卡（不再记 commit 哈希） |
-| 8 槽多客户端 | ✅ **fl52**：`kMaxPluginClients=8`、`kMaxBo=1024`、`kTotalQueues=64`、`kL3Slots=768` |
+| 多客户端（槽位 / BO / 队列 / L3） | ✅ **fl52** 8 槽 → **`v111` 13 槽**：`kMaxPluginClients=13`、`kMaxBo=2048`、`kTotalQueues=104`、`kL3Slots=1056`、`kMaxOpenRecords=40` |
 | ZAP（安全模式） | ✅ **fl55**：PAS 13 + `CP_SET_SECURE_MODE(0)`，`SECVID_TRUST_CNTL` 1→0 |
 | **A6 全彩桌面** | ✅ **fl55 / `boot-fl55-20261205-2310.img`** |
 | **M6 真中断（GIC SPI 300）** | ✅ **`v56b`（`fde98c4`）**：`spi 332 attached → unmasked`、`gpu_fence == count == wakes` 1:1:1、`sleeps` 真睡眠、`dagu-gpu-irq=0` 可回退轮询 |
 | **M5-1 异步 `Submit`** | ✅ **`v58`（`3cde262`）**：`dagu-gpu-async=1` 入环即返（不再等 fence）、显示端 `FenceProgress()` 取 `issued`/`retired`、cache 与 BO-drain 护栏；`gpu_fence == count == wakes == iss == ret`、阻塞等待约降 10×、`dagu-gpu-async=0` 可回退同步 |
+| **GAP-22 每进程 GPU 页表** | ✅ **`v115` + `v116`**：每插件连接一张页表（vm/ASID ≥ `kFirstProcVm=16`）、共享只读内核子树 L1[1]、切 VM 只发 `TLBIASID`、2 MiB block + 空 L3 即时回收；`SelfTestPerProcIsolation` 真机 PASSED（**Cp 模式 0 降级**） |
+| **CP 环内硬件切表（`0x53`）** | ✅ **`v116`**：`CP_SMMU_TABLE_UPDATE` 9 词包排进 ring 换 `CB0.TTBR0`，kick 后回读硬件做探针 `PASSED (ttbr0=0x100000dcdde000)`；未生效 fail-closed 回 CPU 切表（`dagu-gpu-ttbr=cpu`） |
+| **方法 19 / 20 / 21** | ✅ **`v116`**：`SubmitManifest`(19) + `GetSurfaceGen`(20) + Seed-Skip（`kParamsSubmitManifestSeed` bit4）+ 只读 `StatusPage`(21)（`IOConnectMapMemory64('STAT')`）；三个 boot-arg 可单独回退 |
+| **退休队列 `CacheMaint` 去重** | ✅ **`v116`**：`hw_retired <= software_retired` 一次比较即跳维护，skip 率 **87.9%**（`v117` 89.3%）；`CacheMaint` 2,629 → **292.24 ms（9.0×）** |
+| **观测底座（`DebugTrace v2`）** | ✅ **`v115b`**：40 B × 4096 槽环形、`CNTVCT_EL0`，配 `_work/tools/forensics/dagu-trace.py`（json/svg/db）与 `dagu-cdc.py`（`stats`/`watch`/**`fps`**/`loglevel`/`thr`/`sym`） |
+| **长稳（21 分钟）** | ✅ **`v116`**：`up=1274.9 s`、`iss=ret=6568`、`disp_dir=disp_ret=5961`，0 err / hang / fault / Timeout / poison / free refused / panic |
+| **目录定型 + host 测试** | ✅ **`v117`（`f39f27f`，已推 `origin/main`）**：5 块结构 + 70 用例按域拆 5 TU（`test_main/test_smmu/test_cp/test_bo/test_publish`）+ kit `gmu_startup_host_test.c`，`run-host-tests.sh` EXIT=0 |
 
 ---
 
@@ -52,7 +65,8 @@
 | A4 | 出现首次 `CreateQueue`/`Submit`（我方日志可见） | ✅ fl43 |
 | A5 | CP 消费提交、fence 回信号、无 fault | ✅ fl44（207 µs / 1 poll / faults=0） |
 | **A6** | **屏幕出全彩桌面（`SpringBoard` UI + 多进程并发）** | ✅ **fl55（2026-12-05 23:10）** |
-| A7（M5/M6） | 异步 `Submit` + 真中断 + 每进程页表，持续帧率与稳定性 | 🔶 真中断 ✅ `v56b`（M6）；**异步 `Submit` ✅ `v58`（M5-1）**；每进程页表 ⏳（M5） |
+| **A7（M5/M6）** | 异步 `Submit` + 真中断 + 每进程页表，持续帧率与稳定性 | 🔶 **能力项全绿**：真中断 ✅ `v56b`（M6）、异步 `Submit` ✅ `v58`（M5-1）、每进程页表 ✅ `v115`/`v116`（GAP-22）、21 min 零故障 ✅ `v116`；**仅剩帧率** 73.7/120 → 归 M7 |
+| **A8（M7）** | 动态频率 DCVS + 显示帧率跑到 `disp_hz`（120 Hz）+ 长时稳定性 | 🔶 DDR 投票 ✅ / 硬件切表 ✅ / `DebugTrace v2` ✅；**DCVS 与 120 FPS 冲刺未完成** |
 
 ---
 
@@ -69,9 +83,9 @@
 | M3.7 | 跨过 QuartzCore `'b3a8'` XR10 管线拒绝 | ✅ fl43 | fl40 → fl43 |
 | M4 | 首个真实 `Submit` 无错完成（A5） | ✅ fl44/fl48 | fl44 |
 | M4.5 | A6 前置：KeyStore + 8 槽多客户端 + ZAP | ✅ fl49/fl52/fl55 | fl49 → fl55 |
-| **M5** | **异步 `Submit`（Job 表）、每进程 GPU 页表、cache 维护、`GetSurfaceGen`** | 🔶 **M5-1 异步 `Submit` ✅ `v58`**（cache / 显示 fence / BO-drain 护栏同版落地）；每进程页表 / `GetSurfaceGen` 下一步 | `boot-v58-gpu-async-m5-20261210.img` |
-| M6 | 真中断（GIC SPI 300）+ 去掉轮询 | ✅ **`v56b`** | `boot-v56b-gpu-irq-zeropoll-20261210.img` |
-| M7 | 性能与稳定性（DCVS/DDR 投票、诊断加固、长时间跑机） | ⏳ | — |
+| **M5** | **异步 `Submit`（Job 表）、每进程 GPU 页表、cache 维护、`GetSurfaceGen`** | ✅ **全部结清**：M5-1 异步 `Submit` ✅ `v58`（cache / 显示 fence / BO-drain 护栏）→ GAP-22 每进程页表 ✅ `v115`/`v116`（+ 环内硬件切表、`SubmitManifest`(19)/`GetSurfaceGen`(20)/`StatusPage`(21)、退休去重） | `boot-v58-gpu-async-m5-20261210.img`、`boot-v115b-…0808.img`、`boot-v116-…1201.img` |
+| M6 | 真中断（GIC SPI 300）+ 去掉轮询 | ✅ **`v56b`**（`v115b` 起 ISR 计数进 `DebugTrace v2`） | `boot-v56b-gpu-irq-zeropoll-20261210.img` |
+| **M7** | 性能与稳定性（DCVS/DDR 投票、诊断加固、长时间跑机） | 🔶 **已落地**：`ddr_vote=1`（DDR 投票）+ `CP_SMMU_TABLE_UPDATE(0x53)` 环内硬件切表 + `DebugTrace v2` + **21 分钟零故障**稳跑；**剩**：动态频率 **DCVS** + 显示帧率 **73.8 → 120 FPS** 冲刺（新 #1 = `FenceWait`） | `boot-v116-…1201.img`（21 min）、`boot-v117-…1857.img`（结构定型） |
 
 ---
 
@@ -96,13 +110,16 @@
 |---|---|---|---|
 | GAP-03 | P0 | `Submit` 异步化：入环即返 + 完成等待分离 + 超时/BO 生命周期护栏 | ✅ **M5-1 `v58`（`3cde262`）**：`dagu-gpu-async=1`；环满不烧号、2 s 超时锁 `poisoned_`（Job 表/完成队列未单列） |
 | GIC | P1 | ~~中断仍轮询~~ ✅ **`v56b` 真中断**：GIC SPI 300 ⇒ INTID 332（`armcpu_spi_attach`），ISR 读 `0x201` + 写 `0x37` 应答 + `thread_wakeup`；fence 等待零忙等（`thread_block`），`dagu-gpu-irq=0` 可回退轮询 | ✅ 已结清（M4-C `v56b` / `fde98c4`） |
-| VM | P1 | 全局单一 VM/arena，缺每客户端地址空间（GAP-22） | ⏳ M5 |
+| VM | P1 | ~~全局单一 VM/arena，缺每客户端地址空间（GAP-22）~~ → 每进程页表（vm/ASID ≥ `kFirstProcVm=16`、共享只读内核子树、`TLBIASID`-only、2 MiB block）；`SelfTestPerProcIsolation` 真机 PASSED、0 降级 | ✅ **已结清（`v115`/`v116`）** |
 | INFO | P2 | `gmem_base = 0`（Turnip 会消费该字段） | ❓ 待查 |
-| PWR | P2 | DCVS / DDR 投票未实现 | ⏳ M7 |
-| SG | P2 | `GetSurfaceGen`(20) 未实现（`SubmitManifest` 已通） | ⏳ |
+| PWR | P2 | **DDR 投票已完成**（`dagu-gpu-ddr-vote=1`，`v115b` 起 GMU→RPMh 投带宽，0 = 回退"无带宽档"）；**仅剩动态频率 DCVS** | 🔶 M7 |
+| SG | P2 | ~~`GetSurfaceGen`(20) 未实现~~ → `v116` 起宣告方法 20 + `SubmitManifest`(19) + Seed-Skip | ✅ **已结清（`v116`）** |
+| FPS | P1 | 显示帧率 **73.7~73.8 FPS**，未跑满 `disp_hz=120`；`v116` 定量对比后 #1 瓶颈为 `FenceWait`（897.91 ms / 171 次、均 **5.25 ms** 等 GPU 渲染），`Swap` 均 61.6 FPS（`p50=14.00 ms`） | ⏳ **审计中（M7）** |
+| AB | P3 | A/B 预留开关（**默认全关**，只做回归对比、不进产品路径）：`dagu-gpu-large-pages`（2 MiB Block 大页）、`dagu-gpu-l3-reclaim`（空 L3 回收）、`dagu-gpu-actlr`（CB ACTLR = `qcom,actlr 0x32B`） | 🅿 保持默认关 |
 | SB2 | P2 | `mediaserverd` 沙箱拒绝（`deny(1) iokit-open-user-client`） | ⏳ 非 GPU 主线 |
 **已结清（不要再查）**：F1(UAF)、F2(owner 校验)、F3/C2(锁)、C1/C3/C4/C6/C6'、E1(错误码契约)、
-GAP-01/02/04/07/09/10/13a/17、G1(4 KiB)、G2(连接实例)、DBG1(调试开关)、M3.7、A5、ZAP、**GIC/M6 真中断（`v56b`）**。
+GAP-01/02/04/07/09/10/13a/17、G1(4 KiB)、G2(连接实例)、DBG1(调试开关)、M3.7、A5、ZAP、**GIC/M6 真中断（`v56b`）**、
+**GAP-03 异步 `Submit`（`v58`）**、**VM/GAP-22 每进程页表（`v115`/`v116`）**、**SG/`GetSurfaceGen`(20)（`v116`）**。
 
 ---
 
@@ -116,7 +133,7 @@ GPU_ADDON=<addon.bin> GPU_EXTRA_CDHASH=<hash> CLANG_BIN=/opt/local/libexec/llvm-
 # 产物发布到 ../gen/img/boot-<tag>-<日期时间>.img + sha256
 ```
 
-### 5.2 镜像谱系（关键 11 条；完整表在 git 历史）
+### 5.2 镜像谱系（关键 15 条；完整表在 git 历史）
 
 | 镜像 | 目的 | sha256 |
 |---|---|---|
@@ -132,6 +149,9 @@ GPU_ADDON=<addon.bin> GPU_EXTRA_CDHASH=<hash> CLANG_BIN=/opt/local/libexec/llvm-
 | **fl55** | **ZAP(PAS 13) + `CP_SET_SECURE_MODE(0)`：A6 全彩桌面达成** | **2ec3aef7**（`boot-fl55-20261205-2310.img`） |
 | **v56b** | **M4-C / GPU M6 真中断**：GIC SPI 300（INTID 332）真接线 + fence 零忙等 `thread_block` + `GPU-IRQ` 计数；`gpu_fence == count == wakes` 1:1:1、`sleeps=1982`、`errs=0 hangs=0` | **50144db6**（`boot-v56b-gpu-irq-zeropoll-20261210.img`，`169,926,656 B`） |
 | **v58** | **M5-1 异步 `Submit`**：`dagu-gpu-async=1` 入环即返 + 显示 fence/cache/BO-drain 护栏；`gpu_fence == count == wakes == iss == ret`、`sleeps=76`（同 314 提交，约 10×↓）、零撕屏/零故障 | **89eaf424**（`boot-v58-gpu-async-m5-20261210.img`，`169,926,656 B`） |
+| **v115b** | **Phase 1 观测底座 + P0 止血**：`DebugTrace v2`（40 B × 4096 槽）+ `dagu-trace.py`/`dagu-cdc.py`、`ddr_vote=1`、4 条带 SMR、O(1) L3 LUT、批量 `MapExtentsVm`、首次映射免 TLBI、小区间 `TLBIVAL`、`WriteWptrFenced` 退避+死线、`maint_pins` 锁外刷 cache（真机拦下 **151 次**并发 `BoFree`）；进桌面 **~145 s**（`v114` 335 s）、体感 ~70 FPS、零 fault/timeout/poison | **c5a9f0d3**（`boot-v115b-gpu-p0-trace-20261212-0808.img`，`169,926,656 B`） |
+| **v116** | **Phase 2 缓存/清单/状态页 + CP 环内切表**：`CP_SMMU_TABLE_UPDATE(0x53)` 首跑 **PASSED**（`ttbr0=0x100000dcdde000`，0 降级）；`CacheMaint` 2,629 → **292.24 ms（9.0×）**、`WaitFence` −48.5%、`VmDrain` **0**、`SubmitIbs` 均 11 µs、退休 skip 率 87.9%（`cp_sw=389 flush=16188 skip=117632 retire=6566 flags=0xf`）；**21 分钟**长稳零故障 | **17652b23**（`boot-v116-gpu-p1-cache-cp-smmu-20261212-1201.img`，`169,926,656 B`） |
+| **v117** | **Phase 3 收官（纯结构、零行为变化）**：`package/Adreno650/` 收拢 5 块（`include/ services/ kernel/ diag/ tests/`）+ 70 用例按域拆 5 TU；真机冒烟 `up=642.2 s` 全 PASS（`cp_sw=143`、skip 率 89.3%、`iss=ret=2708`、`disp_dir=disp_ret=3002`），零 err/hang/fault/poison；`f39f27f` 已推 `origin/main` | **a956bcaa**（`boot-v117-gpu-phase3-reorg-20261212-1857.img`，`169,926,656 B`） |
 
 ### 5.3 日志（真机）
 
@@ -159,6 +179,25 @@ python3 ~/Desktop/work/unixnu/tools/dagu-data-mount.py --unmount
 > ⚠ 陷阱：`dagu-data-mount.py` 重建卷里 **seed 自带但运行期未重写的文件显示为全 0**，
 > 不能用来验 seed 内容——必须从 `.dbr`/`payload.img` 里抽。
 
+### 5.5 目录布局（`v117` 五块；架构细节见 `ARCHITECTURE.md` §0.1）
+
+```text
+package/Adreno650/
+├── include/    跨层冻结契约：A650Abi.h / A650Layout.h / A650Regs.h / A650SmmuRegs.h / Gpu*.h
+├── services/   IOKit 对外层：AGXAccelerator / A650UserClient / A650Publish / A650StatusPage.h /
+│               A650Retire.h / A650LogPolicy.h；bo/ = A650BoArena.* + A650BoCache.*（两编译单元）
+├── kernel/     硬件核心层：GpuDevice.* / GpuPlatformData.* / DaguGpuEntry.cpp / DaguGpuBringUpService.cpp
+│               直放本层根，下分 board/ smmu/ gmu/ cp/ irq/ zap/ memory/
+├── diag/       DaguTrace.*（`DebugTrace` 出口）+ A650Diag.* + A650ReturnPolicy
+└── tests/      按域 host 单测：test_main / test_smmu / test_cp / test_bo / test_publish（70 用例）
+                + run-host-tests.sh + gmu_startup_host_test.c（kit GMU 启动表）
+```
+
+依赖方向单向：`services/ → include/ ← kernel/`。**旧路径对照**（本文 2026-12-12 之前的历史条目仍用旧名，
+不要按旧路径找文件）：`cp/` `irq/` `smmu/` `gmu/` `zap/` `board/` → `kernel/<同名>/`；`power/A650Power.*` →
+`kernel/board/`；`service/` → `services/`（BO 两类再拆 `services/bo/`）；`smmu/A650Vm.h` 接缝并入
+`smmu/A650Smmu`；`tests/gpu_host_tests.cpp` → `tests/test_{main,smmu,cp,bo,publish}.cpp`（用例数 70 → 70，零删减）。
+
 ---
 
 ## 6. 工作约定（硬性）
@@ -176,6 +215,9 @@ python3 ~/Desktop/work/unixnu/tools/dagu-data-mount.py --unmount
 
 | 日期 | 事件 |
 |---|---|
+| 2026-12-12 | **Phase 3 收官 🏁（`v117`，本地 6 笔 `f9b86f0..f39f27f`，全部已推 `origin/main` `f39f27f`）**：`package/Adreno650/` 收拢 5 块 —— `include/`（冻结契约）/ `services/`（`AGXAccelerator`·`A650UserClient`·`A650Publish`·`A650StatusPage`·`A650Retire` + `bo/`）/ `kernel/`（`GpuDevice.*`/`GpuPlatformData.*`/`DaguGpuEntry.cpp`/`DaguGpuBringUpService.cpp` 直放根，下分 `board/ smmu/ gmu/ cp/ irq/ zap/ memory/`）/ `diag/`（`DaguTrace`/`A650Diag`/`A650ReturnPolicy`）/ `tests/`；`A650BoArena` 再拆 `services/bo/A650BoCache`（2 处 trace 编号改具名枚举）；70 个 host 用例按域拆 `test_main/test_smmu/test_cp/test_bo/test_publish`（**零删减**），`run-host-tests.sh` EXIT=0；`scripts/dagu/dagu-gpu-*.py` 源清单与 `ARCHITECTURE.md`/`README.md` 同步，**`UniXNU/` 零改动、不新增脚本**。真机冒烟 `up=642.2 s` 全 PASS（`cp_sw=143`、skip 89.3%、`iss=ret=2708`、`disp_dir=disp_ret=3002`、0 err/hang/fault/poison）。镜像 `gen/img/boot-v117-gpu-phase3-reorg-20261212-1857.img`（`169,926,656 B`，SHA-256 `a956bcaa…0d8048`）。§0/§1/§2/§4/§5.2/§5.5 同步改写 |
+| 2026-12-12 | **Phase 2 真机验收 ✅（`v116`，本地 `f9b86f0`/`c2aceb6`/`02cfe50`/`c05711b`）**：`CP_SMMU_TABLE_UPDATE(0x53)` 环内硬件切表**首跑 PASSED**（`ttbr0=0x100000dcdde000`，`SelfTestPerProcIsolation` 在 Cp 模式 0 降级）、方法 `StatusPage`(21)/`SubmitManifest`(19)+Seed-Skip/`GetSurfaceGen`(20) 宣告、退休队列 `hw_retired<=software_retired` 去重；`CacheMaint` 2,629 → **292.24 ms（9.0×）**、`WaitFence` −48.5%、`VmDrain` 归零、`SubmitIbs` 均 11 µs；**21 分钟**零故障（`up=1274.9 s`、`iss=ret=6568`、`disp_dir=disp_ret=5961`）。新 #1 瓶颈 = `FenceWait`（897.91 ms / 171 次）。镜像 `gen/img/boot-v116-gpu-p1-cache-cp-smmu-20261212-1201.img`（`169,926,656 B`，SHA-256 `17652b23…0576bf`）。§0/§1/§2/§4/§5.2 同步改写 |
+| 2026-12-12 | **Phase 1 观测底座 + P0 止血 ✅（`v115b`）**：`DebugTrace v2`（40 B × 4096 槽、`CNTVCT_EL0`、`trace.dump` 分页 + CRC16-CCITT）+ `_work/tools/forensics/dagu-trace.py`（json/svg/db）与 `dagu-cdc.py`、`ddr_vote=1`、4 条带 SMR 路由、O(1) L3 LUT、批量 `MapExtentsVm`、首次映射免 TLBI、小区间 `TLBIVAL`、`WriteWptrFenced` 退避 + 死线、`LookupMany`、`maint_pins` 锁外刷 cache（真机拦下 **151 次**并发 `BoFree` 竞态，0 panic / 0 泄漏）；进桌面 **145 s**（`v114` 335 s）、体感 ~70 FPS、零 fault/timeout/poison。镜像 `gen/img/boot-v115b-gpu-p0-trace-20261212-0808.img`（`169,926,656 B`，SHA-256 `c5a9f0d3…3aa9fe`）。§0/§2/§4/§5.2 同步改写；同轮定位「跑不满 120 FPS」根因 = `CacheMaint` 占驱动 CPU 85%+ |
 | 2026-12-10 | **M5-1 异步 `Submit` ✅（`v58`，提交 `3cde262`，11 文件 / +546 −60）**：`board.toml` 加 `dagu-gpu-async=1`；`cp/A650Cp.{h,cpp}` 读启动参数、新增 `issued_seq_` 与 `FenceProgress()`；`cp/A650Ring.cpp` 抽出只读 `RingSpaceFor()`，`SubmitIbs` **先判空间再签 seq**（环满不烧号，防空号死锁）；`cp/A650Submit.cpp` 入环成功后 release 抬 `issued_seq_` 并**直接返回**（不等 fence）；`service/A650UserClient.cpp` 提交前 `AcquireImportedWritesFor` 刷 cache、`WaitFence` retire 后复刷一次、`BoFree` 在途返回 `kIOReturnBusy`、`clientClose`/`free` 等不到 retire 跳过回收（宁泄漏不 SMMU TF）；`service/A650Publish.cpp` 三个显示 fence 导出改走 `FenceProgress`（`surf_target[0]` 填 `issued` 而非 0）、新增 `dagu_gpu_get_async_stats()` 供 USB `stats` 打 `async/iss/ret`。实机：`submit mode: async=1`；`t=213.7/217.2/229.5 s` `gpu_fence == count == wakes == iss == ret`（`314/427/594`）、`sleeps=76/110/115`（同 `count=314` 时同步 `v56b` 为 `766`）、`errs=0 hangs=0`；全机回归 120 Hz 零拷贝（`disp_dir==disp_ret==257`）/EPSS `mode=1`/sensor `0xf`/audio/usbmux 全绿，零 `ring full`/`ring timeout`/`Submit failed`/`cb0_fsr` TF；宿主 `Adreno650`（含 3 个新异步用例）+ `UsbDagu`（2230 checks）全绿；镜像 `gen/img/boot-v58-gpu-async-m5-20261210.img`（`169,926,656 B`，SHA-256 `89eaf424…6ef6a7`）。§0/§1/§2/§4/§5.2 同步改写 |
 | 2026-12-10 | **M4-C / GPU M6 真中断 ✅（`v56b`，提交 `fde98c4`，13 文件 / +769 −62）**：`irq/A650Irq.{h,cpp}` 用 `armcpu_spi_attach(332, edge=false, …)` 真接 GIC SPI 300（SPI 300 为 level-high），attach 期间保持 masked、CP 自检后 `Start()` 清旧位再 unmask；新增 `irq/A650IrqShared.h` 存 ISR↔提交路径的令牌与 `__atomic` 计数（因 SPI 注册表无 detach，handler 活到 platform shutdown，ISR 不得解引用 `A650Irq`/`GpuIo`）；ISR 只读 `RBBM_INT_0_STATUS(0x201)` + 写 `RBBM_INT_CLEAR_CMD(0x37)` 应答 + 风暴/挂死防护 + `thread_wakeup`，**ISR 内不打日志**；`cp/A650Submit.cpp` fence 等待改 `assert_wait_timeout` + `thread_block` 零忙等（降级路径仍走原 `SubmitGate` 轮询）；`service/A650Publish.cpp` 导出 `dagu_gpu_get_irq_stats()`，`UsbDagu` 的 `stats` 末尾新增 `GPU-IRQ:` 一行。实机：`[35.217943] spi 332 attached: readback=0xa002 router=0x0 (masked until Start)` → `SelfTest` → `[35.396127] spi 332 unmasked (drained=0x0 isr=0)`；`t=192.9 s` `gpu_fence=314 count=314 wakes=314 sleeps=766`、`196.3 s` `370/370/899`、`208.6 s` `gpu_fence=805 count=805 wakes=805 sleeps=1982 errs=0 hangs=0 seen=0x100000`（`12.3 s` 内 435 次提交 / 224 帧 120 Hz 零拷贝直扫）；全机回归 120 Hz 零拷贝 / EPSS `mode=1` / sensor `0xf` / audio / usbmux 全绿；宿主 `Adreno650`（`-Wall -Wextra -Werror`）+ `UsbDagu`（2230 checks）全绿；镜像 `gen/img/boot-v56b-gpu-irq-zeropoll-20261210.img`（`169,926,656 B`，SHA-256 `50144db6…a21fd4d`） |
 | 2026-12-06 | **文档收敛到 A6**：把 §3（M3.7 `'b3a8'` 战役 ~120 行）压成 10 行摘要 + 证据指针；§0/§1/§2 全部改写为 `fl55` 全彩桌面；槽位/L3/queue 计数更新为 **8 / 768 / 64**；删除不可解析的 commit 哈希引用，改用 `fl49`/`fl50`/`fl52`/`fl55` 镜像口径；F2/F3/C2/GAP-10 标为已结清 |
