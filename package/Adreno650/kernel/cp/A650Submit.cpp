@@ -20,12 +20,47 @@
 #include "A650IrqShared.h"
 #include "A650ServiceState.h"
 
+#ifdef DAGU_GPU_KERNEL
+/* v118：`dagu-gpu-fence-sleep-us` 的读取入口。签名必须与 pexpert/pexpert.h:347 的
+ * 官方声明**逐字同型** —— `boolean_t PE_parse_boot_argn(const char *, void *, int)`，
+ * arm64 XNU 的 boolean_t 就是 typedef int（mach/arm/boolean.h:70）。同一条声明在
+ * A650BoCache.cpp:34 已经过真机编译验证，这里只是第二个 TU 的同型副本。 */
+extern "C" int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+#endif
+
 namespace dagu_gpu {
+
+/* ---- v118：fence 兜底睡眠片长（boot-arg `dagu-gpu-fence-sleep-us`）-----------
+ * v117 硬编码 1 ms 一片。ISR 收到 bit20 会 thread_wakeup 立刻打断这一片，所以它只是
+ * "没人来唤醒时的兜底节拍"，不是轮询周期；但 1 ms 的片长意味着即使 fence 在 50 us
+ * 后退休，等待方也要先睡满那一口才会复查，用户态看到的抖动就是几百 us（120 fps
+ * 一帧只有 8.3 ms）。v118 默认 250 us，并夹紧到 [50, 5000] us：
+ *   - < 50 us：assert_wait_timeout/thread_block 的进出开销开始大于收益；
+ *   - > 5 ms：正常帧都可能被这一片拖过一整个提交周期。
+ * `=1000` 一键回退 v117。纯逻辑（FenceSleepUsClamp）两种构建都编译，host 单测直接
+ * 钉住默认值与边界；boot-arg 读取只在设备构建里做（host 的 PE 桩恒答"不存在"）。 */
+constexpr UINT32 kFenceSleepUsDefault = 250u;
+constexpr UINT32 kFenceSleepUsMin     = 50u;
+constexpr UINT32 kFenceSleepUsMax     = 5000u;
+
+UINT32 FenceSleepUsClamp(INT32 raw)
+{
+    if (raw < (INT32)kFenceSleepUsMin) return kFenceSleepUsMin;
+    if (raw > (INT32)kFenceSleepUsMax) return kFenceSleepUsMax;
+    return (UINT32)raw;
+}
 
 namespace {
 using layout::kMemptrsIova;
 using layout::kScratchIova;
 using regs::kCpScratch2;   /* CP_SCRATCH(2)：fence 前的 seq 诊断寄存器 */
+
+/* v118：`dagu-gpu-fence-sleep-us` 的"只读一次"门闩（默认 250 us，边界见上面）。
+ * 放在匿名命名空间里 = 本 TU 私有；纯 POD + 常量初始化，不产生静态构造器。
+ * 两种构建都要有这两条（host 没有 PE，恒用默认值），所以不在 DAGU_GPU_KERNEL 里。
+ * 总预算仍由调用方按实际经过时间/截止时间保证（见 WaitFence / WaitFenceTimeout）。 */
+BOOL   gFenceSleepKnown = false;
+UINT32 gFenceSleepUs    = kFenceSleepUsDefault;
 
 UINT32 NextFenceSeq()
 {
@@ -37,11 +72,6 @@ UINT32 NextFenceSeq()
 #endif
 }
 #ifdef DAGU_GPU_KERNEL
-/* 睡眠档：1 ms 一片。ISR 收到 bit20 会 thread_wakeup 广播，这一片立刻被打断，
- * 所以它只是"没人来唤醒时的兜底节拍"，不是轮询周期；总预算由调用方按实际
- * 经过时间/截止时间保证（见 WaitFence / WaitFenceTimeout）。 */
-constexpr UINT32 kFenceSleepUs = 1000u;
-
 /* 睡一片，醒来复查 fence；返回 true 表示 fence 已到。
  *
  * 写法照 NativeUfs.cpp:1230-1236 的完成等待：先把自己挂上事件
@@ -62,6 +92,24 @@ bool FenceSleepOnce(const volatile UINT32 *fence, UINT32 seq, UINT32 slice_us)
 }
 #endif
 } // namespace
+
+UINT32 FenceSleepUs()
+{
+#ifdef DAGU_GPU_KERNEL
+    if (!gFenceSleepKnown) {
+        INT32 want = (INT32)kFenceSleepUsDefault;
+        if (PE_parse_boot_argn("dagu-gpu-fence-sleep-us", &want, sizeof(want))) {
+            gFenceSleepUs = FenceSleepUsClamp(want);
+        }
+        gFenceSleepKnown = true;
+    }
+#else
+    /* host：没有 PE（test_main.cpp 的桩恒答"不存在"）⇒ 与设备缺省一致。显式碰门闩，
+     * 让两种构建的分支语义一致（设备侧同样是"读不到就用默认值"）。 */
+    gFenceSleepKnown = true;
+#endif
+    return gFenceSleepUs;
+}
 
 Result A650Cp::SelfTest()
 {
@@ -178,10 +226,12 @@ Result A650Cp::WaitFence(UINT32 seq)
         if (__atomic_load_n(&irq::gIrqReady, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&irq::gIrqMasked, __ATOMIC_ACQUIRE) == 0u &&
             preemption_enabled()) {
-            /* 中断在投递：睡 1 ms 片，ISR 的 thread_wakeup 立刻打断它。 */
+            /* 中断在投递：睡一片兜底节拍（v118 片长由 dagu-gpu-fence-sleep-us 决定，
+             * 默认 250 us；v117 是硬编码 1000 us），ISR 的 thread_wakeup 立刻打断它。 */
             const UINT64 left_us = (kWaitNs - elapsed_ns) / 1000ull;
-            UINT32 slice = kFenceSleepUs;
-            if (left_us < (UINT64)kFenceSleepUs) slice = left_us ? (UINT32)left_us : 1u;
+            const UINT32 sleep_us = FenceSleepUs();
+            UINT32 slice = sleep_us;
+            if (left_us < (UINT64)sleep_us) slice = left_us ? (UINT32)left_us : 1u;
             if (FenceSleepOnce(fence, seq, slice)) {
                 absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
                 LOG_VERBOSE(TAG_GPU, GPU_CP, "fence %u seen (irq wake, %llu us)\n", seq,
@@ -265,8 +315,9 @@ Result A650Cp::WaitFenceTimeout(UINT32 seq, UINT64 timeout_ns)
         if (__atomic_load_n(&irq::gIrqReady, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&irq::gIrqMasked, __ATOMIC_ACQUIRE) == 0u &&
             preemption_enabled()) {
-            UINT32 slice = kFenceSleepUs;
-            if (left_us < (UINT64)kFenceSleepUs) slice = left_us ? (UINT32)left_us : 1u;
+            const UINT32 sleep_us = FenceSleepUs();   /* v118：默认 250 us，v117 = 1000 */
+            UINT32 slice = sleep_us;
+            if (left_us < (UINT64)sleep_us) slice = left_us ? (UINT32)left_us : 1u;
             if (FenceSleepOnce(fence, seq, slice)) {
                 TRACE_SPAN_END(tFenceWait, TAG_GPU, GPU_CP, 0x35u, (UINT64)seq);
                 return Result::Ok;

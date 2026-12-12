@@ -38,12 +38,14 @@ TRACE_EVENT(TAG_GPU, GPU_CLIENT, 0x09, StatusPagePub)  /* SharedStatus seqlock �
 
 /* ---- GPU：BO / 页表 / 缓存（TAG_GPU / GPU_BO）--------------------------- */
 TRACE_EVENT(TAG_GPU, GPU_BO, 0x10, WalkPages)          /* 逐页取 PA（arg0=页数） */
-TRACE_EVENT(TAG_GPU, GPU_BO, 0x11, CacheMaint)         /* 缓存维护（clean/inval） */
+TRACE_EVENT(TAG_GPU, GPU_BO, 0x11, CacheMaint)         /* 回退全量刷缓存（arg0=(页数<<16)|BO 数） */
 TRACE_EVENT(TAG_GPU, GPU_BO, 0x12, LockWait)           /* 页表池锁等待 */
 TRACE_EVENT(TAG_GPU, GPU_BO, 0x13, MapBatch)           /* 批量 IOVA 映射 */
 TRACE_EVENT(TAG_GPU, GPU_BO, 0x14, Unmap)              /* 取消映射 */
 TRACE_EVENT(TAG_GPU, GPU_BO, 0x15, Free)               /* 页表/页池归还 */
-TRACE_EVENT(TAG_GPU, GPU_BO, 0x16, CacheMaintSkip)     /* scoped/seed-skip 省掉的 BO 刷缓存 */
+TRACE_EVENT(TAG_GPU, GPU_BO, 0x16, CacheMaintSkip)     /* 定向/seed-skip 省掉的 BO 数（arg0=skipped） */
+TRACE_EVENT(TAG_GPU, GPU_BO, 0x17, CacheMaintPub)      /* Submit 前定向刷（arg0=(页数<<16)|BO 数） */
+TRACE_EVENT(TAG_GPU, GPU_BO, 0x18, CacheMaintAcq)      /* 退休后定向刷（arg0=(页数<<16)|BO 数） */
 
 /* ---- GPU：SMMU（TAG_GPU / GPU_SMMU）------------------------------------ */
 TRACE_EVENT(TAG_GPU, GPU_SMMU, 0x20, MapBatch)         /* SMMU 批量映射 */

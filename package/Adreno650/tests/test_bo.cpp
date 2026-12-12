@@ -7,6 +7,13 @@
  */
 #include "test_common.h"
 
+/* A650BoCache.cpp 的 host-only 开关注入（设备构建不编译那个入口）：强制 v118 的
+ * `dagu-gpu-keep-clean-tag`。设备上它只由 boot-arg 决定、开机读一次，而 host 的 PE
+ * 桩恒答"不存在"，没有它就没法给"=0 精确回退 v117"那一半写反向断言。 */
+namespace dagu_gpu {
+VOID KeepCleanTagSetForTest(INT32 on);
+}
+
 /* The page table is only observable through Alloc/Map/Free/Root/RootPa: the
  * class has no Lookup(iova), so this asserts the mapper's contract (validation,
  * table shape, remap, release) instead of decoding descriptor pointers the way
@@ -819,6 +826,11 @@ static VOID A650BoArenaMaintPins()
  *    （只有最后的 dc civac 是空操作），所以 skip/flush 计数就是真机上的命中集合。 */
 static VOID A650BoArenaScopedManifest()
 {
+    /* v118：本用例逐条钉住的是**v117 的回退语义** —— acquire 无条件清零 seed 标签、
+     * GPU 要写的条目永不 Seed-Skip。v118 默认（`dagu-gpu-keep-clean-tag=1`）把这两条
+     * 都放开了，所以这里显式关掉开关，让下面每一条断言仍然精确对应 v117 行为；
+     * 默认路径由 A650BoArenaScopedKeepCleanTag() 覆盖（同一批数字的另一半）。 */
+    KeepCleanTagSetForTest(0);
     Check(abi::kMethodSubmitManifest == 19u && abi::kMethodGetSurfaceGen == 20u,
           "v116 manifest: method numbers match the official ABI (19/20)");
     Check(sizeof(abi::SubmitAccess) == 24u && sizeof(abi::SubmitManifest) == 4080u,
@@ -933,6 +945,208 @@ static VOID A650BoArenaScopedManifest()
     Check(arena.CareCountForTest() == 0u, "v116 manifest: the care index is empty again");
 }
 
+/* 8) v118：`dagu-gpu-keep-clean-tag`（默认 1）—— Seed-Skip 的两处放开。
+ *
+ *   ① AcquireImportedScoped 做完 `dc civac` 之后**保留** last_cleaned_cpu_tag 并把
+ *      刷过的区间并进"已清理"覆盖范围（v117 无条件清零，导致下一帧同一个、根本没变
+ *      的 cpu_tag 也命中不了 Seed-Skip）；
+ *   ② PublishImportedScoped 允许 GPU 写的条目命中 Seed-Skip（覆盖区间已被
+ *      clean+invalidate ⇒ 不可能再有脏行被逐出回 DRAM 踩坏 GPU 结果）。
+ *
+ * 每一条都配一条反向断言：tag 变了、tag == 0（未跟踪）、区间没被覆盖、开关 = 0 时
+ * 都必须照刷。**红线**：cpu_tag == 0 永远是"必须刷"，它同时表示"未跟踪"和"多条
+ * tag 冲突"，绝不能当成"CPU 没写过"。 */
+static VOID A650BoArenaScopedKeepCleanTag()
+{
+    KeepCleanTagSetForTest(1);
+    MockSmmu smmu;
+    A650BoArena arena;
+    Check(arena.Init(&smmu) == Result::Ok, "v118 keep-tag: arena init");
+    static const UINT8 owner_storage = 0x7Eu;
+    const VOID *const owner = &owner_storage;
+
+    UINT64 hA = 0;
+    Check(arena.ScopedSeedForTest(0x10000u, owner, 0x40000000ull, &hA) == Result::Ok,
+          "v118 keep-tag: imported BO A seeded (16 pages)");
+    Check(arena.Map(hA, 0x70001000ull, 3u, 0u, 2u, owner) == Result::Ok,
+          "v118 keep-tag: A maps as a non-coherent writable import");
+
+    UINT64 flushes = 0, skips = 0;
+    arena.CacheMaintStats(&flushes, &skips);
+    UINT64 f = flushes, s = skips;
+    /* 每一步只断言**增量**，失败时立刻把期望对齐到实测，避免一条错断言把后面所有
+     * 步骤都染成红的（诊断价值在于"哪一步开始错的"）。 */
+    auto Expect = [&](UINT64 df, UINT64 ds, const CHAR8 *what) {
+        arena.CacheMaintStats(&flushes, &skips);
+        const BOOL ok = (flushes == f + df) && (skips == s + ds);
+        Check(ok, what);
+        if (!ok) {
+            f = flushes;
+            s = skips;
+        } else {
+            f += df;
+            s += ds;
+        }
+    };
+
+    /* ① 首次 READ：CPU 脏行必须刷到 DRAM。 */
+    ScopedAccess pub_r[1] = {{hA, 1u, 2u, 1u, 0xAAull}};
+    arena.PublishImportedScoped(owner, pub_r, 1u, true, true);
+    Expect(1u, 0u, "v118 keep-tag: the first publish of a dirty range flushes once");
+
+    /* ② 同 tag、同区间、GPU 只读 ⇒ Seed-Skip（v116 已有行为，不许回退）。 */
+    arena.PublishImportedScoped(owner, pub_r, 1u, true, true);
+    Expect(0u, 1u, "v118 keep-tag: an unchanged cpu_tag range is seed-skipped (unchanged)");
+
+    /* ③ ★ v118：同 tag、同区间、GPU 这次**要写** ⇒ 也跳过。
+     * 覆盖区间已经 clean+invalidate，cache 里没有脏行可被逐出覆盖 GPU 结果。 */
+    ScopedAccess pub_w[1] = {{hA, 1u, 2u, 3u, 0xAAull}};
+    arena.PublishImportedScoped(owner, pub_w, 1u, true, true);
+    Expect(0u, 1u, "v118 keep-tag: a GPU-write over an already-cleaned range is skipped");
+
+    /* 反向 1：区间没被覆盖 ⇒ 必须刷（不能因为 tag 相同就跳过）。 */
+    ScopedAccess pub_far[1] = {{hA, 4u, 2u, 1u, 0xAAull}};
+    arena.PublishImportedScoped(owner, pub_far, 1u, true, true);
+    Expect(1u, 0u, "v118 keep-tag: a range outside the cleaned window always flushes");
+
+    /* ④ GPU 写退休：这一段必须刷（让 CPU 看见 GPU 结果），代际 +1。 */
+    UINT64 gen = 99;
+    ScopedAccess acq_w[1] = {{hA, 0u, 16u, 2u, 0ull}};
+    arena.AcquireImportedScoped(owner, acq_w, 1u, true);
+    Expect(1u, 0u, "v118 keep-tag: a GPU-write retire flushes (CPU must see the pixels)");
+    Check(arena.SurfaceGen(owner, hA, &gen) == Result::Ok && gen == 1ull,
+          "v118 keep-tag: the retire still advances the surface generation");
+
+    /* ⑤ ★ v118 的核心：acquire 之后同一个 tag 再来，Publish **不再**重刷。
+     * v117 在这里清零 last_cleaned_cpu_tag ⇒ 每帧 1 个 BO × ~1.25 ms 白刷。 */
+    ScopedAccess pub_all[1] = {{hA, 0u, 16u, 1u, 0xAAull}};
+    arena.PublishImportedScoped(owner, pub_all, 1u, true, true);
+    Expect(0u, 1u, "v118 keep-tag: the publish after a retire is seed-skipped (the 1.25 ms fix)");
+    /* 同一区间再以 GPU 写提交：同样跳过（③ 的"跨 retire"版本）。 */
+    ScopedAccess pub_all_w[1] = {{hA, 0u, 16u, 3u, 0xAAull}};
+    arena.PublishImportedScoped(owner, pub_all_w, 1u, true, true);
+    Expect(0u, 1u, "v118 keep-tag: a GPU-write publish after a retire is skipped too");
+
+    /* 反向 2：tag 变了 = CPU 改过这批字节 ⇒ 必须刷。 */
+    ScopedAccess pub_tag[1] = {{hA, 0u, 16u, 1u, 0xBBull}};
+    arena.PublishImportedScoped(owner, pub_tag, 1u, true, true);
+    Expect(1u, 0u, "v118 keep-tag: a new cpu_tag always flushes");
+
+    /* 反向 3（红线）：cpu_tag == 0 = 未跟踪/多条冲突 ⇒ 永远必须刷，且历史作废。 */
+    ScopedAccess pub_zero[1] = {{hA, 0u, 16u, 1u, 0ull}};
+    arena.PublishImportedScoped(owner, pub_zero, 1u, true, true);
+    Expect(1u, 0u, "v118 keep-tag: cpu_tag == 0 is never skipped (untracked is not clean)");
+    arena.PublishImportedScoped(owner, pub_tag, 1u, true, true);
+    Expect(1u, 0u, "v118 keep-tag: an untracked pass invalidates the seed history");
+
+    /* 反向 4：has_cpu_tags == 0（客户端不宣告种子）⇒ 保守路径，永远刷，并清历史。 */
+    arena.PublishImportedScoped(owner, pub_tag, 1u, true, false);
+    Expect(1u, 0u, "v118 keep-tag: without cpu tags every publish flushes");
+
+    /* ⑦ 回退：`dagu-gpu-keep-clean-tag=0` ⇒ 精确回到 v117。
+     * 先让 acquire 有机会清零（这里 last_cleaned_cpu_tag 已被上一步清 0），再确认
+     * "acquire 之后同一 tag 必然重刷"这条 v117 行为恢复。 */
+    ScopedAccess pub_tag2[1] = {{hA, 0u, 16u, 1u, 0xCCull}};
+    arena.PublishImportedScoped(owner, pub_tag2, 1u, true, true);
+    Expect(1u, 0u, "v118 keep-tag: a fresh cpu_tag flushes and records the cleaned window");
+    arena.PublishImportedScoped(owner, pub_tag2, 1u, true, true);
+    Expect(0u, 1u, "v118 keep-tag: the recorded window is reused while no retire intervenes");
+    KeepCleanTagSetForTest(0);
+    arena.AcquireImportedScoped(owner, acq_w, 1u, true);
+    Expect(1u, 0u, "v118 fallback: the retire still flushes its GPU-written range");
+    arena.PublishImportedScoped(owner, pub_tag2, 1u, true, true);
+    Expect(1u, 0u, "v118 fallback (=0): the post-retire publish flushes again, exactly like v117");
+    arena.PublishImportedScoped(owner, pub_tag2, 1u, true, true);
+    Expect(0u, 1u, "v118 fallback (=0): seed-skip within a frame is unchanged from v117");
+
+    Check(arena.Unmap(hA, owner) == Result::Ok && arena.Free(hA, owner) == Result::Ok,
+          "v118 keep-tag: A unmaps and frees cleanly");
+    Check(arena.CareCountForTest() == 0u, "v118 keep-tag: the care index is empty again");
+    KeepCleanTagSetForTest(1);
+}
+
+/* 9) v118：0x17 CacheMaintPub / 0x18 CacheMaintAcq / 0x16 CacheMaintSkip 的发射与
+ *    arg0 编码。host 的 DebugTrace 是真的环形区（steady_clock + 真 Record），所以
+ *    这里可以直接 Snapshot 逐条断言，不需要真机：
+ *      arg0 = (页数 << 16) | BO 数 —— trace.db 一算就是 MiB 与 BO 数；
+ *      0x11 从此只属于回退全量路径（v117 两条 scoped 路径共用 0x11，真机 trace 里
+ *      根本分不出 manifest 有没有生效）。 */
+static VOID A650BoArenaScopedTrace()
+{
+    KeepCleanTagSetForTest(1);
+    MockSmmu smmu;
+    A650BoArena arena;
+    Check(arena.Init(&smmu) == Result::Ok, "v118 trace: arena init");
+    static const UINT8 owner_storage = 0x7Fu;
+    const VOID *const owner = &owner_storage;
+
+    UINT64 hA = 0, hB = 0;
+    Check(arena.ScopedSeedForTest(0x10000u, owner, 0x60000000ull, &hA) == Result::Ok,
+          "v118 trace: BO A seeded (16 pages)");
+    Check(arena.ScopedSeedForTest(0x10000u, owner, 0x61000000ull, &hB) == Result::Ok,
+          "v118 trace: BO B seeded (16 pages)");
+    Check(arena.Map(hA, 0x71001000ull, 3u, 0u, 2u, owner) == Result::Ok,
+          "v118 trace: A maps into the care index");
+    Check(arena.Map(hB, 0x71020000ull, 3u, 0u, 2u, owner) == Result::Ok,
+          "v118 trace: B maps into the care index");
+
+    TraceEvent ev[64];
+    UINT32 n = 0;
+    auto Find = [&](UINT32 id) -> const TraceEvent * {
+        for (UINT32 i = 0; i < n; ++i) {
+            if (ev[i].mod == (UINT8)TAG_GPU && ev[i].sub == (UINT8)GPU_BO &&
+                ev[i].eventId == id) {
+                return &ev[i];
+            }
+        }
+        return nullptr;
+    };
+
+    DebugTrace::Enable(false);
+    DebugTrace::Clear();
+    DebugTrace::Enable(true);
+    /* ① Submit 前：只命中 A 的 [0,4) 页（4 页、1 个 BO），B 没被 manifest 点名 ⇒ 跳过。 */
+    ScopedAccess pubA[1] = {{hA, 0u, 4u, 3u, 0x51ull}};
+    arena.PublishImportedScoped(owner, pubA, 1u, true, true);
+    n = DebugTrace::Snapshot(ev, 64);
+    const TraceEvent *pub = Find(0x17u);
+    Check(pub != nullptr && pub->phase == kTracePhaseSpan,
+          "v118 trace: the pre-submit scoped flush emits 0x17 CacheMaintPub");
+    Check(pub != nullptr && (pub->arg0 >> 16) == 4ull && (pub->arg0 & 0xffffull) == 1ull,
+          "v118 trace: 0x17 arg0 encodes 4 pages | 1 BO");
+    const TraceEvent *skip_pub = Find(0x16u);
+    Check(skip_pub != nullptr && skip_pub->arg0 == 1ull,
+          "v118 trace: 0x16 CacheMaintSkip really fires (skipped=1) after a publish");
+    Check(Find(0x11u) == nullptr,
+          "v118 trace: the scoped publish path no longer reuses 0x11 (fallback-only)");
+
+    /* ② 退休后：GPU 写了 A 的全部 16 页 ⇒ 0x18 带 (16 << 16) | 1；B 仍然跳过。 */
+    DebugTrace::Enable(false);
+    DebugTrace::Clear();
+    DebugTrace::Enable(true);
+    ScopedAccess acqA[1] = {{hA, 0u, 16u, 2u, 0ull}};
+    arena.AcquireImportedScoped(owner, acqA, 1u, true);
+    n = DebugTrace::Snapshot(ev, 64);
+    const TraceEvent *acq = Find(0x18u);
+    Check(acq != nullptr && acq->phase == kTracePhaseSpan,
+          "v118 trace: the post-retire scoped flush emits 0x18 CacheMaintAcq");
+    Check(acq != nullptr && (acq->arg0 >> 16) == 16ull && (acq->arg0 & 0xffffull) == 1ull,
+          "v118 trace: 0x18 arg0 encodes 16 pages | 1 BO");
+    const TraceEvent *skip_acq = Find(0x16u);
+    Check(skip_acq != nullptr && skip_acq->arg0 == 1ull,
+          "v118 trace: 0x16 also fires on the retire path (the unwritten BO is skipped)");
+    Check(Find(0x11u) == nullptr,
+          "v118 trace: the scoped retire path no longer reuses 0x11 (fallback-only)");
+
+    DebugTrace::Enable(false);
+    DebugTrace::Clear();
+    Check(!DebugTrace::IsEnabled(), "v118 trace: the trace ring is left off for the other domains");
+    Check(arena.Unmap(hA, owner) == Result::Ok && arena.Unmap(hB, owner) == Result::Ok,
+          "v118 trace: both imports unmap cleanly");
+    Check(arena.Free(hA, owner) == Result::Ok && arena.Free(hB, owner) == Result::Ok,
+          "v118 trace: both imports free cleanly");
+}
+
 VOID RunBoTests()
 {
     A650BoArenaContract();
@@ -946,4 +1160,6 @@ VOID RunBoTests()
     A650BoArenaLookupMany();
     A650BoArenaMaintPins();
     A650BoArenaScopedManifest();
+    A650BoArenaScopedKeepCleanTag();
+    A650BoArenaScopedTrace();
 }

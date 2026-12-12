@@ -878,6 +878,203 @@ static VOID TestTraceV116Events()
     DebugTrace::Clear();
 }
 
+/* 显示端用的就是这三行声明（../UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp:310-312，
+ * 脚本侧弱桩在 scripts/dagu/dagu-gop-display.py:176-178），逐字照抄：
+ * 强定义在 services/A650Publish.cpp，参数类型差一个就覆盖不到 weak_import 弱桩、
+ * 显示端会一直走 2 ms 轮询 —— 所以这里按**同样的签名**调用一次。 */
+extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx), void *ctx);
+extern "C" void native_adreno_arm_display_watch(uint32_t r0Target, uint32_t r1Target,
+                                                uint32_t globalTarget, bool useSurface);
+extern "C" void native_adreno_disarm_display_watch(void);
+
+namespace dagu_gpu {
+/* v118：`dagu-gpu-retire-flush` 的判定（定义在 services/A650Publish.cpp，两个构建都编译）。
+ * 这个 TU 只钉契约，所以就地声明，不为一个 host 测试去改产品头。 */
+VOID RetireSetFlushEnabled(BOOL on);
+BOOL RetireFlushEnabled();
+BOOL RetireShouldPreflush(BOOL timed_out, UINT32 pending);
+} // namespace dagu_gpu
+
+/* 11) v118（1/2）：display fence-watch —— 强符号 + 无锁 one-shot 状态机。
+ *
+ * 这一组测的是**产品代码**（A650Publish.cpp 的强符号 + kernel/irq/A650Irq.cpp 的状态机），
+ * 不是把逻辑抄一遍：签名一漂、one-shot 一漏、回绕判据一改错，这里立刻红。
+ * 覆盖：未注册不崩、达到目标恰好一次、未达不触发、disarm 后不触发、Dekker 已达立即触发、
+ * UINT32 回绕、unregister 后不触发、surface 目标归一化、dagu-gpu-display-wake=0 退化、
+ * 中毒/恢复强唤醒、读不到可信进度。 */
+static UINT32 sWakeHits;
+static UINT32 sFakeRetired;
+
+static VOID CountWake(void *ctx)
+{
+    UINT32 *n = static_cast<UINT32 *>(ctx);
+    if (n) ++(*n);
+}
+
+static BOOL FakeRetiredReader(UINT32 *retired)
+{
+    if (retired) *retired = sFakeRetired;
+    return true;
+}
+
+static BOOL NoRetiredReader(UINT32 *retired)
+{
+    (void)retired;
+    return false;
+}
+
+static VOID V118DisplayFenceWatch()
+{
+    using namespace dagu_gpu;
+
+    /* ---- 0) 谁都没注册：arm / 通知 / 强唤醒 / disarm 全都不许崩 ---- */
+    irq::SetRetiredFenceReader(nullptr);
+    sWakeHits = 0;
+    native_adreno_disarm_display_watch();
+    irq::ArmDisplayWatch(5u, 0u, 5u, false);
+    irq::NotifyDisplayFenceWatch(5u);
+    irq::ForceDisplayFenceWatch();
+    Check(sWakeHits == 0u, "v118 watch: no registered callback means no delivery, and no crash");
+    native_adreno_disarm_display_watch();
+
+    /* ---- 1) register + arm + 达到目标 => 恰好一次（one-shot）---- */
+    sWakeHits = 0;
+    native_adreno_register_display_wake(&CountWake, &sWakeHits);
+    irq::SetRetiredFenceReader(&FakeRetiredReader);
+    sFakeRetired = 10u;
+    native_adreno_arm_display_watch(0u, 0u, 20u, false);   /* 目标 20，硬件只到 10 */
+    Check(sWakeHits == 0u, "v118 watch: arming above the retired watermark does not fire");
+    irq::NotifyDisplayFenceWatch(19u);
+    Check(sWakeHits == 0u, "v118 watch: a notify below the target does not fire");
+    irq::NotifyDisplayFenceWatch(20u);
+    Check(sWakeHits == 1u, "v118 watch: reaching the target fires exactly once");
+    irq::NotifyDisplayFenceWatch(21u);
+    irq::NotifyDisplayFenceWatch(99u);
+    Check(sWakeHits == 1u, "v118 watch: one arm yields at most one callback (one-shot)");
+
+    /* ---- 2) disarm 之后不许再触发 ---- */
+    native_adreno_arm_display_watch(0u, 0u, 30u, false);
+    native_adreno_disarm_display_watch();
+    irq::NotifyDisplayFenceWatch(30u);
+    irq::NotifyDisplayFenceWatch(0xffffffffu);
+    Check(sWakeHits == 1u, "v118 watch: a disarmed watch never fires");
+
+    /* ---- 3) Dekker 已达检测：arm 时硬件早就越过目标 -> 立刻触发 ---- */
+    sWakeHits = 0;
+    sFakeRetired = 100u;
+    native_adreno_arm_display_watch(0u, 0u, 100u, false);
+    Check(sWakeHits == 1u, "v118 watch: arming below the retired watermark fires immediately");
+    irq::NotifyDisplayFenceWatch(100u);
+    Check(sWakeHits == 1u, "v118 watch: the Dekker fire also consumes the arm (one-shot)");
+
+    /* ---- 4) UINT32 回绕安全：(INT32)(retired - target) >= 0 才是"已到达" ---- */
+    sWakeHits = 0;
+    sFakeRetired = 0u;                        /* CP 的号已经绕回 0 */
+    native_adreno_arm_display_watch(0u, 0u, 0xffffffffu, false);
+    Check(sWakeHits == 1u, "v118 watch: fence wrap-around counts as reached (0 >= 0xffffffff)");
+    native_adreno_disarm_display_watch();
+    /* 反方向（retired 真的落后）：差值是负数，绝不放行。 */
+    sWakeHits = 0;
+    sFakeRetired = 50u;
+    native_adreno_arm_display_watch(0u, 0u, 100u, false);
+    Check(sWakeHits == 0u, "v118 watch: a retired value behind the target does not fire");
+    irq::NotifyDisplayFenceWatch(50u);
+    Check(sWakeHits == 0u, "v118 watch: a behind watermark never satisfies the target");
+    native_adreno_disarm_display_watch();
+
+    /* ---- 5) surface 模式：单环，r0 == 0 时退回 globalTarget ---- */
+    sWakeHits = 0;
+    sFakeRetired = 9u;
+    native_adreno_arm_display_watch(0u, 0u, 10u, true);    /* r0 = 0 => 目标是 global 10 */
+    Check(sWakeHits == 0u, "v118 watch: surface mode with r0 = 0 uses the global target");
+    irq::NotifyDisplayFenceWatch(10u);
+    Check(sWakeHits == 1u, "v118 watch: the surface watch fires on the global watermark");
+    /* r0 给出时以 r0 为准（ring1 目标在单环上没有意义）。 */
+    sWakeHits = 0;
+    native_adreno_arm_display_watch(50u, 1u, 40u, true);
+    irq::NotifyDisplayFenceWatch(45u);
+    Check(sWakeHits == 0u, "v118 watch: surface mode waits for r0, not the global watermark");
+    irq::NotifyDisplayFenceWatch(50u);
+    Check(sWakeHits == 1u, "v118 watch: surface mode fires when r0 is reached");
+    /* 两个目标都是 0 = 没有可等的目标：不投递（让显示端 2 ms 定时器兜底）。 */
+    sWakeHits = 0;
+    native_adreno_arm_display_watch(0u, 0u, 0u, true);
+    irq::NotifyDisplayFenceWatch(0xffffffffu);
+    Check(sWakeHits == 0u,
+          "v118 watch: no target means no delivery (the display timer is the fallback)");
+    native_adreno_disarm_display_watch();
+
+    /* ---- 6) 中毒/恢复强唤醒：已 armed 的 watch 必须被摘下来 ---- */
+    sWakeHits = 0;
+    sFakeRetired = 1u;
+    native_adreno_arm_display_watch(0u, 0u, 1000u, false);
+    Check(sWakeHits == 0u, "v118 watch: the poisoned-path arm waits first");
+    irq::ForceDisplayFenceWatch();
+    Check(sWakeHits == 1u, "v118 watch: a forced wake delivers an armed watch");
+    irq::ForceDisplayFenceWatch();
+    Check(sWakeHits == 1u, "v118 watch: the forced wake obeys one-shot too");
+
+    /* ---- 7) unregister 之后不许再触发 ---- */
+    sWakeHits = 0;
+    native_adreno_arm_display_watch(0u, 0u, 2u, false);
+    native_adreno_register_display_wake(nullptr, nullptr);
+    irq::NotifyDisplayFenceWatch(2u);
+    irq::ForceDisplayFenceWatch();
+    Check(sWakeHits == 0u, "v118 watch: unregistering stops every later delivery");
+
+    /* ---- 8) dagu-gpu-display-wake=0：arm 退化为 no-op（回上游 2 ms 定时器）---- */
+    sWakeHits = 0;
+    native_adreno_register_display_wake(&CountWake, &sWakeHits);
+    irq::SetDisplayWakeEnabled(false);
+    sFakeRetired = 500u;
+    native_adreno_arm_display_watch(0u, 0u, 500u, false);  /* 已达也不许投递 */
+    irq::NotifyDisplayFenceWatch(500u);
+    Check(sWakeHits == 0u, "v118 watch: dagu-gpu-display-wake=0 turns arm into a no-op");
+    irq::SetDisplayWakeEnabled(true);
+    irq::NotifyDisplayFenceWatch(500u);
+    Check(sWakeHits == 0u, "v118 watch: the switch-off arm left nothing armed behind");
+
+    /* ---- 9) 读不到可信进度时必须明说"不知道"，已达到判据本身要回绕安全 ---- */
+    UINT32 got = 12345u;
+    irq::SetRetiredFenceReader(&NoRetiredReader);
+    Check(!irq::ReadRetiredFence(&got) && got == 12345u,
+          "v118 watch: an unready/poisoned CP reports no trustworthy retired value");
+    irq::SetRetiredFenceReader(&FakeRetiredReader);
+    sFakeRetired = 7u;
+    Check(irq::ReadRetiredFence(&got) && got == 7u,
+          "v118 watch: the reader hook supplies the hardware retired fence");
+    Check(irq::FenceReached(5u, 5u) && !irq::FenceReached(4u, 5u) &&
+              irq::FenceReached(0u, 0xffffffffu),
+          "v118 watch: the reached predicate is inclusive and wrap-safe");
+
+    /* 收尾：还原注册与钩子，别把状态漏给后面的用例。 */
+    native_adreno_register_display_wake(nullptr, nullptr);
+    irq::SetRetiredFenceReader(nullptr);
+    irq::DisarmDisplayWatch();
+}
+
+/* 12) v118（1/2）：`dagu-gpu-retire-flush` 的契约 —— 默认 0（关掉 ISR 唤醒路径上的
+ *     1.30 ms 急切预刷），=1 完整恢复 v117。host 进程里没人写过这个开关，所以第一次读
+ *     必须是 false，这就是"默认关"的内核契约在 host 侧的镜像。 */
+static VOID V118RetireFlushSwitch()
+{
+    using namespace dagu_gpu;
+    Check(!RetireFlushEnabled(), "v118 retire: the eager preflush is off by default (flush=0)");
+    Check(!RetireShouldPreflush(false, 0u) && !RetireShouldPreflush(false, 95u),
+          "v118 retire: flush=0 skips the preflush on an IRQ wake below the high water");
+    Check(RetireShouldPreflush(false, 96u) && RetireShouldPreflush(false, 128u),
+          "v118 retire: flush=0 still backstops at the 96/128 high water");
+    Check(RetireShouldPreflush(true, 0u),
+          "v118 retire: flush=0 still backstops on the 20 ms idle tick");
+    RetireSetFlushEnabled(true);
+    Check(RetireFlushEnabled(), "v118 retire: the switch can be turned on");
+    Check(RetireShouldPreflush(false, 0u) && RetireShouldPreflush(true, 0u),
+          "v118 retire: flush=1 restores the v117 eager preflush on every wake");
+    RetireSetFlushEnabled(false);
+    Check(!RetireFlushEnabled() && !RetireShouldPreflush(false, 0u),
+          "v118 retire: flipping the switch back restores the default contract");
+}
+
 VOID RunPublishTests()
 {
     AdapterCallsKit();
@@ -900,4 +1097,6 @@ VOID RunPublishTests()
     TestDebugTrace();
     A650StatusPageSeqlock();
     TestTraceV116Events();
+    V118DisplayFenceWatch();
+    V118RetireFlushSwitch();
 }

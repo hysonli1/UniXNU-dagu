@@ -39,6 +39,64 @@ namespace {
 /* 与 A650BoArena.cpp 里的 kPageSize 必须一致：段表裁剪与 dc civac 的页粒度。 */
 [[maybe_unused]] constexpr UINT64 kPageSize = 0x1000;
 
+/* ---- v118：Trace arg0 的统一编码 -----------------------------------------
+ * 定向缓存维护的两个新事件（0x17 CacheMaintPub / 0x18 CacheMaintAcq）与回退全量
+ * 路径的 0x11 带同一个编码：高 48 位 = 这次真的 dc civac 过的**页数**，低 16 位 =
+ * 刷的 **BO 数**。trace.db 里 `(arg0 >> 16) * 4 KiB` 直接就是刷了多少 MiB，
+ * `arg0 & 0xffff` 就是碰了几个 BO —— 不用再从 1.30 ms 去猜"一个大表面还是十几个小
+ * 表面"。（v117 只带了 BO 数，页数完全不可见。） */
+constexpr UINT64 TraceArgPagesBos(UINT64 pages, UINT64 bos)
+{
+    return ((pages & 0xFFFFFFFFFFFFull) << 16) | (bos & 0xFFFFull);
+}
+
+/* ---- v118：`dagu-gpu-keep-clean-tag`（默认 1）-------------------------------
+ * AcquireImportedScoped 做完 `dc civac` 之后，v117 无条件把 last_cleaned_cpu_tag
+ * 清 0（旧 :574）。后果：下一帧 PublishImportedScoped 拿着**同一个、根本没变**的
+ * cpu_tag 也命中不了 Seed-Skip，被迫把同一段区间再 clean 一遍。
+ *
+ * 语义上这条清零是多余的，而且是这个开销的唯一来源：
+ *   - `dc civac` = clean + **invalidate**：执行完，该区间在 CPU cache 里既没有脏行、
+ *     也没有任何残留行，所以之后**不可能**再有"脏行被逐出回 DRAM"踩坏 GPU 结果
+ *     （这正是"ARM64 脏行稍后逐出会覆写 DRAM"那条红线要防的东西 —— 它只在脏行
+ *     存在时成立）；
+ *   - cpu_tag 没变 = 客户端断言"自上次清理以来 CPU 没改过这批字节"，与 v116 已发布
+ *     并被真机验证的 Seed-Skip 用的是同一条契约（A650BoCache.cpp:436-446 区间覆盖 +
+ *     同 tag）；tag 变了就一定会重刷。
+ * 两者合起来就是"这段字节现在确实干净，且不会再变脏"，Publish 前再 clean 一遍是
+ * 纯粹的空转。所以 v118 在开关为 1 时**保留**标签，并把这次 acquire 刷过的区间并进
+ * "已清理"覆盖范围（见 AcquireImportedScoped）。
+ *
+ * 同一个开关还放开 Publish 侧"GPU 要写的条目绝不跳"这道保守门槛（旧 :443 的
+ * `!gpu_writes`）：理由完全相同 —— 覆盖区间已被 clean+invalidate，GPU 之后怎么写都
+ * 不会有 CPU 脏行被逐出后踩坏它。跳过这件事的**生效前提**仍是"区间已被覆盖 +
+ * 同 tag"，cpu_tag == 0（未跟踪/多条 tag 冲突）永远不跳。
+ *
+ * =0 时两个行为都精确回退 v117（acquire 清零 + 只对 !gpu_writes 放行）。 */
+BOOL  gKeepCleanTag      = true;
+UINT8 gKeepCleanTagKnown = 0;
+BOOL  gPublishDiagLogged = false;   /* v118：首刷的决策输入只打一行日志 */
+
+BOOL KeepCleanTagEnabled()
+{
+#ifdef DAGU_GPU_KERNEL
+    if (!gKeepCleanTagKnown) {
+        /* 与 SeedSkipEnabled() 完全同型：缺省开，只有怀疑"误跳过导致画面陈旧"时才用
+         * `dagu-gpu-keep-clean-tag=0` 二分回退到 v117 行为（无需重新编译）。 */
+        INT32 want = 1;
+        if (PE_parse_boot_argn("dagu-gpu-keep-clean-tag", &want, sizeof(want))) {
+            gKeepCleanTag = (want != 0);
+        }
+        gKeepCleanTagKnown = 1;
+    }
+#else
+    /* host：没有 PE（test_main.cpp 的桩恒答"不存在"）⇒ 默认开。碰一下门闩；
+     * 反向路径由 KeepCleanTagSetForTest() 注入（设备构建不编译那个入口）。 */
+    gKeepCleanTagKnown = 1;
+#endif
+    return gKeepCleanTag;
+}
+
 #ifdef DAGU_GPU_KERNEL
 /* 对连续物理页区间 [physical, physical + bytes) 执行 CPU D-cache clean+invalidate
  * （dc civac via phystokv + dsb sy），对齐 SM8250_UniXNU-tb371fc/drivers/Adreno650/NativeAdrenoCpu.cpp。
@@ -83,6 +141,17 @@ void MaintainPhysicalRange(UINT64 physical, BYTES bytes)
 }
 #endif
 } // namespace
+
+#ifndef DAGU_GPU_KERNEL
+/* host 单测专用入口（设备构建不编译）：强制 v118 的 `dagu-gpu-keep-clean-tag` 开关。
+ * 设备上它只由 boot-arg 决定、开机读一次；host 的 PE 桩恒答"不存在"，没有这个入口
+ * 就没法给"=0 精确回退 v117"那一半写反向断言。产品代码不得调用。 */
+VOID KeepCleanTagSetForTest(INT32 on)
+{
+    gKeepCleanTag = (on != 0);
+    gKeepCleanTagKnown = 1;
+}
+#endif
 
 VOID A650BoArena::MaintainSpans(const Extent *segs, UINT32 seg_count, UINT64 pa, BYTES bytes)
 {
@@ -248,6 +317,7 @@ VOID A650BoArena::AcquireImportedWritesFor(const VOID *owner)
     Target batch[kBatch];
     UINT32 flushed = 0;
     UINT32 skip = 0;
+    UINT64 pages = 0;            /* v118：真的 dc civac 过的页数（0x11 的 arg0 高位） */
     TRACE_SPAN_BEGIN(tCare);
     for (;;) {
         UINT32 n = 0;
@@ -276,6 +346,7 @@ VOID A650BoArena::AcquireImportedWritesFor(const VOID *owner)
         for (UINT32 i = 0; i < n; ++i) {
             const Target &t = batch[i];
             MaintainSpans(t.extents, t.extent_count, t.pa, t.bytes);
+            pages += ((UINT64)t.bytes + 4095ull) >> 12;
         }
         /* ---- 复锁：归还租借。槽位一定还是这条：pinned 期间没有任何路径能清槽 ---- */
         LockAcquire();
@@ -292,7 +363,9 @@ VOID A650BoArena::AcquireImportedWritesFor(const VOID *owner)
      * BO），无条件打点会和 WaitFence 的 0-timeout 轮询一样把通道冲爆。 */
     if (flushed) {
         __atomic_add_fetch(&cache_flushes_, flushed, __ATOMIC_RELAXED);
-        TRACE_SPAN_END(tCare, TAG_GPU, GPU_BO, 0x11u, (UINT64)flushed);
+        /* v118：0x11 只留给这条**回退全量路径**（客户端不发 manifest / 自报不完整）。
+         * arg0 = (页数 << 16) | BO 数，与 0x17/0x18 同口径。 */
+        TRACE_SPAN_END(tCare, TAG_GPU, GPU_BO, 0x11u, TraceArgPagesBos(pages, flushed));
     }
 #else
     (void)owner;
@@ -399,6 +472,9 @@ VOID A650BoArena::PublishImportedScoped(const VOID *owner, const ScopedAccess *a
         return;
     }
     const BOOL seed_on = SeedSkipEnabled();
+    /* v118：seed 标签是否跨 acquire 保留 + GPU 写的条目是否允许 seed-skip。
+     * 读一次（首次调用解析 boot-arg，之后只是一个 BOOL 读）。 */
+    const BOOL keep_clean = KeepCleanTagEnabled();
     /* kBatch = 8：一次锁内最多租借 8 个目标。8 × 64 B = 512 B，是这条路径的**全部**
      * 栈开销（XNU arm64 内核栈只有 16 KiB；Submit 那一层还有 vas/lens 1.5 KiB）。 */
     constexpr UINT32 kBatch = 8;
@@ -407,6 +483,14 @@ VOID A650BoArena::PublishImportedScoped(const VOID *owner, const ScopedAccess *a
     static_assert(sizeof(batch) <= 512u, "v116: scoped publish stack budget");
     UINT64 flushed = 0;
     UINT64 skipped = 0;
+    UINT64 pages = 0;            /* v118：真的 dc civac 过的页数（0x17 的 arg0 高位） */
+    /* v118：首刷的决策输入。0x17 只说"刷了多少"，说不清"为什么没跳过"；这台机器
+     * 上每帧 1 个 BO × 1.30 ms 到底是 tag 缺失、tag 变了，还是 GPU 写，必须在
+     * msgbuf 里能一眼看出来。只在第一次真刷时填，锁外打一行。 */
+    BOOL   diag_taken = false;
+    UINT8  diag_tags = 0, diag_gpu_w = 0, diag_covered = 0;
+    UINT64 diag_tag = 0, diag_last = 0;
+    UINT32 diag_lo = 0, diag_hi = 0;
     UINT32 base = 0;
     TRACE_SPAN_BEGIN(tScopedPub);
     for (;;) {
@@ -433,16 +517,35 @@ VOID A650BoArena::PublishImportedScoped(const VOID *owner, const ScopedAccess *a
                 continue;
             }
             const BOOL gpu_writes = (m.acc & 2u) != 0;
-            /* Seed-Skip：同 tag + 这次要刷的页区间已被上次刷过的区间完全覆盖 +
-             * GPU 这次**不写** ⇒ 这批字节自上次刷完至今没人改过，再刷一遍纯浪费。
-             * GPU 要写的条目绝不跳：CPU 脏行必须在 GPU 读/写之前落到 DRAM。 */
+            /* Seed-Skip：同 tag + 这次要刷的页区间已被上次清理过的区间完全覆盖 ⇒
+             * 这批字节自上次清完至今没人改过（cpu_tag 是"CPU 改过这批字节"的唯一
+             * 信号，见 MatchAccesses 的 cpu_tag 契约），D-cache 里没有脏行，再 clean
+             * 一遍纯浪费。
+             *
+             * v117 只对 `!gpu_writes` 放行，理由是"GPU 要写的条目绝不跳：CPU 脏行
+             * 必须在 GPU 读写之前落到 DRAM"。这条保守规则只在**脏行可能存在**时
+             * 必要：上次清理用的是 `dc civac`（clean+invalidate），区间里既没有脏行
+             * 也没有残留行，GPU 之后怎么写都不会有脏行被逐出回 DRAM 覆盖结果。
+             * v118 起（`dagu-gpu-keep-clean-tag=1`，默认）GPU 写的条目也能命中；
+             * =0 精确回退 v117 的 `!gpu_writes` 门槛。cpu_tag == 0（未跟踪/多条
+             * 冲突）与 has_cpu_tags=0 永远不满足 covered，绝不跳过。 */
             const BOOL covered = has_cpu_tags && m.cpu_tag != 0 &&
                                  m.cpu_tag == e.last_cleaned_cpu_tag &&
                                  m.lo_page >= e.cleaned_lo_page &&
                                  m.hi_page <= e.cleaned_hi_page;
-            if (seed_on && covered && !gpu_writes) {
+            if (seed_on && covered && (!gpu_writes || keep_clean)) {
                 ++skipped;
                 continue;
+            }
+            if (!diag_taken) {
+                diag_taken   = true;
+                diag_tags    = has_cpu_tags ? 1u : 0u;
+                diag_gpu_w   = gpu_writes ? 1u : 0u;
+                diag_covered = covered ? 1u : 0u;
+                diag_tag     = m.cpu_tag;
+                diag_last    = e.last_cleaned_cpu_tag;
+                diag_lo      = e.cleaned_lo_page;
+                diag_hi      = e.cleaned_hi_page;
             }
             ++e.maint_pins;          /* 租借：锁外期间 Free/Unmap 一律 Busy */
             batch[n].pa           = e.pa;
@@ -464,6 +567,7 @@ VOID A650BoArena::PublishImportedScoped(const VOID *owner, const ScopedAccess *a
                 const MaintTarget &t = batch[i];
                 MaintainSpansRange(t.extents, t.extent_count, t.pa, t.bytes,
                                    (UINT64)t.byte_off, (UINT64)t.byte_len);
+                pages += ((UINT64)t.byte_len + 4095ull) >> 12;
             }
             /* ---- 复锁：回写 seed 覆盖区间 + 归还租借。槽位一定还是这条 ---- */
             LockAcquire();
@@ -500,8 +604,34 @@ VOID A650BoArena::PublishImportedScoped(const VOID *owner, const ScopedAccess *a
     }
     if (flushed) __atomic_add_fetch(&cache_flushes_, flushed, __ATOMIC_RELAXED);
     if (skipped) __atomic_add_fetch(&cache_skips_, skipped, __ATOMIC_RELAXED);
-    /* 只在真的刷了东西时打点（理由同 AcquireImportedWritesFor）。 */
-    if (flushed) TRACE_SPAN_END(tScopedPub, TAG_GPU, GPU_BO, 0x11u, flushed);
+    /* 只在真的刷了东西时打点（理由同 AcquireImportedWritesFor）。
+     * v118：scoped 路径有**自己的编号** 0x17 —— v117 两条路径共用 0x11，真机 trace
+     * 里根本分不出 manifest 到底有没有生效（这也正是 v116/v117 trace.db 无法定案的
+     * 原因之一）。arg0 = (页数 << 16) | BO 数。 */
+    if (flushed) {
+        TRACE_SPAN_END(tScopedPub, TAG_GPU, GPU_BO, 0x17u, TraceArgPagesBos(pages, flushed));
+    }
+    /* v118：0x16 在 v117 里**从未被生产代码发射**（只累加 cache_skips_ 计数器），
+     * Perfetto 上看不到"这一帧省了几个 BO"。现在真的发射：arg0 = 省掉的 BO 数。 */
+    if (skipped) TRACE_MARK(TAG_GPU, GPU_BO, 0x16u, (UINT64)skipped);
+    /* 一次开机只打一行，把"为什么这帧还是要刷"的三个判据钉在 msgbuf 里：
+     *   tags=0        ⇒ 客户端没宣告 has_cpu_tags（kParamsSubmitManifestSeed 未协商）
+     *   tag=0         ⇒ 这次的 cpu_tag 是未跟踪/多条冲突（红线：必须照刷）
+     *   tag≠last      ⇒ 客户端换了 tag（CPU 改过这批字节）
+     *   covered=0     ⇒ tag 相同但区间没被完整覆盖
+     *   gpu_w=1       ⇒ 只有这条在 keep=1 后才不再阻止跳过
+     * 锁外打印（本类纪律：LOG_* 一律不进临界区）。 */
+    if (diag_taken && !gPublishDiagLogged) {
+        gPublishDiagLogged = true;
+        LOG_INFO(TAG_GPU, GPU_BO,
+                 "v118 publish: first flush tags=%u tag=0x%llx last=0x%llx cover=[%u,%u) "
+                 "covered=%u gpu_w=%u seed=%u keep=%u pages=%llu flushed=%llu skipped=%llu\n",
+                 (UINT32)diag_tags, (unsigned long long)diag_tag,
+                 (unsigned long long)diag_last, (UINT32)diag_lo, (UINT32)diag_hi,
+                 (UINT32)diag_covered, (UINT32)diag_gpu_w, (UINT32)(seed_on ? 1u : 0u),
+                 (UINT32)(keep_clean ? 1u : 0u), (unsigned long long)pages,
+                 (unsigned long long)flushed, (unsigned long long)skipped);
+    }
 }
 
 VOID A650BoArena::AcquireImportedScoped(const VOID *owner, const ScopedAccess *accesses,
@@ -515,8 +645,12 @@ VOID A650BoArena::AcquireImportedScoped(const VOID *owner, const ScopedAccess *a
     constexpr UINT32 kBatch = 8;
     MaintTarget batch[kBatch];
     static_assert(sizeof(batch) <= 512u, "v116: scoped acquire stack budget");
+    /* v118：见 KeepCleanTagEnabled()。1 = `dc civac` 之后保留 seed 标签与覆盖区间
+     * （下一帧 Publish 才能命中 Seed-Skip）；0 = v117 的"无条件清零"。 */
+    const BOOL keep_clean = KeepCleanTagEnabled();
     UINT64 flushed = 0;
     UINT64 skipped = 0;
+    UINT64 pages = 0;            /* v118：真的 dc civac 过的页数（0x18 的 arg0 高位） */
     UINT32 base = 0;
     TRACE_SPAN_BEGIN(tScopedAcq);
     for (;;) {
@@ -560,6 +694,7 @@ VOID A650BoArena::AcquireImportedScoped(const VOID *owner, const ScopedAccess *a
                 const MaintTarget &t = batch[i];
                 MaintainSpansRange(t.extents, t.extent_count, t.pa, t.bytes,
                                    (UINT64)t.byte_off, (UINT64)t.byte_len);
+                pages += ((UINT64)t.byte_len + 4095ull) >> 12;
             }
             LockAcquire();
             for (UINT32 i = 0; i < n; ++i) {
@@ -568,12 +703,38 @@ VOID A650BoArena::AcquireImportedScoped(const VOID *owner, const ScopedAccess *a
                 /* 代际在**刷完之后**才递增：客户端轮询到 gen 变化时，这批字节
                  * 一定已经对 CPU 可见（否则就是"看到新代却读到旧像素"）。 */
                 ++e.surface_gen;
-                /* GPU 覆写过这批字节 ⇒ seed 知识作废：下一次 CPU 改同样的 tag
-                 * 也绝不能因为 tag 相同就被跳过（那会把 GPU 新写的像素留在 DRAM
-                 * 里读不到，或反过来把 CPU 脏行盖上去）。 */
-                e.last_cleaned_cpu_tag = 0;
-                e.cleaned_lo_page = 0;
-                e.cleaned_hi_page = 0;
+                if (keep_clean && e.last_cleaned_cpu_tag != 0) {
+                    /* v118：**保留** seed 标签，并把这次 `dc civac` 过的区间并进"已
+                     * 清理"覆盖范围。v117 在这里无条件清零，导致下一帧 Publish 拿着
+                     * 同一个、根本没变的 cpu_tag 也命中不了 Seed-Skip —— 真机每帧
+                     * 白白重刷 1 个 BO（v116/v117 trace.db：CacheMaint 紧贴 SubmitIbs、
+                     * arg0=1、平均 1.25 ms）。
+                     *
+                     * 为什么保留是安全的：dc civac = clean + **invalidate**，这段区间
+                     * 在 CPU cache 里既无脏行也无残留行 ⇒ 之后不可能有脏行被逐出回
+                     * DRAM 覆盖 GPU 结果；而 cpu_tag 没变 = CPU 自上次清理以来没写过
+                     * 这批字节（客户端契约，与 v116 已上线的 Seed-Skip 同一条）。
+                     * 不相交时**整体替换**而不是取并集 —— 与 publish 侧同一纪律：
+                     * 绝不把中间没刷过的空洞 claim 成"已清理"。 */
+                    if (batch[i].lo_page <= e.cleaned_hi_page &&
+                        batch[i].hi_page >= e.cleaned_lo_page) {
+                        if (batch[i].lo_page < e.cleaned_lo_page) {
+                            e.cleaned_lo_page = batch[i].lo_page;
+                        }
+                        if (batch[i].hi_page > e.cleaned_hi_page) {
+                            e.cleaned_hi_page = batch[i].hi_page;
+                        }
+                    } else {
+                        e.cleaned_lo_page = batch[i].lo_page;
+                        e.cleaned_hi_page = batch[i].hi_page;
+                    }
+                } else {
+                    /* v117 行为（`dagu-gpu-keep-clean-tag=0`，或本来就没有 seed）：
+                     * GPU 覆写过这批字节 ⇒ seed 知识作废，下一次必须老老实实刷。 */
+                    e.last_cleaned_cpu_tag = 0;
+                    e.cleaned_lo_page = 0;
+                    e.cleaned_hi_page = 0;
+                }
             }
             LockRelease();
             flushed += n;
@@ -583,7 +744,12 @@ VOID A650BoArena::AcquireImportedScoped(const VOID *owner, const ScopedAccess *a
     }
     if (flushed) __atomic_add_fetch(&cache_flushes_, flushed, __ATOMIC_RELAXED);
     if (skipped) __atomic_add_fetch(&cache_skips_, skipped, __ATOMIC_RELAXED);
-    if (flushed) TRACE_SPAN_END(tScopedAcq, TAG_GPU, GPU_BO, 0x11u, flushed);
+    /* v118：退休路径有自己的编号 0x18（v117 与 Publish 共用 0x11，真机分不出是哪
+     * 一半在刷）。arg0 = (页数 << 16) | BO 数。 */
+    if (flushed) {
+        TRACE_SPAN_END(tScopedAcq, TAG_GPU, GPU_BO, 0x18u, TraceArgPagesBos(pages, flushed));
+    }
+    if (skipped) TRACE_MARK(TAG_GPU, GPU_BO, 0x16u, (UINT64)skipped);
 }
 
 Result A650BoArena::SurfaceGen(const VOID *owner, UINT64 handle, UINT64 *gen_out)

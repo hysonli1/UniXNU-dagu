@@ -50,6 +50,79 @@
 
 namespace dagu_gpu {
 
+/* =====================================================================================
+ * v118（1/2）：显示 fence-watch 强符号 + 退休预刷开关
+ * =====================================================================================
+ * 这两件事都放在这里，因为**两个构建都必须编译它们**（host 单测直接钉契约）：
+ *
+ * 1) `native_adreno_register_display_wake` / `arm` / `disarm` 的**强定义**。
+ *    显示端看到的是 `__attribute__((weak_import))` 声明
+ *    （../UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp:310-312；脚本侧的
+ *    弱桩是同一份签名，scripts/dagu/dagu-gop-display.py:176-178），所以这里**逐字节**
+ *    必须一致 —— 差一个参数类型，链接期就不会覆盖弱桩，显示端永远走 2 ms 轮询：
+ *        void native_adreno_register_display_wake(void (*)(void *), void *);
+ *        void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool);
+ *        void native_adreno_disarm_display_watch(void);
+ *    参考实现逐字同签名（../UniXNU/drivers/Adreno740/NativeAdrenoSubmit.cpp:307-324）；
+ *    那个实现与显示端都**没有** `unregister`：注销走 register(NULL, NULL)。
+ *    状态机**不在这里**，在 kernel/irq/A650Irq.cpp（触发点可能在硬中断上下文，
+ *    绝不可拿 IOLock）；本层只做 C ABI 转发，于是 kernel/ 对 services/ 仍然零依赖。
+ *
+ * 2) `dagu-gpu-retire-flush`（默认 0）的判定。0 = 退休线程不再在 ISR 唤醒路径上
+ *    抢跑 1.30 ms 的 `dc civac`（维护留给真正要读像素的 CPU 线程，WaitFence 里照做）；
+ *    1 = 完整恢复 v117 行为。判定是纯整数比较，host 单测可以直接钉住。
+ */
+namespace {
+/* boot-arg 解析后由 InitV116RetireQueue() 经 RetireSetFlushEnabled() 写；默认 0。
+ * 常量初始化 => 不产生静态构造器。 */
+UINT32 gRetireFlushOn = 0u;
+/* 退休环 128 槽的高水位：flush=0 时唯一"热路径之外"的强制清理门限之一（另一个是
+ * 20 ms 空闲节拍）。留 32 槽余量，避免真的撞到环满后降级成全量刷。 */
+constexpr UINT32 kRetireHighWaterV118 = 96u;
+} // namespace
+
+VOID RetireSetFlushEnabled(BOOL on)
+{
+    __atomic_store_n(&gRetireFlushOn, on ? 1u : 0u, __ATOMIC_RELAXED);
+}
+
+BOOL RetireFlushEnabled()
+{
+    return __atomic_load_n(&gRetireFlushOn, __ATOMIC_RELAXED) != 0u;
+}
+
+/* 退休线程这一次唤醒要不要真的跑一轮 RetireCompletedJobs()：
+ *   flush=1        -> 永远跑（v117：每响一次就把 scoped cache 维护做完）。
+ *   flush=0（默认） -> 只有两种**非热路径**情况才跑：
+ *       (a) pending >= kRetireHighWaterV118：环快满了必须清，否则 RecordSubmittedJob
+ *           会降级成全量 acquire（代价比提前清更大）；
+ *       (b) timed_out：20 ms 兜底节拍（没人调 WaitFence 时的唯一清理机会）。
+ * 热路径滑屏（每帧一响、环里几笔）时两条都不成立 => 0 抢占、不刷 cache。 */
+BOOL RetireShouldPreflush(BOOL timed_out, UINT32 pending)
+{
+    if (RetireFlushEnabled()) return true;
+    if (timed_out) return true;
+    return pending >= kRetireHighWaterV118;
+}
+
+/* ---- 显示端的三个 extern "C" 弱符号的**强定义**（签名逐字对齐参考实现/显示端）---- */
+extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx), void *ctx)
+{
+    irq::RegisterDisplayWake(cb, ctx);
+}
+
+extern "C" void native_adreno_arm_display_watch(uint32_t r0Target, uint32_t r1Target,
+                                                uint32_t globalTarget, bool useSurface)
+{
+    irq::ArmDisplayWatch((UINT32)r0Target, (UINT32)r1Target, (UINT32)globalTarget,
+                         useSurface ? true : false);
+}
+
+extern "C" void native_adreno_disarm_display_watch(void)
+{
+    irq::DisarmDisplayWatch();
+}
+
 #ifdef DAGU_GPU_KERNEL
 /* kern_exec.c 里的 GPU addon 全局计数器（非 static）。用来判断 addon 的写入与两处挂载
  * 到底成不成——这是"daemon 为什么没起来"唯一现成的内核侧证据。 */
@@ -218,21 +291,88 @@ VOID AddCompensationLocked(const VOID *owner, UINT32 fence)
     ++gRetireDegraded;
 }
 
-/* 退休线程：被 ISR（`&irq::gFenceEvent` 的 thread_wakeup）或 20 ms 兜底节拍唤醒，
- * 醒来就推进一次退休。这样每次 CP_CACHE_FLUSH_TS 一响，scoped 维护在几十微秒内
- * 就做完了，用户态读状态页 0 陷入即可见。 */
+/* v118：ISR 侧"读硬件已退休 fence"的钩子实现（irq::RetiredFenceReader）。
+ * 只做 ready/中毒检查 + 一次 volatile DRAM 读（A650Cp::FenceProgress 的全部内容），
+ * 无锁、不分配、不碰 MMIO => 可以在 primary interrupt 上下文里调用。
+ * 生命周期：只读 gDevice / cp 的指针，二者是内核生命周期的对象（DaguGpuEntry.cpp:69）；
+ * 卸载路上 A650Irq::Release() 先把 ISR 目标置 inactive，GpuDevice::Stop() 才 delete
+ * cp_，所以扣在中断里的这次调用只会在设备活着时发生。 */
+BOOL ReadRetiredForIrq(UINT32 *retired)
+{
+    GpuDevice *dev = __atomic_load_n(&gDevice, __ATOMIC_ACQUIRE);
+    GpuCp *cp = dev ? dev->Cp() : nullptr;
+    if (!cp) return FALSE;
+    UINT32 issued = 0;
+    UINT32 hw = 0;
+    if (!cp->FenceProgress(&issued, &hw)) return FALSE;   /* 未就绪 / 中毒：不可信 */
+    if (retired) *retired = hw;
+    return TRUE;
+}
+
+/* v118：退休线程的**极轻量**进展发布（`dagu-gpu-retire-flush=0` 时的默认动作）。
+ *
+ * 只做三件几乎不花 CPU 的事：读一次硬件 retired、把水位通知给显示 watch、用**软件水位**
+ * 重发布状态页。**绝不**碰 gArena / 退休环 => 一次 dc civac 都不做，热路径上不再抢占
+ * backboardd 的 FenceWait 睡眠（v117 里那次 1.30 ms 的急切预刷就是它）。
+ *
+ * 正确性：状态页 global_retired 的语义是"cache 维护已经做完的水位"（gSoftwareRetired），
+ * **不是** hw_retired。所以这里只报软件水位：用户态据此跳过 WaitFence 时，读到的号
+ * 一定已经刷完；hw 领先的那几笔，等真正的 WaitFence/兜底退休去推进（绝不让 CPU 读者
+ * 因为"号到了、cache 没刷"而看到陈旧像素）。 */
+VOID PublishRetireProgressOnly()
+{
+    GpuDevice *dev = __atomic_load_n(&gDevice, __ATOMIC_ACQUIRE);
+    GpuCp *cp = dev ? dev->Cp() : nullptr;
+    UINT32 issued = 0;
+    UINT32 hw = 0;
+    const BOOL have = (cp != nullptr) && cp->FenceProgress(&issued, &hw);
+    const bool poisoned = (cp != nullptr) && cp->IsPoisoned();
+    if (have) {
+        irq::NoteRetiredFence(hw);          /* 显示 watch 的另一条投递路径 */
+    } else if (poisoned) {
+        irq::ForceDisplayFenceWatch();      /* CP 死了：绝不让显示端死等 */
+    }
+    RetireLockAcquire();
+    PublishSharedStatusLocked(issued, gSoftwareRetired, !have || poisoned);
+    RetireLockRelease();
+}
+
+/* 退休线程：被 ISR（`&irq::gFenceEvent` 的 thread_wakeup）或 20 ms 兜底节拍唤醒。
+ *
+ * v118（1/2）：醒来之后**不再无条件**推进 cache 维护。`dagu-gpu-retire-flush=0`
+ * （默认）时，热路径（ISR 唤醒）只做 PublishRetireProgressOnly()：读一次水位、通知
+ * 显示 watch、重发状态页，一个字节的 cache 都不刷。真正的维护由三处保证：
+ *   ① 任何 CPU 线程的 WaitFence -> RetireCompletedJobs()（要读像素的人自己负责刷）；
+ *   ② 环里积到 96/128 槽（顺带避免 RecordSubmittedJob 被逼降级成全量刷）；
+ *   ③ 20 ms 空闲节拍（没人调 WaitFence 时的唯一清理机会，也保证长跑不溢出）。
+ * `=1` 时完全回到 v117：每次唤醒都 RetireCompletedJobs()。
+ *
+ * "这次是兜底节拍还是 ISR 唤醒"用**实际等待时长**判断，不依赖 THREAD_* 返回码常量：
+ * 那些常量的名字/取值不值得让一个帧率补丁去赌某个 XNU 头版本。 */
 VOID GpuRetireThread(VOID *, wait_result_t)
 {
     while (__atomic_load_n(&gRetireWorkerRun, __ATOMIC_ACQUIRE)) {
+        const UINT64 began = mach_absolute_time();
         assert_wait_timeout((event_t)(UINTPTR)&irq::gFenceEvent, THREAD_UNINT,
                             kRetireSliceMs, NSEC_PER_MSEC);
         (void)thread_block(THREAD_CONTINUE_NULL);
-        RetireCompletedJobs();
+        const UINT64 ended = mach_absolute_time();
+        UINT64 waited_ns = 0;
+        if (ended > began) absolutetime_to_nanoseconds(ended - began, &waited_ns);
+        /* 3/4 个 slice：留出调度抖动，同时与"每帧一响"（通常 < 10 ms）拉开数量级。 */
+        const BOOL idle = waited_ns >= ((UINT64)kRetireSliceMs * NSEC_PER_MSEC * 3u) / 4u;
+        const UINT32 pending = __atomic_load_n(&gRetireCount, __ATOMIC_RELAXED);
+        if (RetireShouldPreflush(idle, pending)) {
+            RetireCompletedJobs();
+        } else {
+            PublishRetireProgressOnly();
+        }
     }
     __atomic_store_n(&gRetireWake, 0u, __ATOMIC_RELEASE);
 }
 
-/* 读三个 boot-arg（默认全开），并建退休锁、分配状态页。只调用一次（PublishAccelerator）。 */
+/* 读 v116/v118 的 boot-arg（默认：manifest/seed/status_page 全开，retire_flush 关、
+ * display_wake 开），并建退休锁、分配状态页。只调用一次（PublishAccelerator）。 */
 VOID InitV116RetireQueue()
 {
     INT32 v = 0;
@@ -242,6 +382,17 @@ VOID InitV116RetireQueue()
                       (PE_parse_boot_argn("dagu-gpu-manifest-seed", &v, sizeof(v)) ? (v != 0)
                                                                                   : TRUE);
     gStatusPageOn = PE_parse_boot_argn("dagu-gpu-status-page", &v, sizeof(v)) ? (v != 0) : TRUE;
+    /* v118（1/2）两个开关：
+     *   dagu-gpu-display-wake（默认 1）：显示端 fence-watch 走真中断唤醒（消掉 2 ms
+     *      DirectScanout 轮询）。=0 时 arm 退化为 no-op，显示端回到上游 2 ms 定时器。
+     *   dagu-gpu-retire-flush（默认 0）：退休线程在 ISR 唤醒路径上**不**抢跑 cache
+     *     维护；=1 完整恢复 v117 的急切预刷（回退开关）。 */
+    irq::SetDisplayWakeEnabled(PE_parse_boot_argn("dagu-gpu-display-wake", &v, sizeof(v))
+                                   ? (v != 0)
+                                   : TRUE);
+    RetireSetFlushEnabled(PE_parse_boot_argn("dagu-gpu-retire-flush", &v, sizeof(v))
+                              ? (v != 0)
+                              : FALSE);
 
     if (!gRetireLock) {
         gRetireLock = IOLockAlloc();
@@ -282,9 +433,12 @@ VOID InitV116RetireQueue()
         }
     }
     LOG_INFO(TAG_GPU, GPU_PUBLISH,
-             "v116: manifest=%u seed=%u status_page=%u retire_ring=%u (dagu-gpu-manifest/-manifest-seed/-status-page)\n",
+             "v116: manifest=%u seed=%u status_page=%u retire_ring=%u "
+             "display_wake=%u retire_flush=%u "
+             "(dagu-gpu-manifest/-manifest-seed/-status-page/-display-wake/-retire-flush)\n",
              gManifestOn ? 1u : 0u, gManifestSeedOn ? 1u : 0u, gStatusPageOn ? 1u : 0u,
-             (UINT32)kRetireRingCap);
+             (UINT32)kRetireRingCap, irq::DisplayWakeEnabled() ? 1u : 0u,
+             RetireFlushEnabled() ? 1u : 0u);
 }
 
 /* 起退休线程（PublishService 成功之后调，只起一次）。 */
@@ -392,6 +546,15 @@ VOID RetireCompletedJobs()
     UINT32 hw = 0;
     const BOOL have = (cp != nullptr) && cp->FenceProgress(&issued, &hw);
     const bool poisoned = (cp != nullptr) && cp->IsPoisoned();
+    if (have) {
+        /* v118：WaitFence / 退休线程 / 提交前腾槽**三条路都经过这里**，把"硬件真的
+         * 退到哪"同步给显示 watch —— ISR 万一读到的是旧水位没投递，这里补上。 */
+        irq::NoteRetiredFence(hw);
+    } else if (poisoned) {
+        /* CP 熔断后 fence 永远不会 retire：已经 armed 的 watch 必须强唤醒，否则
+         * 显示端会一直死等到自己的 2 ms 定时器（那是最后一道兜底，不是第一道）。 */
+        irq::ForceDisplayFenceWatch();
+    }
     if (!have) {
         /* 给不出可信进度（未就绪 / 已中毒 / memptrs 没分配）：**绝不推进水位**，
          * 只把当前快照发布出去 —— 用户态因此能看到"卡在哪一个 fence"。 */
@@ -1475,6 +1638,10 @@ Result PublishAccelerator(GpuDevice *device)
         if (sym) sym->release();
     }
     gDevice = device;
+    /* v118：把"读硬件退休 fence"的只读钩子交给 irq/ —— ISR 的 FenceRetire 打点与
+     * 显示 watch 的 Dekker 已达检查都要在硬中断上下文里取这个值。钩子只做指针 +
+     * volatile 读：无锁、不分配、不碰 MMIO。 */
+    irq::SetRetiredFenceReader(&ReadRetiredForIrq);
     if (device->Smmu() && gArena.Init(device->Smmu()) != Result::Ok) {
         LOG_ERROR(TAG_GPU, GPU_PUBLISH, "bo arena init failed\n");
     }

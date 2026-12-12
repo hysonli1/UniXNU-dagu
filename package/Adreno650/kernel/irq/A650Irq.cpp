@@ -128,6 +128,186 @@ volatile UINT32 gIrqCpInt = 0;
 volatile UINT32 gIrqCpHwFault = 0;
 volatile UINT32 gIrqCpProtect = 0;
 
+/* ---- v118：display fence-watch 的状态机（无锁 one-shot）-----------------------------
+ * 纯 POD + 静态零初始化 => **不新增**任何 __GLOBAL__sub_I_ 静态构造器。
+ * 这里只允许原子操作与一次回调：本文件同时被硬中断上下文与线程上下文调用。 */
+namespace {
+
+struct DisplayWatchState {
+    void (*cb)(void *);
+    void *ctx;
+    UINT32 r0Target;
+    UINT32 globalTarget;   /* 已经按"单环"规则归一化过的有效目标 */
+    UINT32 useSurface;
+    UINT32 armed;          /* 0 = 没在等；1 = 在等（compare_exchange 抢占投递权）*/
+    UINT32 inFlight;       /* 回调进行中（注销时等它退出，避免 ctx 悬空）*/
+    UINT32 seq;            /* 目标字段写者序号：奇 = 正在改 */
+};
+DisplayWatchState gDisplayWatch{};
+RetiredFenceReader gRetiredReader = nullptr;
+
+/* 抢占 armed 并投递。**唯一投递点**：compare_exchange 抢到的那个执行者才回调，
+ * 所以单次 arm 至多一次回调（one-shot）；ISR 与线程同时到达也不会双投。 */
+VOID FireDisplayWatch()
+{
+    UINT32 expected = 1u;
+    if (!__atomic_compare_exchange_n(&gDisplayWatch.armed, &expected, 0u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return;
+    }
+    __atomic_store_n(&gDisplayWatchArmed, 0u, __ATOMIC_RELAXED);
+    /* Dekker（与 RegisterDisplayWake(NULL) 成对）：注销方要么看到 inFlight > 0 在这里等，
+     * 要么我们在下面读到 cb == NULL 直接不调 —— 两边不可能同时漏。 */
+    __atomic_fetch_add(&gDisplayWatch.inFlight, 1u, __ATOMIC_SEQ_CST);
+    void (*cb)(void *) = __atomic_load_n(&gDisplayWatch.cb, __ATOMIC_SEQ_CST);
+    void *ctx = __atomic_load_n(&gDisplayWatch.ctx, __ATOMIC_ACQUIRE);
+    if (cb) {
+        cb(ctx);
+        __atomic_add_fetch(&gDisplayWatchFires, 1u, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_sub(&gDisplayWatch.inFlight, 1u, __ATOMIC_RELEASE);
+}
+
+/* 水位单调：只前进。并发读者可能带着更早的快照来，回拨会让"已完成"重新变成"未完成"。 */
+VOID RaiseRetiredWatermark(UINT32 retired)
+{
+    UINT32 cur = __atomic_load_n(&gLastRetiredFence, __ATOMIC_RELAXED);
+    while ((INT32)(retired - cur) > 0) {
+        if (__atomic_compare_exchange_n(&gLastRetiredFence, &cur, retired, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
+
+} // namespace
+
+volatile UINT32 gLastRetiredFence = 0;
+volatile UINT32 gDisplayWakeOn = 1;
+volatile UINT32 gDisplayWatchArmed = 0;
+volatile UINT32 gDisplayWatchFires = 0;
+
+VOID SetRetiredFenceReader(RetiredFenceReader reader)
+{
+    __atomic_store_n(&gRetiredReader, reader, __ATOMIC_RELEASE);
+}
+
+BOOL ReadRetiredFence(UINT32 *retired)
+{
+    RetiredFenceReader reader = __atomic_load_n(&gRetiredReader, __ATOMIC_ACQUIRE);
+    UINT32 v = 0;
+    if (reader) {
+        if (!reader(&v)) return false;   /* 未就绪 / 中毒：调用方必须按"未完成"处理 */
+    } else {
+        v = __atomic_load_n(&gLastRetiredFence, __ATOMIC_ACQUIRE);
+    }
+    RaiseRetiredWatermark(v);
+    /* 有钩子时**以钩子为准**：它是硬件真值，而 gLastRetiredFence 只是"最近一次读到的
+     * 水位"（给没有钩子的早期窗口与诊断用）。这里若回报单调水位，会把它当成"已达"
+     * 的证据，反而比真值更激进。 */
+    if (retired) *retired = v;
+    return true;
+}
+
+BOOL FenceReached(UINT32 retired, UINT32 target)
+{
+    return (INT32)(retired - target) >= 0;
+}
+
+VOID NoteRetiredFence(UINT32 retired)
+{
+    RaiseRetiredWatermark(retired);
+    NotifyDisplayFenceWatch(retired);
+}
+
+VOID SetDisplayWakeEnabled(BOOL on)
+{
+    __atomic_store_n(&gDisplayWakeOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!on) {
+        __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDisplayWatchArmed, 0u, __ATOMIC_RELAXED);
+    }
+}
+
+BOOL DisplayWakeEnabled(VOID)
+{
+    return __atomic_load_n(&gDisplayWakeOn, __ATOMIC_ACQUIRE) != 0u;
+}
+
+VOID RegisterDisplayWake(void (*cb)(void *ctx), void *ctx)
+{
+    if (!cb) {
+        __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&gDisplayWatch.cb, static_cast<void (*)(void *)>(nullptr),
+                         __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&gDisplayWatch.inFlight, __ATOMIC_SEQ_CST) != 0u) {
+            /* 在飞的回调还在用 ctx；这里等它退出，否则注销之后 ctx 就是悬空指针。 */
+        }
+        __atomic_store_n(&gDisplayWatch.ctx, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
+        __atomic_store_n(&gDisplayWatchArmed, 0u, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayWatch.ctx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayWatch.cb, cb, __ATOMIC_RELEASE);
+}
+
+VOID DisarmDisplayWatch(VOID)
+{
+    __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayWatchArmed, 0u, __ATOMIC_RELAXED);
+}
+
+VOID ArmDisplayWatch(UINT32 r0Target, UINT32 r1Target, UINT32 globalTarget, BOOL useSurface)
+{
+    (void)r1Target;   /* dagu A650 只有一条环：ring1 目标恒为 0（参数保留以对齐 ABI）*/
+    if (!DisplayWakeEnabled()) {
+        /* dagu-gpu-display-wake=0：arm 退化为 no-op，显示端继续用它上游的 2 ms 定时器。 */
+        DisarmDisplayWatch();
+        return;
+    }
+    /* 单环：surface 模式的有效目标是 ring0 的目标，r0Target 为 0 时退回全局水位。 */
+    const UINT32 target = useSurface ? (r0Target ? r0Target : globalTarget) : globalTarget;
+    __atomic_store_n(&gDisplayWatch.armed, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gDisplayWatch.seq, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gDisplayWatch.r0Target, r0Target, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatch.globalTarget, target, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatch.useSurface, useSurface ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gDisplayWatch.seq, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayWatch.armed, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayWatchArmed, 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (target == 0) return;   /* 没有可等的目标：不投递，让显示端自己的 2 ms 定时器兜底 */
+    /* Dekker 已达检测：显示端在 swap 末尾 arm，而 CP 往往早就把 fence 写回了。
+     * 这里读一次当前 retired，已达就自己抢占 armed 投递；没达就等 ISR / 退休线程通知。 */
+    UINT32 retired = 0;
+    if (ReadRetiredFence(&retired) && FenceReached(retired, target)) FireDisplayWatch();
+}
+
+VOID NotifyDisplayFenceWatch(UINT32 retired)
+{
+    if (__atomic_load_n(&gDisplayWatch.armed, __ATOMIC_ACQUIRE) == 0u) return;
+    /* arm 正在改目标字段时 seq 是奇数：这一次放弃（下一次通知会再来），
+     * 比"读到半套目标就放行"安全得多。 */
+    const UINT32 s1 = __atomic_load_n(&gDisplayWatch.seq, __ATOMIC_ACQUIRE);
+    if (s1 & 1u) return;
+    const UINT32 r0t = __atomic_load_n(&gDisplayWatch.r0Target, __ATOMIC_RELAXED);
+    const UINT32 gt = __atomic_load_n(&gDisplayWatch.globalTarget, __ATOMIC_RELAXED);
+    const UINT32 useS = __atomic_load_n(&gDisplayWatch.useSurface, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&gDisplayWatch.seq, __ATOMIC_ACQUIRE) != s1) return;
+    const UINT32 target = useS ? (r0t ? r0t : gt) : gt;
+    if (target == 0) return;   /* 已 disarm / 没有目标：绝不因为"没目标"就放行 */
+    if (!FenceReached(retired, target)) return;
+    FireDisplayWatch();
+}
+
+VOID ForceDisplayFenceWatch(VOID)
+{
+    if (__atomic_load_n(&gDisplayWatch.armed, __ATOMIC_ACQUIRE) == 0u) return;
+    FireDisplayWatch();
+}
+
 } // namespace irq
 
 #ifdef DAGU_GPU_KERNEL
@@ -183,13 +363,23 @@ void A650IrqIsr(void *)
         __atomic_store_n(&irq::gIrqReady, 0u, __ATOMIC_RELEASE);
     }
 
+    /* v118：CP_CACHE_FLUSH_TS 一到，memptrs.fence 里已经是**这一笔**的新值。在这里读
+     * 一次（一次 volatile DRAM 读；无锁、不分配、不碰 MMIO），让 trace 打点与显示唤醒
+     * 都拿到精确的 retired，而不是一个"上次谁读过"的旧水位。 */
+    UINT32 retired = 0;
+    BOOL haveRetired = FALSE;
+
     /* bit20 CP_CACHE_FLUSH_TS = fence 落地：每个提交的 fence 包都带 IRQ 位
      * （cp/A650Pm4.h 的 kEventCacheFlush | kEventIrq）。 */
     if (status & kBitCpCacheFlushTs) {
+        haveRetired = irq::ReadRetiredFence(&retired);
         /* 0x40：fence 落地打点。TRACE_MARK 是固定 40 B 槽的无锁环形写
          * （__atomic_add_fetch 分配槽 + RELEASE 发布 seq）：**零 MMIO 读、零锁**，
-         * 所以可以在 primary interrupt 上下文里打。 */
-        TRACE_MARK(TAG_GPU, GPU_IRQ, 0x40u, 0ull);
+         * 所以可以在 primary interrupt 上下文里打。
+         * v118：arg0 不再硬编码 0，而是**实际读到的 retired** —— 这样 trace.db 里
+         * `FenceRetire.arg0` 能与 `SubmitIbs.arg0` 1:1 精确配对（不必再靠时间戳猜）。
+         * 读不到（未就绪/中毒）时保持 0：宁可显式"没有可信值"，也不报一个假的号。 */
+        TRACE_MARK(TAG_GPU, GPU_IRQ, 0x40u, (UINT64)retired);
         __atomic_add_fetch(&irq::gIrqFenceWakes, 1u, __ATOMIC_RELAXED);
     }
 
@@ -222,6 +412,18 @@ void A650IrqIsr(void *)
     /* 广播唤醒（thread_wakeup 是 all，kern/sched_prim.c:1753-1769）。错误/挂死也
      * 唤醒，否则等待者只能干等到超时才发现坏了（参考实现同样无条件唤醒）。 */
     if (status) thread_wakeup((event_t)(UINTPTR)&irq::gFenceEvent);
+
+    /* v118：紧接唤醒之后通知 display fence-watch。这是"消掉 2 ms DirectScanout 轮询、
+     * 省 ~1.25 ms 显示延迟"的那个触发点：显示端在 swap 末尾 arm，这里一响就把它从
+     * 定时器上摘下来。one-shot（未 armed 时只是几次原子读），硬中断上下文安全：
+     * 只有原子操作 + 一次调用，没有 IOLock、没有分配、没有日志。
+     * 强唤醒：CP 挂死（bit23）时已经 armed 的 watch 也要投递，否则显示端死等一个
+     * 永不到来的 fence（中毒后 fence 永远不会 retire）。 */
+    if (haveRetired) {
+        irq::NoteRetiredFence(retired);   /* 刷新 gLastRetiredFence + 通知 watch */
+    } else if (status & kBitRbbmHangDetect) {
+        irq::ForceDisplayFenceWatch();
+    }
 }
 
 } // namespace

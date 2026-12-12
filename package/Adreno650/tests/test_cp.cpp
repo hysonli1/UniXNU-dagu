@@ -7,6 +7,14 @@
  */
 #include "test_common.h"
 
+/* A650Submit.cpp 的纯逻辑出口（v118 `dagu-gpu-fence-sleep-us`）：不在任何头文件里，
+ * 因为产品侧只有该 TU 自己用；host 单测用这两个符号钉住默认值与边界夹紧 —— 真机上
+ * 写进 assert_wait_timeout() 的微秒数就是 FenceSleepUs() 的返回值。 */
+namespace dagu_gpu {
+UINT32 FenceSleepUsClamp(INT32 raw);
+UINT32 FenceSleepUs();
+}
+
 /* CP poisoned_ latch: first RingKick timeout latches poisoned_ and calls
  * RingTimeoutDiag once; subsequent submits return Result::Fault immediately
  * without writing CP_RB_WPTR or wrapping the ring. */
@@ -1002,6 +1010,29 @@ static VOID A650CpRetireDedup()
           "v116 retire: every stats slot is zeroed before the export returns false");
 }
 
+/* v118：`dagu-gpu-fence-sleep-us` —— 兜底睡眠片的默认值与边界夹紧。
+ * 设备侧只在首次调用时读一次 boot-arg（host 的 PE 桩恒答"不存在" ⇒ 取默认值），
+ * 夹紧是纯逻辑、两种构建都编译，所以这里钉住的就是真机会用的那串微秒数：
+ *   - 默认 250 us（v117 硬编码 1000）；
+ *   - `=1000` 一键回退 v117（bit-for-bit 同一个片长）；
+ *   - 夹紧到 [50, 5000]：低于 50 us 的切片开销大于收益，高于 5 ms 会拖过整个提交周期。 */
+static VOID A650CpFenceSleepUsSlice()
+{
+    Check(FenceSleepUs() == 250u,
+          "v118 fence-sleep: the default slice is 250 us (v117 hard-coded 1000)");
+    Check(FenceSleepUsClamp(1000) == 1000u,
+          "v118 fence-sleep: =1000 reproduces the v117 slice exactly");
+    Check(FenceSleepUsClamp(250) == 250u, "v118 fence-sleep: the default passes through");
+    Check(FenceSleepUsClamp(4999) == 4999u, "v118 fence-sleep: in-range values are exact");
+    Check(FenceSleepUsClamp(50) == 50u && FenceSleepUsClamp(49) == 50u &&
+              FenceSleepUsClamp(1) == 50u && FenceSleepUsClamp(0) == 50u &&
+              FenceSleepUsClamp(-1) == 50u,
+          "v118 fence-sleep: values below 50 us clamp up to the floor");
+    Check(FenceSleepUsClamp(5000) == 5000u && FenceSleepUsClamp(5001) == 5000u &&
+              FenceSleepUsClamp(0x7fffffff) == 5000u,
+          "v118 fence-sleep: values above 5000 us clamp down to the ceiling");
+}
+
 VOID RunCpTests()
 {
     A650CpPoisonLatch();
@@ -1021,4 +1052,5 @@ VOID RunCpTests()
     A650CpInRingTableSwitch();
     A650CpTableSwitchProbe();
     A650CpRetireDedup();
+    A650CpFenceSleepUsSlice();
 }
