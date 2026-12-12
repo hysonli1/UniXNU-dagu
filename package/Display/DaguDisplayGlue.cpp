@@ -203,6 +203,16 @@ static unsigned gLastRejectReason = 0xffffffffu;
 VOID native_legacy_swap_validation_observed(bool accepted, unsigned reason, const VOID *request,
                                             const VOID *surface)
 {
+	/* v2 trace：swap 是本模块最高频、也最贵的一条路径，先落机读事件再考虑日志掩码。
+	 * accepted → DISP_SWAP/0x01（arg0 = 第几次校验）；拒绝 → 0x02（arg0 = reason，
+	 * 与下面 WARN 行的 reason 同源：对着 trace 就能看出是哪一类拒绝在刷屏）。 */
+	if (accepted) {
+		TRACE_MARK(TAG_DISPLAY, DISP_SWAP, TraceEv_DISP_SWAP_Swap,
+		           static_cast<UINT64>(gValidationCalls) + 1u);
+	} else {
+		TRACE_MARK(TAG_DISPLAY, DISP_SWAP, TraceEv_DISP_SWAP_SwapReject,
+		           static_cast<UINT64>(reason));
+	}
 	const bool logReject = !accepted &&
 	    (gValidationRejected < 16 || reason != gLastRejectReason || (gValidationRejected % 64) == 0);
 	if (!accepted) {
@@ -445,7 +455,19 @@ VOID native_legacy_copy_timing_observed(UINT64 ticks, UINT64 bytes)
 	__atomic_fetch_add(&gCopyUsTotal, us, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&gCopyCalls, 1u, __ATOMIC_RELAXED);
 	if (DebugTrace::IsEnabled()) {
-		DebugTrace::Record(TAG_DISPLAY, DISP_PAINT, 1u, (UINT32)us, bytes);
+		/* v2：入参 ticks 其实是"这段拷贝花掉的 tick 数"，不是起点。把起点还原成
+		 * now - dur，E 行里的 ticks 就仍是绝对时间，durUs 是真实耗时，phase='X'。
+		 * eventId 用 DISP_SURF/0x11（Copy），与 DISP_PAINT 的呈现事件区分开。 */
+		const UINT64 nowTicks = DebugTrace::NowTicks();
+		TraceRecord rec = {};
+		rec.mod     = TAG_DISPLAY;
+		rec.sub     = static_cast<UINT8>(static_cast<UINT32>(DISP_SURF));
+		rec.eventId = static_cast<UINT32>(TraceEv_DISP_SURF_Copy);
+		rec.ticks   = (nowTicks > ticks) ? (nowTicks - ticks) : 0ULL;
+		rec.durUs   = static_cast<UINT32>(us);
+		rec.arg0    = bytes;
+		rec.phase   = kTracePhaseSpan;
+		DebugTrace::Record(rec);
 	}
 }
 VOID native_legacy_retirement_observed(IOService *)
@@ -454,6 +476,10 @@ VOID native_legacy_retirement_observed(IOService *)
 		LOG_VERBOSE(TAG_DISPLAY, DISP_PAINT, "retire=%u\n", gRetireCalls + 1);
 	}
 	__atomic_fetch_add(&gRetireCalls, 1u, __ATOMIC_RELAXED);
+	/* 每帧一帧退休：arg0 是累计退休次数，配合 DISP_SURF 的拷贝事件可以对出
+	 * "拷贝了 N 次但只退休了 M 帧" 这种掉帧。 */
+	TRACE_MARK(TAG_DISPLAY, DISP_PAINT, TraceEv_DISP_PAINT_Retire,
+	           static_cast<UINT64>(gRetireCalls));
 }
 VOID native_legacy_registration_observed(IOService *service)
 {
@@ -476,7 +502,7 @@ VOID native_legacy_vsync_observed(unsigned event, unsigned hz)
 	__atomic_fetch_add(&gVsyncEvents, 1u, __ATOMIC_RELAXED);
 	if (event == 1u) {
 		__atomic_fetch_add(&gVsyncSent, 1u, __ATOMIC_RELAXED);
-		TRACE_MARK(TAG_DISPLAY, DISP_VSYNC, 1u, (UINT64)hz);
+		TRACE_MARK(TAG_DISPLAY, DISP_VSYNC, TraceEv_DISP_VSYNC_Vsync, (UINT64)hz);
 	}
 	if (hz != 0u) {
 		__atomic_store_n(&gVsyncHzLast, hz, __ATOMIC_RELAXED);
@@ -755,6 +781,9 @@ bool native_legacy_prepare_scanout(void)
 		LOG_VERBOSE(TAG_DISPLAY, DISP_PAINT, "prepare_scanout call=%u -> true\n", gPrepareCalls + 1);
 	}
 	gPrepareCalls++;
+	/* 直接扫描输出的闸门：这一帧的 surface 会被 CPU 拷贝路径取走（arg0 = 第几次问）。 */
+	TRACE_MARK(TAG_DISPLAY, DISP_SURF, TraceEv_DISP_SURF_DirectScanout,
+	           static_cast<UINT64>(gPrepareCalls));
 	return true;
 }
 bool native_legacy_gpu_offer(VOID *, IOMemoryDescriptor *, UINT64, UINT32, UINT32, UINT32) { return false; }

@@ -44,6 +44,9 @@
 // I/W/E bits for every USB sub-module at the probe entry (dagu_usb_debug_probe) and then
 // lets dagu-log-usb-{v,d,i,w,e} override them.
 #include "DebugUtil/DebugUtil.h"
+// The trace ring (v2): `trace.dump <first> <count>` pages out fixed-width E lines straight
+// into the reply ring, so this console needs DumpPage() and the page-size contract by name.
+#include "DebugUtil/DebugTrace.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -415,6 +418,23 @@ extern "C" void dagu_gpu_get_irq_stats(UINT32 *attached, UINT32 *masked, UINT32 
 // (iss) 和 CP 已写回的 fence (ret)。弱引用理由同上：没链 Adreno 组件时 `stats` 只是少一段尾巴。
 extern "C" void dagu_gpu_get_async_stats(UINT32 *async_on, UINT32 *issued,
                                     UINT32 *retired) __attribute__((weak_import));
+
+// v2 GPU 性能计数（package/Adreno650/cp/A650Submit.cpp + A650Ring.cpp）：VM 切换次数、
+// 排空耗时（总/峰值，微秒）、wptr 重写与重试/失败次数。全部是 ME 侧累计值，读它们不碰硬件，
+// 所以 `stats` 在引擎空闲或挂死时都能打。弱引用理由同上面两组：没链 Adreno 组件时本行不出现。
+extern "C" void dagu_gpu_get_perf_stats(uint64_t *vm_switches, uint64_t *vm_drain_us_total,
+                                        uint64_t *vm_drain_us_max, uint64_t *wptr_writes,
+                                        uint64_t *wptr_retries,
+                                        uint64_t *wptr_fails) __attribute__((weak_import));
+
+// v116 遥测（package/Adreno650，v116 新增的可选符号）：环内切表、缓存维护的"做/省"、
+// 退休 pass 与 SharedStatus 发布各多少次。返回 true 才表示这份快照有效（provider 在引擎
+// 未起来时会返回 false，那时整行不出现）。弱引用理由同上：没链 Adreno 组件时 `stats`
+// 只是少这一行，其余输出与行序完全不变。
+extern "C" BOOL dagu_gpu_get_v116_stats(UINT64 *cp_sw, UINT64 *cache_flushes,
+                                        UINT64 *cache_skips, UINT64 *retire_jobs,
+                                        UINT64 *status_pub, UINT32 *flags)
+    __attribute__((weak_import));
 
 // step_id is (category << 16) | index. 0x01 and 0x02 belong to the Adreno user client
 // (package/Adreno650/service/A650UserClient.cpp:640,1036) and 0x03 to the display glue
@@ -3933,6 +3953,35 @@ static VOID usbLogCmdOut(VOID *ctx, const CHAR8 *str)
     (void)reply->write(str, n);
 }
 
+// `trace.dump <first> <count>` 是唯一一页能吐十几 KiB 的命令：160 条 × 86 B 定宽 E 行
+// 加头尾约 13.6 KiB，一次写不完。usbLogCmdOut 是 all-or-nothing 逐行直写，空间不够时
+// 后面的行会被**静默**丢掉 —— 读回来就是"页头 n=160、实际只有一半"，比不答更误导。
+// 所以分页前先看剩余空间：不足 15360 B 直接回 busy，让操作者重试而不是拿到残缺的一页。
+#define DAGU_USB_TRACE_PAGE_BYTES 15360u
+
+// 只认 `trace.dump <a> <b>`（两个参数）这种形态：一个参数的 trace.dump [N] 是人读输出，
+// 单行几十字节，不需要预留整页。命令本身大小写不敏感，和 DebugConsole 的匹配规则一致。
+static bool daguUsbIsTracePageCommand(const CHAR8 *raw)
+{
+    static const CHAR8 kPrefix[] = "trace.dump";
+    UINT32 i = 0;
+    for (; kPrefix[i] != '\0'; ++i) {
+        CHAR8 c = raw[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<CHAR8>(c - 'A' + 'a');
+        if (c != kPrefix[i]) return false;
+    }
+    if (raw[i] != ' ' && raw[i] != '\t') return false;
+    // 数一数后面还剩几个 token：>= 2 才是分页形态
+    UINT32 tokens = 0;
+    while (raw[i] != '\0') {
+        while (raw[i] == ' ' || raw[i] == '\t') ++i;
+        if (raw[i] == '\0') break;
+        ++tokens;
+        while (raw[i] != '\0' && raw[i] != ' ' && raw[i] != '\t') ++i;
+    }
+    return tokens >= 2u;
+}
+
 // M1 Sensors Hub P0-3: the `sensor.*` family from package/Sensors (scripts/dagu/dagu-sensors.py,
 // force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES). Weak on purpose: the sensors archive also has to
 // link on a build where the boot arg leaves them inert, and this console must still answer `help` the
@@ -5540,6 +5589,61 @@ static VOID daguUsbQueueGpuIrqLine(DaguUsbReplyRing &reply)
     if (n > 0) reply.writeStr(line);
 }
 
+// v2：`stats` 的最后一行是 GPU 的性能累计值（全部 u64，ME 侧计数，读它们不碰硬件）：
+//   vm_sw         VM 切换次数（每次切换都要排空 CP，这是最贵的动作）
+//   drain_us/max  排空耗时累计与峰值（微秒）：累计 ÷ vm_sw 是均值，峰值单独看抖动
+//   wptr_w        wptr 重写次数（ABORT/挂死恢复路径）
+//   wptr_ret/fail 重写重试与最终失败次数：fail 非 0 = 这条恢复路径已经不可靠
+// 和 GPU-IRQ 行同样的理由留在流式 `STATS v=1 ...` 之外：符号不在就整行不出现，
+// 行数不固定，所以不进 monitor 的定长 ABI。
+static VOID daguUsbQueueGpuPerfLine(DaguUsbReplyRing &reply)
+{
+    if (!&dagu_gpu_get_perf_stats) return;
+    uint64_t vm_sw = 0, drain_us = 0, max_us = 0, wptr_w = 0, wptr_ret = 0, wptr_fail = 0;
+    dagu_gpu_get_perf_stats(&vm_sw, &drain_us, &max_us, &wptr_w, &wptr_ret, &wptr_fail);
+    CHAR8 line[192];
+    const INT32 n = snprintf(line, sizeof(line),
+                             "[usb] GPU-PERF: vm_sw=%llu drain_us=%llu max_us=%llu "
+                             "wptr_w=%llu wptr_ret=%llu wptr_fail=%llu\r\n",
+                             static_cast<unsigned long long>(vm_sw),
+                             static_cast<unsigned long long>(drain_us),
+                             static_cast<unsigned long long>(max_us),
+                             static_cast<unsigned long long>(wptr_w),
+                             static_cast<unsigned long long>(wptr_ret),
+                             static_cast<unsigned long long>(wptr_fail));
+    if (n > 0) reply.writeStr(line);
+}
+
+// v116：紧跟在 GPU-PERF 之后的一条遥测尾巴。全是从提交/退休路径累加出来的计数，
+// 读它们不碰硬件，所以引擎空闲或挂死时同样能打。
+//   cp_sw        环内 CP_SMMU_TABLE_UPDATE(0x53) 切表次数
+//   flush/skip   实际刷 ASTC/BO 缓存的次数 / scoped+seed 判定省掉的次数
+//   retire/stat  退休 pass 次数 / SharedStatus seqlock 发布次数
+//   flags        提供方给出的特性开关快照
+// 与 GPU-IRQ / GPU-PERF 同一约定：符号不在或快照无效就整行不出现，行数不定长，
+// 因此留在流式 `STATS v=1 ...` 的定长 ABI 之外（只有一次性 `stats` 会打）。
+static VOID daguUsbQueueGpuV116Line(DaguUsbReplyRing &reply)
+{
+    if (!&dagu_gpu_get_v116_stats) return;
+    UINT64 cp_sw = 0, cache_flushes = 0, cache_skips = 0, retire_jobs = 0, status_pub = 0;
+    UINT32 flags = 0;
+    if (!dagu_gpu_get_v116_stats(&cp_sw, &cache_flushes, &cache_skips, &retire_jobs,
+                                 &status_pub, &flags)) {
+        return;
+    }
+    CHAR8 line[192];
+    const INT32 n = snprintf(line, sizeof(line),
+                             "[usb] GPU-V116: cp_sw=%llu flush=%llu skip=%llu "
+                             "retire=%llu stat_pub=%llu flags=0x%x\r\n",
+                             static_cast<unsigned long long>(cp_sw),
+                             static_cast<unsigned long long>(cache_flushes),
+                             static_cast<unsigned long long>(cache_skips),
+                             static_cast<unsigned long long>(retire_jobs),
+                             static_cast<unsigned long long>(status_pub),
+                             static_cast<UINT32>(flags));
+    if (n > 0) reply.writeStr(line);
+}
+
 // Parse a full 64-bit decimal run and require end-of-line after it. 64-bit on purpose: the whole point
 // of `rtc.set` is to type a real epoch, and "2100-01-01" is past 2^31, so a 32-bit parse would quietly
 // refuse the top of the range the driver accepts.
@@ -5632,6 +5736,12 @@ static VOID daguHandleCommand(CHAR8 *raw)
     // DebugUtil's own runtime controls (log.level / log.status / log.list / log.enable /
     // log.screen / log.help). HandleCommand only claims `log.`-prefixed commands, so the
     // bare `log` / `replay` console commands below are untouched.
+    // `trace.dump <first> <count>` 一页最多 ~13.6 KiB：应答环剩余空间不够时先回 busy，
+    // 别让 usbLogCmdOut 把后半页静默丢掉（页头 n 与尾行 n 不一致，读的人会以为事件没了）。
+    if (s.reply.freeBytes() < DAGU_USB_TRACE_PAGE_BYTES && daguUsbIsTracePageCommand(raw)) {
+        s.reply.writeStr("[trace] busy: ring low, retry\r\n");
+        return;
+    }
     if (DebugUtil::HandleCommand(raw, usbLogCmdOut, &s.reply)) {
         return;
     }
@@ -5701,7 +5811,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "Commands: ping status info uptime usb stats stats.on [ms] stats.off "
             "log|replay log.on log.off "
             "log.help / log.level <mod> <v|d|i|w|e> <mask> / log.status / log.list / log.enable / log.screen "
-            "trace.on trace.off trace.clear trace.status trace.dump [N] trace.help "
+            "trace.on trace.off trace.clear trace.status trace.dump [N|first count] trace.help "
             "hud.on hud.off hud.pos <tl|tr|bl|br> hud.status hud.help "
             "sensor.status sensor.lid <open|close|auto> "
             "sensor.orient <p|ll|lr|ud|raw X Y Z> sensor.motion <on|off|ts 0|1|2> sensor.help "
@@ -5728,6 +5838,8 @@ static VOID daguHandleCommand(CHAR8 *raw)
         daguUsbQueueStats(s.reply, true);
         daguUsbQueueDirectScanoutLine(s.reply);
         daguUsbQueueGpuIrqLine(s.reply);
+        daguUsbQueueGpuPerfLine(s.reply);
+        daguUsbQueueGpuV116Line(s.reply);
     } else if (daguStrEq(raw, "stats.on") || daguStrStarts(raw, "stats.on ")) {
         UINT32 interval = DaguUsbStatsState::kDefaultIntervalMs;
         if (daguStrStarts(raw, "stats.on ")) {

@@ -12,10 +12,11 @@
  *       log.screen <0|1>
  *       log.help
  *       trace.on | trace.off | trace.clear | trace.status
- *       trace.dump [N] | trace.help
+ *       trace.dump [N] | trace.dump <firstSeq> <count> | trace.help
  *
- * trace.* 是 DebugTrace（16 KiB 静态环形事件流）的热控入口：
- *   打开打点 → 复现 → trace.dump 取回带时间戳的事件序列。
+ * trace.* 是 DebugTrace（v2：4096 槽 × 40 B = 160 KiB 静态环形事件流）的热控入口：
+ *   打开打点 → 复现 → trace.dump 取回带时间戳的事件序列；
+ *   一次应答装不下时用 trace.dump <firstSeq> <count> 分页取定宽 E 行（host 侧脚本解码）。
  */
 #include "DebugUtil/DebugUtil.h"
 #include "DebugUtil/DebugTrace.h"
@@ -206,8 +207,9 @@ static VOID PrintTraceHelp(DebugUtil::OutFn out, VOID *ctx)
          "  trace.on                 enable the trace ring\n"
          "  trace.off                disable (keeps the ring contents)\n"
          "  trace.clear              drop all recorded events\n"
-         "  trace.status             show enabled / capacity / count\n"
-         "  trace.dump [N]           print up to N events (default 64, max 512)\n"
+         "  trace.status             show v/enabled/cap/count/total/lost/dropped/freq\n"
+         "  trace.dump [N]           human-readable, up to N events (default 64)\n"
+         "  trace.dump <first> <cnt> machine page: fixed-width E lines + CRC (cnt <= 160)\n"
          "  trace.help\n");
 }
 
@@ -226,7 +228,7 @@ bool DebugUtil::HandleCommand(const CHAR8 *line, OutFn out, VOID *ctx)
     }
 
     /* trace.* 与 log.* 共用本入口：先分发 trace，命不中就继续走 log 判定。
-     * DebugTrace 是 16 KiB 静态环形事件流，与文本日志的 log.* 互为补充。 */
+     * DebugTrace 是 160 KiB 静态环形事件流，与文本日志的 log.* 互为补充。 */
     if (ToLowerAscii(cmd[0]) == 't' &&
         ToLowerAscii(cmd[1]) == 'r' &&
         ToLowerAscii(cmd[2]) == 'a' &&
@@ -257,24 +259,56 @@ bool DebugUtil::HandleCommand(const CHAR8 *line, OutFn out, VOID *ctx)
         }
 
         if (StrEqNoCase(cmd, "trace.status")) {
-            CHAR8 buf[128];
-            snprintf(buf, sizeof(buf), "[trace] enabled=%u cap=%u count=%u\n",
+            CHAR8 buf[192];
+            snprintf(buf, sizeof(buf),
+                     "[trace] v=2 enabled=%u cap=%u count=%u total=%u lost=%u dropped=%u "
+                     "freq=%llu\n",
                      DebugTrace::IsEnabled() ? 1u : 0u,
                      kTraceCapacity,
-                     DebugTrace::GetTotalCount());
+                     DebugTrace::GetTotalCount(),
+                     DebugTrace::GetTotalRecorded(),
+                     DebugTrace::GetLostCount(),
+                     DebugTrace::GetDroppedCount(),
+                     static_cast<unsigned long long>(DebugTrace::TicksFreq()));
             Emit(out, ctx, buf);
             return true;
         }
 
         if (StrEqNoCase(cmd, "trace.dump")) {
+            /* 两种形态：
+             *   trace.dump [N]                —— v1 人读格式（#seq +us MOD::sub ev=...）
+             *   trace.dump <firstSeq> <count> —— v2 定宽分页（E 行 + CRC16），给脚本解码
+             * 第一个 token 后面的第二个 token 决定形态：有第二个参数才走分页。 */
             UINT32 maxEntries = 64u;
             CHAR8  nTok[32];
             if (NextToken(&cur, nTok, sizeof(nTok))) {
                 UINT64 val = 0ULL;
                 if (!ParseMask64(nTok, &val) || val == 0ULL) {
-                    Emit(out, ctx, "[trace] usage: trace.dump [N]  (N = 1..512)\n");
+                    Emit(out, ctx,
+                         "[trace] usage: trace.dump [N] | trace.dump <first> <count>\n");
                     return true;
                 }
+
+                CHAR8 cTok[32];
+                if (NextToken(&cur, cTok, sizeof(cTok))) {
+                    UINT64 cnt = 0ULL;
+                    if (!ParseMask64(cTok, &cnt) || cnt == 0ULL) {
+                        Emit(out, ctx,
+                             "[trace] usage: trace.dump <first> <count>  (count = 1..160)\n");
+                        return true;
+                    }
+                    UINT32 count = (cnt > static_cast<UINT64>(kTracePageMax))
+                                       ? kTracePageMax
+                                       : static_cast<UINT32>(cnt);
+                    /* seq 是 UINT32：超出范围的第一条直接饱和，DumpPage 对
+                     * "first 比环里最新的还新" 的答案是空页（头 n=0 + 尾 crc=0xffff）。 */
+                    const UINT32 firstSeq = (val > 0xFFFFFFFFULL)
+                                                ? 0xFFFFFFFFu
+                                                : static_cast<UINT32>(val);
+                    DebugTrace::DumpPage(firstSeq, count, out, ctx);
+                    return true;
+                }
+
                 maxEntries = (val > static_cast<UINT64>(kTraceCapacity))
                                  ? kTraceCapacity
                                  : static_cast<UINT32>(val);

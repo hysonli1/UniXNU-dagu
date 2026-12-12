@@ -1,0 +1,81 @@
+/*
+ * TraceEvents.def — DebugTrace 事件编码唯一真源（X-Macro 清单）
+ *
+ * 格式（每个事件一行，严格保持这个形状，host 侧的 scripts 直接按行解析）：
+ *
+ *   TRACE_EVENT(模块枚举, 子模块枚举, 事件编号, 事件名)
+ *
+ * 规则：
+ *   1. 事件编号在**子模块内**独立编址，所以同一编号在不同子模块下含义不同；
+ *      跨模块唯一的是 (模块枚举, 子模块枚举, 事件编号) 这个三元组。
+ *   2. 模块枚举 / 子模块枚举必须在 DebugTags.def 里存在，写错直接编译期报错
+ *      （DebugTrace.h 用 ModuleSubTrait 校验）。
+ *   3. 枚举名由子模块与事件名拼出：TRACE_EVENT(TAG_GPU, GPU_CLIENT, 0x01, BoAlloc)
+ *      → TraceEv_GPU_CLIENT_BoAlloc。重名会被编译器直接挡住。
+ *   4. 追加事件只在各自子模块的号段内往后排，已发布编号永不复用（host 脚本与
+ *      历史 dump 都按这张表解码，改号等于让旧 dump 说谎）。
+ *   5. 打印名用 CamelCase（与 GPU 侧代码的事件名一致），不要空格、不要引号，
+ *      否则 host 侧按空白切分就会错位。
+ *
+ * 号段（同一子模块内）：
+ *   0x00-0x0f  客户端 / 入口路径（一次调用一条）
+ *   0x10-0x1f  资源与映射（页表、缓存维护、映射批次）
+ *   0x20-0x2f  地址空间与 TLB（SMMU、VM 生命周期）
+ *   0x30-0x3f  提交与队列（命令处理器、ring、fence 等待）
+ *   0x40-0x4f  中断与错误（fence 退休、硬件错误、hang）
+ */
+
+/* ---- GPU：用户态客户端入口（TAG_GPU / GPU_CLIENT）----------------------- */
+TRACE_EVENT(TAG_GPU, GPU_CLIENT, 0x01, BoAlloc)        /* BO 分配（arg0=bytes） */
+TRACE_EVENT(TAG_GPU, GPU_CLIENT, 0x02, BoImport)       /* 外部内存导入 */
+TRACE_EVENT(TAG_GPU, GPU_CLIENT, 0x03, BoMap)          /* BO 映射进 GPU 地址空间 */
+TRACE_EVENT(TAG_GPU, GPU_CLIENT, 0x04, BoFree)         /* BO 释放 */
+TRACE_EVENT(TAG_GPU, GPU_CLIENT, 0x05, Submit)         /* 一次提交（arg0=ib 数） */
+TRACE_EVENT(TAG_GPU, GPU_CLIENT, 0x06, WaitFence)      /* 等 fence 返回 */
+TRACE_EVENT(TAG_GPU, GPU_CLIENT, 0x07, BoCpuMap)       /* CPU 侧映射（WriteCombined） */
+TRACE_EVENT(TAG_GPU, GPU_CLIENT, 0x08, RetirePass)     /* 退休 pass（StatusPage 由此发布） */
+TRACE_EVENT(TAG_GPU, GPU_CLIENT, 0x09, StatusPagePub)  /* SharedStatus seqlock 发布 */
+
+/* ---- GPU：BO / 页表 / 缓存（TAG_GPU / GPU_BO）--------------------------- */
+TRACE_EVENT(TAG_GPU, GPU_BO, 0x10, WalkPages)          /* 逐页取 PA（arg0=页数） */
+TRACE_EVENT(TAG_GPU, GPU_BO, 0x11, CacheMaint)         /* 缓存维护（clean/inval） */
+TRACE_EVENT(TAG_GPU, GPU_BO, 0x12, LockWait)           /* 页表池锁等待 */
+TRACE_EVENT(TAG_GPU, GPU_BO, 0x13, MapBatch)           /* 批量 IOVA 映射 */
+TRACE_EVENT(TAG_GPU, GPU_BO, 0x14, Unmap)              /* 取消映射 */
+TRACE_EVENT(TAG_GPU, GPU_BO, 0x15, Free)               /* 页表/页池归还 */
+TRACE_EVENT(TAG_GPU, GPU_BO, 0x16, CacheMaintSkip)     /* scoped/seed-skip 省掉的 BO 刷缓存 */
+
+/* ---- GPU：SMMU（TAG_GPU / GPU_SMMU）------------------------------------ */
+TRACE_EVENT(TAG_GPU, GPU_SMMU, 0x20, MapBatch)         /* SMMU 批量映射 */
+TRACE_EVENT(TAG_GPU, GPU_SMMU, 0x21, Unmap)            /* SMMU 取消映射 */
+TRACE_EVENT(TAG_GPU, GPU_SMMU, 0x22, TLBI)             /* TLB 失效（arg0=cb） */
+TRACE_EVENT(TAG_GPU, GPU_SMMU, 0x23, ActivateVm)       /* 激活 VMID / context bank */
+TRACE_EVENT(TAG_GPU, GPU_SMMU, 0x24, CreateVm)         /* 建地址空间 */
+
+/* ---- GPU：命令处理器（TAG_GPU / GPU_CP）-------------------------------- */
+TRACE_EVENT(TAG_GPU, GPU_CP, 0x30, DispatchLockWait)   /* 提交路径抢锁等待 */
+TRACE_EVENT(TAG_GPU, GPU_CP, 0x31, VmDrain)            /* 切 VM 前排空（arg0=us） */
+TRACE_EVENT(TAG_GPU, GPU_CP, 0x32, RingEnqueue)        /* ring 入队 */
+TRACE_EVENT(TAG_GPU, GPU_CP, 0x33, WptrFenced)         /* ABORT 后重写 wptr 成功 */
+TRACE_EVENT(TAG_GPU, GPU_CP, 0x34, SubmitIbs)          /* 裸 IB 提交（arg0=count） */
+TRACE_EVENT(TAG_GPU, GPU_CP, 0x35, FenceWait)          /* fence 等待循环 */
+TRACE_EVENT(TAG_GPU, GPU_CP, 0x36, CpTableSwitch)      /* 环内 CP_SMMU_TABLE_UPDATE(0x53) 切表 */
+
+/* ---- GPU：中断与错误（TAG_GPU / GPU_IRQ）------------------------------- */
+TRACE_EVENT(TAG_GPU, GPU_IRQ, 0x40, FenceRetire)       /* ISR 退休 fence（arg0=seq） */
+TRACE_EVENT(TAG_GPU, GPU_IRQ, 0x41, HwError)           /* CP_HW_ERROR（arg0=status） */
+TRACE_EVENT(TAG_GPU, GPU_IRQ, 0x42, HangDetect)        /* RBBM_HANG_DETECT */
+
+/* ---- 显示：swap 校验（TAG_DISPLAY / DISP_SWAP）------------------------- */
+TRACE_EVENT(TAG_DISPLAY, DISP_SWAP, 0x01, Swap)        /* 一次 swap 被接受 */
+TRACE_EVENT(TAG_DISPLAY, DISP_SWAP, 0x02, SwapReject)  /* 被拒（arg0=reason） */
+
+/* ---- 显示：surface / 扫描输出（TAG_DISPLAY / DISP_SURF）---------------- */
+TRACE_EVENT(TAG_DISPLAY, DISP_SURF, 0x10, DirectScanout) /* 直接扫描输出取到 surface */
+TRACE_EVENT(TAG_DISPLAY, DISP_SURF, 0x11, Copy)          /* 扫描输出拷贝完成（arg0=bytes） */
+
+/* ---- 显示：vsync（TAG_DISPLAY / DISP_VSYNC）---------------------------- */
+TRACE_EVENT(TAG_DISPLAY, DISP_VSYNC, 0x20, Vsync)        /* 一次 vsync 发出（arg0=hz） */
+
+/* ---- 显示：呈现退休（TAG_DISPLAY / DISP_PAINT）------------------------- */
+TRACE_EVENT(TAG_DISPLAY, DISP_PAINT, 0x30, Retire)       /* 一帧退休 */
