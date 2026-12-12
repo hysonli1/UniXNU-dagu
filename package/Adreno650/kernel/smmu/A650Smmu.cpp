@@ -205,7 +205,7 @@ VOID A650Smmu::ParseV116BootArgs()
 #endif
 }
 
-A650Vm *A650Smmu::ResolveVm(UINT32 vm)
+A650Smmu::A650Vm *A650Smmu::ResolveVm(UINT32 vm)
 {
     /* fail-closed：未拆分时 GMU 侧流也落在 CB0（kernel_vm_），绝不指向 CB1。 */
     if (split_cb_ && vm == kGmuVm) return &gmu_vm_;
@@ -219,7 +219,7 @@ A650Vm *A650Smmu::ResolveVm(UINT32 vm)
     return &kernel_vm_;
 }
 
-const A650Vm *A650Smmu::ResolveVm(UINT32 vm) const
+const A650Smmu::A650Vm *A650Smmu::ResolveVm(UINT32 vm) const
 {
     if (split_cb_ && vm == kGmuVm) return &gmu_vm_;
     if (vm >= kFirstProcVm) {

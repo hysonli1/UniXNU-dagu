@@ -824,9 +824,10 @@ VOID A650Cp::CommitCpTableUpdateLocked()
     (void)__atomic_add_fetch(&cp_table_switches_, 1ull, __ATOMIC_RELAXED);
     /* 软件侧"当前活跃 VM"跟着 CP 走：只更新记录，**不写 MMIO**。 */
     smmu_.NoteActiveVm(vm);
-    /* 0x31 的 GPU_CP 号段（0x30-0x3f）：Cpu 模式下 arg0 = 一次 drain 的微秒数；
-     * Cp 模式没有 drain，这里 arg0 记本次由 CP 写进 CB0.TTBR0 的 64 位值。 */
-    TRACE_MARK(TAG_GPU, GPU_CP, 0x31u, ttbr0);
+    /* 事件号 0x36 = GPU_CP.CpTableSwitch（TraceEvents.def:62）。Cpu 模式那次
+     * "切表前排空"才属于 0x31 VmDrain；Cp 模式没有排空，arg0 记本次由 CP 写进
+     * CB0.TTBR0 的 64 位值。 */
+    TRACE_MARK(TAG_GPU, GPU_CP, 0x36u, ttbr0);
     LOG_DEBUG(TAG_GPU, GPU_CP,
               "cp table switch: -> vm=%u ttbr0=0x%llx (cp_switches=%llu)\n",
               vm, (unsigned long long)ttbr0,

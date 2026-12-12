@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the AGX accelerator class (package/Adreno650/service/AGXAccelerator.cpp) for the kernel.
+"""Stage the AGX accelerator class (package/Adreno650/services/AGXAccelerator.cpp) for the kernel.
 
 Why this script exists
 ----------------------
@@ -7,7 +7,7 @@ Why this script exists
 runtime-loaded ``com.apple.iokit.IOGPUFamily`` kext.  This kernel is statically linked and
 cannot load native kexts (``OSKext.cpp`` refuses non-prelinked kexts without KXLD), so the
 three imports the class needs are pinned at link time with ``.set`` to the audited absolute
-addresses of that kext image (``package/Adreno650/data/ioaccelerator-base-abi.json``):
+addresses of that kext image (``package/Adreno650/docs/ioaccelerator-base-abi.json``):
 
     IOAcceleratorES::IOAcceleratorES(OSMetaClass const*)   ctor alias
     IOAcceleratorES::~IOAcceleratorES()                    non-deleting destructor
@@ -110,13 +110,13 @@ def main():
         raise SystemExit(f"compile record missing: {record_path} (build the kernel once)")
     record = json.loads(record_path.read_text().strip().rstrip(","))
 
-    plan_path = gpu / "data/ioaccelerator-base-abi.json"
+    plan_path = gpu / "docs/ioaccelerator-base-abi.json"
     if not plan_path.is_file():
         raise SystemExit(f"audited ABI table missing: {plan_path}")
     plan = json.loads(plan_path.read_text())
 
-    source = gpu / "service/AGXAccelerator.cpp"
-    header = gpu / "service/IOAcceleratorESBase.h"
+    source = gpu / "services/AGXAccelerator.cpp"
+    header = gpu / "services/IOAcceleratorESBase.h"
     if not source.is_file() or not header.is_file():
         raise SystemExit("AGXAccelerator.cpp / IOAcceleratorESBase.h missing")
 
@@ -124,7 +124,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     obj = out / "AGXAccelerator.o"
-    includes = ["-I", str(gpu / "service"), "-I", str(gpu / "include"),
+    includes = ["-I", str(gpu / "services"), "-I", str(gpu / "services/bo"),
+                "-I", str(gpu / "include"),
                 "-I", str(device / "package/common"),
                 "-DDAGU_GPU_KERNEL=1"]
     result = run(command_for(record, source, obj, FLAGS + includes),

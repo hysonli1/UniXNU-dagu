@@ -81,33 +81,36 @@ def main():
     record = json.loads(record_path.read_text().strip().rstrip(","))
 
     gpu = device / "package/Adreno650"
+    # Phase 3 五块布局：include/（跨层契约）、services/（IOKit 服务层）、
+    # kernel/（硬件核心层）、diag/、docs/。kernel/ 不包含 services/ 的私有头。
     sources = [
-        gpu / "core/GpuDevice.cpp",
-        gpu / "core/GpuPlatformData.cpp",
-        gpu / "board/A650Board.cpp",
-        gpu / "board/A650Io.cpp",
-        gpu / "board/A650PlatformData.cpp",
-        gpu / "board/A650KernelIo.cpp",
-        gpu / "board/A650Hwcg.cpp",
-        gpu / "power/A650Power.cpp",
-        gpu / "smmu/A650Smmu.cpp",
-        gpu / "smmu/A650SmmuPageTable.cpp",
-        gpu / "smmu/A650PtPool.cpp",
-        gpu / "gmu/A650GmuAdapter.cpp",
-        gpu / "gmu/A650GmuColdStart.cpp",
-        gpu / "cp/A650Cp.cpp",
-        gpu / "cp/A650Ring.cpp",
-        gpu / "cp/A650Submit.cpp",
-        gpu / "irq/A650Irq.cpp",
-        gpu / "zap/A650Zap.cpp",
-        gpu / "service/A650Publish.cpp",
-        gpu / "service/A650UserClient.cpp",
-        gpu / "diag/A650Diag.cpp",
-        gpu / "service/A650BoArena.cpp",
-        gpu / "memory/A650Memory.cpp",
-        gpu / "diag/DaguTrace.cpp",
+        gpu / "kernel/GpuDevice.cpp",
+        gpu / "kernel/GpuPlatformData.cpp",
+        gpu / "kernel/board/A650Board.cpp",
+        gpu / "kernel/board/A650Io.cpp",
+        gpu / "kernel/board/A650PlatformData.cpp",
+        gpu / "kernel/board/A650KernelIo.cpp",
+        gpu / "kernel/board/A650Hwcg.cpp",
+        gpu / "kernel/board/A650Power.cpp",
+        gpu / "kernel/smmu/A650Smmu.cpp",
+        gpu / "kernel/smmu/A650SmmuPageTable.cpp",
+        gpu / "kernel/smmu/A650PtPool.cpp",
+        gpu / "kernel/gmu/A650GmuAdapter.cpp",
+        gpu / "kernel/gmu/A650GmuColdStart.cpp",
+        gpu / "kernel/cp/A650Cp.cpp",
+        gpu / "kernel/cp/A650Ring.cpp",
+        gpu / "kernel/cp/A650Submit.cpp",
+        gpu / "kernel/irq/A650Irq.cpp",
+        gpu / "kernel/zap/A650Zap.cpp",
+        gpu / "kernel/memory/A650Memory.cpp",
         gpu / "kernel/DaguGpuEntry.cpp",
         gpu / "kernel/DaguGpuBringUpService.cpp",
+        gpu / "services/A650Publish.cpp",
+        gpu / "services/A650UserClient.cpp",
+        gpu / "services/bo/A650BoArena.cpp",
+        gpu / "services/bo/A650BoCache.cpp",
+        gpu / "diag/A650Diag.cpp",
+        gpu / "diag/DaguTrace.cpp",
     ]
     for source in sources:
         if not source.is_file():
@@ -123,11 +126,13 @@ def main():
 
     out = (args.directory or tree / "build/dagu-gpu-kernel").resolve()
     out.mkdir(parents=True, exist_ok=True)
-    includes = ["-I", str(gpu / "include"), "-I", str(gpu / "core"),
-                "-I", str(gpu / "board"), "-I", str(gpu / "power"),
-                "-I", str(gpu / "diag"), "-I", str(gpu / "kernel"),
-                "-I", str(gpu / "smmu"), "-I", str(gpu / "memory"), "-I", str(gpu / "gmu"),
-                "-I", str(gpu / "cp"), "-I", str(gpu / "irq"), "-I", str(gpu / "zap"), "-I", str(gpu / "service"),
+    includes = ["-I", str(gpu / "include"),
+                "-I", str(gpu / "kernel"), "-I", str(gpu / "kernel/board"),
+                "-I", str(gpu / "kernel/smmu"), "-I", str(gpu / "kernel/memory"),
+                "-I", str(gpu / "kernel/gmu"), "-I", str(gpu / "kernel/cp"),
+                "-I", str(gpu / "kernel/irq"), "-I", str(gpu / "kernel/zap"),
+                "-I", str(gpu / "services"), "-I", str(gpu / "services/bo"),
+                "-I", str(gpu / "diag"),
                 "-I", str(device / "package/common"),
                 "-I", str(kit), "-I", str(adreno_kit)]
     flags = ["-DDAGU_GPU_KERNEL=1"] + includes
