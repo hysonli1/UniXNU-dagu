@@ -1,0 +1,26 @@
+# Venus (SM8250-AC / IRIS2) firmware — vendor binaries, never committed.
+#
+# The blobs are extracted at development time from *this* tablet's own firmware
+# partition (model 22081281AC only). They are Qualcomm/tz-signed artefacts with
+# redistribution restrictions, so they are gitignored, listed in
+# proprietary-files.txt, and embedded into the kernel image at build time via
+# .incbin — exactly like package/Adreno650/firmware/ does for a650_zap.*.
+#
+# Expected names:
+#   venus.mdt  venus.b00 venus.b01 venus.b02 ... venus.b0N   (PAS 9 image)
+#   venus.mbn                                                (relocatable variant)
+#
+# Only .gitignore and README.md may be tracked here.
+
+*.mdt
+*.b*
+*.mbn
+*.elf
+*.bin
+
+# Belt and braces: ignore everything, then un-ignore just the two documents.
+# A mis-typed extraction cannot slip into a commit even if a pattern above
+# misses a future extension (.mbn2, .mdt.bak, ...).
+*
+!.gitignore
+!README.md

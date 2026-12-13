@@ -3990,7 +3990,7 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
                                             VOID (*emit)(VOID *ctx, const CHAR8 *str),
                                             VOID *ctx) __attribute__((weak_import));
 
-// M2 Audio Phase A: the `audio.*` family from package/Audio (scripts/dagu/dagu-audio.py, force-loaded
+// M2 Audio Phase A: the `audio.*` family from package/Media/Audio (scripts/dagu/dagu-media-audio.py, force-loaded
 // through CONFIG_XNU_EXTRA_LD_ARCHIVES). Weak for the same reason as the sensors family above: the
 // console must answer every command it already owns when the audio archive is absent, and the audio
 // survey is only ever a read of what the boot loader left behind.
@@ -4030,6 +4030,16 @@ extern "C" BOOL dagu_bt_handle_command(const CHAR8 *cmd,
 extern "C" BOOL dagu_wifi_handle_command(const CHAR8 *cmd,
                                         VOID (*emit)(VOID *ctx, const CHAR8 *str),
                                         VOID *ctx) __attribute__((weak_import));
+
+// M1 video decoder: the `video.*` family from package/Media/Video (scripts/dagu/dagu-media-video.py, force-loaded
+// through CONFIG_XNU_EXTRA_LD_ARCHIVES). Same weak shape, same signature and the same reason as the
+// families above -- the console must answer every command it already owns on a build without the video
+// archive -- and it only claims `video.` commands. `dagu-video` is 0 on this board, so video.status
+// answers from the recorded (idle) state until someone types video.probe, which initialises the driver
+// on demand; the Venus power sequence and PAS 9 handshake are never run from a boot path.
+extern "C" BOOL dagu_video_handle_command(const CHAR8 *cmd,
+                                         VOID (*emit)(VOID *ctx, const CHAR8 *str),
+                                         VOID *ctx) __attribute__((weak_import));
 
 // PM8150 SPMI wall clock (package/Power/rtc/DaguRtc.cpp, compiled into the always force-loaded
 // libDaguPowerReset.a by scripts/dagu/dagu-power-platform.py). The console only needs two plain C
@@ -5780,6 +5790,13 @@ static VOID daguHandleCommand(CHAR8 *raw)
     if (dagu_wifi_handle_command && dagu_wifi_handle_command(raw, usbLogCmdOut, &s.reply)) {
         return;
     }
+    // M1 video decoder: video.status / video.probe / video.help (package/Media/Video). Same weak shape and
+    // the same reason, and it only claims `video.` commands. `dagu-video` is 0 on this board, so
+    // video.status answers from the recorded (idle) record until someone types video.probe, which
+    // initialises the archive and runs the one-shot Venus power-up on demand.
+    if (dagu_video_handle_command && dagu_video_handle_command(raw, usbLogCmdOut, &s.reply)) {
+        return;
+    }
     // Wall clock: rtc.status / rtc.set <unix_secs> / rtc.help (package/Power/rtc). Two weak imports, not
     // a command family, because there are only two things to say: what the PM8150 counter and the
     // learned offset currently add up to, and "make the system clock this" for a manual correction.
@@ -5800,6 +5817,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "chg.status chg.limit chg.en chg.apply chg.help "
             "bt.status bt.probe bt.trace bt.help "
             "wifi.status wifi.probe wifi.help "
+            "video.status video.probe video.help "
             "rtc.status rtc.set rtc.help "
             "screen.snapshot screen.start screen.stop screen.configure reboot.probe "
             "usb.smmu usb.teardown usb.reinit usb.selftest usb.desc usb.vendor(raw|log|ver|send) "
@@ -5820,6 +5838,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "chg.status / chg.limit <mA> / chg.en <0|1> / chg.apply / chg.help "
             "bt.status / bt.probe [noreset] / bt.trace [all|clear] / bt.help "
             "wifi.status / wifi.probe / wifi.help "
+            "video.status / video.probe / video.help "
             "rtc.status / rtc.set <unix_secs> / rtc.help "
             "screen.snapshot screen.start screen.stop screen.configure EDGE FPS "
             "usb.desc / usb.vendor [raw|log|ver <1..5>|send <hex>] / usb.echo <on|off> / "

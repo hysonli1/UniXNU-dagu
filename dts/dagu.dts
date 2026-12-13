@@ -37,6 +37,26 @@
             label = "cont_splash_region";
             reg = <0 0x9c000000 0 0x2300000>;
         };
+
+        /*
+         * Venus (IRIS2) secure-PIL staging area. 5 MiB, no-map.
+         *
+         * Stock DT: pil_video_region@86e00000, reg = <0 0x86e00000 0 0x500000>,
+         * phandle 0x9c, referenced by qcom,venus@aab0000's memory-region.
+         * The region lives in stock bank 0 (0x80000000 + 0x3bb00000), which this
+         * board file deliberately does not declare as memory@ (see the memory@c0000000
+         * comment above). That is fine and is exactly how the GPU side works today:
+         * A650Zap writes the ZAP image to pil_gpu_region@8681a000 by physical
+         * address without owning that RAM in the memory map (kernel/zap/A650Zap.cpp
+         * kZapPhys = 0x8681a000). The node is therefore a *record* of the carveout,
+         * not an allocator input; nothing may be allocated from it.
+         */
+        pil_video_region: pil_video_region@86e00000 {
+            label = "pil_video_region";
+            compatible = "removed-dma-pool";
+            no-map;
+            reg = <0 0x86e00000 0 0x500000>;
+        };
     };
 
     // Export the radio before launchd evaluates wifid's device-tree condition, as sheng does.
@@ -54,6 +74,121 @@
         transport-encoding = <1>;
         transport-speed = <3200000>;
         status = "okay";
+    };
+};
+
+/*
+ * Video decode subsystem (Venus / IRIS2) — node skeletons only, ALL DISABLED.
+ *
+ * Why they are here at all: the arch doc (package/Video/ARCHITECTURE.md) has to
+ * cite this file for the three MMIO windows and the PAS carveout, and the M3
+ * driver needs a node to bind to. Why they are disabled: no driver exists yet,
+ * and enabling an arm-io node we cannot drive only buys a probe against nothing
+ * (same argument as the GPU block below).
+ *
+ * sm8250.dtsi (out/feeds/UniXNU-sm8250-common-a7c5a8ff/dts/sm8250.dtsi, 110 lines)
+ * defines NO video node whatsoever — verified by grep for vidc/venus/videocc/
+ * pil_video/apps_smmu: zero hits. So there is no redefinition to collide with.
+ * The stub also has no `soc:` label, hence the `&{/soc}` path reference (dtc
+ * >= 1.4.6 node-path form; this tree ships dtc 1.8.1).
+ *
+ * Register facts are transcribed from the tablet's own stock DT
+ * (.cache/device-dump-20261201/fdt.dts) and are line-cited in ARCHITECTURE.md:
+ *   qcom,videocc@abf0000        fdt.dts:3721   reg 0xabf0000 + 0x10000
+ *   qcom,vidc@aa00000           fdt.dts:37576  reg 0xaa00000 + 0x100000
+ *   qcom,venus@aab0000          fdt.dts:7325   reg 0xaab0000 + 0x2000, PAS 9
+ *   pil_video_region@86e00000   fdt.dts:39593  5 MiB no-map
+ *   apps_smmu@15000000          fdt.dts:11848  venus_ns SID 0x2100 (fdt.dts:37627)
+ *
+ * Deliberate omissions, with the reason:
+ *   - no `clocks`/`resets` phandles. The stock node points at gcc (0x16) and
+ *     videocc (0x6a) phandles that this stub tree does not define; writing
+ *     dangling phandles would fail dtc. The numbers are recorded in names and
+ *     comments instead: clocks "gcc_video_axi0"(gcc 0xce) / "core_clk"(videocc
+ *     0x05) / "vcodec_clk"(videocc 0x02); resets "video_axi_reset"(gcc 0x2b) /
+ *     "video_core_reset"(videocc 0x02).
+ *   - no `iommus` on vidc: apps_smmu is not in the stub, and a venus_ns stage-1
+ *     window is an M3 concern (SID 0x2100, CB/ASID + SMR allocation). Recorded as
+ *     a comment so it cannot be silently forgotten:
+ *         iommus = <&apps_smmu 0x2100 0x400>;
+ *   - GDSC is not a node here. The two power domains are children of videocc and
+ *     are already described in the stock DT at 0xabf0bf8 (mvs0c, iris-ctl) and
+ *     0xabf0d18 (mvs0, vcodec); the driver will poke them directly through the
+ *     videocc window, exactly like package/Power does for PMIC blocks.
+ */
+&{/soc} {
+    /*
+     * Video clock controller. 64 KiB window at 0xabf0000.
+     *
+     * The GDSCs live inside this window and are the reason the node exists:
+     *   mvs0c_gdsc @ 0xabf0bf8  ("iris-ctl-supply" of vidc, fdt.dts:4094)
+     *   mvs0_gdsc  @ 0xabf0d18  ("vcodec-supply"  of vidc, fdt.dts:4077)
+     * Power-on order is the DT property order: iris-ctl (mvs0c) first, then
+     * vcodec (mvs0), because msm_vidc_res_parse.c:511 builds the regulator table
+     * with for_each_property_of_node() and hfi_common.c:4058 enables it in that
+     * order. Reverse on the way down.
+     */
+    videocc@abf0000 {
+        compatible = "qcom,videocc-kona-v2", "syscon";
+        reg = <0 0xabf0000 0 0x10000>;
+        reg-names = "cc_base";
+        #clock-cells = <1>;
+        #reset-cells = <1>;
+        unixnu,adt-name = "videocc";
+        status = "disabled";
+    };
+
+    /*
+     * Venus core (the IRIS2 VPU proper). 1 MiB at 0xaa00000.
+     *
+     * GIC: stock DT says interrupts = <0x00 0xae 0x04> (fdt.dts:37581), i.e.
+     * SPI 174 => GIC INTID 206, level-high. This tree uses 4-cell GIC format
+     * (#interrupt-cells = <4> in sm8250.dtsi:47), so the trailing 0 is the
+     * "no PPI affinity" slot: <0 0xae 4 0>. Writing the stock 3-cell form here
+     * would shift the cell count and mis-describe the line.
+     *
+     * Do NOT add `vxd,s5l8920x` or any Apple-style compatible to this node: the
+     * stock AppleD5500 kext (220.6.1) matches on such Apple hardware properties
+     * and would then drive *our* MMIO window using Apple's register map, which
+     * is an immediate hard fault. The native service publishes the IOService
+     * name "AppleD5500" itself instead (ARCHITECTURE.md §1.3).
+     */
+    vidc@aa00000 {
+        compatible = "qcom,msm-vidc", "qcom,kona-vidc";
+        reg = <0 0xaa00000 0 0x100000>;
+        interrupts = <0 0xae 4 0>;
+        interrupt-names = "vidc";
+        clock-names = "gcc_video_axi0", "core_clk", "vcodec_clk";
+        qcom,proxy-clock-names = "gcc_video_axi0", "core_clk", "vcodec_clk";
+        reset-names = "video_axi_reset", "video_core_reset";
+        qcom,pas-id = <9>;
+        qcom,firmware-name = "venus";
+        memory-region = <&pil_video_region>;
+        unixnu,adt-name = "vidc";
+        status = "disabled";
+    };
+
+    /*
+     * Venus secure-PIL proxy (stock: qcom,pil-tz-generic @0xaab0000 + 0x2000,
+     * PAS 9, firmware-name "venus", memory-region -> pil_video_region).
+     *
+     * Kept as a separate node because the two roles have different owners: this
+     * one is the SCM handshake (PAS_INIT_IMAGE / PAS_MEM_SETUP /
+     * PAS_AUTH_AND_RESET on PAS 9), the node above is the register interface.
+     * On Adreno650 the same split is explicit — package/Adreno650/kernel/zap/
+     * A650Zap.cpp:36-37 hardcodes PAS 13 + 0x8681a000 for the GPU. The Venus
+     * analogue is PAS 9 + 0x86e00000, 5 MiB.
+     */
+    qcom,venus@aab0000 {
+        compatible = "qcom,pil-tz-generic";
+        reg = <0 0xaab0000 0 0x2000>;
+        qcom,pas-id = <9>;
+        qcom,firmware-name = "venus";
+        qcom,proxy-timeout-ms = <100>;
+        qcom,complete-ramdump;
+        memory-region = <&pil_video_region>;
+        unixnu,adt-name = "venus";
+        status = "disabled";
     };
 };
 

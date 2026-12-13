@@ -74,6 +74,13 @@ archives         = [
   # archive above it. Listed after the Bluetooth script only so the two M5 probes read in order.
   "dagu/dagu-wifi.py",
   "dagu/dagu-media-audio-hal.py",
+  # M1 video decoder (package/Media/Video, scripts/dagu/dagu-media-video.py): nine kernel TUs plus
+  # the generated PAS 9 firmware table -> build/dagu-video/libDaguVideo.a. Both entry points are
+  # only reached through weak imports (dagu_video_late_start from Display/DaguDisplayGlue.cpp,
+  # dagu_video_handle_command from UsbDagu/DaguUsbCdc.cpp), so the script prints the -force_load
+  # fragment configs/dagu_defconfig needs and this list only orders the archive build. `dagu-video`
+  # stays 0: no boot path powers Venus.
+  "dagu/dagu-media-video.py",
 ]
 
 [kernel.embedded_components]
