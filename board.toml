@@ -174,8 +174,9 @@ kernel_args     = [
   "kextlog=0xff",
   "data-persist=2",
   "offline-mobile-graphics-load=1",
-  # Native 120 Hz panel (M4-A3: xbl_a.img DSIRefreshRate=0x780000, fdt.dts timing@0=120 Hz).
-  "vsync=120",
+  # Panel supports 120 Hz (M4-A3: xbl_a.img DSIRefreshRate=0x780000, fdt.dts timing@0=120 Hz);
+  # set to 60 Hz for steady pacing under conservative CPU clocks (change back to vsync=120 anytime).
+  "vsync=60",
   "vsync-fixed=1",
   "offline-legacy-pm=1",
   "offline-legacy-phase=4",
