@@ -1,5 +1,5 @@
 #!/bin/sh
-# Host unit tests for package/Audio (no IOKit, no device).
+# Host unit tests for package/Media/Audio (no IOKit, no device).
 #
 # Nine device-free suites. Every one ends with its own summary line ("<n> checks" for eight of
 # them, "<n> passed, <m> failed" for the amplifier suite) and this script parses that count, so
@@ -53,12 +53,12 @@
 #                                enable, the AMIC mux update, the full dagu ADC route table, and
 #                                every DaguSwrWcd.h register constant.
 # Every suite is built with -Wall -Wextra -Werror against the host SDK, because a warning
-# here is a warning in the kernel build (scripts/dagu/dagu-audio.py compiles the same sources
+# here is a warning in the kernel build (scripts/dagu/dagu-media-audio.py compiles the same sources
 # with the XNU record's flags). The script returns non-zero as soon as one assertion fails.
 set -eu
 
 AUDIO=$(cd "$(dirname "$0")/.." && pwd -P)
-REPO=$(cd "$AUDIO/../.." && pwd -P)
+REPO=$(cd "$AUDIO/../../.." && pwd -P)
 CC=${CC:-clang}
 CXX=${CXX:-clang++}
 OUT=${TMPDIR:-/tmp}/dagu-audio-host-tests.$$

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the M2 Audio Phase D CoreAudio HAL kernel service (package/Audio/hal) into
+"""Build the M2 Audio Phase D CoreAudio HAL kernel service (package/Media/Audio/hal) into
 build/dagu-audio-hal/libDaguAudioHal.a.
 
 Phase D adds one IOKit service to the audio stack: the kernel half of the HAL plug-in. It owns the
@@ -16,14 +16,14 @@ OSKext::load() (sStalledClassesLock vs sKextLock, reached through
 OSKext::lookupKextWithIdentifier()), so this archive may not reference preModLoad/postModLoad at
 all -- gate 1 below enforces that on every object.
 
-Why a separate archive and script: libDaguAudio.a (scripts/dagu/dagu-audio.py) is gated on **zero**
+Why a separate archive and script: libDaguAudio.a (scripts/dagu/dagu-media-audio.py) is gated on **zero**
 __DATA,__mod_init_func entries -- its whole point is that Phases A/B/C have no class to register.
 Folding this object into it would either break that gate or, worse, hide a second registration
 object behind it. So the HAL service is built, gated and force-loaded on its own:
 
     CONFIG_XNU_EXTRA_LD_ARCHIVES += -Wl,-force_load,<tree>/build/dagu-audio-hal/libDaguAudioHal.a
 
-and dagu-audio-hal.py asserts that libDaguAudio.a -- when it has already been built -- does not
+and dagu-media-audio-hal.py asserts that libDaguAudio.a -- when it has already been built -- does not
 carry DaguAudioService.o either.
 
 The user-space half is the DaguAudio.driver AudioServerPlugIn bundle. Its driver and the 19.2 MHz
@@ -35,7 +35,7 @@ GPU_EXTRA_CDHASH through to it).
 
 Archive scripts run with the build tree as cwd, which has no package/ directory, so the checkout is
 found through UNIXNU_DEVICE -- the variable the build exports for exactly this -- as
-dagu-sensors.py and dagu-audio.py do. The compile flags, defines and include paths come from one
+dagu-sensors.py and dagu-media-audio.py do. The compile flags, defines and include paths come from one
 XNU compile record, so the object is compiled exactly as the kernel compiles it.
 """
 import argparse
@@ -51,7 +51,7 @@ FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
 ARCHIVE_NAME = "libDaguAudioHal.a"
 OUTPUT_DIR = "build/dagu-audio-hal"
 
-# (package/Audio subdirectory, file) -- the one TU that owns the two metaclasses and the publish
+# (package/Media/Audio subdirectory, file) -- the one TU that owns the two metaclasses and the publish
 # entry. Any further TU must be appended here explicitly: a second object with its own
 # __mod_init_func slot would register a second class batch at early boot, which is exactly what
 # gate 2 exists to prevent.
@@ -68,13 +68,13 @@ MOD_INIT_ENTRY = 8
 # The staging API that deadlocked v11; no object may reference it (docstring, gate 3).
 STAGING = ("preModLoad", "postModLoad")
 
-# What package/Audio/usb/DaguAudioCommands.cpp and the board glue link against once the archive is
+# What package/Media/Audio/usb/DaguAudioCommands.cpp and the board glue link against once the archive is
 # built. `dagu_audio_hal_stage` / `dagu_audio_hal_status` are the two kernel data symbols the XNU
 # patch exports for the `audio.hal` console command (patches/xnu/dagu-audio-addon-mount.patch), so
 # they are not archive symbols -- the console imports them from the kernel.
 REQUIRED = ["_dagu_audio_service_publish"]
 
-# The archive this one must never be folded into (scripts/dagu/dagu-audio.py: zero entries).
+# The archive this one must never be folded into (scripts/dagu/dagu-media-audio.py: zero entries).
 AUDIO_ARCHIVE = "build/dagu-audio/libDaguAudio.a"
 AUDIO_ARCHIVE_MEMBER = "DaguAudioService.o"
 
@@ -161,8 +161,8 @@ def main():
     device = args.checkout or (Path(os.environ["UNIXNU_DEVICE"]).resolve()
                                if os.environ.get("UNIXNU_DEVICE") else None)
     if device is None:
-        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/Audio/hal")
-    audio = device / "package/Audio"
+        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/Media/Audio/hal")
+    audio = device / "package/Media/Audio"
     for subdir, name in SOURCES:
         if not (audio / subdir / name).is_file():
             raise SystemExit(f"Audio HAL source missing: {audio / subdir / name}")
@@ -231,7 +231,7 @@ def main():
                          f"__DATA,{MOD_INIT_SECTION}; exactly {MOD_INIT_ENTRY} (one registration "
                          "batch) is the contract")
 
-    # Gate 4: this object must not have leaked into libDaguAudio.a, whose build (dagu-audio.py)
+    # Gate 4: this object must not have leaked into libDaguAudio.a, whose build (dagu-media-audio.py)
     # asserts zero entries in that archive. Checked only when that archive already exists.
     audio_archive = tree / AUDIO_ARCHIVE
     if audio_archive.is_file():
@@ -239,7 +239,7 @@ def main():
                                  capture_output=True, text=True).stdout.split()
         if AUDIO_ARCHIVE_MEMBER in listing:
             raise SystemExit(f"{AUDIO_ARCHIVE} contains {AUDIO_ARCHIVE_MEMBER}; the HAL service "
-                             "belongs to its own archive -- remove it from dagu-audio.py's SOURCES "
+                             "belongs to its own archive -- remove it from dagu-media-audio.py's SOURCES "
                              "so libDaguAudio.a keeps its zero __mod_init_func gate")
 
     archive = out / ARCHIVE_NAME

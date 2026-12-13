@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the M2 Audio stack for dagu (package/Audio) into build/dagu-audio/libDaguAudio.a.
+"""Build the M2 Audio stack for dagu (package/Media/Audio) into build/dagu-audio/libDaguAudio.a.
 
 Phase A is the read-only survey; Phase B boots the ADSP on request and proves APR v2 is alive;
 Phase C plays a tone on the tertiary TDM, Phase D streams it to CoreAudio, and Phase E captures
@@ -82,7 +82,7 @@ FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
 ARCHIVE_NAME = "libDaguAudio.a"
 OUTPUT_DIR = "build/dagu-audio"
 
-# (package/Audio subdirectory, file) -- compiled in place, staged never. Every one of them is a
+# (package/Media/Audio subdirectory, file) -- compiled in place, staged never. Every one of them is a
 # plain TU: no OSMetaClass, no IOKit subclass, and all file-scope objects are constant- or
 # zero-initialised.
 SOURCES = [
@@ -248,8 +248,8 @@ def main():
     device = args.checkout or (Path(os.environ["UNIXNU_DEVICE"]).resolve()
                                if os.environ.get("UNIXNU_DEVICE") else None)
     if device is None:
-        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/Audio")
-    audio = device / "package/Audio"
+        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/Media/Audio")
+    audio = device / "package/Media/Audio"
     for subdir, name in SOURCES:
         if not (audio / subdir / name).is_file():
             raise SystemExit(f"Audio source missing: {audio / subdir / name}")
@@ -296,7 +296,7 @@ def main():
         entries = section_sizes(obj).get(MOD_INIT_SECTION, 0)
         if entries:
             raise SystemExit(f"{obj.name}: unexpected __DATA,{MOD_INIT_SECTION} ({entries} bytes); "
-                             "package/Audio has no class to register")
+                             "package/Media/Audio has no class to register")
         listing = symbols(obj, global_only=False)
         if defines_initializer(listing):
             raise SystemExit(f"{obj.name}: unexpected static initializer (__GLOBAL__sub_I_*)")

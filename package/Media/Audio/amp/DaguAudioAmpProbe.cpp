@@ -25,13 +25,13 @@
 #include "DaguAudioAmpProbe.h"
 #include "DaguCs35l41Core.h"
 
-/* Compiled in place under package/Audio/amp: the relative paths reach the shared units. A
+/* Compiled in place under package/Media/Audio/amp: the relative paths reach the shared units. A
  * build that stages sources elsewhere supplies -I package/common -I package/Backlight
  * -I package/common/qcom instead. */
-#if __has_include("../../common/DebugUtil/DebugUtil.h")
-#include "../../common/DebugUtil/DebugUtil.h"
-#include "../../Backlight/GeniI2c.h"
-#include "../../common/qcom/Sm8250Qcom.h"
+#if __has_include("../../../common/DebugUtil/DebugUtil.h")
+#include "../../../common/DebugUtil/DebugUtil.h"
+#include "../../../Backlight/GeniI2c.h"
+#include "../../../common/qcom/Sm8250Qcom.h"
 #else
 #include "DebugUtil/DebugUtil.h"
 #include "GeniI2c.h"

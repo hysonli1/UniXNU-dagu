@@ -53,7 +53,7 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-
 # refers to its entry points except the board glue (dagu_sensors_probe from Display/DaguDisplayGlue.cpp,
 # dagu_sensors_handle_command from UsbDagu/DaguUsbCdc.cpp via a weak import), so its members are never
 # pulled in without -force_load — same hook and same reason as the buttons/USB archives above.
-# M2 Audio Phase D (package/Audio/hal, built by scripts/dagu/dagu-audio-hal.py): DaguAudio /
+# M2 Audio Phase D (package/Media/Audio/hal, built by scripts/dagu/dagu-media-audio-hal.py): DaguAudio /
 # DaguAudioUserClient register their metaclasses from one __mod_init_func slot at early boot, so
 # libDaguAudioHal.a must be force-loaded too. It stays a separate archive because libDaguAudio.a
 # M5 charging (package/Power/charging, built by scripts/dagu/dagu-charging.py): its three entry points

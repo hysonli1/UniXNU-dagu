@@ -59,7 +59,7 @@ archives         = [
   "dagu/dagu-buttons.py",
   "dagu/dagu-usb.py",
   "dagu/dagu-sensors.py",
-  "dagu/dagu-audio.py",
+  "dagu/dagu-media-audio.py",
   # M5 charging: package/Power/charging/DaguCharging.cpp -> build/dagu-charging/libDaguCharging.a.
   # Runs after dagu-sensors.py only so a full build amortises the XNU compile record the same way;
   # the two archives are independent (the charger weak-imports the sensor hub's temperature hook).
@@ -73,7 +73,7 @@ archives         = [
   # dagu_wifi_phase_a_status), force-loaded, nothing weak-imported, so it is independent of every
   # archive above it. Listed after the Bluetooth script only so the two M5 probes read in order.
   "dagu/dagu-wifi.py",
-  "dagu/dagu-audio-hal.py",
+  "dagu/dagu-media-audio-hal.py",
 ]
 
 [kernel.embedded_components]

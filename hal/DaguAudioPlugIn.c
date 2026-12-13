@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Built-in CoreAudio AudioServerPlugIn for dagu (Xiaomi Pad 6, SM8250-AC):
 //   - Stereo 48 kHz output, mixed into the shared ring the kernel drains to the four
-//     CS35L41 speakers over the tertiary TDM (package/Audio/dsp).
-// Connects to kernel IOService "DaguAudio" (shared ABI package/Audio/board/DaguAudioAbi.h),
+//     CS35L41 speakers over the tertiary TDM (package/Media/Audio/dsp).
+// Connects to kernel IOService "DaguAudio" (shared ABI package/Media/Audio/board/DaguAudioAbi.h),
 // maps the control page and the stereo output ring, patches CoreAudio's 24 MHz host-clock
 // constant to SM8250's 19.2 MHz timer, and exposes:
 //   1: Plug-in, 2: Device ("dagu Speakers"), 3: Output Stream, 5: Output Volume.
@@ -36,7 +36,7 @@
 
 #include "DaguAudioAbi.h"
 
-/* CFPlugInFactories key in hal/Info.plist; scripts/dagu/build-dagu-audio-hal.py asserts the
+/* CFPlugInFactories key in hal/Info.plist; scripts/dagu/build-dagu-media-audio-hal.py asserts the
  * two stay byte-for-byte in sync. */
 #define DAGU_AUDIO_FACTORY_UUID "D8A6C3E4-5B27-4F19-9C8A-71F2B0E4D6A3"
 
