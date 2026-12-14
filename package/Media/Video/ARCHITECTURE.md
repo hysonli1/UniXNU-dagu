@@ -4,34 +4,36 @@
 > **本文是架构与硬件事实的单一事实来源**；改架构级内容（入口、协议、寄存器、模块边界、投递链）
 > 时**直接改对应章节**并在 §8 变更记录留一行，不要往文末追加"补充说明"。
 >
-> 最后更新：**2026-12-13**（v129 真机链路实测定稿 + v130 协议差异收口 + 统一媒体目录/编码规范）。
+> 最后更新：**2026-12-14（v154）**——M2 `AppleD5500` 服务（v138–v145）、M3 真实码流/OPP/4K（v146–v151）、M4 `NV12_128` 零拷贝（v152）、M4.5 多会话/缓存门禁/拆锁（v153/v154）全部真机验收；**下一焦点 M5 硬件编码**。
 > 本包位于统一媒体目录 **`package/Media/Video/`**；旧路径 `package/Video/` 已作废。
 
 ---
 
 ## 0. 现在在哪里（一页读懂）
 
-**一句话**：目标是用 **Venus（IRIS2）真硬件**解码 H.264/HEVC，让 21H461 的
+**一句话**：用 **Venus（IRIS2）真硬件**解码 H.264/HEVC，让 21H461 的
 `VideoToolbox → H264H8.videodecoder → IOService("AppleD5500")` 这条**原封不动**的苹果栈落到我们的
-`AppleD5500` 兼容服务上，输出 NV12 直扫进 `IOSurface`，由 DPU 零拷贝上屏。
+`AppleD5500` 兼容服务上，NV12 **零拷贝**直写 `IOSurface`，由 DPU 直接扫描上屏。
 
-**M0 完成文档 + 设备树骨架；M1 内核硬件骨架已完成并通过 v129 真机 bringup（PAS 9 + SMMU + 队列 + IRQ + `SYS_INIT`）；
-当前 v130 收口 `ConfigureDecode()` 的 5 处 IRIS2 协议差异，以打出第一帧真实硬解像素。**
+**当前状态（2026-12-14，v154）：M0–M4.5 全部真机验收通过。** 解码链路已端到端打通并被 Safari 真实使用
+（4 路并发含 90 Mbps 4K30/4K60，1,903/1,903 帧 100% 零拷贝、`err=0`）。
+**下一焦点 = M5 硬件编码**（路线 A `AppleVideoToolboxParavirtualizationDriver`，机制见 §3.7）。
 
 | 层 | 现状 | 依据 |
 |---|---|---|
-| 用户态苹果栈（`videocodecd`/`H264H8.videodecoder`） | ✅ 契约已逐字节定死（8 selector） | [`include/AppleD5500Abi.h`](include/AppleD5500Abi.h) 全文 |
-| Annex-B 转换（AVCC/HVCC → 起始码） | ✅ 代码 + host 测试在 | [`codec/AnnexBConverter.cpp`](codec/AnnexBConverter.cpp)、[`tests/test_d5500_annexb.cpp`](tests/test_d5500_annexb.cpp) |
-| Venus 硬件规范（寄存器/时钟/GDSC/IRQ/SMMU） | ✅ 逐条取证（见 §2） | 原厂 `hfi_iris2.c` + stock DT |
-| 设备树骨架 | ✅ 4 个节点入树，**全 disabled**，`dtc` 零告警 | [`dts/dagu.dts:54`](../../../dts/dagu.dts)、[`:119`](../../../dts/dagu.dts) |
-| 固件（`venus.mdt`/`.b0x`） | ✅ **13 段入库**（946,028 B），`.gitignore` 护栏 | [`firmware/README.md`](firmware/README.md) |
-| 电源/PAS/SMMU/IRQ/队列 | ✅ 真机通：GDSC `mvs0c→mvs0`、CB=71、INTID 206、`Device-nGnRnE` | [`core/`](core/) |
-| HFI `SYS_INIT` + session | 🟢 真机通（`props=77`，`sid=1`）；caps 位图 v130 解析 | [`hfi/`](hfi/)、[`core/Iris2Device.cpp`](core/Iris2Device.cpp) |
-| 解码首帧自测 | 🟡 v130 修 `ConfigureDecode()` 5 处协议差异 | [`codec/H264/Iris2SelfTest.cpp`](codec/H264/Iris2SelfTest.cpp) |
-| NV12 → IOSurface → DPU 直扫 | ❌ 未开工（M4） | 前置已具备：`dpu-scanout=2` 已在跑 |
+| 用户态苹果栈（`videocodecd`/`H264H8.videodecoder`） | ✅ 8 selector 契约逐字节定死，真机已跑通 | [`include/AppleD5500Abi.h`](include/AppleD5500Abi.h) |
+| Annex-B 转换（AVCC/HVCC → 起始码） | ✅ 改按 NAL 长度切片（v147 修起始码碰撞） | [`codec/AnnexBConverter.cpp`](codec/AnnexBConverter.cpp) |
+| 真实码流准入（SPS / caps） | ✅ H.264/HEVC 8-bit 4:2:0 至 4K@60；10-bit/8K 拒回软解 | [`codec/SpsParser.cpp`](codec/SpsParser.cpp)、[`codec/VideoCodecCaps.h`](codec/VideoCodecCaps.h) |
+| `AppleD5500` IOKit 服务 | ✅ **v138–v145 真机**（双归档、开机自动发布、`IOSurface` 13 符号绑定） | [`services/`](services/)、[`services/README.md`](services/README.md) |
+| Venus 硬件规范（寄存器/时钟/GDSC/IRQ/SMMU/OPP） | ✅ 逐条取证 + 真机验证（§2） | 原厂 `hfi_iris2.c` + stock DT + [`core/`](core/) |
+| 电源 / PAS / SMMU / IRQ / 队列 | ✅ GDSC `mvs0c→mvs0`、CB=71、INTID 206、`Device-nGnRnE` | [`core/Iris2Power.cpp`](core/Iris2Power.cpp)、[`core/Iris2Smmu.cpp`](core/Iris2Smmu.cpp) |
+| 解码会话 | ✅ 720p60 / 1080p60（含真 B 帧）/ 4K30 / 4K60 全通 | [`core/Iris2SessionRunner.cpp`](core/Iris2SessionRunner.cpp) |
+| NV12 → `IOSurface` → DPU 直扫 | ✅ **v152 零拷贝**（`NV12_128` + Dummy-Page，seed 递增） | [`services/DaguVideoSurface.cpp`](services/DaguVideoSurface.cpp) |
+| 多会话 / 缓存门禁 / 锁面 | ✅ **v153/v154**（`sessions[6]`、fail-closed `dc civac`、两阶段拆锁） | [`core/Iris2Device.cpp`](core/Iris2Device.cpp)、[`core/DaguVideoEntry.h`](core/DaguVideoEntry.h) |
+| 硬件编码 | ⬜ M5（paravirt 路线已定案，§3.7） | 21H461 调研（`,ver=3`） |
 
-**里程碑**：M0 ✅ Done ｜ M1 🟡 In Progress（v130 closing）｜ M2 `AppleD5500` ｜ M3 H.264+HEVC decode ｜
-M4 `IOSurface`+seed+DPU scanout ｜ M4.5 10-bit HDR/UBWC/长稳 ｜ M5 Hardware Encode（`VtParavirt`）+ 可选 VP9。
+**里程碑**：M0 ✅ ｜ M1 ✅（v136 bit-exact）｜ M1.5 ✅（v137 bit-exact）｜ M2 ✅（v145）｜ M3 ✅（v151）｜
+M4 ✅（v152）｜ M4.5 ✅（v154）｜ **M5 硬件编码 ⬜ 下一焦点**。
 
 ---
 
@@ -71,14 +73,22 @@ MobileSafari / mediaplaybackd / TV.app
 
 | sel | 名称 | structIn | structOut | 语义 / 约束 |
 |---|---|---|---|---|
-| 0 | `CreateDecodeDevice` | `0x110` | `0x48` | 建解码设备；`+0x00` width、`+0x04` height（16 对齐）、`+0x08` surfaceSize、`+0x0C` ioSurfaceId、`+0x10` codecType（`u8`）；出参 `+0x08` = `sessionId` |
-| 1 | `DestroyDecodeDevice` | `0x004` | `0x084` | 拆设备；出参 0x84 里只有前段被读 |
-| 2 | `DecodeFrame` | `0x858` | `0x410` | 送一帧 + 取回 0x410 字节完成记录数组 |
-| 3 | `MapPixelBuffer` | `0x008` | `0x004` | 映射像素缓冲；**入参首 dword 必须 ≥ `0x81`**（不满足即拒） |
-| 4 | `UnmapPixelBuffer` | `0x004` | `0x004` | 解映射；同上首 dword 下界约束 |
+| 0 | `CreateDecodeDevice` | `0x110` | `0x48` | 建解码设备（kext 硬检查 `state==1`，即 **`sel7` 必须已先调**）；`+0x00` width、`+0x04` height（16 对齐）、`+0x08` `streamInitBytesAndNalLen`（低 24 位 = ring 内已有效字节数 SPS/PPS，高 8 位 = NAL 长度前缀宽度）、`+0x0C` `nalLengthSize`（1/2/4）、`+0x10` codecType（`u8`）、`+0xA0` `ringSurfaceId`（码流 ring 的 IOSurfaceID，记录区在 `base+ringSize+0x410*(frameIndex&0xF)`）；出参 `+0x08` = `sessionId` |
+| 1 | `DestroyDecodeDevice` | `0x004` | `0x084` | 拆设备；出参 `+0x00` 副缓冲数（`u16`）、`+0x02` 主缓冲数（`u16`）、`+0x04` 主槽号 `u16[32]`、`+0x44` 副槽号 `u16[32]`（用户态按 `+0x02` 计数逐项 `releaseBuffer`）；调用后 `state=3` |
+| 2 | `DecodeFrame` | `0x858` | `0x410` | 送一帧 + 取回 0x410 完成记录；入参 `+0x18` `fps`（合法 23..481）、`+0x28` `drmFlags`（H.264 非 0 → `0x136`）、`+0x40`/`+0x440` 两张加密子样本/切片偏移表（`u32[256]`，明文恒 0）、`+0x850` `enableIOFenceMode`（`{0,1}`）；出参 `+0x9C` 是 **`ringOffset`**（⚠️ 不是 `IOSurface::seed`） |
+| 3 | `MapPixelBuffer` | `0x008` | `0x004` | 映射像素缓冲；入参 `{slot, ioSurfaceId}`，**`slot` 必须 `< 0x81`**（合法 `0..0x80`；越界返回 `0x134`） |
+| 4 | `UnmapPixelBuffer` | `0x004` | `0x004` | 解映射；`slot` 同上，**必须 `< 0x81`**（越界 `0x134`） |
 | 5 | `SetCryptSession` | `0x018` | `0x004` | 加密会话（未启用时也是合法 no-op） |
-| 6 | 保留 | `0x004` | `0x004` | **用户态无调用点**，实现为纯 no-op 即可 |
-| 7 | `SetCallback` | `0x010` | `0x004` | **异步**：`IOConnectCallAsyncMethod(conn, 7, wakePort, reference[8], 8, NULL, 0, &in, 0x10, NULL, NULL, cb, refCon)` |
+| 6 | `GetSessionId` | `0x004` | `0x004` | 出参 `+0x00` = `sessionId`（kext `*out = ctx+0x2f4`，与 sel0 出参 `+0x08` 同源）；用户态 `H264H8.videodecoder` **无调用点**（只出现 0..5 + async 7），但 kext 明确实现 ⇒ 必须照样实现 |
+| 7 | `SetCallback` | `0x010` | `0x004` | **异步**：`IOConnectCallAsyncMethod(conn, 7, wakePort, reference[8], 8, NULL, 0, &in, 0x10, &out4, &out4Size, cb, refCon)`；出参**必须**是非 NULL 的 4 字节缓冲（`structureOutput == NULL` ⇒ kext 直接 `kIOReturnError`；M0 记的 `out=NULL` 是错的） |
+
+**状态机（`ctx+0x148`）**：`0 kOpen →(sel7)→ 1 kCallbackSet →(sel0)→ 2 kDeviceCreated →(sel1)→ 3 kDestroyed`，
+越态一律 `kIOReturnNotReady`（`0xE00002CD`）。`sel0` 硬检查 `state==1`，所以 **`sel7` 必须先于 `sel0`**；
+`sel1/sel2/sel3/sel4` 要求 `state==2`。常量（`D5500ClientState`、`kMaxPoolSlots=0x81`、
+`kRingRecordCount=16`、`kRingRecordStride=0x410`、`kFpsMin=23`、`kFpsMax=481`、`kUserClientType=1`、
+`kErrInvalidSlot=0x134`、`kErrUnsupportedDrm=0x136`、`kErrNoDecoder=0x138`、`kEntitlementName`）
+全部在 [`include/AppleD5500Abi.h`](include/AppleD5500Abi.h) 的“常量 / 状态机 / 错误码”段，
+并有 `static_assert` 锁死；`tests/test_d5500_annexb.cpp` 另有一份运行期校验。
 
 证据链（可复核）：
 
@@ -88,12 +98,16 @@ MobileSafari / mediaplaybackd / TV.app
   （每条 `0x18` 字节：`action` + `checkScalarInputCount` + `checkStructureInputSize` +
   `checkScalarOutputCount` + `checkStructureOutputSize`），8 条与用户态**逐字节一致**。
 - 落盘形态：枚举 + 派发表 + 每个结构体带 `static_assert(sizeof)` 与关键 `offsetof`
-  （[`include/AppleD5500Abi.h:85-96`](include/AppleD5500Abi.h)），`tests/` 另有独立运行期校验。
+  （[`include/AppleD5500Abi.h`](include/AppleD5500Abi.h) 的“编译期契约校验”段），
+  `tests/` 另有独立运行期校验。
 
 **诚实性约定（必须继续遵守）**：凡语义被数据流证明的字段用语义名（`width` / `sessionId` /
-`surfaceSize`），注释写明它来自哪个 `ctx+N` 偏移或哪个实参；凡语义未被证明的一律叫
+`streamInitBytesAndNalLen`），注释写明它来自哪个 `ctx+N` 偏移或哪个实参；凡语义未被证明的一律叫
 `field_XXX` / `reserved_XXX`，**不猜名字、不编含义**。这条约定的代价是头文件看着"半成品"，
 收益是**不会把错误语义固化进 ABI**——后者会让 M2 的调试变成猜谜。
+
+> M2 前置逆向（`_work/modules/video/m2-apple-d5500-spec.md` §4）已把 14 处字段语义证实并落进
+> 头文件；上表即修正后的口径，**§1.2 早前写的 `≥ 0x81` 是反的，正确是 `< 0x81`**。
 
 `kDispatchTable` 里 `scalarInputCount` / `scalarOutputCount` **恒 0**：全部参数走 structure 通道。
 ⇒ 我们的 `externalMethod()` 实现里 `checkScalarInputCount == 0` 必须成立，否则派发层先拒。
@@ -107,6 +121,24 @@ MobileSafari / mediaplaybackd / TV.app
 因此路线是：**DT 只描述高通硬件（`qcom,msm-vidc`/`qcom,kona-vidc`），
 由我们的原生服务自己 `registerService()` 发布 IOService 名 `"AppleD5500"`**
 （或接管发布，M2 细化）。DT 侧红线已写进 [`dts/dagu.dts:150-155`](../../../dts/dagu.dts) 的注释里。
+
+### 1.4 M2 落地：发布顺序、`IOSurface` 绑定与异步完成
+
+真机上这三件事任何一件错位，现象都是「服务在、但一次都不解码」，所以必须钉死：
+
+1. **发布顺序**：`board.toml` 的 `dagu-video=1` 让 `dagu_video_module_init()` 在 `bsd_init` 早期完成
+   GDSC/PAS/SMMU/HFI bring-up，随后调 `dagu_video_service_publish()`（弱符号，由 `libDaguVideoService.a`
+   强定义覆盖）⇒ `AppleD5500` 在 IORegistry 里**早于 `mediaplaybackd`** 出现。晚一步，苹果栈就是
+   「找不到硬件」的静默回软解。该入口**与 Display 解耦**（Display 缺席不影响视频）。
+2. **`IOSurface` 符号绑定**：`kernel.macho` 对 `IOSurface*` **零导出**，只能按地址绑定 +
+   **8 字节序言校验**（13 条符号，`kSurfacePrologueBytes`）；校验失败即整体不可用，**绝不盲调**。
+3. **异步完成**：`sel7` 必须走 `IOUserClient::setAsyncReference64()`（不调则客户端 `CFMachPort` 跳 `0x0`）；
+   每帧完成按 kext 语义 6 参数 `sendAsyncResult64(ref, status, {frame, status, rec_slot, 0, 0, 0}, 6)` 通知，
+   **`args[2]` 是 `0x410` 记录槽号**（kext `0x20187fc48` 对它无掩码，客户端按它现读记录）。
+4. **记录环 63 槽**：`kRingRecordCount = 63`，`n = frameIndex % 63`（非 2 的幂，不能用 `&`）。
+
+> 归档分工：硬件/协议层 `libDaguVideo.a` 保持**零静态构造器**；服务层 `libDaguVideoService.a` 只允许
+> **唯一一条** `__GLOBAL__sub_I_AppleD5500.cpp`（IOKit 服务需要 C++ 静态初始化），单独归档以免污染门禁。
 
 ---
 
@@ -176,6 +208,18 @@ stock DT 的属性顺序是：
 补充事实：`fdt:37594` 有 `qcom,reg-presets = <0xb0088 0x00>`——
 即 **WRAPPER+0x88 复位值写 0**，上电后需重放（`hfi_common.c` 在 `power_on` 尾部
 重放所有被 regulator 复位冲掉的寄存器）。
+
+#### 2.2.1 总线投票与 OPP（v150–v151）
+
+- **总线投票走共享层**：`package/common/qcom/DaguRpmh`。APPS RSC DRV-2 只有 **2 个 Active TCS**
+  （`qcom,tcs-config = <2 2 0 3 1 3 3 1>`）：UsbDagu 占 TCS 0、Media/Audio 占 TCS 1，Video 再加一路就必须仲裁。
+  `SendActive()` 在**两个 TCS 都忙时什么都不写**并返回 `-EBUSY`（200×10 µs 后放弃）——仲裁在共享层做，
+  三个模块不各写一份，也不许把自己的槽号写死。
+- **四档 VPU OPP**（`kona` 真值，`core/Iris2Power.h`）：`240 / 338 / 366 / 444 MHz`，每档带
+  **双轨 ARC 电平**（`mmcx.lvl` + `mx.lvl`）与 `mvs0` 分频；`video.opp` 打印只读快照并支持手动切档。
+- **自动升降频**：语义对齐开源 `kona` 的 `msm_vidc_calc_freq_iris2()`（`msm_vidc_clocks.c`）——
+  按 `max(VPP, VSP, FW)` 估算所需周期（`kona` 常量：H.264/HEVC 解码 `vpp=200`、`vsp=25`、
+  `fw=326389`、`fw_vpp=44156`），再**向上**落到四档之一。**不按分辨率拍脑袋**。
 
 ### 2.3 中断：GIC SPI 174 / INTID 206
 
@@ -288,6 +332,18 @@ PAS_AUTH_AND_RESET(pas=9)  →  轮询 CTRL_STATUS.PC_READY(0x100)
 （`_work/index.md` 里 DPU SID `0x0820` 的结论）。
 实现：[`core/Iris2Smmu.cpp`](core/Iris2Smmu.cpp)（私有 translating CB + 32-bit IOVA 窗口）。
 
+#### 2.6.1 容量、页表回收与黑洞页（v152 起）
+
+| 项 | 值 | 说明 |
+|---|---|---|
+| `kMaxL3` | **1024** | 每张 L3 覆盖 2 MiB ⇒ 1 GiB IOVA；这是**并世上界**，不是寿命上界 |
+| `kMaxMappings` | **512** | 一个 surface / BO 一条 |
+| `kMaxDmaSlots` | **256** | 固件侧 DMA 槽 |
+| `DummyPagePa` | **1 页 4 KB 常驻** | 零拷贝时把 IRIS2 `NV12_128` 尾部多出来的页映射到这一页（黑洞） |
+
+`Unmap()` **必须回收空 L3**：v152 之前按「寿命上界」分配，第 4 路 4K 会话必然 `kErrTableFull`
+（真机症状正是「前三路正常、第四路映射失败」）。回收后 L3 变成并发资源，多路 4K 才能稳定跑。
+
 ### 2.7 编解码能力矩阵（SM8250-AC IRIS2 × 21H461）
 
 | 能力 | IRIS2 硬件/固件规格 | 21H461 映射与优先级 |
@@ -331,28 +387,41 @@ POC 计算、DPB 槽位管理全搬到 Host，**工作量差一个量级**，且
 向固件声明"按解码顺序输出"，把重排责任留在用户态。
 **本板是否支持该属性必须先读 firmware caps 再设**，不能盲发。
 
-### 3.2 输出格式：split-mode DPB（`OUTPUT`=UBWC 参考帧，`OUTPUT2`=线性 NV12）
+### 3.2 输出格式：split-mode DPB + `COLOR_FMT_NV12_128` 线性 OPB
 
-v129 真机确认：`HFI_BUFFER_OUTPUT` 在 SM8250-AC IRIS2 上**只接受 `NV12_UBWC`**。
-要拿到 DPU 能直扫的线性 NV12，必须走 **split mode**：
+v129 真机确认：`HFI_BUFFER_OUTPUT` 在 SM8250-AC IRIS2 上**只接受 `NV12_UBWC`**；要拿到 DPU 能直扫的线性
+NV12，必须走 **split mode**：
 
 | 通道 | buffer 类型 | 格式 | 用途 |
 |---|---|---|---|
 | `HFI_BUFFER_OUTPUT` | DPB 参考帧 | **`NV12_UBWC`** | 固件内部参考帧池 |
-| `HFI_BUFFER_OUTPUT2` | 显示/输出帧 | **线性 `NV12`**（`COLOR_FMT_NV12` + `HFI_BUFFER_MODE_LINEAR`） | 交给 `IOSurface` / DPU |
-| 属性 | **`MULTI_STREAM`**（`VDEC_MULTI_STREAM` 族属性；精确常量名以 v130 在 `include/Iris2HfiTypes.h` 的定稿为准） | — | 启用双输出流 |
+| `HFI_BUFFER_OUTPUT2` | 显示/输出帧（线性 OPB） | **`COLOR_FMT_NV12_128`**（v152 起） | 交给 `IOSurface` / DPU |
+| 属性 | `VDEC_MULTI_STREAM` 族 | — | 启用双输出流 |
 
-- 线性 `NV12` 是 M3/M4 的目标格式：DPU 直扫 + `IOSurface` `420v`/`420f` 描述天然匹配；
-- 10-bit（M4.5）走 `P010 Linear`（`x420`）；UBWC 的 DPU 解码路径**M4.5 再评估**；
-- 分辨率上限按 SKU：`kona_capabilities`（`vidc/msm_vidc_platform.c:794`）；
-  8K 只对 HEVC decode 有条件支持，**不要按 8K 设计 buffer 池**；
-- **硬件最小分辨率是 `96×96`**（不是 `64×64`），低于此触发 `error 0x1008`。
+**线性 OPB 的几何是 `NV12_128`，不是「随便一种线性 NV12」**（v152 定稿，`core/Iris2BufferCalc.h`）：
+
+```
+Y_STRIDE     = ALIGN(w, 128)
+Y_SCANLINES  = ALIGN(h, 32)
+UV_STRIDE    = ALIGN(w, 128)          /* 与 Y 同 stride */
+UV_SCANLINES = ALIGN((h + 1) / 2, 16)
+BUFFER_SIZE  = Y_STRIDE*Y_SCANLINES + UV_STRIDE*UV_SCANLINES
+```
+
+依据：`msm_media_info.h:835/927/973/1255`，且 `venus.b09` 校验 FTB `alloc_len >= VENUS_BUFFER_SIZE(NV12_128)`
+——**短一字节就会被拒**。换格式必须整条链路一起换（`Iris2BufferCalc` / 零拷贝规划 / `IOSurface` 对账三处会一起动）。
+
+- 线性 `NV12` 是 M4 的目标格式：DPU 直扫 + `IOSurface` `420v`/`420f` 描述天然匹配；
+- **10-bit 在 `AppleD5500` 路径不可达**（21H461 `H264H8` 的 10-bit 枚举字段只清零、`SetProperty` 写死 `'420v'`）
+  ⇒ 若要做 10-bit，只能随 M5 的 paravirt（§3.7）；
+- 分辨率上限按 SKU：`kona_capabilities`（`vidc/msm_vidc_platform.c:794`）；8K 只对 HEVC decode 有条件支持，
+  **不要按 8K 设计 buffer 池**；
+- **硬件最小分辨率 `96×96`**（不是 `64×64`），低于此触发 `error 0x1008`。
 
 ### 3.3 内部缓冲：Host 侧计算（不发 `BUFFER_REQUIREMENTS`）
 
 v129 真机确认：对 SM8250 IRIS2 发 `HFI_CMD_GET_PROPERTY(HFI_PROPERTY_PARAM_BUFFER_REQUIREMENTS)`
-会触发 **`SYS_ERROR 0xdeadbead`**（固件直接挂掉，只能重启链路）。
-⇒ 内部缓冲由 **Host 侧计算并分配**：
+会触发 **`SYS_ERROR 0xdeadbead`**（固件直接挂掉，只能重启链路）。⇒ 内部缓冲由 **Host 侧计算并分配**：
 
 | 缓冲 | 对齐 | 说明 |
 |---|---|---|
@@ -360,13 +429,17 @@ v129 真机确认：对 SM8250 IRIS2 发 `HFI_CMD_GET_PROPERTY(HFI_PROPERTY_PARA
 | `HFI_BUFFER_INTERNAL_SCRATCH_1` | 4 KiB | 第二块工作区（并行度相关） |
 | `HFI_BUFFER_INTERNAL_PERSIST_1` | 4 KiB | 会话持久区（跨帧存活） |
 
-计算逻辑集中在 `core/Iris2BufferCalc.{h,cpp}`（纯函数，host 可单测），
-`FRAME_SIZE` 属性作用于 **`HFI_BUFFER_INPUT`**（不是 OUTPUT）。
-另：**解码器不发 `CONFIG_FRAME_RATE`**（该属性仅编码器有效）。
+计算逻辑集中在 `core/Iris2BufferCalc.{h,cpp}`（纯函数，host 可单测）。
+`FRAME_SIZE` 属性作用于 **`HFI_BUFFER_INPUT`**（不是 OUTPUT）；**解码器不发 `CONFIG_FRAME_RATE`**（仅编码器有效）。
 
-### 3.4 NV12 → `IOSurface`：**必须递增 seed + `dc civac`**
+**外部 OPB 模式**（`SetExternalOpbMode(true)`，M4 起默认）：零拷贝时线性 OPB 不再占内部缓冲，而是
+**`IOSurface` 的物理页**（经 SMMU 直连）。固件仍按「声明的个数」收 FTB，所以实现是
+**声明 8 个 / 实际分配 1 个**——`FILL_OUTPUT_BUFFER` 照样每帧到，像素已落在 surface 里，
+`external FBD` 只更新记录、不外借缓冲，`releaseBuffer` 的掩码也保持干净。
 
-这是整个 M4 最容易翻车的一步，铁证在用户态 Metal 桥里：
+### 3.4 NV12 → `IOSurface`：**seed 必须递增**（M4 已实现）
+
+铁证在用户态 Metal 桥里：
 
 ```objc
 // drivers/AdrenoMetal/OfflineMetalFrontend.mm:311
@@ -374,28 +447,25 @@ if (self.surfaceSeedValid && seed == self.surfaceSeed) return;   // ← 早退�
 ```
 
 `uploadSurface` 用 `IOSurfaceLock` 拿到的 **seed** 做脏判据：**seed 没变就整帧跳过上传**。
-⇒ 我们的解码器把 NV12 写进 `IOSurface` 之后，**只写像素不改 seed 等于什么都没做**：
-DPU 扫到的还是上一帧，表现为"视频卡住但解码器在跑"。
+⇒ 把像素写进 `IOSurface` 之后**只写像素不改 seed 等于什么都没做**：DPU 扫到的还是上一帧，
+表现为「视频卡住但解码器在跑」。
 
-落地三条（顺序不可换）：
+落地三条（实现见 `services/DaguVideoSurface.cpp` 的 `MarkDirty()` 与 `AppleD5500Core.cpp` 的交付段）：
 
-1. **写像素前** `IOSurfaceLock(surf, 0, &seed)`（写锁），把 seed 拿在手上；
-2. 写完 `dc civac` 刷 cache（`IOSurface` 的 backing 是**非 cacheable 假设之外的映射**，
-   固件/DMA 写进去的数据必须让 CPU 侧可见；GPU 侧的 `owner_uncached` 判据不适用于 Venus 写
-   ——`A650` 那条 `NativeAdrenoPagesUncached` 只管 GPU BO）；
-3. **写完必须让 seed 递增**：正常路径是 `IOSurfaceUnlock` 时内核
-   （`IOSurface::setSeed`/`incrementUseCount` 语义）推进 seed；若我们绕过 `IOSurface`
-   直接写物理页（DMA 直写），就必须显式 `IOSurfaceSetSeed` 递增，
-   **否则 `OfflineMetalFrontend.mm:311` 永远早退**。
-4. 真正的 YCbCr→RGB 转换由 [`NativeMetalYCbCr.rs`](../../../../UniXNU/drivers/AdrenoMetal/bridge/NativeMetalYCbCr.rs)
-   的 compute kernel 做（`shaders/ycbcr_convert.ll` → AIR，见该文件 `YCBCR_CONVERT_AIR`），
-   它**有并发上限**：`MAX_IN_FLIGHT_YCBCR = 3`（`NativeMetalYCbCr.rs:20`）。
-   ⇒ 突发 4K 播放时最多 3 个全帧 backing 在飞，第 4 个会等；
-   解码侧**不能假设 `IOSurface` 一写就能立刻被消费**，要按 fence 排队。
+1. **写前** `device_lock`（`IOSurfaceLock` 语义）取 seed；
+2. **写完** `device_unlock` ⇒ 内核推进 seed。**零拷贝（IRIS2 DMA 直写 surface 页）与回拷（内部 OPB → surface）
+   两条路径都必须刷**，缺一条就是「有些帧能上、有些帧卡」；
+3. **缓存维护**：surface 页是否可缓存**不能假设**。v152 无条件 `dc civac`（每面 ~4.5 ms）；
+   v153 起 `MapSurfaceIovaThunk` 逐 4 KB 页探 `pmap_cache_attributes`，**全页 `VM_MEM_NOT_CACHEABLE` 才跳过**，
+   任一页判定不了就照旧刷（**fail-closed**；`dagu-video-invclean-gate=0` 强制回到无条件刷）。
+   真机 70 面里 45 面能跳过，未跳过的 25 面实锤 `attr=0x2`（cacheable，本来就该刷）。
 
-seed 来源链：`NativeBridgeMetalFrontend.mm:1813`（`surfaceSeed()`）→
-`:1480`（`nmb_buffer_set_surface_seed_source`），即 KMD 侧向桥注册"往哪儿读 seed"。
-我们的服务必须让这条链**读到真值**。
+4. 真正的 YCbCr→RGB 转换由 `NativeMetalYCbCr.rs` 的 compute kernel 做（`shaders/ycbcr_convert.ll` → AIR，
+   见该文件 `YCBCR_CONVERT_AIR`），它**有并发上限**：`MAX_IN_FLIGHT_YCBCR = 3`（`NativeMetalYCbCr.rs:20`）
+   ⇒ 突发 4K 播放时最多 3 个全帧 backing 在飞，解码侧**不能假设 surface 一写就能立刻被消费**，要按 fence 排队。
+
+seed 来源链：`NativeBridgeMetalFrontend.mm:1813`（`surfaceSeed()`）→ `:1480`
+（`nmb_buffer_set_surface_seed_source`），即 KMD 侧向桥注册「往哪儿读 seed」。我们的服务必须让这条链**读到真值**。
 
 ### 3.5 上屏：`dpu-scanout=2`
 
@@ -409,6 +479,48 @@ seed 来源链：`NativeBridgeMetalFrontend.mm:1813`（`surfaceSeed()`）→
 
 ---
 
+### 3.6 零拷贝数据面（M4 / M4.5）
+
+```
+AppleD5500Client ──MapPixelBuffer(slot, surfaceID)──▶ DaguVideoSurface（13 符号绑定 + 8 B 序言校验）
+        │                                                     │
+        │                                        PlanZeroCopyNv12_128（6 条规则）
+        │                                                     │ eligible
+        ▼                                                     ▼
+  DecodeFrame ──sel0 传 coded 尺寸──▶ Iris2Session ──▶ SMMU: 真页 + DummyPage 黑洞页
+        │                                                     │
+        └── 交付: MarkDirty(seed) + sendAsyncResult64(args[2]=rec_slot) + 0x410 记录镜像
+```
+
+- **规划失败就回退**：任一规则不满足 ⇒ 整帧走「内部 OPB + 回拷」，不猜、不部分映射
+  （`PlanZeroCopyNv12_128` 返回 `eligible=false`，调用方据此回退）；
+- **多会话**：`Iris2Session sessions[6]` + 单调 `next_sid`，完成事件按 `r.sid` 严格路由（不能按到达顺序猜）；
+- **锁面**：`OpenSession` 分两阶段（`OpenBegin`/`StageSessionBuffers` 锁外分配 ~220 MB，
+  `OpenFinish`/`CommitSessionBuffers` 持锁只做 HFI + SMMU）；`MapSurfaceIovaThunk` 只让 `MapExternalPages` 持锁；
+- **判据**：`venus zc: hits=<n>/<n> copy=0/0us err=0` 与 `venus perf: map_avg=… map_max=… tot_max=…`。
+
+### 3.7 编码数据面（M5 规划，尚未实现）
+
+> M5.0 的 HFI/缓冲细节见源码实证规范 [`m5-iris2-encode-spec.md`](../../../_work/modules/video/m5-iris2-encode-spec.md)：
+> **编码与解码共用同一套 HFI id 空间与包布局**（单张 `HFI_PACKETIZATION_4XX` 表），差别只在 domain/codec
+> 字段与「用哪条缓冲变体」。
+
+```
+App（VideoToolbox encoder） → videocodecd → AppleVideoToolboxParavirtualizationDriver（内置，无版本门控）
+       └─ ...UserClient（,ver=3） → 【我们的 VtParavirt 服务】→ IRIS2 venc（enc=0xb002，H.264/HEVC ≤ 4K@60）
+```
+
+为什么走这条路（21H461 调研的三条硬事实，不是偏好）：
+
+1. `VideoToolbox` 自带 paravirt 前端，**编码侧不需要同名接管**（与解码侧正相反）；
+2. `videocodecd` 只授权 **paravirt UserClient**，**没有** `AppleAVE2Driver` 的 UC 授权 ⇒ AVE2 路线打不开；
+3. `encs` 协议版本 **`,ver=3`**；SM8250 `enc=0xb002`，H.264/HEVC 编码至 4K@60。
+
+排期：**M5.0** = IRIS2 venc 会话 + `video.enctest`（先脱离苹果栈证明能出码流）；**M5.1** = `VtParavirt` 接苹果栈。
+**10-bit 编码**若要做，也只能随这条通路（解码侧 `AppleD5500` 的 10-bit 已定论不可达）。
+
+---
+
 ## 4. 目录与分层
 
 ### 4.1 统一媒体目录（`package/Media/`）
@@ -418,21 +530,21 @@ package/Media/
 ├── Audio/              DaguAudio 全栈（amp/board/dsp/hal/ipc/kernel/storage/usb/tests）
 └── Video/              本包
     ├── core/           硬件与调度层：Iris2Power / Iris2Pas / Iris2Smmu / Iris2BufferCalc
-    │                   / Iris2Device / DaguVideoEntry（PAS 9、GDSC/时钟/复位、寄存器、
-    │                   GIC INTID 206、SMMU stage-1 SID 0x2100、cache 维护、HFI 会话状态机）
+    │                   / Iris2Device / Iris2SessionRunner / DaguVideoEntry
+    │                   （PAS 9、GDSC/时钟/复位/OPP、寄存器、INTID 206、SMMU stage-1 SID 0x2100、
+    │                    cache 维护、HFI 会话状态机、多会话路由、控制台命令）
     ├── hfi/            HFI 协议层：Iris2HfiPacket（包编解码）/ Iris2HfiQueue（队列环、
     │                   CMDQ0/MSGQ1/DBGQ2、50 槽、回绕）；纯逻辑、无 IOKit 依赖
-    ├── codec/          AnnexBConverter.{h,cpp}（AVCC/HVCC → Annex-B）
-    │                   H264/Iris2SelfTest.{h,cpp}（内置 I_PCM 自测流）
-    │                   HEVC/（hvcC、HEVC 内部缓冲、10-bit——M3/M4.5）
-    │                   VP9/（可选，P2）
-    ├── services/       IOKit 服务层：M2 `AppleD5500` / `AppleD5500UserClient`
-    │                   （8 selector 派发、IOSurface 交换、fence）+ M5 `VtParavirt`
+    ├── codec/          AnnexBConverter.*（AVCC/HVCC → Annex-B，按 NAL 长度切片）
+    │                   SpsParser.* / VideoCodecCaps.h（真实码流准入：8-bit 4:2:0 ≤ 4K@60）
+    │                   H264/（内置 I_PCM 自测流）HEVC/（hvcC、内部缓冲）VP9/（可选 P2）
+    ├── services/       IOKit 服务层：AppleD5500 / AppleD5500Core / DaguVideoSurface
+    │                   （8 selector 派发、IOSurface 绑定与零拷贝规划、异步完成）+ M5 VtParavirt
     ├── include/        跨层契约与常量：AppleD5500Abi.h（8 selector POD + static_assert）
     │                   / Iris2Regs.h / Iris2HfiTypes.h / Iris2FirmwareBlob.h
     ├── firmware/       venus 固件 13 段（946,028 B，`.gitignore` 全忽略 + README）
-    └── tests/          host 单测：selector 尺寸/偏移、Annex-B、队列环回绕、包编解码、
-                        bringup 状态机、session、seed 递增（run-host-tests.sh）
+    └── tests/          host 单测 10 套 / 9,455 checks（selector 尺寸与偏移、Annex-B、SPS 准入、
+                        队列回绕、bringup 状态机、session、零拷贝规划、surface 绑定、console）
 ```
 
 `Camera/` **暂不创建**：camera 域（`cam_jpeg_enc` 等）当前无代码，等真正动工再开目录。
@@ -460,11 +572,13 @@ package/Media/
 
 | 脚本 | 作用 |
 |---|---|
-| **`dagu-media-video.py`**（原 `dagu-video.py`） | 视频包构建：汇编 `core/ hfi/ codec/ include/`，扫描 `firmware/*.mdt+*.bNN` 生成 `DaguVideoFirmwareBlob.S`（`g_dagu_video_fw_segments[]` / `g_dagu_video_fw_segment_count`，无固件时生成空表），产出 `libDaguVideo.a` 并接入 `board.toml [kernel].archives` |
+| **`dagu-media-video.py`**（原 `dagu-video.py`） | 视频内核包：汇编 `core/ hfi/ codec/ include/`，扫描 `firmware/*.mdt+*.bNN` 生成 `DaguVideoFirmwareBlob.S`（`g_dagu_video_fw_segments[]` / `g_dagu_video_fw_segment_count`，无固件时空表），产出 `libDaguVideo.a` |
+| **`dagu-media-video-service.py`** | 视频服务包（M2 新增）：只汇编 `services/` + 自带 stub，产出 `libDaguVideoService.a`。**与内核包分开归档**是硬要求：硬件层必须保持零静态构造器，服务层需要 1 条 |
 | `dagu-media-audio.py` | 音频包主构建 |
 | `dagu-media-audio-hal.py` / `build-dagu-media-audio-hal.py` | 音频 HAL 用户态组件 |
 
-产物：`libDaguVideo.a`（784,880 B，10 成员）→ `kernel.macho`（`fdb0ed1d…`，+104 KiB，0 告警）。
+产物：`libDaguVideo.a`（**2,650,704 B / 15 成员 / 0 静态构造器**）+ `libDaguVideoService.a`
+（**365,912 B / 1 成员 `AppleD5500.o`**，含唯一 `__GLOBAL__sub_I_AppleD5500.cpp`），两者强符号链进 `kernel.macho`。
 媒体域脚本命名统一 `dagu-media-<domain>[-<component>].py`。
 
 ---
@@ -480,11 +594,18 @@ package/Media/
 | M1 SMMU | `venus smmu: sid=0x2100 cb=<n> fault=0` | `fault=0`，无 `gfsr` 增量（真机 CB=71 ✅） |
 | M1 SYS_INIT | `venus hfi: sys_init=0 err=0 props=77 ms=2 version="…"` | `err=0` + 取到 image version 字符串（真机 ✅） |
 | M1 自测 | `venus selftest: 128x128 h264 ipcm first=ok nonzero=1` | 输出真实非零像素帧，`fault=0`、`wd=0`（v130） |
+| M2 发布 | `venus publish: service=AppleD5500 userclient=1 order=pre-mediaplaybackd` | 服务在 IORegistry 且**早于 `mediaplaybackd`**（真机 ✅） |
+| M2 绑定 | `venus surface: iosurface=13/13 prologue=ok` | 13 条符号全部 8 B 序言校验通过（真机 ✅） |
 | M2 会话 | `venus sess: id=1 codec=h264 w=1920 h=1080 dpb=<n> rc=0` | 会话建立成功（`SYS_INIT_DONE` 侧 `sid=1` 已 ✅） |
 | M2 能力 | `venus caps: dec=0x… enc=0x… dpb=<n> decode_order=<0/1>` | `dec_codecs` 含 H.264+HEVC 位；`decode_order` 有明确结论 |
+| M3 准入 | `venus caps: h264=8bit420:4k60 hevc=8bit420:4k60` | 真实 SPS 过门禁；10-bit/8K 拒回软解（真机 ✅） |
+| M3 调频 | `venus opp: cur=<MHz> mmcx=<lvl> mx=<lvl> auto=1` | 落在四档之一、双轨电平已投（真机 ✅） |
 | M3 解码 | `venus dec: in=… out=… eos=0 err=0x0` | 首帧输出，`err=0` |
 | M3 中断 | `venus irq: count=<n> ack=<n> wd=0 spur=0` | `count == ack`、`wd=0`（看门狗零） |
+| M4 零拷贝 | `venus zc: hits=<n>/<n> (100%) copy=0/0us err=0` | 100% 帧零拷贝、零回拷、零错（v152：1798/1798 ✅） |
 | M4 上屏 | `venus out: seed=<n> civac=1 disp_dir=… disp_ret=…` | seed 单调递增、`disp_dir == disp_ret` |
+| M4.5 会话 | `venus sess: opens=<n> peak=<n> stray=0 mapped=0` | 多会话无串号、无残留映射（v154：`opens=14 peak=3` ✅） |
+| M4.5 性能 | `venus perf: map_avg=<ms> map_max=<ms> tot_max=<ms>` | v154：`map` 均值 66.0→11.0 ms、峰值 1038.6→184.4 ms ✅ |
 
 ### 5.1 反面判据（出现即定位方向）
 
@@ -504,6 +625,7 @@ package/Media/
 | 交界 | 我方责任 | 对方责任 |
 |---|---|---|
 | `package/Media/Audio` | 不共享代码；共享 `scripts/dagu/dagu-media-*.py` 命名与构建约定 | 真机 bringup 调试手法（USB CDC 命令、host 单测骨架） |
+| `package/common/qcom/DaguRpmh`（Audio / USB 共用） | 共享 RSC **双 Active TCS 仲裁**；全忙时**不写**并返回 `-EBUSY` | 各自投票时让出/复用同一个 TCS 槽，**不要把自己的槽号写死** |
 | `package/Adreno650` | 复用 PAS 调用封装思路与 `.incbin` 嵌入法；**不共享代码** | 提供 `A650Zap.cpp` 的 SCM 调用样板 |
 | `package/Display`（`dpu-scanout=2`） | 交出 NV12 `IOSurface` + fence | 直扫该 surface，`disp_dir == disp_ret` |
 | Metal 桥（`drivers/AdrenoMetal/`，只读） | 递增 seed、刷 cache、按 fence 排队 | `NativeMetalYCbCr` 做 YCbCr→RGB（并发上限 3） |
@@ -523,6 +645,11 @@ package/Media/
 | D7 | 统一媒体目录 `package/Media/{Audio,Video}/`，不建 `Camera/` | 语义归口清晰；camera 无代码，空目录只误导 |
 | D8 | 内部缓冲 `SCRATCH`/`SCRATCH_1`/`PERSIST_1` **Host 侧计算** | 固件以 `SYS_ERROR 0xdeadbead` 拒绝 `BUFFER_REQUIREMENTS` |
 | D9 | HFI 队列用 **`Device-nGnRnE`** 映射 | 固件按物理地址直写，一致性交给映射属性 |
+| D10 | 线性 OPB 用高通官方 **`COLOR_FMT_NV12_128`**，不自造几何 | 固件按 `VENUS_BUFFER_SIZE(NV12_128)` 校验 FTB，手写布局在 4K 上必被拒或撕裂 |
+| D11 | 零拷贝走 **SMMU Dummy-Page**（尾部黑洞页 + 1 页常驻 4 KB），不满足 6 规则**整帧回退 memcpy** | `NV12_128` 尺寸恒 ≥ surface 可见区，用黑洞页补齐 IOVA 最省事；不猜、不部分映射，失败可回退 |
+| D12 | 缓存维护 **fail-closed**：逐页探 `pmap_cache_attributes`，全页不可缓存才跳过 `dc civac` | 跳过是优化、刷是正确性；判定不了就必须刷（v154：70 面里 45 面真能跳过） |
+| D13 | 编码走 **paravirt**，不上 `AppleAVE2Driver` | `videocodecd` 只授权 paravirt UC，AVE2 UC 无授权 ⇒ 打不开 |
+| D14 | 服务层允许 **1 条静态构造器**，但必须独立归档 | IOKit 服务需要 C++ 静态初始化；与硬件层零构造器门禁分开管 |
 
 ---
 
@@ -530,6 +657,11 @@ package/Media/
 
 | 日期 | 变更 |
 |---|---|
-| 2026-12-13 | **M0 建档**。① 21H461 链路与 `AppleD5500` 8-selector 契约落定（尺寸全量、`HEVCSupported` 门控、sel3/sel4 首 dword ≥ `0x81`、sel7 异步、sel6 无调用点），并明确 **21H461 无 paravirt/AppleAVD** ⇒ 只能同名 IOService 接管；② IRIS2 硬件规范逐条取证：4 窗口 + 5 MiB carveout（`fdt:37580/3723/7327/39596/11848`）、GDSC 顺序由 DT `-supply` 属性序决定（`msm_vidc_res_parse.c:511` + `hfi_common.c:4058`，`mvs0c@0xabf0bf8` → `mvs0@0xabf0d18`）、上电四步不可换（`hfi_common.c:4298`）、IRQ SPI 174 ⇒ INTID 206（`fdt:37581`，level-high，4-cell）、ucregion 寄存器组（`hfi_iris2.c:154-174`）与 `SHARED_QSIZE` 构成（`hfi_common.h:87-107`）、HFI 版本从固件问（`HFI_PROPERTY_SYS_IMAGE_VERSION`）、PAS 9 全序列（`fdt:7336` + `hfi_iris2.c:391-421`）、venus_ns SID `0x2100` 且 3 个 secure SID 全部跳过；③ stateful 取舍 + `HFI_PROP_DECODE_ORDER_OUTPUT` 作为可选重排手段（须先读 caps）；④ NV12 Linear → `IOSurface` 的 **seed 递增铁证**（`OfflineMetalFrontend.mm:311` 早退）+ `dc civac` + YCbCr 并发上限 3（`NativeMetalYCbCr.rs:20`）；⑤ 目录与分层铁律；⑥ 判据表（每阶段一行实证日志）。 |
+| 2026-12-13 | **M0 建档**。① 21H461 链路与 `AppleD5500` 8-selector 契约落定（尺寸全量、`HEVCSupported` 门控、sel3/sel4 首 dword `< 0x81`（M2 更正：早期记为 `≥ 0x81`，方向反了）、sel7 异步、sel6 无调用点），并明确 **21H461 无 paravirt/AppleAVD** ⇒ 只能同名 IOService 接管；② IRIS2 硬件规范逐条取证：4 窗口 + 5 MiB carveout（`fdt:37580/3723/7327/39596/11848`）、GDSC 顺序由 DT `-supply` 属性序决定（`msm_vidc_res_parse.c:511` + `hfi_common.c:4058`，`mvs0c@0xabf0bf8` → `mvs0@0xabf0d18`）、上电四步不可换（`hfi_common.c:4298`）、IRQ SPI 174 ⇒ INTID 206（`fdt:37581`，level-high，4-cell）、ucregion 寄存器组（`hfi_iris2.c:154-174`）与 `SHARED_QSIZE` 构成（`hfi_common.h:87-107`）、HFI 版本从固件问（`HFI_PROPERTY_SYS_IMAGE_VERSION`）、PAS 9 全序列（`fdt:7336` + `hfi_iris2.c:391-421`）、venus_ns SID `0x2100` 且 3 个 secure SID 全部跳过；③ stateful 取舍 + `HFI_PROP_DECODE_ORDER_OUTPUT` 作为可选重排手段（须先读 caps）；④ NV12 Linear → `IOSurface` 的 **seed 递增铁证**（`OfflineMetalFrontend.mm:311` 早退）+ `dc civac` + YCbCr 并发上限 3（`NativeMetalYCbCr.rs:20`）；⑤ 目录与分层铁律；⑥ 判据表（每阶段一行实证日志）。 |
 | 2026-12-13 | **v129 真机实测落档**。① §2.5 记录 PAS 9 实通与固件形态（13 段/946,028 B）；② §2.4 记录 `SYS_INIT_DONE` 2 ms / `err=0` / `props=77` / 版本串 `VIDEO.VPU.1.0-00113-PROD-1`、`SESSION_INIT_DONE sid=1`；③ §2.6 记录 `apps_smmu` 私有 translating **CB=71**（SID `0x2100`）；④ §2.3 记录 INTID 206 实收、`count==ack`；⑤ §5 判据表加"真机 ✅ / v130"状态列。 |
 | 2026-12-13 | **v130 协议差异与目录/规范同步**。① 新增 §2.7 **编解码能力矩阵 × 21H461**（H.264/HEVC P0、VP9 P2、VP8 P3、MPEG-2 不做、AV1 无硬件、JPEG 属 camera 域）；② §3.2 重写为 **split-mode DPB**（`OUTPUT`=`NV12_UBWC` + `OUTPUT2`=线性 `NV12` + `VDEC_MULTI_STREAM`），并记录硬件最小分辨率 **96×96**；③ 新增 §3.3 **内部缓冲 Host 侧计算**（`SCRATCH`/`SCRATCH_1`/`PERSIST_1`，`core/Iris2BufferCalc.h`），记录 `BUFFER_REQUIREMENTS` 触发 `SYS_ERROR 0xdeadbead`、`FRAME_SIZE` 属 `HFI_BUFFER_INPUT`、解码器不发 `CONFIG_FRAME_RATE`、`SYS_ERROR` 必 dump SFR；④ §4 重写为统一媒体目录 **`package/Media/{Audio,Video}`** 与 `core/ hfi/ codec/ services/ include/ firmware/ tests/` 分层，新增 §4.3 **编码规范**（`package/common/types.h` + freestanding C++17 + 零 STL/零静态构造器）与 §4.4 **构建脚本**（`dagu-media-video.py`，原 `dagu-video.py`）；⑤ 全量路径迁移 `package/Video/` → `package/Media/Video/`、`kernel/` → `core/`；⑥ §7 新增关键决策摘要表（D1–D9）。 |
+| 2026-12-13 | **M2 Wave-1 ABI 定稿（14 处逆向修正）**。① §1.2 全表按 21H461 实测重写：`+0x08` = `streamInitBytesAndNalLen`（低 24 位 ring 有效字节 / 高 8 位 NAL 长度前缀）、`+0x0C` = `nalLengthSize`、`+0xA0` = `ringSurfaceId`；`DestroyDecodeDeviceOut` 展开为副/主计数 + 两组 `u16[32]` 槽号；`DecodeFrameOut` 补 `+0x04` 副计数、`+0x90` 帧号回显、`+0x98` 次槽回显，并标注 `+0x9C` 是 `ringOffset` 而非 `IOSurface::seed`；`MapPixelBufferIn`/`UnmapPixelBufferIn` 首 dword 命名 `slot`，合法域 **`< 0x81`**（原记 `≥ 0x81` 是反的）；`sel6` = `GetSessionId`；`sel7` 出参必须是非 NULL 4 B。② 新增状态机 `0→1→2→3`（`sel7` 先于 `sel0`）与常量/错误码（`kMaxPoolSlots`/`kRingRecordCount`/`kRingRecordStride`/`kFpsMin`/`kFpsMax`/`kUserClientType`/`kEntitlementName`/`kErr*`）。③ `tests/test_d5500_annexb.cpp` 增加编译期 `static_assert` 与运行期常量/边界单测。 |
+| 2026-12-13 | **M2 落地（v138–v145 真机）**。① 新增 §1.4「发布顺序 / `IOSurface` 绑定 / 异步完成」：`dagu-video=1` 下 `dagu_video_module_init()` 于 `bsd_init` 早期 bring-up 后调 `dagu_video_service_publish()`，`AppleD5500` 早于 `mediaplaybackd` 发布并与 Display 解耦；13 条 `IOSurface` 符号 8 B 序言校验绑定；`sel7` `setAsyncReference64` + 6 参数 `sendAsyncResult64`（`args[2]=0x410` 记录槽）；记录环 **63 槽**（非 2 的幂）；② §4.1/§4.4 增补 `services/` 层与 **`libDaguVideoService.a`** 双归档（硬件层 0 静态构造器、服务层 1 条，分别管）；③ §3.4 标注 seed 递增已实现（`MarkDirty()` 一对 lock/unlock）。 |
+| 2026-12-13/14 | **M3 落地（v146–v151 真机）**。① 新增 §2.2.1「总线投票与 OPP」：共享 `DaguRpmh` 双 Active TCS 0/1 仲裁（全忙**不写**返回 `-EBUSY`）+ IRIS2 四档双轨 OPP `240/338/366/444 MHz`（`mmcx+mx`）+ `kona` `msm_vidc_calc_freq_iris2` 自动升降频；② §3.2 输出格式补 `MULTI_STREAM` 与能力边界；③ 真实 SPS 准入（`codec/SpsParser`、`VideoCodecCaps.h`）落进 §0 现状表；④ §3.2 记录 `venus.b09` 的 FTB 校验口径。 |
+| 2026-12-14 | **M4 落地（v152 真机）**。① §3.2 重写为 **`COLOR_FMT_NV12_128`** 线性 OPB（`ALIGN(w,128)` / `ALIGN(h,32)` / `ALIGN((h+1)/2,16)`，依据 `msm_media_info.h:835/927/973/1255`）；② §3.3 增「外部 OPB 模式」（声明 8 / 实际分配 1）；③ §2.6.1 新增容量表（`kMaxL3=1024`、`kMaxMappings=512`、`kMaxDmaSlots=256`、`DummyPagePa` 1 页）与「`Unmap` 必须回收空 L3」；④ §3.4 重写为已实现口径（`MarkDirty()` 推进 seed、零拷贝/回拷两条路径都刷）；⑤ **10-bit 定论**：`H264H8` 10-bit 枚举字段只清零、`SetProperty` 写死 `'420v'` ⇒ `AppleD5500` 路径不可达。 |
+| 2026-12-14 | **M4.5 落地（v153/v154 真机）+ M5 立项**。① 新增 §3.6「零拷贝数据面」（`PlanZeroCopyNv12_128` 6 规则、`sessions[6]`/`next_sid`/`r.sid` 路由、`OpenSession` 两阶段拆锁、`MapSurfaceIovaThunk` 只让 `MapExternalPages` 持锁）；② 新增 §3.7「编码数据面（M5 规划，尚未实现）」：paravirt 三条硬事实（`VideoToolbox` 内置前端无门控、`videocodecd` 仅授权 paravirt UC、`,ver=3` 与 `enc=0xb002` ≤4K@60）；③ §5 判据表补 M2 发布/绑定、M3 准入/调频、M4 零拷贝、M4.5 会话/性能共 7 行（全部真机 ✅）；④ §6 补 `DaguRpmh` 交界行；⑤ §7 补 D10–D14（`NV12_128`、Dummy-Page 零拷贝、fail-closed cache、paravirt 编码、服务层 1 条静态构造器）；⑥ §0 现状表与里程碑改为 M0–M4.5 ✅、M5 为下一焦点。 |
