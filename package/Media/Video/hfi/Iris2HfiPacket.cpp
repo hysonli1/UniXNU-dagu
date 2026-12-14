@@ -233,6 +233,15 @@ INT32 EncodeSessionInitDecode(UINT8* out, UINT32 capacity, UINT32 sid,
   return EncodeSessionInit(out, capacity, sid, domain::kDecoder, codec);
 }
 
+INT32 EncodeSessionInitEncode(UINT8* out, UINT32 capacity, UINT32 sid,
+                              UINT32 codec) {
+  // An encoder has no VP8/VP9/MPEG2 path in this slice; the OUTPUT port fourcc only
+  // ever resolves to H.264 or HEVC (msm_vidc_common.c:3242-3244), and kona's encoder
+  // capability mask is exactly 0x2 | 0x2000 (bit 1 and bit 13).
+  if (codec != codec::kH264 && codec != codec::kHevc) return kHfiErrUnsupported;
+  return EncodeSessionInit(out, capacity, sid, domain::kEncoder, codec);
+}
+
 INT32 EncodeSessionCmd(UINT8* out, UINT32 capacity, UINT32 sid,
                        UINT32 packet_type) {
   switch (packet_type) {
@@ -361,6 +370,35 @@ INT32 EncodeSetBufferCountActual(UINT8* out, UINT32 capacity, UINT32 sid,
   return SetPropertyStruct(out, capacity, sid, prop::kParamBufferCountActual, payload);
 }
 
+INT32 EncodeSetInputPlaneActualConstraints(UINT8* out, UINT32 capacity, UINT32 sid,
+                                           UINT32 y_stride_mult,
+                                           UINT32 y_height_mult,
+                                           UINT32 uv_stride_mult,
+                                           UINT32 uv_height_mult,
+                                           UINT32 y_max_stride, UINT32 y_buf_align,
+                                           UINT32 uv_max_stride, UINT32 uv_buf_align) {
+  // Same property id and same 40-byte payload as the decoder helper above; only
+  // buffer_type differs (HAL_BUFFER_INPUT for the encoder - msm_venc.c:2089-2103).
+  if (y_stride_mult == 0u || y_height_mult == 0u || uv_stride_mult == 0u ||
+      uv_height_mult == 0u) {
+    return kHfiErrBadValue;
+  }
+  HfiUncompressedPlaneActualConstraints2 payload;
+  payload.buffer_type = buffer::kInput;
+  payload.num_planes = 2u;
+  payload.plane[0].stride_multiples = y_stride_mult;
+  payload.plane[0].max_stride = y_max_stride;
+  payload.plane[0].min_plane_buffer_height_multiple = y_height_mult;
+  payload.plane[0].buffer_alignment = y_buf_align;
+  payload.plane[1].stride_multiples = uv_stride_mult;
+  payload.plane[1].max_stride = uv_max_stride;
+  payload.plane[1].min_plane_buffer_height_multiple = uv_height_mult;
+  payload.plane[1].buffer_alignment = uv_buf_align;
+  return SetPropertyStruct(out, capacity, sid,
+                           prop::kParamUncompressedPlaneActualConstraintsInfo,
+                           payload);
+}
+
 INT32 EncodeSetBufferSizeMinimum(UINT8* out, UINT32 capacity, UINT32 sid,
                                  UINT32 buffer_type, UINT32 buffer_size) {
   HfiBufferSizeMinimum payload;
@@ -469,6 +507,100 @@ INT32 EncodeGetBufferRequirements(UINT8* out, UINT32 capacity, UINT32 sid) {
   return static_cast<INT32>(w.used);
 }
 
+INT32 EncodeGetSessionProperty(UINT8* out, UINT32 capacity, UINT32 sid,
+                               UINT32 prop_id) {
+  if (out == nullptr) return kHfiErrInvalid;
+  if (prop_id == 0u) return kHfiErrBadValue;
+  const UINT32 need = static_cast<UINT32>(sizeof(HfiCmdSessionGetProperty));
+  if (capacity < need) return kHfiErrNoSpace;
+  Writer w{out, capacity, 0u};
+  if (!w.PutU32(need) || !w.PutU32(cmd::kSessionGetProperty) || !w.PutU32(sid) ||
+      !w.PutU32(1u) || !w.PutU32(prop_id)) {
+    return kHfiErrNoSpace;
+  }
+  return static_cast<INT32>(w.used);
+}
+
+// ---------------------------------------------------------------------------
+// Encoder (VENC) properties - msm_venc.c:4657-4800
+// ---------------------------------------------------------------------------
+
+INT32 EncodeSetRateControl(UINT8* out, UINT32 capacity, UINT32 sid, UINT32 rc) {
+  // The firmware validates the value, so reject anything outside HFI_RATE_CONTROL_*.
+  switch (rc) {
+    case ratecontrol::kOff:
+    case ratecontrol::kVbrVfr:
+    case ratecontrol::kVbrCfr:
+    case ratecontrol::kCbrVfr:
+    case ratecontrol::kCbrCfr:
+    case ratecontrol::kMbrCfr:
+    case ratecontrol::kMbrVfr:
+    case ratecontrol::kCq:
+      break;
+    default:
+      return kHfiErrUnsupported;
+  }
+  // Bare u32 payload (no wrapper struct) - msm_venc.c:2587-2588 sends sizeof(u32).
+  return SetPropertyU32(out, capacity, sid, prop::kParamVencRateControl, rc);
+}
+
+INT32 EncodeSetTargetBitrate(UINT8* out, UINT32 capacity, UINT32 sid,
+                             UINT32 bit_rate, UINT32 layer_id) {
+  if (bit_rate == 0u) return kHfiErrBadValue;
+  HfiBitrate payload;
+  payload.bit_rate = bit_rate;
+  payload.layer_id = layer_id;
+  return SetPropertyStruct(out, capacity, sid, prop::kConfigVencTargetBitrate, payload);
+}
+
+INT32 EncodeSetIdrPeriod(UINT8* out, UINT32 capacity, UINT32 sid,
+                         UINT32 idr_period) {
+  if (idr_period == 0u) return kHfiErrBadValue;
+  HfiIdrPeriod payload;
+  payload.idr_period = idr_period;
+  return SetPropertyStruct(out, capacity, sid, prop::kConfigVencIdrPeriod, payload);
+}
+
+INT32 EncodeSetIntraPeriod(UINT8* out, UINT32 capacity, UINT32 sid,
+                           UINT32 pframes, UINT32 bframes) {
+  HfiIntraPeriod payload;
+  payload.pframes = pframes;
+  payload.bframes = bframes;
+  return SetPropertyStruct(out, capacity, sid, prop::kConfigVencIntraPeriod, payload);
+}
+
+INT32 EncodeSetSyncFrameSeqHdr(UINT8* out, UINT32 capacity, UINT32 sid,
+                               BOOL enable) {
+  HfiEnable payload;
+  payload.enable = enable ? 1u : 0u;
+  return SetPropertyStruct(out, capacity, sid,
+                           prop::kConfigVencSyncFrameSequenceHeader, payload);
+}
+
+INT32 EncodeRequestSyncFrame(UINT8* out, UINT32 capacity, UINT32 sid) {
+  // NULL payload, length 0 (msm_venc.c:2519-2520): the packet is header + property id.
+  return EncodeSessionProperty(out, capacity, sid, prop::kConfigVencRequestSyncFrame,
+                               nullptr, 0u);
+}
+
+INT32 EncodeSetNalStreamFormat(UINT8* out, UINT32 capacity, UINT32 sid,
+                               UINT32 format) {
+  switch (format) {
+    case nalformat::kStartCodes:
+    case nalformat::kOneNalPerBuffer:
+    case nalformat::kOneByteLength:
+    case nalformat::kTwoByteLength:
+    case nalformat::kFourByteLength:
+      break;
+    default:
+      return kHfiErrUnsupported;
+  }
+  HfiNalStreamFormatSelect payload;
+  payload.nal_stream_format_select = format;
+  return SetPropertyStruct(out, capacity, sid, prop::kParamNalStreamFormatSelect,
+                           payload);
+}
+
 // ===========================================================================
 // Buffer commands
 // ===========================================================================
@@ -575,6 +707,37 @@ INT32 EncodeSessionEmptyBuffer(UINT8* out, UINT32 capacity, UINT32 sid,
   return static_cast<INT32>(w.used);
 }
 
+INT32 EncodeSessionEmptyBufferUncompressedPlane0(UINT8* out, UINT32 capacity,
+                                                 UINT32 sid,
+                                                 const FrameBufferParams& frame) {
+  if (out == nullptr) return kHfiErrInvalid;
+  // hfi_packetization.c:565-596: the address field is mandatory, and `view_id` is
+  // written as 0 (single view).  Field order below is the kernel's, not the compressed
+  // packet's: view_id at 12, then alloc_len/filled_len/offset at 36/40/44.
+  if (frame.packet_buffer == 0u) return kHfiErrBadValue;
+  const UINT32 need = kEncEmptyBufferPlane0Size;
+  if (capacity < need) return kHfiErrNoSpace;
+  Writer w{out, capacity, 0u};
+  if (!w.PutU32(need) || !w.PutU32(cmd::kSessionEmptyBuffer) || !w.PutU32(sid) ||
+      !w.PutU32(0u)) {  // view_id = 0 (hfi_packetization.c:584)
+    return kHfiErrNoSpace;
+  }
+  if (!w.PutU32(static_cast<UINT32>(frame.timestamp >> 32)) ||
+      !w.PutU32(static_cast<UINT32>(frame.timestamp & 0xFFFFFFFFu)) ||
+      !w.PutU32(frame.flags)) {
+    return kHfiErrNoSpace;
+  }
+  if (!w.PutU32(0u) || !w.PutU32(0u)) return kHfiErrNoSpace;  // mark_target, mark_data
+  if (!w.PutU32(frame.alloc_len) || !w.PutU32(frame.filled_len) ||
+      !w.PutU32(frame.offset) || !w.PutU32(frame.input_tag) ||
+      !w.PutU32(frame.packet_buffer) || !w.PutU32(frame.extra_data_buffer)) {
+    return kHfiErrNoSpace;
+  }
+  // rgData[0] filler, same as the compressed encoder: it is part of the 64-byte size.
+  if (!w.PutU32(0u)) return kHfiErrNoSpace;
+  return static_cast<INT32>(w.used);
+}
+
 INT32 EncodeSessionFillBuffer(UINT8* out, UINT32 capacity, UINT32 sid,
                               const FillBufferParams& frame) {
   if (out == nullptr) return kHfiErrInvalid;
@@ -631,6 +794,7 @@ VOID ResetResponse(HfiResponse* out) {
   out->buffer.frame_height = 0u;
   out->buffer.start_x_coord = 0u;
   out->buffer.start_y_coord = 0u;
+  out->buffer.is_compressed = 0u;
   out->buffer.timestamp = 0u;
 
   out->event.kind = HfiEventKind::kUnknown;
@@ -857,14 +1021,30 @@ INT32 ParseResponse(const UINT8* packet, UINT32 len, HfiResponse* out) {
     }
 
     case msg::kSessionFillBufferDone: {
-      // Two wire shapes, told apart by length exactly as
-      // hfi_process_session_ftb_done() does (:1266-1275): decoder is
-      // sizeof(fbd_plane0) + 4 = 104, encoder is sizeof(compressed) + 4 = 76.
+      // Two wire shapes, told apart by exact length exactly as
+      // hfi_process_session_ftb_done() does (hfi_response_handler.c:794-800):
+      //   is_encoder = size == sizeof(compressed) + 4        = 76
+      //   is_decoder = size == sizeof(fbd_plane0) + 4        = 104
+      // There is no domain field in the header, so the size word is the only key.
+      // An encoder FBD is checked for equality first (76 < 104 would already fall
+      // through, but stating the equality makes the intent unmissable); anything
+      // between the two shapes is treated as the encoder shape, since a decoder
+      // plane0 packet can never be shorter than 104.
       const UINT32 decoder_size =
           static_cast<UINT32>(sizeof(HfiMsgFbdUncompressedPlane0)) + 4u;
-      const UINT32 encoder_size =
-          static_cast<UINT32>(sizeof(HfiMsgFillBufferDoneCompressed)) + 4u;
-      if (size >= decoder_size) {
+      const UINT32 encoder_size = kEncFbdWireSize;
+      BOOL is_encoder;
+      if (size == encoder_size) {
+        is_encoder = true;                 // exact encoder hit, as the kernel tests it
+      } else if (size >= decoder_size) {
+        is_encoder = false;                // plane0 (decoder) shape, possibly padded
+      } else if (size >= encoder_size) {
+        is_encoder = true;                 // tolerate a slightly oversized encoder FBD
+      } else {
+        return kHfiErrTruncated;
+      }
+      if (!is_encoder) {
+        out->buffer.is_compressed = 0u;
         UINT32 v = 0u;
         if (!r.U32(12, &out->buffer.stream_id) || !r.U32(16, &out->buffer.view_id) ||
             !r.U32(20, &v)) {
@@ -888,7 +1068,12 @@ INT32 ParseResponse(const UINT8* packet, UINT32 len, HfiResponse* out) {
             !r.U32(96, &out->buffer.extra_data_buffer)) {
           return kHfiErrTruncated;
         }
-      } else if (size >= encoder_size) {
+      } else if (is_encoder) {
+        // Encoder (compressed) FBD: no stream_id/view_id, error at 20, stats at 36,
+        // bitstream = packet_buffer + offset for filled_len bytes.  The decode-side
+        // members keep their zero/default values for this shape.
+        if (size < encoder_size) return kHfiErrTruncated;
+        out->buffer.is_compressed = 1u;
         UINT32 v = 0u;
         if (!r.U32(12, &v)) return kHfiErrTruncated;
         out->buffer.timestamp = (static_cast<UINT64>(v) << 32);

@@ -17,6 +17,7 @@ dagu-display-video-physical.patch
 dagu-log-kprintf-panic.patch
 dagu-ufs-storage-runtime.patch
 dagu-gpu-bringup-register.patch
+dagu-video-register.patch
 dagu-audio-addon-mount.patch
 dagu-lockdown-pairtrust-mount.patch
 dagu-lockdown-trace.patch

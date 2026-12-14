@@ -55,7 +55,14 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-
 # pulled in without -force_load — same hook and same reason as the buttons/USB archives above.
 # M2 Audio Phase D (package/Media/Audio/hal, built by scripts/dagu/dagu-media-audio-hal.py): DaguAudio /
 # DaguAudioUserClient register their metaclasses from one __mod_init_func slot at early boot, so
-# libDaguAudioHal.a must be force-loaded too. It stays a separate archive because libDaguAudio.a
+# libDaguAudioHal.a must be force-loaded too. It stays a separate archive because libDaguAudio.a is
+# gated on **zero** such entries, and DaguAudioService.o would silently break that gate.
+# M2 Video service (package/Media/Video/services, built by scripts/dagu/dagu-media-video-service.py):
+# the same shape one module over. AppleD5500 / AppleD5500UserClient register from exactly one
+# __mod_init_func slot, so libDaguVideoService.a is force-loaded beside libDaguVideo.a -- which keeps
+# its strict zero-entry gate. dagu_video_service_publish is a weak import from
+# core/DaguVideoEntry.cpp (published on demand, never on a boot path), so without -force_load the
+# archive would link and the video service would simply never appear. `dagu-video` stays 0.
 # M5 charging (package/Power/charging, built by scripts/dagu/dagu-charging.py): its three entry points
 # are only ever reached through weak imports (dagu_charging_init from Display/DaguDisplayGlue.cpp,
 # dagu_chg_handle_command from UsbDagu/DaguUsbCdc.cpp), so without -force_load the archive links and
@@ -70,7 +77,7 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-
 # UsbDagu/DaguUsbCdc.cpp are weak imports, so without -force_load the archive links and every
 # `wifi.*` command falls back to the null import. `dagu-wifi` stays 0: boot powers nothing, and
 # `wifi.probe` runs the one-shot PCIe0/PHY/L0 probe on demand.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a -Wl,-force_load,{tree}/build/dagu-sensors/libDaguSensors.a -Wl,-force_load,{tree}/build/dagu-charging/libDaguCharging.a -Wl,-force_load,{tree}/build/dagu-bluetooth/libDaguBluetooth.a -Wl,-force_load,{tree}/build/dagu-wifi/libDaguWifi.a -Wl,-force_load,{tree}/build/sheng-platform-power/libDaguPowerReset.a -Wl,-force_load,{tree}/build/dagu-audio/libDaguAudio.a -Wl,-force_load,{tree}/build/dagu-audio-hal/libDaguAudioHal.a -Wl,-force_load,{tree}/build/dagu-video/libDaguVideo.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a -Wl,-force_load,{tree}/build/dagu-sensors/libDaguSensors.a -Wl,-force_load,{tree}/build/dagu-charging/libDaguCharging.a -Wl,-force_load,{tree}/build/dagu-bluetooth/libDaguBluetooth.a -Wl,-force_load,{tree}/build/dagu-wifi/libDaguWifi.a -Wl,-force_load,{tree}/build/sheng-platform-power/libDaguPowerReset.a -Wl,-force_load,{tree}/build/dagu-audio/libDaguAudio.a -Wl,-force_load,{tree}/build/dagu-audio-hal/libDaguAudioHal.a -Wl,-force_load,{tree}/build/dagu-video/libDaguVideo.a -Wl,-force_load,{tree}/build/dagu-video-service/libDaguVideoService.a"
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
 # Bisect 2026-11-18: off again until the owner-cache round is understood; the
 # PMGR shim (ApplePMGRNub) had never actually been compiled into this board.

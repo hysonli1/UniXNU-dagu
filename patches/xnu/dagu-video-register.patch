@@ -1,0 +1,15 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -804,6 +804,12 @@
+ 	extern void dagu_platform_late_init(void) __attribute__((weak_import));
+ 	if (&dagu_platform_late_init)
+ 		dagu_platform_late_init();
++	/* UniXNU dagu: independent Video module late initialization (weak, so the
++	 * kernel works without a Video driver and Video has zero coupling to Display
++	 * or Storage). */
++	extern void dagu_video_module_init(void) __attribute__((weak_import));
++	if (&dagu_video_module_init)
++		dagu_video_module_init();
+ #if DEVELOPMENT || DEBUG
+ 	native_apfs_load_probe();
+ 	native_mobile_graphics_load_probe();

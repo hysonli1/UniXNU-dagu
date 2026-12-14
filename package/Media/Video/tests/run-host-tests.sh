@@ -23,7 +23,16 @@ mkdir -p "$OUT"
 trap 'rm -rf "$OUT"' EXIT INT TERM
 
 CXXFLAGS="-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror"
-INCS="-I$VIDEO/include -I$VIDEO/codec -I$VIDEO/codec/H264 -I$VIDEO/codec/HEVC -I$VIDEO/hfi -I$VIDEO/core -I$VIDEO/../../common"
+INCS="-I$VIDEO/include -I$VIDEO/codec -I$VIDEO/codec/H264 -I$VIDEO/codec/HEVC -I$VIDEO/hfi -I$VIDEO/core -I$VIDEO/services -I$VIDEO/../../common -I$VIDEO/../../common/qcom"
+
+# 链接期开关：host 上刚链接出来的 Mach-O 若一个代码签名都没有，exec 会**挂住**（不是返回
+# 错误，而是永远停在 exec 里：m2-iris2-session-runner 首次踩到，用两行 int main(){} 复现）。
+# 加 ld 的 ad-hoc 签名（Xcode 调试构建的默认行为）即可正常执行。只作用于本脚本链接并运行的
+# host 测试二进制，不影响任何编译产物，也不改变被测代码的语义。
+LINKFLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+    LINKFLAGS="-Wl,-adhoc_codesign"
+fi
 
 fail() {
     printf 'run-host-tests: %s\n' "$*" >&2
@@ -110,25 +119,40 @@ note "header self-containment: OK"
 # 并继续，保证本脚本在多人并行开发时依然是“跑自己那份门禁”。
 # 包内所有内核侧源码目录：codec/（AppleD5500 转换器与解码器）与 hfi/（Iris2 HFI）。
 # 新增目录要一并纳入这里，否则“整个包零静态构造器”的结论就有盲区。
+# M2 Wave 3 追加的三个 TU（core/Iris2SessionRunner.cpp、services/DaguVideoSurface.cpp、
+# services/AppleD5500Core.cpp）走同一个循环：它们的“零静态构造器”结论与 codec/ 同等对待。
+# services/ 的两个 TU 用 -DDAGU_VIDEO_HOST_TEST 编译——该开关正是 tests/*.cpp #include 它们
+# 时用的那一个，不开它 DaguVideoSurface.cpp 会去引 <IOKit/...> 而只能 SKIP。
+# services/AppleD5500.cpp 不在其中：它是 IOKit 服务 TU，故意带一个 __mod_init_func 条目，
+# 由 scripts/dagu/dagu-media-video-service.py 单独门禁。
 KERNEL_OBJS=""
 SKIPPED=""
-for src in codec/*.cpp hfi/*.cpp codec/H264/*.cpp codec/HEVC/*.cpp; do
+GATED=0
+GATE_ONLY="core/Iris2SessionRunner.cpp services/DaguVideoSurface.cpp services/AppleD5500Core.cpp"
+for src in codec/*.cpp hfi/*.cpp codec/H264/*.cpp codec/HEVC/*.cpp $GATE_ONLY; do
     [ -f "$src" ] || continue
     obj="$OUT/kernel-$(basename "$src" .cpp).o"
-    if ! $CXX $CXXFLAGS $INCS -c "$src" -o "$obj" 2>"$OUT/$(basename "$src").log"; then
+    case "$src" in
+        services/*) host_macro="-DDAGU_VIDEO_HOST_TEST" ;;
+        *)          host_macro="" ;;
+    esac
+    if ! $CXX $CXXFLAGS $INCS $host_macro -c "$src" -o "$obj" 2>"$OUT/$(basename "$src").log"; then
         SKIPPED="$SKIPPED $src"
         note "SKIP kernel compile: $src (not host-buildable)"
         continue
     fi
-    case "$src" in
-        codec/H264/*|codec/HEVC/*)
-            # Codec-specific TUs that depend on core/Iris2Device (e.g. Iris2SelfTest)
-            # are checked by the static-ctor gate here and #included by session tests.
-            ;;
-        *)
-            KERNEL_OBJS="$KERNEL_OBJS $obj"
-            ;;
-    esac
+    # 只做门禁、不进 KERNEL_OBJS 的 TU：它们被 tests/*.cpp 直接 #include（Iris2SelfTest、
+    # Iris2SessionRunner、DaguVideoSurface、AppleD5500Core 都是这样），再整份链接进同一个二进制
+    # 就会重符号，所以这里只负责“门禁覆盖到”，链接部分交给各自的测试文件。
+    gate_only=0
+    case "$src" in codec/H264/*|codec/HEVC/*) gate_only=1 ;; esac
+    for name in $GATE_ONLY; do
+        if [ "$name" = "$src" ]; then gate_only=1; fi
+    done
+    if [ "$gate_only" -eq 0 ]; then
+        KERNEL_OBJS="$KERNEL_OBJS $obj"
+    fi
+    GATED=$((GATED + 1))
 
     # 静态构造器必须是 0：Mach-O 里表现为 __GLOBAL__sub_I_* 符号或
     # __mod_init_func 段条目，两者任一出现都判失败。
@@ -158,6 +182,87 @@ fi
 note "static-ctor gate: self-test OK (detector really fires)"
 
 # ---------------------------------------------------------------------------
+# 1c. v144：codec/SpsParser.cpp 必须真的被编进来、必须干净、必须连进 sel0 的测试
+# ---------------------------------------------------------------------------
+# services/AppleD5500Core.cpp 的 sel0 现在调用 ParseSpsForCodec / AdmitStream /
+# FillCreateDecodeDeviceOutFromSps，而这三个函数的**唯一**定义在 codec/SpsParser.cpp
+# （VideoCodecCaps.h 只有声明）。它已经在上面 codec/*.cpp 的循环里过了零静态构造器门禁；
+# 这里再显式断言三件事，避免哪天循环漏掉它却不报错：
+#   a) 它真的编译出了 .o（host 可编）；
+#   b) 那个 .o 里没有 __GLOBAL__sub_I_/__mod_init_func；
+#   c) test_apple_d5500 的最终二进制里确实带这三个符号（即真的链接进去了）。
+case " $SKIPPED " in
+    *" codec/SpsParser.cpp "*)
+        fail "codec/SpsParser.cpp is not host-buildable; the v144 sel0 SPS gate cannot be verified" ;;
+esac
+[ -f "$OUT/kernel-SpsParser.o" ] ||
+    fail "codec/SpsParser.cpp was not compiled into the kernel object set"
+if nm -pa "$OUT/kernel-SpsParser.o" 2>/dev/null | grep -qE '__GLOBAL__sub_I_|__mod_init_func'; then
+    fail "codec/SpsParser.cpp emits static constructors (must be POD + inline only)"
+fi
+note "v144 SPS gate: codec/SpsParser.cpp compiled, 0 static ctors"
+
+# ---------------------------------------------------------------------------
+# v150: package/common/qcom/DaguRpmh.cpp —— Video 的 OPP 电压投票走它
+# ---------------------------------------------------------------------------
+# core/Iris2Power.cpp 的内核后端用 VoteArcBatch(RpmhClient::kVideo)/ClearClientVotes
+# 投 mmcx.lvl + mx.lvl，core/DaguVideoEntry.cpp 的 `video.opp` 用 QueryResource/GetStats
+# 打印 cmd-db 与聚合表。内核里 DaguRpmh.o 由 libDaguCommon.a 提供（force_load）；host 上
+# 这个脚本要自己编一份，否则 test_iris2_session.cpp（它 #include DaguVideoEntry.cpp 与
+# Iris2Device.cpp）链接时缺符号。与其余 TU 同一道零静态构造器门禁。
+COMMON="$VIDEO/../.."
+$CXX $CXXFLAGS $INCS -c "$COMMON/common/qcom/DaguRpmh.cpp" -o "$OUT/kernel-DaguRpmh.o" ||
+    fail "package/common/qcom/DaguRpmh.cpp is not host-buildable"
+ctors=$(nm -pa "$OUT/kernel-DaguRpmh.o" 2>/dev/null \
+        | grep -E '__GLOBAL__sub_I_|__mod_init_func' || true)
+if [ -n "$ctors" ]; then
+    printf '%s\n' "$ctors" >&2
+    fail "DaguRpmh.cpp emits static constructors (must stay POD + .bss only)"
+fi
+KERNEL_OBJS="$KERNEL_OBJS $OUT/kernel-DaguRpmh.o"
+note "v150 RPMh gate: DaguRpmh.o compiled, 0 static ctors, linked into every test"
+
+# ---------------------------------------------------------------------------
+# 1b. IOKit 服务侧的 host 桩：core/DaguVideoEntry.cpp 以 weak_import 引用
+#     services/AppleD5500.cpp 的 publish/published/stats。内核里由
+#     libDaguVideoService.a 的 -force_load 解析，host 上那份 TU 引 <IOKit/...> 编不了，
+#     而 ld64 不允许可执行文件里留悬空的 weak 引用（会直接 symbol(s) not found）。
+#     所以这里给三个符号各自一个 **weak 定义**：测试文件里已有的强定义照旧胜出，
+#     没定义的测试拿到安全的 no-op（published=FALSE、stats 全 0），
+#     哪天真把服务档案链接进来也不会重符号。
+# ---------------------------------------------------------------------------
+cat > "$OUT/host-service-stubs.cpp" <<'EOF'
+/* Generated by run-host-tests.sh -- weak stand-ins for the IOKit service TU. */
+#include "AppleD5500.h"
+
+extern "C" {
+
+__attribute__((weak)) VOID dagu_video_service_publish(VOID)
+{
+}
+
+__attribute__((weak)) BOOL dagu_video_service_published(VOID)
+{
+    return 0;   /* FALSE; types.h has no FALSE on the host side */
+}
+
+__attribute__((weak)) VOID dagu_video_service_stats(UINT32 *out_published, UINT32 *out_opens,
+                                                   UINT32 *out_active, UINT32 *out_frames,
+                                                   UINT32 *out_errors)
+{
+    if (out_published != nullptr) *out_published = 0u;
+    if (out_opens != nullptr) *out_opens = 0u;
+    if (out_active != nullptr) *out_active = 0u;
+    if (out_frames != nullptr) *out_frames = 0u;
+    if (out_errors != nullptr) *out_errors = 0u;
+}
+}
+EOF
+$CXX $CXXFLAGS $INCS -c "$OUT/host-service-stubs.cpp" -o "$OUT/host-service-stubs.o" ||
+    fail "host service stubs did not compile (services/AppleD5500.h changed?)"
+note "host service stubs: weak publish/published/stats compiled"
+
+# ---------------------------------------------------------------------------
 # 2. tests/test_*.cpp：每个文件独立编译 + 运行
 # ---------------------------------------------------------------------------
 TESTS_RUN=0
@@ -179,10 +284,10 @@ for src in tests/test_*.cpp; do
 
     # 链接：先试全部 kernel .o；失败则退化成逐个单 .o。兄弟单元里 host 不可链接的
     # 符号不该拖垮本测试——它自己的编译与静态构造器门禁已在上一步单独跑过。
-    if ! $CXX "$OUT/$base.o" $KERNEL_OBJS -o "$OUT/$base" 2>"$OUT/link-$base.log"; then
+    if ! $CXX "$OUT/$base.o" $KERNEL_OBJS "$OUT/host-service-stubs.o" $LINKFLAGS -o "$OUT/$base" 2>"$OUT/link-$base.log"; then
         LINKED=0
         for one in $KERNEL_OBJS; do
-            if $CXX "$OUT/$base.o" "$one" -o "$OUT/$base" 2>/dev/null; then
+            if $CXX "$OUT/$base.o" "$one" "$OUT/host-service-stubs.o" $LINKFLAGS -o "$OUT/$base" 2>/dev/null; then
                 LINKED=1
                 note "link subset: $(basename "$one")"
                 break
@@ -203,6 +308,16 @@ for src in tests/test_*.cpp; do
     fi
 done
 
+# v144：正方向断言 —— sel0 的 SPS 依赖真的在这个测试二进制里（不是"链接器没报错"而已）。
+if [ -x "$OUT/test_apple_d5500" ]; then
+    for sym in ParseSpsForCodec AdmitStream FillCreateDecodeDeviceOutFromSps; do
+        if ! nm -pa "$OUT/test_apple_d5500" 2>/dev/null | grep -q " T .*${sym}"; then
+            fail "test_apple_d5500 does not carry $sym: codec/SpsParser.cpp is not linked into the sel0 path"
+        fi
+    done
+    note "v144 SPS gate: test_apple_d5500 links ParseSpsForCodec/AdmitStream/Fill..."
+fi
+
 if [ "$TESTS_RUN" -eq 0 ] && [ "$TESTS_FAILED" -eq 0 ]; then
     fail "no tests/test_*.cpp was found; nothing was verified"
 fi
@@ -212,5 +327,5 @@ if [ -n "$SKIPPED" ]; then
     note "kernel sources skipped (not host-buildable):$SKIPPED"
 fi
 
-note "video host tests: ok ($TESTS_RUN test file(s), 0 static ctors)"
+note "video host tests: ok ($TESTS_RUN test file(s), $GATED TU(s) gated, 0 static ctors)"
 exit 0

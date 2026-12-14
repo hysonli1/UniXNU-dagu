@@ -945,14 +945,6 @@ extern "C" VOID dagu_power_halt_restart_init(void);
  * froze the global IOService::doServiceMatch and left NativeUfs' IOMedia busy forever. */
 extern "C" VOID dagu_gpu_late_start(VOID) __attribute__((weak_import));
 
-/* M1 video decoder (package/Video, scripts/dagu/dagu-video.py, force-loaded through
- * CONFIG_XNU_EXTRA_LD_ARCHIVES): weak like the probes above so this glue still links when the video
- * archive is dropped, and gated by `dagu-video` inside it (absent or 0 = the board default, where the
- * call only records that the driver is available and touches no hardware). The Venus power sequence,
- * the PAS 9 handshake and the HFI bring-up stay dormant until `video.probe` arrives on the USB
- * console, so this call site adds no boot risk on a build that does not opt in. */
-extern "C" VOID dagu_video_late_start(VOID) __attribute__((weak_import));
-
 /* The board probes and the display staging, i.e. everything XNU's late display entry has to do
  * before it publishes a framebuffer. Split out of native_legacy_display_late_probe() below so the
  * GPU hand-off can run on *every* exit path (the body returns early when the firmware console or
@@ -1211,12 +1203,6 @@ VOID native_legacy_display_late_probe(void)
 {
 	daguDisplayLateProbeBody();
 	if (dagu_gpu_late_start) dagu_gpu_late_start();
-	/* M1 video decoder: last, after the GPU hand-off and on this same thread. It must take neither
-	 * sKextLock nor sStalledClassesLock -- the video archive carries no OSMetaClass and nothing in it
-	 * may call OSKextLoadKextWithIdentifier -- so it cannot reopen the AB-BA the comment above
-	 * describes. Weak and self-gated (`dagu-video`): a build without the archive, or a boot that does
-	 * not opt in, behaves exactly as before. */
-	if (dagu_video_late_start) dagu_video_late_start();
 }
 
 #pragma mark guarded backend leaves

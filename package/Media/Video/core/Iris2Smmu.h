@@ -201,16 +201,22 @@ public:
     /* Capacity. kMaxL3 * 2 MiB = 1 GiB of coverable IOVA (v137: 512 x 2 MiB, up from 128 x 2 MiB
      * = 256 MiB). The numbers come from the buffers a real session needs: 1080p H.264 is
      * ~150 MiB (SCRATCH 12 MiB + SCRATCH_1 9 MiB + 4.5 MiB OPB x N + 3.1 MiB DPB x N) and 4K is
-     * ~500 MiB, so 256 MiB of coverable IOVA was one 4K session away from kErrTableFull - and
-     * page tables are never freed until Teardown(), so a second session would have failed
-     * outright. Both tables are fixed-size on purpose: no allocation in this class (the whole
-     * object lives in .bss, Iris2Device.cpp g_smmu, so this is .bss growth, never a constructor). */
+     * ~500 MiB, so 256 MiB of coverable IOVA was one 4K session away from kErrTableFull.
+     * Both tables are fixed-size on purpose: no allocation in this class (the whole object lives
+     * in .bss, Iris2Device.cpp g_smmu, so this is .bss growth, never a constructor).
+     *
+     * v152: kMaxL3 is a *concurrent*, not a lifetime, bound. Unmap() now recycles an L3 as soon
+     * as the last PTE in its 2 MiB window is cleared (MarkEmptyL3/ReleaseMarkedL3 below), which
+     * is what a pooled 4K session needs: each surface is ~12.53 MiB = up to 7 L3 tables and a
+     * session keeps ~20 of them live. Without the reclaim the 4th 4K video in a row failed
+     * MapScatter() with kErrTableFull while every one of the 512 L3 tables was empty. */
     static constexpr UINT32 kMaxL2 = 4u;
-    static constexpr UINT32 kMaxL3 = 512u;
-    /* 24 DPB + 24 OPB + internal + input/output buffers over a session's lifetime is ~54 live
-     * ranges, and MapScatter() encodes a whole fragmented buffer as *one* record, so 256 is wide
-     * headroom without any allocation (Mapping is 24 B -> 6 KiB). */
-    static constexpr UINT32 kMaxMappings = 256u;
+    static constexpr UINT32 kMaxL3 = 1024u;
+    /* v153: raised from 512/256 to 1024/512 (2 GiB concurrent coverable IOVA, 512 live ranges)
+     * for 3-6 concurrent hardware sessions (e.g. Photos 4K main + 2-3 concurrent 4K thumbnails
+     * = ~1.1-1.3 GiB peak live IOVA + RecomputeOutputSize transient). L3 pages are still allocated
+     * on demand via ops_->alloc_page() and reclaimed on Unmap(); .bss growth is only +22 KiB. */
+    static constexpr UINT32 kMaxMappings = 512u;
     static constexpr UINT32 kMaxJournal = 40u;
     static constexpr UINT32 kTlbPollTries = 1000u;
 
@@ -246,6 +252,7 @@ public:
     UINT64 RootPa() const { return root_.pa; }
     UINT32 LiveMappings() const { return map_count_; }
     UINT32 L3Tables() const { return l3_count_; }
+    UINT32 L2Tables() const { return l2_count_; }
     bool JournalOverflowed() const { return journal_overflow_; }
     bool TeardownComplete() const { return !journal_overflow_; }
     bool TlbSyncLost() const { return tlb_lost_; }
@@ -277,6 +284,9 @@ private:
         bool used;
         UINT32 parent; /* l2: L1 index; l3: index into l2_ */
         UINT32 index;  /* l2: L2 index inside the L1 table; l3: L3 index inside the L2 table */
+        /* v152: an empty L3 whose L2 descriptor is already zero, waiting only for the TLB/walk
+         * cache invalidates to drain before its physical page may go back to the allocator. */
+        bool reclaim;
     };
 
     bool Valid() const;
@@ -293,6 +303,8 @@ private:
     int MapPages(UINT32 iova, UINT64 pa, UINT32 pages);
     int MapScatterPages(UINT32 iova, const UINT64 *page_pas, UINT32 pages, UINT32 *out_written);
     int ClearPages(UINT32 iova, UINT32 pages);
+    void MarkEmptyL3(UINT32 iova, UINT32 pages);
+    void ReleaseMarkedL3();
     int AllocIova(UINT32 bytes, UINT32 align, UINT32 *out_iova);
     Mapping *FindMapping(UINT32 iova, UINT32 pages);
     bool AddMapping(UINT32 iova, UINT64 pa, UINT32 pages, bool scatter = false);
@@ -307,7 +319,7 @@ private:
     INT32 bank_ = -1;
     INT32 smr_ = -1;
 
-    Table root_ = {nullptr, 0, false, 0, 0};
+    Table root_ = {nullptr, 0, false, 0, 0, false};
     Table l2_[kMaxL2] = {};
     Table l3_[kMaxL3] = {};
     UINT32 l2_count_ = 0;

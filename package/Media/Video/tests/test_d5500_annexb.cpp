@@ -15,6 +15,58 @@
 #include "AppleD5500Abi.h"
 #include "AnnexBConverter.h"
 
+/* ------------- 编译期契约：M2 修正后的尺寸与字段偏移 ---------------------- */
+/* 与 include/AppleD5500Abi.h 里的 static_assert 互为双保险：那边改了这边就编不过。 */
+static_assert(sizeof(d5500::CreateDecodeDeviceIn)  == 0x110, "sel0 in");
+static_assert(sizeof(d5500::DestroyDecodeDeviceOut) == 0x084, "sel1 out");
+static_assert(sizeof(d5500::DecodeFrameIn)         == 0x858, "sel2 in");
+static_assert(sizeof(d5500::DecodeFrameOut)        == 0x410, "sel2 out");
+static_assert(sizeof(d5500::MapPixelBufferIn)      == 0x008, "sel3 in");
+static_assert(sizeof(d5500::UnmapPixelBufferIn)    == 0x004, "sel4 in");
+static_assert(sizeof(d5500::GetSessionIdIn)        == 0x004, "sel6 in");
+static_assert(sizeof(d5500::GetSessionIdOut)       == 0x004, "sel6 out");
+static_assert(sizeof(d5500::SetCallbackIn)         == 0x010, "sel7 in");
+static_assert(sizeof(d5500::SetCallbackOut)        == 0x004, "sel7 out");
+static_assert(sizeof(d5500::Reserved6In) == sizeof(d5500::GetSessionIdIn), "sel6 alias");
+static_assert(sizeof(d5500::Reserved6Out) == sizeof(d5500::GetSessionIdOut), "sel6 alias");
+
+static_assert(offsetof(d5500::CreateDecodeDeviceIn, streamInitBytesAndNalLen) == 0x008, "");
+static_assert(offsetof(d5500::CreateDecodeDeviceIn, nalLengthSize) == 0x00C, "");
+static_assert(offsetof(d5500::CreateDecodeDeviceIn, ringSurfaceId) == 0x0A0, "");
+static_assert(offsetof(d5500::DestroyDecodeDeviceOut, secondaryBufferCount) == 0x000, "");
+static_assert(offsetof(d5500::DestroyDecodeDeviceOut, primaryBufferCount) == 0x002, "");
+static_assert(offsetof(d5500::DestroyDecodeDeviceOut, primarySlots) == 0x004, "");
+static_assert(offsetof(d5500::DestroyDecodeDeviceOut, secondarySlots) == 0x044, "");
+static_assert(offsetof(d5500::DecodeFrameIn, fps) == 0x018, "");
+static_assert(offsetof(d5500::DecodeFrameIn, drmFlags) == 0x028, "");
+static_assert(offsetof(d5500::DecodeFrameIn, enableIOFenceMode) == 0x850, "");
+static_assert(offsetof(d5500::DecodeFrameIn, auxTable0) == 0x040, "");
+static_assert(offsetof(d5500::DecodeFrameIn, auxTable1) == 0x440, "");
+static_assert(offsetof(d5500::DecodeFrameOut, secondaryBufferCount) == 0x004, "");
+static_assert(offsetof(d5500::DecodeFrameOut, pixelBufferCount) == 0x006, "");
+static_assert(offsetof(d5500::DecodeFrameOut, frameIndexEcho) == 0x090, "");
+static_assert(offsetof(d5500::DecodeFrameOut, displayBufferId) == 0x094, "");
+static_assert(offsetof(d5500::DecodeFrameOut, pixelBufferId2Echo) == 0x098, "");
+static_assert(offsetof(d5500::DecodeFrameOut, ringOffset) == 0x09C, "");
+static_assert(offsetof(d5500::MapPixelBufferIn, slot) == 0x000, "");
+static_assert(offsetof(d5500::MapPixelBufferIn, ioSurfaceId) == 0x004, "");
+static_assert(offsetof(d5500::UnmapPixelBufferIn, slot) == 0x000, "");
+static_assert(offsetof(d5500::GetSessionIdOut, sessionId) == 0x000, "");
+
+/* M2 新增常量本身就是 ABI：数值一改就编不过。 */
+static_assert(d5500::kMaxPoolSlots == 0x81u, "slot < 0x81");
+static_assert(d5500::kRingRecordCount == 63u, "63 条记录（64 KiB 尾部上限）");
+static_assert(d5500::kRingRecordStride == 0x410u, "0x410 步长");
+static_assert(d5500::kFpsMin == 23u && d5500::kFpsMax == 481u, "fps 23..481");
+static_assert(d5500::kUserClientType == 1u, "IOServiceOpen type=1");
+static_assert(d5500::kErrInvalidSlot == 0x134u, "");
+static_assert(d5500::kErrUnsupportedDrm == 0x136u, "");
+static_assert(d5500::kErrNoDecoder == 0x138u, "");
+static_assert(static_cast<UINT32>(d5500::D5500ClientState::kOpen) == 0u, "");
+static_assert(static_cast<UINT32>(d5500::D5500ClientState::kCallbackSet) == 1u, "");
+static_assert(static_cast<UINT32>(d5500::D5500ClientState::kDeviceCreated) == 2u, "");
+static_assert(static_cast<UINT32>(d5500::D5500ClientState::kDestroyed) == 3u, "");
+
 /* ------------------------------- 迷你测试框架 ------------------------------ */
 
 static int g_checks;
@@ -183,8 +235,11 @@ static void TestAbi()
     CHECK_EQ_U(sizeof(UnmapPixelBufferOut), 0x004);
     CHECK_EQ_U(sizeof(SetCryptSessionIn), 0x018);
     CHECK_EQ_U(sizeof(SetCryptSessionOut), 0x004);
-    CHECK_EQ_U(sizeof(Reserved6In), 0x004);
-    CHECK_EQ_U(sizeof(Reserved6Out), 0x004);
+    CHECK_EQ_U(sizeof(GetSessionIdIn), 0x004);
+    CHECK_EQ_U(sizeof(GetSessionIdOut), 0x004);
+    /* 旧名必须是同一类型（别名），不是另一个结构体 */
+    CHECK_EQ_U(sizeof(Reserved6In), sizeof(GetSessionIdIn));
+    CHECK_EQ_U(sizeof(Reserved6Out), sizeof(GetSessionIdOut));
     CHECK_EQ_U(sizeof(SetCallbackIn), 0x010);
     CHECK_EQ_U(sizeof(SetCallbackOut), 0x004);
 
@@ -219,14 +274,16 @@ static void TestAbi()
     CHECK_EQ_U(kSelMapPixelBuffer, 3);
     CHECK_EQ_U(kSelUnmapPixelBuffer, 4);
     CHECK_EQ_U(kSelSetCryptSession, 5);
-    CHECK_EQ_U(kSelReserved6, 6);
+    CHECK_EQ_U(kSelGetSessionId, 6);
+    CHECK_EQ_U(kSelReserved6, kSelGetSessionId);   /* 兼容旧名 */
     CHECK_EQ_U(kSelSetCallback, 7);
 
     /* 关键字段偏移 */
     CHECK_EQ_U(offsetof(CreateDecodeDeviceIn, width), 0x000);
     CHECK_EQ_U(offsetof(CreateDecodeDeviceIn, heightAligned16), 0x004);
-    CHECK_EQ_U(offsetof(CreateDecodeDeviceIn, surfaceRequiredSize), 0x008);
-    CHECK_EQ_U(offsetof(CreateDecodeDeviceIn, ioSurfaceId), 0x00C);
+    CHECK_EQ_U(offsetof(CreateDecodeDeviceIn, streamInitBytesAndNalLen), 0x008);
+    CHECK_EQ_U(offsetof(CreateDecodeDeviceIn, nalLengthSize), 0x00C);
+    CHECK_EQ_U(offsetof(CreateDecodeDeviceIn, ringSurfaceId), 0x0A0);
     CHECK_EQ_U(offsetof(CreateDecodeDeviceIn, codecType), 0x010);
     CHECK_EQ_U(offsetof(CreateDecodeDeviceIn, cryptEnabled), 0x01C);
     CHECK_EQ_U(offsetof(CreateDecodeDeviceIn, blob_0A8), 0x0A8);
@@ -234,8 +291,14 @@ static void TestAbi()
     CHECK_EQ_U(offsetof(CreateDecodeDeviceOut, sessionId), 0x008);
     CHECK_EQ_U(offsetof(CreateDecodeDeviceOut, block_010), 0x010);
     CHECK_EQ_U(offsetof(CreateDecodeDeviceOut, field_040), 0x040);
-    CHECK_EQ_U(offsetof(DestroyDecodeDeviceOut, bufferCount), 0x002);
-    CHECK_EQ_U(offsetof(DestroyDecodeDeviceOut, bufferIds), 0x004);
+    CHECK_EQ_U(offsetof(DestroyDecodeDeviceOut, secondaryBufferCount), 0x000);
+    CHECK_EQ_U(offsetof(DestroyDecodeDeviceOut, primaryBufferCount), 0x002);
+    CHECK_EQ_U(offsetof(DestroyDecodeDeviceOut, primarySlots), 0x004);
+    CHECK_EQ_U(offsetof(DestroyDecodeDeviceOut, secondarySlots), 0x044);
+    /* 两组 32 项 u16 必须刚好铺满 0x04..0x84 */
+    CHECK_EQ_U(offsetof(DestroyDecodeDeviceOut, primarySlots) + 2 * 32,
+               offsetof(DestroyDecodeDeviceOut, secondarySlots));
+    CHECK_EQ_U(offsetof(DestroyDecodeDeviceOut, secondarySlots) + 2 * 32, 0x84);
 
     CHECK_EQ_U(offsetof(DecodeFrameIn, bitstreamSize), 0x000);
     CHECK_EQ_U(offsetof(DecodeFrameIn, frameIndex), 0x004);
@@ -243,22 +306,30 @@ static void TestAbi()
     CHECK_EQ_U(offsetof(DecodeFrameIn, pixelBufferId2), 0x00C);
     CHECK_EQ_U(offsetof(DecodeFrameIn, ringOffset), 0x010);
     CHECK_EQ_U(offsetof(DecodeFrameIn, ringSize), 0x014);
+    CHECK_EQ_U(offsetof(DecodeFrameIn, fps), 0x018);
+    CHECK_EQ_U(offsetof(DecodeFrameIn, drmFlags), 0x028);
     CHECK_EQ_U(offsetof(DecodeFrameIn, auxTable0), 0x040);
     CHECK_EQ_U(offsetof(DecodeFrameIn, auxTable1), 0x440);
     CHECK_EQ_U(offsetof(DecodeFrameIn, auxCount), 0x840);
     CHECK_EQ_U(offsetof(DecodeFrameIn, field_844), 0x844);
     CHECK_EQ_U(offsetof(DecodeFrameIn, field_848), 0x848);
-    CHECK_EQ_U(offsetof(DecodeFrameIn, field_850), 0x850);
+    CHECK_EQ_U(offsetof(DecodeFrameIn, enableIOFenceMode), 0x850);
     CHECK_EQ_U(offsetof(DecodeFrameIn, field_854), 0x854);
 
     /* 两张 256 项辅助表必须刚好铺满 +0x040..+0x840，且不压到 auxCount。 */
     CHECK_EQ_U(offsetof(DecodeFrameIn, auxTable0) + 0x400, offsetof(DecodeFrameIn, auxTable1));
     CHECK_EQ_U(offsetof(DecodeFrameIn, auxTable1) + 0x400, offsetof(DecodeFrameIn, auxCount));
 
+    CHECK_EQ_U(offsetof(DecodeFrameOut, secondaryBufferCount), 0x004);
     CHECK_EQ_U(offsetof(DecodeFrameOut, pixelBufferCount), 0x006);
+    /* +0x004/+0x006 是两个相邻 u16，不是两个 u32 */
+    CHECK_EQ_U(offsetof(DecodeFrameOut, secondaryBufferCount) + 2,
+               offsetof(DecodeFrameOut, pixelBufferCount));
     CHECK_EQ_U(offsetof(DecodeFrameOut, error), 0x088);
     CHECK_EQ_U(offsetof(DecodeFrameOut, decryptError), 0x08C);
+    CHECK_EQ_U(offsetof(DecodeFrameOut, frameIndexEcho), 0x090);
     CHECK_EQ_U(offsetof(DecodeFrameOut, displayBufferId), 0x094);
+    CHECK_EQ_U(offsetof(DecodeFrameOut, pixelBufferId2Echo), 0x098);
     CHECK_EQ_U(offsetof(DecodeFrameOut, ringOffset), 0x09C);
     CHECK_EQ_U(offsetof(DecodeFrameOut, ringBytes), 0x0A0);
     CHECK_EQ_U(offsetof(DecodeFrameOut, pictureDescriptor), 0x0A8);
@@ -274,14 +345,31 @@ static void TestAbi()
     CHECK_EQ_U(offsetof(SetCallbackIn, callback), 0x000);
     CHECK_EQ_U(offsetof(SetCallbackIn, refCon), 0x008);
 
+    CHECK_EQ_U(offsetof(MapPixelBufferIn, slot), 0x000);
+    CHECK_EQ_U(offsetof(MapPixelBufferIn, ioSurfaceId), 0x004);
+    CHECK_EQ_U(offsetof(UnmapPixelBufferIn, slot), 0x000);
+    CHECK_EQ_U(offsetof(GetSessionIdOut, sessionId), 0x000);
+
     CHECK_EQ_U(kDecodeRecordSize, 0x410);
     CHECK_EQ_U(kOutOfOrderSlots, 4);
 
-    /* codec 判定：(t & ~1u) == 2 → HEVC */
-    CHECK(!CodecIsHevc(kCodecH264));
-    CHECK(!CodecIsHevc(kCodecH264Alt));
+    /* v140：Apple 的 codecType 枚举是 byte-verified 的（kext sel0 switch +
+     * kalloc_type_view 站点），与旧头文件的 0/1=H.264、2/3=HEVC 完全不同。 */
+    CHECK_EQ_U(kCodecLegacyH264, 0u);
+    CHECK_EQ_U(kCodecMPEG4, 1u);
+    CHECK_EQ_U(kCodecH264, 2u);
+    CHECK_EQ_U(kCodecHEVC, 3u);
+    CHECK(CodecIsH264(kCodecH264));
+    CHECK(!CodecIsH264(kCodecHEVC));
+    CHECK(!CodecIsH264(kCodecLegacyH264));
     CHECK(CodecIsHevc(kCodecHEVC));
-    CHECK(CodecIsHevc(kCodecHEVCAlt));
+    CHECK(!CodecIsHevc(kCodecH264));
+    CHECK(!CodecIsHevc(kCodecMPEG4));
+    CHECK(CodecIsSupported(kCodecH264));
+    CHECK(CodecIsSupported(kCodecHEVC));
+    CHECK(!CodecIsSupported(kCodecLegacyH264));
+    CHECK(!CodecIsSupported(kCodecMPEG4));
+    CHECK(!CodecIsSupported(4u));
 
     /* 服务名/属性字符串就是 21H461 里那两个字面量 */
     CHECK(strcmp(kServiceName, "AppleD5500") == 0);
@@ -829,6 +917,44 @@ static void TestPassthrough()
                kOk);
     CHECK(res.passthrough);
 
+    /* v147 回归：4 字节大端长度前缀在单个 NAL 为 256..511 B（例如实机 487B/475B/314B 帧，
+     * 载荷 483B = 0x00 0x00 0x01 0xE3）或 1B（0x00 0x00 0x00 0x01）时，前 3/4 字节恰好是
+     * 00 00 01 / 00 00 00 01！即使 opt.passthroughAnnexB=true，也绝不能误判直通，必须
+     * 按长度前缀转换为 4 字节起始码 00 00 00 01。 */
+    {
+        const UINTN kPayloadLen = 483u; /* 总长 487B，头 00 00 01 E3 */
+        uint8_t avcc487[4 + kPayloadLen];
+        avcc487[0] = 0x00;
+        avcc487[1] = 0x00;
+        avcc487[2] = 0x01;
+        avcc487[3] = 0xE3;
+        avcc487[4] = 0x41; /* H.264 non-IDR slice */
+        for (UINTN k = 1; k < kPayloadLen; ++k) avcc487[4 + k] = static_cast<uint8_t>(k & 0xFFu);
+
+        uint8_t out487[1024];
+        ConvertResult res487;
+        CHECK(StartsWithAnnexB(avcc487, sizeof(avcc487)));
+        CHECK_EQ_U(ConvertFrame(avcc487, sizeof(avcc487), ps, opt, out487, sizeof(out487), &res487),
+                   kOk);
+        CHECK(!res487.passthrough);
+        CHECK_EQ_U(res487.nalCount, 1);
+        CHECK_EQ_U(res487.bytesWritten, sizeof(avcc487));
+        CHECK_EQ_U(out487[0], 0x00);
+        CHECK_EQ_U(out487[1], 0x00);
+        CHECK_EQ_U(out487[2], 0x00);
+        CHECK_EQ_U(out487[3], 0x01);
+        CHECK_EQ_U(out487[4], 0x41);
+        CHECK(BytesEqual(out487 + 4, avcc487 + 4, kPayloadLen));
+
+        /* 1 字节载荷（00 00 00 01 41）同样不能被误判为 4 字节起始码直通 */
+        const uint8_t avcc5[5] = { 0x00, 0x00, 0x00, 0x01, 0x41 };
+        CHECK_EQ_U(ConvertFrame(avcc5, sizeof(avcc5), ps, opt, out487, sizeof(out487), &res487),
+                   kOk);
+        CHECK(!res487.passthrough);
+        CHECK_EQ_U(res487.nalCount, 1);
+        CHECK_EQ_U(out487[4], 0x41);
+    }
+
     /* 非起始码开头 → StartsWithAnnexB 为假 */
     const uint8_t plain[4] = { 0x00, 0x00, 0x02, 0x01 };
     CHECK(!StartsWithAnnexB(plain, sizeof(plain)));
@@ -884,6 +1010,143 @@ static void TestNalHelpers()
     CHECK(strcmp(StatusName(static_cast<Status>(-999)), "unknown") == 0);
 }
 
+/* ------------------- 4. M2 修正：常量 / 状态机 / 边界 -------------------- */
+
+static void TestM2Constants()
+{
+    using namespace d5500;
+
+    /* --- 状态机 0→1→2→3（sel7 先于 sel0）--- */
+    CHECK_EQ_U(static_cast<UINT32>(D5500ClientState::kOpen), 0);
+    CHECK_EQ_U(static_cast<UINT32>(D5500ClientState::kCallbackSet), 1);
+    CHECK_EQ_U(static_cast<UINT32>(D5500ClientState::kDeviceCreated), 2);
+    CHECK_EQ_U(static_cast<UINT32>(D5500ClientState::kDestroyed), 3);
+    /* 严格单调：每一步只能 +1，不能跳态（越态 kext 返回 0xE00002CD） */
+    CHECK_EQ_U(static_cast<UINT32>(D5500ClientState::kCallbackSet),
+               static_cast<UINT32>(D5500ClientState::kOpen) + 1u);
+    CHECK_EQ_U(static_cast<UINT32>(D5500ClientState::kDeviceCreated),
+               static_cast<UINT32>(D5500ClientState::kCallbackSet) + 1u);
+    CHECK_EQ_U(static_cast<UINT32>(D5500ClientState::kDestroyed),
+               static_cast<UINT32>(D5500ClientState::kDeviceCreated) + 1u);
+
+    /* --- 池槽号合法域：< 0x81，即 0..0x80（原文档写成 ≥0x81，方向是反的）--- */
+    CHECK_EQ_U(kMaxPoolSlots, 0x81u);
+    CHECK(AbiSlotIsValid(0));
+    CHECK(AbiSlotIsValid(1));
+    CHECK(AbiSlotIsValid(0x7F));
+    CHECK(AbiSlotIsValid(0x80));
+    CHECK(!AbiSlotIsValid(0x81));       /* 越界下界：返回 0x134 */
+    CHECK(!AbiSlotIsValid(0x100));
+    CHECK(!AbiSlotIsValid(0xFFFFFFFFu));
+    {
+        UINT32 valid = 0;
+        for (UINT32 s = 0; s < 0x200; ++s) {
+            if (AbiSlotIsValid(s)) { ++valid; }
+        }
+        CHECK_EQ_U(valid, 0x81);        /* 0..0x80 恰好 129 个合法槽 */
+        CHECK_EQ_U(valid, kMaxPoolSlots);
+    }
+
+    /* --- fps 合法域 23..481 --- */
+    CHECK_EQ_U(kFpsMin, 23u);
+    CHECK_EQ_U(kFpsMax, 481u);
+    CHECK(!AbiFpsInRange(0));
+    CHECK(!AbiFpsInRange(22));
+    CHECK(AbiFpsInRange(23));
+    CHECK(AbiFpsInRange(24));
+    CHECK(AbiFpsInRange(30));
+    CHECK(AbiFpsInRange(60));
+    CHECK(AbiFpsInRange(120));
+    CHECK(AbiFpsInRange(240));
+    CHECK(AbiFpsInRange(480));
+    CHECK(AbiFpsInRange(481));
+    CHECK(!AbiFpsInRange(482));
+    CHECK(!AbiFpsInRange(0xFFFFFFFFu));
+
+    /* --- ring 记录区：63 槽 × 0x410 = 0xFFF0，装满 0x10000 B 尾部预留（64 槽越界） --- */
+    CHECK_EQ_U(kRingRecordCount, 63u);
+    CHECK_EQ_U(kRingRecordStride, 0x410u);
+    CHECK_EQ_U(kRingRecordCount * kRingRecordStride, 0xFFF0u);
+    CHECK_EQ_U(kRingRecordStride, kDecodeRecordSize);
+    CHECK(kRingRecordCount * kRingRecordStride <= 0x10000u);
+    CHECK((kRingRecordCount + 1u) * kRingRecordStride > 0x10000u);
+    /* v151：63 不是 2 的幂 ⇒ 槽号 = frameIndex % 63（位掩码 f & 62 是错的）；
+     * 0..62 各自独立，第 63 帧才回绕到 0。 */
+    for (UINT32 f = 0; f < 63; ++f) {
+        CHECK_EQ_U(f % kRingRecordCount, f);
+        /* 位掩码只会保留低 6 位：奇数帧被抹成偶数，正是 63 非 2 的幂的反例。 */
+        CHECK_EQ_U(f & (kRingRecordCount - 1u), f & ~1u);
+    }
+    CHECK_EQ_U(63u % kRingRecordCount, 0u);
+    for (UINT32 f = 64; f < 126; ++f) {
+        CHECK_EQ_U(f % kRingRecordCount, f - 63u);
+    }
+
+    /* --- 打开连接：type=1 + 内核态 entitlement 名 --- */
+    CHECK_EQ_U(kUserClientType, 1u);
+    CHECK(strcmp(kEntitlementName, "com.apple.videotoolbox.hardwarevideodecoder") == 0);
+
+    /* --- ABI 错误码（不是 IOReturn 空间）--- */
+    CHECK_EQ_U(kErrInvalidSlot, 0x134u);
+    CHECK_EQ_U(kErrUnsupportedDrm, 0x136u);
+    CHECK_EQ_U(kErrNoDecoder, 0x138u);
+    /* 三者互不相同，避免实现里拿错码 */
+    CHECK(kErrInvalidSlot != kErrUnsupportedDrm);
+    CHECK(kErrUnsupportedDrm != kErrNoDecoder);
+    CHECK(kErrInvalidSlot != kErrNoDecoder);
+
+    /* --- sel6 取 sessionId：与 sel0 出参 +0x08 同源 --- */
+    GetSessionIdOut gs;
+    gs.sessionId = 0x2F4u;
+    CHECK_EQ_U(offsetof(GetSessionIdOut, sessionId), 0x00);
+    CHECK_EQ_U(gs.sessionId, 0x2F4u);
+    GetSessionIdIn gin;
+    gin.reserved_000 = 0;
+    CHECK_EQ_U(gin.reserved_000, 0);   /* 内核不读入参内容 */
+}
+
+void TestCopyFromUncached()
+{
+    static UINT8 src_buf[4096 + 128];
+    static UINT8 dst_buf[4096 + 128];
+    for (UINTN i = 0; i < sizeof(src_buf); ++i) {
+        src_buf[i] = static_cast<UINT8>((i * 131u + 17u) & 0xFFu);
+    }
+    static const UINTN kLens[] = {
+        0u, 1u, 7u, 15u, 16u, 63u, 64u, 65u, 127u, 128u, 129u, 191u, 192u, 255u, 256u, 513u, 4097u
+    };
+    static const UINTN kSrcOffs[] = { 0u, 1u, 3u, 4u, 7u, 15u, 16u, 31u, 32u, 61u, 63u };
+    static const UINTN kDstOffs[] = { 0u, 1u, 4u, 7u };
+
+    for (UINTN li = 0; li < sizeof(kLens) / sizeof(kLens[0]); ++li) {
+        const UINTN len = kLens[li];
+        for (UINTN si = 0; si < sizeof(kSrcOffs) / sizeof(kSrcOffs[0]); ++si) {
+            const UINTN so = kSrcOffs[si];
+            for (UINTN di = 0; di < sizeof(kDstOffs) / sizeof(kDstOffs[0]); ++di) {
+                const UINTN dof = 16u + kDstOffs[di];
+                memset(dst_buf, 0xA5, sizeof(dst_buf));
+                annexb::CopyFromUncached(dst_buf + dof, src_buf + so, len);
+                /* Canary before & after dst slice must be untouched. */
+                BOOL ok = true;
+                for (UINTN k = 0; k < dof; ++k) {
+                    if (dst_buf[k] != 0xA5u) { ok = false; break; }
+                }
+                if (ok) {
+                    for (UINTN k = 0; k < len; ++k) {
+                        if (dst_buf[dof + k] != src_buf[so + k]) { ok = false; break; }
+                    }
+                }
+                if (ok) {
+                    for (UINTN k = dof + len; k < dof + len + 16u; ++k) {
+                        if (dst_buf[k] != 0xA5u) { ok = false; break; }
+                    }
+                }
+                CHECK(ok);
+            }
+        }
+    }
+}
+
 int main()
 {
     TestAbi();
@@ -893,6 +1156,8 @@ int main()
     TestConvertHevc();
     TestPassthrough();
     TestNalHelpers();
+    TestM2Constants();
+    TestCopyFromUncached();
 
     if (g_failures != 0) {
         printf("video M0 host tests: FAILED (%d/%d checks)\n", g_failures, g_checks);

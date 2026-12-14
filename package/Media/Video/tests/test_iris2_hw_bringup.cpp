@@ -27,6 +27,10 @@
  *            argument refusals, bypass-mode refusal, and 20 back-to-back large map/free cycles
  *            proving the first-fit IOVA allocator reuses the freed gap instead of leaking the
  *            3.1 GiB window.
+ *   smmu/l3 - v152 empty-L3 reclaim: 10 rounds of 20 x 3060-page 4K surfaces (239 MiB of IOVA,
+ *            ~121 L3 tables at the peak, 1200 allocations over the run) with an exact zero
+ *            footprint after every round, and a shared 2 MiB table that must survive a partial
+ *            unmap and whose free_page must be issued only after both TLB invalidates.
  *
  * This file may use <stdio.h>; the code under test may not.
  */
@@ -100,22 +104,84 @@ struct FakeMmio {
     };
 
     static constexpr uint32_t kMaxEntries = 64;
-    static constexpr uint32_t kMaxWrites = 128;
+    // OPP churn: every latch is L + ALPHA + MODE(update) + MODE(clear) + a journaled readback,
+    // and the rollback case doubles that. 512 keeps a multi-corner scenario off the ceiling.
+    static constexpr uint32_t kMaxWrites = 512;
 
     Entry regs[kMaxEntries];
     uint32_t reg_count;
     Write journal[kMaxWrites];
     uint32_t writes;
+    uint32_t reads;   // every Load(), so "no MMIO read while unpowered" is assertable
     bool gdsc_ack;
+    bool pll_lock_ack;
+    bool rcg_update_ack;
     bool overflow;
+
+    // --- event sequence: the vote/latch ORDER assertions read these -----------------------
+    // Every register access and every callback bumps `seq`; a callback or a write records
+    // its own seq, so "the vote happened before the first L_VAL write" is an integer test
+    // rather than an eyeballed journal.
+    uint32_t seq;
+    uint32_t vote_seq;
+    uint32_t clear_seq;
+    uint32_t lval_seq;        // last write of PLL_L_VAL
+    uint32_t latch_seq;       // the MODE write that cleared PLL_UPDATE (latch accepted)
+    uint32_t vote_mmcx;
+    uint32_t vote_mx;
+    uint32_t vote_calls;
+    uint32_t clear_calls;
+    int32_t vote_rc;          // the rail callback's verdict (-6/-16 refuse the corner)
+    bool latch_ack;           // ALPHA_PLL_ACK_LATCH asserts while PLL_UPDATE is set
+    uint32_t bad_l;           // an L value the PLL never locks on (0 = no such value)
+
+    // --- video_pll0 model (CLK_ALPHA_PLL_TYPE_LUCID) --------------------------------------
+    // MODE is stored WITHOUT the read-only LOCK_DET/ACK_LATCH bits; Load() overlays them
+    // from the model so the class sees what silicon would show.
+    uint32_t pll_mode;
+    uint32_t pll_opmode;
+    uint32_t pll_l;
+    uint32_t pll_alpha;
 
     void Reset()
     {
         reg_count = 0;
         writes = 0;
+        reads = 0;
         gdsc_ack = true;
+        pll_lock_ack = true;
+        rcg_update_ack = true;
         overflow = false;
+        seq = 0;
+        vote_seq = 0;
+        clear_seq = 0;
+        lval_seq = 0;
+        latch_seq = 0;
+        vote_mmcx = 0;
+        vote_mx = 0;
+        vote_calls = 0;
+        clear_calls = 0;
+        vote_rc = 0;
+        latch_ack = true;
+        bad_l = 0;
+        pll_mode = 0;
+        pll_opmode = 0;
+        pll_l = 0;
+        pll_alpha = 0;
         Store(kVenus + kOffIntrMask, 0x1F6u); /* hfi_iris2.c:111-113 reset value */
+    }
+
+    bool PllLocked() const
+    {
+        if (!pll_lock_ack) return false;
+        if ((pll_opmode & Iris2Power::kPllOpmodeRun) == 0u) return false;
+        if (pll_l == 0u) return false;
+        return bad_l == 0u || pll_l != bad_l;
+    }
+
+    bool PllAckLatch() const
+    {
+        return latch_ack && ((pll_mode & Iris2Power::kPllUpdate) != 0u);
     }
 
     void Store(uint64_t pa, uint32_t val)
@@ -137,6 +203,16 @@ struct FakeMmio {
 
     uint32_t Load(uint64_t pa) const
     {
+        ++const_cast<FakeMmio *>(this)->reads;
+        if (pa == Iris2Power::kVideoPll0Mode) {
+            uint32_t mode = pll_mode;
+            if (PllLocked()) mode |= Iris2Power::kPllLockDet;
+            if (PllAckLatch()) mode |= Iris2Power::kPllAckLatch;
+            return mode;
+        }
+        if (pa == Iris2Power::kVideoPll0Opmode) return pll_opmode;
+        if (pa == Iris2Power::kVideoPll0LVal) return pll_l;
+        if (pa == Iris2Power::kVideoPll0AlphaVal) return pll_alpha;
         for (uint32_t i = 0; i < reg_count; ++i) {
             if (regs[i].pa == pa) {
                 return regs[i].val;
@@ -149,12 +225,39 @@ struct FakeMmio {
      * setting PWR_ON, and the two low-power handshakes ack from a status register. */
     void Write(uint64_t pa, uint32_t val)
     {
+        ++seq;
         if (writes < kMaxWrites) {
             journal[writes].pa = pa;
             journal[writes].val = val;
             ++writes;
         } else {
             overflow = true;
+        }
+        if (pa == Iris2Power::kVideoPll0Mode) {
+            const bool was_update = (pll_mode & Iris2Power::kPllUpdate) != 0u;
+            const bool want_update = (val & Iris2Power::kPllUpdate) != 0u;
+            // Hardware drops LOCK_DET/ACK_LATCH from a write; the class' read-modify-write
+            // writes them back and must see them ignored.
+            pll_mode = val & ~(Iris2Power::kPllLockDet | Iris2Power::kPllAckLatch);
+            if (want_update && !was_update) {
+                // Latch requested: the PLL raises ACK_LATCH (modelled in PllAckLatch()).
+            } else if (!want_update && was_update) {
+                latch_seq = seq;  // UPDATE cleared by software == latch accepted
+            }
+            return;
+        }
+        if (pa == Iris2Power::kVideoPll0Opmode) {
+            pll_opmode = val;
+            return;
+        }
+        if (pa == Iris2Power::kVideoPll0LVal) {
+            pll_l = val;
+            lval_seq = seq;
+            return;
+        }
+        if (pa == Iris2Power::kVideoPll0AlphaVal) {
+            pll_alpha = val;
+            return;
         }
         Store(pa, val);
         if (pa == Iris2Power::kGdscMvs0c || pa == Iris2Power::kGdscMvs0) {
@@ -170,6 +273,11 @@ struct FakeMmio {
         if (pa == kVenus + kOffAonLpiControl) {
             Store(kVenus + kOffAonLpiStatus, val & 0x1u);
         }
+        if (pa == Iris2Power::kVideoCcMvs0CmdRcgr) {
+            if ((val & Iris2Power::kRcgCmdUpdate) != 0u && rcg_update_ack) {
+                Store(pa, val & ~Iris2Power::kRcgCmdUpdate);
+            }
+        }
     }
 };
 
@@ -184,6 +292,27 @@ void FakePowerWrite(void *ctx, uint64_t pa, uint32_t val)
 }
 
 void FakePowerDelay(void *, uint32_t) {}
+
+/* The rail vote (dagu_qcom::VoteArcBatch in the kernel): record the levels and the event
+ * sequence, then answer with whatever the test scripted. */
+int32_t FakeVoteOpp(void *ctx, uint32_t mmcx_vlvl, uint32_t mx_vlvl)
+{
+    FakeMmio *m = static_cast<FakeMmio *>(ctx);
+    ++m->seq;
+    m->vote_seq = m->seq;
+    m->vote_calls++;
+    m->vote_mmcx = mmcx_vlvl;
+    m->vote_mx = mx_vlvl;
+    return m->vote_rc;
+}
+
+void FakeClearOpp(void *ctx)
+{
+    FakeMmio *m = static_cast<FakeMmio *>(ctx);
+    ++m->seq;
+    m->clear_seq = m->seq;
+    m->clear_calls++;
+}
 
 void TestPowerOnSequence()
 {
@@ -320,6 +449,350 @@ void TestPowerGdscTimeout()
 
     /* Only the first GDSC was enabled: mvs0 is never touched once mvs0c fails. */
     CHECK_EQ(5u, mmio.writes, "no mvs0 write after mvs0c timeout");
+}
+
+void TestBoostMvs0Clock720M()
+{
+    FakeMmio mmio;
+    mmio.Reset();
+    Iris2Power::MmioOps ops = {&FakePowerRead, &FakePowerWrite, &FakePowerDelay,
+                               nullptr,       nullptr,        &mmio};
+    Iris2Power power;
+    CHECK(power.Init(&ops));
+
+    /* Must refuse before PowerOn(). */
+    CHECK_EQ(Iris2Power::kErrInvalidState, power.BoostMvs0Clock720M(), "boost before PowerOn");
+
+    CHECK_EQ(Iris2Power::kOk, power.PowerOn(), "PowerOn before boost");
+    CHECK_EQ(Iris2Power::kOk, power.BoostMvs0Clock720M(), "BoostMvs0Clock720M happy path");
+
+    CHECK_EQ(0x25u, mmio.Load(Iris2Power::kVideoPll0LVal), "pll0 L=0x25 (720M)");
+    CHECK_EQ(0x44u, mmio.Load(Iris2Power::kVideoPll0CalLVal), "pll0 CAL_L=0x44");
+    CHECK_EQ(0x8000u, mmio.Load(Iris2Power::kVideoPll0AlphaVal), "pll0 ALPHA=0x8000");
+    CHECK_EQ(0x20485699u, mmio.Load(Iris2Power::kVideoPll0ConfigCtl), "pll0 CONFIG_CTL");
+    CHECK_EQ(0x00002261u, mmio.Load(Iris2Power::kVideoPll0ConfigCtlU), "pll0 CONFIG_CTL_U");
+    CHECK_EQ(0x329A699Cu, mmio.Load(Iris2Power::kVideoPll0ConfigCtlU1), "pll0 CONFIG_CTL_U1");
+    CHECK_EQ(0x00000805u, mmio.Load(Iris2Power::kVideoPll0UserCtlU), "pll0 USER_CTL_U");
+    CHECK_EQ(Iris2Power::kPllOutMask, mmio.Load(Iris2Power::kVideoPll0UserCtl) & Iris2Power::kPllOutMask,
+             "pll0 USER_CTL OUT_MASK");
+    const uint32_t mode = mmio.Load(Iris2Power::kVideoPll0Mode);
+    CHECK_EQ(Iris2Power::kPllOutCtrl, mode & Iris2Power::kPllOutCtrl, "pll0 OUTCTRL set");
+    CHECK_EQ(Iris2Power::kPllResetN, mode & Iris2Power::kPllResetN, "pll0 RESET_N set");
+    CHECK_EQ(Iris2Power::kPllLockDet, mode & Iris2Power::kPllLockDet, "pll0 LOCK_DET set");
+    CHECK_EQ(Iris2Power::kRcgCfgPll0Div1,
+             mmio.Load(Iris2Power::kVideoCcMvs0CfgRcgr) & Iris2Power::kRcgCfgMask,
+             "mvs0 RCG switched to video_pll0");
+    CHECK_EQ(0u, mmio.Load(Iris2Power::kVideoCcMvs0CmdRcgr) & Iris2Power::kRcgCmdUpdate,
+             "mvs0 RCG CMD_UPDATE cleared");
+
+    /* Idempotent when PLL is already on (does not touch PLL_L_VAL again). */
+    const uint32_t writes_before = mmio.writes;
+    CHECK_EQ(Iris2Power::kOk, power.BoostMvs0Clock720M(), "BoostMvs0Clock720M idempotent");
+    CHECK_EQ(writes_before + 2u, mmio.writes, "already-on boost only updates RCG");
+
+    /* PLL lock failure leaves RCG untouched on XO (0x0). */
+    mmio.Reset();
+    mmio.pll_lock_ack = false;
+    Iris2Power pfail;
+    CHECK(pfail.Init(&ops));
+    CHECK_EQ(Iris2Power::kOk, pfail.PowerOn(), "PowerOn before lock fail");
+    CHECK_EQ(Iris2Power::kErrClockTimeout, pfail.BoostMvs0Clock720M(), "PLL lock timeout");
+    CHECK_EQ(0u, mmio.Load(Iris2Power::kVideoCcMvs0CfgRcgr), "RCG untouched on PLL lock fail");
+
+    /* RCG update timeout reports kErrClockTimeout. */
+    mmio.Reset();
+    mmio.rcg_update_ack = false;
+    Iris2Power prcg;
+    CHECK(prcg.Init(&ops));
+    CHECK_EQ(Iris2Power::kOk, prcg.PowerOn(), "PowerOn before rcg fail");
+    CHECK_EQ(Iris2Power::kErrClockTimeout, prcg.BoostMvs0Clock720M(), "RCG update timeout");
+}
+
+/* ============================================================================================
+ * 1b. Multi-corner OPP: four-entry table, rail-vs-PLL ordering, vote red line, rollback
+ * ========================================================================================== */
+
+/* Attaches the fake's rail callbacks next to the MMIO ones. */
+Iris2Power::MmioOps OppOps(FakeMmio *mmio, bool with_vote)
+{
+    Iris2Power::MmioOps ops = {};
+    ops.read32 = &FakePowerRead;
+    ops.write32 = &FakePowerWrite;
+    ops.delay_us = &FakePowerDelay;
+    ops.vote_opp = with_vote ? &FakeVoteOpp : nullptr;
+    ops.clear_opp = with_vote ? &FakeClearOpp : nullptr;
+    ops.ctx = mmio;
+    return ops;
+}
+
+/* Powers a device on and establishes the 720 MHz corner through the original boot path.
+ * `ops` is caller-owned storage: the power object keeps the pointer, so it must outlive it. */
+bool BringUp720(Iris2Power *power, FakeMmio *mmio, Iris2Power::MmioOps *ops, bool with_vote)
+{
+    *ops = OppOps(mmio, with_vote);
+    if (!power->Init(ops)) return false;
+    if (power->PowerOn() != Iris2Power::kOk) return false;
+    return power->BoostMvs0Clock720M() == Iris2Power::kOk;
+}
+
+void TestOppTable()
+{
+    using E = Iris2OppEntry;
+    CHECK_EQ(4u, kIris2OppCount, "four legal corners");
+    const E *t = kIris2OppTable;
+
+    /* videocc-kona.c:277-284 ftbl + :135-155 pll0 config + rpmh-regulator-levels.h. */
+    CHECK_EQ(0u, t[0].level, "opp0 level");
+    CHECK(strcmp(t[0].name, "LOW_SVS") == 0);
+    CHECK_EQ(720u, t[0].rcg_mhz, "opp0 rcg");
+    CHECK_EQ(240u, t[0].vpu_mhz, "opp0 vpu (/3)");
+    CHECK_EQ(0x25u, t[0].pll_l, "opp0 L");
+    CHECK_EQ(0x8000u, t[0].pll_alpha, "opp0 alpha");
+    CHECK_EQ(64u, t[0].mmcx_vlvl, "opp0 mmcx LOW_SVS");
+    CHECK_EQ(128u, t[0].mx_vlvl, "opp0 mx SVS");
+
+    CHECK_EQ(1u, t[1].level, "opp1 level");
+    CHECK(strcmp(t[1].name, "SVS") == 0);
+    CHECK_EQ(1014u, t[1].rcg_mhz, "opp1 rcg");
+    CHECK_EQ(338u, t[1].vpu_mhz, "opp1 vpu (/3)");
+    CHECK_EQ(0x34u, t[1].pll_l, "opp1 L");
+    CHECK_EQ(0xD000u, t[1].pll_alpha, "opp1 alpha");
+    CHECK_EQ(128u, t[1].mmcx_vlvl, "opp1 mmcx SVS");
+    CHECK_EQ(128u, t[1].mx_vlvl, "opp1 mx SVS");
+
+    CHECK_EQ(2u, t[2].level, "opp2 level");
+    CHECK(strcmp(t[2].name, "SVS_L1") == 0);
+    CHECK_EQ(1098u, t[2].rcg_mhz, "opp2 rcg");
+    CHECK_EQ(366u, t[2].vpu_mhz, "opp2 vpu (/3)");
+    CHECK_EQ(0x39u, t[2].pll_l, "opp2 L");
+    CHECK_EQ(0x3000u, t[2].pll_alpha, "opp2 alpha");
+    CHECK_EQ(192u, t[2].mmcx_vlvl, "opp2 mmcx SVS_L1");
+    CHECK_EQ(192u, t[2].mx_vlvl, "opp2 mx SVS_L1");
+
+    CHECK_EQ(3u, t[3].level, "opp3 level");
+    CHECK(strcmp(t[3].name, "NOM") == 0);
+    CHECK_EQ(1332u, t[3].rcg_mhz, "opp3 rcg");
+    CHECK_EQ(444u, t[3].vpu_mhz, "opp3 vpu (/3)");
+    CHECK_EQ(0x45u, t[3].pll_l, "opp3 L");
+    CHECK_EQ(0x6000u, t[3].pll_alpha, "opp3 alpha");
+    CHECK_EQ(256u, t[3].mmcx_vlvl, "opp3 mmcx NOM");
+    CHECK_EQ(192u, t[3].mx_vlvl, "opp3 mx stops climbing at SVS_L1");
+
+    /* The Lucid latch bits the class drives, verified against clk-alpha-pll.c:31-38. */
+    CHECK_EQ(1u << 22, Iris2Power::kPllUpdate, "PLL_UPDATE BIT(22)");
+    CHECK_EQ(1u << 29, Iris2Power::kPllAckLatch, "ALPHA_PLL_ACK_LATCH BIT(29)");
+    CHECK_EQ(1u << 31, Iris2Power::kPllLockDet, "PLL_LOCK_DET BIT(31)");
+    CHECK_EQ(1u << 0, Iris2Power::kPllOutCtrl, "PLL_OUT_CTRL BIT(0)");
+}
+
+void TestClockSnapshot()
+{
+    FakeMmio mmio;
+    mmio.Reset();
+    Iris2Power power;
+    Iris2Power::MmioOps ops = OppOps(&mmio, true);
+    CHECK(power.Init(&ops));
+
+    /* Unpowered: FALSE and not one MMIO read (videocc is behind the GDSC gate). */
+    Iris2Power::Iris2ClockSnapshot snap;
+    const uint32_t reads_before = mmio.reads;
+    CHECK(!power.ReadClockSnapshot(&snap));
+    CHECK_EQ(reads_before, mmio.reads, "no videocc read while unpowered");
+    CHECK(!power.ReadClockSnapshot(nullptr));
+
+    CHECK_EQ(Iris2Power::kOk, power.PowerOn(), "PowerOn");
+    CHECK_EQ(Iris2Power::kOk, power.BoostMvs0Clock720M(), "boost 720");
+    /* The read-only dividers: videocc-kona.c:203-213 .reg = 0xd54 / 0xc54, width 2, and
+     * clk-divider.c:_get_div is val + 1, so the /3 the DT implies is value 2. */
+    mmio.Store(Iris2Power::kVideoCcMvs0Div, 2u);
+    mmio.Store(Iris2Power::kVideoCcMvs0cDiv2, 2u);
+
+    CHECK(power.ReadClockSnapshot(&snap));
+    CHECK_EQ(0u, snap.opp, "snapshot opp 0");
+    CHECK_EQ(0x25u, snap.pll_l, "snapshot L");
+    CHECK_EQ(0x8000u, snap.pll_alpha, "snapshot alpha");
+    CHECK_EQ(1u, (snap.pll_mode & Iris2Power::kPllLockDet) ? 1u : 0u, "snapshot LOCK_DET");
+    CHECK_EQ(1u, (snap.pll_mode & Iris2Power::kPllOutCtrl) ? 1u : 0u, "snapshot OUTCTRL");
+    CHECK_EQ(0u, (snap.pll_mode & Iris2Power::kPllUpdate) ? 1u : 0u, "snapshot UPDATE clear");
+    CHECK_EQ(1u, snap.pll_opmode & Iris2Power::kPllOpmodeRun, "snapshot OPMODE RUN");
+    CHECK_EQ(Iris2Power::kRcgCfgPll0Div1,
+             snap.mvs0_cfg_rcgr & Iris2Power::kRcgCfgMask, "snapshot CFG_RCGR");
+    CHECK_EQ(0u, snap.mvs0_cmd_rcgr & Iris2Power::kRcgCmdUpdate, "snapshot CMD_UPDATE");
+    CHECK_EQ(2u, snap.mvs0_div, "snapshot mvs0_div (2 == /3)");
+    CHECK_EQ(2u, snap.mvs0c_div, "snapshot mvs0c_div (2 == /3)");
+}
+
+void TestOppRiseVotesBeforePll()
+{
+    FakeMmio mmio;
+    mmio.Reset();
+    Iris2Power power;
+    Iris2Power::MmioOps ops;
+    CHECK(BringUp720(&power, &mmio, &ops, true));
+    CHECK_EQ(0, power.CurrentOpp(), "boost leaves opp 0");
+
+    /* Deterministic "already there" fast path: opp 0 with the PLL latched is a no-op. */
+    mmio.vote_calls = 0;
+    const uint32_t writes_idle = mmio.writes;
+    CHECK_EQ(Iris2Power::kOk, power.SetOppLevel(0), "SetOppLevel(0) no-op");
+    CHECK_EQ(0u, mmio.vote_calls, "no vote for the corner already latched");
+    CHECK_EQ(writes_idle, mmio.writes, "no write for the corner already latched");
+
+    /* Rising: vote(192,192) STRICTLY BEFORE the first PLL_L_VAL write. */
+    mmio.vote_calls = 0;
+    mmio.vote_seq = 0;
+    mmio.lval_seq = 0;
+    mmio.latch_seq = 0;
+    CHECK_EQ(Iris2Power::kOk, power.SetOppLevel(2), "SetOppLevel(2)");
+    CHECK_EQ(1u, mmio.vote_calls, "one batched rail vote");
+    CHECK_EQ(192u, mmio.vote_mmcx, "mmcx SVS_L1");
+    CHECK_EQ(192u, mmio.vote_mx, "mx SVS_L1");
+    CHECK(mmio.vote_seq != 0u);
+    CHECK(mmio.lval_seq != 0u);
+    CHECK(mmio.vote_seq < mmio.lval_seq);
+    CHECK(mmio.latch_seq > mmio.lval_seq);
+    CHECK_EQ(0x39u, mmio.Load(Iris2Power::kVideoPll0LVal), "opp2 L");
+    CHECK_EQ(0x3000u, mmio.Load(Iris2Power::kVideoPll0AlphaVal), "opp2 alpha");
+    CHECK_EQ(2, power.CurrentOpp(), "current opp 2");
+    /* OPMODE/CFG_RCGR are untouched by the latch: the PLL stays in RUN, the RCG on PLL0. */
+    CHECK_EQ(Iris2Power::kPllOpmodeRun, mmio.Load(Iris2Power::kVideoPll0Opmode),
+             "OPMODE still RUN");
+    CHECK_EQ(Iris2Power::kRcgCfgPll0Div1,
+             mmio.Load(Iris2Power::kVideoCcMvs0CfgRcgr) & Iris2Power::kRcgCfgMask,
+             "CFG_RCGR untouched");
+
+    /* Idempotent: same corner, PLL latched there -> no vote, no write. */
+    mmio.vote_calls = 0;
+    mmio.lval_seq = 0;
+    const uint32_t writes_before = mmio.writes;
+    CHECK_EQ(Iris2Power::kOk, power.SetOppLevel(2), "SetOppLevel(2) again");
+    CHECK_EQ(0u, mmio.vote_calls, "no vote when already at opp 2");
+    CHECK_EQ(0u, mmio.lval_seq, "no latch when already at opp 2");
+    CHECK_EQ(writes_before, mmio.writes, "no write when already at opp 2");
+}
+
+void TestOppFallLatchesBeforeVote()
+{
+    FakeMmio mmio;
+    mmio.Reset();
+    Iris2Power power;
+    Iris2Power::MmioOps ops;
+    CHECK(BringUp720(&power, &mmio, &ops, true));
+    CHECK_EQ(Iris2Power::kOk, power.SetOppLevel(1), "rise to opp 1");
+    CHECK_EQ(1, power.CurrentOpp(), "current opp 1");
+
+    /* Falling to 0: latch L=0x25 first, and only then drop the vote to LOW_SVS. */
+    mmio.vote_calls = 0;
+    mmio.vote_seq = 0;
+    mmio.lval_seq = 0;
+    mmio.latch_seq = 0;
+    CHECK_EQ(Iris2Power::kOk, power.SetOppLevel(0), "fall to opp 0");
+    CHECK(mmio.lval_seq != 0u);
+    CHECK(mmio.latch_seq != 0u);
+    CHECK(mmio.vote_seq != 0u);
+    CHECK(mmio.latch_seq < mmio.vote_seq);
+    CHECK_EQ(0x25u, mmio.Load(Iris2Power::kVideoPll0LVal), "L back to 0x25");
+    CHECK_EQ(0x8000u, mmio.Load(Iris2Power::kVideoPll0AlphaVal), "alpha back to 0x8000");
+    CHECK_EQ(1u, mmio.vote_calls, "one vote down");
+    CHECK_EQ(64u, mmio.vote_mmcx, "mmcx LOW_SVS");
+    CHECK_EQ(128u, mmio.vote_mx, "mx LOW_SVS");
+    CHECK_EQ(0, power.CurrentOpp(), "current opp 0");
+}
+
+void TestOppVoteRefusalIsAZeroWriteLine()
+{
+    FakeMmio mmio;
+    mmio.Reset();
+    Iris2Power power;
+    Iris2Power::MmioOps ops;
+    CHECK(BringUp720(&power, &mmio, &ops, true));
+
+    /* -6 (level unsupported) and -16 (both Active TCS busy) are the two real refusals. */
+    const int32_t rcs[2] = {-6, -16};
+    for (uint32_t i = 0; i < 2u; ++i) {
+        mmio.vote_rc = rcs[i];
+        mmio.vote_calls = 0;
+        mmio.lval_seq = 0;
+        mmio.latch_seq = 0;
+        const uint32_t writes_before = mmio.writes;
+        const uint32_t mode_before = mmio.Load(Iris2Power::kVideoPll0Mode);
+        const uint32_t alpha_before = mmio.Load(Iris2Power::kVideoPll0AlphaVal);
+        CHECK_EQ(rcs[i], power.SetOppLevel(3), "vote refusal returned verbatim");
+        CHECK_EQ(writes_before, mmio.writes, "not one register write on vote refusal");
+        CHECK_EQ(0u, mmio.lval_seq, "no PLL_L_VAL write on vote refusal");
+        CHECK_EQ(mode_before, mmio.Load(Iris2Power::kVideoPll0Mode), "MODE untouched");
+        CHECK_EQ(alpha_before, mmio.Load(Iris2Power::kVideoPll0AlphaVal), "ALPHA untouched");
+        CHECK_EQ(0x25u, mmio.Load(Iris2Power::kVideoPll0LVal), "L still 720 MHz");
+        CHECK_EQ(0, power.CurrentOpp(), "current opp still 0");
+        CHECK_EQ(rcs[i], power.LastOppError(), "last_opp_err carries the verdict");
+    }
+    mmio.vote_rc = 0;
+
+    /* No vote callback at all: opp 0 still works (no rail needed), everything above it is
+     * refused rather than clocked up with no rail behind it. */
+    FakeMmio bare;
+    bare.Reset();
+    Iris2Power noVote;
+    Iris2Power::MmioOps bareOps;
+    CHECK(BringUp720(&noVote, &bare, &bareOps, false));
+    CHECK_EQ(Iris2Power::kOk, noVote.SetOppLevel(0), "720 needs no vote");
+    const uint32_t writes_bare = bare.writes;
+    CHECK_EQ(Iris2Power::kErrNoVoltageVote, noVote.SetOppLevel(1), "no-vote refusal");
+    CHECK_EQ(writes_bare, bare.writes, "no-vote refusal writes nothing");
+    CHECK_EQ(0, noVote.CurrentOpp(), "no-vote current opp 0");
+
+    /* Argument and state checks. */
+    CHECK_EQ(Iris2Power::kErrArgument, noVote.SetOppLevel(4), "level above the table");
+    Iris2Power off;
+    FakeMmio offmmio;
+    offmmio.Reset();
+    Iris2Power::MmioOps offOps = OppOps(&offmmio, true);
+    CHECK(off.Init(&offOps));
+    CHECK_EQ(Iris2Power::kErrInvalidState, off.SetOppLevel(1), "SetOppLevel before PowerOn");
+}
+
+void TestOppPllLatchRollback()
+{
+    FakeMmio mmio;
+    mmio.Reset();
+    Iris2Power power;
+    Iris2Power::MmioOps ops;
+    CHECK(BringUp720(&power, &mmio, &ops, true));
+
+    /* NOM's L value never locks: the latch poll times out, and the class must put the PLL
+     * back on 0x25/0x8000 instead of leaving an unverified corner programmed. */
+    mmio.bad_l = 0x45u;
+    const uint32_t writes_before = mmio.writes;
+    CHECK_EQ(Iris2Power::kErrClockTimeout, power.SetOppLevel(3), "PLL never locks");
+    CHECK(mmio.writes > writes_before);
+    CHECK_EQ(0x25u, mmio.Load(Iris2Power::kVideoPll0LVal), "rolled back to L=0x25");
+    CHECK_EQ(0x8000u, mmio.Load(Iris2Power::kVideoPll0AlphaVal), "rolled back to alpha=0x8000");
+    CHECK_EQ(1u, (mmio.Load(Iris2Power::kVideoPll0Mode) & Iris2Power::kPllLockDet) ? 1u : 0u,
+             "rollback corner locks again");
+    CHECK_EQ(0, power.CurrentOpp(), "current opp back to 0");
+    CHECK_EQ(Iris2Power::kErrClockTimeout, power.LastOppError(), "error preserved");
+}
+
+void TestPowerOffClearsVotes()
+{
+    FakeMmio mmio;
+    mmio.Reset();
+    Iris2Power power;
+    Iris2Power::MmioOps ops;
+    CHECK(BringUp720(&power, &mmio, &ops, true));
+    CHECK_EQ(Iris2Power::kOk, power.SetOppLevel(1), "rise to opp 1");
+    CHECK_EQ(1u, mmio.vote_calls, "one vote on the way up");
+
+    mmio.writes = 0;
+    CHECK_EQ(Iris2Power::kOk, power.PowerOff(), "PowerOff");
+    CHECK_EQ(1u, mmio.clear_calls, "PowerOff releases Video's votes");
+    CHECK_EQ(0, power.CurrentOpp(), "opp reset to 0 after power-off");
+    CHECK_EQ(13u, mmio.writes, "power-off write count unchanged by the clear callback");
+
+    /* Down and out: no clock switch is possible until the next PowerOn. */
+    const uint32_t writes_after = mmio.writes;
+    CHECK_EQ(Iris2Power::kErrInvalidState, power.SetOppLevel(1), "SetOppLevel after PowerOff");
+    CHECK_EQ(writes_after, mmio.writes, "refused switch writes nothing");
 }
 
 /* ============================================================================================
@@ -787,9 +1260,10 @@ constexpr uint32_t kSmmuBase = 0x80000u;   /* 128 pages * 4096 from IDR1.NUMPAGE
 constexpr uint64_t kFakePagePaBase = 0x20000000ull;
 
 struct FakeSmmu {
-    /* 1 root + 1 L2 + 9 L3 is what the v137 16 MiB scatter mapping needs; 40 leaves headroom for
-     * the reuse test without a reallocation dance. */
-    static constexpr uint32_t kMaxPages = 40;
+    /* 1 root + 1 L2 + 9 L3 is what the v137 16 MiB scatter mapping needs. v152 needs a lot more:
+     * a pooled 4K session holds 20 x 3060 pages = 239 MiB of IOVA at once, i.e. ~121 L3 tables
+     * (+ the root and one L2), so 192 is the "20 surfaces live" peak with headroom. */
+    static constexpr uint32_t kMaxPages = 192;
 
     uint8_t regs[Iris2Smmu::kSmmuSize];
     uint8_t page_mem[kMaxPages][4096];
@@ -805,6 +1279,19 @@ struct FakeSmmu {
     UINT32 gr0_tlbi;
     UINT32 gr0_sync;
     UINT32 cb_tlbi;
+    /* v152 ordering trace: the empty-L3 reclaim must reach free_page() *after* the global
+     * invalidate, and a pair of counters cannot express "after". Appended in issue order. */
+    enum : uint8_t { kEvCbTlbi = 1, kEvGr0Tlbi = 2, kEvGr0Sync = 3, kEvFreePage = 4 };
+    static constexpr uint32_t kMaxEvents = 64;
+    uint8_t events[kMaxEvents];
+    uint32_t event_count;
+
+    void Event(uint8_t code)
+    {
+        if (event_count < kMaxEvents) {
+            events[event_count++] = code;
+        }
+    }
 
     void Reset()
     {
@@ -822,6 +1309,8 @@ struct FakeSmmu {
         gr0_tlbi = 0;
         gr0_sync = 0;
         cb_tlbi = 0;
+        memset(events, 0, sizeof(events));
+        event_count = 0;
 
         /* Board geometry: 96 SMRs, 74 context banks, 128 pages, 4 KiB tables, S1 only. */
         Put32(&regs[Iris2Smmu::kRegIdr0], 0x40000000u | 96u);
@@ -867,8 +1356,10 @@ void SmmuWrite32(void *ctx, uint64_t off, uint32_t val)
     }
     if (off == Iris2Smmu::kRegGr0TlbiAllNsnh) {
         ++f->gr0_tlbi;
+        f->Event(FakeSmmu::kEvGr0Tlbi);
     } else if (off == Iris2Smmu::kRegGr0TlbGSync) {
         ++f->gr0_sync;
+        f->Event(FakeSmmu::kEvGr0Sync);
     }
     if (off >= kSmmuBase) {
         const uint64_t rel = (off - kSmmuBase) % 0x1000u;
@@ -881,6 +1372,7 @@ void SmmuWrite32(void *ctx, uint64_t off, uint32_t val)
         if (rel == Iris2Smmu::kCbS1TlbiAll) {
             f->tlb_active = true;
             ++f->cb_tlbi;
+            f->Event(FakeSmmu::kEvCbTlbi);
         } else if (rel == Iris2Smmu::kCbTlbSync) {
             f->tlb_active = false;
         }
@@ -924,6 +1416,7 @@ void SmmuFreePage(void *ctx, void *va, uint64_t pa)
             reinterpret_cast<void *>(f->page_mem[i]) == va) {
             f->page_used[i] = false;
             ++f->freed;
+            f->Event(FakeSmmu::kEvFreePage);
             return;
         }
     }
@@ -946,6 +1439,18 @@ Iris2Smmu::SmmuOps MakeSmmuOps()
     ops.free_page = &SmmuFreePage;
     ops.cache_clean = &SmmuCacheClean;
     return ops;
+}
+
+/* Position of the first `code` event at or after `from`, or -1: the v152 reclaim reads the trace
+ * as an order ("free_page after the global invalidate"), not as a count. */
+int EventIndex(const FakeSmmu &f, uint8_t code, uint32_t from = 0)
+{
+    for (uint32_t i = from; i < f.event_count; ++i) {
+        if (f.events[i] == code) {
+            return int(i);
+        }
+    }
+    return -1;
 }
 
 /* Translate a physical address in the fake page pool to host memory (the test's own PA map). */
@@ -1375,9 +1880,9 @@ void TestSmmuScatterMap()
 {
     FillScatterPas();
 
-    /* The capacity headroom 1080p/4K needs: 512 x 2 MiB = 1 GiB of coverable IOVA. */
-    CHECK_EQ(512u, Iris2Smmu::kMaxL3, "kMaxL3 = 512 (1 GiB coverable)");
-    CHECK_EQ(256u, Iris2Smmu::kMaxMappings, "kMaxMappings = 256");
+    /* v153: 1024 x 2 MiB = 2 GiB coverable IOVA, 512 live ranges for multi-session 4K concurrency. */
+    CHECK_EQ(1024u, Iris2Smmu::kMaxL3, "kMaxL3 = 1024 (2 GiB coverable)");
+    CHECK_EQ(512u, Iris2Smmu::kMaxMappings, "kMaxMappings = 512");
     CHECK_EQ(4u, Iris2Smmu::kMaxL2, "kMaxL2 still covers the whole window");
 
     PopulateForeignState(&g_smmu);
@@ -1547,8 +2052,13 @@ void TestSmmuScatterIovaReuse()
                  "cycle last leaf");
         CHECK_EQ(Iris2Smmu::kOk, smmu.Unmap(again, kScatterBytes), "cycle unmap");
         CHECK_EQ(1u, smmu.LiveMappings(), "cycle released");
-        /* The same 9 L3 tables keep being reused: the page-table budget does not grow either. */
-        CHECK_EQ(9u, smmu.L3Tables(), "no page-table growth across cycles");
+        /* v152: the 8 L3 tables the scatter run owned are empty after the unmap, so Unmap()
+         * reclaims them and only the ucregion's own table survives; the next cycle allocates its
+         * 8 again from the freed slots. The page-table budget is a concurrent bound either way:
+         * nine tables live at the peak, never more. */
+        CHECK_EQ(1u, smmu.L3Tables(), "cycle L3 tables reclaimed, the ucregion's kept");
+        CHECK_EQ(1u + smmu.L2Tables() + smmu.L3Tables(),
+                 g_smmu.allocated - g_smmu.freed, "no page-table page leaked across cycles");
     }
 
     /* A plain Map() sees the same free gap, so both allocators stay consistent. */
@@ -1562,6 +2072,198 @@ void TestSmmuScatterIovaReuse()
     smmu.Teardown();
     CHECK(!g_smmu.oob);
     CHECK_EQ(allocated, g_smmu.freed, "every table returned");
+}
+
+/* ============================================================================================
+ * 3c. v152: empty-L3 page-table reclaim
+ * ========================================================================================== */
+
+constexpr uint32_t kPoolSurfaces = 20u;   /* IOSurfaces a pooled 4K session keeps mapped */
+constexpr uint32_t kSurfacePages = 3060u; /* 12.53 MB per 4K surface / DPB */
+constexpr uint32_t kSurfaceBytes = kSurfacePages * 0x1000u;
+static uint64_t g_surface_pa[kSurfacePages];
+
+/* Ten rounds of "map a session's worth of 4K surfaces, then unmap all of them".
+ *
+ * The arithmetic that makes this the regression test: 20 x 3060 pages = 61200 pages = 239 MiB of
+ * IOVA, i.e. ~121 L3 tables live at the peak (~7 per surface, shared between neighbours). Before
+ * v152 Unmap() never returned an L3, so the tables accumulated round after round and round 5 hit
+ * kErrTableFull with kMaxL3 = 512 - while all 512 of them were empty. Ten rounds pass only if
+ * every round starts from the same page-table footprint, so the assertions are exact after each
+ * round: L3Tables() == 0, LiveMappings() == 0, and live page count == root + the retained L2s. */
+void TestSmmuL3ReclaimStress()
+{
+    PopulateForeignState(&g_smmu);
+    Iris2Smmu::SmmuOps ops = MakeSmmuOps();
+    ops.ctx = &g_smmu;
+
+    Iris2Smmu smmu;
+    CHECK(smmu.Init(false, &ops));
+    CHECK(!g_smmu.oob);
+    const uint64_t root = smmu.RootPa();
+    CHECK_EQ(1u, g_smmu.allocated - g_smmu.freed, "initial footprint = the root table only");
+
+    UINT32 peak0 = 0;
+    uint32_t live0 = 0;
+
+    for (uint32_t round = 0; round < 10u; ++round) {
+        uint32_t iovas[kPoolSurfaces] = {};
+        for (uint32_t b = 0; b < kPoolSurfaces; ++b) {
+            /* Distinct, 4 KiB-aligned, deliberately non-contiguous physical pages: exactly the
+             * list MapScatter() gets from the kernel for a fragmented 12.53 MB surface. */
+            const uint64_t base_pa = 0x0000000080000000ull + (uint64_t(b) << 28);
+            for (uint32_t i = 0; i < kSurfacePages; ++i) {
+                g_surface_pa[i] = base_pa + uint64_t(i) * 0x3000ull;
+            }
+            CHECK_EQ(Iris2Smmu::kOk, smmu.MapScatter(g_surface_pa, kSurfacePages, &iovas[b]),
+                     "round MapScatter(3060 pages, 12.53 MB)");
+            CHECK(!g_smmu.oob);
+            if (b == 0u) {
+                /* First fit: every round reuses the window base and the same physical pages. */
+                CHECK_EQ(Iris2Smmu::kIovaBase, iovas[b], "surface 0 lands at the window base");
+                CHECK_EQ(Iris2Smmu::kLeafUnpriv | base_pa,
+                         WalkIova(&g_smmu, root, iovas[b]).l3, "surface 0's first leaf");
+            }
+        }
+        CHECK_EQ(kPoolSurfaces, smmu.LiveMappings(), "20 live mapping records");
+
+        const UINT32 peak = smmu.L3Tables();
+        if (round == 0u) {
+            peak0 = peak;
+            printf("  reclaim: 20 x 3060 pages -> %u L3 tables live at the peak\n",
+                   (unsigned)peak);
+            /* 61200 pages starting 2 MiB aligned = 120 windows; allow the neighbours' rounding. */
+            CHECK(peak >= 119u && peak <= 121u);
+            /* One round fits the budget, ten rounds do not: that is the whole point. */
+            CHECK(peak < Iris2Smmu::kMaxL3);
+            CHECK(peak * 10u > Iris2Smmu::kMaxL3);
+        } else {
+            CHECK_EQ(peak0, peak, "identical peak L3 usage in every round (nothing carried over)");
+        }
+
+        for (uint32_t b = 0; b < kPoolSurfaces; ++b) {
+            CHECK_EQ(Iris2Smmu::kOk, smmu.Unmap(iovas[b], kSurfaceBytes),
+                     "round Unmap(3060 pages)");
+        }
+        CHECK(!g_smmu.oob);
+
+        /* Exact, not "small enough". */
+        CHECK_EQ(0u, smmu.L3Tables(), "every emptied L3 returned to the allocator");
+        CHECK_EQ(0u, smmu.LiveMappings(), "every mapping record released");
+        CHECK_EQ(1u + smmu.L2Tables() + smmu.L3Tables(),
+                 g_smmu.allocated - g_smmu.freed, "no page-table page leaked");
+        CHECK_EQ(1u, smmu.L2Tables(), "the L1 slot's L2 is retained and reused, not leaked");
+        if (round == 0u) {
+            live0 = g_smmu.allocated - g_smmu.freed;
+            CHECK_EQ(2u, live0, "footprint is back to root + one L2");
+        } else {
+            CHECK_EQ(live0, g_smmu.allocated - g_smmu.freed,
+                     "identical footprint after every round");
+        }
+    }
+
+    /* The retained root + L2 are the only allocations left, and Teardown returns exactly those -
+     * the 10 rounds' 1200 L3 allocations must not leave a single double free behind either. */
+    CHECK_EQ(2u, g_smmu.allocated - g_smmu.freed, "nothing but root + L2 is live");
+    const uint32_t allocated = g_smmu.allocated;
+    smmu.Teardown();
+    CHECK(!g_smmu.oob);
+    CHECK_EQ(allocated, g_smmu.freed, "every page table returned by Teardown too");
+}
+
+/* One L3 table is shared by every mapping inside its 2 MiB window, so the all-zero test has to
+ * keep a table that still has a live leaf elsewhere in that window - reclaiming it would silently
+ * unmap the other buffer. And when the last leaf does go, the release has to happen *after* the
+ * global invalidate: a page handed back while the walk cache can still serve it corrupts whatever
+ * allocates it next. */
+void TestSmmuL3SharedRangeNotReclaimed()
+{
+    PopulateForeignState(&g_smmu);
+    Iris2Smmu::SmmuOps ops = MakeSmmuOps();
+    ops.ctx = &g_smmu;
+
+    Iris2Smmu smmu;
+    CHECK(smmu.Init(false, &ops));
+    CHECK(!g_smmu.oob);
+    const uint64_t root = smmu.RootPa();
+
+    const uint32_t kHalf = 16u;              /* 16 pages at each end of the 2 MiB window */
+    const uint32_t kGap = 512u - 2u * kHalf; /* the 480 pages in between */
+    const uint64_t pa_a = 0x0000000120000000ull;
+    const uint64_t pa_b = 0x0000000128000000ull;
+    const uint64_t pa_gap = 0x0000000130000000ull;
+    const UINT64 leaf_a = Iris2Smmu::kLeafUnpriv | pa_a;
+    const UINT64 leaf_b = Iris2Smmu::kLeafUnpriv | pa_b;
+
+    uint32_t a = 0;
+    CHECK_EQ(Iris2Smmu::kOk, smmu.Map(pa_a, kHalf * 0x1000u, &a), "A: first 16 pages");
+    CHECK_EQ(Iris2Smmu::kIovaBase, a, "A lands at the window base");
+    uint32_t gap = 0;
+    CHECK_EQ(Iris2Smmu::kOk, smmu.Map(pa_gap, kGap * 0x1000u, &gap), "480 pages in between");
+    CHECK_EQ(Iris2Smmu::kIovaBase + kHalf * 0x1000u, gap, "contiguous after A");
+    uint32_t b = 0;
+    CHECK_EQ(Iris2Smmu::kOk, smmu.Map(pa_b, kHalf * 0x1000u, &b), "B: last 16 pages");
+    CHECK_EQ(Iris2Smmu::kIovaBase + 0x1F0000u, b, "B: last 16 pages of the same 2 MiB");
+    CHECK_EQ(1u, smmu.L3Tables(), "A, the filler and B share exactly one L3 table");
+    CHECK_EQ(leaf_a, WalkIova(&g_smmu, root, a).l3, "A leaf");
+    CHECK_EQ(leaf_b, WalkIova(&g_smmu, root, b).l3, "B leaf");
+    CHECK_EQ(Iris2Smmu::kLeafUnpriv | (pa_b + 0xF000u),
+             WalkIova(&g_smmu, root, b + 0xF000u).l3, "B's last leaf");
+
+    /* 16 of the table's 512 PTEs go; the other 496 keep it alive. */
+    const uint32_t freed_before_a = g_smmu.freed;
+    CHECK_EQ(Iris2Smmu::kOk, smmu.Unmap(a, kHalf * 0x1000u), "Unmap A");
+    CHECK_EQ(1u, smmu.L3Tables(), "a shared L3 is never reclaimed");
+    CHECK_EQ(freed_before_a, g_smmu.freed, "no page released while B is live");
+    CHECK_EQ(0u, WalkIova(&g_smmu, root, a).l3, "A leaf cleared");
+    CHECK_EQ(leaf_b, WalkIova(&g_smmu, root, b).l3, "B leaf untouched");
+    CHECK_EQ(Iris2Smmu::kLeafUnpriv | (pa_b + 0xF000u),
+             WalkIova(&g_smmu, root, b + 0xF000u).l3, "B's last leaf untouched");
+
+    /* Still B's 16 leaves in the table, so the middle 480 pages going changes nothing. */
+    CHECK_EQ(Iris2Smmu::kOk, smmu.Unmap(gap, kGap * 0x1000u), "Unmap the middle");
+    CHECK_EQ(1u, smmu.L3Tables(), "B alone keeps the table alive");
+    CHECK_EQ(freed_before_a, g_smmu.freed, "still no page released");
+
+    /* The last leaf. The parent descriptor is dropped before the invalidate, the page is released
+     * after it - asserted from the issue-order trace, not from a counter. */
+    g_smmu.event_count = 0;
+    const uint32_t freed_before_b = g_smmu.freed;
+    CHECK_EQ(Iris2Smmu::kOk, smmu.Unmap(b, kHalf * 0x1000u), "Unmap B (last leaf)");
+    CHECK_EQ(0u, smmu.L3Tables(), "the emptied L3 is reclaimed");
+    CHECK_EQ(freed_before_b + 1u, g_smmu.freed, "exactly one page returned");
+    CHECK_EQ(0u, smmu.LiveMappings(), "no mapping record left");
+
+    const int free_at = EventIndex(g_smmu, FakeSmmu::kEvFreePage);
+    const int cb_at = EventIndex(g_smmu, FakeSmmu::kEvCbTlbi);
+    const int gr0_at = EventIndex(g_smmu, FakeSmmu::kEvGr0Tlbi);
+    const int sync_at = EventIndex(g_smmu, FakeSmmu::kEvGr0Sync);
+    CHECK(free_at >= 0);
+    /* per-bank TLBIALL, the global TLBIALLNSNH (walk cache) and the sTLBGSYNC it drains must all
+     * be issued before free_page: anything else hands the walker a page it can still reference. */
+    CHECK(cb_at >= 0 && cb_at < free_at);
+    CHECK(gr0_at >= 0 && gr0_at < free_at);
+    CHECK(sync_at >= 0 && sync_at < free_at);
+
+    /* The parent descriptor is gone as well: a walk from the root now stops at the L2. */
+    const PageWalk dead = WalkIova(&g_smmu, root, b);
+    CHECK_EQ(0u, dead.l2, "parent L2 descriptor cleared");
+    CHECK_EQ(0u, dead.l3, "no leaf reachable through the freed window");
+
+    /* swap-remove left l3_ dense: the same window maps again on a fresh L3 page and walks. */
+    uint32_t again = 0;
+    CHECK_EQ(Iris2Smmu::kOk, smmu.Map(pa_b, kHalf * 0x1000u, &again), "remap after the reclaim");
+    CHECK_EQ(Iris2Smmu::kIovaBase, again, "first fit hands the window base back");
+    CHECK_EQ(1u, smmu.L3Tables(), "one fresh L3 table for the remap");
+    CHECK_EQ(leaf_b, WalkIova(&g_smmu, root, again).l3, "the remapped window walks again");
+    CHECK_EQ(Iris2Smmu::kOk, smmu.Unmap(again, kHalf * 0x1000u), "release the remap");
+    CHECK_EQ(0u, smmu.L3Tables(), "and it is reclaimed again");
+    CHECK_EQ(0u, smmu.LiveMappings(), "no record left");
+
+    const uint32_t allocated = g_smmu.allocated;
+    smmu.Teardown();
+    CHECK(!g_smmu.oob);
+    CHECK_EQ(allocated, g_smmu.freed, "every table returned, no reclaimed L3 freed twice");
 }
 
 /* ============================================================================================
@@ -1602,6 +2304,14 @@ int main()
     TestPowerOnSequence();
     TestPowerOffSequence();
     TestPowerGdscTimeout();
+    TestBoostMvs0Clock720M();
+    TestOppTable();
+    TestClockSnapshot();
+    TestOppRiseVotesBeforePll();
+    TestOppFallLatchesBeforeVote();
+    TestOppVoteRefusalIsAZeroWriteLine();
+    TestOppPllLatchRollback();
+    TestPowerOffClearsVotes();
 
     TestPasSplitImage();
     TestPasSingleFileAndPrelinked();
@@ -1614,6 +2324,8 @@ int main()
     TestSmmuScatterMap();
     TestSmmuScatterBypassRefused();
     TestSmmuScatterIovaReuse();
+    TestSmmuL3ReclaimStress();
+    TestSmmuL3SharedRangeNotReclaimed();
 
     TestHostInjectionContract();
 

@@ -11,6 +11,11 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
+/* The one authority for the two ARC rails this driver votes (mmcx.lvl + mx.lvl). It rides
+ * in libDaguCommon.a, which the kernel force-loads, so this is a link-time dependency and
+ * not a second copy of the RPMh sequence. Include path: package/common (on the video
+ * builder's include list). */
+#include "qcom/DaguRpmh.h"
 #endif
 
 namespace dagu_video {
@@ -91,8 +96,29 @@ void PowerDelayUs(void *, UINT32 us)
     IODelay(us);
 }
 
+/* The two rail votes, in ONE Active-TCS transaction (DaguRpmh::VoteArcBatch). A zero return
+ * means the AOP owns the corner; anything else is returned to SetOppLevel verbatim, which is
+ * what keeps the PLL from being written when the rail was refused. */
+INT32 PowerVoteOpp(void *, UINT32 mmcx_vlvl, UINT32 mx_vlvl)
+{
+    const dagu_qcom::RpmhArcVote votes[2] = {
+        {"mmcx.lvl", mmcx_vlvl},
+        {"mx.lvl", mx_vlvl},
+    };
+    return dagu_qcom::VoteArcBatch(dagu_qcom::RpmhClient::kVideo, votes, 2u);
+}
+
+/* PowerOff(): release Video's votes and let the aggregate fall back to every other client's
+ * max. Never a raw write: another client (Audio's ADSP, the display) may still need a corner. */
+void PowerClearOpp(void *)
+{
+    (void)dagu_qcom::ClearClientVotes(dagu_qcom::RpmhClient::kVideo);
+}
+
 /* Constant-initialised (it is a POD of function pointers): no _GLOBAL__sub_I_, no guard. */
-constexpr Iris2Power::MmioOps kPowerKernelOps = {&PowerRead32Reg, &PowerWrite32Reg, &PowerDelayUs, nullptr};
+constexpr Iris2Power::MmioOps kPowerKernelOps = {&PowerRead32Reg, &PowerWrite32Reg,
+                                                 &PowerDelayUs,   &PowerVoteOpp,
+                                                 &PowerClearOpp,  nullptr};
 #endif  // !DAGU_VIDEO_HOST_TEST
 
 }  // namespace
@@ -104,6 +130,8 @@ bool Iris2Power::Init(const MmioOps *ops)
     on_steps_ = 0;
     off_steps_ = 0;
     ops_ = nullptr;
+    current_opp_ = 0u;
+    last_opp_err_ = kOk;
 
     if (ops) {
         if (!ops->read32 || !ops->write32 || !ops->delay_us) {
@@ -372,6 +400,270 @@ int Iris2Power::PowerOn()
     return kOk;
 }
 
+/* ------------------------------------------------------ CLOCK BOOST (videocc-kona.c) --- */
+int Iris2Power::BoostMvs0Clock720M()
+{
+    if (!Valid()) {
+        return kErrNotInitialised;
+    }
+    if (!powered_) {
+        return kErrInvalidState;
+    }
+
+    /* 1. Configure & enable video_pll0 (CLK_ALPHA_PLL_TYPE_LUCID, videocc-kona.c:120-131,
+     *    clk-alpha-pll.c:2059-2174). If already running (OPMODE.RUN && MODE.OUTCTRL), skip
+     *    re-programming so repeated calls stay glitch-free. */
+    const UINT32 mode_before = Read(kVideoPll0Mode);
+    const UINT32 opmode_before = Read(kVideoPll0Opmode);
+    const bool already_on =
+        ((opmode_before & kPllOpmodeRun) != 0u) && ((mode_before & kPllOutCtrl) != 0u);
+    if (!already_on) {
+        Write(kVideoPll0LVal, 0x25u);          /* 37 + 0.5 = 37.5 * 19.2 MHz = 720 MHz */
+        Write(kVideoPll0CalLVal, 0x44u);
+        Write(kVideoPll0AlphaVal, 0x8000u);
+        Write(kVideoPll0ConfigCtl, 0x20485699u);
+        Write(kVideoPll0ConfigCtlU, 0x00002261u);
+        Write(kVideoPll0ConfigCtlU1, 0x329A699Cu);
+        Write(kVideoPll0UserCtlU, 0x00000805u);
+
+        UINT32 mode = Read(kVideoPll0Mode);
+        mode |= kPllUpdateBypass;
+        mode &= ~kPllOutCtrl;
+        Write(kVideoPll0Mode, mode);
+        Write(kVideoPll0Opmode, kPllOpmodeStandby);
+        /* Place PLL in STANDBY (RESET_N=1), then RUN and wait for LOCK_DET. */
+        mode |= kPllResetN;
+        Write(kVideoPll0Mode, mode);
+        Write(kVideoPll0Opmode, kPllOpmodeRun);
+
+        if (PollBits(kVideoPll0Mode, kPllLockDet, kPllLockDet, kPllPollTries, 1u) != kOk) {
+            last_clk_ = Read(kVideoPll0Mode);
+            return kErrClockTimeout;
+        }
+        Write(kVideoPll0UserCtl, Read(kVideoPll0UserCtl) | kPllOutMask);
+        Write(kVideoPll0Mode, Read(kVideoPll0Mode) | kPllOutCtrl);
+    }
+
+    /* 2. Switch video_cc_mvs0_clk_src from XO (src=0) to video_pll0 (src=1, pre_div=1,
+     *    HW_CLK_CTRL_MODE=1), per videocc-kona.c:277-304 and clk-rcg2.c:526-560. */
+    UINT32 cfg = Read(kVideoCcMvs0CfgRcgr);
+    cfg = (cfg & ~kRcgCfgMask) | kRcgCfgPll0Div1;
+    Write(kVideoCcMvs0CfgRcgr, cfg);
+
+    Write(kVideoCcMvs0CmdRcgr, Read(kVideoCcMvs0CmdRcgr) | kRcgCmdUpdate);
+    if (PollBits(kVideoCcMvs0CmdRcgr, kRcgCmdUpdate, 0u, kRcgPollTries, 1u) != kOk) {
+        last_clk_ = Read(kVideoCcMvs0CmdRcgr);
+        return kErrClockTimeout;
+    }
+
+    last_clk_ = Read(kVideoCcMvs0CfgRcgr);
+    /* The initial startup corner: 720 MHz is VDD_LOWER/LOW_SVS, the rail the boot chain has
+     * already voted, so this path needs no ARC transaction (same as before this change). */
+    current_opp_ = 0u;
+    last_opp_err_ = kOk;
+    return kOk;
+}
+
+/* --------------------------------------------------------- MULTI-CORNER OPP --- */
+
+bool Iris2Power::PllLatchedAt(const Iris2OppEntry &target) const
+{
+    if (!ops_ || !ops_->read32) {
+        return false;
+    }
+    if (ops_->read32(ops_->ctx, kVideoPll0LVal) != target.pll_l) {
+        return false;
+    }
+    if (ops_->read32(ops_->ctx, kVideoPll0AlphaVal) != target.pll_alpha) {
+        return false;
+    }
+    const UINT32 mode = ops_->read32(ops_->ctx, kVideoPll0Mode);
+    return ((mode & kPllLockDet) != 0u) && ((mode & kPllUpdate) == 0u) &&
+           ((mode & kPllOutCtrl) != 0u);
+}
+
+/* Lucid dynamic update, exactly alpha_pll_lucid_set_rate (clk-alpha-pll.c:2283-2328):
+ * program L and alpha while the PLL keeps running, then latch through PLL_UPDATE and wait
+ * for ALPHA_PLL_ACK_LATCH. The PLL is never put back into STANDBY and CFG_RCGR is never
+ * rewritten, which is what makes the switch glitch-free for a live session.
+ *
+ * Readback is part of the contract, not a nicety: an ACK that arrives for a value the
+ * hardware did not keep would otherwise be indistinguishable from success. */
+int Iris2Power::ProgramPllDynamic(const Iris2OppEntry &target)
+{
+    const UINT32 opmode = Read(kVideoPll0Opmode);
+    if ((opmode & kPllOpmodeRun) == 0u) {
+        /* Nothing to latch into: the PLL was never enabled (BoostMvs0Clock720M owns that
+         * step). Refuse instead of spinning on LOCK_DET that cannot assert. */
+        return kErrInvalidState;
+    }
+
+    Write(kVideoPll0LVal, target.pll_l);
+    Write(kVideoPll0AlphaVal, target.pll_alpha);
+
+    const UINT32 mode = Read(kVideoPll0Mode);
+    Write(kVideoPll0Mode, mode | kPllUpdate);
+    /* "Wait for 2 reference cycles before checking the ACK bit" (clk-alpha-pll.c:2312). */
+    Delay(1);
+    if (PollBits(kVideoPll0Mode, kPllAckLatch, kPllAckLatch, kPllPollTries, 1u) != kOk) {
+        last_clk_ = Read(kVideoPll0Mode);
+        return kErrClockTimeout;
+    }
+    Write(kVideoPll0Mode, Read(kVideoPll0Mode) & ~kPllUpdate);
+    if (PollBits(kVideoPll0Mode, kPllAckLatch, 0u, kPllPollTries, 1u) != kOk) {
+        last_clk_ = Read(kVideoPll0Mode);
+        return kErrClockTimeout;
+    }
+    if (PollBits(kVideoPll0Mode, kPllLockDet, kPllLockDet, kPllPollTries, 1u) != kOk) {
+        last_clk_ = Read(kVideoPll0Mode);
+        return kErrClockTimeout;
+    }
+    /* "Wait for PLL output to stabilize" (clk-alpha-pll.c:2327). */
+    Delay(100u);
+
+    /* Post-latch verification: the values stuck, the PLL kept its output and the RCG is
+     * still on video_pll0 with CMD_UPDATE drained (a pending update means the switch never
+     * took effect even though the PLL acked). */
+    if (Read(kVideoPll0LVal) != target.pll_l ||
+        Read(kVideoPll0AlphaVal) != target.pll_alpha) {
+        return kErrInvalidState;
+    }
+    const UINT32 mode_after = Read(kVideoPll0Mode);
+    if ((mode_after & kPllLockDet) == 0u || (mode_after & kPllUpdate) != 0u ||
+        (mode_after & kPllOutCtrl) == 0u) {
+        return kErrInvalidState;
+    }
+    if ((Read(kVideoCcMvs0CfgRcgr) & kRcgCfgMask) != kRcgCfgPll0Div1) {
+        return kErrInvalidState;
+    }
+    if ((Read(kVideoCcMvs0CmdRcgr) & kRcgCmdUpdate) != 0u) {
+        return kErrInvalidState;
+    }
+    return kOk;
+}
+
+int Iris2Power::SetOppLevel(UINT32 opp_level)
+{
+    if (opp_level >= kIris2OppCount) {
+        last_opp_err_ = kErrArgument;
+        return kErrArgument;
+    }
+    if (!Valid() || !powered_) {
+        last_opp_err_ = kErrInvalidState;
+        return kErrInvalidState;
+    }
+
+    const Iris2OppEntry &target = kIris2OppTable[opp_level];
+    const bool latched = PllLatchedAt(target);
+    if (opp_level == current_opp_ && latched) {
+        last_opp_err_ = kOk;
+        return kOk; /* already there: glitch-free no-op */
+    }
+
+    /* Rising also covers "same corner but the PLL is not latched on it" (an earlier attempt
+     * failed): voting before latching is safe in either direction. */
+    bool rising = false;
+    if (opp_level > current_opp_) {
+        rising = true;
+    } else if (opp_level == current_opp_) {
+        rising = !latched;
+    }
+
+    if (rising) {
+        /* Step 1: the rail, ALWAYS before any PLL register. Level 0 needs no vote (it is the
+         * LOW_SVS corner XBL hands us), every other corner does; without a vote callback we
+         * refuse rather than running a corner with no voltage behind it. */
+        if (opp_level > 0u) {
+            if (!ops_->vote_opp) {
+                last_opp_err_ = kErrNoVoltageVote;
+                return kErrNoVoltageVote;
+            }
+            const int rc = ops_->vote_opp(ops_->ctx, target.mmcx_vlvl, target.mx_vlvl);
+            if (rc != kOk) {
+                /* NOT ONE PLL REGISTER IS WRITTEN on this path: the clock stays at the
+                 * corner the rail already covers, which is the whole safety argument. */
+                last_opp_err_ = rc;
+                return rc;
+            }
+            /* The rails need a moment before the core is clocked faster (same order of
+             * magnitude as the GDSC/branch settle delays in this file). */
+            Delay(50u);
+        }
+
+        /* Step 2: the PLL. */
+        const int rc = ProgramPllDynamic(target);
+        if (rc != kOk) {
+            /* Rollback: put the PLL back on the known-good 720 MHz corner so a failed
+             * attempt cannot leave an unverified L/alpha programmed. If even that fails the
+             * error is reported and current_opp_ keeps its last verified value. */
+            const int back = ProgramPllDynamic(kIris2OppTable[0]);
+            if (back == kOk) {
+                current_opp_ = 0u;
+            }
+            last_opp_err_ = rc;
+            return rc;
+        }
+        current_opp_ = opp_level;
+        last_opp_err_ = kOk;
+        return kOk;
+    }
+
+    /* Falling: clock down FIRST and verify the readback, only then drop Video's own vote.
+     * DaguRpmh aggregates max(all clients), so the lower vote cannot brown out a neighbour
+     * that is still asking for a higher corner. */
+    const int rc = ProgramPllDynamic(target);
+    if (rc != kOk) {
+        /* The rail is still at the higher corner and the clock did not move: safe. */
+        last_opp_err_ = rc;
+        return rc;
+    }
+    if (ops_->vote_opp) {
+        const int vrc = ops_->vote_opp(ops_->ctx, target.mmcx_vlvl, target.mx_vlvl);
+        if (vrc != kOk) {
+            /* The clock is already at the target (a lower rate always runs on a higher
+             * rail), so a refused vote is wasteful, not unsafe. Report it. */
+            last_opp_err_ = vrc;
+            return vrc;
+        }
+    }
+    current_opp_ = opp_level;
+    last_opp_err_ = kOk;
+    return kOk;
+}
+
+bool Iris2Power::ReadClockSnapshot(Iris2ClockSnapshot *out) const
+{
+    if (out == nullptr) {
+        return false;
+    }
+    out->opp = 0u;
+    out->pll_mode = 0u;
+    out->pll_opmode = 0u;
+    out->pll_l = 0u;
+    out->pll_alpha = 0u;
+    out->mvs0_cfg_rcgr = 0u;
+    out->mvs0_cmd_rcgr = 0u;
+    out->mvs0_div = 0u;
+    out->mvs0c_div = 0u;
+    /* Every register below is inside videocc, behind mvs0/mvs0c: reading one while the
+     * block is collapsed faults. So the "is it powered" test is first and unconditional. */
+    if (!Valid() || !powered_ || !ops_->read32) {
+        return false;
+    }
+    out->opp = current_opp_;
+    out->pll_mode = ops_->read32(ops_->ctx, kVideoPll0Mode);
+    out->pll_opmode = ops_->read32(ops_->ctx, kVideoPll0Opmode);
+    out->pll_l = ops_->read32(ops_->ctx, kVideoPll0LVal);
+    out->pll_alpha = ops_->read32(ops_->ctx, kVideoPll0AlphaVal);
+    out->mvs0_cfg_rcgr = ops_->read32(ops_->ctx, kVideoCcMvs0CfgRcgr);
+    out->mvs0_cmd_rcgr = ops_->read32(ops_->ctx, kVideoCcMvs0CmdRcgr);
+    /* The two read-only dividers: 0xd54 (mvs0 -> VPU core) and 0xc54 (mvs0c div2), both
+     * width 2 at shift 0, so the readback is the raw divider field (value 2 == /3). */
+    out->mvs0_div = ops_->read32(ops_->ctx, kVideoCcMvs0Div);
+    out->mvs0c_div = ops_->read32(ops_->ctx, kVideoCcMvs0cDiv2);
+    return true;
+}
+
 /* -------------------------------------------------------------- POWER OFF (HPG 6.1.2) --- */
 int Iris2Power::PowerOffSteps1To4()
 {
@@ -468,6 +760,15 @@ int Iris2Power::PowerOff()
     ++off_steps_;
 
     /* Step 8 (bus unvote) is interconnect-only - see power-on step 1. */
+
+    /* The block is unclocked and both GDSCs are collapsed: give Video's ARC votes back.
+     * This is a DaguRpmh ClearClientVotes, never a raw write, so a neighbour still asking
+     * for a corner keeps it (max aggregation) and the rail only falls when nobody needs it. */
+    if (ops_->clear_opp) {
+        ops_->clear_opp(ops_->ctx);
+    }
+    current_opp_ = 0u;
+    last_opp_err_ = kOk;
 
     powered_ = false;
     return first;

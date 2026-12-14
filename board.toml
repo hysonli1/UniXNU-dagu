@@ -75,12 +75,23 @@ archives         = [
   "dagu/dagu-wifi.py",
   "dagu/dagu-media-audio-hal.py",
   # M1 video decoder (package/Media/Video, scripts/dagu/dagu-media-video.py): nine kernel TUs plus
-  # the generated PAS 9 firmware table -> build/dagu-video/libDaguVideo.a. Both entry points are
-  # only reached through weak imports (dagu_video_late_start from Display/DaguDisplayGlue.cpp,
-  # dagu_video_handle_command from UsbDagu/DaguUsbCdc.cpp), so the script prints the -force_load
-  # fragment configs/dagu_defconfig needs and this list only orders the archive build. `dagu-video`
-  # stays 0: no boot path powers Venus.
+  # the generated PAS 9 firmware table -> build/dagu-video/libDaguVideo.a. Video is a standalone
+  # module: dagu_video_module_init is weak-imported by bsd/kern/bsd_init.c
+  # (patches/xnu/dagu-video-register.patch) and dagu_video_handle_command by UsbDagu/DaguUsbCdc.cpp
+  # -- package/Display/ references neither. So the script prints the -force_load fragment
+  # configs/dagu_defconfig needs and this list only orders the archive build. Through v142 the boot
+  # arg was 0 (no boot path powered Venus); v143 sets it to 1 so the module boots IRIS2 from
+  # bsd_init and publishes AppleD5500 before mediaserverd starts (see kernel_args).
   "dagu/dagu-media-video.py",
+  # M2 video IOKit service (package/Media/Video/services/AppleD5500.cpp -> build/dagu-video-service/
+  # libDaguVideoService.a): AppleD5500 / AppleD5500UserClient register their metaclasses from exactly
+  # one __mod_init_func slot at early boot, which is why the TU is *not* in libDaguVideo.a -- that
+  # archive is gated on zero entries. A separate archive keeps both statements checkable, and the
+  # script prints the -force_load row configs/dagu_defconfig needs for it. Publishing order is what
+  # matters: with boot-arg `dagu-video=1` the service is published from dagu_video_module_init()
+  # during bsd_init, i.e. before mediaplaybackd/videocodecd start, and `video.publish` remains the
+  # on-demand fallback for a boot that does not opt in.
+  "dagu/dagu-media-video-service.py",
 ]
 
 [kernel.embedded_components]
@@ -161,6 +172,15 @@ kernel_args     = [
   "dagu-wifi=1",
   "dagu-wifi-auto=1",
   "wifi-addon=1",
+  # Video decode (package/Media/Video): 1 = dagu_video_module_init() runs from bsd/kern/bsd_init.c
+  # (~t=30s, completely decoupled from Display: it powers IRIS2, boots the firmware, does the PAS 9 /
+  # HFI handshake and publishes the AppleD5500 IOService) BEFORE launchd starts mediaserverd /
+  # mediaplaybackd / videocodecd. Those daemons cache "no AppleD5500" when they start, which is
+  # exactly what v142 hit: publishing on demand later (video.publish at t=1701s) left Photos on the
+  # software path (opens=0). bit1 (=2) would also run the 128x128 self-test; 1 is the production
+  # value. `dagu-video=0` (or dropping the line) restores the old idle boot, and `video.bringup` /
+  # `video.publish` still work on demand either way.
+  "dagu-video=1",
   "no-lc=1",
   "gpu-addon=1",
   "-v",

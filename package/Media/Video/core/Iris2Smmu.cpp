@@ -293,6 +293,7 @@ int Iris2Smmu::AllocTable(Table *table)
     table->used = true;
     table->parent = 0;
     table->index = 0;
+    table->reclaim = false;
     /* The allocator hands back a page that is zeroed in the CPU cache, not yet in DRAM. Its PA is
      * about to be written into TTBR0 / an L1 / an L2 descriptor, and the walker reads DRAM: clean
      * to PoC first or the walk can observe stale contents and fault (v130 ERRLOG2 divergence). */
@@ -300,23 +301,27 @@ int Iris2Smmu::AllocTable(Table *table)
     return kOk;
 }
 
+/* Release every table this instance still holds. A page that Unmap() already reclaimed is not
+ * reachable from here: ReleaseMarkedL3() takes the slot out of l3_ *and* decrements l3_count_ in
+ * the same step that returns the page, so the array never contains a freed page and no L3 can be
+ * freed twice. */
 void Iris2Smmu::FreeTables()
 {
     for (UINT32 i = 0; i < l3_count_; ++i) {
         if (l3_[i].used) {
             ops_->free_page(ops_->ctx, l3_[i].va, l3_[i].pa);
-            l3_[i] = Table{nullptr, 0, false, 0, 0};
+            l3_[i] = Table{nullptr, 0, false, 0, 0, false};
         }
     }
     for (UINT32 i = 0; i < l2_count_; ++i) {
         if (l2_[i].used) {
             ops_->free_page(ops_->ctx, l2_[i].va, l2_[i].pa);
-            l2_[i] = Table{nullptr, 0, false, 0, 0};
+            l2_[i] = Table{nullptr, 0, false, 0, 0, false};
         }
     }
     if (root_.used) {
         ops_->free_page(ops_->ctx, root_.va, root_.pa);
-        root_ = Table{nullptr, 0, false, 0, 0};
+        root_ = Table{nullptr, 0, false, 0, 0, false};
     }
     l2_count_ = 0;
     l3_count_ = 0;
@@ -346,7 +351,7 @@ bool Iris2Smmu::Init(bool bypass_mode, const SmmuOps *ops)
     l2_count_ = 0;
     l3_count_ = 0;
     cursor_ = kIovaBase;
-    root_ = Table{nullptr, 0, false, 0, 0};
+    root_ = Table{nullptr, 0, false, 0, 0, false};
 
     if (ops) {
         if (!ops->read32 || !ops->write32 || !ops->read64 || !ops->write64 || !ops->alloc_page ||
@@ -663,6 +668,106 @@ int Iris2Smmu::ClearPages(UINT32 iova, UINT32 pages)
     return kOk;
 }
 
+/* --------------------------------------------------------- EMPTY-L3 RECLAIM (v152) --- */
+/* Why: one 4K IOSurface is 3060 pages = 12.53 MiB, which straddles up to 7 L3 tables, and a
+ * pooled 4K session keeps ~20 of them mapped at once (~121 L3 tables). Clearing the leaves was
+ * all Unmap() ever did, so those tables stayed allocated for the lifetime of the instance and
+ * the 4th 4K video in a row failed MapScatter() with kErrTableFull on kMaxL3 = 512 - while every
+ * single one of them was empty.
+ *
+ * HARDWARE ORDERING - the reason this is two functions instead of one:
+ *   1. ClearPages() (caller) zeroes the target PTEs and batch-cleans them to PoC;
+ *   2. MarkEmptyL3() zeroes the *parent L2 descriptor* of an all-zero L3 and cleans that L2 page,
+ *      so no walk started after this point can find the table at all - but it only *marks* it;
+ *   3. the caller issues SyncTlb() + SyncGlobalTlb(): TLBIALLNSNH is the only thing that drops
+ *      QSMMU-v500 walk-cache entries, and a cached walk result is a live reference to the L3 page
+ *      even though every PTE in it reads 0;
+ *   4. ReleaseMarkedL3() runs only after both TLB status polls drained, and only there does the
+ *      physical page go back to the allocator. Freeing at step 2 would hand back a page the
+ *      walker can still dereference: whatever allocates it next (another buffer's L3, an
+ *      unrelated page) would then be walked as a page table.
+ *
+ * Safety of the all-zero test: the L3 of a 2 MiB window is shared by every mapping that touches
+ * it, so an Unmap that clears only part of the range leaves the survivors' PTEs non-zero and the
+ * table is kept. Only a table with no live leaf at all is reclaimed, and its L2 descriptor is
+ * dropped before its page is released - so no live descriptor ever points at a freed page. */
+void Iris2Smmu::MarkEmptyL3(UINT32 iova, UINT32 pages)
+{
+    const UINT64 start = UINT64(iova);
+    const UINT64 end = start + UINT64(pages) * UINT64(kPageSize);
+    const UINT64 span = UINT64(kL3Entries) * UINT64(kPageSize); /* 2 MiB per L3 */
+    UINT32 touched[kMaxL2] = {};
+    UINT32 touched_count = 0;
+
+    for (UINT32 slot = 0; slot < l3_count_; ++slot) {
+        Table &l3 = l3_[slot];
+        if (!l3.used || !l3.va || l3.reclaim || l3.parent >= l2_count_ || l3.index >= kL2Entries) {
+            continue;
+        }
+        Table &l2 = l2_[l3.parent];
+        if (!l2.used || !l2.va) {
+            continue;
+        }
+        /* The 2 MiB window this L3 covers: L1 index from its L2 parent, L2 index from l3.index. */
+        const UINT64 base = (UINT64(l2.parent) << 30) | (UINT64(l3.index) << 21);
+        if (base >= end || start >= base + span) {
+            continue; /* this Unmap never touched that window */
+        }
+        const UINT64 *ptes = reinterpret_cast<const UINT64 *>(l3.va);
+        bool empty = true;
+        for (UINT32 i = 0; i < kL3Entries; ++i) {
+            if (ptes[i] != 0u) {
+                empty = false; /* another live mapping shares this 2 MiB range */
+                break;
+            }
+        }
+        if (!empty) {
+            continue;
+        }
+        reinterpret_cast<UINT64 *>(l2.va)[l3.index] = 0u;
+        bool seen = false;
+        for (UINT32 i = 0; i < touched_count; ++i) {
+            if (touched[i] == l3.parent) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen && touched_count < kMaxL2) {
+            touched[touched_count++] = l3.parent;
+        }
+        l3.reclaim = true;
+    }
+
+    /* One clean per L2 that lost a descriptor, never one per entry: the walker reads DRAM, so the
+     * zeroed descriptor has to be visible before the invalidates the caller is about to issue. */
+    for (UINT32 i = 0; i < touched_count; ++i) {
+        ops_->cache_clean(ops_->ctx, l2_[touched[i]].va, kPageSize);
+    }
+}
+
+/* Step 4 of MarkEmptyL3()'s header: the TLB and the walk cache no longer reference any marked L3,
+ * so the pages can go. swap-remove keeps l3_ dense for EnsureL3()'s linear scan; an entry stores
+ * only its L2 slot and L2 index, never its own position, so no other element needs fixing up.
+ * The slot is taken out of the array *before* the page is freed, so no code path (this one,
+ * FreeTables() or a later Teardown()) can ever free the same page twice. */
+void Iris2Smmu::ReleaseMarkedL3()
+{
+    UINT32 slot = 0;
+    while (slot < l3_count_) {
+        if (!l3_[slot].reclaim) {
+            ++slot;
+            continue;
+        }
+        void *va = l3_[slot].va;
+        const UINT64 pa = l3_[slot].pa;
+        l3_[slot] = l3_[l3_count_ - 1u];
+        --l3_count_;
+        l3_[l3_count_] = Table{nullptr, 0, false, 0, 0, false};
+        ops_->free_page(ops_->ctx, va, pa);
+        /* no ++slot: the element swapped into this position has not been examined yet */
+    }
+}
+
 /* -------------------------------------------------------------------------- IOVA ALLOCATOR --- */
 /* First-fit allocation over [kIovaBase, kIovaLimit) driven by the *live* mapping records.
  *
@@ -924,6 +1029,12 @@ int Iris2Smmu::Unmap(UINT32 iova, UINT32 size)
         if (st != kOk) {
             return st;
         }
+        /* v152: reclaim starts here but must NOT finish here. MarkEmptyL3() drops the parent L2
+         * descriptor of every L3 table this range emptied (so a walk started from now on cannot
+         * find the table), SyncTlb/SyncGlobalTlb drop the walk results that are already cached,
+         * and only after both status polls drained is the page handed back - see MarkEmptyL3()'s
+         * header for why freeing any earlier corrupts whoever gets the page next. */
+        MarkEmptyL3(iova, pages);
         SyncTlb();
         /* Not just the per-bank invalidate: a cleared leaf can still be served from the QSMMU-v500
          * walk cache, which only the global TLBIALLNSNH drops. Without this an unmap followed by a
@@ -931,6 +1042,8 @@ int Iris2Smmu::Unmap(UINT32 iova, UINT32 size)
          * firmware the *old* page - a silent corruption, not a fault. arm-smmu's qcom unmap path
          * issues both (arm-smmu.c:6437-6441). */
         SyncGlobalTlb();
+        /* Safe now: neither the TLB nor the walk cache can reference these L3 pages any more. */
+        ReleaseMarkedL3();
     }
 
     if (shape == kWhole) {

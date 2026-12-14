@@ -188,6 +188,12 @@ BOOL StartsWithAnnexB(const UINT8 *in, UINTN size);
 /* 返回状态码的可读名（调试/日志用；返回静态字符串，无分配）。 */
 const CHAR8 *StatusName(Status st);
 
+/* v153：从非可缓存（Normal-NC/WC，如 videocodecd 的 ring IOSurface）源向可缓存目标
+ * 做源 64B 对齐的宽读拷贝（arm64 上用纯整型 128B 软件流水 ldp/stp，避开 XNU `_memcpy`
+ * 的目标对齐 + 32B 非时态 ldnp/stnp，且不碰 FP/NEON、不改任何 PTE/cache 属性）。
+ * 调用方须保证 [dst, dst+len) 与 [src, src+len) 不重叠。 */
+VOID CopyFromUncached(UINT8 *dst, const UINT8 *src, UINTN len);
+
 } /* namespace annexb */
 
 #endif /* ANNEX_B_CONVERTER_H */

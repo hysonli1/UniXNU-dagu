@@ -334,14 +334,15 @@ BOOL MeasureRows(const UINT8* plane, UINT32 capacity, UINT32 offset, UINT32 stri
 }
 
 // The DmaBuffer the FBD referred to, or output buffer 0 when the tag is unknown.
-DmaBuffer* FindOutput(Iris2Device* device, UINT32 iova) {
-  for (UINT32 i = 0; i < device->out_count; ++i) {
-    if (device->out_bufs[i].valid != 0u && device->out_bufs[i].iova == iova) {
-      return &device->out_bufs[i];
+DmaBuffer* FindOutput(Iris2Session* sess, UINT32 iova) {
+  if (sess == nullptr) return nullptr;
+  for (UINT32 i = 0; i < sess->out_count; ++i) {
+    if (sess->out_bufs[i].valid != 0u && sess->out_bufs[i].iova == iova) {
+      return &sess->out_bufs[i];
     }
   }
-  for (UINT32 i = 0; i < device->out_count; ++i) {
-    if (device->out_bufs[i].valid != 0u) return &device->out_bufs[i];
+  for (UINT32 i = 0; i < sess->out_count; ++i) {
+    if (sess->out_bufs[i].valid != 0u) return &sess->out_bufs[i];
   }
   return nullptr;
 }
@@ -383,9 +384,10 @@ INT32 RunSelfTestCore(Iris2Device* device, SelfTestResult* out, const SelfTestSp
     SetReason(out, "device not booted");
     return kDevErrNotReady;
   }
-  if (device->session_state != state::kIdle) {
+  Iris2Session* primary = device->PrimarySession();
+  if (primary->session_state != state::kIdle) {
     device->Log("selftest: a session is already open (state=%u)",
-                (unsigned)device->session_state);
+                (unsigned)primary->session_state);
     SetReason(out, "session busy");
     return kDevErrState;
   }
@@ -419,7 +421,7 @@ INT32 RunSelfTestCore(Iris2Device* device, SelfTestResult* out, const SelfTestSp
     device->Log("selftest: FAIL open rc=%d", (int)rc);
     return rc;
   }
-  out->sid = device->sid;
+  out->sid = primary->sid;
 
   rc = device->ConfigureDecode();
   if (rc != kDevOk) {
@@ -470,7 +472,7 @@ INT32 RunSelfTestCore(Iris2Device* device, SelfTestResult* out, const SelfTestSp
     out->width = stats.fbd_width;
     out->height = stats.fbd_height;
     out->seq_changes = stats.seq_changed - seq_before;
-    DmaBuffer* frame = FindOutput(device, stats.fbd_packet_buffer);
+    DmaBuffer* frame = FindOutput(primary, primary->fbd_packet_buffer);
     if (frame == nullptr) {
       SetReason(out, "no output buffer matched the FBD");
       rc = kDevErrNoMemory;
@@ -486,7 +488,7 @@ INT32 RunSelfTestCore(Iris2Device* device, SelfTestResult* out, const SelfTestSp
     // stride-confused read must not silently checksum the padding.
     const UINT32 width = (out->width != 0u) ? out->width : spec.width;
     const UINT32 height = (out->height != 0u) ? out->height : spec.height;
-    const UINT32 stride = (device->out_stride >= width) ? device->out_stride : width;
+    const UINT32 stride = (primary->out_stride >= width) ? primary->out_stride : width;
     const UINT8* base = static_cast<const UINT8*>(frame->va);
     // IRIS2's OPB is a VENUS NV12 buffer, not a tightly packed one: 128x128 comes back
     // with stride 512 and ALIGN(height,512) = 512 scanlines, so the luma plane occupies
@@ -494,7 +496,7 @@ INT32 RunSelfTestCore(Iris2Device* device, SelfTestResult* out, const SelfTestSp
     // stride*height = 65536.  1080p is 2048 stride, 1536 scanlines, UV at 3145728.
     // Fall back to the tight layout only when the device never reported a geometry.
     const UINT32 y_tight = stride * height;
-    const UINT32 uv_offset = (device->out_y_bytes >= y_tight) ? device->out_y_bytes : y_tight;
+    const UINT32 uv_offset = (primary->out_y_bytes >= y_tight) ? primary->out_y_bytes : y_tight;
     if (!MeasureRows(base, frame->size, 0u, stride, height, width, &out->y_nonzero,
                      &out->y_crc32)) {
       SetReason(out, "decoded frame larger than the mapped buffer");

@@ -40,12 +40,23 @@
 #include "../core/Iris2Device.h"
 #include "../codec/H264/Iris2SelfTest.h"
 #include "../codec/H264/Iris2SelfTest1080p.h"
+#include "../codec/H264/Iris2EncSelfTest.h"
 #include "../core/DaguVideoEntry.h"
 
 // The three kernel TUs, compiled into this one object (see the note above).
 #include "../core/Iris2Device.cpp"
 #include "../codec/H264/Iris2SelfTest.cpp"
+// M5.0 Wave 2: the hardware-encode self-test + `video.enctest`.  Included (not linked)
+// for the same reason as the two above: it must be the exact bytes the kernel builds.
+#include "../codec/H264/Iris2EncSelfTest.cpp"
 #include "../core/DaguVideoEntry.cpp"
+
+// The optional IOKit-facing half (M2 Wave 2: AppleD5500) is a weak import in the module, and the
+// host build links no such archive.  Defining it here both satisfies the Mach-O link and lets the
+// test observe *when* the module hands over: only after a successful opt-in bring-up, never on
+// the idle path.  The kernel build has no definition -- that is the whole point of the weak import.
+static unsigned g_publish_calls = 0u;
+extern "C" void dagu_video_service_publish(void) { g_publish_calls++; }
 
 using namespace dagu_video;
 
@@ -87,6 +98,16 @@ bool LogContains(const LogCap& cap, const char* needle) {
   return false;
 }
 
+// Exact count of captured lines containing `needle`.  A throttled log needs "exactly
+// N lines", not "at least one": the v148b ETB regression was a gate that never closed.
+uint32_t CountLogContains(const LogCap& cap, const char* needle) {
+  uint32_t hits = 0u;
+  for (uint32_t i = 0; i < cap.count; ++i) {
+    if (strstr(cap.lines[i], needle) != nullptr) hits++;
+  }
+  return hits;
+}
+
 void ResetLog(LogCap* cap) {
   if (cap == nullptr) return;
   cap->count = 0;
@@ -113,6 +134,59 @@ struct MockMode {
   UINT32 resize_height;
   UINT32 resize_fw_min;      // DPB_COUNTS.fw_min_cnt carried by the event
   UINT32 resize_crop;        // 1 = also carry HFI_INDEX_EXTRADATA_INPUT_CROP
+  // Buffer flags the firmware stamps on its responses.  0 keeps the historical mock
+  // defaults (EBD flags 0, FBD flags == HFI_BUFFERFLAG_ENDOFFRAME).  The v151 hardware
+  // logs show 4K30 HEVC EBDs carrying flags=0x1 on every single frame, and a keyframe
+  // FBD carrying HFI_BUFFERFLAG_SYNCFRAME (0x20), so both are scriptable here.
+  UINT32 ebd_flags;
+  UINT32 fbd_flags;
+  // M5.0 Wave 2 encoder: the firmware answers the first encode frame with a SEPARATE
+  // CODECCONFIG FBD (SPS/PPS only, flags 0x80) followed by the IDR FBD, which is one of
+  // the two behaviours spec 4.5 says we must accept.  0 = the merged form (SPS/PPS in
+  // the IDR buffer), which is what VENC_SYNC_FRAME_SEQUENCE_HEADER=1 normally produces.
+  UINT32 enc_codecconfig_split;
+};
+
+// Everything the fake firmware captured from the ENCODER side of the wire.  One struct
+// per Mock, zeroed by MockInit, so a driver that drops a property (or sends a decoder
+// property on an encode session) fails an assertion instead of quietly encoding nothing.
+struct MockEnc {
+  UINT32 sess_domain;         // 1 = kEncoder (last ENCODER init; decode loopback ignored)
+  UINT32 sess_codec;
+  UINT32 init_count;          // encoder SESSION_INITs seen
+  UINT32 fs_in_seen, fs_in_w, fs_in_h;
+  UINT32 fs_out_seen, fs_out_w, fs_out_h;
+  UINT32 frame_rate_seen, frame_rate, frame_rate_buf;
+  UINT32 fmt_in_seen, fmt_in;
+  UINT32 plane_seen, plane_y_stride, plane_y_scanlines, plane_uv_stride, plane_uv_scanlines;
+  UINT32 work_mode_seen, work_mode;
+  UINT32 work_route_seen, work_route;
+  UINT32 profile_seen, profile, level;
+  UINT32 rc_seen, rc;
+  UINT32 bitrate_seen, bitrate, bitrate_layer;
+  UINT32 nal_seen, nal;
+  UINT32 idr_seen, idr_period;
+  UINT32 intra_seen, pframes, bframes;
+  UINT32 seq_hdr_seen, seq_hdr;
+  UINT32 count_in_seen, count_in, min_in;
+  UINT32 count_out_seen, count_out, min_out;
+  UINT32 min_out_seen, min_out_size;
+  UINT32 sync_frame_req;      // REQUEST_SYNC_FRAME (payload-less 20-byte property)
+  UINT32 sync_prop_len;       // its wire size: must be 20, never 24
+  UINT32 internal_mask;       // bit0 PERSIST(4), bit1 SCRATCH(6), bit2 SCRATCH1(7),
+                              // bit3 SCRATCH2(8)
+  UINT32 set_buffers_input;   // must stay 0: an encoder never SET_BUFFERS an input port
+  UINT32 set_buffers_output;  // must stay 0: IRIS2 runs dynamic output buffers
+  UINT32 etb_count;
+  UINT32 etb_len;             // must be 64 (uncompressed plane0), never 60
+  UINT32 etb_view_id;
+  UINT32 etb_alloc, etb_filled, etb_offset, etb_tag, etb_iova;
+  UINT32 ftb_count;
+  UINT32 ftb_len;             // must be 44
+  UINT32 ftb_stream_id;       // must be 0 (HFI_BUFFER_OUTPUT)
+  UINT32 ftb_alloc, ftb_iova;
+  UINT32 fbd_sent;
+  UINT32 violations;
 };
 
 // Everything the fake firmware saw on the wire.  The test asserts on this, so a driver
@@ -170,6 +244,13 @@ struct Mock {
   UINT32 next_dma;           // monotonic: a freed slot's address is never reused
   MockMode mode;
   MockProps props;
+  MockEnc enc;
+  UINT32 sess_domain;        // domain of the most recent SESSION_INIT
+  // Encoder output buffers the firmware still owns (presented by FTB, not yet completed).
+  UINT32 enc_out_iova[16];
+  UINT32 enc_out_count;
+  // The bitstream the encoder mock returns (max: the built-in H.264 IDR, ~24.7 KiB).
+  UINT8 enc_bs[32768];
   UINT32 opb_size;           // VENUS_BUFFER_SIZE(NV12) the host presented
   UINT32 dpb_size;           // VENUS_BUFFER_SIZE(NV12_UBWC) the host presented
   UINT32 last_opb_iova;      // most recently presented OPB (stream_id 1) FTB
@@ -205,6 +286,12 @@ struct Mock {
   UINT32 sg_allocs;            // mem_alloc_sg calls (scatter-gather session DMA)
   UINT32 sg_frees;             // mem_free_sg calls
   UINT32 cache_maints;         // cache_maint calls
+  // Exact last range the driver asked the transport to clean/invalidate.  A whole-buffer
+  // flush every frame is the per-frame tax CacheMaintainRange() exists to remove, so the
+  // test checks the byte count, not only the call.
+  UINT64 last_cm_va;
+  UINT32 last_cm_bytes;
+  UINT32 cm_ranges;            // calls that carried a non-zero byte count
   // Command trace: lets the test assert ORDER (flush -> reconfig -> OPB -> CONTINUE ->
   // DPB), not merely that each command appeared somewhere.
   UINT32 trace_cmd[192];
@@ -212,6 +299,15 @@ struct Mock {
   UINT32 trace_len;
   UINT64 clock_us;
   UINT32 irq_armed;
+  // OPP hooks (Iris2Power::SetOppLevel / ReadClockSnapshot behind the transport vtable).
+  // `opp_rc` is what a rail vote answers, so a refusal (-16: both Active TCS busy) is
+  // scriptable without any RPMh backend.
+  UINT32 opp_set_count;
+  UINT32 opp_last_level;
+  INT32 opp_rc;
+  UINT32 snapshot_reads;
+  BOOL snapshot_ok;            // false = "not powered", the power layer's answer
+  UINT32 snapshot_opp;
   LogCap* log;
 };
 
@@ -440,6 +536,7 @@ VOID SendEbd(Mock* m, UINT32 sid, UINT32 tag, UINT32 buffer) {
   PktPutU32(pkt, 20u, 0u);
   PktPutU32(pkt, 24u, tag);
   PktPutU32(pkt, 28u, buffer);
+  PktPutU32(pkt, 36u, m->mode.ebd_flags);  // wire offset 36 == HfiBufferDoneView.flags
   FwPush(m, pkt, size);
 }
 
@@ -457,7 +554,8 @@ VOID SendFbd(Mock* m, UINT32 sid, UINT32 stream_id, UINT32 width, UINT32 height,
   PktPutU32(pkt, 20u, 0u);   // error_type
   PktPutU32(pkt, 24u, 0u);   // ts hi
   PktPutU32(pkt, 28u, tag);  // ts lo
-  PktPutU32(pkt, 32u, iris2::flags::kEndOfFrame);
+  PktPutU32(pkt, 32u, (m->mode.fbd_flags != 0u) ? m->mode.fbd_flags
+                                                 : iris2::flags::kEndOfFrame);
   PktPutU32(pkt, 36u, 0u);
   PktPutU32(pkt, 40u, 0u);
   PktPutU32(pkt, 44u, 0u);
@@ -610,15 +708,26 @@ VOID RejectSession(Mock* m, UINT32 sid, UINT32 error) {
 }
 
 // The I_PCM sample the built-in stream declares: macroblock n is 0x18 + 3*n, Cb 0x40,
-// Cr 0x80.  Written into the OPB with VENUS geometry: stride 512, 512 scanlines, so the
-// chroma plane starts at byte 262144 for 128x128 (NOT at stride*height = 65536).
+// Cr 0x80.  Written into the OPB with the geometry the driver NEGOTIATED (the 1x1
+// COLOR_FMT_NV12_128 multiples it sent on PLANE_ACTUAL_CONSTRAINTS), so the chroma plane
+// starts at y_stride * y_scanlines - for 128x128 that is 128*128 = 16384, NOT
+// stride*height and not the old 512-aligned 262144.
 VOID FillNv12FromStream(Mock* m, UINT32 iova, UINT32 width, UINT32 height) {
   UINT8* base = VaFor(m, iova);
   if (base == nullptr) return;
-  const UINT32 stride = (width <= 512u) ? 512u : ((width + 511u) & ~511u);
-  const UINT32 scanlines = (height + 511u) & ~511u;
+  const UINT32 stride_align = (m->props.plane_y_stride != 0u) ? m->props.plane_y_stride : 128u;
+  const UINT32 scan_align =
+      (m->props.plane_y_scanlines != 0u) ? m->props.plane_y_scanlines : 32u;
+  const UINT32 uv_align =
+      (m->props.plane_uv_scanlines != 0u) ? m->props.plane_uv_scanlines : 16u;
+  const UINT32 stride = (width + stride_align - 1u) & ~(stride_align - 1u);
+  const UINT32 scanlines = (height + scan_align - 1u) & ~(scan_align - 1u);
+  const UINT32 uv_scanlines =
+      (((height + 1u) / 2u) + uv_align - 1u) & ~(uv_align - 1u);
   const UINT32 y_bytes = stride * scanlines;
-  if (m->opb_size != 0u && y_bytes + stride * (height / 2u) > m->opb_size) return;
+  // Never write past the buffer the driver actually presented: a mismatch here used to
+  // scribble over the next heap allocation instead of failing loudly.
+  if (m->opb_size == 0u || y_bytes + stride * uv_scanlines > m->opb_size) return;
   for (UINT32 y = 0; y < height; ++y) {
     for (UINT32 x = 0; x < width; ++x) {
       const UINT32 mb = (y / 16u) * (width / 16u) + (x / 16u);
@@ -646,6 +755,276 @@ VOID DeliverFrame(Mock* m, UINT32 sid, UINT32 opb_iova, UINT32 w, UINT32 h) {
     m->dpb_returns++;
     FwInflightRemove(m, m->last_dpb_iova);
     SendFbd(m, sid, iris2::stream_id::kOutput, 0u, 0u, 0u, m->last_dpb_iova, 0u);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// M5.0 Wave 2: the encoder half of the mock firmware
+// ---------------------------------------------------------------------------
+//
+// The bitstream the mock returns is REAL Annex-B for H.264 (the package's own built-in
+// 128x128 I_PCM IDR, so the NAL scanner is exercised on genuine bytes) and a minimal but
+// structurally legal VPS/SPS/PPS/IDR for HEVC (this mock has no HEVC decoder, and the
+// loopback in the host test only checks that the encoded bytes reach the decoder and
+// produce a non-empty frame; the real decodability of HEVC is a hardware question).
+UINT32 BuildMockEncBitstream(UINT32 codec, UINT8* dst, UINT32 cap) {
+  if (dst == nullptr || cap < 8u) return 0u;
+  if (codec == iris2::codec::kHevc) {
+    // nal_unit_type in the header's top 6 bits, layer 0, temporal_id_plus1 = 1.
+    const UINT32 types[4] = {32u, 33u, 34u, 19u};  // VPS, SPS, PPS, IDR_W_RADL
+    UINT32 n = 0u;
+    for (UINT32 i = 0; i < 4u; ++i) {
+      if (n + 24u > cap) return n;
+      dst[n++] = 0x00u;
+      dst[n++] = 0x00u;
+      dst[n++] = 0x00u;
+      dst[n++] = 0x01u;
+      dst[n++] = static_cast<UINT8>((types[i] << 1) & 0x7Eu);
+      dst[n++] = 0x01u;
+      for (UINT32 k = 0; k < 16u; ++k) {
+        dst[n++] = static_cast<UINT8>(0x40u + k + i);
+      }
+    }
+    return n;
+  }
+  SelfTestStream stream;
+  if (!BuildSelfTestStream(&stream)) return 0u;
+  UINT32 n = stream.size;
+  if (n > cap) n = cap;
+  memcpy(dst, stream.data, n);
+  return n;
+}
+
+// One 76-byte encoder FILL_BUFFER_DONE (hfi_msg_session_fill_buffer_done_compressed).
+VOID SendEncFbd(Mock* m, UINT32 sid, UINT32 flags, UINT32 offset, UINT32 filled,
+                UINT32 input_tag, UINT32 output_tag, UINT32 picture_type, UINT32 buffer,
+                UINT32 error) {
+  UINT8 pkt[76];
+  memset(pkt, 0, sizeof(pkt));
+  PktPutU32(pkt, 0u, 76u);
+  PktPutU32(pkt, 4u, iris2::msg::kSessionFillBufferDone);
+  PktPutU32(pkt, 8u, sid);
+  PktPutU32(pkt, 12u, 0u);   // time_stamp_hi
+  PktPutU32(pkt, 16u, input_tag);
+  PktPutU32(pkt, 20u, error);
+  PktPutU32(pkt, 24u, flags);
+  PktPutU32(pkt, 28u, 0u);   // mark_target
+  PktPutU32(pkt, 32u, 0u);   // mark_data
+  PktPutU32(pkt, 36u, 0u);   // stats
+  PktPutU32(pkt, 40u, offset);
+  PktPutU32(pkt, 44u, m->enc.ftb_alloc);
+  PktPutU32(pkt, 48u, filled);
+  PktPutU32(pkt, 52u, input_tag);
+  PktPutU32(pkt, 56u, output_tag);
+  PktPutU32(pkt, 60u, picture_type);
+  PktPutU32(pkt, 64u, buffer);
+  PktPutU32(pkt, 68u, 0u);   // extra_data_buffer
+  PktPutU32(pkt, 72u, 0u);   // rgData[0]
+  m->enc.fbd_sent++;
+  FwPush(m, pkt, 76u);
+}
+
+// Write `len` bytes at `offset` of an encoder output buffer and complete it.
+VOID EncCompleteFrame(Mock* m, UINT32 sid, UINT32 iova, UINT32 flags, UINT32 offset,
+                      UINT32 len, UINT32 picture_type) {
+  UINT8* base = VaFor(m, iova);
+  if (base == nullptr) return;
+  if (offset + len > m->enc.ftb_alloc) return;
+  memcpy(base + offset, m->enc_bs, len);
+  // The FBD hands the buffer back: forget the ownership or the next FTB on the same
+  // IOVA looks like the v132 duplicate-FTB fatal.
+  FwInflightRemove(m, iova);
+  SendEncFbd(m, sid, flags, offset, len, m->enc.etb_tag, 0u, picture_type, iova, 0u);
+}
+
+// The encoder answers one ETB with one frame.  `split codecconfig` mode answers the very
+// first frame with TWO FBDs (SPS/PPS buffer, then the IDR), because the driver has to
+// join them (spec 4.5 case 1).
+VOID EncDeliver(Mock* m, UINT32 sid) {
+  if (m->enc_out_count == 0u) return;
+  const UINT32 w = (m->enc.fs_out_w != 0u) ? m->enc.fs_out_w : 128u;
+  const UINT32 h = (m->enc.fs_out_h != 0u) ? m->enc.fs_out_h : 128u;
+  const UINT32 out_size = m->enc.ftb_alloc;
+  UINT32 bs_len = BuildMockEncBitstream(m->enc.sess_codec, m->enc_bs, sizeof(m->enc_bs));
+  if (bs_len == 0u || bs_len > out_size) bs_len = (bs_len > out_size) ? out_size : 1u;
+
+  const BOOL first = (m->enc.fbd_sent == 0u);
+  if (first && m->mode.enc_codecconfig_split != 0u) {
+    // A separate CODECCONFIG buffer: SPS/PPS only, flags 0x80, no picture type.
+    const UINT32 cfg_len = (bs_len > 8u) ? 8u : bs_len;
+    const UINT32 cfg_iova = m->enc_out_iova[0];
+    UINT8* base = VaFor(m, cfg_iova);
+    if (base != nullptr) {
+      memcpy(base, m->enc_bs, cfg_len);
+      FwInflightRemove(m, cfg_iova);
+      SendEncFbd(m, sid, iris2::flags::kCodecConfig, 0u, cfg_len, m->enc.etb_tag, 0u, 0u,
+                 cfg_iova, 0u);
+      // That buffer is free again; the driver re-presents it.
+      for (UINT32 i = 1; i < m->enc_out_count; ++i) m->enc_out_iova[i - 1u] = m->enc_out_iova[i];
+      m->enc_out_count--;
+      if (m->enc_out_count == 0u) return;
+    }
+  }
+  const UINT32 iova = m->enc_out_iova[0];
+  for (UINT32 i = 1; i < m->enc_out_count; ++i) m->enc_out_iova[i - 1u] = m->enc_out_iova[i];
+  m->enc_out_count--;
+  EncCompleteFrame(m, sid, iova, iris2::flags::kEndOfFrame | iris2::flags::kSyncFrame, 0u,
+                   bs_len, iris2::picture::kIdr);
+  m->frames_done++;
+  (VOID)w;
+  (VOID)h;
+}
+
+// Encoder SET_PROPERTY.  Every case asserts what the spec's table 2 says the kernel sends;
+// a decoder-only property on an encode session is a violation.
+VOID HandleEncSetProperty(Mock* m, UINT32 sid, const UINT8* pkt, UINT32 length) {
+  if (length < 20u) return;
+  const UINT32 prop = PktU32(pkt, 16u);
+  const UINT8* payload = pkt + 20u;
+  const UINT32 plen = length - 20u;
+  switch (prop) {
+    case iris2::prop::kParamFrameSize: {
+      if (plen < 12u) return;
+      const UINT32 bt = PktU32(payload, 0u);
+      const UINT32 w = PktU32(payload, 4u);
+      const UINT32 h = PktU32(payload, 8u);
+      if (w < 96u || h < 96u) {
+        m->enc.violations++;
+        SendSessionError(m, sid, iris2::hfierr::kSessionUnsupportedSetting);
+        return;
+      }
+      if (bt == iris2::buffer::kInput) {
+        m->enc.fs_in_seen = 1u;
+        m->enc.fs_in_w = w;
+        m->enc.fs_in_h = h;
+      } else if (bt == iris2::buffer::kOutput) {
+        // Required on an encoder (the DPB port does not exist), illegal on a decoder.
+        m->enc.fs_out_seen = 1u;
+        m->enc.fs_out_w = w;
+        m->enc.fs_out_h = h;
+      } else {
+        m->enc.violations++;
+        SendSessionError(m, sid, iris2::hfierr::kSessionUnsupportedSetting);
+      }
+      return;
+    }
+    case iris2::prop::kConfigFrameRate: {
+      if (plen < 8u) return;
+      m->enc.frame_rate_seen = 1u;
+      m->enc.frame_rate_buf = PktU32(payload, 0u);
+      m->enc.frame_rate = PktU32(payload, 4u);
+      return;
+    }
+    case iris2::prop::kParamUncompressedFormatSelect: {
+      if (plen < 8u) return;
+      if (PktU32(payload, 0u) == iris2::buffer::kInput) {
+        m->enc.fmt_in_seen = 1u;
+        m->enc.fmt_in = PktU32(payload, 4u);
+      }
+      return;
+    }
+    case iris2::prop::kParamUncompressedPlaneActualConstraintsInfo: {
+      if (plen < 40u) return;
+      if (PktU32(payload, 0u) != iris2::buffer::kInput) {
+        m->enc.violations++;
+        SendSessionError(m, sid, iris2::hfierr::kSessionUnsupportedSetting);
+        return;
+      }
+      m->enc.plane_seen = 1u;
+      m->enc.plane_y_stride = PktU32(payload, 8u);
+      m->enc.plane_y_scanlines = PktU32(payload, 16u);
+      m->enc.plane_uv_stride = PktU32(payload, 24u);
+      m->enc.plane_uv_scanlines = PktU32(payload, 32u);
+      return;
+    }
+    case iris2::prop::kParamWorkMode:
+      m->enc.work_mode_seen = 1u;
+      m->enc.work_mode = (plen >= 4u) ? PktU32(payload, 0u) : 0u;
+      return;
+    case iris2::prop::kParamWorkRoute:
+      m->enc.work_route_seen = 1u;
+      m->enc.work_route = (plen >= 4u) ? PktU32(payload, 0u) : 0u;
+      return;
+    case iris2::prop::kParamProfileLevelCurrent:
+      if (plen < 8u) return;
+      m->enc.profile_seen = 1u;
+      m->enc.profile = PktU32(payload, 0u);
+      m->enc.level = PktU32(payload, 4u);
+      return;
+    case iris2::prop::kParamVencRateControl:
+      // Bare u32 (msm_venc.c:2587-2588 passes sizeof(u32)), not a wrapper struct.
+      if (plen != 4u) {
+        m->enc.violations++;
+        SendSessionError(m, sid, iris2::hfierr::kSessionUnsupportedSetting);
+        return;
+      }
+      m->enc.rc_seen = 1u;
+      m->enc.rc = PktU32(payload, 0u);
+      return;
+    case iris2::prop::kConfigVencTargetBitrate:
+      if (plen != 8u) {
+        m->enc.violations++;
+        SendSessionError(m, sid, iris2::hfierr::kSessionUnsupportedSetting);
+        return;
+      }
+      m->enc.bitrate_seen = 1u;
+      m->enc.bitrate = PktU32(payload, 0u);
+      m->enc.bitrate_layer = PktU32(payload, 4u);
+      return;
+    case iris2::prop::kParamNalStreamFormatSelect:
+      if (plen != 4u) return;
+      m->enc.nal_seen = 1u;
+      m->enc.nal = PktU32(payload, 0u);
+      return;
+    case iris2::prop::kConfigVencIdrPeriod:
+      if (plen != 4u) return;
+      m->enc.idr_seen = 1u;
+      m->enc.idr_period = PktU32(payload, 0u);
+      return;
+    case iris2::prop::kConfigVencIntraPeriod:
+      if (plen != 8u) return;
+      m->enc.intra_seen = 1u;
+      m->enc.pframes = PktU32(payload, 0u);
+      m->enc.bframes = PktU32(payload, 4u);
+      return;
+    case iris2::prop::kConfigVencSyncFrameSequenceHeader:
+      if (plen != 4u) return;
+      m->enc.seq_hdr_seen = 1u;
+      m->enc.seq_hdr = PktU32(payload, 0u);
+      return;
+    case iris2::prop::kConfigVencRequestSyncFrame:
+      // Payload-less: 20 bytes total, the id word inside the header.  24 would be a bug.
+      m->enc.sync_frame_req = 1u;
+      m->enc.sync_prop_len = length;
+      if (length != 20u) m->enc.violations++;
+      return;
+    case iris2::prop::kParamBufferCountActual: {
+      if (plen < 12u) return;
+      const UINT32 bt = PktU32(payload, 0u);
+      if (bt == iris2::buffer::kInput) {
+        m->enc.count_in_seen = 1u;
+        m->enc.count_in = PktU32(payload, 4u);
+        m->enc.min_in = PktU32(payload, 8u);
+      } else if (bt == iris2::buffer::kOutput) {
+        m->enc.count_out_seen = 1u;
+        m->enc.count_out = PktU32(payload, 4u);
+        m->enc.min_out = PktU32(payload, 8u);
+      }
+      return;
+    }
+    case iris2::prop::kParamBufferSizeMinimum:
+      if (plen < 8u) return;
+      if (PktU32(payload, 0u) == iris2::buffer::kOutput) {
+        m->enc.min_out_seen = 1u;
+        m->enc.min_out_size = PktU32(payload, 4u);
+      }
+      return;
+    default:
+      // A decoder-only property (multistream, output order, VDEC_*) has no business on an
+      // encode session: the real firmware rejects it.
+      m->enc.violations++;
+      SendSessionError(m, sid, iris2::hfierr::kSessionUnsupportedProperty);
+      return;
   }
 }
 
@@ -802,11 +1181,29 @@ VOID FwStep(Mock* m, iris2::Iris2QueueTable* q) {
       case iris2::cmd::kSysGetProperty:
         if (m->mode.answer_version != 0u) SendImageVersion(m, "VIDEO-1.0.0-dagu");
         break;
-      case iris2::cmd::kSysSessionInit:
+      case iris2::cmd::kSysSessionInit: {
         ResetInternalRegistration(m);
         ResetSessionProps(m);
+        // M5.0 Wave 2: the ONLY difference between an encode and a decode session init
+        // is the domain word at offset 12 (spec 1.4).
+        m->sess_domain = (length >= 16u) ? PktU32(pkt, 12u) : 0u;
+        const UINT32 codec = (length >= 20u) ? PktU32(pkt, 16u) : 0u;
+        m->enc_out_count = 0u;
+        if (m->sess_domain == iris2::domain::kEncoder) {
+          // Recorded only for encoder sessions: the self-test's loopback decode opens a
+          // SECOND session on the same mock, and its domain must not overwrite what the
+          // encode half is asserted on.
+          m->enc.sess_domain = m->sess_domain;
+          m->enc.sess_codec = codec;
+          m->enc.init_count++;
+          m->enc.internal_mask = 0u;
+          if (codec != iris2::codec::kH264 && codec != iris2::codec::kHevc) {
+            m->enc.violations++;
+          }
+        }
         SendSessionInitDone(m, sid, 0u);
         break;
+      }
       case iris2::cmd::kSessionGetProperty: {
         // Only a BUFFER_REQUIREMENTS query reaches here on 4xx/OX; the firmware treats
         // it as a fatal system error instead of answering (kona never asks on this path).
@@ -820,7 +1217,11 @@ VOID FwStep(Mock* m, iris2::Iris2QueueTable* q) {
         break;
       }
       case iris2::cmd::kSessionSetProperty:
-        HandleSetProperty(m, sid, pkt, length);
+        if (m->sess_domain == iris2::domain::kEncoder) {
+          HandleEncSetProperty(m, sid, pkt, length);
+        } else {
+          HandleSetProperty(m, sid, pkt, length);
+        }
         break;
       case iris2::cmd::kSysSetProperty: {
         // [size][cmd][num_props][prop_id][payload...] (no response on the wire)
@@ -857,6 +1258,27 @@ VOID FwStep(Mock* m, iris2::Iris2QueueTable* q) {
         const UINT32 pairs =
             (buffer_type == iris2::buffer::kOutput ||
              buffer_type == iris2::buffer::kOutput2) ? 1u : 0u;
+        if (m->sess_domain == iris2::domain::kEncoder) {
+          // An encoder SET_BUFFERSes exactly four internal buffers - PERSIST(4),
+          // SCRATCH(6), SCRATCH_1(7), SCRATCH_2(8) - and never input/output.
+          if (buffer_type == iris2::buffer::kInternalPersist) {
+            m->enc.internal_mask |= 1u;
+          } else if (buffer_type == iris2::buffer::kInternalScratch) {
+            m->enc.internal_mask |= 2u;
+          } else if (buffer_type == iris2::buffer::kInternalScratch1) {
+            m->enc.internal_mask |= 4u;
+          } else if (buffer_type == iris2::buffer::kInternalScratch2) {
+            m->enc.internal_mask |= 8u;
+          } else {
+            if (buffer_type == iris2::buffer::kInput) m->enc.set_buffers_input = 1u;
+            if (buffer_type == iris2::buffer::kOutput) m->enc.set_buffers_output = 1u;
+            m->enc.violations++;
+            RejectSession(m, sid, iris2::hfierr::kSessionUnsupportedSetting);
+          }
+          (VOID)count;
+          (VOID)pairs;
+          break;
+        }
         if (buffer_type == iris2::buffer::kInput) {
           m->props.set_buffers_input = 1u;
           RejectSession(m, sid, iris2::hfierr::kSessionUnsupportedSetting);
@@ -911,6 +1333,9 @@ VOID FwStep(Mock* m, iris2::Iris2QueueTable* q) {
       }
       case iris2::cmd::kSessionFillBuffer: {
         const UINT32 stream_id = (length >= 16u) ? PktU32(pkt, 12u) : 0u;
+        // alloc_len at wire offset 20 (EncodeSessionFillBuffer order:
+        // size/type/sid/stream_id/offset/alloc_len/filled/tag/buffer/...).
+        const UINT32 alloc_len = (length >= 24u) ? PktU32(pkt, 20u) : 0u;
         const UINT32 iova = (length >= 36u) ? PktU32(pkt, 32u) : 0u;
         m->ftb_count++;
         if (FwInflightHas(*m, iova)) {
@@ -922,11 +1347,31 @@ VOID FwStep(Mock* m, iris2::Iris2QueueTable* q) {
           break;
         }
         FwInflightAdd(m, iova, stream_id);
+        // The encoder branch must come BEFORE the DPB rule: an encoder FTB is also
+        // stream_id 0 (HFI_BUFFER_OUTPUT), and treating it as a DPB return would leave
+        // the frame queue empty and every encode frame waiting forever.
+        if (m->sess_domain == iris2::domain::kEncoder) {
+          // Encoder FTB: 44 bytes, stream_id 0 (HFI_BUFFER_OUTPUT), one port only.
+          m->enc.ftb_count++;
+          m->enc.ftb_len = length;
+          m->enc.ftb_stream_id = stream_id;
+          m->enc.ftb_alloc = alloc_len;
+          m->enc.ftb_iova = iova;
+          if (length != 44u || stream_id != iris2::stream_id::kOutput) {
+            m->enc.violations++;
+            SendSessionError(m, sid, iris2::hfierr::kSessionUnsupportedSetting);
+            break;
+          }
+          if (m->enc_out_count < 16u) m->enc_out_iova[m->enc_out_count++] = iova;
+          break;
+        }
         if (stream_id == iris2::stream_id::kOutput) {
           m->last_dpb_iova = iova;
+          m->dpb_size = alloc_len;
           break;
         }
         m->last_opb_iova = iova;
+        m->opb_size = alloc_len;  // FillNv12FromStream() bounds-checks against this
         if (m->pending_frame != 0u) {
           m->pending_frame = 0u;
           DeliverFrame(m, sid, iova, m->mode.resize_width, m->mode.resize_height);
@@ -934,6 +1379,25 @@ VOID FwStep(Mock* m, iris2::Iris2QueueTable* q) {
         break;
       }
       case iris2::cmd::kSessionEmptyBuffer: {
+        if (length == 64u) {
+          // Encoder ETB: 64-byte uncompressed plane0 (view_id at 12, alloc/filled/
+          // offset at 36/40/44, input_tag at 48, packet_buffer at 52).
+          m->enc.etb_count++;
+          m->enc.etb_len = length;
+          m->enc.etb_view_id = PktU32(pkt, 12u);
+          m->enc.etb_alloc = PktU32(pkt, 36u);
+          m->enc.etb_filled = PktU32(pkt, 40u);
+          m->enc.etb_offset = PktU32(pkt, 44u);
+          m->enc.etb_tag = PktU32(pkt, 48u);
+          m->enc.etb_iova = PktU32(pkt, 52u);
+          if (m->enc.etb_view_id != 0u || m->enc.etb_offset != 0u ||
+              m->enc.etb_filled == 0u) {
+            m->enc.violations++;
+          }
+          SendEbd(m, sid, m->enc.etb_tag, m->enc.etb_iova);
+          EncDeliver(m, sid);
+          break;
+        }
         const UINT32 tag = (length >= 48u) ? PktU32(pkt, 44u) : 0u;
         const UINT32 buffer = (length >= 52u) ? PktU32(pkt, 48u) : 0u;
         m->etb_count++;
@@ -986,6 +1450,16 @@ VOID FwStep(Mock* m, iris2::Iris2QueueTable* q) {
         m->reconfig_pending = 0u;
         break;
       case iris2::cmd::kSessionLoadResources:
+        if (m->sess_domain == iris2::domain::kEncoder) {
+          // Spec 3.7: every internal buffer is SET_BUFFERSed BEFORE LOAD_RESOURCES.
+          if (m->enc.internal_mask != 0xFu) {
+            m->enc.violations++;
+            RejectSession(m, sid, iris2::hfierr::kSessionInsufficientResources);
+            break;
+          }
+          SendSessionCmdDone(m, sid, iris2::msg::kSessionLoadResourcesDone);
+          break;
+        }
         // All three internal buffers must have been presented first.
         if (m->props.internal_mask != 7u) {
           RejectSession(m, sid, iris2::hfierr::kSessionInsufficientResources);
@@ -1015,11 +1489,13 @@ VOID FwStep(Mock* m, iris2::Iris2QueueTable* q) {
           }
           m->inflight_count = 0u;
         }
+        if (flush_type != iris2::flush::kInput) m->enc_out_count = 0u;
         SendFlushDone(m, sid, flush_type);
         break;
       }
       case iris2::cmd::kSysSessionEnd:
         ResetInternalRegistration(m);
+        m->enc_out_count = 0u;
         SendSessionEndDone(m, sid);
         break;
       default:
@@ -1162,12 +1638,14 @@ void MockMemFreeSg(void* ctx, void* va, uint32_t iova, uint32_t bytes) {
 }
 
 // The driver must invalidate a pageable OPB before the CPU reads the decoded frame; the
-// host mock's memory is coherent, so only the call is counted.
+// host mock's memory is coherent, so the call and its exact (va, bytes) are recorded.
 void MockCacheMaint(void* ctx, void* va, uint32_t bytes) {
   Mock* m = static_cast<Mock*>(ctx);
-  (void)va;
-  (void)bytes;
-  if (m != nullptr) m->cache_maints++;
+  if (m == nullptr) return;
+  m->cache_maints++;
+  m->last_cm_va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(va));
+  m->last_cm_bytes = bytes;
+  if (bytes != 0u) m->cm_ranges++;
 }
 
 void MockMemFree(void* ctx, void* va, uint32_t) {
@@ -1199,6 +1677,40 @@ void MockDelay(void* ctx, uint32_t us) {
 uint64_t MockNowUs(void* ctx) {
   Mock* m = static_cast<Mock*>(ctx);
   return m->clock_us;
+}
+
+// The rail+PLL switch the kernel transport forwards to Iris2Power::SetOppLevel. The mock
+// records the corner and answers with the scripted verdict; on success it also moves the
+// snapshot's corner, so `video.opp` prints a coherent readback afterwards.
+int32_t MockSetOpp(void* ctx, uint32_t level) {
+  Mock* m = static_cast<Mock*>(ctx);
+  if (m == nullptr) return -1;
+  m->opp_set_count++;
+  m->opp_last_level = level;
+  if (m->opp_rc == 0) m->snapshot_opp = level;
+  return m->opp_rc;
+}
+
+// Read-only videocc snapshot. Values come from the same table the driver uses, so a test
+// asserting "L=0x45 alpha=0x6000 @ NOM" is checking the printed corner, not a constant.
+bool MockReadClockSnapshot(void* ctx, Iris2Power::Iris2ClockSnapshot* out) {
+  Mock* m = static_cast<Mock*>(ctx);
+  if (m == nullptr || out == nullptr) return false;
+  m->snapshot_reads++;
+  if (!m->snapshot_ok) return false;
+  const uint32_t opp = (m->snapshot_opp < kIris2OppCount) ? m->snapshot_opp : 0u;
+  const Iris2OppEntry& e = kIris2OppTable[opp];
+  memset(out, 0, sizeof(*out));
+  out->opp = opp;
+  out->pll_mode = Iris2Power::kPllOutCtrl | Iris2Power::kPllLockDet;
+  out->pll_opmode = Iris2Power::kPllOpmodeRun;
+  out->pll_l = e.pll_l;
+  out->pll_alpha = e.pll_alpha;
+  out->mvs0_cfg_rcgr = Iris2Power::kRcgCfgPll0Div1;
+  out->mvs0_cmd_rcgr = 0u;
+  out->mvs0_div = 2u;   // /3
+  out->mvs0c_div = 2u;  // /3
+  return true;
 }
 
 void MockInit(Mock* m, LogCap* log) {
@@ -1247,6 +1759,8 @@ void MockTransport(Mock* m, HwTransport* t) {
   t->irq_mask = &MockIrqMask;
   t->udelay = &MockDelay;
   t->now_us = &MockNowUs;
+  t->set_opp = &MockSetOpp;
+  t->read_clock_snapshot = &MockReadClockSnapshot;
 }
 
 // ---------------------------------------------------------------------------
@@ -1510,14 +2024,19 @@ void TestBootHappyPath() {
   const uint32_t expected_mask =
       iris2::regs::kIntrMaskResetValue & ~iris2::regs::kIntrMaskUnmaskedHostBits;
   CHECK(RegGet(&mock, iris2::regs::kWrapperIntrMask) == expected_mask);
-  // HFI_PROPERTY_SYS_DEBUG_CONFIG: HIGH|ERROR|FATAL into the debug queue.  Without it
-  // the firmware never writes DBGQ and a fatal arrives with no explanation.
+  // HFI_PROPERTY_SYS_DEBUG_CONFIG: ERROR|FATAL into the debug queue.  Without it the
+  // firmware never writes DBGQ and a fatal arrives with no explanation; HIGH was dropped
+  // because this firmware emits a per-macroblock HIGH stream (~280k DBGQ packets per
+  // run) that drowns the log and costs an IRQ storm while saying nothing new.
   CHECK(mock.props.sys_debug_seen == 1u);
-  CHECK(mock.props.sys_debug_mask ==
-        (iris2::dbgmsg::kHigh | iris2::dbgmsg::kError | iris2::dbgmsg::kFatal));
-  CHECK(mock.props.sys_debug_mask == 0x1Cu);
+  CHECK(mock.props.sys_debug_mask == (iris2::dbgmsg::kError | iris2::dbgmsg::kFatal));
+  CHECK(mock.props.sys_debug_mask == 0x18u);   // kError(0x08) | kFatal(0x10)
+  // Every error and fatal level is still requested.
+  CHECK((mock.props.sys_debug_mask & iris2::dbgmsg::kError) != 0u);
+  CHECK((mock.props.sys_debug_mask & iris2::dbgmsg::kFatal) != 0u);
+  CHECK((mock.props.sys_debug_mask & iris2::dbgmsg::kHigh) == 0u);
   CHECK(mock.props.sys_debug_mode == iris2::dbgmode::kQueue);
-  CHECK(LogContains(log, "boot: debug queue enabled mask=0x1c mode=1"));
+  CHECK(LogContains(log, "boot: debug queue enabled mask=0x18 mode=1"));
   {
     const int32_t sysinit_at = TraceFind(mock, iris2::cmd::kSysInit, 0xFFFFFFFFu, 0u);
     const int32_t dbgcfg_at = TraceFind(mock, iris2::cmd::kSysSetProperty, 0u);
@@ -1603,11 +2122,11 @@ void CheckSplitModeProtocol(Mock* m) {
   CHECK(m->props.fmt_dpb == iris2::color::kNv12Ubwc);
   CHECK(m->props.multistream_opb_seen == 1u && m->props.multistream_opb == 1u);
   CHECK(m->props.multistream_dpb_seen == 1u && m->props.multistream_dpb == 0u);
-  // Plane constraints are the 1x1 VENUS multiples: 512 / 512 / 512 / 256.
-  CHECK(m->props.plane_y_stride == 512u);
-  CHECK(m->props.plane_y_scanlines == 512u);
-  CHECK(m->props.plane_uv_stride == 512u);
-  CHECK(m->props.plane_uv_scanlines == 256u);
+  // Plane constraints are the 1x1 COLOR_FMT_NV12_128 multiples: 128 / 32 / 128 / 16.
+  CHECK(m->props.plane_y_stride == 128u);
+  CHECK(m->props.plane_y_scanlines == 32u);
+  CHECK(m->props.plane_uv_stride == 128u);
+  CHECK(m->props.plane_uv_scanlines == 16u);
   // Work mode 1, work route 4 (progressive H.264/HEVC on IRIS2).
   CHECK(m->props.work_mode == 1u);
   CHECK(m->props.work_route == 4u);
@@ -1615,12 +2134,15 @@ void CheckSplitModeProtocol(Mock* m) {
   CHECK(m->props.count_dpb == 8u);
   CHECK(m->props.count_opb == 8u);
   CHECK(m->props.min_dpb == 40960u);
-  CHECK(m->props.min_opb == 393216u);
+  // VENUS_BUFFER_SIZE(NV12_128, 128, 128) = ALIGN(128*128 + 128*64, 4096) = 24576
+  CHECK(m->props.min_opb == 24576u);
   // All three internal buffers presented before LOAD_RESOURCES.
   CHECK(m->props.internal_mask == 7u);
-  // PROFILE_LEVEL_CURRENT: Constrained Baseline @ L2.0 (msm_vdec.c:1089-1113).
+  // PROFILE_LEVEL_CURRENT: High @ L2.0 for 128x128 (msm_vdec.c:1089-1113).  Pinning
+  // Constrained Baseline made a High-profile stream decode under the wrong syntax class,
+  // so the profile must not be baked in any more.
   CHECK(m->props.profile_seen == 1u);
-  CHECK(m->props.profile == iris2::h264profile::kConstrainedBase);
+  CHECK(m->props.profile == iris2::h264profile::kHigh);
   CHECK(m->props.level == iris2::h264level::k2);
   // Not one duplicate IOVA ever presented while the firmware owned it.
   CHECK(m->props.dup_ftb == 0u);
@@ -1664,7 +2186,7 @@ void TestDecodeSelfTest() {
   CHECK(dev.counters().fbd == 1u);
   CHECK(dev.counters().fbd_dpb == 1u);
   CHECK(dev.counters().ebd == 1u);
-  CHECK(dev.session_state == state::kIdle);  // the self-test closes its own session
+  CHECK(dev.sessions[0].session_state == state::kIdle);  // the self-test closes its own session
   CHECK(LogContains(log, "SELFTEST PASS frames=1"));
   CHECK(LogContains(log, "sess: started sid=1"));
   CHECK(LogContains(log, "msg: EBD tag=0xda600001"));
@@ -1674,8 +2196,8 @@ void TestDecodeSelfTest() {
   // decoder is not destroyed from RUNNING (the v136 `h264Dec_Destroy err=4102`).
   CHECK(LogContains(log, "sess: stopped"));
   CHECK(LogContains(log, "msg: RELEASE_RESOURCES_DONE"));
-  CHECK(dev.session_state == state::kIdle);
-  CHECK(dev.out_count == 0u && dev.dpb_count == 0u);
+  CHECK(dev.sessions[0].session_state == state::kIdle);
+  CHECK(dev.sessions[0].out_count == 0u && dev.sessions[0].dpb_count == 0u);
   // Session buffers are pageable (scatter-gather) in this mock.
   CHECK(mock.sg_allocs > 0u);
   CHECK(mock.cache_maints > 0u);
@@ -1688,7 +2210,7 @@ void TestDecodeSelfTest() {
 }
 
 void TestSelfTest1080p() {
-  printf("-- decode: RunH264SelfTest1080p (1920x1080 H.264 Baseline Level 4.0)\n");
+  printf("-- decode: RunH264SelfTest1080p (1920x1080 H.264 High Level 4.2)\n");
   Mock mock;
   LogCap log;
   ResetLog(&log);
@@ -1713,17 +2235,19 @@ void TestSelfTest1080p() {
   CHECK(LogContains(log, "bit_exact=0 (want y=0xe2eeaa67 uv=0xb0d6c6a4)"));
   CHECK(strcmp(result.reason, "ok (crc-diff)") == 0);
   CHECK(LogContains(log, "SELFTEST PASS frames=1"));
-  // Level follows the size: 1920x1080 is Level 4.0, not 2.0.
+  // Level follows the size: 1920x1080 is Level 4.2 (8160 MBs fits L4.2, not L4.0), and
+  // the profile is High, not the old hard-coded Constrained Baseline.
   CHECK(mock.props.profile_seen == 1u);
-  CHECK(mock.props.profile == iris2::h264profile::kConstrainedBase);
-  CHECK(mock.props.level == iris2::h264level::k4);
+  CHECK(mock.props.profile == iris2::h264profile::kHigh);
+  CHECK(mock.props.level == iris2::h264level::k42);
   // 1080p VENUS geometry, exactly as the firmware sees it.
   CHECK(LogContains(log, "sess: configure 1920x1080"));
-  CHECK(dev.out_stride == 2048u);
-  CHECK(dev.out_scanlines == 1536u);
-  CHECK(dev.out_y_bytes == 3145728u);
-  CHECK(dev.out_size == 4718592u);
-  CHECK(dev.dpb_size == 3219456u);
+  // COLOR_FMT_NV12_128: 1920 stride, 1088 luma scanlines, 544 chroma scanlines.
+  CHECK(dev.sessions[0].out_stride == 1920u);
+  CHECK(dev.sessions[0].out_scanlines == 1088u);
+  CHECK(dev.sessions[0].out_y_bytes == 2088960u);
+  CHECK(dev.sessions[0].out_size == 3133440u);
+  CHECK(dev.sessions[0].dpb_size == 3219456u);
   // Internal buffers: SCRATCH 12533760 (raw) and SCRATCH_1 9041664 (raw, aligned 9043968).
   CHECK(LogContains(log, "scratch=12533760/9043968/147456"));
   // Session DMA really went through the scatter-gather path (dma == 0, iova only).
@@ -1733,11 +2257,62 @@ void TestSelfTest1080p() {
   // Clean teardown, and every pageable allocation handed back.
   CHECK(LogContains(log, "sess: stopped"));
   CHECK(LogContains(log, "msg: RELEASE_RESOURCES_DONE"));
-  CHECK(dev.session_state == state::kIdle);
-  CHECK(dev.out_count == 0u && dev.dpb_count == 0u);
+  CHECK(dev.sessions[0].session_state == state::kIdle);
+  CHECK(dev.sessions[0].out_count == 0u && dev.sessions[0].dpb_count == 0u);
   CHECK(mock.sg_frees >= mock.sg_allocs);
   printf("   y_crc=0x%08x uv_crc=0x%08x frames=%u ms=%u\n", (unsigned)result.y_crc32,
          (unsigned)result.uv_crc32, (unsigned)result.frames, (unsigned)result.elapsed_ms);
+  CHECK(dev.Shutdown() == kDevOk);
+  MockFree(&mock);
+}
+
+// PROFILE_LEVEL_CURRENT used to be hard-coded to Constrained Baseline: every H.264
+// stream was decoded by a decoder told the wrong syntax class, and HEVC got no
+// PROFILE_LEVEL_CURRENT at all (the firmware then assumes its own default).  The
+// property must now follow the codec and the resolution.
+void TestProfileLevelSelection() {
+  printf("-- decode: PROFILE_LEVEL_CURRENT follows codec + resolution\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+
+  struct Case {
+    uint32_t codec;
+    uint32_t width;
+    uint32_t height;
+    uint32_t profile;
+    uint32_t level;
+  };
+  const Case cases[] = {
+      // H.264: High everywhere; the level tier follows the picture size.
+      {iris2::codec::kH264, 352u, 288u, iris2::h264profile::kHigh, iris2::h264level::k2},
+      {iris2::codec::kH264, 1280u, 720u, iris2::h264profile::kHigh, iris2::h264level::k42},
+      {iris2::codec::kH264, 1920u, 1080u, iris2::h264profile::kHigh, iris2::h264level::k42},
+      {iris2::codec::kH264, 3840u, 2160u, iris2::h264profile::kHigh, iris2::h264level::k52},
+      // HEVC: Main; 8-bit Main up to 1080p is L4.1, above that L5.2.
+      {iris2::codec::kHevc, 1920u, 1080u, iris2::hevcprofile::kMain, iris2::hevclevel::k41},
+      {iris2::codec::kHevc, 3840u, 2160u, iris2::hevcprofile::kMain, iris2::hevclevel::k52},
+  };
+  for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    const Case& c = cases[i];
+    CHECK(dev.OpenSession(c.codec, c.width, c.height) == kDevOk);
+    CHECK(dev.ConfigureDecode() == kDevOk);
+    // Exactly one PROFILE_LEVEL_CURRENT per configure, never zero (HEVC regression).
+    CHECK(mock.props.profile_seen == 1u);
+    CHECK(mock.props.profile == c.profile);
+    CHECK(mock.props.level == c.level);
+    if (mock.props.profile != c.profile || mock.props.level != c.level) {
+      printf("   case %u codec=0x%x %ux%u: got profile=0x%x level=0x%x\n", (unsigned)i,
+             (unsigned)c.codec, (unsigned)c.width, (unsigned)c.height,
+             (unsigned)mock.props.profile, (unsigned)mock.props.level);
+    }
+    CHECK(dev.CloseSession() == kDevOk);
+  }
+  CHECK(mock.props.violations == 0u);
   CHECK(dev.Shutdown() == kDevOk);
   MockFree(&mock);
 }
@@ -1800,8 +2375,9 @@ void TestSequenceChangeResize() {
   ResetLog(&log);
   MockInit(&mock, &log);
   mock.mode.seq_resize = 1u;
-  // 640x384 needs a 1024-byte stride and 512 scanlines: VENUS_BUFFER_SIZE(NV12) grows
-  // from 393216 to 786432 and SCRATCH_1 grows, so this exercises the full recovery.
+  // 640x384 needs a 640-byte stride and 384 scanlines under NV12_128:
+  // VENUS_BUFFER_SIZE grows from 24576 to 368640 and SCRATCH_1 grows, so this exercises
+  // the full recovery.
   mock.mode.resize_width = 640u;
   mock.mode.resize_height = 384u;
 
@@ -1810,24 +2386,25 @@ void TestSequenceChangeResize() {
   CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
   CHECK(dev.OpenSession(iris2::codec::kH264, 128u, 128u) == kDevOk);
   CHECK(dev.ConfigureDecode() == kDevOk);
-  CHECK(dev.out_size == 393216u);
-  CHECK(dev.out_stride == 512u);
-  CHECK(dev.out_y_bytes == 262144u);
-  CHECK(dev.dpb_size == 40960u);
+  CHECK(dev.sessions[0].out_size == 24576u);
+  CHECK(dev.sessions[0].out_stride == 128u);
+  CHECK(dev.sessions[0].out_y_bytes == 16384u);
+  CHECK(dev.sessions[0].dpb_size == 40960u);
   CHECK(dev.PrepareBuffers(24731u) == kDevOk);
   CHECK(dev.LoadResources() == kDevOk);
   CHECK(dev.Start() == kDevOk);
   CHECK(dev.SubmitAllOutputs() == kDevOk);
-  CHECK(dev.dpb_in_flight_mask == 0xFFu);
-  CHECK(dev.opb_in_flight_mask == 0xFFu);
+  CHECK(dev.sessions[0].dpb_in_flight_mask == 0xFFu);
+  CHECK(dev.sessions[0].opb_in_flight_mask == 0xFFu);
   CHECK(mock.ftb_count == 16u);
 
   const uint8_t feed[16] = {0};
   CHECK(dev.SubmitInput(feed, sizeof(feed), iris2::flags::kEos, 7u) == kDevOk);
   CHECK(dev.PumpUntil(&dev.stats.fbd_frames, 1u, 2000000u) == kDevOk);
   CHECK(dev.counters().seq_changed_insufficient == 1u);
-  CHECK(dev.out_size >= 786432u);
-  CHECK(dev.out_stride == 1024u);
+  // 640x384 -> 640*384 luma + 640*192 chroma = 368640, already 4096-aligned.
+  CHECK(dev.sessions[0].out_size == 368640u);
+  CHECK(dev.sessions[0].out_stride == 640u);
   CHECK(dev.counters().fbd_frames == 1u);
   CHECK(LogContains(log, "event: SEQ_CHANGED_INSUFFICIENT"));
   CHECK(LogContains(log, "seq: resize 640x384"));
@@ -1933,9 +2510,9 @@ void TestSequenceChangeSameSize() {
   CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
   CHECK(dev.OpenSession(iris2::codec::kH264, 128u, 128u) == kDevOk);
   CHECK(dev.ConfigureDecode() == kDevOk);
-  CHECK(dev.dpb_count == 8u);
-  CHECK(dev.out_count == 8u);
-  CHECK(dev.out_size == 393216u);
+  CHECK(dev.sessions[0].dpb_count == 8u);
+  CHECK(dev.sessions[0].out_count == 8u);
+  CHECK(dev.sessions[0].out_size == 24576u);
   CHECK(dev.PrepareBuffers(24731u) == kDevOk);
   CHECK(dev.LoadResources() == kDevOk);
   CHECK(dev.Start() == kDevOk);
@@ -1945,26 +2522,26 @@ void TestSequenceChangeSameSize() {
   CHECK(dev.SubmitInput(feed, sizeof(feed), iris2::flags::kEos, 7u) == kDevOk);
   CHECK(dev.PumpUntil(&dev.stats.fbd_frames, 1u, 2000000u) == kDevOk);
   // The driver sized from the event's own values, not from its defaults.
-  CHECK(dev.seq_fw_min_cnt == 18u);
-  CHECK(dev.seq_dpb_count == 18u);
+  CHECK(dev.sessions[0].seq_fw_min_cnt == 18u);
+  CHECK(dev.sessions[0].seq_dpb_count == 18u);
   CHECK(LogContains(log, "fw_min=18"));
   CHECK(dev.counters().seq_changed_insufficient == 1u);
   // fw_min = 18 must fit: the cap is 24, so nothing is clamped away (v134 clamped to 16
   // and the next event was an Err_Fatal).
-  CHECK(dev.out_size == 393216u);
-  CHECK(dev.dpb_size == 40960u);
-  CHECK(dev.dpb_count == 18u);
-  CHECK(dev.out_count == 18u);
+  CHECK(dev.sessions[0].out_size == 24576u);
+  CHECK(dev.sessions[0].dpb_size == 40960u);
+  CHECK(dev.sessions[0].dpb_count == 18u);
+  CHECK(dev.sessions[0].out_count == 18u);
   CHECK(dev.counters().fbd_frames == 1u);
   // Every slot in the grown range is really allocated and presentable.
   for (uint32_t i = 0; i < 18u; ++i) {
-    CHECK(dev.dpb_bufs[i].valid == 1u);
-    CHECK(dev.dpb_bufs[i].size == 40960u);
-    CHECK(dev.out_bufs[i].valid == 1u);
-    CHECK(dev.out_bufs[i].size == 393216u);
+    CHECK(dev.sessions[0].dpb_bufs[i].valid == 1u);
+    CHECK(dev.sessions[0].dpb_bufs[i].size == 40960u);
+    CHECK(dev.sessions[0].out_bufs[i].valid == 1u);
+    CHECK(dev.sessions[0].out_bufs[i].size == 24576u);
   }
-  CHECK(dev.dpb_bufs[18].valid == 0u);
-  CHECK(dev.out_bufs[18].valid == 0u);
+  CHECK(dev.sessions[0].dpb_bufs[18].valid == 0u);
+  CHECK(dev.sessions[0].out_bufs[18].valid == 0u);
   // SCRATCH scales with the DPB count, so 8 -> 18 has to release and re-register it.
   CHECK(mock.props.release_scratch1_seen == 1u);
   CHECK(mock.release_scratch1_count == 1u);
@@ -2041,8 +2618,8 @@ void TestSequenceChangeSameSize() {
   }
   // INPUT_CROP (28 B) is skipped cleanly and DPB_COUNTS is still reached.
   CHECK(LogContains(log, "unknown=0"));
-  CHECK(dev.seq_fw_min_cnt == 18u);
-  CHECK(dev.seq_dpb_count == 18u);
+  CHECK(dev.sessions[0].seq_fw_min_cnt == 18u);
+  CHECK(dev.sessions[0].seq_dpb_count == 18u);
   // No duplicate IOVA, no input reconfig, no un-released SCRATCH_1.
   CHECK(mock.props.dup_ftb == 0u);
   CHECK(mock.props.violations == 0u);
@@ -2069,8 +2646,8 @@ void TestSufficientSequenceChange() {
   CHECK(dev.LoadResources() == kDevOk);
   CHECK(dev.Start() == kDevOk);
   CHECK(dev.SubmitAllOutputs() == kDevOk);
-  const uint32_t out_before = dev.out_size;
-  const uint32_t iova_before = dev.out_bufs[0].iova;
+  const uint32_t out_before = dev.sessions[0].out_size;
+  const uint32_t iova_before = dev.sessions[0].out_bufs[0].iova;
   // Presenting an in-flight buffer again must be a no-op: the firmware already owns
   // that IOVA and a second FTB for it is the v132 fatal.
   const uint32_t ftb_before = mock.ftb_count;
@@ -2079,13 +2656,13 @@ void TestSufficientSequenceChange() {
   CHECK(mock.ftb_count == ftb_before);
   CHECK(mock.props.dup_ftb == 0u);
   // A geometry-only event: same 128x128, nothing to re-allocate.
-  SendSequenceChanged(&mock, dev.sid, 128u, 128u, 0u);
+  SendSequenceChanged(&mock, dev.sessions[0].sid, 128u, 128u, 0u);
   CHECK(dev.PollOnce() >= 0);
   CHECK(dev.counters().seq_changed == 1u);
   CHECK(dev.counters().seq_changed_insufficient == 0u);
   CHECK(mock.continue_count == 1u);
-  CHECK(dev.out_size == out_before);
-  CHECK(dev.out_bufs[0].iova == iova_before);
+  CHECK(dev.sessions[0].out_size == out_before);
+  CHECK(dev.sessions[0].out_bufs[0].iova == iova_before);
   CHECK(LogContains(log, "event: SEQ_CHANGED (sufficient)"));
   CHECK(dev.CloseSession() == kDevOk);
   CHECK(dev.Shutdown() == kDevOk);
@@ -2108,9 +2685,321 @@ void TestSmallResolutionRejected() {
   CHECK(dev.PumpUntil(&dev.stats.session_error, 1u, 200000u) == kDevOk);
   CHECK(dev.counters().session_error == 1u);
   CHECK(dev.counters().last_error == iris2::hfierr::kSessionUnsupportedSetting);
-  CHECK(dev.session_state == state::kError);
+  CHECK(dev.sessions[0].session_state == state::kError);
   CHECK(mock.props.violations == 1u);
   CHECK(LogContains(log, "event: SESSION_ERROR"));
+  CHECK(dev.CloseSession() == kDevOk);
+  CHECK(dev.Shutdown() == kDevOk);
+  MockFree(&mock);
+}
+
+// ---------------------------------------------------------------------------
+// CacheMaintainRange(): the range-form cache maintenance.
+//
+// The old CacheMaintain() always cleaned the WHOLE allocation.  At 1080p the OPB is 4.5
+// MiB while the decoded picture is 3.1 MiB, and the input slot is 8.8 MiB at 4K: a full
+// flush every frame is a fixed per-frame tax.  This test pins the exact byte counts the
+// transport sees, including the "0 bytes = no call" and "clamp to size" rules.
+// ---------------------------------------------------------------------------
+void TestCacheMaintainRange() {
+  printf("-- cache: CacheMaintainRange() cleans exactly the bytes requested\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  MockTransport(&mock, &transport);
+  dev.Init(&transport, &CaptureLog, &log);
+  CHECK(dev.hw_present());
+
+  static uint8_t pageable[8192];
+  DmaBuffer sg;
+  memset(&sg, 0, sizeof(sg));
+  sg.va = pageable;
+  sg.iova = 0x12345000u;
+  sg.size = 4096u;
+  sg.valid = 1u;
+  sg.is_sg = 1u;
+
+  // 0 bytes: the CPU touched nothing, so the transport must not be called at all.
+  uint32_t calls = mock.cache_maints;
+  dev.CacheMaintainRange(&sg, 0u);
+  CHECK(mock.cache_maints == calls);
+
+  // Exactly the range: DecodeFrame() passes the picture bytes, not the allocation size.
+  dev.CacheMaintainRange(&sg, 640u);
+  CHECK(mock.cache_maints == calls + 1u);
+  CHECK(mock.last_cm_bytes == 640u);
+  CHECK(mock.last_cm_va == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pageable)));
+
+  // Over-size requests clamp to buf->size instead of walking past the mapping.
+  calls = mock.cache_maints;
+  dev.CacheMaintainRange(&sg, 1u << 20);
+  CHECK(mock.cache_maints == calls + 1u);
+  CHECK(mock.last_cm_bytes == sg.size);
+
+  // CacheMaintain() is CacheMaintainRange(buf, buf->size).
+  calls = mock.cache_maints;
+  dev.CacheMaintain(&sg);
+  CHECK(mock.cache_maints == calls + 1u);
+  CHECK(mock.last_cm_bytes == sg.size);
+
+  // A contiguous (Device-nGnRnE) buffer is mapped uncached: never touched.  Neither is a
+  // freed slot or a null pointer.
+  DmaBuffer contiguous = sg;
+  contiguous.is_sg = 0u;
+  DmaBuffer freed = sg;
+  freed.valid = 0u;
+  calls = mock.cache_maints;
+  dev.CacheMaintain(&contiguous);
+  dev.CacheMaintainRange(&contiguous, 64u);
+  dev.CacheMaintain(&freed);
+  dev.CacheMaintainRange(nullptr, 64u);
+  CHECK(mock.cache_maints == calls);
+
+  MockFree(&mock);
+}
+
+// ---------------------------------------------------------------------------
+// Input ETB ownership (in_in_flight_mask).
+//
+// The ring handed out in_bufs[in_next % in_count] unconditionally: with two input slots
+// and no EBD back yet, the third frame overwrote a buffer the firmware was still reading
+// (the input-side twin of the v132 duplicate-FTB fatal).  The mask makes "the firmware
+// owns it" explicit; a full pool keeps the old ring order so a firmware that batches EBDs
+// cannot wedge the pipeline.
+// ---------------------------------------------------------------------------
+void TestInputInFlightOwnership() {
+  printf("-- decode: input ETB ownership mask (busy slot skipped, EBD clears)\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+  CHECK(dev.OpenSession(iris2::codec::kH264, 128u, 128u) == kDevOk);
+  CHECK(dev.ConfigureDecode() == kDevOk);
+  CHECK(dev.PrepareBuffers(24731u) == kDevOk);
+  CHECK(dev.LoadResources() == kDevOk);
+  CHECK(dev.Start() == kDevOk);
+  CHECK(dev.SubmitAllOutputs() == kDevOk);
+  CHECK(dev.sessions[0].in_count == 2u);
+  CHECK(dev.sessions[0].in_in_flight_mask == 0u);
+
+  const uint8_t feed[16] = {0};
+  // Slot 0 - the one the ring would pick - still belongs to the firmware.  SubmitInput()
+  // must pick slot 1; the mask before the EBD is dispatched is the proof (bit0 was
+  // already set by the test, so 0b11 means "slot 1 was used", 0b01 means "slot 0 was
+  // overwritten anyway").
+  dev.sessions[0].in_in_flight_mask = 1u;
+  CHECK(dev.SubmitInput(feed, sizeof(feed), 0u, 11u) == kDevOk);
+  CHECK(dev.sessions[0].in_in_flight_mask == 0b11u);
+  // The EBD for that ETB is already in the MSGQ; dispatching it clears exactly the bit of
+  // the slot the firmware returned (matched by IOVA, not by the caller's tag).
+  CHECK(dev.PollOnce() >= 0);
+  CHECK(dev.sessions[0].in_in_flight_mask == 0b01u);
+
+  // Both slots owned by the firmware: the ring order is used again, and the warning names
+  // the slot so the fallback is visible instead of silent.
+  dev.sessions[0].in_in_flight_mask = 0b11u;
+  CHECK(dev.SubmitInput(feed, sizeof(feed), 0u, 12u) == kDevOk);
+  CHECK(LogContains(log, "all 2 input slots are in flight"));
+  CHECK(dev.sessions[0].in_in_flight_mask == 0b11u);  // same slot, bit already set
+  CHECK(dev.PollOnce() >= 0);
+  // in_next was 2 after the first ETB, so the fallback slot was 0: bit0 cleared, bit1
+  // (set by the test) survives.
+  CHECK(dev.sessions[0].in_in_flight_mask == 0b10u);
+
+  CHECK(dev.Flush(iris2::flush::kInput) == kDevOk);
+  CHECK(dev.sessions[0].in_in_flight_mask == 0u);
+  CHECK(dev.CloseSession() == kDevOk);
+  CHECK(dev.sessions[0].in_in_flight_mask == 0u);
+  CHECK(dev.Shutdown() == kDevOk);
+  MockFree(&mock);
+}
+
+// ---------------------------------------------------------------------------
+// ETB log gate (v148b regression).
+//
+// The gate used to be `if (in_next <= 4u || flags != 0u)`, written when in_next was a
+// monotonically increasing submit counter.  Once in_next became the rotation cursor over
+// in_bufs[] (`in_next = idx + 1u`, in_count == 2) it is only ever 1 or 2, so the condition
+// was ALWAYS true: every frame of every session printed a `sess: ETB` line (1000+ lines
+// per 4K playback).  The gate now reads in_submit_total, a monotonic per-session ETB
+// counter, so only the first four frames print, plus any frame that carries a flag.
+// ---------------------------------------------------------------------------
+void TestEtbLogGate() {
+  printf("-- decode: ETB log gate prints 4 lines, not one per frame\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+  CHECK(dev.OpenSession(iris2::codec::kH264, 128u, 128u) == kDevOk);
+  CHECK(dev.ConfigureDecode() == kDevOk);
+  CHECK(dev.PrepareBuffers(24731u) == kDevOk);
+  CHECK(dev.LoadResources() == kDevOk);
+  CHECK(dev.Start() == kDevOk);
+  CHECK(dev.SubmitAllOutputs() == kDevOk);
+  CHECK(dev.sessions[0].in_count == 2u);         // the rotation modulus behind the regression
+  CHECK(dev.sessions[0].in_submit_total == 0u);  // zeroed by Init()/OpenSession()
+
+  const uint8_t feed[16] = {0};
+  ResetLog(&log);
+  // Ten ordinary frames (flags == 0).  Each EBD is drained so the in-flight mask frees
+  // the slot and the ring really rotates 1,2,1,2,... - exactly the value the old gate
+  // read, and why it never closed.
+  for (uint32_t i = 0; i < 10u; ++i) {
+    CHECK(dev.SubmitInput(feed, sizeof(feed), 0u, 100u + i) == kDevOk);
+    CHECK(dev.PollOnce() >= 0);  // EBD for that ETB: the slot comes back
+    CHECK(dev.sessions[0].in_in_flight_mask == 0u);
+    CHECK(dev.sessions[0].in_next == ((i % 2u) == 0u ? 1u : 2u));  // 1..2, never > 4
+  }
+  CHECK(dev.sessions[0].in_submit_total == 10u);
+  // The whole point: 4 lines, not 10.
+  CHECK(CountLogContains(log, "sess: ETB #") == 4u);
+  CHECK(LogContains(log, "sess: ETB #1 "));
+  CHECK(LogContains(log, "sess: ETB #4 "));
+  CHECK(!LogContains(log, "sess: ETB #5 "));
+  CHECK(!LogContains(log, "sess: ETB #10 "));
+
+  // An EOS frame still prints whatever the counter says, and the ordinal in the line is
+  // the real frame number (11), not a 1/2 slot id.
+  ResetLog(&log);
+  CHECK(dev.SubmitInput(feed, sizeof(feed), iris2::flags::kEos, 110u) == kDevOk);
+  CHECK(dev.PollOnce() >= 0);
+  CHECK(dev.sessions[0].in_submit_total == 11u);
+  CHECK(CountLogContains(log, "sess: ETB #") == 1u);
+  CHECK(LogContains(log, "sess: ETB #11 "));
+  CHECK(LogContains(log, "flags=0x00000001"));  // EOS (iris2::flags::kEos): why it printed
+
+  CHECK(dev.Flush(iris2::flush::kInput) == kDevOk);
+  CHECK(dev.CloseSession() == kDevOk);
+  CHECK(dev.sessions[0].in_submit_total == 0u);  // FreeSessionBuffers() zeroes it for the next session
+  CHECK(dev.Shutdown() == kDevOk);
+  MockFree(&mock);
+}
+
+// ---------------------------------------------------------------------------
+// EBD per-session log gate (v151, 4K30 HEVC on hardware 9).
+//
+// Real IRIS2 stamps flags=0x1 on the EBD of EVERY frame of an HEVC 4K30 session.  The
+// old gate was `stats.ebd <= 4 || flags != 0`, so that flag turned the first-four-frames
+// throttle into "print every frame": 302 lines/s on the serial console.  The gate now
+// reads stats.ebd_logged (reset by OpenSession()/FreeSessionBuffers()) and ignores the
+// buffer flags entirely.
+// ---------------------------------------------------------------------------
+void TestEbdLogGate() {
+  printf("-- decode: EBD log gate prints 4 lines even with flags=0x1 every frame\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+  CHECK(dev.OpenSession(iris2::codec::kHevc, 128u, 128u) == kDevOk);
+  CHECK(dev.ConfigureDecode() == kDevOk);
+  CHECK(dev.PrepareBuffers(24731u) == kDevOk);
+  CHECK(dev.LoadResources() == kDevOk);
+  CHECK(dev.Start() == kDevOk);
+  CHECK(dev.SubmitAllOutputs() == kDevOk);
+  CHECK(dev.stats.ebd_logged == 0u);  // OpenSession() reset it
+
+  // Every EBD of this session carries flags=0x1, exactly like the 9 号机 capture.
+  mock.mode.ebd_flags = 0x1u;
+  const uint8_t feed[16] = {0};
+  ResetLog(&log);
+  for (uint32_t i = 0; i < 10u; ++i) {
+    CHECK(dev.SubmitInput(feed, sizeof(feed), 0u, 200u + i) == kDevOk);
+    CHECK(dev.PollOnce() >= 0);  // EBD (flags=0x1) for that ETB
+  }
+  CHECK(dev.stats.ebd == 10u);        // ten EBDs really arrived
+  CHECK(dev.stats.ebd_logged == 4u);  // ... but only four were worth a line
+  CHECK(CountLogContains(log, "msg: EBD") == 4u);
+  CHECK(LogContains(log, "msg: EBD tag=0x000000c8"));  // frame 0, tag 200
+  CHECK(!LogContains(log, "msg: EBD tag=0x000000d1"));  // frame 9, tag 209
+  CHECK(LogContains(log, "flags=0x00000001"));  // the flag itself is still printed
+
+  // A second session re-opens the gate: four more lines, not zero (the old lifetime
+  // counter gate would have stayed silent for every session after the first).
+  CHECK(dev.Flush(iris2::flush::kInput) == kDevOk);
+  CHECK(dev.CloseSession() == kDevOk);
+  CHECK(dev.stats.ebd_logged == 0u);  // FreeSessionBuffers() reset it
+
+  CHECK(dev.Shutdown() == kDevOk);
+  MockFree(&mock);
+}
+
+// ---------------------------------------------------------------------------
+// FBD(OPB) per-session log gate + ts echo (v151).
+//
+// The old gate was `stats.fbd_frames <= 4`, and that counter only ever grows, so the
+// second video session printed no FBD(OPB) header at all.  It now reads stats.fbd_logged
+// (per session) and the line carries ts= (the firmware's echo of the ETB timestamp) -
+// the on-wire proof that submit/reorder tagging works.
+// ---------------------------------------------------------------------------
+void TestPerSessionFbdLog() {
+  printf("-- decode: FBD(OPB) log gate restarts per session and prints ts=\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+  // A keyframe FBD carries HFI_BUFFERFLAG_SYNCFRAME (0x20), the only flag the abnormal-
+  // flags branch tolerates; anything else prints on every frame by design.
+  mock.mode.fbd_flags = iris2::flags::kSyncFrame;
+  const uint8_t feed[16] = {0};
+
+  // --- session 1: exhaust the gate (5 frames -> exactly 4 lines) --------------
+  CHECK(dev.OpenSession(iris2::codec::kHevc, 128u, 128u) == kDevOk);
+  CHECK(dev.ConfigureDecode() == kDevOk);
+  CHECK(dev.PrepareBuffers(24731u) == kDevOk);
+  CHECK(dev.LoadResources() == kDevOk);
+  CHECK(dev.Start() == kDevOk);
+  CHECK(dev.SubmitAllOutputs() == kDevOk);
+  ResetLog(&log);
+  for (uint32_t i = 0; i < 5u; ++i) {
+    CHECK(dev.SubmitInput(feed, sizeof(feed), 0u, 300u + i) == kDevOk);
+    CHECK(dev.PollOnce() >= 0);  // EBD + FBD(OPB) + FBD(DPB)
+  }
+  CHECK(dev.stats.fbd_frames == 5u);
+  CHECK(dev.stats.fbd_logged == 4u);
+  CHECK(CountLogContains(log, "msg: FBD(OPB)") == 4u);
+  CHECK(LogContains(log, "ts=0xda600001"));  // the mock echoes the ETB tag as timestamp
+
+  CHECK(dev.Flush(iris2::flush::kInput) == kDevOk);
+  CHECK(dev.CloseSession() == kDevOk);
+  CHECK(dev.stats.fbd_logged == 0u);  // per-session, not lifetime
+
+  // --- session 2: the same device must log its own first four frames -----------
+  const uint32_t fbd_frames_before = dev.stats.fbd_frames;  // lifetime: 5
+  CHECK(dev.OpenSession(iris2::codec::kHevc, 128u, 128u) == kDevOk);
+  CHECK(dev.stats.fbd_logged == 0u);  // OpenSession() re-armed the gate
+  CHECK(dev.ConfigureDecode() == kDevOk);
+  CHECK(dev.PrepareBuffers(24731u) == kDevOk);
+  CHECK(dev.LoadResources() == kDevOk);
+  CHECK(dev.Start() == kDevOk);
+  CHECK(dev.SubmitAllOutputs() == kDevOk);
+  ResetLog(&log);
+  for (uint32_t i = 0; i < 6u; ++i) {
+    CHECK(dev.SubmitInput(feed, sizeof(feed), 0u, 400u + i) == kDevOk);
+    CHECK(dev.PollOnce() >= 0);
+  }
+  CHECK(dev.stats.fbd_frames == fbd_frames_before + 6u);
+  CHECK(dev.stats.fbd_logged == 4u);
+  // The v148/lifetime bug: this used to be 0 because fbd_frames was already > 4.
+  CHECK(CountLogContains(log, "msg: FBD(OPB)") == 4u);
+  CHECK(LogContains(log, "msg: FBD(OPB) 128x128"));
+  CHECK(LogContains(log, "ts=0xda600001"));
+
+  CHECK(dev.Flush(iris2::flush::kInput) == kDevOk);
   CHECK(dev.CloseSession() == kDevOk);
   CHECK(dev.Shutdown() == kDevOk);
   MockFree(&mock);
@@ -2163,6 +3052,106 @@ void TestSysErrorSfr() {
   MockFree(&mock);
 }
 
+
+// ---------------------------------------------------------------------------
+// v152: external (zero-copy) OPB mode.
+//
+// IRIS2 decodes in dynamic buffer mode and never receives SET_BUFFERS(OUTPUT2), so an
+// FTB(stream_id 1) may name ANY legal IOVA.  SetExternalOpbMode(true) therefore keeps the
+// firmware-facing contract identical (it still declares the kona minimum of 8 OPB buffers
+// and VENUS_BUFFER_SIZE(NV12_128)) while allocating ONE internal slot as the copy
+// fallback, and presents NO internal OPB FTB at all: every frame brings its own IOVA.
+// The external FBD must not disturb the internal ownership bitmask either - its
+// output_tag is the caller's frame index, which can collide with a small slot index.
+// ---------------------------------------------------------------------------
+void TestExternalOpbMode() {
+  printf("-- decode: SetExternalOpbMode(true) -> declare 8 / allocate 1, zero OPB FTBs, "
+         "external FBD keeps the mask clean\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+  CHECK(dev.ExternalOpbMode() == false);   // default: the proven internal pool
+
+  dev.SetExternalOpbMode(true);
+  CHECK(dev.ExternalOpbMode() == true);
+  CHECK(dev.OpenSession(iris2::codec::kH264, 128u, 128u) == kDevOk);
+  CHECK(dev.ConfigureDecode() == kDevOk);
+  // Declared vs internal, kept apart on purpose.
+  CHECK(dev.sessions[0].opb_declared_count == 8u);
+  CHECK(dev.sessions[0].out_count == 1u);
+  CHECK(dev.sessions[0].out_size == 24576u);           // VENUS_BUFFER_SIZE(NV12_128, 128, 128)
+  CHECK(mock.props.count_opb == 8u);       // the firmware is told 8 ...
+  CHECK(mock.props.min_opb == 24576u);     // ... and the NV12_128 minimum size
+  CHECK(mock.props.plane_y_stride == 128u && mock.props.plane_y_scanlines == 32u);
+  CHECK(mock.props.plane_uv_stride == 128u && mock.props.plane_uv_scanlines == 16u);
+  CHECK(LogContains(log, "declared_opb=8 ext=1"));
+
+  CHECK(dev.PrepareBuffers(24731u) == kDevOk);
+  CHECK(dev.sessions[0].out_bufs[0].valid == 1u);      // exactly one internal fallback slot
+  CHECK(dev.sessions[0].out_bufs[0].size == 24576u);
+  CHECK(dev.sessions[0].out_bufs[1].valid == 0u);
+  CHECK(LogContains(log, "external OPB mode: 1 internal fallback slot(s) allocated, 8 declared"));
+  CHECK(dev.LoadResources() == kDevOk);
+  CHECK(dev.Start() == kDevOk);
+
+  // SubmitAllOutputs: every DPB, NOT ONE OPB.
+  const uint32_t ftb_before = mock.ftb_count;
+  CHECK(dev.SubmitAllOutputs() == kDevOk);
+  CHECK(mock.ftb_count == ftb_before + dev.sessions[0].dpb_count);
+  CHECK(dev.sessions[0].dpb_in_flight_mask == 0xFFu);
+  CHECK(dev.sessions[0].opb_in_flight_mask == 0u);
+
+  // SubmitExternalOutput carries the caller's IOVA and tag verbatim.
+  const uint32_t ext_iova = 0x90000000u;  // not in the mock's allocation table on purpose
+  CHECK(dev.SubmitExternalOutput(ext_iova, dev.sessions[0].out_size, 3u) == kDevOk);
+  CHECK(mock.ftb_count == ftb_before + dev.sessions[0].dpb_count + 1u);
+  CHECK(mock.last_opb_iova == ext_iova);
+  CHECK(dev.counters().ext_ftb == 1u);
+  CHECK(dev.sessions[0].opb_in_flight_mask == 0u);     // no internal slot was consumed
+  // An FTB smaller than VENUS_BUFFER_SIZE(NV12_128) is the firmware's fatal: refuse it.
+  CHECK(dev.SubmitExternalOutput(ext_iova, dev.sessions[0].out_size - 1u, 3u) == kDevErrBadArg);
+  CHECK(dev.SubmitExternalOutput(0u, dev.sessions[0].out_size, 3u) == kDevErrBadArg);
+  CHECK(mock.ftb_count == ftb_before + dev.sessions[0].dpb_count + 1u);
+  CHECK(mock.props.dup_ftb == 0u);
+
+  // The external FBD: tag 3 is out of range for a 1-slot pool, and even tag 0 (which IS
+  // in range) must not clear bit 0 unless the packet_buffer matches out_bufs[0].
+  const uint32_t filled = 128u * 128u * 3u / 2u;
+  SendFbd(&mock, dev.sessions[0].sid, iris2::stream_id::kOutput2, 128u, 128u, 3u, ext_iova, filled);
+  CHECK(dev.PollOnce() >= 0);
+  CHECK(dev.sessions[0].opb_in_flight_mask == 0u);
+  CHECK(dev.sessions[0].out_bufs[0].valid == 1u);
+  CHECK(dev.counters().fbd_frames == 1u);
+  CHECK(dev.counters().fbd_packet_buffer == ext_iova);
+  SendFbd(&mock, dev.sessions[0].sid, iris2::stream_id::kOutput2, 128u, 128u, 0u, ext_iova, filled);
+  CHECK(dev.PollOnce() >= 0);
+  CHECK(dev.sessions[0].opb_in_flight_mask == 0u);     // tag 0 did not clear the fallback's bit
+  CHECK(dev.counters().fbd_frames == 2u);
+
+  // The internal fallback still works the normal way when it IS presented: its own FBD
+  // (packet_buffer == out_bufs[0].iova) clears its bit.
+  CHECK(dev.SubmitOutput(0u) == kDevOk);
+  CHECK((dev.sessions[0].opb_in_flight_mask & 1u) == 1u);
+  SendFbd(&mock, dev.sessions[0].sid, iris2::stream_id::kOutput2, 128u, 128u, 0u,
+          dev.sessions[0].out_bufs[0].iova, filled);
+  CHECK(dev.PollOnce() >= 0);
+  CHECK(dev.sessions[0].opb_in_flight_mask == 0u);
+  CHECK(dev.counters().fbd_frames == 3u);
+
+  // A session end clears the mode, so the next session is the proven internal-pool one.
+  CHECK(dev.CloseSession() == kDevOk);
+  CHECK(dev.ExternalOpbMode() == false);
+  CHECK(dev.sessions[0].opb_declared_count == 0u);
+  CHECK(mock.props.dup_ftb == 0u);
+  CHECK(mock.props.violations == 0u);
+  CHECK(dev.Shutdown() == kDevOk);
+  MockFree(&mock);
+}
+
 void TestSessionError() {
   printf("-- decode: SESSION_ERROR -> FAIL, not a false PASS\n");
   Mock mock;
@@ -2181,7 +3170,7 @@ void TestSessionError() {
   CHECK(dev.counters().session_error == 1u);
   CHECK(LogContains(log, "event: SESSION_ERROR"));
   CHECK(LogContains(log, "SELFTEST FAIL"));
-  CHECK(dev.session_state == state::kIdle);
+  CHECK(dev.sessions[0].session_state == state::kIdle);
   MockFree(&mock);
 }
 
@@ -2275,7 +3264,146 @@ void TestConsoleCommands() {
   MockFree(&mock);
 }
 
-void TestLateStartIdle() {
+// `video.opp`: the read-only report (cmd-db + counters + videocc snapshot), the live corner
+// switch, and the argument refusals. Two facts matter beyond "it printed something":
+//   * the no-argument form never writes a TCS and never touches videocc (read-only promise);
+//   * an argument that is not exactly 0..3 is refused WITHOUT reaching SetOppLevel, so a
+//     typo can never move the clock.
+void TestConsoleOpp() {
+  printf("-- console: video.opp (read-only / switch / argument refusal)\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  HwTransport transport;
+  MockTransport(&mock, &transport);
+
+  SetBootMask(1u, 0u);
+  SetTargetOpp(0u);
+  Iris2Device* dev = Device();
+  CHECK(dev != nullptr);
+  dev->Init(&transport, &CaptureLog, &log);
+
+  char reply[8192];
+  reply[0] = '\0';
+  struct Sink {
+    char* out;
+    uint32_t used;
+  } sink{reply, 0u};
+  auto emit = [](void* ctx, const char* line) {
+    Sink* s = static_cast<Sink*>(ctx);
+    const uint32_t room = static_cast<uint32_t>(sizeof(reply)) - s->used;
+    if (room < 2u) return;
+    const int n = snprintf(s->out + s->used, room, "%s", line);
+    if (n > 0) s->used += static_cast<uint32_t>(n);
+  };
+
+  // --- not booted: the report answers, the switch is refused -----------------------------
+  CHECK(dagu_video_handle_command("video.opp", emit, &sink) == true);
+  CHECK(strstr(reply, "[vid] opp target=0") != nullptr);
+  CHECK(strstr(reply, "active=0") != nullptr);
+  CHECK(strstr(reply, "booted=0") != nullptr);
+  // The four corners, with the /3 VPU column the divider measurement confirms.
+  CHECK(strstr(reply, "LOW_SVS rcg=720MHz vpu=240MHz L=0x25 alpha=0x8000 mmcx=64 mx=128") !=
+        nullptr);
+  CHECK(strstr(reply, "rcg=1014MHz vpu=338MHz L=0x34 alpha=0xd000 mmcx=128 mx=128") != nullptr);
+  CHECK(strstr(reply, "rcg=1098MHz vpu=366MHz L=0x39 alpha=0x3000 mmcx=192 mx=192") != nullptr);
+  CHECK(strstr(reply, "rcg=1332MHz vpu=444MHz L=0x45 alpha=0x6000 mmcx=256 mx=192") != nullptr);
+  // First real look at the AOP's table; on the host the cmd-db has no backend, and saying
+  // so with the errno is the correct answer rather than a fabricated table.
+  CHECK(strstr(reply, "rpmh mmcx.lvl") != nullptr);
+  CHECK(strstr(reply, "rpmh mx.lvl") != nullptr);
+  CHECK(strstr(reply, "rpmh init=") != nullptr);
+  CHECK(strstr(reply, "opp snapshot unavailable (not booted") != nullptr);
+  CHECK(mock.snapshot_reads == 0u);  // no videocc read while unpowered
+
+  const uint32_t opp_sets = mock.opp_set_count;
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.opp 1", emit, &sink) == true);
+  CHECK(strstr(reply, "opp refused: not booted") != nullptr);
+  CHECK(mock.opp_set_count == opp_sets);  // not-booted switch never reaches SetOppLevel
+
+  // --- argument refusals: 4, -1, "abc", "1 2" all stay away from the hardware -----------
+  const char* bad[] = {"video.opp 4", "video.opp -1", "video.opp abc", "video.opp 1 2",
+                       "video.opp 0x1"};
+  for (uint32_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+    sink.used = 0;
+    reply[0] = '\0';
+    CHECK(dagu_video_handle_command(bad[i], emit, &sink) == true);
+    CHECK(strstr(reply, "not a corner (use video.opp 0|1|2|3)") != nullptr);
+    CHECK(mock.opp_set_count == opp_sets);  // refused argument never reaches the driver
+  }
+
+  // `video.help` names the command and the boot argument.
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.help", emit, &sink) == true);
+  CHECK(strstr(reply, "video.opp [0..3]") != nullptr);
+  CHECK(strstr(reply, "dagu-video-opp=<0..3>") != nullptr);
+
+  // --- booted: the switch lands and the readback is printed -----------------------------
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.bringup", emit, &sink) == true);
+  CHECK(strstr(reply, "[vid] bringup ok booted=1") != nullptr);
+  CHECK(mock.opp_set_count == 0u);  // default dagu-video-opp=0 boots without a switch
+  mock.snapshot_ok = true;  // the powered block now answers the read-only snapshot
+
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.opp", emit, &sink) == true);
+  CHECK(strstr(reply, "opp=0 (LOW_SVS) mode=") != nullptr);
+  CHECK(strstr(reply, "pll0 L=0x25 alpha=0x8000") != nullptr);
+  CHECK(strstr(reply, "div(mvs0=2 /3, mvs0c=2 /3)") != nullptr);
+
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.opp 3", emit, &sink) == true);
+  CHECK(strstr(reply, "opp switch 3 (NOM)") != nullptr);
+  CHECK(strstr(reply, "opp rc=0 latched") != nullptr);
+  CHECK(strstr(reply, "opp=3 (NOM)") != nullptr);
+  CHECK(strstr(reply, "pll0 L=0x45 alpha=0x6000") != nullptr);
+  CHECK(mock.opp_set_count == 1u);
+  CHECK(mock.opp_last_level == 3u);
+
+  // A refused vote is printed with its raw errno (-16: both Active TCS busy) and the corner
+  // does not move.
+  mock.opp_rc = -16;
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.opp 1", emit, &sink) == true);
+  CHECK(strstr(reply, "opp rc=-16 refused; corner unchanged") != nullptr);
+  CHECK(mock.opp_set_count == 2u);
+  CHECK(mock.opp_last_level == 1u);
+  CHECK(strstr(reply, "opp=3 (NOM)") != nullptr);  // unchanged readback
+
+  // --- `dagu-video-opp` plumbing: BringUp hands the corner to Boot(), which applies it ---
+  // Boot() applies the corner right after the power hook's 720 MHz boost, so a fresh boot
+  // is required: shut the current session down first (the mock's queue view follows the
+  // ucregion allocation).
+  mock.opp_rc = 0;
+  SetTargetOpp(2u);
+  CHECK(dev->Shutdown() == kDevOk);
+  Iris2Device* dev2 = Device();
+  CHECK(dev2 != nullptr);
+  dev2->Init(&transport, &CaptureLog, &log);
+  mock.opp_set_count = 0u;
+  mock.snapshot_opp = 0u;
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.bringup", emit, &sink) == true);
+  CHECK(strstr(reply, "[vid] bringup ok booted=1") != nullptr);
+  CHECK(mock.opp_set_count == 1u);  // Boot() applies dagu-video-opp
+  CHECK(mock.opp_last_level == 2u);
+
+  SetTargetOpp(0u);
+  SetBootMask(0u, 0u);
+  CHECK(dagu_video_handle_command("video.shutdown", emit, &sink) == true);
+  MockFree(&mock);
+}
+
+void TestModuleInitIdle() {
   printf("-- boot arg: dagu-video=0 touches nothing\n");
   // mask 0 is the default and must not map a window or read a register.  A transport
   // whose hooks all count calls proves "nothing" rather than assuming it.
@@ -2286,26 +3414,397 @@ void TestLateStartIdle() {
   HwTransport transport;
   MockTransport(&mock, &transport);
   Device()->Init(&transport, &CaptureLog, &log);
-  const uint32_t before = LateStartRuns();
+  const uint32_t before = ModuleInitRuns();
+  const unsigned publish_before = g_publish_calls;
   SetBootMask(0u, 0u);
-  dagu_video_late_start();
-  CHECK(LateStartRuns() == before + 1u);
+  dagu_video_module_init();
+  CHECK(ModuleInitRuns() == before + 1u);
+  CHECK(g_publish_calls == publish_before);  // idle: nothing to publish
   CHECK(!Device()->booted());
   CHECK(RegGet(&mock, iris2::regs::kCtrlInit) == 0u);
   CHECK(LogContains(log, "idle (dagu-video=0"));
 
-  // dagu-video=1 must boot on the same device without a transport re-install.
+  // The once-guard makes a second entry a no-op: one module init per boot, never a second
+  // hardware bring-up (bsd_init calls it once; nothing else may).
   ResetLog(&log);
   SetBootMask(1u, 0u);
-  dagu_video_late_start();
+  dagu_video_module_init();
+  CHECK(ModuleInitRuns() == before + 1u);
+  CHECK(g_publish_calls == publish_before);
+  CHECK(!Device()->booted());
+  CHECK(!LogContains(log, "module_init mask=0x1"));
+
+  // ...and a fresh boot (simulated by clearing the guard) with dagu-video=1 must boot on the
+  // same device without a transport re-install.
+  ResetModuleInitForHostTest();
+  ResetLog(&log);
+  SetBootMask(1u, 0u);
+  dagu_video_module_init();
+  CHECK(ModuleInitRuns() == before + 2u);
+  CHECK(g_publish_calls == publish_before + 1u);  // handed over exactly once, after bring-up
   CHECK(Device()->booted());
-  CHECK(LogContains(log, "late_start mask=0x1"));
+  CHECK(LogContains(log, "module_init mask=0x1"));
   CHECK(LogContains(log, "boot: ready"));
   (void)Device()->Shutdown();
   MockFree(&mock);
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// M5.0 Wave 2: hardware encode self-test (encode session + HFI wire shapes + loopback)
+// ---------------------------------------------------------------------------
+void TestEncodeSelfTest128() {
+  printf("-- encode: RunEncodeSelfTest 128x128 H.264 (+ loopback decode)\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+
+  EncSelfTestOptions opt;
+  DefaultEncSelfTestOptions(iris2::codec::kH264, 128u, 128u, &opt);
+  EncSelfTestResult result;
+  const INT32 rc = RunEncodeSelfTest(&dev, opt, &result);
+  printf("   rc=%d pass=%u frames=%u bytes=%u idr=%u y_crc=0x%08x loop=%u reason=\"%s\"\n",
+         (int)rc, (unsigned)result.pass, (unsigned)result.frames_encoded,
+         (unsigned)result.total_bytes, (unsigned)result.idr_bytes,
+         (unsigned)result.loopback_y_crc32, (unsigned)result.loopback_pass, result.reason);
+  CHECK(rc == kDevOk);
+  CHECK(result.pass == 1u);
+  CHECK(result.frames_encoded == 4u);
+  CHECK(result.codec == iris2::codec::kH264);
+  CHECK(result.width == 128u && result.height == 128u);
+  CHECK(result.idr_bytes > 0u);
+  CHECK(result.total_bytes >= result.idr_bytes);
+  CHECK(result.idr_crc32 != 0u);
+  CHECK(result.has_sps == 1u && result.has_pps == 1u && result.has_idr == 1u);
+  CHECK(result.loopback_pass == 1u);
+  CHECK(result.loopback_y_nonzero == 128u * 128u);
+  CHECK(result.loopback_uv_nonzero == 128u * 64u);
+  CHECK(strcmp(result.reason, "ok") == 0);
+  CHECK(LogContains(log, "ENCTEST PASS h264 128x128 stride=512 frames=4"));
+
+  // --- the encoder's SESSION_INIT domain is 1, not the decoder's 2 -------------
+  CHECK(mock.enc.sess_domain == iris2::domain::kEncoder);
+  CHECK(mock.enc.sess_codec == iris2::codec::kH264);
+
+  // --- table 2: every property the kernel sends, with the kernel's values ------
+  CHECK(mock.enc.fs_in_seen == 1u && mock.enc.fs_in_w == 128u && mock.enc.fs_in_h == 128u);
+  CHECK(mock.enc.fs_out_seen == 1u && mock.enc.fs_out_w == 128u);
+  CHECK(mock.enc.frame_rate_seen == 1u);
+  CHECK(mock.enc.frame_rate == (30u << 16));  // Q16.16, not a bare 30
+  CHECK(mock.enc.frame_rate_buf == iris2::buffer::kOutput);
+  CHECK(mock.enc.fmt_in_seen == 1u && mock.enc.fmt_in == iris2::color::kNv12);
+  // kona arm64 default geometry: 512 / 512 / 512 / 256.
+  CHECK(mock.enc.plane_seen == 1u);
+  CHECK(mock.enc.plane_y_stride == 512u);
+  CHECK(mock.enc.plane_y_scanlines == 512u);
+  CHECK(mock.enc.plane_uv_stride == 512u);
+  CHECK(mock.enc.plane_uv_scanlines == 256u);
+  // CBR -> WORKMODE_1 (a VBR session would double the SCRATCH size).
+  CHECK(mock.enc.work_mode_seen == 1u && mock.enc.work_mode == iris2::workmode::k1);
+  CHECK(mock.enc.work_route_seen == 1u && mock.enc.work_route == 4u);
+  CHECK(mock.enc.profile_seen == 1u);
+  CHECK(mock.enc.profile == iris2::h264profile::kMain);
+  CHECK(mock.enc.level == iris2::h264level::k4);
+  CHECK(mock.enc.rc_seen == 1u && mock.enc.rc == iris2::ratecontrol::kCbrCfr);
+  CHECK(mock.enc.bitrate_seen == 1u && mock.enc.bitrate == 500000u);
+  CHECK(mock.enc.bitrate_layer == iris2::kTargetBitrateLayerAll);
+  CHECK(mock.enc.nal_seen == 1u && mock.enc.nal == iris2::nalformat::kStartCodes);
+  CHECK(mock.enc.idr_seen == 1u && mock.enc.idr_period == 1u);
+  CHECK(mock.enc.intra_seen == 1u && mock.enc.pframes == 29u && mock.enc.bframes == 0u);
+  CHECK(mock.enc.seq_hdr_seen == 1u && mock.enc.seq_hdr == 1u);
+  CHECK(mock.enc.count_in_seen == 1u && mock.enc.count_in == 4u && mock.enc.min_in == 4u);
+  CHECK(mock.enc.count_out_seen == 1u && mock.enc.count_out == 4u &&
+        mock.enc.min_out == 4u);
+  CHECK(mock.enc.min_out_seen == 1u && mock.enc.min_out_size == 49152u);
+
+  // --- the four internal buffers, with PERSIST = 0x4 (NOT the decoder's 0x5) ---
+  CHECK(mock.enc.internal_mask == 0xFu);
+  CHECK(mock.enc.set_buffers_input == 0u);   // an encoder never SET_BUFFERS an input
+  CHECK(mock.enc.set_buffers_output == 0u);  // IRIS2 runs dynamic output buffers
+
+  // --- ETB is the 64-byte uncompressed-plane0 shape; FTB is 44 bytes offline ----
+  CHECK(mock.enc.etb_count == 4u);
+  CHECK(mock.enc.etb_len == 64u);
+  CHECK(mock.enc.etb_view_id == 0u);
+  CHECK(mock.enc.etb_offset == 0u);
+  CHECK(mock.enc.etb_alloc == 393216u);  // 512-geometry NV12 @128x128
+  CHECK(mock.enc.etb_filled == 393216u);
+  CHECK(mock.enc.ftb_count >= 4u);
+  CHECK(mock.enc.ftb_len == 44u);
+  CHECK(mock.enc.ftb_stream_id == iris2::stream_id::kOutput);
+  CHECK(mock.enc.ftb_alloc == 49152u);
+  CHECK(mock.enc.violations == 0u);
+  CHECK(mock.props.violations == 0u);
+  CHECK(mock.enc.fbd_sent == 4u);
+
+  // Every session is gone again: the self-test tears itself down.
+  CHECK(dev.ActiveSessionCount() == 0u);
+}
+
+void TestEncodeSelfTest1080p() {
+  printf("-- encode: RunEncodeSelfTest 1920x1080 H.264 (stride 512)\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+
+  EncSelfTestOptions opt;
+  DefaultEncSelfTestOptions(iris2::codec::kH264, 1920u, 1080u, &opt);
+  opt.frame_count = 2u;
+  opt.run_loopback_decode = 0u;  // the 1080p loopback is covered by the console test's L1
+  EncSelfTestResult result;
+  const INT32 rc = RunEncodeSelfTest(&dev, opt, &result);
+  CHECK(rc == kDevOk);
+  CHECK(result.pass == 1u);
+  CHECK(result.frames_encoded == 2u);
+  CHECK(result.width == 1920u && result.height == 1080u);
+  CHECK(result.idr_bytes > 0u);
+  CHECK(result.has_sps == 1u && result.has_pps == 1u);
+  CHECK(LogContains(log, "ENCTEST PASS h264 1920x1080 stride=512"));
+
+  // The spec's table 3.6 numbers, asserted end to end on the wire:
+  CHECK(mock.enc.etb_alloc == 4718592u);      // 2048 * 1536 + 2048 * 768
+  CHECK(mock.enc.ftb_alloc == 1568768u);      // ComputeEncodeOutputFrameSize(H264,1080p)
+  CHECK(mock.enc.min_out_size == 1568768u);
+  CHECK(mock.enc.bitrate == 4000000u);        // resolution-derived default
+  CHECK(mock.enc.plane_y_stride == 512u);
+  CHECK(mock.enc.plane_y_scanlines == 512u);
+  CHECK(mock.enc.level == iris2::h264level::k4);
+  CHECK(mock.enc.internal_mask == 0xFu);
+  CHECK(mock.enc.violations == 0u);
+  CHECK(dev.ActiveSessionCount() == 0u);
+}
+
+void TestEncodeSelfTestHevc() {
+  printf("-- encode: RunEncodeSelfTest 128x128 HEVC (VPS/SPS/PPS/IDR)\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+
+  EncSelfTestOptions opt;
+  DefaultEncSelfTestOptions(iris2::codec::kHevc, 128u, 128u, &opt);
+  EncSelfTestResult result;
+  const INT32 rc = RunEncodeSelfTest(&dev, opt, &result);
+  CHECK(rc == kDevOk);
+  CHECK(result.pass == 1u);
+  CHECK(result.has_vps == 1u && result.has_sps == 1u && result.has_pps == 1u);
+  CHECK(result.has_idr == 1u);
+  CHECK(result.loopback_pass == 1u);
+  CHECK(LogContains(log, "ENCTEST PASS hevc 128x128"));
+
+  CHECK(mock.enc.sess_codec == iris2::codec::kHevc);
+  CHECK(mock.enc.profile == iris2::hevcprofile::kMain);
+  CHECK(mock.enc.level == iris2::hevclevel::k4);
+  // HEVC's output limit carries the 1.25x: 49152 * 1.25 = 61440.
+  CHECK(mock.enc.min_out_size == 61440u);
+  CHECK(mock.enc.ftb_alloc == 61440u);
+  CHECK(mock.enc.etb_alloc == 393216u);
+  CHECK(mock.enc.violations == 0u);
+}
+
+void TestEncodeStride128() {
+  printf("-- encode: use_stride_128=1 (NV12_128 geometry 128/32/128/16)\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+
+  EncSelfTestOptions opt;
+  DefaultEncSelfTestOptions(iris2::codec::kH264, 128u, 128u, &opt);
+  opt.use_stride_128 = 1u;
+  EncSelfTestResult result;
+  const INT32 rc = RunEncodeSelfTest(&dev, opt, &result);
+  CHECK(rc == kDevOk);
+  CHECK(result.pass == 1u);
+  CHECK(result.use_stride_128 == 1u);
+  CHECK(LogContains(log, "stride=128"));
+
+  // The declaration and the allocation must agree: 128 geometry means 128/32/128/16
+  // and a 24576-byte input buffer, not 393216.
+  CHECK(mock.enc.plane_y_stride == 128u);
+  CHECK(mock.enc.plane_y_scanlines == 32u);
+  CHECK(mock.enc.plane_uv_stride == 128u);
+  CHECK(mock.enc.plane_uv_scanlines == 16u);
+  CHECK(mock.enc.etb_alloc == 24576u);
+  CHECK(mock.enc.violations == 0u);
+}
+
+void TestEncodeCodecConfigSplit() {
+  printf("-- encode: firmware returns SPS/PPS as a separate CODECCONFIG FBD\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  mock.mode.enc_codecconfig_split = 1u;
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+
+  EncSelfTestOptions opt;
+  DefaultEncSelfTestOptions(iris2::codec::kH264, 128u, 128u, &opt);
+  EncSelfTestResult result;
+  const INT32 rc = RunEncodeSelfTest(&dev, opt, &result);
+  CHECK(rc == kDevOk);
+  CHECK(result.pass == 1u);
+  // Two FBDs arrived for frame 0 (config + IDR) and the driver joined them: the captured
+  // keyframe still starts with the parameter sets and is longer than the IDR alone.
+  CHECK(mock.enc.fbd_sent == 5u);
+  CHECK(result.has_sps == 1u && result.has_pps == 1u && result.has_idr == 1u);
+  CHECK(result.idr_bytes > 0u);
+  CHECK(result.loopback_pass == 1u);
+  CHECK(mock.enc.violations == 0u);
+
+  // The bytes the firmware sent are the package's real H.264 stream, so the NAL scanner
+  // must classify them: this is what makes "joined" meaningful rather than "non-empty".
+  EncNalStats nals;
+  CHECK(ScanAnnexBNals(mock.enc_bs, 4096u, iris2::codec::kH264, &nals) == true);
+  CHECK(nals.has_sps == 1u && nals.has_pps == 1u && nals.has_idr == 1u);
+  CHECK(nals.idr_count >= 1u);
+}
+
+// `RequestSyncFrameOn`: the payload-less SET_PROPERTY.  Its wire size is 20, not 24 -
+// the property id word lives inside the 20-byte HfiCmdSessionSetProperty header, and four
+// stray bytes are exactly what the firmware does not expect (spec table 2 + the Wave 1
+// correction).  This pins the packet size, which no other test covers.
+void TestEncodeRequestSyncFrame() {
+  printf("-- encode: REQUEST_SYNC_FRAME is a 20-byte payload-less SET_PROPERTY\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  Iris2Device dev;
+  HwTransport transport;
+  CHECK(BootDevice(&dev, &mock, &transport, &log) == kDevOk);
+
+  const UINT32 slot = dev.FindFreeSessionSlot();
+  CHECK(slot < dev.SessionCapacity());
+  CHECK(dev.OpenEncodeSessionOn(slot, iris2::codec::kH264) == kDevOk);
+  EncodeConfig cfg;
+  DefaultEncodeConfig(iris2::codec::kH264, 128u, 128u, &cfg);
+  CHECK(dev.ConfigureEncodeOn(slot, cfg) == kDevOk);
+  CHECK(dev.PrepareEncodeBuffersOn(slot) == kDevOk);
+  CHECK(dev.LoadResourcesOn(slot) == kDevOk);
+  CHECK(dev.StartOn(slot) == kDevOk);
+  CHECK(dev.RequestSyncFrameOn(slot) == kDevOk);
+  CHECK(mock.enc.sync_frame_req == 1u);
+  CHECK(mock.enc.sync_prop_len == 20u);
+  CHECK(dev.sessions[slot].enc_sync_frames == 1u);
+  CHECK(mock.enc.violations == 0u);
+  CHECK(dev.StopOn(slot) == kDevOk);
+  CHECK(dev.ReleaseResourcesOn(slot) == kDevOk);
+  CHECK(dev.CloseSessionOn(slot) == kDevOk);
+  CHECK(dev.ActiveSessionCount() == 0u);
+
+  // Slot/convenience plumbing: a bad slot index is a bad argument, not a crash.
+  CHECK(dev.LoadResourcesOn(kDevMaxSessions) == kDevErrBadArg);
+  CHECK(dev.CloseSessionOn(kDevMaxSessions) == kDevErrBadArg);
+  CHECK(dev.ConfigureEncodeOn(kDevMaxSessions, cfg) == kDevErrBadArg);
+  // An encoder refuses a codec the firmware has no encode path for.
+  CHECK(dev.OpenEncodeSessionOn(slot, iris2::codec::kVp8) == kDevErrBadArg);
+}
+
+void TestConsoleEncodeTest() {
+  printf("-- console: video.enctest (default / hevc / 1080p / 128s / refusals)\n");
+  Mock mock;
+  LogCap log;
+  ResetLog(&log);
+  MockInit(&mock, &log);
+  HwTransport transport;
+  MockTransport(&mock, &transport);
+
+  SetBootMask(0u, 0u);
+  Iris2Device* dev = Device();
+  CHECK(dev != nullptr);
+  dev->Init(&transport, &CaptureLog, &log);
+
+  char reply[8192];
+  struct Sink {
+    char* out;
+    UINT32 used;
+  } sink{reply, 0u};
+  auto emit = [](void* ctx, const char* line) {
+    Sink* s = static_cast<Sink*>(ctx);
+    const UINT32 room = static_cast<UINT32>(sizeof(reply)) - s->used;
+    if (room < 2u) return;
+    const int n = snprintf(s->out + s->used, room, "%s", line);
+    if (n > 0) s->used += static_cast<UINT32>(n);
+  };
+
+  CHECK(dagu_video_handle_command("video.bringup", emit, &sink) == true);
+  CHECK(dev->booted());
+
+  // 1. bare `video.enctest` = 128x128 H.264, 512 stride, loopback on.
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.enctest", emit, &sink) == true);
+  CHECK(strstr(reply, "[vid] enctest PASS") != nullptr);
+  CHECK(strstr(reply, "h264 128x128 stride=0") != nullptr);
+  CHECK(strstr(reply, "sps=1") != nullptr);
+  CHECK(strstr(reply, "loop=1") != nullptr);
+
+  // 2. `hevc 128s noloop`: HEVC, NV12_128 geometry, no loopback decode.
+  const UINT32 etb_before = mock.enc.etb_count;
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.enctest hevc 128s noloop", emit, &sink) == true);
+  CHECK(strstr(reply, "[vid] enctest PASS") != nullptr);
+  CHECK(strstr(reply, "hevc 128x128 stride=1") != nullptr);
+  CHECK(strstr(reply, "loop=0") != nullptr);
+  CHECK(mock.enc.etb_count > etb_before);
+  CHECK(mock.enc.etb_alloc == 24576u);
+  CHECK(mock.enc.plane_y_stride == 128u);
+
+  // 3. `1080p`: geometry parsed, no loopback needed (covered by the L1 test above).
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.enctest 1080p noloop", emit, &sink) == true);
+  CHECK(strstr(reply, "[vid] enctest PASS") != nullptr);
+  CHECK(strstr(reply, "1920x1080") != nullptr);
+  CHECK(mock.enc.etb_alloc == 4718592u);
+
+  // 4. An unknown token is refused BY NAME, and no session is opened.
+  const UINT32 etb_before_bad = mock.enc.etb_count;
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.enctest 4k", emit, &sink) == true);
+  CHECK(strstr(reply, "[vid] enctest refused") != nullptr);
+  CHECK(strstr(reply, "4k") != nullptr);
+  CHECK(mock.enc.etb_count == etb_before_bad);  // nothing was encoded
+  CHECK(strstr(reply, "PASS") == nullptr);
+
+  // 5. `video.status` reports the last encode run.
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.status", emit, &sink) == true);
+  CHECK(strstr(reply, "[vid] enctest PASS") != nullptr);
+
+  // 6. `video.help` advertises the command and keeps every pre-M5.0 line intact.
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.help", emit, &sink) == true);
+  CHECK(strstr(reply, "video.enctest") != nullptr);
+  CHECK(strstr(reply, "video.opp [0..3]") != nullptr);
+  CHECK(strstr(reply, "video.selftest[ 1080p]") != nullptr);
+  CHECK(strstr(reply, "video.status") != nullptr);
+  CHECK(strstr(reply, "\r\n") != nullptr);
+
+  CHECK(dev->ActiveSessionCount() == 0u);
+}
 
 int main() {
   printf("test_iris2_session: IRIS2 bring-up + H.264 self-test + video.* console\n");
@@ -2315,15 +3814,30 @@ int main() {
   TestBootSysInitTimeout();
   TestDecodeSelfTest();
   TestSelfTest1080p();
+  TestProfileLevelSelection();
   TestSequenceChangeResize();
   TestSequenceChangeSameSize();
   TestSufficientSequenceChange();
   TestSmallResolutionRejected();
+  TestCacheMaintainRange();
+  TestInputInFlightOwnership();
+  TestEtbLogGate();
+  TestEbdLogGate();
+  TestPerSessionFbdLog();
   TestSysErrorSfr();
+  TestExternalOpbMode();
   TestSessionError();
   TestConsoleCommands();
+  TestConsoleOpp();
   TestConsoleSelfTest1080p();
-  TestLateStartIdle();
+  TestModuleInitIdle();
+  TestEncodeSelfTest128();
+  TestEncodeSelfTest1080p();
+  TestEncodeSelfTestHevc();
+  TestEncodeStride128();
+  TestEncodeCodecConfigSplit();
+  TestEncodeRequestSyncFrame();
+  TestConsoleEncodeTest();
 
   printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures != 0) {

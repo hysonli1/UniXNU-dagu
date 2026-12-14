@@ -240,7 +240,18 @@ constexpr UINT32 kConfigVdecEntropy = 0x01204004u;
 
 // HFI_PROPERTY_PARAM_VENC_COMMON_START = 0x02005000
 // Recorded for SYS_INIT_DONE capability walking (vidc_hfi_helper.h:299).
+constexpr UINT32 kParamVencRateControl = 0x02005004u;           // HFI_PROPERTY_PARAM_VENC_RATE_CONTROL
 constexpr UINT32 kParamVencIntraRefresh = 0x0200500Du;
+constexpr UINT32 kParamVencGenerateAudNal = 0x02005016u;        // HFI_PROPERTY_PARAM_VENC_GENERATE_AUD_NAL (optional, keep 0)
+
+// HFI_PROPERTY_CONFIG_VENC_COMMON_START = HFI_DOMAIN_BASE_VENC + 0x6000 = 0x02006000
+// msm_venc.c:4657-4800 (msm_venc_set_properties) is the only emitter of these; each
+// one is a single-property SET_PROPERTY packet with num_properties = 1.
+constexpr UINT32 kConfigVencTargetBitrate = 0x02006001u;        // HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE
+constexpr UINT32 kConfigVencIdrPeriod = 0x02006002u;            // HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD
+constexpr UINT32 kConfigVencIntraPeriod = 0x02006003u;          // HFI_PROPERTY_CONFIG_VENC_INTRA_PERIOD
+constexpr UINT32 kConfigVencRequestSyncFrame = 0x02006004u;     // HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME
+constexpr UINT32 kConfigVencSyncFrameSequenceHeader = 0x02006008u;  // ..._SYNC_FRAME_SEQUENCE_HEADER
 
 }  // namespace prop
 
@@ -391,6 +402,36 @@ namespace workmode {
 constexpr UINT32 k1 = 0x00000001u;  // HFI_WORKMODE_1
 constexpr UINT32 k2 = 0x00000002u;  // HFI_WORKMODE_2
 }  // namespace workmode
+
+namespace ratecontrol {
+// vidc_hfi_helper.h:290-297 / vidc_hfi.h:290-297 HFI_RATE_CONTROL_*.
+// These are the payload values of HFI_PROPERTY_PARAM_VENC_RATE_CONTROL (a bare u32,
+// no wrapper struct - msm_venc.c:2587-2588 passes sizeof(u32)).
+constexpr UINT32 kOff = 0x01000001u;      // HFI_RATE_CONTROL_OFF
+constexpr UINT32 kVbrVfr = 0x01000002u;   // HFI_RATE_CONTROL_VBR_VFR
+constexpr UINT32 kVbrCfr = 0x01000003u;   // HFI_RATE_CONTROL_VBR_CFR
+constexpr UINT32 kCbrVfr = 0x01000004u;   // HFI_RATE_CONTROL_CBR_VFR
+constexpr UINT32 kCbrCfr = 0x01000005u;   // HFI_RATE_CONTROL_CBR_CFR  (MVP default)
+constexpr UINT32 kMbrCfr = 0x01000006u;   // HFI_RATE_CONTROL_MBR_CFR
+constexpr UINT32 kMbrVfr = 0x01000007u;   // HFI_RATE_CONTROL_MBR_VFR
+constexpr UINT32 kCq = 0x01000008u;       // HFI_RATE_CONTROL_CQ (HEVC only)
+}  // namespace ratecontrol
+
+namespace nalformat {
+// vidc_hfi_helper.h:570-574 HFI_NAL_STREAM_FORMAT_*
+// Payload of HFI_PROPERTY_PARAM_NAL_STREAM_FORMAT_SELECT, 4 bytes (helper:576-578).
+constexpr UINT32 kStartCodes = 0x00000001u;        // HFI_NAL_STREAM_FORMAT_STARTCODES (Annex-B)
+constexpr UINT32 kOneNalPerBuffer = 0x00000002u;   // HFI_NAL_STREAM_FORMAT_ONE_NAL_PER_BUFFER
+constexpr UINT32 kOneByteLength = 0x00000004u;     // HFI_NAL_STREAM_FORMAT_ONE_BYTE_LENGTH
+constexpr UINT32 kTwoByteLength = 0x00000008u;     // HFI_NAL_STREAM_FORMAT_TWO_BYTE_LENGTH
+constexpr UINT32 kFourByteLength = 0x00000010u;    // HFI_NAL_STREAM_FORMAT_FOUR_BYTE_LENGTH
+}  // namespace nalformat
+
+// HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE layer selector (struct hfi_bitrate.layer_id).
+// MSM_VIDC_ALL_LAYER_ID selects "every layer" (single-layer sessions pass 0).
+// [I] The macro's literal was not pinned in this revision; 0 is the only value the
+// single-layer MVP may emit and is what the firmware treats as "this layer".
+constexpr UINT32 kTargetBitrateLayerAll = 0u;
 
 namespace dbgmsg {
 // vidc_hfi_helper.h:456-461
@@ -745,6 +786,49 @@ struct HfiCmdSessionEmptyBufferCompressed {
 static_assert(sizeof(HfiCmdSessionEmptyBufferCompressed) == 60,
               "hfi_cmd_session_empty_buffer_compressed_packet");
 
+// vidc_hfi.h:416-432  hfi_cmd_session_empty_buffer_uncompressed_plane0_packet = 64 B.
+// This is the shape an ENCODER must use for its input (ETB) -  hfi_packetization.c:565-596
+// create_pkt_cmd_session_etb_encoder() picks it, not the 60-byte compressed one.
+// Two structural differences from the compressed shape above, both load-bearing:
+//   1. `view_id` sits at offset 12, so every later field is shifted by 4 bytes;
+//   2. the alloc_len / filled_len / offset *order* is 36 / 40 / 44, whereas the
+//      compressed packet has offset / alloc_len / filled_len at 32 / 36 / 40.
+// Feeding the compressed packet to an encoder therefore mis-parses three fields.
+constexpr UINT32 kEncEmptyBufferPlane0Size = 64u;
+struct HfiCmdSessionEmptyBufferUncompressedPlane0 {
+  UINT32 size;               // 0  = 64
+  UINT32 packet_type;        // 4  = 0x00211004 (HFI_CMD_SESSION_EMPTY_BUFFER)
+  UINT32 sid;                // 8
+  UINT32 view_id;            // 12 = 0 (hfi_packetization.c:584)
+  UINT32 time_stamp_hi;      // 16
+  UINT32 time_stamp_lo;      // 20
+  UINT32 flags;              // 24 = 0 for a normal frame (no ENDOFFRAME)
+  UINT32 mark_target;        // 28
+  UINT32 mark_data;          // 32
+  UINT32 alloc_len;          // 36
+  UINT32 filled_len;         // 40
+  UINT32 offset;             // 44
+  UINT32 input_tag;          // 48
+  UINT32 packet_buffer;      // 52 Iova
+  UINT32 extra_data_buffer;  // 56 extradata Iova, 0 when absent
+  UINT32 rgData[1];          // 60 filler word
+};
+static_assert(sizeof(HfiCmdSessionEmptyBufferUncompressedPlane0) ==
+                  kEncEmptyBufferPlane0Size,
+              "hfi_cmd_session_empty_buffer_uncompressed_plane0_packet must be 64 B");
+static_assert(offsetof(HfiCmdSessionEmptyBufferUncompressedPlane0, view_id) == 12,
+              "plane0 ETB view_id must be at offset 12");
+static_assert(offsetof(HfiCmdSessionEmptyBufferUncompressedPlane0, time_stamp_hi) == 16,
+              "plane0 ETB timestamp_hi must be at offset 16");
+static_assert(offsetof(HfiCmdSessionEmptyBufferUncompressedPlane0, alloc_len) == 36,
+              "plane0 ETB alloc_len must be at offset 36");
+static_assert(offsetof(HfiCmdSessionEmptyBufferUncompressedPlane0, filled_len) == 40,
+              "plane0 ETB filled_len must be at offset 40");
+static_assert(offsetof(HfiCmdSessionEmptyBufferUncompressedPlane0, offset) == 44,
+              "plane0 ETB offset must be at offset 44");
+static_assert(offsetof(HfiCmdSessionEmptyBufferUncompressedPlane0, packet_buffer) == 52,
+              "plane0 ETB packet_buffer must be at offset 52");
+
 // vidc_hfi.h:453-465  FTB.
 struct HfiCmdSessionFillBuffer {
   UINT32 size;
@@ -951,6 +1035,61 @@ struct HfiMsgFillBufferDoneCompressed {
 static_assert(sizeof(HfiMsgFillBufferDoneCompressed) == 72,
               "hfi_msg_session_fill_buffer_done_compressed_packet");
 
+// The *wire* packet of the encoder FBD: the kernel struct above declares
+// `u32 rgData[0]`, and hfi_response_handler.c:794-800 compares msg_hdr->size against
+// sizeof(...) + 4.  So the encoder FBD is 76 bytes on the queue, the decoder's
+// plane0 FBD is sizeof(HfiMsgFbdUncompressedPlane0) + 4 = 104, and those two exact
+// lengths are the only discriminator the parser has (there is no domain field).
+// Kept separate from HfiMsgFillBufferDoneCompressed so adding the filler word here
+// cannot shift or resize the 72-byte layout other code already relies on.
+constexpr UINT32 kEncFbdWireSize = 76u;
+constexpr UINT32 kDecFbdWireSize = 104u;
+struct HfiMsgSessionFbdCompressed {
+  UINT32 size;               // 0  = 76
+  UINT32 packet_type;        // 4  = 0x00221008 (HFI_MSG_SESSION_FILL_BUFFER_DONE)
+  UINT32 sid;                // 8
+  UINT32 time_stamp_hi;      // 12
+  UINT32 time_stamp_lo;      // 16
+  UINT32 error_type;         // 20
+  UINT32 flags;              // 24
+  UINT32 mark_target;        // 28
+  UINT32 mark_data;          // 32
+  UINT32 stats;              // 36
+  UINT32 offset;             // 40  bitstream start inside the buffer
+  UINT32 alloc_len;          // 44
+  UINT32 filled_len;         // 48  valid bitstream bytes
+  UINT32 input_tag;          // 52  echoes the ETB input_tag
+  UINT32 output_tag;         // 56  echoes the FTB output_tag
+  UINT32 picture_type;       // 60  picture::k*
+  UINT32 packet_buffer;      // 64  same Iova as the FTB
+  UINT32 extra_data_buffer;  // 68
+  UINT32 rgData[1];          // 72  filler word
+};
+static_assert(sizeof(HfiMsgSessionFbdCompressed) == kEncFbdWireSize,
+              "encoder fill_buffer_done wire packet must be 76 B");
+static_assert(offsetof(HfiMsgSessionFbdCompressed, error_type) == 20,
+              "encoder FBD error_type must be at offset 20");
+static_assert(offsetof(HfiMsgSessionFbdCompressed, flags) == 24,
+              "encoder FBD flags must be at offset 24");
+static_assert(offsetof(HfiMsgSessionFbdCompressed, stats) == 36,
+              "encoder FBD stats must be at offset 36");
+static_assert(offsetof(HfiMsgSessionFbdCompressed, offset) == 40,
+              "encoder FBD offset must be at offset 40");
+static_assert(offsetof(HfiMsgSessionFbdCompressed, alloc_len) == 44,
+              "encoder FBD alloc_len must be at offset 44");
+static_assert(offsetof(HfiMsgSessionFbdCompressed, filled_len) == 48,
+              "encoder FBD filled_len must be at offset 48");
+static_assert(offsetof(HfiMsgSessionFbdCompressed, input_tag) == 52,
+              "encoder FBD input_tag must be at offset 52");
+static_assert(offsetof(HfiMsgSessionFbdCompressed, output_tag) == 56,
+              "encoder FBD output_tag must be at offset 56");
+static_assert(offsetof(HfiMsgSessionFbdCompressed, picture_type) == 60,
+              "encoder FBD picture_type must be at offset 60");
+static_assert(offsetof(HfiMsgSessionFbdCompressed, packet_buffer) == 64,
+              "encoder FBD packet_buffer must be at offset 64");
+static_assert(offsetof(HfiMsgSessionFbdCompressed, extra_data_buffer) == 68,
+              "encoder FBD extra_data_buffer must be at offset 68");
+
 // vidc_hfi_helper.h:1059-1067 (debug queue message)
 struct HfiMsgSysDebug {
   UINT32 size;
@@ -1045,6 +1184,40 @@ struct HfiEnable {
   UINT32 enable;
 };
 static_assert(sizeof(HfiEnable) == 4, "hfi_enable");
+
+// ---------------------------------------------------------------------------
+// Encoder (VENC) property payloads.  Field names/order mirror the kernel verbatim;
+// sizes are what msm_venc.c passes to HFI_PROPERTY_SESSION_SET_PROPERTY.
+// ---------------------------------------------------------------------------
+
+// vidc_hfi_helper.h:538-540  HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD -> 4 bytes.
+// msm_venc.c:2287 always sends 1 for H.264/HEVC ("one IDR, then pframes P frames").
+struct HfiIdrPeriod {
+  UINT32 idr_period;
+};
+static_assert(sizeof(HfiIdrPeriod) == 4, "hfi_idr_period");
+
+// vidc_hfi_helper.h:546-549  HFI_PROPERTY_CONFIG_VENC_INTRA_PERIOD -> 8 bytes.
+// msm_venc.c:2462-2468: pframes = GOP_SIZE, bframes = B_FRAMES.
+struct HfiIntraPeriod {
+  UINT32 pframes;
+  UINT32 bframes;
+};
+static_assert(sizeof(HfiIntraPeriod) == 8, "hfi_intra_period");
+
+// vidc_hfi_helper.h:412-415  HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE -> 8 bytes.
+struct HfiBitrate {
+  UINT32 bit_rate;
+  UINT32 layer_id;
+};
+static_assert(sizeof(HfiBitrate) == 8, "hfi_bitrate");
+
+// vidc_hfi_helper.h:576-578  HFI_PROPERTY_PARAM_NAL_STREAM_FORMAT_SELECT -> 4 bytes.
+// Value is one of iris2::nalformat::*.
+struct HfiNalStreamFormatSelect {
+  UINT32 nal_stream_format_select;
+};
+static_assert(sizeof(HfiNalStreamFormatSelect) == 4, "hfi_nal_stream_format_select");
 
 // vidc_hfi_helper.h:466-469
 struct HfiDebugConfig {

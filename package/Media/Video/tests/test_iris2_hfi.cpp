@@ -16,7 +16,11 @@
  *   - a never-over-read sweep that truncates a valid packet at every length;
  *   - the queue ring: init fields, single write/read, wrap-around, full rejection,
  *     corrupt cursor rejection and malformed in-ring headers;
- *   - one end-to-end H.264 decode session driven through CMDQ -> MSGQ.
+ *   - one end-to-end H.264 decode session driven through CMDQ -> MSGQ;
+ *   - the M5.0 encoder contract (section 20): SESSION_INIT with domain 1, every VENC
+ *     SET_PROPERTY packet, the 64-byte uncompressed-plane0 ETB and the 76-byte
+ *     compressed FBD, kept distinct from the 60-byte ETB / 104-byte plane0 FBD the
+ *     decoder uses.
  *
  * This file may use <stdio.h>; the code under test may not.
  */
@@ -2035,6 +2039,363 @@ void TestParseSequenceChangedWithInputCrop() {
   CHECK(sc.dpb_fw_min_cnt == 8u);
 }
 
+// ===========================================================================
+// 20. M5.0 encoder (VENC) HFI contract
+//
+// Everything below is the encoder half of the same id space: SESSION_INIT with
+// domain = 0x1, the 17 SET_PROPERTY packets msm_venc.c emits, the 64-byte
+// *uncompressed plane0* ETB (NOT the 60-byte compressed one the decoder uses -
+// that is the pitfall this test exists for) and the 76-byte compressed FBD,
+// which must not be confused with the 104-byte decoder plane0 FBD.
+// ===========================================================================
+
+void TestM50EncodeContract() {
+  // ---- 1) ids and wire layouts ------------------------------------------
+  CHECK(domain::kEncoder == 0x1u);
+  CHECK(codec::kH264 == 0x2u);
+  CHECK(codec::kHevc == 0x2000u);
+  CHECK(codec::kVp8 == 0x1000u);
+  CHECK(codec::kTme == 0x8000u);
+  CHECK(buffer::kInternalScratch2 == 0x8u);
+  CHECK(prop::kConfigFrameRate == 0x00002001u);
+  CHECK(prop::kParamNalStreamFormatSupported == 0x0000100Au);
+  CHECK(prop::kParamNalStreamFormatSelect == 0x0000100Bu);
+  CHECK(prop::kParamBufferSizeMinimum == 0x0020100Cu);
+  CHECK(prop::kParamVencRateControl == 0x02005004u);
+  CHECK(prop::kConfigVencTargetBitrate == 0x02006001u);
+  CHECK(prop::kConfigVencIdrPeriod == 0x02006002u);
+  CHECK(prop::kConfigVencIntraPeriod == 0x02006003u);
+  CHECK(prop::kConfigVencRequestSyncFrame == 0x02006004u);
+  CHECK(prop::kConfigVencSyncFrameSequenceHeader == 0x02006008u);
+  CHECK(ratecontrol::kOff == 0x01000001u);
+  CHECK(ratecontrol::kVbrCfr == 0x01000003u);
+  CHECK(ratecontrol::kCbrVfr == 0x01000004u);
+  CHECK(ratecontrol::kCbrCfr == 0x01000005u);
+  CHECK(ratecontrol::kCq == 0x01000008u);
+  CHECK(nalformat::kStartCodes == 0x1u);
+  CHECK(nalformat::kFourByteLength == 0x10u);
+  CHECK(kTargetBitrateLayerAll == 0u);
+  CHECK(flags::kEndOfFrame == 0x10u);
+  CHECK(flags::kSyncFrame == 0x20u);
+  CHECK(flags::kCodecConfig == 0x80u);
+
+  // Struct sizes / offsets are locked by static_assert in the header; re-check the
+  // two the parser keys on so a header edit cannot pass silently.
+  CHECK(sizeof(HfiCmdSessionEmptyBufferUncompressedPlane0) == 64u);
+  CHECK(sizeof(HfiMsgSessionFbdCompressed) == 76u);
+  CHECK(sizeof(HfiMsgFillBufferDoneCompressed) == 72u);
+  CHECK(sizeof(HfiMsgFbdUncompressedPlane0) == 100u);
+  CHECK(kEncEmptyBufferPlane0Size == 64u);
+  CHECK(kEncFbdWireSize == 76u);
+  CHECK(kDecFbdWireSize == 104u);
+  CHECK(sizeof(HfiIntraPeriod) == 8u);
+  CHECK(sizeof(HfiIdrPeriod) == 4u);
+  CHECK(sizeof(HfiBitrate) == 8u);
+  CHECK(sizeof(HfiNalStreamFormatSelect) == 4u);
+
+  // ---- 2) SESSION_INIT for an encoder: domain 1, codec from OUTPUT port ----
+  int32_t written =
+      EncodeSessionInitEncode(g_packet, sizeof(g_packet), kFakeSid, codec::kH264);
+  CHECK(written == 20);
+  CHECK(GetU32(g_packet, 0) == 20u);
+  CHECK(GetU32(g_packet, 4) == cmd::kSysSessionInit);
+  CHECK(GetU32(g_packet, 8) == kFakeSid);
+  CHECK(GetU32(g_packet, 12) == 1u);  // HFI_VIDEO_DOMAIN_ENCODER, not 2
+  CHECK(GetU32(g_packet, 16) == codec::kH264);
+  CHECK(EncodeSessionInitEncode(g_packet, sizeof(g_packet), kFakeSid, codec::kHevc) ==
+        20);
+  CHECK(GetU32(g_packet, 16) == codec::kHevc);
+  // Only H.264 / HEVC are encoder codecs on kona (enc mask 0xB002 = bit1+bit12+13+15,
+  // and VP8/TME do not produce a bitstream this stack consumes).
+  CHECK(EncodeSessionInitEncode(g_packet, sizeof(g_packet), kFakeSid, codec::kVp8) ==
+        kHfiErrUnsupported);
+  CHECK(EncodeSessionInitEncode(g_packet, sizeof(g_packet), kFakeSid, codec::kTme) ==
+        kHfiErrUnsupported);
+  CHECK(EncodeSessionInitEncode(g_packet, sizeof(g_packet), kFakeSid, 0u) ==
+        kHfiErrUnsupported);
+  CHECK(EncodeSessionInitEncode(g_packet, 19u, kFakeSid, codec::kH264) ==
+        kHfiErrNoSpace);
+
+  // ---- 3) FRAME_RATE: 8-byte HfiFrameRate{buffer_type, fps<<16}, 28 B -----
+  written = EncodeSetFrameRate(g_packet, sizeof(g_packet), kFakeSid, buffer::kOutput,
+                               30u << 16);
+  CHECK(written == 28);
+  CHECK(GetU32(g_packet, 0) == 28u);
+  CHECK(GetU32(g_packet, 4) == cmd::kSessionSetProperty);
+  CHECK(GetU32(g_packet, 8) == kFakeSid);
+  CHECK(GetU32(g_packet, 12) == 1u);  // num_properties
+  CHECK(GetU32(g_packet, 16) == prop::kConfigFrameRate);
+  CHECK(GetU32(g_packet, 20) == buffer::kOutput);
+  CHECK(GetU32(g_packet, 24) == 0x001E0000u);  // 30 fps Q16.16, never a bare 30
+
+  // ---- 4) RATE_CONTROL: bare u32 payload (no wrapper struct), 24 B --------
+  written = EncodeSetRateControl(g_packet, sizeof(g_packet), kFakeSid,
+                                 ratecontrol::kCbrCfr);
+  CHECK(written == 24);
+  CHECK(GetU32(g_packet, 0) == 24u);
+  CHECK(GetU32(g_packet, 16) == prop::kParamVencRateControl);
+  CHECK(GetU32(g_packet, 20) == 0x01000005u);
+  CHECK(EncodeSetRateControl(g_packet, sizeof(g_packet), kFakeSid, 0u) ==
+        kHfiErrUnsupported);
+  CHECK(EncodeSetRateControl(g_packet, sizeof(g_packet), kFakeSid, 0x12340000u) ==
+        kHfiErrUnsupported);
+
+  // ---- 5) TARGET_BITRATE: 8-byte HfiBitrate{bps, layer}, 28 B -------------
+  written = EncodeSetTargetBitrate(g_packet, sizeof(g_packet), kFakeSid, 8000000u,
+                                   kTargetBitrateLayerAll);
+  CHECK(written == 28);
+  CHECK(GetU32(g_packet, 16) == prop::kConfigVencTargetBitrate);
+  CHECK(GetU32(g_packet, 20) == 8000000u);
+  CHECK(GetU32(g_packet, 24) == 0u);
+  CHECK(EncodeSetTargetBitrate(g_packet, sizeof(g_packet), kFakeSid, 0u, 0u) ==
+        kHfiErrBadValue);
+
+  // ---- 6) NAL_STREAM_FORMAT_SELECT: 4-byte payload, 24 B -----------------
+  written = EncodeSetNalStreamFormat(g_packet, sizeof(g_packet), kFakeSid,
+                                     nalformat::kStartCodes);
+  CHECK(written == 24);
+  CHECK(GetU32(g_packet, 16) == prop::kParamNalStreamFormatSelect);
+  CHECK(GetU32(g_packet, 20) == 1u);
+  CHECK(EncodeSetNalStreamFormat(g_packet, sizeof(g_packet), kFakeSid,
+                                 nalformat::kFourByteLength) == 24);
+  CHECK(GetU32(g_packet, 20) == 0x10u);
+  CHECK(EncodeSetNalStreamFormat(g_packet, sizeof(g_packet), kFakeSid, 0u) ==
+        kHfiErrUnsupported);
+  CHECK(EncodeSetNalStreamFormat(g_packet, sizeof(g_packet), kFakeSid, 3u) ==
+        kHfiErrUnsupported);
+
+  // ---- 7) IDR_PERIOD: 4-byte payload, 24 B (kona always sends 1) ----------
+  written = EncodeSetIdrPeriod(g_packet, sizeof(g_packet), kFakeSid, 1u);
+  CHECK(written == 24);
+  CHECK(GetU32(g_packet, 16) == prop::kConfigVencIdrPeriod);
+  CHECK(GetU32(g_packet, 20) == 1u);
+  CHECK(EncodeSetIdrPeriod(g_packet, sizeof(g_packet), kFakeSid, 0u) ==
+        kHfiErrBadValue);
+
+  // ---- 8) INTRA_PERIOD: 8-byte HfiIntraPeriod{pframes, bframes}, 28 B -----
+  written = EncodeSetIntraPeriod(g_packet, sizeof(g_packet), kFakeSid, 30u, 0u);
+  CHECK(written == 28);
+  CHECK(GetU32(g_packet, 16) == prop::kConfigVencIntraPeriod);
+  CHECK(GetU32(g_packet, 20) == 30u);  // pframes = GOP_SIZE
+  CHECK(GetU32(g_packet, 24) == 0u);   // bframes = B_FRAMES
+  CHECK(EncodeSetIntraPeriod(g_packet, sizeof(g_packet), kFakeSid, 0u, 0u) == 28);
+  CHECK(GetU32(g_packet, 20) == 0u);   // all-intra at init time stays legal
+
+  // ---- 9) SYNC_FRAME_SEQUENCE_HEADER: 4-byte HfiEnable, 24 B --------------
+  written = EncodeSetSyncFrameSeqHdr(g_packet, sizeof(g_packet), kFakeSid, true);
+  CHECK(written == 24);
+  CHECK(GetU32(g_packet, 16) == prop::kConfigVencSyncFrameSequenceHeader);
+  CHECK(GetU32(g_packet, 20) == 1u);
+  CHECK(EncodeSetSyncFrameSeqHdr(g_packet, sizeof(g_packet), kFakeSid, false) == 24);
+  CHECK(GetU32(g_packet, 20) == 0u);
+
+  // ---- 10) REQUEST_SYNC_FRAME: NULL payload, len 0 -> exactly 20 B -------
+  // hfi_packetization.c:687-692: size = sizeof(HfiCmdSessionSetProperty) + payload_len,
+  // and the property-id word is already inside that 20.  For a payload-less property the
+  // packet is therefore 20 bytes, not 24 - the spec table's "20+4" double-counts the id.
+  memset(g_packet, 0x5A, sizeof(g_packet));
+  written = EncodeRequestSyncFrame(g_packet, sizeof(g_packet), kFakeSid);
+  CHECK(written == 20);
+  CHECK(GetU32(g_packet, 0) == 20u);
+  CHECK(GetU32(g_packet, 4) == cmd::kSessionSetProperty);
+  CHECK(GetU32(g_packet, 8) == kFakeSid);
+  CHECK(GetU32(g_packet, 12) == 1u);
+  CHECK(GetU32(g_packet, 16) == prop::kConfigVencRequestSyncFrame);
+  CHECK(g_packet[20] == 0x5A);  // nothing written past the id word
+  CHECK(EncodeRequestSyncFrame(g_packet, 19u, kFakeSid) == kHfiErrNoSpace);
+
+  // ---- 11) BUFFER_SIZE_MINIMUM (OUTPUT): 8-byte payload, 28 B ------------
+  written = EncodeSetBufferSizeMinimum(g_packet, sizeof(g_packet), kFakeSid,
+                                       buffer::kOutput, 1568768u);
+  CHECK(written == 28);
+  CHECK(GetU32(g_packet, 16) == prop::kParamBufferSizeMinimum);
+  CHECK(GetU32(g_packet, 20) == buffer::kOutput);
+  CHECK(GetU32(g_packet, 24) == 1568768u);  // 1080p H.264 sizeimage
+
+  // ---- 12) encoder INPUT plane constraints: 40-byte payload, 60 B --------
+  // kona arm64 linear NV12 is 512 / 512 / 512 / 256 with max_stride 16384.
+  written = EncodeSetInputPlaneActualConstraints(g_packet, sizeof(g_packet), kFakeSid,
+                                                512u, 512u, 512u, 256u);
+  CHECK(written == 60);
+  CHECK(GetU32(g_packet, 4) == cmd::kSessionSetProperty);
+  CHECK(GetU32(g_packet, 16) == prop::kParamUncompressedPlaneActualConstraintsInfo);
+  CHECK(GetU32(g_packet, 20) == buffer::kInput);  // 1, the encoder INPUT port
+  CHECK(GetU32(g_packet, 24) == 2u);              // num_planes
+  CHECK(GetU32(g_packet, 28) == 512u);            // Y stride_multiples
+  CHECK(GetU32(g_packet, 32) == 16384u);          // Y max_stride
+  CHECK(GetU32(g_packet, 36) == 512u);            // Y min_plane_buffer_height_multiple
+  CHECK(GetU32(g_packet, 40) == 256u);            // Y buffer_alignment
+  CHECK(GetU32(g_packet, 44) == 512u);            // UV stride_multiples
+  CHECK(GetU32(g_packet, 48) == 16384u);          // UV max_stride
+  CHECK(GetU32(g_packet, 52) == 256u);            // UV min_plane_buffer_height_multiple
+  CHECK(GetU32(g_packet, 56) == 256u);            // UV buffer_alignment
+  CHECK(EncodeSetInputPlaneActualConstraints(g_packet, sizeof(g_packet), kFakeSid,
+                                             0u, 512u, 512u, 256u) == kHfiErrBadValue);
+  CHECK(EncodeSetInputPlaneActualConstraints(g_packet, 59u, kFakeSid, 512u, 512u, 512u,
+                                             256u) == kHfiErrNoSpace);
+
+  // ---- 13) GET_PROPERTY for a single property: 20 B ----------------------
+  // Same arithmetic as SET_PROPERTY (hfi_packetization.c:642-646): sizeof(pkt) = 20.
+  written = EncodeGetSessionProperty(g_packet, sizeof(g_packet), kFakeSid,
+                                     prop::kParamBufferSizeMinimum);
+  CHECK(written == 20);
+  CHECK(GetU32(g_packet, 0) == 20u);
+  CHECK(GetU32(g_packet, 4) == cmd::kSessionGetProperty);
+  CHECK(GetU32(g_packet, 8) == kFakeSid);
+  CHECK(GetU32(g_packet, 12) == 1u);
+  CHECK(GetU32(g_packet, 16) == prop::kParamBufferSizeMinimum);
+  CHECK(EncodeGetSessionProperty(g_packet, sizeof(g_packet), kFakeSid, 0u) ==
+        kHfiErrBadValue);
+  CHECK(EncodeGetSessionProperty(g_packet, 19u, kFakeSid, 0x1001u) == kHfiErrNoSpace);
+
+  // ---- 14) 64-byte uncompressed plane0 ETB ------------------------------
+  FrameBufferParams frame;
+  memset(&frame, 0, sizeof(frame));
+  frame.timestamp = 0x1122334455667788ull;
+  frame.flags = 0u;               // a normal encoder input frame: no ENDOFFRAME
+  frame.offset = 32u;
+  frame.alloc_len = 4718592u;     // 1080p linear NV12, 512 geometry
+  frame.filled_len = 100u;
+  frame.input_tag = 0x77u;
+  frame.packet_buffer = 0x00900000u;
+  frame.extra_data_buffer = 0u;
+
+  memset(g_packet, 0x5A, sizeof(g_packet));
+  written = EncodeSessionEmptyBufferUncompressedPlane0(g_packet, sizeof(g_packet),
+                                                      kFakeSid, frame);
+  CHECK(written == 64);
+  CHECK(GetU32(g_packet, 0) == 64u);
+  CHECK(GetU32(g_packet, 4) == cmd::kSessionEmptyBuffer);
+  CHECK(GetU32(g_packet, 8) == kFakeSid);
+  CHECK(GetU32(g_packet, 12) == 0u);           // view_id, NOT time_stamp_hi
+  CHECK(GetU32(g_packet, 16) == 0x11223344u);  // time_stamp_hi
+  CHECK(GetU32(g_packet, 20) == 0x55667788u);  // time_stamp_lo
+  CHECK(GetU32(g_packet, 24) == 0u);           // flags
+  CHECK(GetU32(g_packet, 28) == 0u);           // mark_target
+  CHECK(GetU32(g_packet, 32) == 0u);           // mark_data
+  CHECK(GetU32(g_packet, 36) == 4718592u);     // alloc_len   (before filled_len)
+  CHECK(GetU32(g_packet, 40) == 100u);         // filled_len
+  CHECK(GetU32(g_packet, 44) == 32u);          // offset      (after filled_len)
+  CHECK(GetU32(g_packet, 48) == 0x77u);        // input_tag
+  CHECK(GetU32(g_packet, 52) == 0x00900000u);  // packet_buffer
+  CHECK(GetU32(g_packet, 56) == 0u);           // extra_data_buffer
+  CHECK(GetU32(g_packet, 60) == 0u);           // rgData[0]
+
+  // The decode path still produces the 60-byte compressed packet: same property ids,
+  // different offsets.  Keeping both alive is the whole point of the split.
+  written = EncodeSessionEmptyBuffer(g_packet, sizeof(g_packet), kFakeSid, frame);
+  CHECK(written == 60);
+  CHECK(GetU32(g_packet, 0) == 60u);
+  CHECK(GetU32(g_packet, 12) == 0x11223344u);  // compressed: ts_hi at 12
+  CHECK(GetU32(g_packet, 32) == 32u);          // ... offset at 32
+  CHECK(GetU32(g_packet, 36) == 4718592u);     // ... alloc_len at 36
+  CHECK(GetU32(g_packet, 40) == 100u);         // ... filled_len at 40
+
+  // Rejections: no address, short buffer, null buffer.
+  FrameBufferParams bad = frame;
+  bad.packet_buffer = 0u;
+  CHECK(EncodeSessionEmptyBufferUncompressedPlane0(g_packet, sizeof(g_packet), kFakeSid,
+                                                   bad) == kHfiErrBadValue);
+  CHECK(EncodeSessionEmptyBufferUncompressedPlane0(g_packet, 63u, kFakeSid, frame) ==
+        kHfiErrNoSpace);
+  CHECK(EncodeSessionEmptyBufferUncompressedPlane0(nullptr, sizeof(g_packet), kFakeSid,
+                                                   frame) == kHfiErrInvalid);
+
+  // EOS on the last frame is the only flag an encoder ETB ever carries here.
+  frame.flags = flags::kEos;
+  CHECK(EncodeSessionEmptyBufferUncompressedPlane0(g_packet, sizeof(g_packet), kFakeSid,
+                                                   frame) == 64);
+  CHECK(GetU32(g_packet, 24) == flags::kEos);
+
+  // ---- 15) 76-byte encoder (compressed) FBD, built word by word ----------
+  // The offsets below are the contract: err@20 flags@24 stats@36 offset@40
+  // alloc@44 filled@48 input_tag@52 output_tag@56 picture@60 pktbuf@64 extra@68.
+  uint32_t words[19];
+  memset(words, 0, sizeof(words));
+  words[0] = 76u;
+  words[1] = msg::kSessionFillBufferDone;
+  words[2] = kFakeSid;
+  words[3] = 0x00000000u;  // ts_hi
+  words[4] = 0xCAFEF00Du;  // ts_lo
+  words[5] = 0u;           // error_type
+  words[6] = flags::kEndOfFrame | flags::kSyncFrame;
+  words[9] = 0xBEEFu;      // stats
+  words[10] = 0x40u;       // offset
+  words[11] = 1961984u;    // alloc_len (1080p HEVC sizeimage)
+  words[12] = 1234u;       // filled_len
+  words[13] = 0x11u;       // input_tag
+  words[14] = 0x22u;       // output_tag
+  words[15] = picture::kIdr;
+  words[16] = 0x00C00000u;  // packet_buffer
+  words[17] = 0u;           // extra_data_buffer
+  words[18] = 0u;           // rgData[0]
+  memcpy(g_response, words, sizeof(words));
+
+  HfiResponse response;
+  CHECK(ParseResponse(g_response, 76u, &response) == kHfiOk);
+  CHECK(response.kind == HfiResponseKind::kSessionFillBufferDone);
+  CHECK(response.size == 76u);
+  CHECK(response.sid == kFakeSid);
+  CHECK(response.buffer.is_compressed == 1u);
+  CHECK(response.error == 0u);
+  CHECK(response.buffer.flags == (flags::kEndOfFrame | flags::kSyncFrame));
+  CHECK(response.buffer.stats == 0xBEEFu);
+  CHECK(response.buffer.offset == 0x40u);
+  CHECK(response.buffer.alloc_len == 1961984u);
+  CHECK(response.buffer.filled_len == 1234u);
+  CHECK(response.buffer.input_tag == 0x11u);
+  CHECK(response.buffer.output_tag == 0x22u);
+  CHECK(response.buffer.picture_type == picture::kIdr);
+  CHECK(response.buffer.packet_buffer == 0x00C00000u);
+  CHECK(response.buffer.extra_data_buffer == 0u);
+  CHECK(response.buffer.timestamp == 0xCAFEF00Du);
+  // Encoder FBD has no stream_id/view_id/frame geometry: those must stay untouched
+  // instead of being read out of the timestamp words.
+  CHECK(response.buffer.stream_id == 0u);
+  CHECK(response.buffer.view_id == 0u);
+  CHECK(response.buffer.frame_width == 0u);
+  CHECK(response.buffer.frame_height == 0u);
+  CHECK(response.buffer.input_tag2 == 0u);
+
+  // Bitstream extraction = packet_buffer + offset, length filled_len.
+  CHECK(response.buffer.packet_buffer + response.buffer.offset == 0x00C00040u);
+
+  // A standalone CODECCONFIG buffer (SPS/PPS, no picture) must survive the same path.
+  words[6] = flags::kCodecConfig;
+  words[10] = 0u;
+  words[12] = 48u;
+  words[15] = 0u;
+  memcpy(g_response, words, sizeof(words));
+  CHECK(ParseResponse(g_response, 76u, &response) == kHfiOk);
+  CHECK(response.buffer.is_compressed == 1u);
+  CHECK(response.buffer.flags == flags::kCodecConfig);
+  CHECK(response.buffer.filled_len == 48u);
+  CHECK(response.buffer.picture_type == 0u);
+
+  // ---- 16) the 104-byte decoder FBD must not regress --------------------
+  uint32_t decoder_length = BuildFillBufferDoneDecoder(g_response, kFakeSid,
+                                                       hfierr::kNone, 0x77u, 0x00A00000u,
+                                                       1920u, 1080u, 0x1234ull, 350u);
+  CHECK(decoder_length == 104u);
+  CHECK(ParseResponse(g_response, decoder_length, &response) == kHfiOk);
+  CHECK(response.buffer.is_compressed == 0u);
+  CHECK(response.buffer.stream_id == 0u);
+  CHECK(response.buffer.view_id == 0u);
+  CHECK(response.buffer.frame_width == 1920u);
+  CHECK(response.buffer.frame_height == 1080u);
+  CHECK(response.buffer.alloc_len == 1024u);
+  CHECK(response.buffer.filled_len == 350u);
+  CHECK(response.buffer.output_tag == 0x77u);
+  CHECK(response.buffer.packet_buffer == 0x00A00000u);
+  CHECK(response.buffer.timestamp == 0x1234ull);
+  CHECK(response.error == hfierr::kNone);
+
+  // 76 is the encoder shape and nothing else; one word short is truncated.
+  memcpy(g_response, words, sizeof(words));
+  g_response[0] = 72u;
+  CHECK(ParseResponse(g_response, 72u, &response) == kHfiErrTruncated);
+}
+
 }  // namespace
 
 int main() {
@@ -2057,6 +2418,7 @@ int main() {
   TestV130SplitModeAndEncoders();
   TestParseSysInitCapabilities();
   TestParseSequenceChangedWithInputCrop();
+  TestM50EncodeContract();
 
   if (g_failures == 0) {
     printf("PASS: %d checks\n", g_checks);

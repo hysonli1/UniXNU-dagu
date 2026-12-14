@@ -24,12 +24,21 @@ namespace dagu_video {
  * 常量：全部取自 kona 内核源码，注释给出出处
  * ------------------------------------------------------------------ */
 enum : UINT32 {
-    /* msm_media_info.h:8-9 —— __BITS_PER_LONG == 64 时 NV12 线性格式对齐。
-     * 线性 NV12 的 Y/UV stride 对齐 512，Y scanlines 对齐 512，
-     * UV scanlines 对齐 512/2 = 256（msm_media_info.h:971）。 */
-    kNv12StrideAlign      = 512,
-    kNv12YScanlineAlign   = 512,
-    kNv12UvScanlineAlign  = 256,
+    /* 线性 NV12 使用高通官方 COLOR_FMT_NV12_128 几何（msm_media_info.h:100-107，
+     * 835-990）——这**不是** 512 对齐的 COLOR_FMT_NV12：
+     *   VENUS_Y_STRIDE_NV12_128(w)      = ALIGN(w, 128)
+     *   VENUS_Y_SCANLINES_NV12_128(h)   = ALIGN(h, 32)
+     *   VENUS_UV_STRIDE_NV12_128(w)     = ALIGN(w, 128)
+     *   VENUS_UV_SCANLINES_NV12_128(h)  = ALIGN((h + 1) >> 1, 16)
+     * 512/512/256 是 COLOR_FMT_NV12（:8-9）的倍数，只有固件按 512 对齐时才成立；
+     * venus.b09 校验 FTB 的 alloc_len >= VENUS_BUFFER_SIZE(NV12_128) 实测：
+     *   3840x2160 与 3840x2176 -> 12,533,760 B；1920x1080 -> 3,133,440 B；
+     *   1280x720 -> 1,413,120 B；128x128 -> 24,576 B。
+     * 128x32/16 也是 en / de 都认同的唯一线性 NV12 格式码（HFI_COLOR_FORMAT_NV12
+     * = 0x02）下的倍数来源。 */
+    kNv12StrideAlign      = 128,
+    kNv12YScanlineAlign   = 32,
+    kNv12UvScanlineAlign  = 16,
 
     /* UBWC(NV12_UBWC) 几何：msm_media_info.h:845/892/937/982/1011/1045/1079/1113
      * Y stride 对齐 128、UV stride 对齐 128、Y scanlines 对齐 32、UV scanlines 对齐 32；
@@ -123,10 +132,49 @@ enum : UINT32 {
     kMbSizeInPixel        = 16u * 16u,
     kSz4k                 = 4096,        /* ALIGN 到 SZ_4K */
     /* kona DEC 的 CAP_MBS_PER_FRAME 上限（8K）：msm_vidc_platform.c:422 = 64800 */
-    kKonaDecMaxMbsPerFrame = 64800
+    kKonaDecMaxMbsPerFrame = 64800,
+
+    /* ---------------- 编码器（venc）常量 ---------------- */
+    /* 线性 NV12 在 64 位内核上的默认几何：msm_media_info.h:7-9
+     *   #if __BITS_PER_LONG == 64
+     *   NV12_STRIDE_ALIGNMENT 512 / NV12_SCANLINE_ALIGNMENT 512
+     * UV scanlines 单独走 :973-975 的 256（COLOR_FMT_NV12 分支用
+     * NV12_SCANLINE_ALIGNMENT/2，COLOR_FMT_NV12_512 用 256）。
+     * 这两套几何（128 与 512）是同一个 HFI 格式码 0x2 下的两种排布，
+     * nv12 输入到底用哪套是 M5.0 唯一未决点，故两套都保留。 */
+    kNv12Stride512Align   = 512,
+    kNv12Scanline512Align = 512,
+    kNv12UvScanline512Align = 256,
+
+    /* msm_vidc_buffer_calculations.c:14 MIN_INPUT_BUFFERS / :37 MIN_ENC_OUTPUT_BUFFERS
+     * —— 编码器两种外部缓冲的 min/count 都是 4（无 DCVS 时 actual = min = 4）。 */
+    kMinInputBuffers      = 4,
+    kMinEncOutputBuffers  = 4,
+
+    /* :265 HFI_IRIS2_ENC_PERSIST_SIZE —— calculate_enc_persist_size() 的返回值，
+     * 与分辨率无关（:1930-1933）。 */
+    kEncPersistSize       = 102400,
+    /* :267 HFI_MAX_COL_FRAME */
+    kHfiMaxColFrame       = 6,
+    /* :270 HFI_VENUS_VPPSG_MAX_REGISTERS */
+    kVppsgMaxRegisters    = 2048,
+    /* :271/:273 encoder DPB 几何对齐（hfi_iris2_enc_dpb_buffer_size 8bit 分支） */
+    kEncDpbWidthAlign     = 128,
+    kEncDpbHeightAlign    = 32,
+    /* :276 NUM_MBS_480P = 40*30 = 1200；:278 NUM_MBS_4k 已在上面用 kNumMbs4k 定义。 */
+    kNumMbs480P           = ((640u + 15u) >> 4) * ((480u + 15u) >> 4),
+
+    /* calculate_enc_scratch1_size 里的固定项（:1755-1775，逐字取自源码常量表达式） */
+    kEncBseSliceCmdSize   = ((((8192u << 2) + 7u) & (~7u)) * 6u),        /* 196608 */
+    kEncBseRegSize        = ((((512u << 3) + 7u) & (~7u)) * 4u),         /* 16384  */
+    kEncVppRegSize        = ((((kVppsgMaxRegisters << 3) + 31u) & (~31u)) * 10u),  /* 163840 */
+    kEncLambdaLutSize     = 256u * 11u,                                  /* 2816   */
+    kEncSliceCmdSize      = 20480u,
+    kEncSpsPpsSliceHdrSize = 2048u + 4096u,                              /* 6144   */
+    kEncScratch1Tail      = 1024u
 };
 
-/* 32 位向上对齐。align 必须是 2 的幂（调用点全是 32/64/128/256/512/4096）；
+/* 32 位向上对齐。align 必须是 2 的幂（调用点全是 16/32/64/128/256/4096）；
  * align==0 时原样返回，与 types.h 的 AlignUp 语义一致。 */
 inline UINT32 AlignUp32(UINT32 value, UINT32 align)
 {
@@ -135,20 +183,20 @@ inline UINT32 AlignUp32(UINT32 value, UINT32 align)
 
 /* ================================================================== *
  * 1. 线性 NV12 几何（DPB 的 OPB 侧 / OUTPUT2 平面）
- *    对照 msm_media_info.h:826 VENUS_Y_STRIDE(COLOR_FMT_NV12,w)
- *            msm_media_info.h:920 VENUS_Y_SCANLINES(COLOR_FMT_NV12,h)
- *            msm_media_info.h:874 VENUS_UV_STRIDE  (= Y stride for NV12)
- *            msm_media_info.h:966 VENUS_UV_SCANLINES(= ALIGN((h+1)>>1, 256))
- *            msm_media_info.h:1248 VENUS_BUFFER_SIZE(COLOR_FMT_NV12,w,h)
+ *    对照 msm_media_info.h:835 VENUS_Y_STRIDE_NV12_128(w)     = ALIGN(w, 128)
+ *            msm_media_info.h:927 VENUS_Y_SCANLINES_NV12_128(h) = ALIGN(h, 32)
+ *            msm_media_info.h:882 VENUS_UV_STRIDE_NV12_128(w)   (= Y stride)
+ *            msm_media_info.h:973 VENUS_UV_SCANLINES_NV12_128(h)= ALIGN((h+1)>>1,16)
+ *            msm_media_info.h:1255 VENUS_BUFFER_SIZE(COLOR_FMT_NV12_128,w,h)
  * ================================================================== */
 struct PlaneGeometry {
-    UINT32 y_stride;      /* VENUS_Y_STRIDE(NV12, w)  = ALIGN(w, 512) */
-    UINT32 y_scanlines;   /* VENUS_Y_SCANLINES(NV12,h) = ALIGN(h, 512) */
+    UINT32 y_stride;      /* VENUS_Y_STRIDE_NV12_128(w)  = ALIGN(w, 128) */
+    UINT32 y_scanlines;   /* VENUS_Y_SCANLINES_NV12_128(h) = ALIGN(h, 32) */
     UINT32 uv_stride;     /* = y_stride（NV12 的 U/V 交错，每行 2 像素一组） */
-    UINT32 uv_scanlines;  /* = ALIGN((h+1)>>1, 256) */
+    UINT32 uv_scanlines;  /* = ALIGN((h+1)>>1, 16) */
     UINT32 y_bytes;       /* y_stride * y_scanlines（未对齐的裸 plane 大小） */
     UINT32 uv_bytes;      /* uv_stride * uv_scanlines */
-    UINT32 total_bytes;   /* ALIGN(y_bytes + uv_bytes, 4096) = VENUS_BUFFER_SIZE(NV12) */
+    UINT32 total_bytes;   /* ALIGN(y_bytes + uv_bytes, 4096) = VENUS_BUFFER_SIZE(NV12_128) */
 };
 
 inline PlaneGeometry ComputeLinearNv12Geometry(UINT32 width, UINT32 height)
@@ -168,6 +216,39 @@ inline PlaneGeometry ComputeLinearNv12Geometry(UINT32 width, UINT32 height)
                                      static_cast<UINT64>(g.y_scanlines));
     g.uv_bytes = static_cast<UINT32>(static_cast<UINT64>(g.uv_stride) *
                                      static_cast<UINT64>(g.uv_scanlines));
+    g.total_bytes = AlignUp32(g.y_bytes + g.uv_bytes, kVenusPlaneAlign);
+    return g;
+}
+
+/* ================================================================== *
+ * 1b. 线性 NV12 的 512/512/256 几何（COLOR_FMT_NV12 / COLOR_FMT_NV12_512）
+ *     对照 msm_media_info.h:7-9（64 位默认）与
+ *            msm_media_info.h:835 VENUS_Y_STRIDE_NV12(w)      = ALIGN(w, 512)
+ *            msm_media_info.h:942 VENUS_Y_SCANLINES_NV12(h)   = ALIGN(h, 512)
+ *            msm_media_info.h:973-975 VENUS_UV_SCANLINES_NV12(h)
+ *                                                          = ALIGN((h+1)>>1, 256)
+ *     内核 arm64 的编码输入（及它发给固件的 plane constraints）就是这一套：
+ *     1920x1080 -> 2048*1536 + 2048*768 = 4,718,592 B。
+ *     保留 128 几何的 ComputeLinearNv12Geometry() 不动：解码器 OPB 实测是那一套。
+ * ================================================================== */
+inline PlaneGeometry ComputeLinearNv12Geometry512(UINT32 width, UINT32 height)
+{
+    PlaneGeometry g = {0u, 0u, 0u, 0u, 0u, 0u, 0u};
+
+    if (width == 0u || height == 0u)
+        return g;
+
+    g.y_stride     = AlignUp32(width, kNv12Stride512Align);
+    g.y_scanlines  = AlignUp32(height, kNv12Scanline512Align);
+    g.uv_stride    = AlignUp32(width, kNv12Stride512Align);
+    g.uv_scanlines = AlignUp32((height + 1u) >> 1, kNv12UvScanline512Align);
+
+    g.y_bytes  = static_cast<UINT32>(static_cast<UINT64>(g.y_stride) *
+                                     static_cast<UINT64>(g.y_scanlines));
+    g.uv_bytes = static_cast<UINT32>(static_cast<UINT64>(g.uv_stride) *
+                                     static_cast<UINT64>(g.uv_scanlines));
+    /* VENUS_BUFFER_SIZE(NV12/512) 只做 y_plane + uv_plane，不再 ALIGN 4096；
+     * 这里仍走 4096 对齐（与 128 几何保持同一契约，且两套几何的取值都已 4096 对齐）。 */
     g.total_bytes = AlignUp32(g.y_bytes + g.uv_bytes, kVenusPlaneAlign);
     return g;
 }
@@ -534,6 +615,388 @@ inline UINT32 ComputeDecodeInputSize(UINT32 width, UINT32 height,
         frame_size = frame_size + (frame_size >> 2);   /* :975-979 10bit 1.25x */
 
     return AlignUp32(static_cast<UINT32>(frame_size), kSz4k);
+}
+
+/* ================================================================== *
+ * 5. Encoder (venc) internal buffers - kona IRIS2
+ *
+ *    对照 techpack/video/msm/vidc/msm_vidc_buffer_calculations.c：
+ *      :1440-1475 calculate_enc_scratch_size()      -> SCRATCH      (HFI 0x6)
+ *      :1637-1791 calculate_enc_scratch1_size()     -> SCRATCH_1    (HFI 0x7)
+ *      :1856-1904 hfi_iris2_enc_dpb_buffer_size()   (8bit 分支)
+ *      :1907-1934 calculate_enc_scratch2_size()     -> SCRATCH_2    (HFI 0x8)
+ *      :1930-1933 calculate_enc_persist_size()      -> PERSIST      (HFI 0x4)
+ *      :1024-1072 msm_vidc_calculate_enc_output_frame_size() -> sizeimage
+ *    调度入口 :512-605 msm_vidc_get_encoder_internal_buffer_sizes()
+ *
+ *    固定假设（MVP，也是内核在无 B 帧/LTR/分层时的取值）：
+ *      num_vpp_pipes = kKonaNumVppPipes (4)，8bit，无缩放/旋转/翻转，
+ *      num_ref = msm_vidc_get_num_ref_frames() = 1（:471-510）。
+ *
+ *    两个反直觉但正确的结果（公式本身的结果，不是笔误）：
+ *      1) HEVC 的 SCRATCH_1 比 H.264 小约 3 倍（1080p 6.40 MB vs 19.66 MB），
+ *         因为 se_stats_bufsize 按 1024*frame_num_lcu 计，H.264 的 16x16 LCU
+ *         个数是 HEVC 32x32 的 4 倍；
+ *      2) 128x128 的 SCRATCH_1 也有 ~940 KB，被固定项（vpss_line_buf、
+ *         bse_slice=196608、vpp_reg=163840、se=132096）撑起来，几乎与分辨率无关。
+ * ================================================================== */
+
+/* 编码 codec 值：与 iris2::codec::kH264 / kHevc 同值。本文件只依赖 types.h，
+ * 刻意不引入 Iris2HfiTypes.h（解码路径也共用这个头）。 */
+constexpr UINT32 kEncCodecH264 = 0x00000002u;   /* HFI_VIDEO_CODEC_H264 */
+constexpr UINT32 kEncCodecHevc = 0x00002000u;   /* HFI_VIDEO_CODEC_HEVC */
+
+/* 主机侧（V4L2 / inst->rc_type）码控取值：内核公式分支用的就是这几个数，
+ * 与线上 HFI_RATE_CONTROL_*(0x0100000x) 不是同一套，勿混用。
+ *   V4L2_MPEG_VIDEO_BITRATE_MODE_VBR = 0, _CBR = 1, _CQ = 5 (v4l2-controls.h:369-375)
+ *   RATE_CONTROL_OFF      = CQ + 1 = 6 (msm_vidc_internal.h:63)
+ *   RATE_CONTROL_LOSSLESS = CQ + 2 = 7 (:64)
+ * 输出帧上限只对 CQ / OFF / LOSSLESS 敏感，SCRATCH 的 x2 项同理。
+ * 发往固件的码控属性仍用 iris2::ratecontrol::*（EncodeSetRateControl）。 */
+enum : UINT32 {
+    kHostRcVbr      = 0u,
+    kHostRcCbr      = 1u,
+    kHostRcCq       = 5u,
+    kHostRcOff      = 6u,
+    kHostRcLossless = 7u
+};
+
+/* msm_vidc_calculate_enc_output_frame_size()（:1024-1072）逐字：
+ *   w/h 先 ALIGN 32；frame_size = w*h*3；
+ *   mbs <= NUM_MBS_480P(1200) 保持；<= NUM_MBS_4k(36864) 右移 2；否则右移 3；
+ *   CQ（以及 image/grid）在右移之前就跳到 calc_done；
+ *   OFF 左移 1；LOSSLESS = w*h*9/4；
+ *   HEVC 且非 AR50_LITE 再 x1.25（kona 是 IRIS2，必乘），最后 ALIGN 4096。
+ * 这就是 msm_vidc.c:838-844 发给 HFI_PROPERTY_PARAM_BUFFER_SIZE_MINIMUM 的 sizeimage。 */
+inline UINT32 ComputeEncodeOutputFrameSize(UINT32 codec, UINT32 width, UINT32 height,
+                                           UINT32 rc_type = kHostRcCbr)
+{
+    if (width == 0u || height == 0u)
+        return 0u;
+
+    const UINT32 aligned_width  = AlignUp32(width, 32u);
+    const UINT32 aligned_height = AlignUp32(height, 32u);
+    const UINT32 mbs_per_frame  = ((aligned_height + 15u) >> 4) *
+                                  ((aligned_width + 15u) >> 4);
+    UINT64 frame_size = static_cast<UINT64>(aligned_width) *
+                        static_cast<UINT64>(aligned_height) * 3u;
+
+    if (rc_type == kHostRcCq)
+        return AlignUp32(static_cast<UINT32>(frame_size), kSz4k);
+
+    if (mbs_per_frame <= kNumMbs480P) {
+        /* 保持 w*h*3 */
+    } else if (mbs_per_frame <= kNumMbs4k) {
+        frame_size >>= 2;
+    } else {
+        frame_size >>= 3;
+    }
+
+    if (rc_type == kHostRcOff)
+        frame_size <<= 1;
+
+    if (rc_type == kHostRcLossless)
+        frame_size = (static_cast<UINT64>(aligned_width) *
+                      static_cast<UINT64>(aligned_height) * 9u) >> 2;
+
+    /* :1065-1069 HEVC 的 1.25x 在 ALIGN 之前 */
+    if (codec == kEncCodecHevc)
+        frame_size = frame_size + (frame_size >> 2);
+
+    return AlignUp32(static_cast<UINT32>(frame_size), kSz4k);
+}
+
+/* calculate_enc_scratch_size()（:1440-1475）逐字。
+ * work_mode 只区分 ==2 与其它（:1445）；num_vpp_pipes > 2 决定 singlePipe 折半。 */
+inline UINT32 ComputeEncScratch(UINT32 width, UINT32 height, UINT32 codec,
+                                UINT32 work_mode, UINT32 rc_type = kHostRcCbr)
+{
+    if (width == 0u || height == 0u)
+        return 0u;
+    if (work_mode != 1u && work_mode != 2u)
+        return 0u;
+
+    const UINT32 lcu_size = (codec == kEncCodecHevc) ? 32u : 16u;
+    const UINT32 aligned_width  = AlignUp32(width, lcu_size);
+    const UINT32 aligned_height = AlignUp32(height, lcu_size);
+    UINT32 total_bitbin_buffers;
+    UINT32 bitbin_size;
+    UINT32 size_single_pipe;
+
+    UINT32 bitstream_size =
+        AlignUp32(ComputeEncodeOutputFrameSize(codec, width, height, rc_type),
+                  kVenusDmaAlign);
+    if (work_mode == 2u) {
+        total_bitbin_buffers = 3u;
+        /* 源码是 u32 乘法（bitstream_size * 17 / 10）；这里用 64 位算同一个值，
+         * 免掉 8K 附近的整数溢出。 */
+        const UINT64 scaled = static_cast<UINT64>(bitstream_size) * 17u / 10u;
+        bitbin_size = AlignUp32(static_cast<UINT32>(scaled), kVenusDmaAlign);
+    } else {
+        total_bitbin_buffers = 1u;
+        bitstream_size = aligned_width * aligned_height * 3u;
+        bitbin_size = AlignUp32(bitstream_size, kVenusDmaAlign);
+    }
+
+    if (static_cast<UINT64>(aligned_width) * aligned_height >= 7680u * 4320u)
+        size_single_pipe = bitbin_size / 4u;
+    else if (kKonaNumVppPipes > 2u)
+        size_single_pipe = bitbin_size / 2u;
+    else
+        size_single_pipe = bitbin_size;
+
+    if (rc_type == kHostRcLossless)
+        size_single_pipe <<= 1;
+
+    size_single_pipe = AlignUp32(size_single_pipe, kVenusDmaAlign);
+
+    /* :1465-1466 SAO 项按未对齐的 w/h 计（不是 aligned_width/height） */
+    const UINT32 sao_bin_buffer_size =
+        (64u * (((width + 32u) * (height + 32u)) >> 10)) + 384u;
+    const UINT32 padded_bin_size = AlignUp32(size_single_pipe, kVenusDmaAlign);
+
+    size_single_pipe = sao_bin_buffer_size + padded_bin_size;
+    size_single_pipe = AlignUp32(size_single_pipe, kVenusDmaAlign);
+
+    bitbin_size = size_single_pipe * kKonaNumVppPipes;
+    return AlignUp32(bitbin_size, kVenusDmaAlign) * total_bitbin_buffers + 512u;
+}
+
+namespace detail {
+
+/* 取大。源码是内核的 max_t(u32, a, b)；types.h 没有 min/max，故本地给一个。 */
+inline UINT32 MaxU32(UINT32 a, UINT32 b)
+{
+    return a > b ? a : b;
+}
+
+/* calculate_enc_scratch1_size()（:1637-1791）逐字，H.264/H.265 共用一份实现，
+ * 差异全部来自 lcu_size(16/32) 与 is_h265 两个入参。
+ * `num_ref` 是 msm_vidc_get_num_ref_frames() 的返回值（:1856 调用点）。 */
+inline UINT32 EncScratch1Size(UINT32 width, UINT32 height, UINT32 lcu_size,
+                              UINT32 num_ref, BOOL ten_bit, UINT32 num_vpp_pipes,
+                              BOOL is_h265)
+{
+    const UINT32 width_lcu_num  = (width + lcu_size - 1u) / lcu_size;
+    const UINT32 height_lcu_num = (height + lcu_size - 1u) / lcu_size;
+    const UINT32 frame_num_lcu  = width_lcu_num * height_lcu_num;
+    const UINT32 width_coded    = width_lcu_num * lcu_size;
+    const UINT32 height_coded   = height_lcu_num * lcu_size;
+    const UINT32 num_LCUMB = (height_coded / lcu_size) *
+                             ((width_coded + lcu_size * 8u) / lcu_size);
+    const UINT32 width_mb_num  = (width + 15u) >> 4;
+    const UINT32 height_mb_num = (height + 15u) >> 4;
+    const UINT32 bit_depth = ten_bit ? 10u : 8u;
+
+    const UINT32 slice_info_bufsize =
+        AlignUp32(256u + (frame_num_lcu << 4), kVenusDmaAlign);
+    const UINT32 line_buf_ctrl_size = AlignUp32(width_coded, kVenusDmaAlign);
+    const UINT32 line_buf_ctrl_size_buffid2 = AlignUp32(width_coded, kVenusDmaAlign);
+
+    const UINT32 line_buf_data_size =
+        (AlignUp32(bit_depth * width_coded + 1024u, kVenusDmaAlign) * 1u) +
+        (AlignUp32((bit_depth * width_coded + 1024u) >> 1, kVenusDmaAlign) * 2u);
+
+    UINT32 leftline_buf_ctrl_size =
+        is_h265 ? ((height_coded + 32u) / 32u * 4u * 16u)
+                : ((height_coded + 15u) / 16u * 5u * 16u);
+    if (num_vpp_pipes > 1u) {
+        leftline_buf_ctrl_size += 512u;
+        leftline_buf_ctrl_size = AlignUp32(leftline_buf_ctrl_size, 512u) * num_vpp_pipes;
+    }
+    leftline_buf_ctrl_size = AlignUp32(leftline_buf_ctrl_size, kVenusDmaAlign);
+
+    /* :1690-1694 源码用位掩码做「按 (256 << (pipes-1)) 对齐」 */
+    const UINT32 recon_align = (kVenusDmaAlign << (num_vpp_pipes - 1u));
+    const UINT32 leftline_buf_recon_pix_size =
+        ((((ten_bit ? 1u : 0u) + 1u) * 2u * height_coded + kVenusDmaAlign) +
+         recon_align - 1u) & (~(recon_align - 1u));
+
+    UINT32 topline_buf_ctrl_size_FE =
+        is_h265 ? (64u * (width_coded >> 5))
+                : (kVenusDmaAlign + 16u * (width_coded >> 4));
+    topline_buf_ctrl_size_FE = AlignUp32(topline_buf_ctrl_size_FE, kVenusDmaAlign);
+
+    const UINT32 leftline_buf_ctrl_size_FE =
+        ((((kVenusDmaAlign + 64u * (height_coded >> 4)) + recon_align - 1u) &
+          (~(recon_align - 1u)))) * num_vpp_pipes;
+
+    UINT32 leftline_buf_meta_recony =
+        AlignUp32(kVenusDmaAlign + 64u * (height_coded / (8u * (ten_bit ? 4u : 8u))),
+                  kVenusDmaAlign);
+    leftline_buf_meta_recony *= num_vpp_pipes;
+
+    UINT32 linebuf_meta_recon_uv =
+        AlignUp32(kVenusDmaAlign + 64u * (height_coded / (4u * (ten_bit ? 4u : 8u))),
+                  kVenusDmaAlign);
+    linebuf_meta_recon_uv *= num_vpp_pipes;
+
+    const UINT32 line_buf_recon_pix_size =
+        AlignUp32((ten_bit ? 3u : 2u) * width_coded, kVenusDmaAlign);
+
+    UINT32 col_mv_buf_size =
+        is_h265 ? (16u * ((frame_num_lcu << 2) + 32u))
+                : (3u * 16u * (width_lcu_num * height_lcu_num + 32u));
+    col_mv_buf_size = AlignUp32(col_mv_buf_size, kVenusDmaAlign) * (num_ref + 1u);
+
+    UINT32 h265e_colrcbuf_size = ((width_mb_num + 7u) >> 3) * 16u * 2u * height_mb_num;
+    if (num_vpp_pipes > 1u)
+        h265e_colrcbuf_size =
+            AlignUp32(h265e_colrcbuf_size, kVenusDmaAlign) * num_vpp_pipes;
+    h265e_colrcbuf_size = AlignUp32(h265e_colrcbuf_size, kVenusDmaAlign) *
+                          kHfiMaxColFrame;
+
+    UINT32 h265e_framerc_bufsize =
+        is_h265 ? (256u + 16u * (14u + (((height_coded >> 5) + 7u) >> 3)))
+                : (256u + 16u * (14u + (((height_coded >> 4) + 7u) >> 3)));
+    h265e_framerc_bufsize *= 6u;   /* max numtilescol */
+    if (num_vpp_pipes > 1u)
+        h265e_framerc_bufsize =
+            AlignUp32(h265e_framerc_bufsize, kVenusDmaAlign) * num_vpp_pipes;
+    h265e_framerc_bufsize = AlignUp32(h265e_framerc_bufsize, 512u) * kHfiMaxColFrame;
+
+    const UINT32 h265e_lcubitcnt_bufsize =
+        AlignUp32(256u + 4u * frame_num_lcu, kVenusDmaAlign);
+    const UINT32 h265e_lcubitmap_bufsize =
+        AlignUp32(256u + (frame_num_lcu >> 3), kVenusDmaAlign);
+    const UINT32 line_buf_sde_size =
+        AlignUp32(256u + 16u * (width_coded >> 4), kVenusDmaAlign);
+
+    UINT32 se_stats_bufsize;
+    const UINT64 coded_area = static_cast<UINT64>(width_coded) * height_coded;
+    if (coded_area > static_cast<UINT64>(4096u) * 2160u)
+        se_stats_bufsize = 0u;
+    else if (coded_area > static_cast<UINT64>(1920u) * 1088u)
+        se_stats_bufsize = (40u * 4u * frame_num_lcu + 256u + 256u);
+    else
+        se_stats_bufsize = (1024u * frame_num_lcu + 256u + 256u);
+    se_stats_bufsize = AlignUp32(se_stats_bufsize, kVenusDmaAlign) * 2u;
+
+    const UINT32 override_buffer_size =
+        AlignUp32(16u * ((num_LCUMB + 7u) >> 3), kVenusDmaAlign) * 2u;
+    const UINT32 ir_buffer_size = (((frame_num_lcu << 1) + 7u) & (~7u)) * 3u;
+
+    const UINT32 vpss_line_buffer_size_1 =
+        ((((8192u) >> 2) << 5) * num_vpp_pipes) + 64u;
+    const UINT32 vpss_line_buf =
+        (((((MaxU32(width_coded, height_coded) + 3u) >> 2) << 5) + 256u) * 16u) +
+        vpss_line_buffer_size_1;
+    const UINT32 topline_bufsize_fe_1stg_sao =
+        AlignUp32(16u * (width_coded >> 5), kVenusDmaAlign);
+
+    /* :1777-1790 末尾一次性相加，不再整体对齐；temp_scratch_mv_bufsize 与
+     * output_mv_bufsize 在源码里恒为 0，故不参与。 */
+    return line_buf_ctrl_size + line_buf_data_size + line_buf_ctrl_size_buffid2 +
+           leftline_buf_ctrl_size + vpss_line_buf + col_mv_buf_size +
+           topline_buf_ctrl_size_FE + leftline_buf_ctrl_size_FE +
+           line_buf_recon_pix_size + leftline_buf_recon_pix_size +
+           leftline_buf_meta_recony + linebuf_meta_recon_uv + h265e_colrcbuf_size +
+           h265e_framerc_bufsize + h265e_lcubitcnt_bufsize +
+           h265e_lcubitmap_bufsize + line_buf_sde_size + topline_bufsize_fe_1stg_sao +
+           override_buffer_size + kEncBseRegSize + kEncVppRegSize +
+           kEncSpsPpsSliceHdrSize + kEncSliceCmdSize + kEncBseSliceCmdSize +
+           ir_buffer_size + slice_info_bufsize + kEncLambdaLutSize + se_stats_bufsize +
+           kEncScratch1Tail;
+}
+
+}  /* namespace detail */
+
+/* calculate_h264e_scratch1_size()（:1793-1798）: lcu=16, is_h265=false */
+inline UINT32 ComputeH264eScratch1(UINT32 width, UINT32 height, UINT32 num_ref_frames,
+                                   BOOL ten_bit = false,
+                                   UINT32 num_vpp_pipes = kKonaNumVppPipes)
+{
+    if (width == 0u || height == 0u || num_vpp_pipes == 0u)
+        return 0u;
+    return detail::EncScratch1Size(width, height, 16u, num_ref_frames, ten_bit,
+                                   num_vpp_pipes, false);
+}
+
+/* calculate_h265e_scratch1_size()（:1800-1805）: lcu=32, is_h265=true */
+inline UINT32 ComputeH265eScratch1(UINT32 width, UINT32 height, UINT32 num_ref_frames,
+                                   BOOL ten_bit = false,
+                                   UINT32 num_vpp_pipes = kKonaNumVppPipes)
+{
+    if (width == 0u || height == 0u || num_vpp_pipes == 0u)
+        return 0u;
+    return detail::EncScratch1Size(width, height, 32u, num_ref_frames, ten_bit,
+                                   num_vpp_pipes, true);
+}
+
+/* hfi_iris2_enc_dpb_buffer_size()（:1856-1904）的 8bit 分支逐字：
+ *   aligned_height = ALIGN(h, 32)      chroma_height = ALIGN(h>>1, 32)
+ *   aligned_width  = ALIGN(w, 128)
+ *   meta_stride    = ALIGN(ROUNDUP(w, 32), 64)
+ *   meta_buf_h     = ALIGN(ROUNDUP(h, 8), 16)
+ *   meta           = ALIGN(meta_stride * meta_buf_h, 4096)
+ *   size           = (aligned_height + chroma_height) * aligned_width + meta + meta
+ * Y 与 UV 各一份 metadata，两份大小相同；10bit 走另一套 TP10 几何（未实现）。 */
+inline UINT32 ComputeEncDpb8Bit(UINT32 width, UINT32 height)
+{
+    if (width == 0u || height == 0u)
+        return 0u;
+
+    const UINT32 aligned_height = AlignUp32(height, kEncDpbHeightAlign);
+    const UINT32 chroma_height  = AlignUp32(height >> 1, kEncDpbHeightAlign);
+    const UINT32 aligned_width  = AlignUp32(width, kEncDpbWidthAlign);
+
+    const UINT32 meta_stride = AlignUp32(detail::RoundUpDiv(width, 32u), 64u);
+    const UINT32 meta_buf_h  = AlignUp32(detail::RoundUpDiv(height, 8u), 16u);
+    const UINT32 meta = AlignUp32(meta_stride * meta_buf_h, kVenusPlaneAlign);
+
+    return (aligned_height + chroma_height) * aligned_width + meta + meta;
+}
+
+/* calculate_enc_scratch2_size()（:1907-1934）逐字（MVP 无缩放/旋转，故
+ * downscale && (rotation||flip) 的附加项不触发）：
+ *   size = dpb8bit(w,h) * (num_ref + 1) + 4096
+ * 乘的是 num_ref+1（DPB 张数），不是 num_ref。 */
+inline UINT32 ComputeEncScratch2(UINT32 width, UINT32 height, UINT32 num_ref_frames)
+{
+    if (width == 0u || height == 0u)
+        return 0u;
+    return ComputeEncDpb8Bit(width, height) * (num_ref_frames + 1u) + 4096u;
+}
+
+/* msm_vidc_get_encoder_internal_buffer_sizes()（:512-605）的四个 size。
+ * HFI buffer type：SCRATCH=0x6 / SCRATCH_1=0x7 / SCRATCH_2=0x8 / PERSIST=0x4，
+ * 每块 count=1、256 对齐（:597-602）；PERSIST 恒为 102400。 */
+struct EncodeInternalBuffers {
+    UINT32 scratch;
+    UINT32 scratch1;
+    UINT32 scratch2;
+    UINT32 persist;
+};
+
+/* H.264：work_mode 来自 msm_vidc_decide_work_mode_ar50()（msm_vidc_clocks.c:1395-1401）
+ * —— CBR / CBR_VFR / RC_OFF => 1，VBR / MBR / CQ => 2。这条直接决定 SCRATCH 的 3 倍差。 */
+inline EncodeInternalBuffers ComputeH264EncodeInternalBuffers(
+    UINT32 width, UINT32 height, UINT32 work_mode, UINT32 num_ref_frames,
+    UINT32 rc_type = kHostRcCbr)
+{
+    EncodeInternalBuffers out = {0u, 0u, 0u, 0u};
+    if (width == 0u || height == 0u)
+        return out;
+    out.scratch = ComputeEncScratch(width, height, kEncCodecH264, work_mode, rc_type);
+    out.scratch1 = ComputeH264eScratch1(width, height, num_ref_frames);
+    out.scratch2 = ComputeEncScratch2(width, height, num_ref_frames);
+    out.persist = kEncPersistSize;
+    return out;
+}
+
+/* HEVC：同一套调度，只有 codec 决定 LCU(32) 与 SCRATCH_1 的 is_h265 分支。 */
+inline EncodeInternalBuffers ComputeHevcEncodeInternalBuffers(
+    UINT32 width, UINT32 height, UINT32 work_mode, UINT32 num_ref_frames,
+    UINT32 rc_type = kHostRcCbr)
+{
+    EncodeInternalBuffers out = {0u, 0u, 0u, 0u};
+    if (width == 0u || height == 0u)
+        return out;
+    out.scratch = ComputeEncScratch(width, height, kEncCodecHevc, work_mode, rc_type);
+    out.scratch1 = ComputeH265eScratch1(width, height, num_ref_frames);
+    out.scratch2 = ComputeEncScratch2(width, height, num_ref_frames);
+    out.persist = kEncPersistSize;
+    return out;
 }
 
 }  /* namespace dagu_video */

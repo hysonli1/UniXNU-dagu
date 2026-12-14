@@ -14,6 +14,7 @@
 | | `xnu/dagu-log-kprintf-panic.patch` | 471 | `xnu/series` | 生效 |
 | | `xnu/dagu-ufs-storage-runtime.patch` | 14 | `xnu/series` | 生效 |
 | | `xnu/dagu-gpu-bringup-register.patch` | 17 | `xnu/series` | 生效 |
+| | `xnu/dagu-video-register.patch` | 15 | `xnu/series` | 生效 |
 | | `xnu/dagu-filecat-export.patch` | 109 | `xnu/series` | 生效 |
 | | `xnu/dagu-data-mount-wait.patch` | 31 | `xnu/series` | 生效 |
 | **显示组件** | `dagu-display-frameinfo.patch` | 19 | `scripts/dagu/dagu-gop-display.py:126` 的 `BOARD_PATCHES` | 生效 |
@@ -73,6 +74,7 @@ component:XnuPrelink/patches/*.patch 跳到组件目录
 |---|---|
 | `dagu-build-driverkit-headers.patch` | 生成新版 xnu 缺的 DriverKit / TrustCache 头文件。`prepare-xnu-source.py` 原本从 `raw.githubusercontent.com` 取，本机不可达；它的 restore 会跳过已存在文件，所以本补丁让每次内核构建离线可复现 |
 | `dagu-gpu-bringup-register.patch` | `bsd_init.c` 在 `native_source_storage_start()` 之后以弱符号调用 `dagu_platform_late_init()`，把 GPU bring-up 服务注册进 IOKit（`IOResources` 匹配后由自己的 `start()` 跑，不依赖 UFS 启动次序；无 GPU 驱动时内核照常启动）。对应 `package/Adreno650/ARCHITECTURE.md` §11.1 |
+| `dagu-video-register.patch` | `bsd_init.c` 在 `dagu_platform_late_init()` 之后以弱符号直接调用 `dagu_video_module_init()`：Video 是独立模块，内核启动直接进入它，**不再经过 `package/Display/DaguDisplayGlue.cpp`**（Display 里已无任何 `dagu_video_*` 引用）。弱引用 + 模块内 `dagu-video` 自门控（缺省 0 = 只打印一行日志、不碰硬件），另有 `__atomic_exchange_n` 一次性守卫；`dagu-video=1` 时 PAS 9 / HFI bring-up 在 `bsd_init` 线程同步完成（opt-in 的启动耗时，与旧 Display 调用点相同），成功后可选弱调用 `dagu_video_service_publish()` 给 M2 Wave 2 的 `AppleD5500` IOService。无 Video 驱动时内核照常启动 |
 | `dagu-log-kprintf-panic.patch` | **两部分（2026-12-06 合并 64 + 315 行；2026-12-07 随 `DebugUtil v2` 重写为 471 行）**。**Part 1 打开输出并接管单一开关**：`PE_init_kprintf_config()`（`STARTUP(TUNABLES)`）现在只解析一次 `dagu-video-console`（缺省 1），同时决定 `disable_serial_output`、`disable_kprintf_output` 与 `dagu_video_console_active`；`kprintf()` 在此之上再 gate 一次同一符号——`=0` 时内核与 Apple kext 全部回落原生 `os_log_with_args()`（不关中断、不 spin `kprintf_lock`、不做被丢弃的格式化）；`vc_initialize()` 改调 `gc_enable(TRUE)`（`gc_enable(FALSE)` 会清空 `gc_buffer_size`，字号环为空时 `gc_scroll_up` 直接返回，画面只会不断覆盖最后一行）；`bsd_init.c` `DEBUG_BSDINIT` 置 1。**Part 2 panic 落盘**：`debug_log_init()` 在无 DT pram 区时用 64 KiB 内核缓冲接管 panic 文本；`dagu_logf` + 有界栈回溯写进 `debug_buf`（不碰控制台，init 交接后写控制台会挂总线）；`panic_trap_to_debugger`(phase 2)、`DebuggerWithContext`(2)、`SavePanicInfo`(3)、`halt_all_cpus`→`dagu_halt_flush`(4) 交到 UFS 日志窗；另修 `ext_paniclog` 里 `panic_info`/`gPanicBase` 为 NULL 的 Data Abort（否则 `is_debug_ptr_in_ext_paniclog` 空指针跳转）。涉及 `bsd/kern/bsd_init.c`、`osfmk/arm/model_dep.c`、`osfmk/arm64/machine_routines.c`、`osfmk/console/video_console.c`、`osfmk/kern/debug.c`、`osfmk/kern/ext_paniclog.c`、`pexpert/arm/pe_kprintf.c` |
 | `dagu-ufs-storage-runtime.patch` | `vfsinit()` 之后调用 `native_source_storage_start()`，让手工注册的存储类在 root wait 需要它们之前就位 |
 | `dagu-filecat-export.patch` | 导出只读文件读取辅助接口，供 CDC 串口 `usb.cat` 调试命令读取内核可见路径 |

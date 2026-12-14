@@ -4,12 +4,13 @@
 M1 (3/3): the build half of the video decoder. It compiles every kernel translation unit of
 package/Media/Video/, generates the firmware blob, and produces exactly one archive:
 
-    build/dagu-video/libDaguVideo.a        nine .o files + the generated assembler object
+    build/dagu-video/libDaguVideo.a        thirteen .o files + the generated assembler object
 
-Entry points (the contract the board glue weaker-imports; see package/Display/DaguDisplayGlue.cpp
-and package/UsbDagu/DaguUsbCdc.cpp):
+Entry points (Video is a standalone module: the kernel's own bsd/kern/bsd_init.c weak-imports the
+init hook through patches/xnu/dagu-video-register.patch, and package/UsbDagu/DaguUsbCdc.cpp
+weak-imports the console handler -- nothing in package/Display/ references this archive):
 
-    dagu_video_late_start(VOID)            Display: end of native_legacy_display_late_probe()
+    dagu_video_module_init(VOID)           XNU bsd_init.c, after dagu_platform_late_init()
     dagu_video_handle_command(const CHAR8 *cmd,
                               VOID (*emit)(VOID *ctx, const CHAR8 *str),
                               VOID *ctx)   UsbDagu: the `video.*` console family, returns BOOL
@@ -28,6 +29,15 @@ The line lives in configs/dagu_defconfig (next to the dagu-wifi / dagu-bluetooth
 which is a different owner's file: this script prints the exact fragment to append and warns when it
 is still absent, but never edits it. The script itself is listed under [kernel].archives in
 board.toml, which is the only place a dagu archive builder is wired from.
+
+Two archives, because one of them registers a class
+---------------------------------------------------
+services/AppleD5500.cpp (the IOKit AppleD5500 / AppleD5500UserClient pair) is deliberately absent from
+SOURCES: an IOService metaclass registers from a single __DATA,__mod_init_func slot at early boot, so
+it is built by scripts/dagu/dagu-media-video-service.py into
+build/dagu-video-service/libDaguVideoService.a and force-loaded beside this archive. Folding it in
+here would break gate 2 below or, worse, hide a second registration batch behind a passing build --
+check_sources() therefore fails if a CHECKED_SERVICES TU ever appears in SOURCES.
 
 Firmware embedding (the reason this is an assembler pass and not C++)
 --------------------------------------------------------------------
@@ -71,7 +81,7 @@ Gates (each one fails the build rather than the boot)
    replacing it needs a TAG_VIDEO row in package/common/DebugUtil/DebugTags.def, which this package
    does not own;
 4. the generated blob object defines the table symbols *and* the per-segment data/name symbols;
-5. the archive defines dagu_video_late_start / dagu_video_handle_command as `T`; a missing one is a
+5. the archive defines dagu_video_module_init / dagu_video_handle_command as `T`; a missing one is a
    silent null weak import, which the link would never report.
 
 Usage
@@ -107,23 +117,50 @@ FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
 ARCHIVE_NAME = "libDaguVideo.a"
 OUTPUT_DIR = "build/dagu-video"
 
+# The IOKit services archive (scripts/dagu/dagu-media-video-service.py). Named here only so the
+# exclusion check in check_sources() can point at the owner of services/AppleD5500.cpp; this script
+# never builds, gates or links it.
+SERVICE_ARCHIVE_NAME = "libDaguVideoService.a"
+
 PACKAGE = "package/Media/Video"
 
 # The kernel translation units, relative to package/Media/Video. Ordered as the layers stack:
-# protocol (hfi) -> stream conversion & codec (codec) -> hardware (core) -> the entry point the
-# board glue calls. DaguVideoEntry.cpp is last because it is the only one that defines the two
-# weak-imported symbols.
+# protocol (hfi) -> stream conversion & codec (codec) -> hardware (core) -> the services layer ->
+# the entry point the board glue calls. DaguVideoEntry.cpp is last because it is the only one that
+# defines the two weak-imported symbols.
+#
+# Two things stay out of this list on purpose:
+#   * services/AppleD5500.cpp -- the IOKit IOService / IOUserClient pair owns one __mod_init_func
+#     slot (its metaclasses register at early boot), so it is built by
+#     scripts/dagu/dagu-media-video-service.py into build/dagu-video-service/libDaguVideoService.a.
+#     Folding it in here would break gate 2 (zero __mod_init_func) or, worse, hide a second
+#     registration batch behind a passing build. CHECKED_SERVICES below makes that a hard error.
+#   * DaguVideoEntry.cpp stays last: nothing may precede it with an entry-point definition.
 SOURCES = [
     "hfi/Iris2HfiPacket.cpp",
     "hfi/Iris2HfiQueue.cpp",
     "codec/AnnexBConverter.cpp",
+    # v144: sel0 的 SPS 解析 + 能力准入（ParseSpsForCodec / AdmitStream /
+    # FillCreateDecodeDeviceOutFromSps）。一行实现，被 services/AppleD5500Core.cpp 调用，
+    # 所以必须进这个归档，否则内核里是未定义符号。
+    "codec/SpsParser.cpp",
     "core/Iris2Power.cpp",
     "core/Iris2Pas.cpp",
     "core/Iris2Smmu.cpp",
     "core/Iris2Device.cpp",
     "codec/H264/Iris2SelfTest.cpp",
+    # M5.0 Wave 2: 硬件编码自检（`video.enctest`）。Iris2Device 的编码会话 + 回环解码
+    # 都通过它暴露；不把它编进归档，`video.enctest` 在真机上就是未定义符号。
+    "codec/H264/Iris2EncSelfTest.cpp",
+    "core/Iris2SessionRunner.cpp",
+    "services/DaguVideoSurface.cpp",
+    "services/AppleD5500Core.cpp",
     "core/DaguVideoEntry.cpp",
 ]
+
+# A TU whose metaclass registration lives in the IOKit service archive. Listed here so the exclusion
+# is asserted instead of remembered: gate 2 below is only meaningful while this archive has none.
+CHECKED_SERVICES = ["services/AppleD5500.cpp"]
 
 # Headers are part of the contract even though the compile does not emit them: a stale header next
 # to a fresh .cpp is the one failure mode an object-only gate cannot see.
@@ -135,13 +172,21 @@ HEADERS = [
     "hfi/Iris2HfiPacket.h",
     "hfi/Iris2HfiQueue.h",
     "codec/AnnexBConverter.h",
+    # v144: SPS 解析器与能力表的契约头（AppleD5500Core.h 直接 include 它们）。
+    "codec/SpsParser.h",
+    "codec/VideoCodecCaps.h",
     "codec/H264/Iris2SelfTest1080p.h",
+    # M5.0 Wave 2: 编码自检的契约头（EncodeSessionPlan / video.enctest 的选项与结果）。
+    "codec/H264/Iris2EncSelfTest.h",
     "core/Iris2BufferCalc.h",
+    "core/Iris2SessionRunner.h",
+    "services/DaguVideoSurface.h",
+    "services/AppleD5500Core.h",
 ]
 
 # What the board glue and the console refer to by name. Missing any of these means the archive is
 # force-loaded and still dead (the weak imports resolve to 0 and the link says nothing).
-REQUIRED = ["_dagu_video_late_start", "_dagu_video_handle_command"]
+REQUIRED = ["_dagu_video_module_init", "_dagu_video_handle_command"]
 
 BLOB_FILE = "DaguVideoFirmwareBlob.S"
 BLOB_STEM = "DaguVideoFirmwareBlob"
@@ -495,6 +540,13 @@ def resolve_device(explicit):
 
 def check_sources(video):
     """Fail on the first missing staged file, naming it: the compile error would be far less clear."""
+    for name in CHECKED_SERVICES:
+        if name in SOURCES:
+            raise SystemExit(
+                f"{name} must not be staged in {ARCHIVE_NAME}: its metaclasses register from one "
+                "__mod_init_func slot, so it belongs to build/dagu-video-service/"
+                f"{SERVICE_ARCHIVE_NAME} (scripts/dagu/dagu-media-video-service.py). This archive "
+                "is gated on zero entries.")
     for name in SOURCES + HEADERS:
         if not (video / name).is_file():
             raise SystemExit(f"video source missing: {video / name}")
@@ -523,7 +575,7 @@ def print_config(device, video, firmware):
     print(f"DaguVideo sources ({len(SOURCES)}): " + ", ".join(SOURCES))
     print(f"DaguVideo headers ({len(HEADERS)}): " + ", ".join(HEADERS))
     print(f"include paths: {device / 'package'}, {device / 'package/common'}, {video}, "
-          f"{video / 'include'}")
+          f"{video / 'include'}, {video / 'services'}")
     print(f"firmware dir: {video / FIRMWARE_DIR} ({FIRMWARE_SHAPES[shape]})")
     if files:
         for index, path in enumerate(files):
@@ -594,9 +646,12 @@ def main():
     # `types.h` resolves as "types.h" from package/common and the logger as "DebugUtil/DebugUtil.h";
     # the module's own headers come from package/Media/Video/include. package/ itself is on the path
     # because the board glue includes "Video/..." -- and because the TUs include siblings by package
-    # path rather than by "..".
+    # path rather than by "..". `services` is here for the two services-layer TUs
+    # (services/AppleD5500Core.cpp, services/DaguVideoSurface.cpp): AppleD5500Core.h reaches
+    # "DaguVideoSurface.h" as a sibling, which needs that directory on the search path; the .cpp
+    # files themselves sit right next to their own headers.
     includes = []
-    for path in (device / "package", device / "package/common", video, video / "include", video / "hfi", video / "codec", video / "codec/H264", video / "codec/HEVC", video / "core"):
+    for path in (device / "package", device / "package/common", video, video / "include", video / "hfi", video / "codec", video / "codec/H264", video / "codec/HEVC", video / "core", video / "services"):
         includes += ["-I", str(path)]
 
     # The firmware blob first: it is an assembler pass with no dependencies on the C++ objects, and
@@ -724,6 +779,20 @@ def _write_driver(work):
     return driver
 
 
+def host_link_flags():
+    """Linker flags a *host* probe needs on the machine running --self-test.
+
+    This host refuses to exec a freshly linked, completely *unsigned* Mach-O: the child is created
+    and then never reaches dyld, so `subprocess.run` blocks forever instead of returning a status
+    (first seen on m2-iris2-session-runner, reproduced with a two-line `int main(){}`). ld's ad-hoc
+    signature -- `-Wl,-adhoc_codesign`, what Xcode's debug builds emit by default -- makes the probe
+    executable again. It is applied only to the host binary this script links and runs; the arm64
+    objects that go into the kernel archive are untouched, and a signature is a code directory over
+    the same bytes, so the table read-back is unchanged.
+    """
+    return ["-Wl,-adhoc_codesign"] if sys.platform == "darwin" else []
+
+
 def _verify_table(obj, files, label):
     """Check the assembled table's own words: per-entry size + reserved, then the count."""
     words = section_words(obj)
@@ -784,6 +853,8 @@ def _round_trip(work, files, label, header, generated, root):
                             # types.h lives under package/common, not next to the blob header, so the
                             # driver needs that include root or it fails for the wrong reason.
                             "-I", str(root / "package/common"),
+                            # An unsigned host Mach-O never execs on this host (host_link_flags()).
+                            *host_link_flags(),
                             str(driver), str(host_obj), "-o", str(binary)],
                            capture_output=True, text=True)
     if build.returncode:
@@ -925,8 +996,29 @@ def self_test():
                 os.environ["UNIXNU_DEVICE"] = previous
         print("self-test: path resolution -- --checkout and $UNIXNU_DEVICE both resolve")
 
+        # 5. The IOKit service TU must never be absorbed into this archive: its single
+        # __mod_init_func slot is the whole reason libDaguVideoService.a exists. Simulate a tree
+        # where it was appended to SOURCES and check the exclusion fires *before* any file is read
+        # (the path does not exist on purpose, so a wrong order would surface as "source missing").
+        service_tu = "services/AppleD5500.cpp"
+        original = list(SOURCES)
+        SOURCES.append(service_tu)
+        try:
+            check_sources(work / "no-such-tree")
+        except SystemExit as error:
+            if service_tu not in str(error) or "must not be staged" not in str(error):
+                raise SystemExit(f"self-test: the service-TU exclusion failed for the wrong reason: "
+                                 f"{error}")
+            print(f"self-test: {service_tu} is rejected from SOURCES (it belongs to "
+                  f"{SERVICE_ARCHIVE_NAME})")
+        else:
+            raise SystemExit(f"self-test: {service_tu} in SOURCES was not rejected; the zero "
+                             "__mod_init_func gate of this archive would silently break")
+        finally:
+            SOURCES[:] = original
+
     print("self-test: PASS (empty table, split image, single image, partial image rejection, "
-          "arm64 assembly, runtime read-back, path resolution)")
+          "arm64 assembly, runtime read-back, path resolution, service-TU exclusion)")
     return 0
 
 

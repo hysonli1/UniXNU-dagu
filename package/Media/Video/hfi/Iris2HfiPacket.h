@@ -108,6 +108,12 @@ INT32 EncodeSessionInit(UINT8* out, UINT32 capacity, UINT32 sid,
 INT32 EncodeSessionInitDecode(UINT8* out, UINT32 capacity, UINT32 sid,
                               UINT32 codec);
 
+// Convenience for the encode case: domain = kEncoder (0x1, NOT 0x2).  The codec id
+// comes from the OUTPUT port fourcc for an encoder (msm_vidc_common.c:3242-3244), so
+// only iris2::codec::kH264 and iris2::codec::kHevc are accepted here.
+INT32 EncodeSessionInitEncode(UINT8* out, UINT32 capacity, UINT32 sid,
+                              UINT32 codec);
+
 // hfi_packetization.c:create_pkt_cmd_session_cmd - shared body of
 // LOAD_RESOURCES / START / STOP / RELEASE_RESOURCES / SUSPEND / RESUME / ABORT.
 INT32 EncodeSessionCmd(UINT8* out, UINT32 capacity, UINT32 sid,
@@ -156,6 +162,21 @@ INT32 EncodeSetPlaneActualConstraints(UINT8* out, UINT32 capacity, UINT32 sid,
                                       UINT32 y_buf_align = 512u,
                                       UINT32 uv_max_stride = 8192u,
                                       UINT32 uv_buf_align = 256u);
+// Encoder INPUT (HAL_BUFFER_INPUT) variant: msm_venc.c:2089-2103 calls
+// msm_comm_set_color_format_constraints(inst, HAL_BUFFER_INPUT, ...), which emits the
+// same 0x00201002 property with buffer_type = HFI_BUFFER_INPUT(1).  The decoder-side
+// helper above deliberately rejects INPUT, so encoders go through this entry point.
+// kona arm64 numbers for linear NV12 (msm_media_info.h:7-9 -> 512 / 512 / 512 / 256):
+// max_stride 16384 (enc_pix_format_constraints[].y_max_stride), buffer_alignment 256.
+INT32 EncodeSetInputPlaneActualConstraints(UINT8* out, UINT32 capacity, UINT32 sid,
+                                           UINT32 y_stride_mult,
+                                           UINT32 y_height_mult,
+                                           UINT32 uv_stride_mult,
+                                           UINT32 uv_height_mult,
+                                           UINT32 y_max_stride = 16384u,
+                                           UINT32 y_buf_align = 256u,
+                                           UINT32 uv_max_stride = 16384u,
+                                           UINT32 uv_buf_align = 256u);
 INT32 EncodeSetBufferCountActual(UINT8* out, UINT32 capacity, UINT32 sid,
                                  UINT32 buffer_type, UINT32 count_actual,
                                  UINT32 count_min_host);
@@ -199,6 +220,63 @@ INT32 EncodeSetPriority(UINT8* out, UINT32 capacity, UINT32 sid,
 // hfi_packetization.c:create_pkt_cmd_session_get_buf_req
 INT32 EncodeGetBufferRequirements(UINT8* out, UINT32 capacity, UINT32 sid);
 
+// HFI_CMD_SESSION_GET_PROPERTY carrying one property id: 20 bytes, because
+// hfi_packetization.c:642-644 sets size = sizeof(HfiCmdSessionGetProperty) and writes
+// the id into rg_property_data[0] - the id word is inside that 20, not after it.
+INT32 EncodeGetSessionProperty(UINT8* out, UINT32 capacity, UINT32 sid,
+                               UINT32 prop_id);
+
+// ===========================================================================
+// Encoder (VENC) properties - msm_venc.c:4657-4800 (msm_venc_set_properties)
+//
+// Every one of these is a single-property SET_PROPERTY packet whose size word follows
+// hfi_packetization.c:687-692: size = sizeof(HfiCmdSessionSetProperty) + payload_len.
+// sizeof is 20 and already contains the first rg_property_data word (the property id),
+// so:
+//   4-byte payload (rate control / idr period / sync-frame seq header / NAL format,
+//                   and the payload-less request sync frame)                  -> 24 / 20 B
+//   8-byte payload (target bitrate / intra period)                            -> 28 B
+// Note the payload-less SET_PROPERTY is 20 bytes, NOT 24: the [id] word is part of the
+// 20-byte struct.  Emitting 24 would write four stray bytes the firmware never expects.
+// ===========================================================================
+
+// HFI_PROPERTY_PARAM_VENC_RATE_CONTROL (0x02005004).  Payload is a BARE u32, no
+// wrapper struct: msm_venc.c:2587-2588 passes sizeof(u32).  `rc` is
+// iris2::ratecontrol::*.
+INT32 EncodeSetRateControl(UINT8* out, UINT32 capacity, UINT32 sid, UINT32 rc);
+
+// HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE (0x02006001), 8-byte HfiBitrate.
+INT32 EncodeSetTargetBitrate(UINT8* out, UINT32 capacity, UINT32 sid,
+                             UINT32 bit_rate, UINT32 layer_id);
+
+// HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD (0x02006002), 4-byte HfiIdrPeriod.
+// kona sends 1 for H.264/HEVC (msm_venc.c:2287).
+INT32 EncodeSetIdrPeriod(UINT8* out, UINT32 capacity, UINT32 sid,
+                         UINT32 idr_period);
+
+// HFI_PROPERTY_CONFIG_VENC_INTRA_PERIOD (0x02006003), 8-byte HfiIntraPeriod.
+INT32 EncodeSetIntraPeriod(UINT8* out, UINT32 capacity, UINT32 sid,
+                           UINT32 pframes, UINT32 bframes);
+
+// HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER (0x02006008), 4-byte HfiEnable.
+// This is the V4L2 "PREPEND_SPSPPS_TO_IDR" control (msm_venc.c:3482-3500): with it
+// enabled the firmware prepends SPS/PPS to the IDR buffer instead of returning a
+// separate CODECCONFIG buffer.
+INT32 EncodeSetSyncFrameSeqHdr(UINT8* out, UINT32 capacity, UINT32 sid,
+                               BOOL enable);
+
+// HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME (0x02006004).  NO PAYLOAD at all:
+// msm_venc.c:2519-2520 calls session_set_property with (NULL, 0), so size ends up at
+// sizeof(HfiCmdSessionSetProperty) = 20 - the [id] word lives in the header's
+// rg_property_data[0], nothing is appended.
+INT32 EncodeRequestSyncFrame(UINT8* out, UINT32 capacity, UINT32 sid);
+
+// HFI_PROPERTY_PARAM_NAL_STREAM_FORMAT_SELECT (0x0000100B), 4-byte
+// HfiNalStreamFormatSelect.  `format` is iris2::nalformat::*; STARTCODES (1) is the
+// Annex-B output the decoder loopback in this repo consumes.
+INT32 EncodeSetNalStreamFormat(UINT8* out, UINT32 capacity, UINT32 sid,
+                               UINT32 format);
+
 // ===========================================================================
 // Buffer commands
 // ===========================================================================
@@ -228,6 +306,16 @@ INT32 EncodeSessionReleaseBuffers(UINT8* out, UINT32 capacity, UINT32 sid,
 // HFI_CMD_SESSION_EMPTY_BUFFER with the compressed-input layout.
 INT32 EncodeSessionEmptyBuffer(UINT8* out, UINT32 capacity, UINT32 sid,
                                const FrameBufferParams& frame);
+
+// HFI_CMD_SESSION_EMPTY_BUFFER with the **uncompressed plane0** layout - the only
+// shape an encoder accepts (hfi_packetization.c:565-596).  64 bytes: `view_id` at
+// offset 12 shifts everything after it by one word, and the alloc_len / filled_len /
+// offset triple sits at 36 / 40 / 44 (the compressed packet uses offset / alloc_len /
+// filled_len at 32 / 36 / 40).  For a normal input frame `frame.flags` is 0 - an
+// encoder ETB does NOT set HFI_BUFFERFLAG_ENDOFFRAME (msm_vidc_common.c:4416-4419).
+INT32 EncodeSessionEmptyBufferUncompressedPlane0(UINT8* out, UINT32 capacity,
+                                                 UINT32 sid,
+                                                 const FrameBufferParams& frame);
 
 // HFI_CMD_SESSION_FILL_BUFFER (hfi_packetization.c:create_pkt_cmd_session_ftb).
 INT32 EncodeSessionFillBuffer(UINT8* out, UINT32 capacity, UINT32 sid,
@@ -294,6 +382,12 @@ struct HfiBufferDoneView {
   UINT32 frame_height;
   UINT32 start_x_coord;
   UINT32 start_y_coord;
+  // 1 when this FBD is the 76-byte encoder (compressed / bitstream) shape, 0 when it
+  // is the >=104-byte decoder plane0 shape.  hfi_response_handler.c:794-800 has no
+  // domain field to key on, so the wire size is the only discriminator; making it an
+  // explicit field keeps the decode-side members above untouched in meaning: for the
+  // encoder shape stream_id/view_id/frame_* stay 0 and stats lives at offset 36.
+  UINT32 is_compressed;
   UINT64 timestamp;
 };
 

@@ -405,13 +405,21 @@ Status ConvertFrame(const UINT8 *in, UINTN inSize, const ParamSets &ps,
 
     const UINTN sc = StartCodeLen(opt);
 
-    /* ---- 路径 1：输入已是 Annex-B → 整段直通 ---- */
-    if (opt.passthroughAnnexB && StartsWithAnnexB(in, inSize)) {
+    /* ---- 路径 1/2 消歧（v147 实机修 bug）：
+     * 4 字节大端长度前缀在单个 NAL 长度为 256..511 (0x00 0x00 0x01 xx) 或 1 (0x00 0x00 0x00 0x01)
+     * 时，前 3/4 字节恰好等于 Annex-B 起始码！如果先查 StartsWithAnnexB，所有 260..515 B 的
+     * AVCC/HVCC 帧都会被误判直通导致固件丢帧（v146 实机 487B/475B/314B 帧全部中招）。
+     * 因此必须先按 nalLengthSize 用 WalkFrame 校验：能严丝合缝走完就按长度前缀转换；
+     * 走不通且允许直通且以起始码开头时，才走 Annex-B 直通。 */
+    FrameWalk walk;
+    Status st = WalkFrame(in, inSize, ps.nalLengthSize, ps.isHevc,
+                          opt.skipZeroLengthNal, &walk);
+    if (st != kOk && opt.passthroughAnnexB && StartsWithAnnexB(in, inSize)) {
         if (outCap < inSize) return kErrBufferTooSmall;
-        memcpy(out, in, inSize);
+        CopyFromUncached(out, in, inSize);
         UINT32 count = 0;
         BOOL key = false;
-        ScanAnnexB(in, inSize, ps.isHevc, &count, &key);
+        ScanAnnexB(out, inSize, ps.isHevc, &count, &key);
         res->bytesWritten  = inSize;
         res->nalCount      = count;
         res->prefixCount   = 0;
@@ -419,11 +427,6 @@ Status ConvertFrame(const UINT8 *in, UINTN inSize, const ParamSets &ps,
         res->sawKeyframe   = key;
         return kOk;
     }
-
-    /* ---- 路径 2：AVCC/HVCC 长度前缀 ---- */
-    FrameWalk walk;
-    Status st = WalkFrame(in, inSize, ps.nalLengthSize, ps.isHevc,
-                          opt.skipZeroLengthNal, &walk);
     if (st != kOk) return st;
 
     const BOOL needPrefix = opt.prependParamSets || (opt.autoPrependOnIdr && walk.sawKeyframe);
@@ -473,7 +476,7 @@ Status ConvertFrame(const UINT8 *in, UINTN inSize, const ParamSets &ps,
 
         WriteStartCode(out + pos, sc);
         pos += sc;
-        memcpy(out + pos, in + p, nalLen);
+        CopyFromUncached(out + pos, in + p, static_cast<UINTN>(nalLen));
         pos += static_cast<UINTN>(nalLen);
         p += static_cast<UINTN>(nalLen);
         bodyNals++;
@@ -485,6 +488,68 @@ Status ConvertFrame(const UINT8 *in, UINTN inSize, const ParamSets &ps,
     res->passthrough  = false;
     res->sawKeyframe  = walk.sawKeyframe;
     return kOk;
+}
+
+VOID CopyFromUncached(UINT8 *dst, const UINT8 *src, UINTN len)
+{
+    if (len == 0u) return;
+#if defined(__aarch64__)
+    if (len >= 128u) {
+        const UINTN mis = static_cast<UINTN>(reinterpret_cast<UINTPTR>(src) & 63u);
+        if (mis != 0u) {
+            const UINTN lead = 64u - mis;
+            memcpy(dst, src, static_cast<size_t>(lead));
+            dst += lead;
+            src += lead;
+            len -= lead;
+        }
+        while (len >= 128u) {
+            __asm__ __volatile__(
+                "ldp x4,  x5,  [%[s], #0]\n\t"
+                "ldp x6,  x7,  [%[s], #16]\n\t"
+                "ldp x8,  x9,  [%[s], #32]\n\t"
+                "ldp x10, x11, [%[s], #48]\n\t"
+                "ldp x12, x13, [%[s], #64]\n\t"
+                "ldp x14, x15, [%[s], #80]\n\t"
+                "stp x4,  x5,  [%[d], #0]\n\t"
+                "stp x6,  x7,  [%[d], #16]\n\t"
+                "stp x8,  x9,  [%[d], #32]\n\t"
+                "stp x10, x11, [%[d], #48]\n\t"
+                "ldp x4,  x5,  [%[s], #96]\n\t"
+                "ldp x6,  x7,  [%[s], #112]\n\t"
+                "stp x12, x13, [%[d], #64]\n\t"
+                "stp x14, x15, [%[d], #80]\n\t"
+                "stp x4,  x5,  [%[d], #96]\n\t"
+                "stp x6,  x7,  [%[d], #112]\n\t"
+                :
+                : [s] "r"(src), [d] "r"(dst)
+                : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                  "x12", "x13", "x14", "x15", "memory");
+            src += 128u;
+            dst += 128u;
+            len -= 128u;
+        }
+        if (len >= 64u) {
+            __asm__ __volatile__(
+                "ldp x4,  x5,  [%[s], #0]\n\t"
+                "ldp x6,  x7,  [%[s], #16]\n\t"
+                "ldp x8,  x9,  [%[s], #32]\n\t"
+                "ldp x10, x11, [%[s], #48]\n\t"
+                "stp x4,  x5,  [%[d], #0]\n\t"
+                "stp x6,  x7,  [%[d], #16]\n\t"
+                "stp x8,  x9,  [%[d], #32]\n\t"
+                "stp x10, x11, [%[d], #48]\n\t"
+                :
+                : [s] "r"(src), [d] "r"(dst)
+                : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "memory");
+            src += 64u;
+            dst += 64u;
+            len -= 64u;
+        }
+        if (len == 0u) return;
+    }
+#endif
+    memcpy(dst, src, static_cast<size_t>(len));
 }
 
 } /* namespace annexb */
