@@ -179,11 +179,18 @@ echo "== audio: RPMh command database (144-byte header, ARC level tables)"
 # DaguRpmhVote.cpp is compiled without DAGU_AUDIO_KERNEL, which is what keeps the survey, the
 # RPMh vote and the SMMU code out of this binary: a parser that grew an IOKit or MMIO
 # dependency would stop this translation unit from compiling.
+#
+# The real package/common/qcom/DaguRpmh.cpp is linked in because the parser now forwards to
+# dagu_qcom::ParseCmdDbEntry / LookupLevelIndex (one database geometry for Audio, UsbDagu and
+# Video) and the level-index rule lives there. Built without -DKERNEL, that unit contains its
+# pure half only: if those two functions ever grew a kernel dependency, this link would fail.
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 \
-    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/dsp" \
+    -I"$REPO/package/common" -I"$REPO/package/common/qcom" \
+    -I"$AUDIO/board" -I"$AUDIO/dsp" \
     "$AUDIO/tests/audio_cmddb_test.cpp" \
     "$AUDIO/dsp/DaguRpmhVote.cpp" \
+    "$REPO/package/common/qcom/DaguRpmh.cpp" \
     -o "$OUT/audio-cmddb-test"
 run_suite "$OUT/audio-cmddb-test"
 

@@ -86,7 +86,9 @@
 // ---------------------------------------------------------------------------------------------
 // RPMh: AOP cmd-db + the application processor's RSC drv-2 (stock dagu FDT).
 
-// reserved-memory@80860000, compatible "qcom,cmd-db" (the AOP's resource database).
+// reserved-memory@80860000, compatible "qcom,cmd-db" (the AOP's resource database). Kept here as
+// the board's DT fact; the window is mapped, validated and parsed by the shared RPMh module
+// (package/common/qcom/DaguRpmh.h, dagu_qcom::kCmdDbPhys), never by this driver.
 #define DAGU_CMD_DB_BASE 0x80860000ULL
 #define DAGU_CMD_DB_SIZE 0x00020000ULL
 // rsc@18200000 -> reg[2] "drv-2". qcom,drv-id = 2, so this is the DRV the AP drives.
@@ -94,10 +96,15 @@
 #define DAGU_RSC_DRV_SIZE 0x00010000ULL
 // rsc@18200000 -> qcom,tcs-offset = 0xd00 (rpmh-rsc.c adds it to the DRV base).
 #define DAGU_RSC_TCS_OFFSET 0x0D00u
-// qcom,tcs-config = <2 2 0 3 1 3 3 1>: ACTIVE_TCS 2 at slot 0, WAKE_TCS 3 at slot 2,
-// SLEEP_TCS 3 at slot 5, CONTROL_TCS 1. The active TCS the console votes through is TCS 0;
-// the reference board used the same slot and the same "TCS 0 never races" rule.
-#define DAGU_RSC_ACTIVE_TCS 0u
+// qcom,tcs-config = <2 2 0 3 1 3 3 1>: ACTIVE_TCS 2 at slots 0 and 1, WAKE_TCS 3 at slot 2,
+// SLEEP_TCS 3 at slot 5, CONTROL_TCS 1.
+//
+// There is deliberately NO "the console's Active TCS" constant here any more. v150 pinned USB
+// to TCS 0 while Media/Audio pinned its ADSP vote to TCS 1: two slots, two hard-coded owners,
+// and a third client (Media/Video's IRIS2 corners) with nowhere to go. Both Active slots are
+// now leased per transaction by package/common/qcom/DaguRpmh.cpp, which also owns the register
+// sequence -- so this driver has no TCS number at all.
+//
 // DRV_PRNT_CHLD_CONFIG (rpmh-rsc.c) is read back into the command level index, so a
 // resource with no auxiliary level table still gets a legal index.
 #define DAGU_RSC_DRV_CFG_OFF 0x0Cu

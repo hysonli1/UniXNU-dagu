@@ -1,21 +1,31 @@
 #!/usr/bin/env python3
-"""Build the device-common module (package/common/DebugUtil).
+"""Build the device-common module: DebugUtil (package/common/DebugUtil) plus the
+board's shared hardware layers under package/common/qcom.
 
-DebugUtil v2 is five files: DebugTags.def, DebugUtil.h, DebugUtil.cpp,
-DebugConsole.cpp and DebugTrace.h/.cpp. Every translation unit is compiled
-separately - the console command parser and the trace ring stay independent
-objects so a target that only needs logging does not have to pull them in - and
-all of them go into one archive:
+Every translation unit is compiled separately - the console command parser, the
+trace ring and the RPMh layer stay independent objects so a target only pulls in
+what it calls - and all of them go into one archive:
 
     build/dagu-common/DebugUtil.o
     build/dagu-common/DebugTrace.o
     build/dagu-common/DebugConsole.o
-    build/dagu-common/libDaguCommon.a      (ar rcs over all three)
+    build/dagu-common/DaguRpmh.o        (package/common/qcom/DaguRpmh.cpp)
+    build/dagu-common/libDaguCommon.a   (ar rcs over all of them)
 
 The A650 component expands every member of that archive into its own carrier
 (libDaguA650Gmu.a -> libShengUfs.a), so the kernel gets one copy of DebugUtil and
-new files under package/common/DebugUtil/ are picked up without editing it. Other
-modules can opt in later.
+new files under package/common/ are picked up without editing it. Other modules
+can opt in later.
+
+DaguRpmh (the RPMh / cmd-db / Active-TCS authority, package/common/qcom/DaguRpmh.h)
+rides in the same archive: it is the layer UsbDagu, Media/Audio and Media/Video
+vote their rails through, and it must exist exactly once in the kernel. Because the
+archive is expanded member-by-member into libDaguA650Gmu.a and that archive is
+force-loaded (configs/dagu_defconfig CONFIG_XNU_EXTRA_LD_ARCHIVES), DaguRpmh.o
+reaches kernel.macho without a second force_load row. The gate at the end of this
+script keeps its "0 static constructors" promise checkable: the module builds a
+spinlock and a fixed table in .bss and must never emit __mod_init_func or
+__GLOBAL__sub_I_*.
 
 The kernel compile records are the same ones every component uses, so flags,
 defines and include paths stay identical to the kernel build.
@@ -75,9 +85,10 @@ def main():
 
     sources = [device / "package/common/DebugUtil" / name
                for name in ("DebugUtil.cpp", "DebugTrace.cpp", "DebugConsole.cpp")]
+    sources.append(device / "package/common/qcom" / "DaguRpmh.cpp")
     for source in sources:
         if not source.is_file():
-            raise SystemExit(f"DebugUtil source missing: {source}")
+            raise SystemExit(f"common source missing: {source}")
 
     out = (args.directory or tree / "build/dagu-common").resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -98,6 +109,19 @@ def main():
     archive.unlink(missing_ok=True)
     subprocess.run(["xcrun", "ar", "rcs", str(archive), *[str(obj) for obj in objects]],
                    check=True)
+
+    # DaguRpmh is the shared hardware layer every driver votes through; it holds a spinlock
+    # and a fixed table in .bss and must not acquire a static constructor (or the kernel
+    # would run it at a boot stage where the window it needs is not mapped yet). Checked on
+    # the object, before the archive hides it.
+    rpmh_obj = out / "DaguRpmh.o"
+    symbols = subprocess.run(["xcrun", "nm", "-a", str(rpmh_obj)], capture_output=True,
+                             text=True, check=True).stdout
+    bad = [line for line in symbols.splitlines()
+           if "__mod_init_func" in line or "__GLOBAL__sub_I" in line or "_GLOBAL__I_" in line]
+    if bad:
+        raise SystemExit("DaguRpmh.o has a static constructor:\n" + "\n".join(bad))
+
     print(f"DaguCommon: {archive} ({', '.join(obj.name for obj in objects)})")
 
 

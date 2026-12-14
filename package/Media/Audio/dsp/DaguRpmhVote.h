@@ -28,11 +28,20 @@
  *           request carries, not the level itself.
  *
  *   kernel  dagu_audio_cmddb_survey() maps the reserved cmd-db window read-only and runs the
- *           parser; dagu_audio_rpmh_vote_adsp() casts the two votes through Active TCS 1 of
- *           DRV-2; dagu_audio_smmu_bypass_adsp() puts stream 0x1801 (mask 0x0f) into the shared
+ *           parser; dagu_audio_rpmh_vote_adsp() casts the two votes through the shared RPMh
+ *           module (package/common/qcom/DaguRpmh.{h,cpp}), which owns DRV-2's two Active TCS,
+ *           leases one of them per transaction and aggregates every client's request per rail;
+ *           dagu_audio_smmu_bypass_adsp() puts stream 0x1801 (mask 0x0f) into the shared
  *           bypass bank of apps_smmu without touching a stream that belongs to another device.
  *           Gated on DAGU_AUDIO_KERNEL (derived from KERNEL below) so the pure half compiles
  *           on the host.
+ *
+ *           This unit therefore no longer contains a TCS number, a TCS register offset or an
+ *           RSC MMIO mapping: v150 pinned the ADSP vote to Active TCS 1 while UsbDagu pinned
+ *           its own to TCS 0, and with Media/Video needing a third context out of two slots
+ *           that per-driver slot ownership is exactly the conflict the shared module exists to
+ *           remove. The database *data* comes from dagu_qcom::ParseCmdDbEntry as well, so the
+ *           byte offsets of the AOP entry live in one place.
  *
  * Nothing here defines an OSMetaClass, a non-trivial file-scope object or a static
  * constructor: every global in the .cpp is a zero-initialised POD (scripts/dagu/dagu-audio.py
@@ -64,7 +73,9 @@ extern "C" {
 #define DAGU_AUDIO_CMDDB_CHECKSUM    136u
 #define DAGU_AUDIO_CMDDB_RESERVED    140u
 /* rpmh-regulator.c: RPMH_REGULATOR_LEVEL_TURBO is 384; it is the level the ADSP proxy vote
- * asks for (j716f's J716F_ADSP_PROXY_CORNER, J716fAudioBoard.h:50). */
+ * asks for (j716f's J716F_ADSP_PROXY_CORNER, J716fAudioBoard.h:50). The shared RPMh module takes
+ * a level as a plain number and has no corner table of its own, so this stays the one spelling of
+ * TURBO in the tree: the vote passes the level, the module maps it to an index. */
 #define DAGU_AUDIO_TURBO_LEVEL       384u
 /* One ARC level table is 16 entries at most (Mdt/QcomRpmh's QCOM_RPMH_MAX_LEVELS). */
 #define DAGU_AUDIO_MAX_LEVELS        16u
@@ -120,9 +131,16 @@ typedef struct {
 /* Parses a command database image. Zero hardware, zero IOKit: the caller owns the bytes. */
 INT32 dagu_audio_cmddb_parse(const UINT8 *db, UINTN bytes, DaguAudioCmdDbInfo *out);
 
-/* The ARC level index for a request of at least `level`: the first index whose level covers it
- * (the highest index when the request is above the whole table), 0 when the level is 0, which
- * is how a vote is dropped. Mirrors rpmh_regulator_level_index. */
+/* The ARC level index for a request of at least `level`: the first index whose level covers it,
+ * 0 when the level is 0, which is how a vote is dropped. Mirrors rpmh_regulator_level_index and
+ * forwards to dagu_qcom::LookupLevelIndex.
+ *
+ * One deliberate difference to that shared rule, kept because this contract is public and the
+ * host test pins it: a request above the whole table still answers the highest index instead of
+ * refusing. It is the same clamp rpmh_regulator_level_index has, and it is why DaguAudioCmdDbInfo
+ * carries turboExact -- the *index* is legal but the level there may not be the corner that was
+ * asked for. The shared module refuses such a request; this wrapper is the one place that keeps
+ * the older, documented answer. */
 INT32 dagu_audio_cmddb_level_index(const DaguAudioCmdDbResource *resource, UINT32 level,
                                    UINT32 *index);
 
@@ -180,10 +198,19 @@ enum {
 /* Maps DAGU_CMD_DB_PHYS read-only, parses it and unmaps. Nothing is written to the window. */
 INT32 dagu_audio_cmddb_survey(DaguAudioCmdDbInfo *out);
 
-/* Casts (enable) or drops (!enable) the lcx.lvl and lmx.lvl proxy votes of the ADSP through
- * Active TCS 1 of RSC DRV-2. TCS 0 is the console's/USB's and is never touched here: sharing it
- * with the audio stack shows up as a random -EBUSY later, not as an audio error. enable = TRUE
- * votes the TURBO (384) index of both resources, enable = FALSE votes index 0 (off). */
+/* Casts (enable) or drops (!enable) the lcx.lvl and lmx.lvl proxy votes of the ADSP.
+ *
+ * enable = TRUE puts both rails' TURBO corner (384, DAGU_AUDIO_TURBO_LEVEL) into ONE shared-module
+ * transaction: dagu_qcom::VoteArcBatch(RpmhClient::kAudio, ...) leases a free Active TCS of RSC
+ * DRV-2, keeps this client's request per rail and writes max(all clients). enable = FALSE is
+ * dagu_qcom::ClearClientVotes(RpmhClient::kAudio), which lowers only this client's vote, so a rail
+ * another client still wants does not fall to 0.
+ *
+ * No slot number is involved, and this function never touches a TCS other than the one the shared
+ * module hands it: UsbDagu, Media/Audio and Media/Video vote through the same lock and the same
+ * two slots. The return codes are the shared module's (kRpmhOk / kRpmhNoWindow / kRpmhBusy /
+ * kRpmhTimeout / kRpmhLevelUnsupported), plus DaguAudioCmdDbArgument / _NoLevels for an
+ * unusable survey. */
 INT32 dagu_audio_rpmh_vote_adsp(const DaguAudioCmdDbInfo *db, BOOL enable);
 
 /* Puts the ADSP's stream (SID 0x1801, mask 0x0f) into the shared bypass bank of apps_smmu,

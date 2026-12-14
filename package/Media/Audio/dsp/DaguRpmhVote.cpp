@@ -1,17 +1,25 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Implemented in DaguRpmhVote.h (why the database has this shape, what Active TCS 1 is for,
- * and which stream-match slots must never be written). This file is the code:
+/* Implemented in DaguRpmhVote.h (why the database has this shape, how the shared RPMh module
+ * owns DRV-2's Active TCS slots, and which stream-match slots must never be written). This file
+ * is the code:
  *
- *   dagu_audio_cmddb_parse()        pure, no IOKit, used by the host test directly
- *   dagu_audio_cmddb_level_index()  the RPMh index of a level
+ *   dagu_audio_cmddb_parse()        pure, no IOKit; each entry's address and ARC level table
+ *                                   come from dagu_qcom::ParseCmdDbEntry
+ *   dagu_audio_cmddb_level_index()  the RPMh index of a level (dagu_qcom::LookupLevelIndex)
  *   dagu_audio_cmddb_survey()       the same parse over the mapped 0x80860000 window
- *   dagu_audio_rpmh_vote_adsp()     one active-only request in DRV-2's TCS 1
+ *   dagu_audio_rpmh_vote_adsp()     the ADSP's two proxy corners through the shared RPMh
+ *                                   aggregator -- no private TCS, no private slot
  *   dagu_audio_smmu_bypass_adsp()   stream 0x1801 into the shared bypass bank
  *
  * Logging is DebugUtil v2 only (TAG_AUDIO / AUDIO_ADSP); all file-scope objects are POD and
  * zero-initialised, so this unit has no static constructor. */
 #include "types.h"
 #include "DaguRpmhVote.h"
+/* The shared RPMh layer: the AOP database parser, the leased Active TCS slots of APPS RSC DRV-2
+ * and the per-client ARC level aggregation. UsbDagu, Media/Audio and Media/Video all vote
+ * through this one module; the include resolves as "qcom/DaguRpmh.h" in both builds because
+ * scripts/dagu/dagu-media-audio.py and tests/run-host-tests.sh both put package/common on -I. */
+#include "qcom/DaguRpmh.h"
 #include "../board/DaguAudioBoard.h"
 
 #include <string.h>
@@ -58,30 +66,35 @@ static BOOL daguIdEquals(const UINT8 *id, const CHAR8 *name)
     return true;
 }
 
-/* One entry into *res: the RPMh address, the priorities, and the ARC level table its aux data
- * carries. DaguAudioCmdDbCorrupt when the entry or its aux data leaves the image. */
-static INT32 daguFillResource(const UINT8 *db, UINTN bytes, UINT32 slaveId, UINTN data,
-                              const UINT8 *entry, DaguAudioCmdDbResource *res)
+/* One entry into *res. The database geometry, the entry field offsets, the zero-padded level
+ * table and the "an address of 0 is not a resource" rule now live in the shared parser
+ * (dagu_qcom::ParseCmdDbEntry, package/common/qcom/DaguRpmh.cpp), so Audio, UsbDagu and Video
+ * cannot drift apart on what the AOP published.
+ *
+ * What stays local is the survey bookkeeping this contract has always reported -- the slave that
+ * carried the entry, the two priorities, and the absolute offset of the aux table in the image --
+ * because a console prints exactly those when a table looks wrong. */
+static INT32 daguFillResource(const UINT8 *db, UINTN bytes, const CHAR8 *name, UINT32 slaveId,
+                              UINTN data, const UINT8 *entry, DaguAudioCmdDbResource *res)
 {
-    const UINT32 address = daguLe32(entry + 16);
-    const UINTN length = daguLe16(entry + 20);
-    const UINTN at = data + daguLe16(entry + 22);
+    dagu_qcom::RpmhResource parsed;
+    const INT32 shared = dagu_qcom::ParseCmdDbEntry(db, bytes, name, &parsed);
+    if (shared != dagu_qcom::kRpmhOk) {
+        /* The walk below matched this entry by name, so it exists; the only failure the shared
+         * parser can still report here is the entry's own data (a null address, or an aux range
+         * that leaves the image), which is the code this contract has always used for that. */
+        return DaguAudioCmdDbCorrupt;
+    }
 
-    if (!address || !daguFits(at, length, bytes)) return DaguAudioCmdDbCorrupt;
-    res->address = address;
+    res->address = parsed.addr;
     res->slave = slaveId;
-    res->priority0 = daguLe32(entry + 8);
-    res->priority1 = daguLe32(entry + 12);
-    res->auxOffset = (UINT32)at;
-    res->auxBytes = (UINT32)length;
-    res->levelCount = 0u;
-    for (UINTN l = 0; (l + 1u) < length && res->levelCount < DAGU_AUDIO_MAX_LEVELS; l += 2u) {
-        const UINT16 level = daguLe16(db + at + l);
-        /* The table is zero padded: a zero behind the first entry ends it. The first entry may
-         * legitimately be 0 (the RET level), so only a later zero stops the walk. */
-        if (res->levelCount != 0u && level == 0u) break;
-        res->levels[res->levelCount] = level;
-        res->levelCount++;
+    res->priority0 = daguLe32(entry + 8u);
+    res->priority1 = daguLe32(entry + 12u);
+    res->auxOffset = (UINT32)(data + (UINTN)daguLe16(entry + 22u));
+    res->auxBytes = (UINT32)daguLe16(entry + 20u);
+    res->levelCount = parsed.level_count;
+    for (UINT32 i = 0; i < DAGU_AUDIO_MAX_LEVELS; ++i) {
+        res->levels[i] = (i < parsed.level_count) ? parsed.levels[i] : 0u;
     }
     return DaguAudioCmdDbOk;
 }
@@ -91,18 +104,28 @@ INT32 dagu_audio_cmddb_level_index(const DaguAudioCmdDbResource *resource, UINT3
 {
     if (!resource || !index) return DaguAudioCmdDbArgument;
     if (resource->levelCount == 0u) return DaguAudioCmdDbNoLevels;
-    if (level == 0u) {
-        *index = 0u; /* index 0 is "off" for every ARC resource */
+
+    /* The rule itself is dagu_qcom::LookupLevelIndex. The one thing this wrapper keeps is the
+     * historic, published answer for a request above the whole table: the highest index instead
+     * of a refusal. That clamp is why DaguAudioCmdDbInfo carries turboExact -- the index is
+     * legal, the level there may not be the corner that was asked for. */
+    dagu_qcom::RpmhResource parsed = {};
+    parsed.valid = TRUE;
+    parsed.level_count = resource->levelCount;
+    for (UINT32 i = 0; i < DAGU_AUDIO_MAX_LEVELS; ++i) parsed.levels[i] = resource->levels[i];
+
+    UINT32 found = 0u;
+    const INT32 shared = dagu_qcom::LookupLevelIndex(parsed, level, &found, nullptr);
+    if (shared == dagu_qcom::kRpmhOk) {
+        *index = found;
         return DaguAudioCmdDbOk;
     }
-    for (UINT32 i = 0; i < resource->levelCount; ++i) {
-        if ((UINT32)resource->levels[i] >= level) {
-            *index = i;
-            return DaguAudioCmdDbOk;
-        }
+    if (shared == dagu_qcom::kRpmhLevelUnsupported) {
+        *index = resource->levelCount - 1u; /* above the whole table: the highest corner */
+        return DaguAudioCmdDbOk;
     }
-    *index = resource->levelCount - 1u; /* above the whole table: the highest corner */
-    return DaguAudioCmdDbOk;
+    if (shared == dagu_qcom::kRpmhNoLevels) return DaguAudioCmdDbNoLevels;
+    return DaguAudioCmdDbArgument;
 }
 
 INT32 dagu_audio_cmddb_parse(const UINT8 *db, UINTN bytes, DaguAudioCmdDbInfo *out)
@@ -139,14 +162,16 @@ INT32 dagu_audio_cmddb_parse(const UINT8 *db, UINTN bytes, DaguAudioCmdDbInfo *o
             INT32 rc;
             out->entriesSeen++;
             if (daguIdEquals(entry, "lcx.lvl")) {
-                rc = daguFillResource(db, bytes, slaveId, data, entry, &out->lcx);
+                rc = daguFillResource(db, bytes, "lcx.lvl", slaveId, data, entry,
+                                      &out->lcx);
                 if (rc != DaguAudioCmdDbOk) {
                     out->rc = rc;
                     return rc;
                 }
                 out->lcxFound = true;
             } else if (daguIdEquals(entry, "lmx.lvl")) {
-                rc = daguFillResource(db, bytes, slaveId, data, entry, &out->lmx);
+                rc = daguFillResource(db, bytes, "lmx.lvl", slaveId, data, entry,
+                                      &out->lmx);
                 if (rc != DaguAudioCmdDbOk) {
                     out->rc = rc;
                     return rc;
@@ -220,114 +245,6 @@ VOID windowWr32(volatile UINT8 *base, UINT32 offset, UINT32 value)
 {
     *reinterpret_cast<volatile UINT32 *>(base + offset) = value;
     __asm__ volatile("dsb sy" ::: "memory");
-}
-
-/* -------------------------------------------------------------------------------------------
- * RPMh: one active-only request in a TCS of RSC DRV-2.
- *
- * The register map is this kernel's (drivers/soc/qcom/rpmh-rsc.c on dagu: TCS stride 672, command
- * stride 20, no DRV-version switch) and mirrors package/UsbDagu/DaguUsbCdc.cpp:459-540, which
- * votes USB's rails on TCS 0. The order is the kernel's __tcs_buffer_write + rpmh_rsc_send_data:
- * program the commands and their wait mask, enable them, clear the TCS's completion latch, then
- * raise AMC mode and trigger. The three IRQ registers live INSIDE the TCS block (rsc base +
- * qcom,tcs-offset, i.e. 0x0D00/0x0D04/0x0D08 on dagu - see J716fAdspProbe.cpp:453-482 and
- * package/input/J716fQcomRpmh.c:63-98, where irq_clear/irq_status are added to tcsOff). Reading
- * offset 0x04 of the RSC base instead returns a constant 0 and the poll times out with -110.
- * IRQ_ENABLE is read-modify-written, only setting this TCS's bit: this console polls but the DRV
- * raises IRQ_STATUS only for an armed TCS, and clearing the other bits would disarm the kernel.
- * ----------------------------------------------------------------------------------------- */
-constexpr UINT32 kRscTcsOffset = 0x0D00u; /* qcom,tcs-offset of rsc@18200000 */
-constexpr UINT32 kRscTcsStride = 672u;
-constexpr UINT32 kRscCmdStride = 20u;
-
-/* IRQ block inside the TCS region: always used as kRscTcsOffset + these. */
-constexpr UINT32 kRscIrqEnable = 0x00u;
-constexpr UINT32 kRscIrqStatus = 0x04u;
-constexpr UINT32 kRscIrqClear = 0x08u;
-constexpr UINT32 kRscCmdWaitForCmpl = 0x10u;
-constexpr UINT32 kRscControl = 0x14u;
-constexpr UINT32 kRscCmdEnable = 0x1Cu;
-constexpr UINT32 kRscCmdMsgId = 0x30u;
-constexpr UINT32 kRscCmdAddr = 0x34u;
-constexpr UINT32 kRscCmdData = 0x38u;
-constexpr UINT32 kTcsAmcModeEnable = 1u << 16;
-constexpr UINT32 kTcsAmcModeTrigger = 1u << 24;
-constexpr UINT32 kCmdMsgIdLen = 8u;
-constexpr UINT32 kCmdMsgIdRespReq = 1u << 8;
-constexpr UINT32 kCmdMsgIdWrite = 1u << 16;
-constexpr UINT32 kRpmhMaxCommands = 4u;
-constexpr UINT32 kRpmhPollTries = 10000u; /* 10 000 * 5 us = 50 ms, the reference bound */
-constexpr UINT32 kRpmhPollDelayUs = 5u;
-
-/* TCS 0 belongs to the console's own synchronous votes (package/UsbDagu/DaguUsbCdc.cpp
- * DAGU_RSC_ACTIVE_TCS). Sharing it with the ADSP proxy vote loses votes at random, so the audio
- * stack's slot is a compile-time constant that must not be 0. */
-static_assert(DAGU_ADSP_RSC_TCS_INDEX != 0u,
-              "the ADSP proxy vote must never share Active TCS 0 with the console");
-
-INT32 rpmhSendActive(volatile UINT8 *rsc, UINT32 tcs, const UINT32 *addrs, const UINT32 *vals,
-                     UINT32 count)
-{
-    if (!rsc || !addrs || !vals || count == 0u || count > kRpmhMaxCommands) return -22;
-
-    const UINT32 tcsMask = 1u << tcs;
-    volatile UINT8 *tcsVa = rsc + (UINTN)kRscTcsOffset + (UINTN)kRscTcsStride * tcs;
-    volatile UINT8 *control = tcsVa + kRscControl;
-
-    /* 1. Arm this TCS's completion IRQ, read-modify-write so no other TCS's bit is disturbed:
-     *    the kernel owns TCS 0 and its DRV interrupt state must survive the audio vote. */
-    windowWr32(rsc, kRscTcsOffset + kRscIrqEnable,
-               windowRd32(rsc, kRscTcsOffset + kRscIrqEnable) | tcsMask);
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    /* 2. Clear control and drop the stale completion latch before programming, exactly as the
-     *    kernel does, or the poll below can return on a bit left over from its own request. */
-    *reinterpret_cast<volatile UINT32 *>(control) = 0u;
-    windowWr32(rsc, kRscTcsOffset + kRscIrqClear, tcsMask);
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    UINT32 cmdEnable = 0u;
-    UINT32 cmdComplete = 0u;
-    const UINT32 cmdMsgId = kCmdMsgIdLen | kCmdMsgIdRespReq | kCmdMsgIdWrite;
-
-    /* 3. Program the commands, then their wait mask and enable. */
-    for (UINT32 c = 0; c < count; ++c) {
-        volatile UINT8 *cmd = tcsVa + (UINTN)kRscCmdStride * c;
-        *reinterpret_cast<volatile UINT32 *>(cmd + kRscCmdMsgId) = cmdMsgId;
-        *reinterpret_cast<volatile UINT32 *>(cmd + kRscCmdAddr) = addrs[c];
-        *reinterpret_cast<volatile UINT32 *>(cmd + kRscCmdData) = vals[c];
-        cmdEnable |= 1u << c;
-        cmdComplete |= 1u << c;
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-    *reinterpret_cast<volatile UINT32 *>(tcsVa + kRscCmdWaitForCmpl) = cmdComplete;
-    *reinterpret_cast<volatile UINT32 *>(tcsVa + kRscCmdEnable) = cmdEnable;
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    /* 4. AMC mode enable, then enable+trigger: the two writes must not be merged. */
-    *reinterpret_cast<volatile UINT32 *>(control) = kTcsAmcModeEnable;
-    __asm__ volatile("dsb sy" ::: "memory");
-    *reinterpret_cast<volatile UINT32 *>(control) = kTcsAmcModeEnable | kTcsAmcModeTrigger;
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    /* 5. Poll the TCS's IRQ_STATUS at rsc + 0x0D04, not rsc + 0x04 (which is not the latch). */
-    BOOL done = false;
-    for (UINT32 i = 0; i < kRpmhPollTries; ++i) {
-        if ((windowRd32(rsc, kRscTcsOffset + kRscIrqStatus) & tcsMask) != 0u) {
-            done = true;
-            break;
-        }
-        IODelay(kRpmhPollDelayUs);
-    }
-
-    /* 6. Reclaim the TCS whether the request completed or not: leaving CMD_ENABLE set makes the
-     *    kernel's next request on this TCS report "incomplete". */
-    windowWr32(rsc, kRscTcsOffset + kRscIrqClear, tcsMask);
-    *reinterpret_cast<volatile UINT32 *>(control) = 0u;
-    *reinterpret_cast<volatile UINT32 *>(tcsVa + kRscCmdEnable) = 0u;
-    *reinterpret_cast<volatile UINT32 *>(tcsVa + kRscCmdWaitForCmpl) = 0u;
-    __asm__ volatile("dsb sy" ::: "memory");
-    return done ? 0 : -110;
 }
 
 /* -------------------------------------------------------------------------------------------
@@ -440,38 +357,46 @@ INT32 dagu_audio_rpmh_vote_adsp(const DaguAudioCmdDbInfo *db, BOOL enable)
 {
     if (!db || !db->lcxFound || !db->lmxFound) return DaguAudioCmdDbArgument;
 
-    UINT32 lcxIndex = 0u;
-    UINT32 lmxIndex = 0u;
-    if (enable) {
-        if (!db->turboLcx || !db->turboLmx) return DaguAudioCmdDbNoLevels;
-        lcxIndex = db->turboLcxIndex;
-        lmxIndex = db->turboLmxIndex;
+    if (!enable) {
+        /* Dropping the corners is the aggregator's job as well: ClearClientVotes lowers this
+         * client's request to 0 and leaves any other client's vote on the same rail standing,
+         * which a raw "write index 0 to lcx.lvl" (what v150 did on its private slot) cannot
+         * promise. */
+        const INT32 released = dagu_qcom::ClearClientVotes(dagu_qcom::RpmhClient::kAudio);
+        if (released == dagu_qcom::kRpmhOk) {
+            LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP, "rpmh: lcx.lvl/lmx.lvl released\n");
+        } else {
+            LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "rpmh release lcx/lmx rc=%d\n", (int)released);
+        }
+        return released;
     }
 
-    DaguAudioWindow window = {};
-    if (!mapWindow(&window, DAGU_RSC_DRV2_PHYS, DAGU_RSC_DRV2_SIZE,
-                   kIOMapAnywhere | kIOMapInhibitCache)) {
-        LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "RSC DRV-2 window 0x%llx map failed\n",
-                 (unsigned long long)DAGU_RSC_DRV2_PHYS);
-        return -12;
-    }
+    if (!db->turboLcx || !db->turboLmx) return DaguAudioCmdDbNoLevels;
 
-    /* One request carries both rails: lcx.lvl then lmx.lvl, in that order. Inactive requests
-     * (index 0) are the same write with level index 0, which is how a proxy vote is dropped. */
-    const UINT32 addrs[2] = {db->lcx.address, db->lmx.address};
-    const UINT32 vals[2] = {lcxIndex, lmxIndex};
-    const INT32 rc = rpmhSendActive(window.va, DAGU_ADSP_RSC_TCS_INDEX, addrs, vals, 2u);
-    unmapWindow(&window);
+    /* One batch, one Active TCS transaction, both rails. The level asked for is the corner the
+     * survey found at each rail's TURBO index: 384 (DAGU_AUDIO_TURBO_LEVEL) on this board's real
+     * tables, which is what turboExact reports. A table whose
+     * top corner sits below 384 still votes that top corner rather than being refused, because
+     * that is the word v150 put on the wire -- and votable is exactly what `ready` promised. */
+    dagu_qcom::RpmhArcVote votes[2];
+    votes[0].name = "lcx.lvl";
+    votes[0].vlvl = db->turboLcxLevel;
+    votes[1].name = "lmx.lvl";
+    votes[1].vlvl = db->turboLmxLevel;
 
-    if (rc == 0) {
+    /* The slot is not this driver's to name any more: the shared module leases one of DRV-2's
+     * two Active TCS under its lock, keeps every client's request per rail, and writes
+     * max(all clients) only when the hardware does not already hold it. */
+    const INT32 rc = dagu_qcom::VoteArcBatch(dagu_qcom::RpmhClient::kAudio, votes, 2u);
+    if (rc == dagu_qcom::kRpmhOk) {
         LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP,
-                  "rpmh TCS %u: lcx.lvl@0x%x=%u lmx.lvl@0x%x=%u\n",
-                  (unsigned)DAGU_ADSP_RSC_TCS_INDEX, (unsigned)db->lcx.address,
-                  (unsigned)lcxIndex, (unsigned)db->lmx.address, (unsigned)lmxIndex);
+                  "rpmh: lcx.lvl@0x%x=%u lmx.lvl@0x%x=%u exact=%u\n",
+                  (unsigned)db->lcx.address, (unsigned)db->turboLcxLevel,
+                  (unsigned)db->lmx.address, (unsigned)db->turboLmxLevel,
+                  db->turboExact ? 1u : 0u);
     } else {
-        LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "rpmh TCS %u vote lcx=%u lmx=%u rc=%d\n",
-                 (unsigned)DAGU_ADSP_RSC_TCS_INDEX, (unsigned)lcxIndex, (unsigned)lmxIndex,
-                 (int)rc);
+        LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "rpmh vote lcx=%u lmx=%u rc=%d\n",
+                 (unsigned)db->turboLcxLevel, (unsigned)db->turboLmxLevel, (int)rc);
     }
     return rc;
 }

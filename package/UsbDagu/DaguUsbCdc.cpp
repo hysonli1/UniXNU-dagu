@@ -33,6 +33,11 @@
 #include "DaguHud.h"
 #include "DaguMonitor.h"
 #include "DaguUsbHw.h"
+// The shared RPMh layer (package/common/qcom): the AOP cmd-db parser, the leased Active TCS
+// slots of APPS RSC DRV-2 and the per-client ARC aggregation. UsbDagu, Media/Audio and
+// Media/Video are one voter set through this header -- scripts/dagu/dagu-usb.py puts
+// package/common on -I, so it resolves as "qcom/DaguRpmh.h".
+#include "qcom/DaguRpmh.h"
 // The usbmux wire core. Its version-frame codec (parse + build) and its device-side TCP state
 // machine are both pinned byte for byte by package/UsbDagu/tests, which is why this file only
 // decides *when* to feed them and *what* to do with the action they report.
@@ -703,63 +708,24 @@ static UINT32 daguKlogRead(UINT64 *cursor, CHAR8 *dst, UINT32 maxLen, UINT64 *ou
 namespace {
 
 // ---------------------------------------------------------------------------------------------
-// RPMh: the AOP command database, then one active-only request in the AP's own RSC.
+// RPMh: every request goes through package/common/qcom/DaguRpmh (dagu_qcom).
 //
-// This board's rpmh-rsc.c (refs/dagu/Xiaomi_Kernel_OpenSource/drivers/soc/qcom/rpmh-rsc.c)
-// uses ONE fixed register layout — RSC_DRV_TCS_OFFSET 672, RSC_DRV_CMD_OFFSET 20, and
-// CMD_WAIT_FOR_CMPL 0x10 / CONTROL 0x14 / STATUS 0x18 / CMD_ENABLE 0x1C / CMD_MSGID 0x30 /
-// CMD_ADDR 0x34 / CMD_DATA 0x38 relative to the TCS base. The reference board's helper
-// switched on the DRV major version and used a *different* set of offsets for v3+, which on
-// this kernel would land on the wrong registers. The layout below is therefore this board's,
-// not the reference's, and there is deliberately no version switch: this kernel has none.
-
-#define DAGU_RSC_TCS_STRIDE 672u
-#define DAGU_RSC_CMD_STRIDE 20u
-#define DAGU_RSC_IRQ_ENABLE 0x00u
-#define DAGU_RSC_IRQ_STATUS 0x04u
-#define DAGU_RSC_IRQ_CLEAR 0x08u
-#define DAGU_RSC_CMD_WAIT_FOR_CMPL 0x10u
-#define DAGU_RSC_CONTROL 0x14u
-#define DAGU_RSC_STATUS 0x18u
-#define DAGU_RSC_CMD_ENABLE 0x1Cu
-#define DAGU_RSC_CMD_MSGID 0x30u
-#define DAGU_RSC_CMD_ADDR 0x34u
-#define DAGU_RSC_CMD_DATA 0x38u
-#define DAGU_RSC_CMD_STATUS 0x3Cu
-// TCS_AMC_MODE_ENABLE / _TRIGGER and the command message id (rpmh-rsc.c).
-#define DAGU_TCS_AMC_MODE_ENABLE (1u << 16)
-#define DAGU_TCS_AMC_MODE_TRIGGER (1u << 24)
-#define DAGU_CMD_MSGID_LEN 8u
-#define DAGU_CMD_MSGID_RESP_REQ (1u << 8)
-#define DAGU_CMD_MSGID_WRITE (1u << 16)
-#define DAGU_CMD_STATUS_ISSUED (1u << 8)
-#define DAGU_CMD_STATUS_COMPL (1u << 16)
-
-// The AOP command database entry this board's cmd-db.c describes: a 144-byte header with up to
-// 8 slave records of 16 bytes (u16 id/header_offset/data_offset/cnt/version/reserved), then the
-// entry table (24 bytes: id[8], two u32 priorities, u32 address, u16 aux len, u16 aux offset)
-// and the auxiliary data. Offsets are relative to byte 144.
-#define DAGU_CMD_DB_MAGIC 0x0c0330dbu
-#define DAGU_CMD_DB_HEADER 144u
-#define DAGU_CMD_DB_SLAVES 8u
-#define DAGU_CMD_DB_ENTRY_BYTES 24u
-#define DAGU_RPMH_MAX_LEVELS 16u
-
-struct DaguRpmhResource {
-    UINT32 address;
-    UINT16 levels[DAGU_RPMH_MAX_LEVELS];
-    UINT32 levelCount;
-};
-
-static UINT16 daguLe16(const UINT8 *p)
-{
-    return static_cast<UINT16>(p[0] | (static_cast<UINT16>(p[1]) << 8));
-}
-
-static UINT32 daguLe32(const UINT8 *p)
-{
-    return static_cast<UINT32>(daguLe16(p)) | (static_cast<UINT32>(daguLe16(p + 2)) << 16);
-}
+// This file used to carry its own copy of three things -- the AOP cmd-db parser, the DRV-2 TCS
+// register sequence, and a hard-coded Active TCS 0 -- and Media/Audio carried a second copy
+// pinned to TCS 1. With exactly two Active slots and a third voter arriving (Media/Video's
+// IRIS2 corners) that per-driver ownership had to go: a slot is a leased, shared resource, not
+// a driver's property. dagu_qcom::QueryResource() resolves a resource name to its RPMh data
+// address and level table, dagu_qcom::SendActive() runs one Active-mode transaction on a free
+// slot, and dagu_qcom::VoteArcLevel()/VoteArcBatch()/ClearClientVotes() aggregate the ARC rails
+// across USB, Audio and Video so one client dropping to 0 cannot brown out another.
+//
+// Stage: daguUsbVoteRailsOnce() below runs from dagu_usb_debug_probe(), i.e. after the kernel's
+// IOKit is up (this file already maps windows with IODeviceMemory::withRange and allocates
+// IOMemoryMaps there), which is exactly the environment dagu_qcom's kernel backend expects -- it
+// uses IODeviceMemory::withRange + map(kIOMapAnywhere | kIOMapInhibitCache) for the same two
+// windows. Nothing here is earlier than that, so no bare-physical-address path is needed. The
+// module's lock is a __atomic_test_and_set byte and it has no static constructor, so it is also
+// safe from a probe thread that races a later one; it does NOT need the kernel's IOWorkLoop.
 
 // Big-endian writer for the one guest protocol that talks big-endian on this wire (usbmux's
 // version-negotiation header). Kept beside the little-endian readers so every byte-order
@@ -775,139 +741,6 @@ static VOID daguBe32PutLocal(UINT8 *p, UINT32 v)
     p[1] = static_cast<UINT8>(v >> 16);
     p[2] = static_cast<UINT8>(v >> 8);
     p[3] = static_cast<UINT8>(v);
-}
-
-static bool daguFits(UINTN at, UINTN length, UINTN size)
-{
-    return at <= size && length <= size - at;
-}
-
-// Look up an 8-character resource name. Returns 0 on success and writes the RPMh register
-// address plus the ARC level table when the resource has one.
-static INT32 daguCmdDbFind(const UINT8 *db, UINTN bytes, const CHAR8 *name, DaguRpmhResource *out)
-{
-    if (!db || !name || !out) return -5;
-    if (bytes < DAGU_CMD_DB_HEADER || daguLe32(db + 4) != DAGU_CMD_DB_MAGIC) return -1;
-
-    CHAR8 id[8] = {0};
-    for (UINT32 i = 0; i < 8 && name[i]; ++i) id[i] = name[i];
-
-    for (UINT32 s = 0; s < DAGU_CMD_DB_SLAVES; ++s) {
-        const UINT8 *slave = db + 8 + 16 * s;
-        if (!daguLe16(slave)) break;
-        const UINTN heads = DAGU_CMD_DB_HEADER + daguLe16(slave + 2);
-        const UINTN data = DAGU_CMD_DB_HEADER + daguLe16(slave + 4);
-        const UINTN count = daguLe16(slave + 6);
-        if (!daguFits(heads, count * DAGU_CMD_DB_ENTRY_BYTES, bytes)) return -3;
-        for (UINTN e = 0; e < count; ++e) {
-            const UINT8 *entry = db + heads + DAGU_CMD_DB_ENTRY_BYTES * e;
-            UINT32 same = 1;
-            for (UINT32 i = 0; i < 8 && same; ++i) same = entry[i] == static_cast<UINT8>(id[i]);
-            if (!same) continue;
-            DaguRpmhResource r = {};
-            r.address = daguLe32(entry + 16);
-            const UINTN length = daguLe16(entry + 20);
-            const UINTN at = data + daguLe16(entry + 22);
-            if (!r.address || !daguFits(at, length, bytes)) return -3;
-            for (UINTN l = 0; l + 1 < length && r.levelCount < DAGU_RPMH_MAX_LEVELS; l += 2) {
-                const UINT16 level = daguLe16(db + at + l);
-                if (r.levelCount && !level) break;   // the list is zero padded
-                r.levels[r.levelCount++] = level;
-            }
-            *out = r;
-            return 0;
-        }
-    }
-    return -2;
-}
-
-// The ARC level index for a request of at least `level` (highest index when above all of
-// them; index 0 turns the vote off). Mirrors rpmh_regulator_level_index.
-static INT32 daguRpmhLevelIndex(const DaguRpmhResource *r, UINT32 level, UINT32 *index)
-{
-    if (!r->levelCount) return -4;
-    if (!level) {
-        *index = 0;
-        return 0;
-    }
-    for (UINT32 i = 0; i < r->levelCount; ++i) {
-        if (r->levels[i] >= level) {
-            *index = i;
-            return 0;
-        }
-    }
-    *index = r->levelCount - 1;
-    return 0;
-}
-
-// One active-only RPMh request through TCS `tcs` of the DRV at `rsc`.
-//
-// The order is the kernel's (rpmh-rsc.c __tcs_buffer_write + rpmh_rsc_send_data): program the
-// commands and their wait mask, enable them, clear the completion bit of the TCS, then raise
-// AMC mode and trigger. Addressing is `tcsBase + CMD_STRIDE*cmd + REG`, and the TCS base is
-// `rsc + TCS_OFFSET + TCS_STRIDE*tcs`.
-//
-// The reference board's version also wrote DRV_IRQ_ENABLE and cleared status before issuing.
-// Neither is needed or wanted here: this console is polled, so it never arms the DRV's
-// interrupt, and touching IRQ_ENABLE risks disarming the kernel's own completion interrupt for
-// a TCS it legitimately owns.
-static INT32 daguRpmhSendActive(volatile UINT32 *rsc, UINT32 tcs, const UINT32 *addrs,
-                                const UINT32 *vals, UINT32 count)
-{
-    if (!rsc || !addrs || !vals || !count || count > 4) return -22;
-    volatile UINT8 *tcsVa =
-        reinterpret_cast<volatile UINT8 *>(rsc) + DAGU_RSC_TCS_OFFSET + DAGU_RSC_TCS_STRIDE * tcs;
-
-    UINT32 cmdEnable = 0;
-    UINT32 cmdComplete = 0;
-    const UINT32 cmdMsgId = DAGU_CMD_MSGID_LEN | DAGU_CMD_MSGID_RESP_REQ | DAGU_CMD_MSGID_WRITE;
-    for (UINT32 c = 0; c < count; ++c) {
-        volatile UINT8 *cmd = tcsVa + DAGU_RSC_CMD_STRIDE * c;
-        *reinterpret_cast<volatile UINT32 *>(cmd + DAGU_RSC_CMD_MSGID) = cmdMsgId;
-        *reinterpret_cast<volatile UINT32 *>(cmd + DAGU_RSC_CMD_ADDR) = addrs[c];
-        *reinterpret_cast<volatile UINT32 *>(cmd + DAGU_RSC_CMD_DATA) = vals[c];
-        cmdEnable |= 1u << c;
-        cmdComplete |= 1u << c;
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-    *reinterpret_cast<volatile UINT32 *>(tcsVa + DAGU_RSC_CMD_WAIT_FOR_CMPL) = cmdComplete;
-    *reinterpret_cast<volatile UINT32 *>(tcsVa + DAGU_RSC_CMD_ENABLE) = cmdEnable;
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    // Clear the completion latch for this TCS before arming it, exactly as the kernel does, so
-    // a stale bit cannot make the poll below return immediately.
-    *reinterpret_cast<volatile UINT32 *>(reinterpret_cast<volatile UINT8 *>(rsc) +
-                                           DAGU_RSC_IRQ_CLEAR) = 1u << tcs;
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    // AMC mode enable, then enable+trigger (the two writes must not be merged).
-    volatile UINT8 *control = tcsVa + DAGU_RSC_CONTROL;
-    *reinterpret_cast<volatile UINT32 *>(control) = DAGU_TCS_AMC_MODE_ENABLE;
-    __asm__ volatile("dsb sy" ::: "memory");
-    *reinterpret_cast<volatile UINT32 *>(control) = DAGU_TCS_AMC_MODE_ENABLE | DAGU_TCS_AMC_MODE_TRIGGER;
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    // Wait for the completion latch. The reference used 10 000 iterations of 5 us; the same
-    // bound is kept (50 ms) because a rail vote is not on any critical path here.
-    bool done = false;
-    for (UINT32 i = 0; i < 10000; ++i) {
-        if (*reinterpret_cast<volatile UINT32 *>(reinterpret_cast<volatile UINT8 *>(rsc) +
-                                                   DAGU_RSC_IRQ_STATUS) & (1u << tcs)) {
-            done = true;
-            break;
-        }
-        IODelay(5);
-    }
-
-    // Reclaim the TCS whether or not it completed: leaving CMD_ENABLE set would make the
-    // kernel's own request on this TCS report "incomplete" later.
-    *reinterpret_cast<volatile UINT32 *>(tcsVa + DAGU_RSC_CMD_ENABLE) = 0;
-    *reinterpret_cast<volatile UINT32 *>(tcsVa + DAGU_RSC_CMD_WAIT_FOR_CMPL) = 0;
-    *reinterpret_cast<volatile UINT32 *>(reinterpret_cast<volatile UINT8 *>(rsc) +
-                                           DAGU_RSC_IRQ_CLEAR) = 1u << tcs;
-    *reinterpret_cast<volatile UINT32 *>(control) = 0;
-    __asm__ volatile("dsb sy" ::: "memory");
-    return done ? 0 : -110;
 }
 
 // The five USB rails, from this board's own DT (see DaguUsbHw.h for the derivation).
@@ -927,58 +760,70 @@ static const DaguLdoSpec kUsbLdos[] = {
 
 // Vote every USB rail on, once, before the PHY is touched.
 //
-// This is intentionally the first thing the probe thread does and it is synchronous: the
-// reference board's comment explains why (its touch probe shares TCS 0), and on this board the
-// same hazard exists because the kernel's own RPMh clients keep using TCS 0 while we run.
+// This is intentionally the first thing the probe thread does and it is synchronous. It used to
+// be synchronous because the console owned Active TCS 0 and a later voter could race it; that
+// reason is gone (the shared module leases a free slot under its own lock per transaction), but
+// the rails still have to be up before the PHY's first register write, so the order stays.
+//
+// Every request below is one dagu_qcom transaction: no register offset, no TCS number and no
+// window mapping is written here any more.
 static VOID daguUsbVoteRailsOnce()
 {
-    IOMemoryMap *cmdDbMap = nullptr;
-    IOMemoryMap *rscMap = nullptr;
-    const UINT8 *db = reinterpret_cast<const UINT8 *>(
-        mapRangeUncached(DAGU_CMD_DB_BASE, DAGU_CMD_DB_SIZE, cmdDbMap));
-    volatile UINT32 *rsc = reinterpret_cast<volatile UINT32 *>(
-        mapRangeUncached(DAGU_RSC_DRV_BASE, DAGU_RSC_DRV_SIZE, rscMap));
-    if (!db || !rsc) {
+    // Arm the shared module (maps DRV-2 and the cmd-db once, keeps them in .bss) and report the
+    // windows it owns instead of mapping our own copies of 0x18220000 / 0x80860000.
+    (void)dagu_qcom::Init();
+    dagu_qcom::RpmhStats stats = {};
+    dagu_qcom::GetStats(&stats);
+    if (!stats.rscReady || !stats.cmdDbReady) {
         LOG_WARN(TAG_USB, USB_CORE,
-                 "RPMh windows unavailable (cmd-db=%p rsc=%p); PHY power is UEFI-preconditioned\n",
-                 db, rsc);
-        if (cmdDbMap) cmdDbMap->release();
-        if (rscMap) rscMap->release();
+                 "RPMh windows unavailable (cmd-db=%u rsc=%u); PHY power is UEFI-preconditioned\n",
+                 stats.cmdDbReady ? 1u : 0u, stats.rscReady ? 1u : 0u);
         return;
     }
 
-    DaguRpmhResource res = {};
+    dagu_qcom::RpmhResource res = {};
     // XO and the CX rail level are voted the way the reference board does it: a flat XO index
-    // and the index whose level covers 192 MHz. Both are best-effort — a missing resource is
+    // and the level that covers 192 MHz. Both are best-effort — a missing resource is
     // reported, not fatal.
-    if (daguCmdDbFind(db, DAGU_CMD_DB_SIZE, "xo.lvl", &res) == 0 && res.address) {
-        const UINT32 a = res.address;
-        const UINT32 v = 0x3u;
-        (void)daguRpmhSendActive(rsc, DAGU_RSC_ACTIVE_TCS, &a, &v, 1);
+    //
+    // xo.lvl is NOT an ARC corner vote: the payload is a raw index, so it goes out as a plain
+    // SendActive command (exactly the word v150 wrote) instead of through VoteArcLevel's
+    // level->index lookup, which would turn the index 3 into "the corner that covers 3".
+    if (dagu_qcom::QueryResource("xo.lvl", &res) == dagu_qcom::kRpmhOk && res.addr != 0u) {
+        const dagu_qcom::RpmhCmd cmd(res.addr, 0x3u);
+        (void)dagu_qcom::SendActive(&cmd, 1u);
     }
-    if (daguCmdDbFind(db, DAGU_CMD_DB_SIZE, "cx.lvl", &res) == 0 && res.address) {
-        UINT32 idx = 0;
-        if (daguRpmhLevelIndex(&res, 192u, &idx) == 0) {
-            const UINT32 a = res.address;
-            (void)daguRpmhSendActive(rsc, DAGU_RSC_ACTIVE_TCS, &a, &idx, 1);
+    // cx.lvl IS an ARC rail, so it is a level request through the aggregator. 192 MHz has to be
+    // the level, not an index; the shared rule refuses a level above the whole table rather than
+    // clamping, and this caller keeps v150's answer for that one case (the top corner) instead of
+    // silently voting nothing.
+    dagu_qcom::RpmhResource cx = {};
+    if (dagu_qcom::QueryResource("cx.lvl", &cx) == dagu_qcom::kRpmhOk && cx.addr != 0u) {
+        UINT32 cxIndex = 0u;
+        UINT32 cxLevel = 192u;
+        if (dagu_qcom::LookupLevelIndex(cx, cxLevel, &cxIndex, nullptr) ==
+                dagu_qcom::kRpmhLevelUnsupported &&
+            cx.level_count != 0u) {
+            cxLevel = cx.levels[cx.level_count - 1u]; // the highest corner, as v150 clamped
         }
+        (void)dagu_qcom::VoteArcLevel(dagu_qcom::RpmhClient::kUsb, "cx.lvl", cxLevel);
     }
 
     for (UINT32 i = 0; i < sizeof(kUsbLdos) / sizeof(kUsbLdos[0]); ++i) {
-        if (daguCmdDbFind(db, DAGU_CMD_DB_SIZE, kUsbLdos[i].name, &res) != 0 || !res.address) {
+        if (dagu_qcom::QueryResource(kUsbLdos[i].name, &res) != dagu_qcom::kRpmhOk ||
+            res.addr == 0u) {
             LOG_DEBUG(TAG_USB, USB_CORE, "RPMh resource %s not found\n", kUsbLdos[i].name);
             continue;
         }
-        // One TCS carries all three VRM registers for this rail: mode, voltage, enable.
+        // One transaction carries all three VRM registers for this rail: mode, voltage, enable.
         // The addresses are the resource address plus 4 * the register index.
-        const UINT32 addrs[3] = {
-            res.address + DAGU_VRM_REG_MODE,
-            res.address + DAGU_VRM_REG_VOLTAGE,
-            res.address + DAGU_VRM_REG_ENABLE,
+        const dagu_qcom::RpmhCmd cmds[3] = {
+            dagu_qcom::RpmhCmd(res.addr + DAGU_VRM_REG_MODE, DAGU_USB_LDO_MODE),
+            dagu_qcom::RpmhCmd(res.addr + DAGU_VRM_REG_VOLTAGE, kUsbLdos[i].mv),
+            dagu_qcom::RpmhCmd(res.addr + DAGU_VRM_REG_ENABLE, DAGU_VRM_ENABLE_ON),
         };
-        const UINT32 vals[3] = {DAGU_USB_LDO_MODE, kUsbLdos[i].mv, DAGU_VRM_ENABLE_ON};
-        const INT32 rc = daguRpmhSendActive(rsc, DAGU_RSC_ACTIVE_TCS, addrs, vals, 3);
-        if (rc != 0) {
+        const INT32 rc = dagu_qcom::SendActive(cmds, 3u);
+        if (rc != dagu_qcom::kRpmhOk) {
             // Only reaches the log when the vote itself failed: the five rails are voted once,
             // so this is a hardware error, not per-call detail. The routine votes are silent.
             LOG_WARN(TAG_USB, USB_CORE, "RPMh vote %s=%umV mode=%u rc=%d\n", kUsbLdos[i].name,
@@ -987,9 +832,6 @@ static VOID daguUsbVoteRailsOnce()
     }
     // The PHY supply needs its rails settled before the first register write.
     IODelay(2000);
-
-    if (cmdDbMap) cmdDbMap->release();
-    if (rscMap) rscMap->release();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -7206,8 +7048,9 @@ static VOID daguUsbThread(VOID *arg, wait_result_t waitResult)
 //
 // Gated by dagu-usb=1, idempotent, and non-blocking: it starts the console thread and returns,
 // so the caller's bring-up order (display -> USB -> touch, as the reference board does it) is
-// preserved. The rail votes happen synchronously here rather than on the thread, because they
-// share the RPMh TCS with the kernel's own clients and must not race a later probe.
+// preserved. The rail votes happen synchronously here rather than on the thread: the PHY's first
+// register write needs the supplies already settled, and the shared RPMh module takes its own
+// lock around the leased TCS, so a vote from the thread could only add latency, not safety.
 extern "C" VOID dagu_usb_debug_probe(void)
 {
     static INT32 started = 0;
