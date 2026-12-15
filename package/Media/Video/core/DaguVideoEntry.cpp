@@ -594,6 +594,7 @@ BOOL EncServiceEnabled() { return (g_enc_enabled != 0u) ? TRUE : FALSE; }
 // USB console.
 #if defined(KERNEL)
 static VOID RegisterVideoMonitorNodes(VOID);
+extern "C" VOID dagu_board_init_run_early(VOID) __attribute__((weak_import));
 #endif
 
 extern "C" void dagu_video_module_init(void) {
@@ -604,11 +605,11 @@ extern "C" void dagu_video_module_init(void) {
   g_module_init_runs++;
 
 #if defined(KERNEL)
-  // DaguMonitor v2: this is the board's only unconditional boot-time entry (bsd_init calls it
-  // through patches/xnu/dagu-video-register.patch), so the monitor's built-in providers, the
-  // "klog" log source and the three runtime sysctl OIDs are registered here -- even when
-  // `dagu-video` is absent and the hardware half below returns without touching the IP.
-  dagu_mon_init();
+  // Wave 4 W4-2 (D8-3, A1, A5): bsd_init calls this unconditionally before launchd via
+  // patches/xnu/dagu-video-register.patch. Dispatch L0_CORE (dagu_mon_init) + L1_SOC
+  // (QcomAppsSmmu::Adopt) through the Layer-2 board init manifest when linked, falling back
+  // to dagu_mon_init() in standalone builds without the display/board archive.
+  if (dagu_board_init_run_early) dagu_board_init_run_early(); else dagu_mon_init();
   RegisterVideoMonitorNodes();
 #endif
 

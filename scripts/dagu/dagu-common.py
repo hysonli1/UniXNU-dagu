@@ -17,7 +17,9 @@ them go into one archive:
     build/dagu-common/DebugUtil.o
     build/dagu-common/DebugTrace.o
     build/dagu-common/DebugConsole.o
+    build/dagu-common/DaguCmdRegistry.o          (package/common/DebugUtil)
     build/dagu-common/DaguMmio.o                 (package/common/mmio)
+    build/dagu-common/DaguInitTable.o            (package/common/init)
     build/dagu-common/DaguNodeRegistry.o        (package/common/monitor/core)
     build/dagu-common/KlogRing.o                (package/common/monitor/core)
     build/dagu-common/DaguLogHub.o              (package/common/monitor/core)
@@ -26,7 +28,7 @@ them go into one archive:
     build/dagu-common/DaguSysProviders.o        (package/common/monitor/providers)
     build/dagu-common/DaguHud.o                 (package/common/monitor/hud)
     build/dagu-common/DaguFatFs.o               (package/common/fs, plain C)
-    build/dagu-common/libDaguCommon.a   (ar rcs over all twelve)
+    build/dagu-common/libDaguCommon.a   (ar rcs over all fourteen)
 
 DaguFatFs is the read-only FAT16/FAT32 reader the ADSP and GPU loaders use to find their
 firmware on the boot volume.  It is the only C (not C++) unit here, so it compiles with the
@@ -95,6 +97,20 @@ C_FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"]
 # would still link, because libDaguCommon.a is force-loaded and nothing here is called by
 # name at link time.
 FAT_REQUIRED = ("dagu_fat_mount", "dagu_fat_find_path", "dagu_fat_read_file")
+INIT_REQUIRED = (
+    "dagu_init_register",
+    "dagu_init_register_table",
+    "dagu_init_run_level",
+    "dagu_init_run_range",
+    "dagu_init_run_all",
+)
+CMD_REQUIRED = (
+    "dagu_cmd_register",
+    "dagu_cmd_unregister",
+    "dagu_cmd_dispatch",
+    "dagu_cmd_emit_help",
+    "dagu_cmd_emit_features",
+)
 
 # The monitor TUs were compiled with this relaxed set inside dagu-usb.py before the move:
 # MMIO reads through volatile pointers, C99 designators in the fixed tables, and the
@@ -174,8 +190,10 @@ def main():
 
     monitor = device / "package/common/monitor"
     sources = [device / "package/common/DebugUtil" / name
-               for name in ("DebugUtil.cpp", "DebugTrace.cpp", "DebugConsole.cpp")]
+               for name in ("DebugUtil.cpp", "DebugTrace.cpp", "DebugConsole.cpp",
+                            "DaguCmdRegistry.cpp")]
     sources.append(device / "package/common/mmio" / "DaguMmio.cpp")
+    sources.append(device / "package/common/init" / "DaguInitTable.cpp")
     # Layer 1 is NOT here: DaguRpmh (package/qcom/rpmh), QcomClk (package/qcom/clk),
     # QcomTlmm (package/qcom/pinctrl), DaguSpmiV5 (package/qcom/spmi) and the GENI trio
     # (package/qcom/geni) are built into build/dagu-qcom/libDaguQcom.a by
@@ -209,6 +227,7 @@ def main():
         "-I", str(device / "package"),
         "-I", str(device / "package/common"),
         "-I", str(device / "package/common/mmio"),
+        "-I", str(device / "package/common/init"),
     ]
     # Only the FAT unit needs these: the osfmk C record puts libsa on `-I`, and libsa has its
     # own types.h. `-iquote` roots are searched before every `-I` root for a quoted include,
@@ -267,11 +286,12 @@ def main():
             raise SystemExit(f"DaguCommon: {obj.name} defines static constructor(s): "
                              + ", ".join(ctors[:8]))
 
-    # The archive is force-loaded, so a loader's `extern "C"` reference to the FAT reader
-    # resolves whether or not the reader is still in here; only a by-name check fails the
-    # build when an upstream rename moves the entry point.
+    # The archive is force-loaded, so a caller's `extern "C"` reference to the FAT reader,
+    # boot init table, or console command registry resolves whether or not an upstream rename
+    # silently moved an entry point; check all required public exports by name.
+    required = list(FAT_REQUIRED) + list(INIT_REQUIRED) + list(CMD_REQUIRED)
     try:
-        macho_gate.assert_required_symbols(archive, list(FAT_REQUIRED))
+        macho_gate.assert_required_symbols(archive, required)
     except macho_gate.GateError as error:
         raise SystemExit(f"DaguCommon: {error}")
 

@@ -62,6 +62,9 @@
 // The trace ring (v2): `trace.dump <first> <count>` pages out fixed-width E lines straight
 // into the reply ring, so this console needs DumpPage() and the page-size contract by name.
 #include "DebugUtil/DebugTrace.h"
+// Layer 0 decoupled console command registry + Layer 2 dagu board command manifest (Wave 4 W4-3).
+#include "DebugUtil/DaguCmdRegistry.h"
+#include "board/dagu/DaguBoardCmds.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -450,6 +453,12 @@ extern "C" BOOL dagu_gpu_get_v116_stats(UINT64 *cp_sw, UINT64 *cache_flushes,
                                         UINT64 *cache_skips, UINT64 *retire_jobs,
                                         UINT64 *status_pub, UINT32 *flags)
     __attribute__((weak_import));
+
+// Layer 2 early boot init (Wave 4 W4-2 / D8-3): when linked, L0 owns dagu_mon_init();
+// fall back to direct dagu_mon_init() if absent from a minimal build.
+extern "C" VOID dagu_board_init_run_early(VOID) __attribute__((weak_import));
+
+static UINT32 gBoardCmdsRegistered = 0u;
 
 // step_id is (category << 16) | index. 0x01 and 0x02 belong to the Adreno user client
 // (package/Adreno650/service/A650UserClient.cpp:640,1036) and 0x03 to the display glue
@@ -3634,74 +3643,6 @@ static bool daguUsbIsTracePageCommand(const CHAR8 *raw)
     return tokens >= 2u;
 }
 
-// M1 Sensors Hub P0-3: the `sensor.*` family from package/Sensors (scripts/dagu/dagu-sensors.py,
-// force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES). Weak on purpose: the sensors archive also has to
-// link on a build where the boot arg leaves them inert, and this console must still answer `help` the
-// same way when it is absent altogether.
-extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
-                                            VOID (*emit)(VOID *ctx, const CHAR8 *str),
-                                            VOID *ctx) __attribute__((weak_import));
-
-// M2 Audio Phase A: the `audio.*` family from package/Media/Audio (scripts/dagu/dagu-media-audio.py, force-loaded
-// through CONFIG_XNU_EXTRA_LD_ARCHIVES). Weak for the same reason as the sensors family above: the
-// console must answer every command it already owns when the audio archive is absent, and the audio
-// survey is only ever a read of what the boot loader left behind.
-extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
-                                          VOID (*emit)(VOID *ctx, const CHAR8 *str),
-                                          VOID *ctx) __attribute__((weak_import));
-
-// M4-B EPSS CPU frequency: the `cpu.*` family from package/Power/DaguEpss.cpp, which rides in the
-// always force-loaded libDaguPowerReset.a (scripts/dagu/dagu-power-platform.py) rather than in the
-// PMGR archive, because CONFIG_XNU_SHENG_PMGR=0 never puts that one on the link line. Weak like the
-// two families above so the console still answers every command it already owns without it.
-extern "C" BOOL dagu_epss_handle_command(const CHAR8 *cmd,
-                                         VOID (*emit)(VOID *ctx, const CHAR8 *str),
-                                         VOID *ctx) __attribute__((weak_import));
-
-// M5 charging: the `chg.*` family from package/Power/charging (scripts/dagu/dagu-charging.py, force-loaded
-// through CONFIG_XNU_EXTRA_LD_ARCHIVES). Weak like the three families above -- the console must answer
-// every command it already owns on a build without the charger, and this handler only claims `chg.`.
-extern "C" BOOL dagu_chg_handle_command(const CHAR8 *cmd,
-                                       VOID (*emit)(VOID *ctx, const CHAR8 *str),
-                                       VOID *ctx) __attribute__((weak_import));
-
-// M5 Bluetooth Phase A: the `bt.*` family from package/Bluetooth (scripts/dagu/dagu-bluetooth.py,
-// force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES). Weak like the four families above -- the console
-// must answer every command it already owns on a build without the probe, and this handler only claims
-// `bt.` commands. `dagu-bt` is 0 on this board, so bt.status answers from the recorded (idle) state
-// until someone types bt.probe, which initialises the probe lazily and runs Phase A on demand.
-extern "C" BOOL dagu_bt_handle_command(const CHAR8 *cmd,
-                                      VOID (*emit)(VOID *ctx, const CHAR8 *str),
-                                      VOID *ctx) __attribute__((weak_import));
-
-// M5 Wi-Fi Phase A: the `wifi.*` family from package/Wifi (scripts/dagu/dagu-wifi.py, force-loaded
-// through CONFIG_XNU_EXTRA_LD_ARCHIVES). Same weak shape and the same reason, and it only claims
-// `wifi.` commands. `dagu-wifi` is 0 on this board, so wifi.status answers from the recorded (idle)
-// record until someone types wifi.probe, which lazily initialises the archive and runs the one-shot
-// PCIe0 + QMP PHY + QCA6390 probe on demand.
-extern "C" BOOL dagu_wifi_handle_command(const CHAR8 *cmd,
-                                        VOID (*emit)(VOID *ctx, const CHAR8 *str),
-                                        VOID *ctx) __attribute__((weak_import));
-
-// M1 video decoder: the `video.*` family from package/Media/Video (scripts/dagu/dagu-media-video.py, force-loaded
-// through CONFIG_XNU_EXTRA_LD_ARCHIVES). Same weak shape, same signature and the same reason as the
-// families above -- the console must answer every command it already owns on a build without the video
-// archive -- and it only claims `video.` commands. `dagu-video` is 0 on this board, so video.status
-// answers from the recorded (idle) state until someone types video.probe, which initialises the driver
-// on demand; the Venus power sequence and PAS 9 handshake are never run from a boot path.
-extern "C" BOOL dagu_video_handle_command(const CHAR8 *cmd,
-                                         VOID (*emit)(VOID *ctx, const CHAR8 *str),
-                                         VOID *ctx) __attribute__((weak_import));
-
-// PM8150 SPMI wall clock (package/Power/rtc/DaguRtc.cpp, compiled into the always force-loaded
-// libDaguPowerReset.a by scripts/dagu/dagu-power-platform.py). The console only needs two plain C
-// exports rather than a whole command family, so they are weak-imported here instead of dragging a
-// handler into the RTC module: on a build without that object `rtc.status` simply says so, and every
-// other command this console owns is untouched. dagu_rtc_snapshot() is read-only by design (observer
-// reads of PPID 0x060 plus the kernel's own counters), so it can be typed at any time.
-extern "C" VOID dagu_rtc_snapshot(CHAR8 *out, UINTN cap) __attribute__((weak_import));
-extern "C" INT32 dagu_rtc_set_wall(UINT64 unix_secs) __attribute__((weak_import));
-
 // Arguments of the destructive usb.* commands: an optional millisecond count and the `confirm`
 // token, in either order. A missing confirm token means the command does nothing at all — the
 // point of the token is that dropping the console must be typed twice.
@@ -5307,86 +5248,6 @@ static VOID daguUsbQueueGpuV116Line(DaguUsbReplyRing &reply)
     if (n > 0) reply.writeStr(line);
 }
 
-// Parse a full 64-bit decimal run and require end-of-line after it. 64-bit on purpose: the whole point
-// of `rtc.set` is to type a real epoch, and "2100-01-01" is past 2^31, so a 32-bit parse would quietly
-// refuse the top of the range the driver accepts.
-static bool daguUsbRtcParseWall(const CHAR8 *p, UINT64 *out)
-{
-    while (*p == ' ' || *p == '\t') ++p;
-    if (*p < '0' || *p > '9') return false;
-    UINT64 value = 0;
-    while (*p >= '0' && *p <= '9') {
-        if (value > (0xFFFFFFFFFFFFFFFFULL - 9ULL) / 10ULL) return false;
-        value = value * 10ULL + static_cast<UINT64>(*p - '0');
-        ++p;
-    }
-    while (*p == ' ' || *p == '\t') ++p;
-    if (*p != '\0' && *p != '\r' && *p != '\n') return false;
-    *out = value;
-    return true;
-}
-
-// The `rtc.*` console surface (package/Power/rtc). Two weak imports rather than a command family:
-// there are exactly two things to say -- what the PM8150 counter and the learned offset currently add
-// up to, and "make the system clock this" for a manual correction -- and inventing a third shape here
-// would duplicate the driver's own epoch rules. The snapshot is a read-only line by design.
-static BOOL daguUsbRtcCommand(const CHAR8 *raw, DaguUsbReplyRing &reply)
-{
-    if (daguStrEq(raw, "rtc.help")) {
-        reply.writeStr("[rtc] commands: rtc.status | rtc.set <unix_secs> | rtc.help\r\n");
-        reply.writeStr("[rtc] rtc.status   PM8150 counter, learned offset, computed wall time and its "
-                       "source, XNU calendar, build floor, read/set counters\r\n");
-        reply.writeStr("[rtc] rtc.set      set the system clock through XNU's own entry; the driver "
-                       "learns the offset and never writes the PMIC\r\n");
-        return true;
-    }
-    if (daguStrEq(raw, "rtc.status") || daguStrEq(raw, "rtc")) {
-        if (!&dagu_rtc_snapshot) {
-            reply.writeStr("[rtc] the RTC object is not in this kernel (package/Power/rtc)\r\n");
-            return true;
-        }
-        CHAR8 line[384];
-        line[0] = '\0';
-        dagu_rtc_snapshot(line, sizeof(line));
-        if (line[0]) {
-            reply.writeStr(line);
-        } else {
-            reply.writeStr("[rtc] the driver produced no snapshot\r\n");
-        }
-        return true;
-    }
-    if (daguStrStarts(raw, "rtc.set")) {
-        if (!&dagu_rtc_set_wall) {
-            reply.writeStr("[rtc] the RTC object is not in this kernel (package/Power/rtc)\r\n");
-            return true;
-        }
-        UINT64 secs = 0;
-        // "rtc.set" alone (7 chars) reaches the parser with an empty tail, which is a usage error.
-        if (!daguUsbRtcParseWall(raw + 7, &secs)) {
-            reply.writeStr("[rtc] usage: rtc.set <unix_secs>\r\n");
-            return true;
-        }
-        const INT32 rc = dagu_rtc_set_wall(secs);
-        CHAR8 buf[192];
-        if (rc == 0) {
-            snprintf(buf, sizeof(buf), "[rtc] system clock set to %llu\r\n",
-                     static_cast<unsigned long long>(secs));
-            reply.writeStr(buf);
-            CHAR8 line[384];
-            line[0] = '\0';
-            dagu_rtc_snapshot(line, sizeof(line));
-            if (line[0]) reply.writeStr(line);
-        } else {
-            snprintf(buf, sizeof(buf),
-                     "[rtc] refused (%d): outside 2020-01-01..2100-01-01, or dagu-rtc is 0\r\n",
-                     static_cast<int>(rc));
-            reply.writeStr(buf);
-        }
-        return true;
-    }
-    return false;
-}
-
 static VOID daguHandleCommand(CHAR8 *raw)
 {
     DaguSession *sp = gSession;
@@ -5405,79 +5266,25 @@ static VOID daguHandleCommand(CHAR8 *raw)
         s.reply.writeStr("[trace] busy: ring low, retry\r\n");
         return;
     }
-    if (DebugUtil::HandleCommand(raw, usbLogCmdOut, &s.reply)) {
-        return;
+    // External command families (debug/hud/mon/sensor/audio/cpu/chg/bt/wifi/video/rtc)
+    // live in the Layer 0 DaguCmdRegistry populated by package/board/dagu/DaguBoardCmds.
+    if (__atomic_load_n(&gBoardCmdsRegistered, __ATOMIC_ACQUIRE) == 0u) {
+        dagu_board_cmds_register_all();
+        __atomic_store_n(&gBoardCmdsRegistered, 1u, __ATOMIC_RELEASE);
     }
-    if (dagu_hud_handle_command(raw, usbLogCmdOut, &s.reply)) {
-        return;
-    }
-    // DaguMonitor v2: mon.list / mon.read / mon.logs / mon.log. The handler only claims the
-    // `mon.` family, so every command above and below is untouched.
-    if (dagu_mon_handle_command(raw, usbLogCmdOut, &s.reply)) {
-        return;
-    }
-    // Sensors: sensor.status / sensor.lid / sensor.help. The hub only claims that family, so every
-    // command this console already owns falls through to the dispatcher below unchanged.
-    if (dagu_sensors_handle_command && dagu_sensors_handle_command(raw, usbLogCmdOut, &s.reply)) {
-        return;
-    }
-    // Audio Phase A: audio.survey / audio.amp / audio.help. This handler only claims the `audio.`
-    // family, so every command above and below is untouched.
-    if (dagu_audio_handle_command && dagu_audio_handle_command(raw, usbLogCmdOut, &s.reply)) {
-        return;
-    }
-    // M4-B EPSS CPU frequency: cpu.freq / cpu.lut / cpu.help (package/Power/DaguEpss.cpp). Same weak
-    // shape and the same reason as the two families above, and it only claims `cpu.` commands.
-    if (dagu_epss_handle_command && dagu_epss_handle_command(raw, usbLogCmdOut, &s.reply)) {
-        return;
-    }
-    // M5 charging: chg.status / chg.limit / chg.en / chg.apply / chg.help (package/Power/charging). Same
-    // weak shape and the same reason, and it only claims `chg.` commands.
-    if (dagu_chg_handle_command && dagu_chg_handle_command(raw, usbLogCmdOut, &s.reply)) {
-        return;
-    }
-    // M5 Bluetooth Phase A: bt.status / bt.probe / bt.trace / bt.help (package/Bluetooth). Same weak
-    // shape and the same reason, and it only claims `bt.` commands. The probe is inert at boot
-    // (`dagu-bt` = 0), so this family is the only way to run Phase A on v61.
-    if (dagu_bt_handle_command && dagu_bt_handle_command(raw, usbLogCmdOut, &s.reply)) {
-        return;
-    }
-    // M5 Wi-Fi Phase A: wifi.status / wifi.probe / wifi.help (package/Wifi). Same weak shape and the
-    // same reason, and it only claims `wifi.` commands. The probe is inert at boot (`dagu-wifi` = 0),
-    // so this family is the only way to run the PCIe0/PHY/L0 probe on a released build.
-    if (dagu_wifi_handle_command && dagu_wifi_handle_command(raw, usbLogCmdOut, &s.reply)) {
-        return;
-    }
-    // M1 video decoder: video.status / video.probe / video.help (package/Media/Video). Same weak shape and
-    // the same reason, and it only claims `video.` commands. `dagu-video` is 0 on this board, so
-    // video.status answers from the recorded (idle) record until someone types video.probe, which
-    // initialises the archive and runs the one-shot Venus power-up on demand.
-    if (dagu_video_handle_command && dagu_video_handle_command(raw, usbLogCmdOut, &s.reply)) {
-        return;
-    }
-    // Wall clock: rtc.status / rtc.set <unix_secs> / rtc.help (package/Power/rtc). Two weak imports, not
-    // a command family, because there are only two things to say: what the PM8150 counter and the
-    // learned offset currently add up to, and "make the system clock this" for a manual correction.
-    if (daguUsbRtcCommand(raw, s.reply)) {
-        return;
-    }
+    if (dagu_cmd_dispatch(raw, usbLogCmdOut, &s.reply)) { return; }
     if (daguStrEq(raw, "ping")) {
         s.reply.writeStr("[usb] PONG dagu\r\n");
     } else if (daguStrEq(raw, "features")) {
         s.reply.writeStr(
             "FEATURES: ping help status info uptime usb stats stats.on stats.off "
-            "log replay log.on log.off log.help log.level log.status log.list log.enable log.screen "
-            "trace.on trace.off trace.clear trace.status trace.dump trace.help "
-            "hud.on hud.off hud.pos hud.status hud.help "
-            "sensor.status sensor.lid sensor.orient sensor.motion sensor.help "
-            "audio.survey audio.amp audio.help "
-            "cpu.freq cpu.lut cpu.help "
-            "chg.status chg.limit chg.en chg.apply chg.help "
-            "bt.status bt.probe bt.trace bt.help "
-            "wifi.status wifi.probe wifi.help "
-            "video.status video.probe video.help "
-            "rtc.status rtc.set rtc.help "
-            "screen.snapshot screen.start screen.stop screen.configure reboot.probe "
+            "log replay log.on log.off");
+        if (dagu_cmd_count() > 0u) {
+            s.reply.writeStr(" ");
+            dagu_cmd_emit_features(usbLogCmdOut, &s.reply);
+        }
+        s.reply.writeStr(
+            " screen.snapshot screen.start screen.stop screen.configure reboot.probe "
             "usb.smmu usb.teardown usb.reinit usb.selftest usb.desc usb.vendor(raw|log|ver|send) "
             "usb.echo usb.muxauto usb.mux usb.mux.conn usb.mux.rxtest usb.mux.trace usb.probe usb.procs "
             "usb.tcpstat usb.accepttest usb.fd usb.cat usb.thr usb.mem usb.mach "
@@ -5486,18 +5293,6 @@ static VOID daguHandleCommand(CHAR8 *raw)
         s.reply.writeStr(
             "Commands: ping status info uptime usb stats stats.on [ms] stats.off "
             "log|replay log.on log.off "
-            "log.help / log.level <mod> <v|d|i|w|e> <mask> / log.status / log.list / log.enable / log.screen "
-            "trace.on trace.off trace.clear trace.status trace.dump [N|first count] trace.help "
-            "hud.on hud.off hud.pos <tl|tr|bl|br> hud.status hud.help "
-            "sensor.status sensor.lid <open|close|auto> "
-            "sensor.orient <p|ll|lr|ud|raw X Y Z> sensor.motion <on|off|ts 0|1|2> sensor.help "
-            "audio.survey [run] audio.amp [probe|nopulse] audio.help "
-            "cpu.freq [<0|1|2> <mhz> | <0|1|2> idx <N> | mode <0|1|2|3> | reset] cpu.lut [0|1|2] cpu.help "
-            "chg.status / chg.limit <mA> / chg.en <0|1> / chg.apply / chg.help "
-            "bt.status / bt.probe [noreset] / bt.trace [all|clear] / bt.help "
-            "wifi.status / wifi.probe / wifi.help "
-            "video.status / video.probe / video.help "
-            "rtc.status / rtc.set <unix_secs> / rtc.help "
             "screen.snapshot screen.start screen.stop screen.configure EDGE FPS "
             "usb.desc / usb.vendor [raw|log|ver <1..5>|send <hex>] / usb.echo <on|off> / "
             "usb.muxauto <on|off> / usb.mux (session table) / usb.mux conn (one real mux-path "
@@ -5511,6 +5306,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
             "usb.mach <pid> (decode the msg header the main thread waits on) / "
             "usb.smmu / usb.teardown confirm / usb.reinit confirm / usb.selftest [ms] confirm "
             "reboot.probe reboot [normal|bootloader|fastboot] reboot.fastboot reboot.bootloader poweroff\r\n");
+        dagu_cmd_emit_help(usbLogCmdOut, &s.reply);
     } else if (daguStrEq(raw, "stats")) {
         daguUsbQueueStats(s.reply, true);
         daguUsbQueueDirectScanoutLine(s.reply);
@@ -6729,7 +6525,13 @@ static VOID daguUsbThread(VOID *arg, wait_result_t waitResult)
     // registry). Idempotent: Video's module init usually got there first during bsd_init, and a
     // console that never comes up still leaves the sysctls registered through that path.
     dagu_klog_reader_init(&gKlogReader);
-    dagu_mon_init();
+    if (dagu_board_init_run_early) {
+        dagu_board_init_run_early();
+    } else {
+        dagu_mon_init();
+    }
+    dagu_board_cmds_register_all();
+    __atomic_store_n(&gBoardCmdsRegistered, 1u, __ATOMIC_RELEASE);
     if (!daguBringUpController(*s)) return;
 
     UINT8 *txScratch = static_cast<UINT8 *>(IOMalloc(DAGU_USB_TX_CHUNK));

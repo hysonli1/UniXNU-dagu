@@ -29,6 +29,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 # The same record package/common, NativeUfs-dagu and every kit compile reuses.
@@ -52,6 +53,8 @@ FLAGS = [
 ]
 
 SOURCES = ["DaguUsbCdc.cpp", "DaguUsbMux.cpp"]
+BOARD_SOURCES = ["DaguBoardCmds.cpp"]
+BOARD_HEADERS = ["DaguBoardCmds.h"]
 # The one object here that owns an OSMetaClass whose parent lives in __kernel__ (IOService): it keeps
 # its __DATA,__mod_init_func entry so the class registers during XNU's early single-threaded boot,
 # exactly like package/Sensors/hub/DaguPowerSource.cpp. Every other object must carry none.
@@ -164,15 +167,23 @@ def main():
     if device is None:
         raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/UsbDagu")
     usb_dir = device / "package/UsbDagu"
+    board_dir = device / "package/board/dagu"
     common_dir = device / "package/common"
 
     missing = [name for name in SOURCES + EARLY_CLASS_SOURCES + HEADERS
                if not (usb_dir / name).is_file()]
     if missing:
         raise SystemExit(f"package/UsbDagu missing: {', '.join(missing)}")
+    board_missing = [name for name in BOARD_SOURCES + BOARD_HEADERS
+                     if not (board_dir / name).is_file()]
+    if board_missing:
+        raise SystemExit(f"package/board/dagu missing: {', '.join(board_missing)}")
     if not (common_dir / "DebugUtil/DebugUtil.h").is_file():
         raise SystemExit(f"{common_dir / 'DebugUtil/DebugUtil.h'} missing: the console logs"
                          " through DebugUtil")
+    if not (common_dir / "DebugUtil/DaguCmdRegistry.h").is_file():
+        raise SystemExit(f"{common_dir / 'DebugUtil/DaguCmdRegistry.h'} missing: the console"
+                         " dispatches external families through DaguCmdRegistry")
     if not (common_dir / "monitor/DaguMonitor.h").is_file():
         raise SystemExit(f"{common_dir / 'monitor/DaguMonitor.h'} missing: the console reads"
                          " its stats and HUD through the monitor registry")
@@ -193,15 +204,27 @@ def main():
     if not objcopy:
         raise SystemExit("llvm-objcopy not found (brew install llvm / MacPorts llvm-20)")
 
-    # -I the driver's own directory, package/ for "qcom/{rpmh/DaguRpmh.h,spmi/DaguSpmiV5.h,
-    # smmu/QcomAppsSmmu.h}", and package/common for "DebugUtil/DebugUtil.h" and "monitor/DaguMonitor.h".
-    includes = ["-I", str(usb_dir), "-I", str(device / "package"), "-I", str(common_dir)]
-    compile_sources = [usb_dir / name for name in SOURCES + EARLY_CLASS_SOURCES]
+    # -I the driver's own directory, package/ for "qcom/..." and "board/dagu/...",
+    # package/board/dagu for "DaguBoardCmds.h", package/common for "DebugUtil/..." and "monitor/...",
+    # and package/common/DebugUtil for "DaguCmdRegistry.h".
+    includes = [
+        "-I", str(usb_dir),
+        "-I", str(device / "package"),
+        "-I", str(board_dir),
+        "-I", str(common_dir),
+        "-I", str(common_dir / "DebugUtil"),
+    ]
+    compile_sources = (
+        [usb_dir / name for name in SOURCES + EARLY_CLASS_SOURCES]
+        + [board_dir / name for name in BOARD_SOURCES]
+    )
     all_tracked = (
         [usb_dir / name for name in SOURCES + EARLY_CLASS_SOURCES + HEADERS]
+        + [board_dir / name for name in BOARD_SOURCES + BOARD_HEADERS]
         # DebugUtil.h includes DebugTags.def; both are the console's log contract, so a change
         # to either must show up in the report's source hashes.
         + [common_dir / "DebugUtil/DebugUtil.h", common_dir / "DebugUtil/DebugTags.def",
+           common_dir / "DebugUtil/DaguCmdRegistry.h",
            common_dir / "monitor/DaguMonitor.h", common_dir / "monitor/hud/DaguHud.h"]
     )
 
@@ -215,19 +238,29 @@ def main():
                              + (result.stdout or "")[-4000:] + (result.stderr or "")[-4000:])
         objects.append(obj)
 
-    # The console and the monitor must not carry a module initializer: nothing in them needs
-    # load-time construction, and on this board the archive is linked into the kernel late. The one
-    # exception is the early-class object, which must keep exactly one slot (its metaclass
-    # registration) -- stripping that would leave the class unregistered and unmatched, which is the
-    # whole point of the file. Sizes are checked, not names: one slot is one 8-byte pointer.
+    # Gate every object through package/common/gate/macho_gate.py: DaguUsbCdc.o, DaguUsbMux.o,
+    # and DaguBoardCmds.o must carry 0 __mod_init_func slots and 0 static constructors.
+    # The one exception is DaguUsbHostMarker.o, which registers its IOService subclass metaclass
+    # from exactly 1 __mod_init_func slot.
+    gate_dir = common_dir / "gate"
+    if str(gate_dir) not in sys.path:
+        sys.path.insert(0, str(gate_dir))
+    sys.dont_write_bytecode = True
+    import macho_gate
+
     early_objects = {Path(name).stem for name in EARLY_CLASS_SOURCES}
     for obj in objects:
         if obj.stem in early_objects:
-            entries = mod_init_slots(obj.read_bytes())
-            if entries != 1:
-                raise SystemExit(f"{obj.name}: expected exactly 1 __mod_init_func entry,"
-                                 f" found {entries}")
+            try:
+                macho_gate.assert_mod_init_slots(obj, 1)
+            except macho_gate.GateError as error:
+                raise SystemExit(f"UsbDagu: {error}")
             continue
+        try:
+            macho_gate.assert_mod_init_slots(obj, 0)
+            macho_gate.assert_no_ctors(obj)
+        except macho_gate.GateError as error:
+            raise SystemExit(f"UsbDagu: {error}")
         subprocess.run([objcopy, "--remove-section=__DATA,__mod_init_func", str(obj)], check=True)
         sections = macho_sections(obj.read_bytes())
         if "__mod_init_func" in sections:
@@ -236,6 +269,13 @@ def main():
     archive = out / "libDaguUsb.a"
     archive.unlink(missing_ok=True)
     subprocess.run(["xcrun", "ar", "rcs", str(archive), *[str(o) for o in objects]], check=True)
+
+    try:
+        macho_gate.assert_required_symbols(
+            archive, ["dagu_usb_debug_probe", "dagu_board_cmds_register_all"]
+        )
+    except macho_gate.GateError as error:
+        raise SystemExit(f"UsbDagu: {error}")
 
     report = {
         "component": "UsbDagu",

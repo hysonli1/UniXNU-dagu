@@ -57,6 +57,8 @@
 #include "DebugUtil/DebugTrace.h"
 /* DaguMonitor v2：`disp.*` 只读节点走 package/common/monitor 的注册中心。 */
 #include "monitor/DaguMonitor.h"
+/* Layer-2 board boot manifest (Wave 4 W4-2 / D8-4): owns L0..L6 peripheral and late-GPU hooks. */
+#include "board/dagu/DaguBoardInit.h"
 
 /* dagu-display-video-physical: the scanout switch that stops the kernel console drawing into
  * the frame buffer once the compositor owns the panel. Serial and msgbuf are unaffected.
@@ -1000,42 +1002,6 @@ VOID native_legacy_display_probe(void)
 #pragma mark P2/P3/P4: surface root, framebuffer node, display
 
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const CHAR8 *identifier);
-extern "C" VOID native_keystore_probe(void);
-extern "C" VOID dagu_backlight_probe(void);
-extern "C" VOID dagu_touch_probe(void);
-extern "C" VOID dagu_buttons_probe(void);
-/* M1 Sensors Hub P0-2 (package/Sensors, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): weak so this
- * glue still links if the archive is ever dropped, and gated by `dagu-sensors=<mask>` inside the probe. */
-extern "C" VOID dagu_sensors_probe(VOID) __attribute__((weak_import));
-/* M2 Audio Phase A (package/Audio, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): same weak
- * shape and the same reason as the sensors probe above, plus `dagu-audio=<mask>` inside it. */
-extern "C" VOID dagu_audio_probe(VOID) __attribute__((weak_import));
-/* M5 charging (package/Power/charging, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): weak like
- * the two probes above, and gated by `dagu-chg` inside the driver (absent = on, 0 = probe only). It
- * runs after the sensors probe because the battery temperature it obeys comes from the fuel gauge
- * that probe starts -- with no reading it falls back to its conservative 1.5 A row, never to a guess. */
-extern "C" VOID dagu_charging_init(VOID) __attribute__((weak_import));
-/* M5 Bluetooth Phase A (package/Bluetooth, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): weak
- * like the three probes above, and gated by `dagu-bt` inside the probe (absent or 0 = the board
- * default, where the call only records that the probe is available and touches no hardware). The
- * controller is left alone until `bt.probe` arrives on the USB console, so this call site adds no
- * boot risk on a build that does not opt in. */
-extern "C" VOID dagu_bt_probe_init(VOID) __attribute__((weak_import));
-/* M5 Wi-Fi Phase A (package/Wifi, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): weak like the
- * probes above, and gated by `dagu-wifi` inside it (absent or anything but 1 = the board default,
- * where the call parses the argument and returns after one DEBUG line). PCIe0, the QMP PHY and the
- * QCA6390 are left alone until `wifi.probe` arrives on the USB console, so this call site adds no
- * boot risk on a build that does not opt in -- which is why it sits next to the Bluetooth hook. */
-extern "C" VOID dagu_wifi_phase_a_init(VOID) __attribute__((weak_import));
-extern "C" VOID dagu_usb_debug_probe(void);
-extern "C" VOID dagu_power_halt_restart_init(void);
-/* GPU bring-up (package/Adreno650, force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES): weak like the
- * probes above so the display archive still links when the GPU archive is dropped. DaguGpuBringUpService
- * no longer starts it from IOKit matching or from a thread of its own: this file calls it at the very
- * end of the late probe, after every preModLoad/postModLoad above has finished, because a concurrent
- * OSKextLoadKextWithIdentifier (sKextLock) against one of those (sStalledClassesLock) is the AB-BA that
- * froze the global IOService::doServiceMatch and left NativeUfs' IOMedia busy forever. */
-extern "C" VOID dagu_gpu_late_start(VOID) __attribute__((weak_import));
 
 /* The board probes and the display staging, i.e. everything XNU's late display entry has to do
  * before it publishes a framebuffer. Split out of native_legacy_display_late_probe() below so the
@@ -1063,37 +1029,10 @@ static VOID daguDisplayLateProbeBody(void)
 		DebugUtil::ApplyBootArgs(TAG_DISPLAY, MASK_ALL);
 	}
 
-	// Register AppleKeyStoreState before userland daemons (liveactivitiesd / keybagd / securityd)
-	// query IOServiceMatching("AppleKeyStore") via MKBEventsRegister / libaks.
-	native_keystore_probe();
-	dagu_backlight_probe();
-	// USB Phase 1: bare-metal DWC3 CDC-ACM debug console (klog/GSC1/reboot), gated by dagu-usb=1 (package/UsbDagu/).
-	dagu_usb_debug_probe();
-	// Touch: owned digitizer + SPI runtime, gated by dagu-touch=1 (package/Touch/).
-	dagu_touch_probe();
-	// Physical buttons (Power/Vol-/Vol+ via PM8150 SPMI), gated by dagu-buttons=1 (package/Buttons/).
-	dagu_buttons_probe();
-	// Sensors hub P0 (hall/lid, BQ27Z561 pair, PM8150B charger), gated by dagu-sensors=<mask>
-	// (package/Sensors/). The probe stages DaguPowerSource and starts one poll thread, then returns.
-	if (dagu_sensors_probe) dagu_sensors_probe();
-	// M2 Audio Phase A: read-only ADSP + CS35L41 survey (package/Audio/), gated by dagu-audio=<mask>.
-	if (dagu_audio_probe) dagu_audio_probe();
-	// M5 charging: raise the input current limit under the board policy and arm the software JEITA
-	// (package/Power/charging/). Runs once here, then the sensors hub's poll thread ticks it; the
-	// boot cycle is the one that turns the v59 measurement (3.0 A port, 500 mA limit) into the policy.
-	if (dagu_charging_init) dagu_charging_init();
-	// M5 Bluetooth Phase A: the SE5 UART stop-loss probe (package/Bluetooth/). `dagu-bt` is 0 on this
-	// board, so the call only parses the argument and returns without touching GCC/SE5/TLMM -- the
-	// controller is driven only when `bt.probe` is typed on the USB console.
-	if (dagu_bt_probe_init) dagu_bt_probe_init();
-	// M5 Wi-Fi Phase A: the PCIe0 + QMP PHY + QCA6390 stop-loss probe (package/Wifi/). `dagu-wifi`
-	// is 0 on this board, so this call only parses the argument and returns after one DEBUG line --
-	// no GDSC, no PHY sequence, no TLMM pin -- and the endpoint is driven only when `wifi.probe`
-	// is typed on the USB console. It runs after the Bluetooth hook so the M5 probes start in the
-	// order their console families are documented in.
-	if (dagu_wifi_phase_a_init) dagu_wifi_phase_a_init();
-	// Platform shutdown/restart via SM8250 PSCI 1.1 (package/Power/DaguPlatformReset.cpp).
-	dagu_power_halt_restart_init();
+	// Delegate L0..L4 board bring-up to the Layer-2 manifest (package/board/dagu/DaguBoardInit.cpp,
+	// Wave 4 W4-2 / D8-4): L0/L1 are idempotent no-ops if dagu_board_init_run_early() already ran,
+	// and L4 runs the proven cold-boot peripheral sequence before display preModLoad/postModLoad.
+	dagu_board_init_run_peripherals();
 
 	unsigned phase = 4;
 	PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
@@ -1282,19 +1221,18 @@ fail:
 	LOG_ERROR(TAG_DISPLAY, DISP_SURF, "P2: no framebuffer node published\n");
 }
 
-/* The entry point XNU's bsd_init calls (bsd_init.c:1327), and the only place GPU bring-up is started
- * from now on. The body above runs every board probe -- KeyStore, USB, Touch, Buttons, Sensors (which
- * stages DaguSensorHid's metaclass inside its own preModLoad/postModLoad), the M2/M5 probes -- and
- * then the display's own preModLoad/postModLoad staging. Each pair takes sStalledClassesLock and then
- * sKextLock; the GPU path takes them in the opposite order (OSKextLoadKextWithIdentifier holds
- * sKextLock and needs sStalledClassesLock). So the GPU call has to come *after* the last of them and
- * on this same thread -- which is exactly why DaguGpuBringUpService stopped starting it on its own
- * kernel thread in the IOKit match window. Weak and self-gated (`dagu-gpu-start=1`): a build without
- * the GPU archive, or a boot that does not opt in, behaves exactly as before. */
+/* The entry point XNU's bsd_init calls (bsd_init.c:1327), and the only place L6_LATE_GPU bring-up
+ * is dispatched from. The body above runs L0..L4 via dagu_board_init_run_peripherals() -- including
+ * Sensors (which stages DaguSensorHid's metaclass inside its own preModLoad/postModLoad) -- and
+ * then the display's own preModLoad/postModLoad staging. Each pair takes sStalledClassesLock and
+ * then sKextLock; the GPU path takes them in the opposite order (OSKextLoadKextWithIdentifier holds
+ * sKextLock and needs sStalledClassesLock). Dispatching L6_LATE_GPU here via DaguBoardInit guarantees
+ * it runs strictly after the last preModLoad/postModLoad on this same thread (A2), while keeping
+ * Display decoupled from non-display peripheral symbols (D8-4). */
 VOID native_legacy_display_late_probe(void)
 {
 	daguDisplayLateProbeBody();
-	if (dagu_gpu_late_start) dagu_gpu_late_start();
+	dagu_board_init_run_late_gpu();
 }
 
 #pragma mark guarded backend leaves

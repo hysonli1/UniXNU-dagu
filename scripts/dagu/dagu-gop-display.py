@@ -58,6 +58,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 THIN_MAGIC = 0xfeedfacf
@@ -812,18 +813,48 @@ def main():
     # declarations the kernel links against.
     pkg_dir = common_dir.parent
     qcom_pkg = pkg_dir / 'qcom'
+    board_dir = pkg_dir / 'board/dagu'
+    board_init = board_dir / 'DaguBoardInit.cpp'
+    board_init_h = board_dir / 'DaguBoardInit.h'
+    for board_file in (board_init_h, board_init):
+        if not board_file.is_file():
+            raise SystemExit(f'{board_file} missing: Layer-2 board boot manifest (Wave 4 W4-2)')
     extra = ['-I', str(out), '-I', str(component), '-I', str(tree / '.cache/xnu-work/osfmk')]
     # The board glue and the KeyStore probe log through DebugUtil (package/common/DebugUtil /
     # package/common/types.h), exactly like the backlight and touch objects below. The shared
     # component objects keep the plain list: they are not ours to change.
     common_extra = extra + ['-I', str(common_dir)]
+    glue_extra = common_extra + ['-I', str(pkg_dir), '-I', str(board_dir),
+                                 '-I', str(common_dir / 'init')]
+    board_init_extra = extra + ['-I', str(pkg_dir), '-I', str(board_dir), '-I', str(common_dir),
+                                '-I', str(common_dir / 'init'), '-I', str(qcom_pkg / 'smmu')]
     objects = []
     for source in sources:
         obj = out / (source.stem + '.o')
         compile_recipe(tree, source, obj, extra)
         objects.append(obj)
     glue_object = out / (glue.stem + '.o')
-    compile_recipe(tree, glue, glue_object, common_extra)
+    compile_recipe(tree, glue, glue_object, glue_extra)
+    board_init_object = out / 'DaguBoardInit.o'
+    compile_recipe(tree, board_init, board_init_object, board_init_extra)
+    gate_dir = str(common_dir / 'gate')
+    if gate_dir not in sys.path:
+        sys.path.insert(0, gate_dir)
+    import macho_gate
+    try:
+        macho_gate.assert_mod_init_slots(board_init_object, 0)
+        ctors = macho_gate.global_ctor_symbols(board_init_object)
+        if ctors:
+            raise macho_gate.GateError(
+                f'{board_init_object.name}: defines static constructor(s): ' + ', '.join(ctors[:8]))
+        macho_gate.assert_required_symbols(board_init_object, [
+            'dagu_board_init_register_all',
+            'dagu_board_init_run_early',
+            'dagu_board_init_run_peripherals',
+            'dagu_board_init_run_late_gpu',
+        ])
+    except macho_gate.GateError as error:
+        raise SystemExit(f'dagu display: {error}')
 
     keystore_source = tree / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
     if not keystore_source.is_file():
@@ -943,12 +974,13 @@ def main():
     archive = out / 'libNativeLegacyDisplay.late.a'
     archive.unlink(missing_ok=True)
     run(['xcrun', 'ar', 'rcs', archive, out / 'original-bindings.o', *late, glue_object,
+         board_init_object,
          keystore_late, keystore_probe_obj,
          bl_ktz_obj, bl_svc_late, bl_probe_obj,
          *touch_link_objects,
          stub_object])
     if not args.keep_objects:
-        for path in late + [out / 'original-bindings.o', *objects, glue_object,
+        for path in late + [out / 'original-bindings.o', *objects, glue_object, board_init_object,
                             keystore_obj, keystore_late, keystore_probe_obj,
                             bl_ktz_obj, bl_svc_obj, bl_svc_late, bl_probe_obj,
                             touch_hid_obj, touch_hid_late,
@@ -961,11 +993,13 @@ def main():
     # rewrite of any of them forces this archive to be rebuilt. The entry lives under the file's own
     # name, so geni/QcomGeniI2c.c -- the one implementation now that Backlight/GeniI2c.c is gone --
     # is tracked at its real path instead of a second copy compiled in here.
-    tracked = sources + [glue, keystore_source, keystore_probe,
+    tracked = sources + [glue, board_init_h, board_init, keystore_source, keystore_probe,
                          bl_ktz, bl_svc, bl_probe,
                          *touch_inputs, buttons_dir / 'DaguButtonsCore.h',
                          common_dir / 'types.h', common_dir / 'DebugUtil/DebugUtil.h',
                          common_dir / 'DebugUtil/DebugTags.def',
+                         common_dir / 'init/DaguInitTable.h',
+                         qcom_pkg / 'smmu/QcomAppsSmmu.h',
                          qcom_pkg / 'clk/KonaClkTable.h', qcom_pkg / 'clk/QcomClk.h',
                          qcom_pkg / 'pinctrl/QcomTlmm.h',
                          qcom_pkg / 'geni/QcomGeniSe.h', qcom_pkg / 'geni/QcomGeniI2c.h',
