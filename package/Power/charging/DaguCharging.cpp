@@ -48,19 +48,23 @@
 #include "qcom/spmi/DaguSpmiV5.h"
 
 // No IOMemoryDescriptor here any more: the mappings are the shared bus's. IOLockAlloc is still this
-// module's own -- it serialises the console cycles, not the bus.
+// module's own -- it serialises the console cycles, not the bus. kern/thread.h + IOLib are the module's
+// own 1 s supervisor thread (daguChargingThread below), which replaced its dependence on the sensor
+// hub's 10 ms heartbeat.
+#include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 
 extern "C" {
 INT32 snprintf(CHAR8 *, UINTN, const CHAR8 *, ...) __printflike(3, 4);
 }
 
-// The temperature hook. package/Sensors owns the fuel gauge (BQ27Z561, 0.1 degC) and this module
-// must not link against it: a weak import keeps the dependency one-way, so a build without Sensors
-// still links and the core falls back to its conservative row (`temp-na`, 1.5 A) instead of guessing.
-// Contract: 0 = *outDeciC is valid, anything else = no reading.
-extern "C" INT32 dagu_sensor_get_battery_temp_dc(INT32 *outDeciC) __attribute__((weak_import));
+// There is no temperature hook from package/Sensors any more. The battery stack (package/Power/battery)
+// publishes the pack temperature into the HWMonitor value slot `power.battery.temp_deci_c`, and this
+// module reads that slot with a 10 s freshness window (DaguChargingCore.h). A missing battery stack is
+// HW_MON_ENOENT, a dead gauge is HW_MON_ESTALE, and both mean the core's `temp-na` row -- so the charger
+// still links and still refuses to guess, without a cross-package weak symbol either way.
 
 namespace {
 
@@ -118,6 +122,12 @@ DaguChargingTarget gTarget;
 DaguChargingCounters gCounters;
 BOOL gTempValid;
 INT32 gTempDeciC;
+/* The three values this module publishes (group `power`), and the autonomous thread that drives the
+ * 1 s cadence. HW_MON_INVALID_HANDLE = the slot was refused; publishing then is a no-op. */
+HwMonHandle gIclHandle = HW_MON_INVALID_HANDLE;
+HwMonHandle gFccHandle = HW_MON_INVALID_HANDLE;
+HwMonHandle gActiveHandle = HW_MON_INVALID_HANDLE;
+volatile UINT32 gThreadStarted = 0;
 UINT32 gCycles;
 UINT32 gSampleErrors;
 UINT32 gPlans;
@@ -263,18 +273,13 @@ BOOL refreshSample(DaguChargingSample *sample)
     return true;
 }
 
-// The weak temperature hook. A reply outside the plausible window is treated exactly like no reply:
-// a sensor that answers 250 C must not be able to steer the charger.
+// The pack temperature, out of the HWMonitor slot package/Power/battery publishes. Only a fresh, plausible
+// value counts: ESTALE (stale slot / gauge failure) and ENOENT (no battery stack) are both "no temperature",
+// and an implausible number is dropped too -- a sensor that answers 250 C must not steer the charger.
 BOOL readTemperature(INT32 *deciC)
 {
-    if (dagu_sensor_get_battery_temp_dc == nullptr) {
-        return false;
-    }
     INT32 value = 0;
-    if (dagu_sensor_get_battery_temp_dc(&value) != 0) {
-        return false;
-    }
-    if (!daguChargingTempPlausible(value)) {
+    if (!daguChargingReadBatteryTemp(&value, DAGU_CHG_TEMP_MAX_AGE_MS)) {
         return false;
     }
     *deciC = value;
@@ -307,6 +312,60 @@ BOOL writesPermitted(VOID)
         return false;
     }
     return gWriteArmed;
+}
+
+// ---------------------------------------------------------------------------------------------
+// HWMonitor publication (group `power`), registered once by dagu_charging_init().
+//
+//   power.charging.icl_ma   mA  U64  BASIC   input current the applied target allows (0 while suspended)
+//   power.charging.fcc_ma   mA  U64  BASIC   fast-charge current the applied target allows (0 suspended)
+//   power.charging.active   -   U64  BASIC   1 only while the cable is in, chg.en is on and the pack is
+//                                            inside the software JEITA band
+//
+// The last one is the value a HUD or a diagnostic wants ("is this machine charging at all?"): the smb5
+// stage alone cannot answer it, because a suspended input path still reports FULLON.
+//
+// A refused registration leaves the handle invalid and every publish a no-op, which is the same
+// "monitor absent" case the other modules tolerate; nothing in the decision path depends on it.
+
+VOID registerSlots(VOID)
+{
+    const struct SlotDesc {
+        const CHAR8 *path;
+        const CHAR8 *unit;
+        HwMonHandle *slot;
+    } table[] = {
+        {"power.charging.icl_ma", "mA", &gIclHandle},
+        {"power.charging.fcc_ma", "mA", &gFccHandle},
+        {"power.charging.active", "", &gActiveHandle},
+    };
+
+    for (UINTN index = 0u; index < ARRAY_SIZE(table); ++index) {
+        HwMonValueDesc desc = {};
+        desc.path = table[index].path;
+        desc.group = "power";
+        desc.unit = table[index].unit;
+        desc.kind = HW_MON_U64;
+        desc.level = HW_MON_LVL_BASIC;
+        /* Read-only observation: this module writes the charger through SPMI, never through the monitor. */
+        desc.perms = HW_MON_PERM_R;
+        desc.multi_writer = 0u;
+        *table[index].slot = hw_mon_register_value(&desc);
+    }
+}
+
+// Publish the state that was just applied. Called from cycle() on every pass that actually ran a decision,
+// so a reader always sees the truth of the last second instead of the boot cycle's values.
+VOID publishValues(VOID)
+{
+    const BOOL plugged = (gSample.rtSts & DAGU_CHG_USBIN_PLUGIN_BIT) != 0u;
+    const UINT64 icl = gTarget.suspend ? 0u : (UINT64)gTarget.iclMa;
+    const UINT64 fcc = gTarget.suspend ? 0u : (UINT64)gTarget.fccMa;
+    const UINT64 active = (gConfig.enabled && !gTarget.suspend && plugged) ? 1u : 0u;
+
+    (void)hw_mon_publish_u64(gIclHandle, icl);
+    (void)hw_mon_publish_u64(gFccHandle, fcc);
+    (void)hw_mon_publish_u64(gActiveHandle, active);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -356,6 +415,10 @@ VOID cycle(BOOL force, const CHAR8 *why)
             }
         }
 
+        // The monitor values follow the decision, not the log: they are what a HUD reads, so they must be
+        // current even on the cycles where nothing is written and nothing is printed.
+        publishValues();
+
         // One line when the applied state actually changed, not one per cycle: a 1 Hz INFO line would
         // bury the rest of the boot log.
         const UINT32 effectiveIcl = gTarget.suspend ? 0u : (UINT32)gTarget.iclRaw;
@@ -379,6 +442,24 @@ VOID cycle(BOOL force, const CHAR8 *why)
 
     if (gLock != nullptr) {
         IOLockUnlock(gLock);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The autonomous 1 s supervisor.
+//
+// This module used to be driven by package/Sensors' 10 ms hub heartbeat, which meant the charger only ran
+// while the sensor hub ran, and it stopped for good if that thread decided nothing had come up. It owns its
+// own cadence now: 1 s is far slower than any thermal or cable event and far faster than a user notices a
+// charge-rate change, and `chg.apply` still covers "now". The thread is started once, from
+// dagu_charging_init(), and never returns.
+VOID daguChargingThread(VOID *arg, wait_result_t waitResult)
+{
+    (VOID)arg;
+    (VOID)waitResult;
+    for (;;) {
+        cycle(false, "tick");
+        IOSleep(DAGU_CHG_THREAD_MS);
     }
 }
 
@@ -456,7 +537,7 @@ VOID printHelp(const ChgOut &out)
 }
 
 // ---------------------------------------------------------------------------------------------
-// `chg.*` parsing (the same small helpers dagu_epss.cpp uses; decimal only, since every argument
+// `chg.*` parsing (the same small helpers dagu_battery_handle_command uses; decimal only, since every argument
 // here is a small unsigned number).
 
 const CHAR8 *skipSpaces(const CHAR8 *p)
@@ -578,6 +659,11 @@ extern "C" VOID dagu_charging_init(VOID)
     gConfig.tempValid = false;
     gConfig.tempDeciC = 0;
 
+    /* The three monitor slots (`power.charging.*`), before the first decision so even the boot cycle's
+     * values land. HWMonitor is package/common's, not this module's: an absent registry (no monitor in the
+     * build) only means the handles stay invalid and the publishes are no-ops. */
+    registerSlots();
+
     gLock = IOLockAlloc();
     if (gLock == nullptr) {
         // Not fatal: the writes stay correct, they are only not serialised against a second console.
@@ -651,10 +737,32 @@ extern "C" VOID dagu_charging_init(VOID)
     // The boot cycle is the one that matters: it is what turns the v59 measurement (3.0 A port,
     // 500 mA limit) into the policy row before the system is anywhere near interactive.
     cycle(true, "boot");
+
+    // ...and then the module keeps its own cadence. Reading the battery temperature is one HWMonitor slot
+    // read now, so nothing here depends on another module's thread being alive. If the thread cannot be
+    // created, dagu_charging_tick() still drives the same cycle from whatever heartbeat the board has, so a
+    // failed start costs cadence, never correctness.
+    thread_t worker = THREAD_NULL;
+    const kern_return_t created = kernel_thread_start(daguChargingThread, nullptr, &worker);
+    if (created == KERN_SUCCESS) {
+        thread_deallocate(worker);
+        __atomic_store_n(&gThreadStarted, 1u, __ATOMIC_RELEASE);
+        LOG_DEBUG(TAG_CORE, CORE_POWER, "chg: %u ms supervisor thread started\n", DAGU_CHG_THREAD_MS);
+    } else {
+        LOG_WARN(TAG_CORE, CORE_POWER,
+                 "chg: supervisor thread failed rc=%d; dagu_charging_tick() keeps the cadence\n",
+                 (INT32)created);
+    }
 }
 
 extern "C" VOID dagu_charging_tick(VOID)
 {
+    // Once the autonomous supervisor is up it owns the cadence, so an external heartbeat must not make the
+    // module poll twice per second. The export stays for host tests (which drive the cycle directly) and for
+    // a board that runs the charger from its own heartbeat because the thread could not be created.
+    if (__atomic_load_n(&gThreadStarted, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
     const UINT32 tick = __atomic_add_fetch(&gTicks, 1u, __ATOMIC_RELAXED);
     if ((tick % DAGU_CHG_TICKS_PER_SECOND) != 0u) {
         return;

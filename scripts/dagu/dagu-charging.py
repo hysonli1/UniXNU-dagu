@@ -19,20 +19,30 @@ the red line the module's own transport checks.
 
 Three entry points, all plain C so the archive links without C++ mangling:
 
-    dagu_charging_init()          boot init; idempotent, reads `dagu-chg` (absent = on, 0 = probe only)
-    dagu_charging_tick()          the periodic pass, driven from the sensors hub's 10 ms heartbeat
+    dagu_charging_init()          boot init; idempotent, reads `dagu-chg` (absent = on, 0 = probe only),
+                                  registers the `power.charging.*` monitor slots, runs the boot cycle and
+                                  starts this module's own 1 s supervisor thread
+    dagu_charging_tick()          the externally drivable cadence (host tests, or a board whose heartbeat
+                                  drives the charger); a no-op once the supervisor thread is up
     dagu_chg_handle_command()     the `chg.*` console family (chg.status / chg.limit / chg.en /
                                   chg.apply / chg.help)
+
+The pack temperature is no longer a cross-package weak import. It is the HWMonitor value slot
+`power.battery.temp_deci_c` that package/Power/battery publishes, read through
+hw_mon_read_i64_fresh() with a 10 s window (DaguChargingCore.h). So this archive now *imports*
+_hw_mon_read_i64_fresh from the HWMonitor core in package/common and the old
+_dagu_sensor_get_battery_temp_dc hook is gone: a build without the battery stack answers ENOENT and the
+core falls back to its conservative 1500 mA temp-na row instead of guessing.
 
 Staging rule (the same one DaguPmicPower.cpp has to keep): this object must carry neither a
 __DATA,__mod_init_func entry nor a __GLOBAL__sub_I_* symbol. The archive is force-loaded into the
 kernel, and a C++ static initializer there would run before anything has set up the memory it touches.
 The gates at the bottom fail the build rather than the boot.
 
-Nothing in the kernel refers to the entry points except two weak imports -- dagu_charging_init() from
-package/Display/DaguDisplayGlue.cpp next to dagu_buttons_probe()/dagu_sensors_probe(), and
-dagu_chg_handle_command() from package/UsbDagu/DaguUsbCdc.cpp -- so without -force_load its members
-are never pulled in. That is the hook configs/dagu_defconfig already expresses as
+Nothing in the kernel refers to the entry points except three weak edges -- dagu_charging_init() from
+package/Display/DaguDisplayGlue.cpp next to dagu_buttons_probe()/dagu_battery_probe(), dagu_charging_tick()
+from the sensor hub (kept for the boards that drive it), and dagu_chg_handle_command() from
+package/UsbDagu/DaguUsbCdc.cpp -- so without -force_load its members are never pulled in. That is the hook configs/dagu_defconfig already expresses as
 CONFIG_XNU_EXTRA_LD_ARCHIVES:
 
     CONFIG_XNU_EXTRA_LD_ARCHIVES += -Wl,-force_load,<tree>/build/dagu-charging/libDaguCharging.a
@@ -63,10 +73,13 @@ SOURCES = ["DaguCharging.cpp"]
 # force-loaded and still dead, which the link would not report (the imports are weak).
 REQUIRED = ["_dagu_charging_init", "_dagu_charging_tick", "_dagu_chg_handle_command"]
 
-# The one-way dependency on package/Sensors (scripts/dagu/dagu-sensors.py). It must stay an *import*:
-# if this archive ever defined it, the charger would be carrying a second copy of the hub's snapshot
-# instead of reading the one the fuel gauge publishes.
-TEMP_HOOK = "_dagu_sensor_get_battery_temp_dc"
+# The temperature path, in both directions. This archive must *import* the HWMonitor freshness read (the
+# monitor core lives in package/common and is force-loaded before it) and must not mention the old
+# cross-package weak hook at all -- a stale copy of that declaration is exactly the coupling the
+# package/Power/battery split removed.
+TEMP_IMPORT = "_hw_mon_read_i64_fresh"
+TEMP_NODE = "power.battery.temp_deci_c"
+OLD_TEMP_HOOK = "_dagu_sensor_get_battery_temp_dc"
 
 MOD_INIT_SECTION = "__mod_init_func"
 
@@ -203,11 +216,23 @@ def main():
     missing = [name for name in REQUIRED if name not in listing]
     if missing:
         raise SystemExit(f"{ARCHIVE_NAME} missing: " + ", ".join(missing))
-    # The temperature hook must stay an import (package/Sensors owns the gauge). A defined copy here
-    # would compile, link -- and silently read a snapshot nobody ever updates.
-    if symbol_type(listing, TEMP_HOOK) not in ("U", "w"):
-        raise SystemExit(f"{ARCHIVE_NAME} must only import {TEMP_HOOK} (package/Sensors owns it); "
-                         f"nm says type '{symbol_type(listing, TEMP_HOOK) or 'absent'}'")
+    # The temperature read must be an import from the HWMonitor core: a defined copy here would compile,
+    # link -- and read a registry nobody ever publishes into.
+    if symbol_type(listing, TEMP_IMPORT) not in ("U", "w"):
+        raise SystemExit(f"{ARCHIVE_NAME} must import {TEMP_IMPORT} (package/common owns the monitor "
+                         f"core); nm says type '{symbol_type(listing, TEMP_IMPORT) or 'absent'}'")
+    # ...and the old package/Sensors hook must be gone in both directions: not imported (a leftover weak
+    # import would silently read the hub's snapshot again) and not defined (a copy here would be a second
+    # temperature source).
+    if symbol_type(listing, OLD_TEMP_HOOK):
+        raise SystemExit(f"{ARCHIVE_NAME} still references {OLD_TEMP_HOOK}; the charger reads "
+                         f"{TEMP_NODE} from HWMonitor now")
+    # The node name has to be in the object's strings, otherwise the read above would be aimed at a path
+    # nobody publishes (a typo compiles and links, and quietly reports "no temperature" forever).
+    object_text = subprocess.run(["xcrun", "strings", str(archive)], capture_output=True, text=True).stdout
+    if TEMP_NODE not in object_text:
+        raise SystemExit(f"{ARCHIVE_NAME} does not carry the {TEMP_NODE} path; the temperature read "
+                         "would never find its slot")
 
     print(f"DaguCharging: {archive} ({len(objects)} object(s); force-load it, every entry point is "
           "reached through a weak import)")

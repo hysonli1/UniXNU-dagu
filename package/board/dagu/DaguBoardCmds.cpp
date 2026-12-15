@@ -22,7 +22,9 @@
 extern "C" {
 BOOL dagu_hud_handle_command(const CHAR8 *raw, DaguCmdEmitFn out, VOID *ctx)
     __attribute__((weak_import));
-BOOL dagu_mon_handle_command(const CHAR8 *raw, DaguCmdEmitFn out, VOID *ctx)
+BOOL hw_mon_handle_command(const CHAR8 *raw, DaguCmdEmitFn out, VOID *ctx)
+    __attribute__((weak_import));
+BOOL dagu_battery_handle_command(const CHAR8 *cmd, DaguCmdEmitFn emit, VOID *ctx)
     __attribute__((weak_import));
 BOOL dagu_sensors_handle_command(const CHAR8 *cmd, DaguCmdEmitFn emit, VOID *ctx)
     __attribute__((weak_import));
@@ -274,13 +276,20 @@ extern "C" VOID dagu_board_cmds_register_all(VOID)
         dagu_hud_handle_command);
 
     registerIfPresent(
-        "mon",
-        "mon.",
-        "  mon: mon.list [prefix] / mon.read [query] / mon.logs / "
-        "mon.log [src] [cursor|tail] [max] / mon.mask [group|all] [mask] / "
-        "mon.write <path> <value> / mon.help",
-        "mon.list mon.read mon.logs mon.log mon.mask mon.write mon.help",
-        dagu_mon_handle_command);
+        "hwmon",
+        "hwmon.",
+        "  hwmon: hwmon.list [prefix] / hwmon.read [query] / hwmon.logs / "
+        "hwmon.log [src] [cursor|tail] [max] / hwmon.mask [group|all] [mask] / "
+        "hwmon.write <path> <value> / hwmon.help",
+        "hwmon.list hwmon.read hwmon.logs hwmon.log hwmon.mask hwmon.write hwmon.help",
+        hw_mon_handle_command);
+
+    registerIfPresent(
+        "battery",
+        "battery.",
+        "  battery: battery.status / battery.help",
+        "battery.status battery.help",
+        dagu_battery_handle_command);
 
     registerIfPresent(
         "sensor",

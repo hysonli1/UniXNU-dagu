@@ -45,7 +45,7 @@ if command -v xcrun >/dev/null 2>&1; then
 fi
 
 COMMON_FLAGS="-Wall -Wextra -Werror -fno-exceptions -fno-rtti -O1"
-INCLUDES="-I$COMMON -I$PACKAGE -I$QCOM -I$MMIO -I$PACKAGE/Media/Video/include -I$PACKAGE/Sensors/hub"
+INCLUDES="-I$COMMON -I$PACKAGE -I$QCOM -I$MMIO -I$PACKAGE/Media/Video/include -I$PACKAGE/Sensors/hub -I$PACKAGE/Power/battery"
 
 echo "== board/dagu: exact driver cross-check & exhaustive conflict suite (C++20 + ASan/UBSan)"
 # Compile QcomMdt.c as C11 first so C++ flags do not apply to it.
@@ -122,8 +122,8 @@ int main(void)
     if (ARRAY_SIZE(kDaguReservedMemory) != DAGU_BOARD_RESERVED_MEM_COUNT) return 10;
     if (daguBoardPinPhys(&kDaguBoardPins[0]) != 0x0F18B000ULL) return 11;
     if (daguBoardSmmuStreamsOverlap(0x0820u, 0x0402u, 0x0821u, 0x0400u) != FALSE) return 12;
-    if (DAGU_BOARD_INIT_HOOK_COUNT != 14u) return 13;
-    if (sizeof(DaguBoardInitHooks) != 14u * sizeof(DaguInitFn)) return 14;
+    if (DAGU_BOARD_INIT_HOOK_COUNT != 15u) return 13;
+    if (sizeof(DaguBoardInitHooks) != 15u * sizeof(DaguInitFn)) return 14;
     return 0;
 }
 PROBE

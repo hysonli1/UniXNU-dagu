@@ -2,16 +2,16 @@
 /* Host verification suite for package/board/dagu/DaguBoardInit.{h,cpp} (Wave 4 W4-2 Part B).
  *
  * Links the real Layer-2 board manifest (DaguBoardInit.cpp, compiled with DAGU_BOARD_INIT_HOST_TEST)
- * against Layer-0's DaguInitTable.cpp, injects recording stubs for all 14 board hooks, and proves:
+ * against Layer-0's DaguInitTable.cpp, injects recording stubs for all 15 board hooks, and proves:
  *   1. Exact manifest metadata (names, levels L0/L1/L4/L6, priorities, mandatory vs optional flags).
  *   2. Exact staged cold-boot order across run_early() -> run_peripherals() -> display preModLoad ->
  *      run_late_gpu(), including strict idempotency and single-execution guarantees.
  *   3. Architecture redlines:
- *        - D8-3: monitor (dagu_mon_init) executes first in L0_CORE.
+ *        - D8-3: hwmon (hw_mon_init) executes first in L0_CORE.
  *        - A5 & R2: apps_smmu_adopt (QcomAppsSmmu::Adopt) executes in L1_SOC before any DMA/SMMU
  *          peripheral (usb_debug, audio, wifi, display, gpu_late_start) and is non-optional.
  *        - A1: run_early() completes L0+L1 cleanly before launchd / peripherals.
- *        - A3: sensors runs serially in L4 before charging (battery temp ready) and before GPU.
+ *        - A3: sensors runs serially in L4 before battery, battery before charging (temp ready), and before GPU.
  *        - A2: gpu_late_start runs in L6 strictly after sensors and display preModLoad/postModLoad.
  *   4. Standalone run_peripherals() fallback (runs L0+L1 automatically if run_early() was skipped).
  *   5. Optional weak-import omission (dropped archives skip cleanly without crashing).
@@ -100,8 +100,8 @@ UINT32 TraceCountOf(const CHAR8 *tag)
     return count;
 }
 
-/* Recording stubs for all 14 board hooks. */
-VOID StubMonitor(VOID)       { Record("monitor"); }
+/* Recording stubs for all 15 board hooks. */
+VOID StubHwmon(VOID)        { Record("hwmon"); }
 VOID StubAppsSmmuAdopt(VOID) { Record("apps_smmu_adopt"); }
 VOID StubKeystore(VOID)      { Record("keystore"); }
 VOID StubBacklight(VOID)     { Record("backlight"); }
@@ -109,6 +109,7 @@ VOID StubUsbDebug(VOID)      { Record("usb_debug"); }
 VOID StubTouch(VOID)         { Record("touch"); }
 VOID StubButtons(VOID)       { Record("buttons"); }
 VOID StubSensors(VOID)       { Record("sensors"); }
+VOID StubBattery(VOID)       { Record("battery"); }
 VOID StubAudio(VOID)         { Record("audio"); }
 VOID StubCharging(VOID)      { Record("charging"); }
 VOID StubBluetooth(VOID)     { Record("bluetooth"); }
@@ -130,7 +131,7 @@ VOID StubSensorsReentrant(VOID)
 DaguBoardInitHooks MakeAllStubHooks(VOID)
 {
     DaguBoardInitHooks h;
-    h.monitor         = StubMonitor;
+    h.monitor         = StubHwmon;
     h.apps_smmu_adopt = StubAppsSmmuAdopt;
     h.keystore        = StubKeystore;
     h.backlight       = StubBacklight;
@@ -138,6 +139,7 @@ DaguBoardInitHooks MakeAllStubHooks(VOID)
     h.touch           = StubTouch;
     h.buttons         = StubButtons;
     h.sensors         = StubSensors;
+    h.battery         = StubBattery;
     h.audio           = StubAudio;
     h.charging        = StubCharging;
     h.bluetooth       = StubBluetooth;
@@ -155,7 +157,7 @@ struct ExpectedSpec {
 };
 
 constexpr ExpectedSpec kExpectedManifest[DAGU_BOARD_INIT_HOOK_COUNT] = {
-    { "monitor",         DAGU_INIT_L0_CORE,        10u,  DAGU_INIT_FLAG_OPTIONAL },
+    { "hwmon",           DAGU_INIT_L0_CORE,        10u,  DAGU_INIT_FLAG_OPTIONAL },
     { "apps_smmu_adopt", DAGU_INIT_L1_SOC,         10u,  DAGU_INIT_FLAG_NONE     },
     { "keystore",        DAGU_INIT_L4_PERIPHERALS, 10u,  DAGU_INIT_FLAG_OPTIONAL },
     { "backlight",       DAGU_INIT_L4_PERIPHERALS, 20u,  DAGU_INIT_FLAG_OPTIONAL },
@@ -163,6 +165,7 @@ constexpr ExpectedSpec kExpectedManifest[DAGU_BOARD_INIT_HOOK_COUNT] = {
     { "touch",           DAGU_INIT_L4_PERIPHERALS, 40u,  DAGU_INIT_FLAG_OPTIONAL },
     { "buttons",         DAGU_INIT_L4_PERIPHERALS, 50u,  DAGU_INIT_FLAG_OPTIONAL },
     { "sensors",         DAGU_INIT_L4_PERIPHERALS, 60u,  DAGU_INIT_FLAG_OPTIONAL },
+    { "battery",         DAGU_INIT_L4_PERIPHERALS, 65u,  DAGU_INIT_FLAG_OPTIONAL },
     { "audio",           DAGU_INIT_L4_PERIPHERALS, 70u,  DAGU_INIT_FLAG_OPTIONAL },
     { "charging",        DAGU_INIT_L4_PERIPHERALS, 80u,  DAGU_INIT_FLAG_OPTIONAL },
     { "bluetooth",       DAGU_INIT_L4_PERIPHERALS, 90u,  DAGU_INIT_FLAG_OPTIONAL },
@@ -185,7 +188,7 @@ VOID TestManifestMetadata(VOID)
 
     dagu_board_init_register_all();
     CheckU32(dagu_init_entry_count(), DAGU_BOARD_INIT_HOOK_COUNT,
-             "register_all populates exact 14 board hooks");
+             "register_all populates exact 15 board hooks");
 
     /* Idempotent repeated registration keeps exact count and leaves nothing executed. */
     dagu_board_init_register_all();
@@ -223,10 +226,10 @@ VOID TestStagedColdBootAndRedlines(VOID)
 
     /* Stage 1: DaguVideoEntry (bsd_init before launchd, A1) calls dagu_board_init_run_early(). */
     dagu_board_init_run_early();
-    CheckU32(gTraceCount, 2u, "run_early executes exactly L0 (monitor) + L1 (apps_smmu_adopt)");
-    CheckStr(gTrace[0], "monitor", "D8-3: monitor runs first in L0_CORE");
+    CheckU32(gTraceCount, 2u, "run_early executes exactly L0 (hwmon) + L1 (apps_smmu_adopt)");
+    CheckStr(gTrace[0], "hwmon", "D8-3: hwmon runs first in L0_CORE");
     CheckStr(gTrace[1], "apps_smmu_adopt", "A5/R2: apps_smmu_adopt runs second in L1_SOC");
-    Check(dagu_init_has_run("monitor"), "monitor marked ran after run_early");
+    Check(dagu_init_has_run("hwmon"), "hwmon marked ran after run_early");
     Check(dagu_init_has_run("apps_smmu_adopt"), "apps_smmu_adopt marked ran after run_early");
     for (UINT32 i = 2u; i < DAGU_BOARD_INIT_HOOK_COUNT; ++i) {
         Check(dagu_init_has_run(kExpectedManifest[i].name) == FALSE ? TRUE : FALSE,
@@ -239,20 +242,20 @@ VOID TestStagedColdBootAndRedlines(VOID)
 
     /* Stage 2: DaguDisplayGlue daguDisplayLateProbeBody() calls dagu_board_init_run_peripherals(). */
     dagu_board_init_run_peripherals();
-    CheckU32(gTraceCount, 13u, "run_peripherals skips already-run L0/L1 and executes 11 L4 hooks");
+    CheckU32(gTraceCount, 14u, "run_peripherals skips already-run L0/L1 and executes 12 L4 hooks");
     Check(dagu_init_has_run("gpu_late_start") == FALSE ? TRUE : FALSE,
           "A2: gpu_late_start stays pending during L4 peripherals");
 
     /* Idempotency of run_peripherals(). */
     dagu_board_init_run_peripherals();
-    CheckU32(gTraceCount, 13u, "second run_peripherals() is a strict no-op");
+    CheckU32(gTraceCount, 14u, "second run_peripherals() is a strict no-op");
 
     /* Display's own preModLoad/postModLoad staging occurs between L4 and L6. */
     Record("display_premodload");
 
     /* Stage 3: native_legacy_display_late_probe() epilogue calls dagu_board_init_run_late_gpu(). */
     dagu_board_init_run_late_gpu();
-    CheckU32(gTraceCount, 15u, "run_late_gpu executes gpu_late_start after display preModLoad");
+    CheckU32(gTraceCount, 16u, "run_late_gpu executes gpu_late_start after display preModLoad");
     Check(dagu_init_has_run("gpu_late_start"), "gpu_late_start marked ran after run_late_gpu");
 
     /* Idempotency across every entry point and dagu_init_run_all() after full boot. */
@@ -260,11 +263,11 @@ VOID TestStagedColdBootAndRedlines(VOID)
     dagu_board_init_run_peripherals();
     dagu_board_init_run_late_gpu();
     CheckU32(dagu_init_run_all(), 0u, "dagu_init_run_all() executes 0 hooks after staged boot");
-    CheckU32(gTraceCount, 15u, "no hook ever executes twice across repeated calls");
+    CheckU32(gTraceCount, 16u, "no hook ever executes twice across repeated calls");
 
-    /* Exact sequence verification across all 15 trace positions. */
-    static const CHAR8 *const kExpectedTrace[15] = {
-        "monitor",
+    /* Exact sequence verification across all 16 trace positions. */
+    static const CHAR8 *const kExpectedTrace[16] = {
+        "hwmon",
         "apps_smmu_adopt",
         "keystore",
         "backlight",
@@ -272,6 +275,7 @@ VOID TestStagedColdBootAndRedlines(VOID)
         "touch",
         "buttons",
         "sensors",
+        "battery",
         "audio",
         "charging",
         "bluetooth",
@@ -280,25 +284,26 @@ VOID TestStagedColdBootAndRedlines(VOID)
         "display_premodload",
         "gpu_late_start",
     };
-    for (UINT32 i = 0u; i < 15u; ++i) {
+    for (UINT32 i = 0u; i < 16u; ++i) {
         CheckStr(gTrace[i], kExpectedTrace[i], "exact cold-boot execution position matches");
     }
 
-    /* Every one of the 14 board hooks ran exactly once and has monotonic run_seq 1..14. */
+    /* Every one of the 15 board hooks ran exactly once and has monotonic run_seq 1..15. */
     for (UINT32 i = 0u; i < DAGU_BOARD_INIT_HOOK_COUNT; ++i) {
         CheckU32(TraceCountOf(kExpectedManifest[i].name), 1u, "hook ran exactly once");
         DaguInitRecord rec;
         memset(&rec, 0, sizeof(rec));
         Check(dagu_init_get_record(i, &rec), "get_record post-boot succeeds");
         Check(rec.ran, "record marked ran post-boot");
-        CheckU32(rec.run_seq, i + 1u, "record run_seq is strictly monotonic 1..14");
+        CheckU32(rec.run_seq, i + 1u, "record run_seq is strictly monotonic 1..15");
     }
 
     /* Explicit Redline Assertions: D8-3, A5/R2, A3, A2. */
-    const INT32 idxMon   = TraceIndexOf("monitor");
+    const INT32 idxMon   = TraceIndexOf("hwmon");
     const INT32 idxSmmu  = TraceIndexOf("apps_smmu_adopt");
     const INT32 idxUsb   = TraceIndexOf("usb_debug");
     const INT32 idxSens  = TraceIndexOf("sensors");
+    const INT32 idxBatt  = TraceIndexOf("battery");
     const INT32 idxAud   = TraceIndexOf("audio");
     const INT32 idxChg   = TraceIndexOf("charging");
     const INT32 idxWifi  = TraceIndexOf("wifi");
@@ -307,15 +312,15 @@ VOID TestStagedColdBootAndRedlines(VOID)
     const INT32 idxGpu   = TraceIndexOf("gpu_late_start");
 
     Check((idxMon == 0 && idxMon < idxSmmu) ? TRUE : FALSE,
-          "D8-3: monitor (L0_CORE) precedes apps_smmu_adopt and all services");
+          "D8-3: hwmon (L0_CORE) precedes apps_smmu_adopt and all services");
     Check((idxSmmu == 1 && idxSmmu < idxUsb && idxSmmu < idxAud &&
            idxSmmu < idxWifi && idxSmmu < idxDisp && idxSmmu < idxGpu) ? TRUE : FALSE,
           "A5/R2: apps_smmu_adopt (L1_SOC) precedes every SMMU/DMA peripheral and display/GPU");
-    Check((idxSens > 0 && idxSens < idxChg) ? TRUE : FALSE,
-          "A3/charging: sensors executes strictly before charging (battery temp ready)");
+    Check((idxSens > 0 && idxSens < idxBatt && idxBatt < idxChg) ? TRUE : FALSE,
+          "A3/charging: sensors before battery, battery before charging (battery temp ready)");
     Check((idxSens < idxDisp && idxSens < idxGpu) ? TRUE : FALSE,
           "A3/A2: sensors executes serially before display staging and GPU late start");
-    Check((idxGpu > idxDisp && idxGpu > idxPwr && idxGpu == 14) ? TRUE : FALSE,
+    Check((idxGpu > idxDisp && idxGpu > idxPwr && idxGpu == 15) ? TRUE : FALSE,
           "A2: gpu_late_start executes strictly last after all display/sensor preModLoad");
 }
 
@@ -333,20 +338,20 @@ VOID TestStandalonePeripheralsFallback(VOID)
 
     /* Even if Video / run_early() did not run, run_peripherals() still executes L0 -> L1 -> L4. */
     dagu_board_init_run_peripherals();
-    CheckU32(gTraceCount, 13u, "standalone run_peripherals runs L0 + L1 + 11 L4 hooks");
-    CheckStr(gTrace[0], "monitor", "standalone run_peripherals still runs monitor first");
+    CheckU32(gTraceCount, 14u, "standalone run_peripherals runs L0 + L1 + 12 L4 hooks");
+    CheckStr(gTrace[0], "hwmon", "standalone run_peripherals still runs hwmon first");
     CheckStr(gTrace[1], "apps_smmu_adopt", "standalone run_peripherals still runs apps_smmu_adopt second");
     CheckStr(gTrace[2], "keystore", "standalone run_peripherals starts L4 at keystore");
-    CheckStr(gTrace[12], "power_reset", "standalone run_peripherals ends L4 at power_reset");
+    CheckStr(gTrace[13], "power_reset", "standalone run_peripherals ends L4 at power_reset");
 
     /* Late run_early() is a clean no-op. */
     dagu_board_init_run_early();
-    CheckU32(gTraceCount, 13u, "run_early() after run_peripherals() is a no-op");
+    CheckU32(gTraceCount, 14u, "run_early() after run_peripherals() is a no-op");
 
-    /* Completing with run_late_gpu() runs gpu_late_start as #14. */
+    /* Completing with run_late_gpu() runs gpu_late_start as #15. */
     dagu_board_init_run_late_gpu();
-    CheckU32(gTraceCount, 14u, "run_late_gpu() appends gpu_late_start as final hook");
-    CheckStr(gTrace[13], "gpu_late_start", "gpu_late_start runs at index 13");
+    CheckU32(gTraceCount, 15u, "run_late_gpu() appends gpu_late_start as final hook");
+    CheckStr(gTrace[14], "gpu_late_start", "gpu_late_start runs at index 14");
 }
 
 /* ============================================================================================
@@ -359,9 +364,10 @@ VOID TestOptionalWeakImportOmission(VOID)
     ResetTrace();
 
     DaguBoardInitHooks hooks = MakeAllStubHooks();
-    /* Drop optional archives: monitor, sensors, audio, charging, bluetooth, wifi, gpu_late_start. */
+    /* Drop optional archives: hwmon, sensors, battery, audio, charging, bluetooth, wifi, gpu_late_start. */
     hooks.monitor        = nullptr;
     hooks.sensors        = nullptr;
+    hooks.battery        = nullptr;
     hooks.audio          = nullptr;
     hooks.charging       = nullptr;
     hooks.bluetooth      = nullptr;
@@ -374,7 +380,7 @@ VOID TestOptionalWeakImportOmission(VOID)
              "dropped optional weak hooks are skipped cleanly without consuming table slots");
 
     dagu_board_init_run_early();
-    CheckU32(gTraceCount, 1u, "run_early runs only present apps_smmu_adopt when monitor is absent");
+    CheckU32(gTraceCount, 1u, "run_early runs only present apps_smmu_adopt when hwmon is absent");
     CheckStr(gTrace[0], "apps_smmu_adopt", "apps_smmu_adopt ran in subset build");
 
     dagu_board_init_run_peripherals();
@@ -410,7 +416,7 @@ VOID TestMandatoryAppsSmmuGuard(VOID)
     dagu_board_init_set_hooks_for_test(&hooks);
 
     dagu_board_init_register_all();
-    /* monitor (index 0) registers, then apps_smmu_adopt (index 1, DAGU_INIT_FLAG_NONE) rejects NULL. */
+    /* hwmon (index 0) registers, then apps_smmu_adopt (index 1, DAGU_INIT_FLAG_NONE) rejects NULL. */
     CheckU32(dagu_init_entry_count(), 1u,
              "A5: NULL apps_smmu_adopt is rejected (mandatory, not DAGU_INIT_FLAG_OPTIONAL)");
     Check(dagu_init_has_run("apps_smmu_adopt") == FALSE ? TRUE : FALSE,
@@ -442,7 +448,7 @@ VOID TestReentrantCallbackSafety(VOID)
     dagu_board_init_run_late_gpu();
 
     Check(gReentrantOk, "R4: re-entrant register_all/run_early/has_run inside L4 hook succeeds");
-    CheckU32(gTraceCount, 14u, "re-entrant hook still executes every hook exactly once");
+    CheckU32(gTraceCount, 15u, "re-entrant hook still executes every hook exactly once");
     for (UINT32 i = 0u; i < DAGU_BOARD_INIT_HOOK_COUNT; ++i) {
         CheckU32(TraceCountOf(kExpectedManifest[i].name), 1u,
                  "every hook ran exactly once under re-entrancy");

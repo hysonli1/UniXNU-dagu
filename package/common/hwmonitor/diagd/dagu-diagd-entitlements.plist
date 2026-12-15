@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  dagu-diagd entitlements.
+
+  只保留 com.apple.private.security.no-container：它让进程在 container 之外启动，
+  从而能读 /var/mobile/Library/Logs/CrashReporter 下的 .ips 崩溃日志。
+
+  用户态 OSLog 实时流（/api/logs/userspace）已移除，不再需要
+  com.apple.diagnosticd.stream、com.apple.logd.admin 以及 com.apple.private.logging.*
+  这些日志/diagnosticd 权限。
+
+  精确键名与本仓 build/dagu-bt-userland/BlueTool.entitlements.plist 一致，不是
+  com.apple.security.no-container。
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.private.security.no-container</key>
+	<true/>
+</dict>
+</plist>

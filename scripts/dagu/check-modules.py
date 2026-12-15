@@ -6,7 +6,7 @@ are exactly the three things that break a boot most quietly:
 
   1. **`CONFIG_XNU_EXTRA_LD_ARCHIVES`.** kernel.py's archive preflight only inspects keys that
      end in `_ARCHIVE` (singular) whose value ends in `.a` (kernel.py:191-193). The board's
-     force-load list is `_ARCHIVES` (plural) holding 13 `-Wl,-force_load,<path>` words inside
+     force-load list is `_ARCHIVES` (plural) holding 17 `-Wl,-force_load,<path>` words inside
      one quoted string, so every path in it is unvalidated: a stale row means `ld` fails late
      (or, worse for a weak-imported module, the feature silently never appears). This script
      checks every path exists, and that no two force-loaded archives define the same strong

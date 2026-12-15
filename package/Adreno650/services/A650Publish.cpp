@@ -31,9 +31,9 @@
 #include <kern/task.h>                          /* task_pid()                    —— kern/task.h:1261 */
 #include <mach/mach_time.h>                     /* mach_absolute_time()          —— mach_time.h:55 */
 #include <kern/clock.h>                         /* absolutetime_to_nanoseconds() —— clock.h:242 */
-/* DaguMonitor v2（package/common/monitor）：`gpu.*` 只读节点的注册门面。注册而不是新增
- * sysctl OID —— Monitor 核心不认识 GPU，本服务也不认识 Monitor 的消费者。 */
-#include "monitor/DaguMonitor.h"
+/* HWMonitor v3（package/common/hwmonitor）：`gpu.*` 只读节点的注册门面。注册而不是新增
+ * sysctl OID —— HWMonitor 核心不认识 GPU，本服务也不认识 HWMonitor 的消费者。 */
+#include "hwmonitor/HWMonitor.h"
 /* v116：退休线程与等待者的阻塞原语（assert_wait_timeout / thread_block /
  * kernel_thread_start / IOLockSleep）。风格照 cp/A650Submit.cpp 的 FenceSleepOnce。 */
 #include <kern/sched_prim.h>                    /* assert_wait_timeout / thread_block */
@@ -1762,7 +1762,7 @@ Result PublishAccelerator(GpuDevice *device)
     gService = service;
 
 #ifdef DAGU_GPU_KERNEL
-    /* DaguMonitor v2: only now are the GMU/engine counters safe to read (see the note on
+    /* HWMonitor v3: only now are the GMU/engine counters safe to read (see the note on
      * dagu_gpu_get_monitor_stats below). Registration is idempotent. */
     dagu_gpu_monitor_register_nodes();
 #endif
@@ -2115,11 +2115,11 @@ extern "C" BOOL dagu_gpu_get_v116_stats(UINT64 *cp_sw, UINT64 *cache_flushes,
 
 #ifdef DAGU_GPU_KERNEL
 /* ---------------------------------------------------------------------------------------------
- * DaguMonitor v2: `gpu.*` 节点。
+ * HWMonitor v3: `gpu.*` 节点。
  *
  * 数据源就是本文件已经导出的两个只读出口（dagu_gpu_get_monitor_stats 的 service/device 守卫、
  * dagu_gpu_get_irq_stats 的 ISR 记账），因此这里没有第二份真相、没有新的 MMIO 路径：注册完成
- * 之后 `kern.dagu_mon_read`、`mon.read`、HUD 立刻看得到，而 Monitor 核心一行都不用改。
+ * 之后 `kern.hw_mon_read`、`hwmon.read`、HUD 立刻看得到，而 HWMonitor 核心一行都不用改。
  * ------------------------------------------------------------------------------------------- */
 namespace {
 
@@ -2177,30 +2177,30 @@ void RegisterGpuNodes()
         const char *path;
         const char *unit;
         UINT32 level;
-        DaguMonReadU64Fn fn;
+        HwMonReadU64Fn fn;
     };
     /* 型号是常量（BASIC）；active/freq_mhz/errors 是前端总览要的（BASIC）；
      * 中断/围栏计数是 DETAIL；忙计数要读 MMIO 计数器、代价最高，放 DEBUG。 */
     const Entry nodes[] = {
-        {"gpu.active", "", DAGU_MON_LVL_BASIC, &GpuNodeActive},
-        {"gpu.freq_mhz", "MHz", DAGU_MON_LVL_BASIC, &GpuNodeMhz},
-        {"gpu.errors", "", DAGU_MON_LVL_BASIC, &GpuNodeErrs},
-        {"gpu.fences", "", DAGU_MON_LVL_DETAIL, &GpuNodeFences},
-        {"gpu.irq_count", "", DAGU_MON_LVL_DETAIL, &GpuNodeIrqCount},
-        {"gpu.busy_ticks", "tick", DAGU_MON_LVL_DEBUG, &GpuNodeBusyTicks},
+        {"gpu.active", "", HW_MON_LVL_BASIC, &GpuNodeActive},
+        {"gpu.freq_mhz", "MHz", HW_MON_LVL_BASIC, &GpuNodeMhz},
+        {"gpu.errors", "", HW_MON_LVL_BASIC, &GpuNodeErrs},
+        {"gpu.fences", "", HW_MON_LVL_DETAIL, &GpuNodeFences},
+        {"gpu.irq_count", "", HW_MON_LVL_DETAIL, &GpuNodeIrqCount},
+        {"gpu.busy_ticks", "tick", HW_MON_LVL_DEBUG, &GpuNodeBusyTicks},
     };
-    (void)dagu_mon_register_str("gpu.model", "gpu", "", DAGU_MON_LVL_BASIC, "Adreno 650");
+    (void)hw_mon_register_str("gpu.model", "gpu", "", HW_MON_LVL_BASIC, "Adreno 650");
     for (UINTN i = 0; i < sizeof(nodes) / sizeof(nodes[0]); ++i) {
-        DaguMonNodeDesc desc{};
+        HwMonNodeDesc desc{};
         desc.path = nodes[i].path;
         desc.group = "gpu";
         desc.unit = nodes[i].unit;
-        desc.kind = DAGU_MON_PULL;
+        desc.kind = HW_MON_PULL;
         desc.level = nodes[i].level;
         desc.read_u64_fn = nodes[i].fn;
         desc.read_fn = nullptr;
         desc.ctx = nullptr;
-        (void)dagu_mon_register(&desc);
+        (void)hw_mon_register(&desc);
     }
 }
 

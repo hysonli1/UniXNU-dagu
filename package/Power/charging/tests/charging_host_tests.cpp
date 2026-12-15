@@ -16,6 +16,11 @@
  *   (e) a plan whose order lets the input path open before its limit is programmed, or that is
  *       reported as applied when the PMIC ignored it.
  *
+ * Section 11 is the other half of the safety story: the pack temperature the software JEITA consumes comes
+ * from the HWMonitor slot package/Power/battery publishes, and it is checked against the **real**
+ * HwMonRegistry (fresh / stale / absent / invalidated / implausible / sub-zero), so a charger that would
+ * resume because its thermometer died fails here.
+ *
  * The fake SPMI device at the bottom of this file is a real register file: the same
  * daguChargingExecutePlan() the kernel half calls is run against it, so the whitelist, the masked
  * read-modify-write, the write order and the readback verification are all exercised end to end.
@@ -26,6 +31,11 @@
 #include "DaguChargingCore.h"
 
 #include <cstdio>
+
+/* The real registry: the temperature the charger reads is a HWMonitor value slot now, so the freshness
+ * cases below run against package/common/hwmonitor/core/HwMonRegistry.cpp (linked into this binary) and its
+ * injectable clock -- not against a mock and not against a sleep. */
+#include "hwmonitor/core/HwMonRegistry.h"
 
 static UINT32 gChecks;
 static UINT32 gFailures;
@@ -915,6 +925,128 @@ static VOID TestForbiddenWrites(VOID)
             "a NULL transport is refused");
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * 11. The battery temperature: the real HWMonitor slot, fresh vs stale vs absent.
+ *
+ * This is the safety edge the module was reworked for. `power.battery.temp_deci_c` is published by
+ * package/Power/battery; the charger accepts it only inside a 10 s window and only while it is plausible.
+ * Everything else is "no temperature", which must land on the conservative temp-na row (both rails
+ * 1500 mA, no suspend) and must never release a latched suspend.
+ *
+ * The registry's clock is injected, so "9 s later" and "11 s later" are exact test inputs. */
+
+static UINT64 gTestClockUs;
+
+static UINT64 TestClock(void)
+{
+    return gTestClockUs;
+}
+
+static HwMonHandle RegisterTempSlot(void)
+{
+    HwMonValueDesc desc = {};
+    desc.path = DAGU_CHG_TEMP_NODE;
+    desc.group = "power";
+    desc.unit = "0.1C";
+    desc.kind = HW_MON_I64;
+    desc.level = HW_MON_LVL_BASIC;
+    desc.perms = HW_MON_PERM_R;
+    desc.multi_writer = 0;
+    return hw_mon_register_value(&desc);
+}
+
+static void TestTemperature(VOID)
+{
+    hw_mon_registry_reset();
+    gTestClockUs = 5000000u; /* an arbitrary origin: "published at boot" must not alias a zero clock */
+    hw_mon_set_clock_for_test(TestClock);
+
+    /* 1. Nothing registered yet: the charger links and refuses to guess. */
+    INT32 temp = 0;
+    Check(!daguChargingReadBatteryTemp(&temp, DAGU_CHG_TEMP_MAX_AGE_MS),
+          "no battery stack -> no temperature (ENOENT)");
+    DaguChargingConfig noTemp = Config(false, 0, 0u);
+    DaguChargingSample portSample = Sample(DAGU_CHG_SNK_RP_3P0, DAGU_CHG_APSD_SDP);
+    CheckEq(Decide(&portSample, &noTemp).iclMa, 1500,
+            "no temperature -> the conservative 1500 mA temp-na row");
+
+    /* 2. A fresh reading is accepted and drives the real bands. */
+    const HwMonHandle handle = RegisterTempSlot();
+    Check(handle != HW_MON_INVALID_HANDLE, "the temperature slot registers");
+    Check(hw_mon_publish_i64(handle, 250), "25.0 C is published");
+    Check(daguChargingReadBatteryTemp(&temp, DAGU_CHG_TEMP_MAX_AGE_MS), "a fresh temperature is read");
+    CheckEq((UINT32)(INT16)temp, 250u, "the reading is the published 0.1 C value");
+
+    /* 3. The window boundary: 9 s is fresh, 11 s is ESTALE (and therefore no temperature). */
+    gTestClockUs += 9000000u;
+    Check(daguChargingReadBatteryTemp(&temp, DAGU_CHG_TEMP_MAX_AGE_MS), "9 s old is still fresh");
+    gTestClockUs += 2000000u;
+    Check(!daguChargingReadBatteryTemp(&temp, DAGU_CHG_TEMP_MAX_AGE_MS),
+          "11 s old is ESTALE -> no temperature");
+
+    /* A stale reading must not steer JEITA: it is exactly the no-temperature row. */
+    DaguChargingState stale;
+    daguChargingStateReset(&stale);
+    DaguChargingConfig staleConfig = Config(false, 0, 0u);
+    DaguChargingSample hotPort = Sample(DAGU_CHG_SNK_RP_3P0, DAGU_CHG_APSD_SDP);
+    DaguChargingTarget staleTarget = {};
+    daguChargingComputeTarget(&hotPort, &staleConfig, &stale, &staleTarget);
+    CheckEq(staleTarget.iclMa, 1500, "a stale temperature drops to the temp-na ICL row");
+    CheckEq(staleTarget.fccMa, 1500, "a stale temperature drops to the temp-na FCC row");
+    CheckEq(staleTarget.zone, DAGU_CHG_ZONE_UNKNOWN, "a stale temperature is the unknown zone");
+    Check(!staleTarget.suspend, "a stale temperature does not itself suspend");
+
+    /* 4. A new publication is fresh again: ESTALE never sticks. */
+    Check(hw_mon_publish_i64(handle, 490), "49.0 C is published");
+    Check(daguChargingReadBatteryTemp(&temp, DAGU_CHG_TEMP_MAX_AGE_MS), "the new reading is fresh");
+    CheckEq((UINT32)(INT16)temp, 490u, "the fresh read returns 49.0 C");
+    DaguChargingState hotState;
+    daguChargingStateReset(&hotState);
+    DaguChargingConfig hotConfig = Config(true, temp, 0u);
+    DaguChargingTarget hotTarget = {};
+    daguChargingComputeTarget(&hotPort, &hotConfig, &hotState, &hotTarget);
+    Check(hotTarget.suspend, "49.0 C from the slot suspends charging");
+
+    /* ...and once the slot goes stale while suspended, the latch must survive: a charger that resumed
+     * because its thermometer died would be the exact failure this module exists to prevent. */
+    gTestClockUs += 11000000u;
+    DaguChargingConfig lost = Config(false, 0, 0u);
+    DaguChargingTarget lostTarget = {};
+    daguChargingComputeTarget(&hotPort, &lost, &hotState, &lostTarget);
+    Check(hotState.suspended, "a stale temperature leaves the suspend latch set");
+    Check(lostTarget.suspend, "a stale temperature keeps the latched suspend");
+    CheckEq(lostTarget.zone, DAGU_CHG_ZONE_UNKNOWN, "a stale temperature stays in the unknown zone");
+
+    /* 5. An explicitly invalidated slot is ESTALE even inside the window (the battery hub does this when a
+     *    gauge read fails), and an implausible number is refused although it is fresh. */
+    Check(hw_mon_publish_i64(handle, 250), "25.0 C is published again");
+    Check(daguChargingReadBatteryTemp(&temp, DAGU_CHG_TEMP_MAX_AGE_MS), "the reading is fresh again");
+    Check(hw_mon_invalidate_handle(handle), "the slot can be invalidated");
+    Check(!daguChargingReadBatteryTemp(&temp, DAGU_CHG_TEMP_MAX_AGE_MS),
+          "an invalidated slot is ESTALE even inside the window");
+
+    Check(hw_mon_publish_i64(handle, 2500), "250.0 C is published");
+    Check(!daguChargingReadBatteryTemp(&temp, DAGU_CHG_TEMP_MAX_AGE_MS),
+          "a fresh but implausible 250 C is refused");
+
+    /* 6. The sign survives the trip: a sub-zero pack keeps its sign instead of wrapping. */
+    Check(hw_mon_publish_i64(handle, -50), "-5.0 C is published");
+    Check(daguChargingReadBatteryTemp(&temp, DAGU_CHG_TEMP_MAX_AGE_MS), "a negative reading is read");
+    CheckEq((UINT32)(UINT16)(INT16)temp, (UINT32)(UINT16)(INT16)-50, "-5.0 C keeps its sign");
+    DaguChargingConfig cold = Config(true, temp, 0u);
+    DaguChargingState coldState;
+    daguChargingStateReset(&coldState);
+    DaguChargingTarget coldTarget = {};
+    daguChargingComputeTarget(&hotPort, &cold, &coldState, &coldTarget);
+    Check(coldTarget.suspend, "-5.0 C from the slot suspends cold charging");
+
+    /* 7. A NULL out pointer is refused rather than written through. */
+    Check(!daguChargingReadBatteryTemp(NULL, DAGU_CHG_TEMP_MAX_AGE_MS), "a NULL out pointer is refused");
+
+    hw_mon_set_clock_for_test(NULL);
+    hw_mon_registry_reset();
+}
+
 /* --------------------------------------------------------------------------------------------- */
 
 int main(void)
@@ -929,6 +1061,7 @@ int main(void)
     TestPlan();
     TestEndToEnd();
     TestForbiddenWrites();
+    TestTemperature();
 
     std::printf("charging core: %u checks, %u failure(s)\n", (unsigned)gChecks, (unsigned)gFailures);
     return gFailures == 0u ? 0 : 1;

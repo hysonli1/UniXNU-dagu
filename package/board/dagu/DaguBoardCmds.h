@@ -2,7 +2,7 @@
 /* dagu Layer 2 board console command manifest (Wave 4 W4-3 Part B).
  *
  * Centralises registration of all external non-USB console command families
- * (`log.`/`trace.`, `hud.`, `mon.`, `sensor.`, `audio.`, `cpu.`, `chg.`, `bt.`,
+ * (`log.`/`trace.`, `hud.`, `hwmon.`, `battery.`, `sensor.`, `audio.`, `cpu.`, `chg.`, `bt.`,
  * `wifi.`, `video.`, `rtc.`) into the Layer 0 DaguCmdRegistry so package/UsbDagu
  * carries zero external command-family weak imports or dispatch branches (D8-5).
  *

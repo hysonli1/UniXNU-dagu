@@ -1,38 +1,32 @@
 #!/usr/bin/env python3
-"""Build the M1 Sensors Hub P0 stack for dagu (package/Sensors) into build/dagu-sensors/libDaguSensors.a.
+"""Build the Sensors stack for dagu (package/Sensors) into build/dagu-sensors/libDaguSensors.a.
 
-P0 is three layers; exactly two of its objects own an IOKit class:
+package/Sensors is a **sensor-only** tree: hall switches, the synthetic motion HID and the hub
+that aggregates them. The battery stack (BQ27Z561 fuel gauge, PM8150B/qpnp-smb5 charger mirror,
+IOPMPowerSource) lives in package/Power/battery and package/Power/charging, built by the Power
+component scripts under scripts/dagu/ -- nothing here compiles, links or imports it.
 
-    hub/       DaguSensorHub.cpp        the merged snapshot (seqlock) and the `sensor.*` console family;
-               DaguLidClamshell.cpp     lid policy: the published cell, the clamshell notification;
-               DaguPowerSource.cpp      the IOPMPowerSource the UI reads (early-boot metaclass);
-               DaguSensorHid.cpp        the synthetic motion HID: three owned IOHIDDevice instances
-                                        (late/staged metaclass, the only object that does that);
-               DaguSensorHubProbe.cpp   the boot-arg gate `dagu-sensors=<mask>` and the single poll thread;
-    dagu/      DaguHall.cpp             the two TLMM hall pads (GPIO 110/121), debounced;
-               DaguFuelGauge.cpp        the BQ27Z561 pair over two GENI I2C engines;
-    qcom/      DaguPmicPower.cpp        the qpnp-smb5 charger over the SPMI observer channels.
+Layout (every source is compiled in place, never copied):
 
-Three staging rules, all inherited from the modules that proved them:
+    hub/               DaguSensorHub.cpp        merged snapshot (seqlock), `sensor.*` console family
+                                                and the four HWMonitor value slots;
+                       DaguSensorHubProbe.cpp   the boot-arg gate `dagu-sensors=<mask>` and the
+                                                single poll thread;
+    qcom/hall/         DaguHall.cpp             the two TLMM hall pads (GPIO 110/121), debounced;
+                       DaguLidClamshell.cpp     lid policy: the published cell, clamshell notification;
+    simulated/motion/  DaguSensorHid.cpp        the synthetic motion HID: three owned IOHIDDevice
+                                                instances (late/staged metaclass, the only object
+                                                that does that).
 
-1. DaguPowerSource.cpp is the one TU here with an OSMetaClass whose parent is in __kernel__, and it
-   keeps its own
-   __DATA,__mod_init_func entry. IOPMPowerSource is built into __kernel__, and this class is
-   registered during XNU's single-threaded early boot, right after it -- the exact path
-   DaguGpuBringUpService uses (a __mod_init_func slot next to a kmod, no preModLoad anywhere).
-   v11 instead stripped the slot, globalized the initializer and called OSMetaClass::preModLoad()
-   from a runtime kernel thread; that is an AB-BA deadlock against OSKext::load()
-   (sStalledClassesLock vs sKextLock: preModLoad/postModLoad hold sStalledClassesLock and reach
-   for sKextLock through OSKext::lookupKextWithIdentifier(), while the loader does the reverse).
-   So the object is compiled normally, archived normally, and the slot is *required* (1 entry).
+Two staging rules, both inherited from the modules that proved them:
 
-2. Every other object must carry neither a __mod_init_func section entry nor a
-   __GLOBAL__sub_I_* symbol. They are plain drivers: a lingering initializer would mean a
-   static object gets constructed at kext load, before anything has had a chance to set up
-   the memory those objects might touch. None of them may reference OSMetaClass::preModLoad or
-   postModLoad either -- that path is what deadlocked v11 and it belongs to exactly one object.
+1. Every plain object must carry neither a __mod_init_func section entry nor a __GLOBAL__sub_I_*
+   symbol. They are plain drivers: a lingering initializer would mean a static object gets
+   constructed at kext load, before anything has had a chance to set up the memory those objects
+   might touch. None of them may reference OSMetaClass::preModLoad or postModLoad either -- that
+   path is what deadlocked the old v11 power-source class and it belongs to exactly one object.
 
-3. DaguSensorHid.cpp owns an IOHIDDevice subclass, whose parent (IOHIDDevice) lives in
+2. DaguSensorHid.cpp owns an IOHIDDevice subclass, whose parent (IOHIDDevice) lives in
    com.apple.iokit.IOHIDFamily -- an external kext -- so its metaclass must *not* register during
    early boot: it is registered between OSMetaClass::preModLoad() and postModLoad() by its own
    start() path. So this object is the archive's one "late" object, exactly like
@@ -45,6 +39,10 @@ an archive whose only entry point is called from the board glue (next to dagu_bu
 DaguDisplayGlue.cpp) must be force-loaded or its members are never pulled in:
     KERNEL_EXTRA_ARCHIVES += -Wl,-force_load,<tree>/build/dagu-sensors/libDaguSensors.a
 which this board expresses as CONFIG_XNU_EXTRA_LD_ARCHIVES, like the buttons and accelerator archives.
+
+The hub publishes into package/common/hwmonitor (hw_mon_register_value / hw_mon_publish_u64), so
+the component that builds the HWMonitor core must be linked into the same kernel; that wiring is
+package/common/hwmonitor's, not this script's.
 
 Archive scripts run with the build tree as cwd, which has no package/ directory, so the checkout is
 found through UNIXNU_DEVICE -- the variable the build exports for exactly this -- as dagu-buttons.py
@@ -70,25 +68,18 @@ OUTPUT_DIR = "build/dagu-sensors"
 # (gProbeStarted, gMotionOk) -- no constructor, no __GLOBAL__sub_I_*.
 PLAIN_SOURCES = [
     ("hub", "DaguSensorHub.cpp"),
-    ("hub", "DaguLidClamshell.cpp"),
     ("hub", "DaguSensorHubProbe.cpp"),
-    ("dagu", "DaguHall.cpp"),
-    ("dagu", "DaguFuelGauge.cpp"),
-    ("qcom", "DaguPmicPower.cpp"),
+    ("qcom/hall", "DaguHall.cpp"),
+    ("qcom/hall", "DaguLidClamshell.cpp"),
 ]
 
-# The one class-bearing TU whose parent is in __kernel__: keeps its __mod_init_func entry so early
-# boot registers it (docstring rule 1).
-POWER_SOURCE = ("hub", "DaguPowerSource.cpp")
-POWER_INITIALIZER = "__GLOBAL__sub_I_DaguPowerSource.cpp"
-# One function pointer, 8 bytes on arm64: exactly one entry = exactly one metaclass registration.
+# One function pointer, 8 bytes on arm64: exactly one entry per metaclass registration.
 MOD_INIT_SECTION = "__mod_init_func"
-MOD_INIT_ENTRY = 8
 
-# The one *late* object (docstring rule 3): its parent is in IOHIDFamily, so its __mod_init_func slot
+# The one *late* object (docstring rule 2): its parent is in IOHIDFamily, so its __mod_init_func slot
 # is stripped and its initializer is globalized for DaguSensorHid.cpp to call between
 # OSMetaClass::preModLoad() and postModLoad(). Compiled like every other object, staged by objcopy.
-LATE_SOURCES = [("hub", "DaguSensorHid.cpp")]
+LATE_SOURCES = [("simulated/motion", "DaguSensorHid.cpp")]
 LATE_INITIALIZER = "__GLOBAL__sub_I_DaguSensorHid.cpp"
 
 # The 21H461 IOHIDDevice declaration DaguSensorHid.cpp includes. dagu-gop-display.py writes it (it is
@@ -97,12 +88,12 @@ HID_INCLUDE_DIR = "build/native-legacy-display"
 HID_HEADER = "IOKit/hid/IOHIDDevice.h"
 
 # What the hub, the probe, the collectors and the motion driver must export once the archive is built.
-REQUIRED = ["_dagu_sensors_probe", "_dagu_sensors_handle_command", "_dagu_power_source_start",
-            "_dagu_hall_init", "_dagu_fuel_gauge_init", "_dagu_pmic_power_init",
-            "_dagu_sensor_hid_start", "_dagu_sensor_hid_tick", "_dagu_sensor_motion_set_orient",
-            "_dagu_sensor_get_battery_temp_dc"]
+# The battery hooks (_dagu_power_source_start, _dagu_fuel_gauge_init, _dagu_pmic_power_init,
+# _dagu_sensor_get_battery_temp_dc) are gone: that stack is package/Power/battery's.
+REQUIRED = ["_dagu_sensors_probe", "_dagu_sensors_handle_command", "_dagu_hall_init",
+            "_dagu_sensor_hid_start", "_dagu_sensor_hid_tick", "_dagu_sensor_motion_set_orient"]
 
-# The metaclass staging API only the late object may reference (v11 deadlock, docstring rule 2).
+# The metaclass staging API only the late object may reference (docstring rule 1).
 STAGING = ("preModLoad", "postModLoad")
 
 
@@ -170,10 +161,10 @@ def symbol_type(listing, name):
 def defines_initializer(listing):
     """True when the object *defines* a __GLOBAL__sub_I_* symbol (an undefined reference does not count).
 
-    DaguPowerSource.cpp is the one object allowed to answer True with its own slot still in place:
-    its initializer is the metaclass registration early boot runs through __mod_init_func.
-    DaguSensorHid.late.o also defines one, but with the slot stripped -- it is globalized and called
-    by hand. Every other object must be bare.
+    No plain object in this archive may answer True: there is no early-boot metaclass to register any
+    more (the old power-source class moved to package/Power/battery). DaguSensorHid.late.o does define
+    one, but with the slot stripped -- it is globalized and called by hand between preModLoad and
+    postModLoad, so the plain objects are checked with this and the late object with `defines_symbol`.
     """
     for line in listing.splitlines():
         fields = line.split()
@@ -196,7 +187,7 @@ def undefined_symbols(target):
 
     Per object, not per archive: the late motion object is *supposed* to reference the metaclass
     staging API, so an archive-wide "no preModLoad" test would either fail on a correct archive or
-    have to be dropped. The v11 regression is ring-fenced object by object below instead.
+    have to be dropped. The old v11 regression is ring-fenced object by object below instead.
     """
     return subprocess.run(["xcrun", "nm", "-u", str(target)], capture_output=True, text=True).stdout
 
@@ -231,7 +222,7 @@ def main():
     if device is None:
         raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/Sensors")
     sensors = device / "package/Sensors"
-    for subdir, name in PLAIN_SOURCES + [POWER_SOURCE] + LATE_SOURCES:
+    for subdir, name in PLAIN_SOURCES + LATE_SOURCES:
         if not (sensors / subdir / name).is_file():
             raise SystemExit(f"Sensors source missing: {sensors / subdir / name}")
 
@@ -242,12 +233,12 @@ def main():
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h"; the
-    # collectors reach the shared SoC layer through package/qcom (qcom/clk, qcom/geni, qcom/pinctrl), whose
-    # headers include "mmio/DaguMmio.h"/"DaguMmio.h" out of package/common and package/common/mmio, and each
-    # Sensors subdirectory supplies its own headers. package/Backlight is deliberately gone: no Sensors source
-    # includes package/Backlight's GENI header any more -- the GCC vote, the
-    # pads and the I2C transactions are libDaguQcom.a's (QcomClk, QcomTlmm, QcomGeniI2cBus).
+    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h", the
+    # HWMonitor value slots as "hwmonitor/HWMonitor.h" (same directory), and the collectors reach the
+    # shared SoC layer through package/qcom (qcom/pinctrl, qcom/geni, qcom/spmi), whose headers include
+    # "mmio/DaguMmio.h"/"DaguMmio.h" out of package/common and package/common/mmio. Each Sensors
+    # subdirectory is appended as well, so a source may either include its neighbour directly or rely
+    # on the flat -I (the host tests use the same set).
     # DaguSensorHid.cpp includes <IOKit/hid/IOHIDDevice.h>, which no XNU export header provides: it is
     # the 21H461 declaration dagu-gop-display.py generates from this board's own kernel audit. It must
     # already be in the tree (the display component is built first), and it goes after the XNU headers
@@ -263,8 +254,8 @@ def main():
                  device / "package/common/mmio",
                  device / "package/qcom",
                  sensors / "hub",
-                 sensors / "dagu",
-                 sensors / "qcom",
+                 sensors / "qcom/hall",
+                 sensors / "simulated/motion",
                  hid_include):
         includes += ["-I", str(path)]
 
@@ -279,18 +270,7 @@ def main():
                              + (result.stderr or "")[-4000:])
         plain_objects.append(obj)
 
-    # The class-bearing object is compiled by the same command line and archived as-is: its
-    # __DATA,__mod_init_func slot is what lets early boot register the metaclass next to
-    # IOPMPowerSource. Nothing is stripped, nothing is called from a runtime thread.
-    power_subdir, power_name = POWER_SOURCE
-    power_obj = out / (Path(power_name).stem + ".o")
-    result = run(command_for(record, sensors / power_subdir / power_name, power_obj, FLAGS + includes),
-                 cwd=record["directory"], log_path=out / (Path(power_name).stem + "-compile.log"))
-    if result.returncode:
-        raise SystemExit(f"{power_name} compile failed:\n" + (result.stdout or "")[-4000:]
-                         + (result.stderr or "")[-4000:])
-
-    # The late object (docstring rule 3). Compiled by the same command line as everything else -- its
+    # The late object (docstring rule 2). Compiled by the same command line as everything else -- its
     # IOHIDDevice imports must be the ones the kernel resolves -- then stripped of the
     # __DATA,__mod_init_func slot that would register the metaclass at early boot, with its initializer
     # globalized so DaguSensorHid.cpp can run it between preModLoad and postModLoad.
@@ -315,13 +295,15 @@ def main():
 
     # ---- gates -----------------------------------------------------------------------------------
     # The v11 deadlock (OSMetaClass::preModLoad from a runtime thread against OSKext::load(),
-    # sStalledClassesLock vs sKextLock) is guarded per object, because the archive now legitimately
-    # contains one staged object: only DaguSensorHid.late.o may reference the staging API at all.
+    # sStalledClassesLock vs sKextLock) is guarded per object; this archive has exactly one staged
+    # object, so every plain object must be bare -- no __mod_init_func slot, no __GLOBAL__sub_I_*, and
+    # no reference to the staging API at all.
     for obj in plain_objects:
         entries = section_sizes(obj).get(MOD_INIT_SECTION, 0)
         if entries:
             raise SystemExit(f"{obj.name}: unexpected __DATA,__mod_init_func "
-                             f"({entries} bytes); only DaguPowerSource.cpp has a class to register")
+                             f"({entries} bytes); nothing in this archive registers a metaclass at "
+                             "early boot")
         if defines_initializer(symbols(obj, global_only=False)):
             raise SystemExit(f"{obj.name}: unexpected static initializer (__GLOBAL__sub_I_*)")
         undefined = undefined_symbols(obj)
@@ -329,20 +311,6 @@ def main():
             if forbidden in undefined:
                 raise SystemExit(f"{obj.name}: references {forbidden}; only DaguSensorHid.late.o "
                                  "stages a metaclass, everything else must stay runtime-free")
-
-    power_mod_init = section_sizes(power_obj).get(MOD_INIT_SECTION, 0)
-    if power_mod_init != MOD_INIT_ENTRY:
-        raise SystemExit(f"{power_obj.name}: expected exactly one {MOD_INIT_ENTRY}-byte "
-                         f"__DATA,{MOD_INIT_SECTION} entry (early-boot metaclass registration), "
-                         f"found {power_mod_init} bytes")
-    if not defines_initializer(symbols(power_obj, global_only=False)):
-        raise SystemExit(f"{power_obj.name}: no {POWER_INITIALIZER} to run from its "
-                         f"__mod_init_func entry")
-    undefined = undefined_symbols(power_obj)
-    for forbidden in STAGING:
-        if forbidden in undefined:
-            raise SystemExit(f"{power_obj.name}: references {forbidden}; its parent is in __kernel__, "
-                             "so it registers through its own __mod_init_func slot and never at runtime")
 
     for late in late_objects:
         entries = section_sizes(late).get(MOD_INIT_SECTION, 0)
@@ -355,9 +323,9 @@ def main():
 
     archive = out / ARCHIVE_NAME
     archive.unlink(missing_ok=True)
-    # One object per source, power source included: nothing replaces anything any more. The late
-    # object sits beside its plain sibling (both define the class; only the late one is archived).
-    members = plain_objects + [power_obj] + late_objects
+    # One object per source: nothing replaces anything any more. The late object sits beside its
+    # plain sibling (both define the class; only the late one is archived).
+    members = plain_objects + late_objects
     subprocess.run(["xcrun", "ar", "rcs", str(archive)] + [str(obj) for obj in members], check=True)
 
     listing = symbols(archive)

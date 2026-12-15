@@ -69,9 +69,9 @@ HEADERS = [
     # guard and no kernel half, so the same file the host tests build is the one linked here.
     "DaguUsbMux.h",
 ]
-# The monitor (DaguMonitor v2, package/common/monitor) lives in libDaguCommon.a now: it is
+# The HWMonitor family (v3, package/common/hwmonitor) lives in libDaguCommon.a now: it is
 # compiled and gated by scripts/dagu/dagu-common.py and reaches the kernel through the
-# force-loaded A650 carrier. Compiling it here as well would define every `dagu_mon_*` /
+# force-loaded A650 carrier. Compiling it here as well would define every `hw_mon_*` /
 # `dagu_hud_*` symbol twice, so this archive only carries the console.
 
 
@@ -184,9 +184,9 @@ def main():
     if not (common_dir / "DebugUtil/DaguCmdRegistry.h").is_file():
         raise SystemExit(f"{common_dir / 'DebugUtil/DaguCmdRegistry.h'} missing: the console"
                          " dispatches external families through DaguCmdRegistry")
-    if not (common_dir / "monitor/DaguMonitor.h").is_file():
-        raise SystemExit(f"{common_dir / 'monitor/DaguMonitor.h'} missing: the console reads"
-                         " its stats and HUD through the monitor registry")
+    if not (common_dir / "hwmonitor/HWMonitor.h").is_file():
+        raise SystemExit(f"{common_dir / 'hwmonitor/HWMonitor.h'} missing: the console reads"
+                         " its stats and HUD through the HWMonitor registry")
 
     record_path = tree / CXX_RECORD
     if not record_path.is_file():
@@ -205,7 +205,7 @@ def main():
         raise SystemExit("llvm-objcopy not found (brew install llvm / MacPorts llvm-20)")
 
     # -I the driver's own directory, package/ for "qcom/..." and "board/dagu/...",
-    # package/board/dagu for "DaguBoardCmds.h", package/common for "DebugUtil/..." and "monitor/...",
+    # package/board/dagu for "DaguBoardCmds.h", package/common for "DebugUtil/..." and "hwmonitor/...",
     # and package/common/DebugUtil for "DaguCmdRegistry.h".
     includes = [
         "-I", str(usb_dir),
@@ -225,7 +225,7 @@ def main():
         # to either must show up in the report's source hashes.
         + [common_dir / "DebugUtil/DebugUtil.h", common_dir / "DebugUtil/DebugTags.def",
            common_dir / "DebugUtil/DaguCmdRegistry.h",
-           common_dir / "monitor/DaguMonitor.h", common_dir / "monitor/hud/DaguHud.h"]
+           common_dir / "hwmonitor/HWMonitor.h", common_dir / "hwmonitor/hud/DaguHud.h"]
     )
 
     objects = []
@@ -279,7 +279,7 @@ def main():
 
     report = {
         "component": "UsbDagu",
-        "description": "Phase 1 bare-metal DWC3 CDC-ACM debug console + read-only monitor (boot-arg dagu-usb=1)",
+        "description": "Phase 1 bare-metal DWC3 CDC-ACM debug console + read-only HWMonitor registry (boot-arg dagu-usb=1)",
         "archive": str(archive.relative_to(tree)) if archive.is_relative_to(tree) else str(archive),
         "archive_sha256": sha256(archive),
         "objects": [o.name for o in objects],

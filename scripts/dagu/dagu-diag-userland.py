@@ -3,12 +3,11 @@
 
 Three things come out of this script, all under build/:
 
-  build/dagu-diag/dagu-diagd              package/common/monitor/diagd/{diagd_core.c,dagu_diagd.mm}
+  build/dagu-diag/dagu-diagd              package/common/hwmonitor/diagd/{diagd_core.c,dagu_diagd.mm}
                                           compiled for arm64-apple-ios17.0 and signed ad-hoc with
                                           4 KiB pages, identifier org.unixnu.dagu-diagd and
-                                          dagu-diagd-entitlements.plist (three private logging
-                                          entitlements + no-container, so OSLogStore and
-                                          CrashReporter both open);
+                                          dagu-diagd-entitlements.plist (the single no-container
+                                          entitlement, so CrashReporter's .ips directory opens);
   build/dagu-plugin/…-wifi-diag-addon.bin the Wi-Fi addon plus the daemon and one new launchd job.
                                           Every entry this script does not own stays byte-identical;
   build/dagu-diag/diag-overlay-meta.json  the CDHashes (daemon + new launchd cache), the job counts
@@ -64,7 +63,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]                 # UniXNU-dagu
 UNIXNU = REPO.parent / 'UniXNU'                            # official checkout (read-only for us)
-DIAGD_DIR = REPO / 'package/common/monitor/diagd'
+DIAGD_DIR = REPO / 'package/common/hwmonitor/diagd'
 BUILD = REPO / 'build/dagu-diag'
 PLUGIN = REPO / 'build/dagu-plugin'
 DIAGD = BUILD / 'dagu-diagd'
@@ -254,8 +253,9 @@ def build_daemon():
     command = [clang, '-target', TARGET_TRIPLE, '-isysroot', sdk_path, '-O2', '-g0',
                '-Wno-incompatible-sysroot', '-Wall', '-Wextra', '-Werror', '-fobjc-arc',
                '-o', str(DIAGD), str(CORE_C), str(DAEMON_MM),
-               '-framework', 'Foundation', '-framework', 'CoreFoundation',
-               '-Wl,-needed_framework,OSLog']
+               # .mm is Objective-C++; clang's driver does not add libc++ for it, and the TU
+               # still references the C++ exception personality, so link the runtime explicitly.
+               '-framework', 'Foundation', '-framework', 'CoreFoundation', '-lc++']
     run(command)
     return sdk_path
 
@@ -739,11 +739,8 @@ def self_test(args):
         check(info['page_size'] == PAGE_SIZE, 'the built daemon does not use 4 KiB pages')
         check(info['identifier'] == IDENT_DAEMON, 'the built daemon identifier')
         run(['codesign', '--verify', '--strict', str(DIAGD)])
-        check(set(read_entitlements()) == {'com.apple.private.logging.admin',
-                                           'com.apple.private.logging.diagnostic',
-                                           'com.apple.private.logging.stream',
-                                           'com.apple.private.security.no-container'},
-              'entitlements are not the four pinned keys')
+        check(set(read_entitlements()) == {'com.apple.private.security.no-container'},
+              'entitlements are not the single pinned key')
     else:
         print('self-test: note -- %s not built yet; run the script to include it'
               % rel(DIAGD))
@@ -758,7 +755,7 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--check', action='store_true',
                         help='verify the artifacts of a previous run (no compiler)')
-    parser.add_argument('--self-test', action='store_true',
+    parser.add_argument('--self-test', '--test', dest='self_test', action='store_true',
                         help='host test: builder identity, merge, signature, addon round-trip')
     parser.add_argument('--base-addon', type=Path,
                         help='addon to extend (default: %s)' % rel(DEFAULT_BASE))

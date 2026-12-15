@@ -1,34 +1,46 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* M1 Sensors Hub P0-1: the merged sensor state and the `sensor.*` console family.
+/* Sensors hub: the merged sensor state, the `sensor.*` console family and the HWMonitor
+ * value slots.
  *
  * D-019 gates this file is written against:
  *   - "types.h" only: UINT8/UINT16/UINT32/INT32/UINTN/BOOL/CHAR8/VOID;
  *   - DebugUtil v2 only: LOG_*(TAG_SENSOR, SENSOR_HUB, ...), never a direct console write;
- *   - no non-trivial static constructors: the file-scope objects below are POD and live in
- *     __BSS, so this object contributes nothing to __mod_init_func;
+ *   - no non-trivial static constructors: the file-scope objects below are POD (or integer
+ *     handles) and live in __BSS, so this object contributes nothing to __mod_init_func;
  *   - warning-clean under -Wall -Wextra -Werror -fno-exceptions -fno-rtti.
  *
  * The hub owns no hardware, no IOKit class and no thread, which is exactly why this file is
  * host-testable: -DDAGU_SENSORS_HOSTED swaps the kernel's snprintf declaration for <cstdio>,
- * and the same code then drives the state machine and the `sensor.status` text under a unit
- * test. Nothing here may ever grow an IOKit include or an MMIO access.
+ * and the same code then drives the state machine, the `sensor.status` text and the
+ * HWMonitor nodes under a unit test. Nothing here may ever grow an IOKit include or an MMIO
+ * access, and nothing here samples a battery: the fuel gauge / charger / IOPMPowerSource
+ * stack lives in package/Power/battery and this file has no handle on it.
  *
  * Concurrency: publication is a seqlock over the gSeq counter. A writer claims it with an
  * even->odd compare-exchange -- which doubles as the writer turnstile, so exactly one
  * collector stores at a time and the parity readers rely on actually holds -- then stores
  * its sample and bumps the counter back to even. A reader copies gSnap and retries when
  * gSeq moved, so a console `sensor.status` never blocks the 10 ms hall poll.
+ *
+ * HWMonitor layout (registered once, published through the handles):
+ *   sensor.hall.lid       U64 BASIC   0 open / 1 closed, first sample + every transition
+ *   sensor.hall.tablet    U64 BASIC   0 off  / 1 tablet, first sample + every transition
+ *   sensor.motion.orient  STR DETAIL  "p" | "ll" | "lr" | "ud" | "raw"
+ *   sensor.motion.reports U64 DETAIL  the HID driver's report counter
+ * The group default is declared BASIC-only, so a default `hwmon.read` never carries the
+ * 25 Hz motion counters; an operator opens them with `hwmon.mask sensor 3`.
  */
 #include "DaguSensorHub.h"
 #include "DaguSensorTypes.h"
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
+#include "hwmonitor/HWMonitor.h"
 
 #if defined(DAGU_SENSORS_HOSTED)
 #include <cstdio>
 #else
 /* No header the driver may include declares this entry point, so declare the one
- * function the status lines need (same convention as package/common/monitor/hud/DaguHud.cpp). */
+ * function the status lines need (same convention as package/common/hwmonitor/hud/DaguHud.cpp). */
 extern "C" int snprintf(char *, UINTN, const char *, ...);
 #endif
 
@@ -36,18 +48,39 @@ namespace {
 
 typedef VOID (*EmitFn)(VOID *ctx, const CHAR8 *str);
 
+/* ---- HWMonitor node identity ---------------------------------------------- */
+
+/* One group for this module: `sensor.*`. Its mask is declared in hub init, which is what
+ * keeps the two DETAIL nodes off until somebody asks for them. */
+constexpr CHAR8 kGroup[] = "sensor";
+
+constexpr CHAR8 kNodeHallLid[] = "sensor.hall.lid";
+constexpr CHAR8 kNodeHallTablet[] = "sensor.hall.tablet";
+constexpr CHAR8 kNodeMotionOrient[] = "sensor.motion.orient";
+constexpr CHAR8 kNodeMotionReports[] = "sensor.motion.reports";
+
 /* ---- aggregation state ---------------------------------------------------- */
 
 /* Odd while a writer is inside gSnap, even when the snapshot is published. */
 static volatile UINT32 gSeq = 0;
 
-/* The snapshot IS the state: activeMask/pollCount/fuelErrors/pmicErrors and the three
- * samples all live in one DaguSensorSnapshot, so a reader copies exactly what a writer
- * published and there is no second layout to keep in sync. Zero initialiser, no ctor. */
+/* The snapshot IS the state: activeMask/pollCount and the hall sample all live in one
+ * DaguSensorSnapshot, so a reader copies exactly what a writer published and there is no
+ * second layout to keep in sync. Zero initialiser, no ctor. */
 static DaguSensorSnapshot gSnap;
 
-/* 0 until the first dagu_sensor_hub_init(); guards the one-shot log mask setup. */
+/* 0 until the first dagu_sensor_hub_init(); guards the one-shot log mask setup and the
+ * one-shot HWMonitor registration (re-registering would bump the slot generation and
+ * invalidate every handle below). */
 static UINT32 gInited = 0u;
+
+/* HWMonitor handle per value slot; HW_MON_INVALID_HANDLE (0) until init registered them.
+ * Written once on the probe thread before any collector exists, read (never written) by
+ * the publishers, so a relaxed atomic load is the whole protocol. */
+static HwMonHandle gHallLidHandle = HW_MON_INVALID_HANDLE;
+static HwMonHandle gHallTabletHandle = HW_MON_INVALID_HANDLE;
+static HwMonHandle gMotionOrientHandle = HW_MON_INVALID_HANDLE;
+static HwMonHandle gMotionReportsHandle = HW_MON_INVALID_HANDLE;
 
 /* ---- seqlock -------------------------------------------------------------- */
 
@@ -100,8 +133,6 @@ static inline VOID CopySnapshot(DaguSensorSnapshot *dst, const DaguSensorSnapsho
 {
     dst->activeMask = src->activeMask;
     dst->pollCount = src->pollCount;
-    dst->fuelErrors = src->fuelErrors;
-    dst->pmicErrors = src->pmicErrors;
 
     dst->hall.valid = src->hall.valid;
     dst->hall.lidClosed = src->hall.lidClosed;
@@ -109,52 +140,37 @@ static inline VOID CopySnapshot(DaguSensorSnapshot *dst, const DaguSensorSnapsho
     dst->hall.overrideMode = src->hall.overrideMode;
     dst->hall.rawLid = src->hall.rawLid;
     dst->hall.rawTablet = src->hall.rawTablet;
+}
 
-    dst->fuel.valid = src->fuel.valid;
-    dst->fuel.gaugesOnline = src->fuel.gaugesOnline;
-    dst->fuel.rsocPct = src->fuel.rsocPct;
-    dst->fuel.reserved0 = src->fuel.reserved0;
-    dst->fuel.voltageMv = src->fuel.voltageMv;
-    dst->fuel.currentMa = src->fuel.currentMa;
-    dst->fuel.avgCurrentMa = src->fuel.avgCurrentMa;
-    dst->fuel.tempDeciC = src->fuel.tempDeciC;
-    dst->fuel.remMah = src->fuel.remMah;
-    dst->fuel.fccMah = src->fuel.fccMah;
-    dst->fuel.designMah = src->fuel.designMah;
-    dst->fuel.cycleCount = src->fuel.cycleCount;
-    dst->fuel.tteMin = src->fuel.tteMin;
-    dst->fuel.ttfMin = src->fuel.ttfMin;
-    dst->fuel.flagsMaster = src->fuel.flagsMaster;
-    dst->fuel.flagsSlave = src->fuel.flagsSlave;
+/* ---- HWMonitor publication ------------------------------------------------ */
 
-    dst->pmic.valid = src->pmic.valid;
-    dst->pmic.usbinPresent = src->pmic.usbinPresent;
-    dst->pmic.isCharging = src->pmic.isCharging;
-    dst->pmic.isFull = src->pmic.isFull;
-    dst->pmic.hasFault = src->pmic.hasFault;
-    dst->pmic.chgrStatus = src->pmic.chgrStatus;
-    dst->pmic.apsdStatus = src->pmic.apsdStatus;
-    dst->pmic.apsdResult = src->pmic.apsdResult;
-    dst->pmic.qcStatus = src->pmic.qcStatus;
-    dst->pmic.powerPath = src->pmic.powerPath;
-    dst->pmic.chgrFault = src->pmic.chgrFault;
-    dst->pmic.jeitaTemp = src->pmic.jeitaTemp;
-    dst->pmic.ccMode = src->pmic.ccMode;
-    dst->pmic.usbinCmdIl = src->pmic.usbinCmdIl;
-    dst->pmic.usbinIclOvr = src->pmic.usbinIclOvr;
-    dst->pmic.usbinLoadCfg = src->pmic.usbinLoadCfg;
-    dst->pmic.usbinIclOpt = src->pmic.usbinIclOpt;
-    dst->pmic.usbinAiclOpt = src->pmic.usbinAiclOpt;
-    dst->pmic.chgrJeitaCfg = src->pmic.chgrJeitaCfg;
-    dst->pmic.ownerChgr = src->pmic.ownerChgr;
-    dst->pmic.ownerDcdc = src->pmic.ownerDcdc;
-    dst->pmic.ownerUsbin = src->pmic.ownerUsbin;
-    dst->pmic.ownerTypec = src->pmic.ownerTypec;
-    dst->pmic.iclCfgMa = src->pmic.iclCfgMa;
-    dst->pmic.iclMaxMa = src->pmic.iclMaxMa;
-    dst->pmic.iclNowMa = src->pmic.iclNowMa;
-    dst->pmic.aiclMa = src->pmic.aiclMa;
-    dst->pmic.fccCfgMa = src->pmic.fccCfgMa;
+/* Registers one read-only value slot in the "sensor" group. Returns HW_MON_INVALID_HANDLE
+ * when the registry is full or the descriptor is rejected; callers log once and carry on,
+ * because a missing monitoring node must never take the sensor collectors down. */
+static HwMonHandle RegisterValue(const CHAR8 *path, const CHAR8 *unit, HwMonKind kind,
+                                 UINT32 level)
+{
+    HwMonValueDesc desc{};
+    desc.path = path;
+    desc.group = kGroup;
+    desc.unit = unit;
+    desc.kind = kind;
+    desc.level = level;
+    desc.perms = HW_MON_PERM_R;
+    desc.multi_writer = 0u;
+    desc.write_fn = nullptr;
+    desc.ctx = nullptr;
+    return hw_mon_register_value(&desc);
+}
+
+/* Wait-free handle publish. `hw_mon_publish_u64` is already a no-op for an invalid handle or
+ * a masked-off slot; the explicit load keeps the publish site readable and costs one load. */
+static inline VOID PublishBool(HwMonHandle handle, BOOL value)
+{
+    const HwMonHandle h = __atomic_load_n(&handle, __ATOMIC_RELAXED);
+    if (h != HW_MON_INVALID_HANDLE) {
+        (VOID)hw_mon_publish_u64(h, value ? 1u : 0u);
+    }
 }
 
 /* ---- console helpers ------------------------------------------------------ */
@@ -283,20 +299,14 @@ static const CHAR8 *LidModeName(UINT8 mode)
     }
 }
 
-/* The four CC Rp classes the TYPEC peripheral decodes (DaguPmicPowerCore.h): none, standard 500 mA,
- * 1.5 A, 3.0 A. Kept in the hub like LidModeName -- the PMIC layer decides the class, the hub is
- * the only place that turns it into text. */
-static const CHAR8 *CcModeName(UINT8 mode)
+/* Publish the driver's current motion state into the two DETAIL nodes coincidentally with a
+ * console change, so `hwmon.read` reflects an orientation switch without waiting for the next
+ * 40 ms poll. Silent when the driver is not linked in or does not answer. */
+static VOID RefreshMotionNodes(VOID)
 {
-    switch (mode) {
-    case 1u:
-        return "std";
-    case 2u:
-        return "1.5A";
-    case 3u:
-        return "3.0A";
-    default:
-        return "none";
+    DaguMotionStatus motion = {};
+    if ((dagu_sensor_motion_get_status != nullptr) && dagu_sensor_motion_get_status(&motion)) {
+        dagu_sensor_hub_update_motion(&motion);
     }
 }
 
@@ -307,21 +317,10 @@ static VOID EmitStatus(EmitFn emit, VOID *ctx)
     DaguSensorSnapshot snap = {};
     dagu_sensor_hub_snapshot(&snap);
 
-    /* -1 = the reporting layer is not linked in yet (P0-3 keeps that hook weak). */
-    INT32 psMatch = -1;
-    if (dagu_power_source_match_status != nullptr) {
-        psMatch = dagu_power_source_match_status();
-    }
-
-    const INT32 tempDeciC = (INT32)snap.fuel.tempDeciC;
-    const UINT32 tempAbs = (tempDeciC < 0) ? (UINT32)(-tempDeciC) : (UINT32)tempDeciC;
-    const CHAR8 *tempSign = (tempDeciC < 0) ? "-" : "";
-
     CHAR8 buf[192];
 
-    (VOID)snprintf(buf, sizeof(buf), "[sensor] hub mask=0x%x polls=%u ferr=%u perr=%u ps=%d\r\n",
-                   (UINT32)snap.activeMask, (UINT32)snap.pollCount,
-                   (UINT32)snap.fuelErrors, (UINT32)snap.pmicErrors, (INT32)psMatch);
+    (VOID)snprintf(buf, sizeof(buf), "[sensor] hub mask=0x%x polls=%u\r\n",
+                   (UINT32)snap.activeMask, (UINT32)snap.pollCount);
     emit(ctx, buf);
 
     (VOID)snprintf(buf, sizeof(buf), "[sensor] hall v=%u lid=%u tab=%u raw=%u/%u ovr=%u\r\n",
@@ -330,51 +329,15 @@ static VOID EmitStatus(EmitFn emit, VOID *ctx)
                    (UINT32)snap.hall.rawTablet, (UINT32)snap.hall.overrideMode);
     emit(ctx, buf);
 
-    (VOID)snprintf(buf, sizeof(buf),
-                   "[sensor] fuel v=%u on=0x%x soc=%u%% %umV %dmA avg=%dmA %s%d.%uC"
-                   " %umAh/%umAh cc=%u\r\n",
-                   (UINT32)snap.fuel.valid, (UINT32)snap.fuel.gaugesOnline,
-                   (UINT32)snap.fuel.rsocPct, (UINT32)snap.fuel.voltageMv,
-                   (INT32)snap.fuel.currentMa, (INT32)snap.fuel.avgCurrentMa, tempSign,
-                   (INT32)(tempAbs / 10u), (UINT32)(tempAbs % 10u),
-                   (UINT32)snap.fuel.remMah, (UINT32)snap.fuel.fccMah,
-                   (UINT32)snap.fuel.cycleCount);
-    emit(ctx, buf);
+    /* The battery moved out of this tree (package/Power/battery). One line so an operator
+     * typing `sensor.status` out of habit is pointed at the command that now answers. */
+    emit(ctx, "[sensor] battery: not here (fuel gauge/charger moved to Power/battery),"
+              " use battery.status\r\n");
 
-    (VOID)snprintf(buf, sizeof(buf),
-                   "[sensor] pmic v=%u usbin=%u chg=%u full=%u flt=%u st=%u apsd=%u/%u"
-                   " qc=%u path=%u jei=%u\r\n",
-                   (UINT32)snap.pmic.valid, (UINT32)snap.pmic.usbinPresent,
-                   (UINT32)snap.pmic.isCharging, (UINT32)snap.pmic.isFull,
-                   (UINT32)snap.pmic.hasFault, (UINT32)snap.pmic.chgrStatus,
-                   (UINT32)snap.pmic.apsdStatus, (UINT32)snap.pmic.apsdResult,
-                   (UINT32)snap.pmic.qcStatus, (UINT32)snap.pmic.powerPath,
-                   (UINT32)snap.pmic.jeitaTemp);
-    emit(ctx, buf);
-
-    /* Charging Step 1: the read-only control mirror, so one status dump answers what the charger is
-     * actually programmed with. own is the cnfg ownership EE of each of the four smb5 peripherals
-     * (0 = this AP's EE0 already holds write ownership, 0xff = the table did not answer); cc is the
-     * CC Rp class the TYPEC peripheral decoded; icl is the programmed / DCDC-max / settled /
-     * AICL-settled limits in mA; the hex bytes are CMD_IL, CMD_ICL_OVERRIDE, ICL_OPTIONS,
-     * AICL_OPTIONS_CFG and JEITA_EN_CFG. Printing this cannot disturb charging: every byte came from
-     * an SPMI observer read, never a write. */
-    (VOID)snprintf(buf, sizeof(buf),
-                   "[sensor] chg  own=%u/%u/%u/%u cc=%s icl=%u/%u/%u/%u mA fcc=%u mA"
-                   " cmd=0x%02x ovr=0x%02x opt=0x%02x aicl=0x%02x jeita=0x%02x\r\n",
-                   (UINT32)snap.pmic.ownerChgr, (UINT32)snap.pmic.ownerDcdc,
-                   (UINT32)snap.pmic.ownerUsbin, (UINT32)snap.pmic.ownerTypec,
-                   CcModeName(snap.pmic.ccMode), (UINT32)snap.pmic.iclCfgMa,
-                   (UINT32)snap.pmic.iclMaxMa, (UINT32)snap.pmic.iclNowMa,
-                   (UINT32)snap.pmic.aiclMa, (UINT32)snap.pmic.fccCfgMa,
-                   (UINT32)snap.pmic.usbinCmdIl, (UINT32)snap.pmic.usbinIclOvr,
-                   (UINT32)snap.pmic.usbinIclOpt, (UINT32)snap.pmic.usbinAiclOpt,
-                   (UINT32)snap.pmic.chgrJeitaCfg);
-    emit(ctx, buf);
-
-    /* P0-4: the motion persona is a separate, optional link (DaguSensorHid.cpp), so this line
-     * exists only when that driver answers. No hook = no line: an all-zero motion row would
-     * read as "accelerometer present but stuck" and send a debugging session the wrong way. */
+    /* P0-4: the motion persona is a separate, optional link (simulated/motion/DaguSensorHid.cpp),
+     * so this line exists only when that driver answers. No hook = no line: an all-zero motion
+     * row would read as "accelerometer present but stuck" and send a debugging session the
+     * wrong way. */
     DaguMotionStatus motion = {};
     if ((dagu_sensor_motion_get_status != nullptr) && dagu_sensor_motion_get_status(&motion)) {
         (VOID)snprintf(buf, sizeof(buf),
@@ -401,6 +364,26 @@ VOID dagu_sensor_hub_init(UINT32 activeMask)
         DebugUtil::SetMask(TAG_SENSOR, LVL_W, DebugUtil::GetMask(TAG_SENSOR, LVL_W) | hubBit);
         DebugUtil::SetMask(TAG_SENSOR, LVL_E, DebugUtil::GetMask(TAG_SENSOR, LVL_E) | hubBit);
         DebugUtil::ApplyBootArgs(TAG_SENSOR, MASK_ALL);
+
+        /* Declare the group default *before* the first register: BASIC on, DETAIL off. Doing
+         * it here (rather than letting the registry auto-create the group at the first
+         * register) makes the "motion counters are silent until asked for" rule explicit and
+         * independent of registration order. */
+        (VOID)hw_mon_set_mask(kGroup, HW_MON_LVL_BASIC);
+
+        gHallLidHandle = RegisterValue(kNodeHallLid, nullptr, HW_MON_U64, HW_MON_LVL_BASIC);
+        gHallTabletHandle = RegisterValue(kNodeHallTablet, nullptr, HW_MON_U64, HW_MON_LVL_BASIC);
+        gMotionOrientHandle = RegisterValue(kNodeMotionOrient, nullptr, HW_MON_STR,
+                                            HW_MON_LVL_DETAIL);
+        gMotionReportsHandle = RegisterValue(kNodeMotionReports, "count", HW_MON_U64,
+                                             HW_MON_LVL_DETAIL);
+
+        if ((gHallLidHandle == HW_MON_INVALID_HANDLE) ||
+            (gHallTabletHandle == HW_MON_INVALID_HANDLE) ||
+            (gMotionOrientHandle == HW_MON_INVALID_HANDLE) ||
+            (gMotionReportsHandle == HW_MON_INVALID_HANDLE)) {
+            LOG_WARN(TAG_SENSOR, SENSOR_HUB, "HWMonitor slots unavailable (registry full?)\n");
+        }
     }
 
     /* OR, never assign: each collector may call this as it installs, and a later call must
@@ -409,8 +392,10 @@ VOID dagu_sensor_hub_init(UINT32 activeMask)
     gSnap.activeMask |= activeMask;
     SeqEnd();
 
-    LOG_INFO(TAG_SENSOR, SENSOR_HUB, "hub up mask=0x%x default=0x%x\n",
-             (UINT32)activeMask, (UINT32)DAGU_SENS_P0_DEFAULT);
+    LOG_INFO(TAG_SENSOR, SENSOR_HUB, "hub up mask=0x%x default=0x%x hwmon=%u/%u/%u/%u\n",
+             (UINT32)activeMask, (UINT32)DAGU_SENS_DEFAULT, (UINT32)gHallLidHandle,
+             (UINT32)gHallTabletHandle, (UINT32)gMotionOrientHandle,
+             (UINT32)gMotionReportsHandle);
 }
 
 VOID dagu_sensor_hub_update_hall(const DaguHallSample *s)
@@ -429,6 +414,16 @@ VOID dagu_sensor_hub_update_hall(const DaguHallSample *s)
     gSnap.pollCount = gSnap.pollCount + 1u;
     SeqEnd();
 
+    /* Publish after the snapshot is consistent, and only when the value can have changed:
+     * the first sample (boot state) and every settled transition -- never the 100 Hz idle
+     * poll, because a publish is a SeqLock commit and the consumers only care about edges. */
+    if (lidChanged) {
+        PublishBool(gHallLidHandle, s->lidClosed);
+    }
+    if (tabletChanged) {
+        PublishBool(gHallTabletHandle, s->tabletMode);
+    }
+
     /* Settled transitions only (the collector's 3-sample debounce already ran), so these are
      * human-scale events and belong at INFO: the first line after boot is the boot state. */
     if (lidChanged) {
@@ -446,45 +441,24 @@ VOID dagu_sensor_hub_update_hall(const DaguHallSample *s)
                 (UINT32)__atomic_load_n(&gSnap.pollCount, __ATOMIC_RELAXED));
 }
 
-VOID dagu_sensor_hub_update_fuel(const DaguFuelSample *s, BOOL ok)
+VOID dagu_sensor_hub_update_motion(const DaguMotionStatus *s)
 {
-    if ((!ok) || (s == nullptr)) {
-        SeqBegin();
-        gSnap.fuelErrors = gSnap.fuelErrors + 1u;
-        SeqEnd();
-        LOG_WARN(TAG_SENSOR, SENSOR_HUB, "fuel sample rejected (errors=%u)\n",
-                 (UINT32)__atomic_load_n(&gSnap.fuelErrors, __ATOMIC_RELAXED));
+    if (s == nullptr) {
         return;
     }
 
-    SeqBegin();
-    gSnap.fuel = *s;
-    SeqEnd();
-
-    /* Hot path (one read per fuel poll): VERBOSE keeps it off the console unless asked. */
-    LOG_VERBOSE(TAG_SENSOR, SENSOR_HUB, "fuel soc=%u%% mv=%u ma=%d rem=%u fcc=%u\n",
-                (UINT32)s->rsocPct, (UINT32)s->voltageMv, (INT32)s->currentMa,
-                (UINT32)s->remMah, (UINT32)s->fccMah);
-}
-
-VOID dagu_sensor_hub_update_pmic(const DaguPmicSample *s, BOOL ok)
-{
-    if ((!ok) || (s == nullptr)) {
-        SeqBegin();
-        gSnap.pmicErrors = gSnap.pmicErrors + 1u;
-        SeqEnd();
-        LOG_WARN(TAG_SENSOR, SENSOR_HUB, "pmic sample rejected (errors=%u)\n",
-                 (UINT32)__atomic_load_n(&gSnap.pmicErrors, __ATOMIC_RELAXED));
-        return;
+    /* Explicit level gate instead of leaning on publish's own mask check: both nodes are
+     * DETAIL, and "off by default" means the call cooperates by doing nothing at all (no
+     * handle load cost beyond these two) while the level is closed. */
+    const HwMonHandle orient = __atomic_load_n(&gMotionOrientHandle, __ATOMIC_RELAXED);
+    if (hw_mon_handle_enabled(orient)) {
+        (VOID)hw_mon_publish_str(orient, dagu_motion_orient_name(s->orient));
     }
 
-    SeqBegin();
-    gSnap.pmic = *s;
-    SeqEnd();
-
-    LOG_VERBOSE(TAG_SENSOR, SENSOR_HUB, "pmic usbin=%u chg=%u full=%u fault=%u path=%u\n",
-                (UINT32)s->usbinPresent, (UINT32)s->isCharging, (UINT32)s->isFull,
-                (UINT32)s->hasFault, (UINT32)s->powerPath);
+    const HwMonHandle reports = __atomic_load_n(&gMotionReportsHandle, __ATOMIC_RELAXED);
+    if (hw_mon_handle_enabled(reports)) {
+        (VOID)hw_mon_publish_u64(reports, (UINT64)s->reports);
+    }
 }
 
 VOID dagu_sensor_hub_snapshot(DaguSensorSnapshot *out)
@@ -500,38 +474,6 @@ VOID dagu_sensor_hub_snapshot(DaguSensorSnapshot *out)
             return;
         }
     }
-}
-
-/* M5 charging (package/Power/charging): the battery temperature, read-only.
- *
- * The charger driver owns the PM8150B and must obey a software JEITA because this board runs with the
- * PMIC's own JEITA disabled; the temperature it must react to is the pack's, which only the fuel gauge
- * knows. Linking the charger against the Sensors archive would make two archives depend on each other,
- * so the dependency is one-way and this is the whole surface: one read of the snapshot the hub already
- * publishes, no allocation, no lock, no hardware access, and no change to any existing behaviour.
- *
- * Contract, matching DaguCharging.cpp's weak_import:
- *   0  = *outDeciC holds 0.1 degC (signed; -5 C is -50)
- *  -1  = no reading: hub not initialised, gauge never answered, or a null out pointer.
- * A caller must treat -1 as "unknown", never as a temperature -- the charger then falls back to its
- * conservative row instead of guessing. */
-extern "C" INT32 dagu_sensor_get_battery_temp_dc(INT32 *outDeciC)
-{
-    if (outDeciC == nullptr) {
-        return -1;
-    }
-    if (__atomic_load_n(&gInited, __ATOMIC_ACQUIRE) == 0u) {
-        return -1;
-    }
-
-    DaguSensorSnapshot snap;
-    dagu_sensor_hub_snapshot(&snap);
-    if (!snap.fuel.valid) {
-        return -1;
-    }
-
-    *outDeciC = (INT32)snap.fuel.tempDeciC;
-    return 0;
 }
 
 extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
@@ -560,7 +502,8 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
         emit(ctx,
              "[sensor] commands: sensor.status | sensor.lid <open|close|auto> |"
              " sensor.orient <p|ll|lr|ud> | sensor.orient raw <x> <y> <z> |"
-             " sensor.motion <on|off> | sensor.motion ts <0|1|2> | sensor.help\r\n");
+             " sensor.motion <on|off> | sensor.motion ts <0|1|2> | sensor.help"
+             " (battery: battery.status)\r\n");
         return true;
     }
 
@@ -623,6 +566,7 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
                 return true;
             }
             dagu_sensor_motion_set_raw(x, y, z);
+            RefreshMotionNodes();
             (VOID)snprintf(buf, sizeof(buf), "[sensor] orient=%s gv=(%d,%d,%d)\r\n",
                            dagu_motion_orient_name(DAGU_ORIENT_CUSTOM),
                            (INT32)x, (INT32)y, (INT32)z);
@@ -649,6 +593,7 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
             return true;
         }
         dagu_sensor_motion_set_orient(orient);
+        RefreshMotionNodes();
 
         /* Echo the vector the driver will publish, straight from the pure helper: it proves
          * the console and the HID path agree on the mapping without waiting for a report. */

@@ -23,17 +23,17 @@
 #include <pexpert/pexpert.h>
 #include "DualKtz8866.h"
 #include "DebugUtil/DebugUtil.h"
-#include "monitor/DaguMonitor.h"
+#include "hwmonitor/HWMonitor.h"
 
 extern "C" volatile INT32 dagu_backlight_stats[8];
 
 /* ---------------------------------------------------------------------------------------------
- * DaguMonitor v2：`bl.*` 只读节点。
+ * HWMonitor v3：`bl.*` 只读节点。
  *
  * 数据源是 `dagu_backlight_stats[8]`（本文件与 DaguBacklightProbe.cpp 共同写入的记账数组）：
  *   [0] 驱动阶段（4 = impersonated 跑通、2 = 服务已发布、负数 = 失败步骤）
  *   [2] 当前亮度等级
- * max 是面板驱动的固定上限（kMaxLevel）。注册之后 HUD / `mon.read` / `kern.dagu_mon_read`
+ * max 是面板驱动的固定上限（kMaxLevel）。注册之后 HUD / `hwmon.read` / `kern.hw_mon_read`
  * 都读同一批值，不需要新的 sysctl OID。
  * ------------------------------------------------------------------------------------------- */
 namespace {
@@ -67,16 +67,16 @@ BOOL gBlMonNodesRegistered;
  * 锁外被调用（注册中心的纪律），所以这里可以直接走 I2C 写面板。 */
 INT32 BlWriteLevel(VOID *, const CHAR8 *val, UINTN len)
 {
-    if (val == nullptr || len == 0u || len > 4u) return DAGU_MON_EINVAL;
+    if (val == nullptr || len == 0u || len > 4u) return HW_MON_EINVAL;
     UINT32 level = 0u;
     for (UINTN i = 0; i < len; ++i) {
-        if (val[i] < '0' || val[i] > '9') return DAGU_MON_EINVAL;
+        if (val[i] < '0' || val[i] > '9') return HW_MON_EINVAL;
         level = level * 10u + static_cast<UINT32>(val[i] - '0');
     }
-    if (level > 2047u) return DAGU_MON_ERANGE;
-    if (!dagu_bl_set_brightness(level)) return DAGU_MON_EIO;
+    if (level > 2047u) return HW_MON_ERANGE;
+    if (!dagu_bl_set_brightness(level)) return HW_MON_EIO;
     __atomic_store_n(&dagu_backlight_stats[2], static_cast<INT32>(level), __ATOMIC_RELAXED);
-    return DAGU_MON_OK;
+    return HW_MON_OK;
 }
 
 static VOID RegisterBacklightMonitorNodes()
@@ -88,29 +88,30 @@ static VOID RegisterBacklightMonitorNodes()
         const CHAR8 *path;
         const CHAR8 *unit;
         UINT32 level;
-        DaguMonReadU64Fn fn;
-        DaguMonWriteFn write;
+        HwMonReadU64Fn fn;
+        HwMonWriteFn write;
         UINT8 perms;
     };
-    /* 背光正式并入 disp 组：level 是唯一可写节点（RW/BASIC），max 是 DETAIL，stage 是 DEBUG。 */
+    /* 背光正式并入 disp 组：level 是唯一可写节点（RW/BASIC），max 也是 BASIC（静态常量 2047，
+     * 零运行时开销，消费者要用它算亮度百分比），stage 是 DEBUG。 */
     const Entry nodes[] = {
-        {"disp.bl.level", "", DAGU_MON_LVL_BASIC, &BlNodeLevel, &BlWriteLevel, DAGU_MON_PERM_RW},
-        {"disp.bl.max", "", DAGU_MON_LVL_DETAIL, &BlNodeMax, nullptr, DAGU_MON_PERM_R},
-        {"disp.bl.stage", "", DAGU_MON_LVL_DEBUG, &BlNodeStage, nullptr, DAGU_MON_PERM_R},
+        {"disp.bl.level", "", HW_MON_LVL_BASIC, &BlNodeLevel, &BlWriteLevel, HW_MON_PERM_RW},
+        {"disp.bl.max", "", HW_MON_LVL_BASIC, &BlNodeMax, nullptr, HW_MON_PERM_R},
+        {"disp.bl.stage", "", HW_MON_LVL_DEBUG, &BlNodeStage, nullptr, HW_MON_PERM_R},
     };
     for (UINTN i = 0; i < sizeof(nodes) / sizeof(nodes[0]); ++i) {
-        DaguMonNodeDesc desc{};
+        HwMonNodeDesc desc{};
         desc.path = nodes[i].path;
         desc.group = "disp";
         desc.unit = nodes[i].unit;
-        desc.kind = DAGU_MON_PULL;
+        desc.kind = HW_MON_PULL;
         desc.level = nodes[i].level;
         desc.perms = nodes[i].perms;
         desc.read_u64_fn = nodes[i].fn;
         desc.write_fn = nodes[i].write;
         desc.read_fn = nullptr;
         desc.ctx = nullptr;
-        (void)dagu_mon_register(&desc);
+        (void)hw_mon_register(&desc);
     }
 }
 

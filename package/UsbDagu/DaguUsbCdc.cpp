@@ -30,9 +30,9 @@
 
 #include "DaguUsbCdc.h"
 
-#include "monitor/DaguMonitor.h"
-#include "monitor/core/KlogRing.h"
-#include "monitor/hud/DaguHud.h"
+#include "hwmonitor/HWMonitor.h"
+#include "hwmonitor/core/KlogRing.h"
+#include "hwmonitor/hud/DaguHud.h"
 #include "DaguUsbHw.h"
 // The shared RPMh layer (package/qcom/rpmh): the AOP cmd-db parser, the leased Active TCS
 // slots of APPS RSC DRV-2 and the per-client ARC aggregation. UsbDagu, Media/Audio and
@@ -125,7 +125,7 @@ VOID proc_name(INT32 pid, CHAR8 *buf, INT32 size);
 // bsd/sys/msgbuf.h MSG_MAGIC. Validated before any other field is trusted: it proves the
 // pointer really addresses XNU's msgbuf rather than a stale address that happens to be readable.
 // msg_bufr belongs to the kernel's own dmesg reader and is declared only to keep the offsets.
-#define DAGU_KLOG_MSG_MAGIC 0x063061
+#define HW_MON_KLOG_MSG_MAGIC 0x063061
 struct daguKlogMsgbuf {
     INT32 msg_magic;
     INT32 msg_size;
@@ -454,8 +454,8 @@ extern "C" BOOL dagu_gpu_get_v116_stats(UINT64 *cp_sw, UINT64 *cache_flushes,
                                         UINT64 *status_pub, UINT32 *flags)
     __attribute__((weak_import));
 
-// Layer 2 early boot init (Wave 4 W4-2 / D8-3): when linked, L0 owns dagu_mon_init();
-// fall back to direct dagu_mon_init() if absent from a minimal build.
+// Layer 2 early boot init (Wave 4 W4-2 / D8-3): when linked, L0 owns hw_mon_init();
+// fall back to direct hw_mon_init() if absent from a minimal build.
 extern "C" VOID dagu_board_init_run_early(VOID) __attribute__((weak_import));
 
 static UINT32 gBoardCmdsRegistered = 0u;
@@ -621,9 +621,9 @@ struct DaguUsbHw {
 //     the case does not arise in practice.
 //   * Reading is lock-free and read-only. A racing kprintf can only make one line's tail show
 //     up in the next read; it can never corrupt either party, because nothing here writes.
-// 读者状态搬到 package/common/monitor/core/KlogRing（值类型 reader，可多实例）：控制台与
-// `kern.dagu_mon_log` 各持一份，谁先读都不会改变另一个人看到的字节。这里只留控制台这一份。
-static DaguKlogReader gKlogReader;
+// 读者状态搬到 package/common/hwmonitor/core/KlogRing（值类型 reader，可多实例）：控制台与
+// `kern.hw_mon_log` 各持一份，谁先读都不会改变另一个人看到的字节。这里只留控制台这一份。
+static HwMonKlogReader gKlogReader;
 static UINT64 gKlogLostBytes;
 
 // 控制台的"读最新增量"包装：*cursor 不被本函数修改，下个游标由 reader 给出 —— 与旧的
@@ -634,8 +634,8 @@ static UINT32 daguKlogRead(UINT64 *cursor, CHAR8 *dst, UINT32 maxLen, UINT64 *ou
     UINT64 next = *cursor;
     UINT64 lost = 0;
     UINTN len = 0;
-    const INT32 rc = dagu_klog_read(&gKlogReader, *cursor, dst, maxLen, &next, &lost, &len);
-    if (rc != DAGU_MON_OK) {
+    const INT32 rc = hw_mon_klog_read(&gKlogReader, *cursor, dst, maxLen, &next, &lost, &len);
+    if (rc != HW_MON_OK) {
         *outNext = *cursor;
         return 0;
     }
@@ -5144,7 +5144,7 @@ static VOID daguUsbCatCommand(DaguSession &s, const CHAR8 *args)
 //              context bank, 0xdead000n = the step that refused it (package/NativeUfs-dagu);
 //   disp_dir   native_legacy_formats[5]: the frames the display's own pipes fetched, the count that
 //              proves dpu-scanout=2 is on screen rather than the boot framebuffer.
-// Kept out of dagu_mon_format_kv() on purpose: that line is assembled from the monitor registry's
+// Kept out of hw_mon_format_kv() on purpose: that line is assembled from the HWMonitor registry's
 // nodes (sys.*/cpu.*/mem.*/gpu.*/disp.*/bl.*/vpu.*) and stats.on streams the same line, which must
 // keep its shape. These two board-specific counters get their own line instead of becoming nodes.
 static VOID daguUsbQueueDirectScanoutLine(DaguUsbReplyRing &reply)
@@ -5171,7 +5171,7 @@ static VOID daguUsbQueueDirectScanoutLine(DaguUsbReplyRing &reply)
 //   errs/hangs       bit9 CP_HW_ERROR / bit23 RBBM_HANG_DETECT events the ISR latched
 //   seen             OR of every RBBM_INT_0_STATUS it acknowledged
 // Same shape and the same reason as daguUsbQueueDirectScanoutLine: kept out of the streaming
-// `STATS v=1 ...` line, whose shape is pinned by the monitor ABI. No symbol, no line.
+// `STATS v=3 ...` line, whose shape is pinned by the HWMonitor ABI. No symbol, no line.
 static VOID daguUsbQueueGpuIrqLine(DaguUsbReplyRing &reply)
 {
     if (!&dagu_gpu_get_irq_stats) return;
@@ -5199,8 +5199,8 @@ static VOID daguUsbQueueGpuIrqLine(DaguUsbReplyRing &reply)
 //   drain_us/max  排空耗时累计与峰值（微秒）：累计 ÷ vm_sw 是均值，峰值单独看抖动
 //   wptr_w        wptr 重写次数（ABORT/挂死恢复路径）
 //   wptr_ret/fail 重写重试与最终失败次数：fail 非 0 = 这条恢复路径已经不可靠
-// 和 GPU-IRQ 行同样的理由留在流式 `STATS v=1 ...` 之外：符号不在就整行不出现，
-// 行数不固定，所以不进 monitor 的定长 ABI。
+// 和 GPU-IRQ 行同样的理由留在流式 `STATS v=3 ...` 之外：符号不在就整行不出现，
+// 行数不固定，所以不进 HWMonitor 的定长 ABI。
 static VOID daguUsbQueueGpuPerfLine(DaguUsbReplyRing &reply)
 {
     if (!&dagu_gpu_get_perf_stats) return;
@@ -5226,7 +5226,7 @@ static VOID daguUsbQueueGpuPerfLine(DaguUsbReplyRing &reply)
 //   retire/stat  退休 pass 次数 / SharedStatus seqlock 发布次数
 //   flags        提供方给出的特性开关快照
 // 与 GPU-IRQ / GPU-PERF 同一约定：符号不在或快照无效就整行不出现，行数不定长，
-// 因此留在流式 `STATS v=1 ...` 的定长 ABI 之外（只有一次性 `stats` 会打）。
+// 因此留在流式 `STATS v=3 ...` 的定长 ABI 之外（只有一次性 `stats` 会打）。
 static VOID daguUsbQueueGpuV116Line(DaguUsbReplyRing &reply)
 {
     if (!&dagu_gpu_get_v116_stats) return;
@@ -5340,7 +5340,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
                  s.hw.configured, s.hw.bulkMps, s.hw.lineState & 1u,
                  static_cast<unsigned long long>(gKlogLostBytes));
         s.reply.writeStr(buf);
-        const bool klogOk = msgbufp && msgbufp->msg_magic == DAGU_KLOG_MSG_MAGIC &&
+        const bool klogOk = msgbufp && msgbufp->msg_magic == HW_MON_KLOG_MSG_MAGIC &&
                             msgbufp->msg_bufc && msgbufp->msg_size > 0;
         snprintf(buf, sizeof(buf),
                  "[usb] KLOG: valid=%u size=%d bufx=%d consumed=%llu lost=%llu streaming=%u\r\n",
@@ -6521,15 +6521,15 @@ static VOID daguUsbThread(VOID *arg, wait_result_t waitResult)
     s->screen.init(static_cast<UINT8 *>(s->rgbMem->getBytesNoCopy()), kRgbBytes);
 
     dagu_hud_init();
-    // DaguMonitor v2: register the built-in providers (sys.*/cpu.*/mem.*), the "klog" log source
+    // HWMonitor v3: register the built-in providers (sys.*/cpu.*/mem.*), the "klog" log source
     // and the three runtime sysctl OIDs before the console answers anything (`stats` reads the
     // registry). Idempotent: Video's module init usually got there first during bsd_init, and a
     // console that never comes up still leaves the sysctls registered through that path.
-    dagu_klog_reader_init(&gKlogReader);
+    hw_mon_klog_reader_init(&gKlogReader);
     if (dagu_board_init_run_early) {
         dagu_board_init_run_early();
     } else {
-        dagu_mon_init();
+        hw_mon_init();
     }
     dagu_board_cmds_register_all();
     __atomic_store_n(&gBoardCmdsRegistered, 1u, __ATOMIC_RELEASE);

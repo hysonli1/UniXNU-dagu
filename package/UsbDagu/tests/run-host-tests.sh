@@ -7,7 +7,7 @@
 #   2. tests/board_cmds_test.cpp linked against the real Layer 2 board command manifest
 #      (package/board/dagu/DaguBoardCmds.cpp), Layer 0 registry (DaguCmdRegistry.cpp),
 #      and hosted DebugUtil (DebugUtil/DebugTrace/DebugConsole):
-#      verifies all 11 external command families, USB fallthrough for log/replay/log.on/log.off,
+#      verifies all 12 external command families, USB fallthrough for log/replay/log.on/log.off,
 #      rtc.* parsing/refusal/help, unknown command rejection, and help/features emission.
 #   3. C11 header probe + macho_gate.py zero-ctor / export gate on DaguBoardCmds.o.
 #   4. Weak-absent link probe verifying absent optional archives are skipped cleanly and
@@ -65,7 +65,7 @@ if [ -z "$MUX_CHECKS" ]; then
     exit 1
 fi
 
-echo "== usb: DaguBoardCmds + DaguCmdRegistry dispatch across all 11 external families"
+echo "== usb: DaguBoardCmds + DaguCmdRegistry dispatch across all 12 external families"
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $COMMON_FLAGS $CODESIGN_FLAG -std=gnu++2b \
     -DDEBUGUTIL_HOSTED \

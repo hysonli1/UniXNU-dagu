@@ -14,13 +14,14 @@
  * Linking remains valid if any optional archive is omitted from CONFIG_XNU_EXTRA_LD_ARCHIVES:
  * unresolved weak_import symbols evaluate to NULL and are skipped cleanly by DaguInitTable
  * because every optional entry carries DAGU_INIT_FLAG_OPTIONAL. */
-extern "C" VOID dagu_mon_init(VOID) __attribute__((weak_import));
+extern "C" VOID hw_mon_init(VOID) __attribute__((weak_import));
 extern "C" VOID native_keystore_probe(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_backlight_probe(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_usb_debug_probe(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_touch_probe(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_buttons_probe(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_sensors_probe(VOID) __attribute__((weak_import));
+extern "C" VOID dagu_battery_probe(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_audio_probe(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_charging_init(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_bt_probe_init(VOID) __attribute__((weak_import));
@@ -49,21 +50,22 @@ VOID daguAppsSmmuAdoptHook(VOID)
 VOID RegisterManifest(const DaguBoardInitHooks *hooks)
 {
     const DaguInitEntry entries[DAGU_BOARD_INIT_HOOK_COUNT] = {
-        /* DAGU_INIT_L0_CORE — D8-3: explicit monitor init before any consumer/early service. */
-        { "monitor",         DAGU_INIT_L0_CORE,        10u,  hooks->monitor,         DAGU_INIT_FLAG_OPTIONAL },
+        /* DAGU_INIT_L0_CORE — D8-3: explicit HWMonitor init before any consumer/early service. */
+        { "hwmon",           DAGU_INIT_L0_CORE,        10u,  hooks->monitor,         DAGU_INIT_FLAG_OPTIONAL },
 
         /* DAGU_INIT_L1_SOC — A5 & R2: adopt Apps SMMU and lock firmware translating banks. */
         { "apps_smmu_adopt", DAGU_INIT_L1_SOC,         10u,  hooks->apps_smmu_adopt, DAGU_INIT_FLAG_NONE     },
 
         /* DAGU_INIT_L4_PERIPHERALS — exact proven cold-boot sequence.
-         * A3: sensors stages DaguSensorHid serially before its poll thread; charging runs
-         * strictly after sensors so battery temperature from the fuel gauge is ready. */
+         * A3: sensors stages DaguSensorHid serially before its poll thread; battery probes at prio 65
+         * so the first charging pass can read power.battery.temp_deci_c; charging then runs at prio 80. */
         { "keystore",        DAGU_INIT_L4_PERIPHERALS, 10u,  hooks->keystore,        DAGU_INIT_FLAG_OPTIONAL },
         { "backlight",       DAGU_INIT_L4_PERIPHERALS, 20u,  hooks->backlight,       DAGU_INIT_FLAG_OPTIONAL },
         { "usb_debug",       DAGU_INIT_L4_PERIPHERALS, 30u,  hooks->usb_debug,       DAGU_INIT_FLAG_OPTIONAL },
         { "touch",           DAGU_INIT_L4_PERIPHERALS, 40u,  hooks->touch,           DAGU_INIT_FLAG_OPTIONAL },
         { "buttons",         DAGU_INIT_L4_PERIPHERALS, 50u,  hooks->buttons,         DAGU_INIT_FLAG_OPTIONAL },
         { "sensors",         DAGU_INIT_L4_PERIPHERALS, 60u,  hooks->sensors,         DAGU_INIT_FLAG_OPTIONAL },
+        { "battery",         DAGU_INIT_L4_PERIPHERALS, 65u,  hooks->battery,         DAGU_INIT_FLAG_OPTIONAL },
         { "audio",           DAGU_INIT_L4_PERIPHERALS, 70u,  hooks->audio,           DAGU_INIT_FLAG_OPTIONAL },
         { "charging",        DAGU_INIT_L4_PERIPHERALS, 80u,  hooks->charging,        DAGU_INIT_FLAG_OPTIONAL },
         { "bluetooth",       DAGU_INIT_L4_PERIPHERALS, 90u,  hooks->bluetooth,       DAGU_INIT_FLAG_OPTIONAL },
@@ -85,7 +87,8 @@ extern "C" VOID dagu_board_init_set_hooks_for_test(const DaguBoardInitHooks *hoo
     if (hooks == nullptr) {
         const DaguBoardInitHooks empty = {
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr
         };
         gHostHooks = empty;
         return;
@@ -100,7 +103,7 @@ extern "C" VOID dagu_board_init_register_all(VOID)
     RegisterManifest(&gHostHooks);
 #else
     DaguBoardInitHooks hooks;
-    hooks.monitor         = dagu_mon_init;
+    hooks.monitor         = hw_mon_init;
     hooks.apps_smmu_adopt = daguAppsSmmuAdoptHook;
     hooks.keystore        = native_keystore_probe;
     hooks.backlight       = dagu_backlight_probe;
@@ -108,6 +111,7 @@ extern "C" VOID dagu_board_init_register_all(VOID)
     hooks.touch           = dagu_touch_probe;
     hooks.buttons         = dagu_buttons_probe;
     hooks.sensors         = dagu_sensors_probe;
+    hooks.battery         = dagu_battery_probe;
     hooks.audio           = dagu_audio_probe;
     hooks.charging        = dagu_charging_init;
     hooks.bluetooth       = dagu_bt_probe_init;

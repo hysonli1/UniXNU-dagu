@@ -5,7 +5,7 @@
  * Layer 0's deterministic L0..L6 boot registry (package/common/init/DaguInitTable.h):
  *
  *   DAGU_INIT_L0_CORE:
- *     prio 10   "monitor"         -> dagu_mon_init                  [D8-3, optional/weak]
+ *     prio 10   "hwmon"           -> hw_mon_init                    [D8-3, optional/weak]
  *
  *   DAGU_INIT_L1_SOC:
  *     prio 10   "apps_smmu_adopt" -> QcomAppsSmmu::Adopt()          [A5 & R2, mandatory]
@@ -17,6 +17,7 @@
  *     prio 40   "touch"           -> dagu_touch_probe               [optional/weak]
  *     prio 50   "buttons"         -> dagu_buttons_probe             [optional/weak]
  *     prio 60   "sensors"         -> dagu_sensors_probe             [A3, optional/weak]
+ *     prio 65   "battery"         -> dagu_battery_probe             [before charging, optional/weak]
  *     prio 70   "audio"           -> dagu_audio_probe               [optional/weak]
  *     prio 80   "charging"        -> dagu_charging_init             [after sensors, optional/weak]
  *     prio 90   "bluetooth"       -> dagu_bt_probe_init             [optional/weak]
@@ -27,8 +28,8 @@
  *     prio 10   "gpu_late_start"  -> dagu_gpu_late_start            [A2, optional/weak]
  *
  * Design invariants:
- *   - Decouples package/Display/DaguDisplayGlue.cpp from all 12 non-display boot hooks (D8-4).
- *   - Moves dagu_mon_init() to explicit L0_CORE (D8-3) and QcomAppsSmmu::Adopt() to L1_SOC (A5/R2)
+ *   - Decouples package/Display/DaguDisplayGlue.cpp from all non-display boot hooks (D8-4).
+ *   - Moves hw_mon_init() to explicit L0_CORE (D8-3) and QcomAppsSmmu::Adopt() to L1_SOC (A5/R2)
  *     so UEFI MDSS translating banks are frozen immutable before any driver touches 0x15000000.
  *   - Zero IOKit headers, zero heap allocation, zero static constructors (0 __mod_init_func slots),
  *     types.h widths only, safe before IOWorkLoop exists (R4).
@@ -45,13 +46,13 @@
 extern "C" {
 #endif
 
-#define DAGU_BOARD_INIT_HOOK_COUNT ((UINT32)14u)
+#define DAGU_BOARD_INIT_HOOK_COUNT ((UINT32)15u)
 
-/* Idempotently register all 14 dagu board hooks (L0, L1, L4, L6) into DaguInitTable via
+/* Idempotently register all 15 dagu board hooks (L0, L1, L4, L6) into DaguInitTable via
  * dagu_init_register_table(). Safe to call multiple times or before IOWorkLoop exists (R4). */
 VOID dagu_board_init_register_all(VOID);
 
-/* Register all hooks and execute L0_CORE..L1_SOC (monitor + Apps SMMU Adopt).
+/* Register all hooks and execute L0_CORE..L1_SOC (hwmon + Apps SMMU Adopt).
  * Idempotent: safe to invoke from bsd_init / DaguVideoEntry before launchd (A1, A5, D8-3). */
 VOID dagu_board_init_run_early(VOID);
 
@@ -64,9 +65,9 @@ VOID dagu_board_init_run_peripherals(VOID);
  * Must be called strictly after all display and sensor preModLoad/postModLoad staging (A2). */
 VOID dagu_board_init_run_late_gpu(VOID);
 
-/* Full 14-hook table shape; used internally for manifest registration and exposed for host tests. */
+/* Full 15-hook table shape; used internally for manifest registration and exposed for host tests. */
 typedef struct DaguBoardInitHooks {
-    DaguInitFn monitor;            /* L0 prio 10  "monitor"         (D8-3) */
+    DaguInitFn monitor;            /* L0 prio 10  "hwmon"           (D8-3) */
     DaguInitFn apps_smmu_adopt;    /* L1 prio 10  "apps_smmu_adopt" (A5/R2) */
     DaguInitFn keystore;           /* L4 prio 10  "keystore" */
     DaguInitFn backlight;          /* L4 prio 20  "backlight" */
@@ -74,6 +75,7 @@ typedef struct DaguBoardInitHooks {
     DaguInitFn touch;              /* L4 prio 40  "touch" */
     DaguInitFn buttons;            /* L4 prio 50  "buttons" */
     DaguInitFn sensors;            /* L4 prio 60  "sensors"         (A3) */
+    DaguInitFn battery;            /* L4 prio 65  "battery" */
     DaguInitFn audio;              /* L4 prio 70  "audio" */
     DaguInitFn charging;           /* L4 prio 80  "charging" */
     DaguInitFn bluetooth;          /* L4 prio 90  "bluetooth" */

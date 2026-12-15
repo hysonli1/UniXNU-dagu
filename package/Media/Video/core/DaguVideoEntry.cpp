@@ -32,11 +32,11 @@
 // package's host-test include list).
 #include "qcom/rpmh/DaguRpmh.h"
 
-// DaguMonitor v2（package/common/monitor）：本模块把 `vpu.*` 只读视图直接注册进注册中心，
-// 消费者（kern.dagu_mon_read / mon.* / HUD）因此不需要任何 video 专属 sysctl OID。仅在
+// HWMonitor v3（package/common/hwmonitor）：本模块把 `vpu.*` 只读视图直接注册进注册中心，
+// 消费者（kern.hw_mon_read / hwmon.* / HUD）因此不需要任何 video 专属 sysctl OID。仅在
 // 内核构建可见（host 单测直接 #include 本文件，链接器不接受无定义的 weak 引用）。
 #if defined(KERNEL)
-#include "monitor/DaguMonitor.h"
+#include "hwmonitor/HWMonitor.h"
 #endif
 
 #if defined(DAGU_VIDEO_HOST_TEST)
@@ -606,10 +606,10 @@ extern "C" void dagu_video_module_init(void) {
 
 #if defined(KERNEL)
   // Wave 4 W4-2 (D8-3, A1, A5): bsd_init calls this unconditionally before launchd via
-  // patches/xnu/dagu-video-register.patch. Dispatch L0_CORE (dagu_mon_init) + L1_SOC
+  // patches/xnu/dagu-video-register.patch. Dispatch L0_CORE (hw_mon_init) + L1_SOC
   // (QcomAppsSmmu::Adopt) through the Layer-2 board init manifest when linked, falling back
-  // to dagu_mon_init() in standalone builds without the display/board archive.
-  if (dagu_board_init_run_early) dagu_board_init_run_early(); else dagu_mon_init();
+  // to hw_mon_init() in standalone builds without the display/board archive.
+  if (dagu_board_init_run_early) dagu_board_init_run_early(); else hw_mon_init();
   RegisterVideoMonitorNodes();
 #endif
 
@@ -1444,14 +1444,14 @@ extern "C" BOOL dagu_video_handle_command(const char* cmd, void (*out)(VOID*, co
 
 #if defined(KERNEL)
 // ---------------------------------------------------------------------------------------------
-// DaguMonitor v2: `vpu.*` 只读节点。
+// HWMonitor v3: `vpu.*` 只读节点。
 //
 // 全部复用本文件已有的只读状态：videocc 快照（ReadClockSnapshot）、OPP 表、以及
 // AppleD5500 / VtParavirt 服务计数器（weak，缺档案时自然是 0）。没有第二份真相，也没有
 // 新的 MMIO 访问路径 —— 与 `video.status` / `video.opp` 打印的是同一批数。
 //
-// 注册而不是新增 OID：驱动只调 dagu_mon_register()，`kern.dagu_mon_read` / `mon.read` /
-// `mon.list` / HUD 立刻就看得见，Monitor 核心一行都不用改。
+// 注册而不是新增 OID：驱动只调 hw_mon_register()，`kern.hw_mon_read` / `hwmon.read` /
+// `hwmon.list` / HUD 立刻就看得见，HWMonitor 核心一行都不用改。
 // ---------------------------------------------------------------------------------------------
 namespace {
 
@@ -1543,48 +1543,48 @@ void RegisterNodes()
 {
     /* 型号/活跃/频率/错误数：前端总览的 BASIC 面。
      * OPP 与编解码帧数是 DETAIL；多行诊断行是 DEBUG（只有显式打开才会触发格式化）。 */
-    (void)dagu_mon_register_str("vpu.model", "vpu", "", DAGU_MON_LVL_BASIC,
+    (void)hw_mon_register_str("vpu.model", "vpu", "", HW_MON_LVL_BASIC,
                                 "IRIS2 (AppleD5500 / VtParavirt)");
 
     struct Entry {
         const char* path;
         const char* unit;
         UINT32 level;
-        DaguMonReadU64Fn fn;
+        HwMonReadU64Fn fn;
     };
     const Entry numeric[] = {
-        {"vpu.active", "", DAGU_MON_LVL_BASIC, &VideoNodeActive},
-        {"vpu.freq_mhz", "MHz", DAGU_MON_LVL_BASIC, &VideoNodeMhz},
-        {"vpu.errors", "", DAGU_MON_LVL_BASIC, &VideoNodeErrors},
-        {"vpu.opp", "", DAGU_MON_LVL_DETAIL, &VideoNodeOpp},
-        {"vpu.dec_frames", "", DAGU_MON_LVL_DETAIL, &VideoNodeDecFrames},
-        {"vpu.enc_frames", "", DAGU_MON_LVL_DETAIL, &VideoNodeEncFrames},
+        {"vpu.active", "", HW_MON_LVL_BASIC, &VideoNodeActive},
+        {"vpu.freq_mhz", "MHz", HW_MON_LVL_BASIC, &VideoNodeMhz},
+        {"vpu.errors", "", HW_MON_LVL_BASIC, &VideoNodeErrors},
+        {"vpu.opp", "", HW_MON_LVL_DETAIL, &VideoNodeOpp},
+        {"vpu.dec_frames", "", HW_MON_LVL_DETAIL, &VideoNodeDecFrames},
+        {"vpu.enc_frames", "", HW_MON_LVL_DETAIL, &VideoNodeEncFrames},
     };
     for (UINTN i = 0; i < sizeof(numeric) / sizeof(numeric[0]); ++i) {
-        DaguMonNodeDesc desc{};
+        HwMonNodeDesc desc{};
         desc.path = numeric[i].path;
         desc.group = "vpu";
         desc.unit = numeric[i].unit;
-        desc.kind = DAGU_MON_PULL;
+        desc.kind = HW_MON_PULL;
         desc.level = numeric[i].level;
         desc.read_u64_fn = numeric[i].fn;
-        (void)dagu_mon_register(&desc);
+        (void)hw_mon_register(&desc);
     }
 
-    DaguMonNodeDesc desc{};
+    HwMonNodeDesc desc{};
     desc.group = "vpu";
     desc.unit = "";
-    desc.kind = DAGU_MON_PULL;
+    desc.kind = HW_MON_PULL;
     desc.path = "vpu.opp_name";
-    desc.level = DAGU_MON_LVL_DETAIL;
+    desc.level = HW_MON_LVL_DETAIL;
     desc.read_fn = &VideoNodeOppName;
-    (void)dagu_mon_register(&desc);
+    (void)hw_mon_register(&desc);
 
     /* 多行诊断：只有 DEBUG 打开时才可能被读（掩码关闭时回调根本不会被调用）。 */
     desc.path = "vpu.diag.status";
-    desc.level = DAGU_MON_LVL_DEBUG;
+    desc.level = HW_MON_LVL_DEBUG;
     desc.read_fn = &VideoNodeStatus;
-    (void)dagu_mon_register(&desc);
+    (void)hw_mon_register(&desc);
 }
 
 }  // namespace

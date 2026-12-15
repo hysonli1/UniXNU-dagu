@@ -4,7 +4,7 @@
  * Replaces ad-hoc probe chains inside unrelated drivers (such as DaguDisplayGlue.cpp) with a
  * single deterministic, 7-level boot registry:
  *
- *   L0_CORE           Core Layer 0 services (DebugUtil / DaguMonitor dagu_mon_init)   [D8-3]
+ *   L0_CORE           Core Layer 0 services (DebugUtil / HWMonitor hw_mon_init)   [D8-3]
  *   L1_SOC            SoC authorities (RPMh / SPMI / Clk / TLMM / SMMU Adopt / SCM)   [A5]
  *   L2_STORAGE        Storage bring-up strictly before GPU and disk-dependent users   [A4]
  *   L3_EARLY_SERVICES Early services (e.g. Video / KeyStore before launchd)           [A1]

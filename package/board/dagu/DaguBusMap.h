@@ -9,7 +9,7 @@
  * Provenance (verified directly against live drivers + KonaClkTable.h + stock fdt.dts):
  *   - QUPv3 wrappers: fdt.dts:32860-32865 (wrap0 @ 0x9c0000, SE0 @ 0x980000),
  *                     fdt.dts:33397-33402 (wrap1 @ 0xac0000, SE8 @ 0xa80000)
- *   - Wrap0 SE0  (0x00980000): package/Sensors/dagu/DaguFuelGauge.cpp (BQ27Z561 slave @ 0x55)
+ *   - Wrap0 SE0  (0x00980000): package/Power/battery/fuel/DaguFuelGauge.cpp (BQ27Z561 slave @ 0x55)
  *   - Wrap0 SE1  (0x00984000): package/Media/Audio/amp/DaguAudioAmpProbe.cpp (CS35L41 BR 0x40, BL 0x41)
  *   - Wrap0 SE3  (0x0098C000): package/Media/Audio/amp/DaguAudioAmpProbe.cpp (CS35L41 TL 0x41, TR 0x43)
  *   - Wrap0 SE4  (0x00990000): package/Touch/DaguTouchBoard.h (Himax HX83121A SPI 4 MHz, mode 3)
@@ -17,7 +17,7 @@
  *                              silicon U2: se6=0x998000 fw=0x00000203 protocol=2, SPI 607 / INTID 639)
  *   - Wrap1 SE1  (0x00A84000, global SE9):  package/Backlight/DualKtz8866.cpp (KTZ8866 B @ 0x11)
  *   - Wrap1 SE3  (0x00A8C000, global SE11): package/Backlight/DualKtz8866.cpp (KTZ8866 A @ 0x11)
- *   - Wrap1 SE5  (0x00A94000, global SE13): package/Sensors/dagu/DaguFuelGauge.cpp (BQ27Z561 master @ 0x55)
+ *   - Wrap1 SE5  (0x00A94000, global SE13): package/Power/battery/fuel/DaguFuelGauge.cpp (BQ27Z561 master @ 0x55)
  *   - PCIe0:     package/Wifi/DaguWifiBoard.h (PARF/PHY/DBI/ELBI/ATU/CFG/MEM + QCOM_GCC_VOTE_PCIE0_ALL)
  *   - SoundWire: package/Media/Audio/dsp/DaguSwrWcd.cpp + board/DaguAudioBoard.h (swr2 @ 0x03230000)
  *

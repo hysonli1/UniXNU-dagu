@@ -57,6 +57,11 @@ archives         = [
   "dagu/dagu-gpu-a650-gmu.py --no-carrier",
   "dagu/dagu-gpu-accelerator.py --no-carrier",
   "dagu/dagu-power-platform.py",
+  # SM8250-AC EPSS CPU frequency (package/Performance/epss -> build/dagu-epss/libDaguEpss.a).
+  # dagu_epss_init is a weak import from Power/platform/DaguPlatformReset.cpp and
+  # dagu_epss_handle_command a weak import from the console manifest, so the archive is
+  # force-loaded (see configs/dagu_defconfig). It publishes through HWMonitor.
+  "dagu/dagu-epss.py",
   "build-verified-root-probe.py --component os --include-systemos",
   "build-libpthread-kernel.py",
   "component:AppleKeyStoreState",
@@ -65,9 +70,14 @@ archives         = [
   "dagu/dagu-usb.py",
   "dagu/dagu-sensors.py",
   "dagu/dagu-media-audio.py",
+  # Battery stack (package/Power/battery -> build/dagu-battery/libDaguBattery.a): fuel gauge,
+  # PM8150B smb5 snapshot, IOPMPowerSource and the `battery.*` console family. dagu_battery_probe
+  # is the L4 prio-65 board hook and charging (below) reads its `power.battery.temp_deci_c` slot;
+  # the archive is force-loaded like the sensors/charging archives (all entry points are weak).
+  "dagu/dagu-battery.py",
   # M5 charging: package/Power/charging/DaguCharging.cpp -> build/dagu-charging/libDaguCharging.a.
-  # Runs after dagu-sensors.py only so a full build amortises the XNU compile record the same way;
-  # the two archives are independent (the charger weak-imports the sensor hub's temperature hook).
+  # Runs after the battery archive, whose `power.battery.temp_deci_c` HWMonitor slot the charger
+  # reads (10 s freshness window); the archives stay independent at build time.
   "dagu/dagu-charging.py",
   # M5 Bluetooth Phase A: package/Bluetooth/DaguBtProbe.cpp -> build/dagu-bluetooth/libDaguBluetooth.a.
   # One TU, two plain-C entry points (dagu_bt_probe_init / dagu_bt_handle_command); it owns no other
@@ -155,7 +165,7 @@ kernel_args     = [
   "dagu-usb-id=apple",
   "dagu-sensors=15",
   "dagu-audio=3",
-  # SM8250-AC EPSS CPU frequency (package/Power/DaguEpss.cpp, `cpu.freq` / `cpu.lut` on this console).
+  # SM8250-AC EPSS CPU frequency (package/Performance/epss/DaguEpss.cpp, `cpu.freq` / `cpu.lut`).
   # v53 proved the hardware shape in probe mode: every normal LUT row carries the logical core_count
   # flag 4 on all three clusters (little 17/17 rows 300-1805 MHz, big 18/18 rows 710-2419 MHz, prime
   # cc=0x18 = 4 plus the cc=3 rows qcom-cpufreq-hw.c:484 skips), and a big-cluster write verified end

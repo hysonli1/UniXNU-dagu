@@ -3,7 +3,7 @@
  *
  * Verifies:
  *   - Registration and dispatch routing for all 12 dagu console command families:
- *     log, trace, hud, mon, sensor, audio, cpu, chg, bt, wifi, video, rtc.
+ *     log, trace, hud, hwmon, sensor, audio, cpu, chg, bt, wifi, video, rtc.
  *   - Leading whitespace skipping during prefix matching while passing original `cmd` verbatim.
  *   - Longest-prefix priority (e.g. `usb.mux.` over `usb.`, `log.on` over `log.`).
  *   - Comma-separated multi-prefix and exact-token matching (`log,replay` vs `log.`).
@@ -97,7 +97,7 @@ static const CHAR8 *g_lastRawCmd;
 DEFINE_FAMILY_HANDLER(hdlLog,    "log")
 DEFINE_FAMILY_HANDLER(hdlTrace,  "trace")
 DEFINE_FAMILY_HANDLER(hdlHud,    "hud")
-DEFINE_FAMILY_HANDLER(hdlMon,    "mon")
+DEFINE_FAMILY_HANDLER(hdlHwMon,  "hwmon")
 DEFINE_FAMILY_HANDLER(hdlSensor, "sensor")
 DEFINE_FAMILY_HANDLER(hdlAudio,  "audio")
 DEFINE_FAMILY_HANDLER(hdlCpu,    "cpu")
@@ -131,7 +131,7 @@ static VOID testTwelveDaguFamilies(VOID)
         { "log",    "log.",    "log.level / log.status / log.help",    "log.help log.level log.status", hdlLog,    "log.status",         "log:log.status" },
         { "trace",  "trace.",  "trace.on / trace.dump / trace.help",   "trace.on trace.dump trace.help",hdlTrace,  "trace.dump 32",      "trace:trace.dump 32" },
         { "hud",    "hud.",    "hud.on / hud.off / hud.pos / hud.help","hud.on hud.off hud.pos",        hdlHud,    "hud.pos tr",         "hud:hud.pos tr" },
-        { "mon",    "mon.",    "mon.list / mon.read / mon.log",        "mon.list mon.read mon.log",     hdlMon,    "mon.list gpu",       "mon:mon.list gpu" },
+        { "hwmon",  "hwmon.",  "hwmon.list / hwmon.read / hwmon.log",  "hwmon.list hwmon.read hwmon.log", hdlHwMon, "hwmon.list gpu",     "hwmon:hwmon.list gpu" },
         { "sensor", "sensor.", "sensor.status / sensor.lid",           "sensor.status sensor.lid",      hdlSensor, "sensor.lid open",    "sensor:sensor.lid open" },
         { "audio",  "audio.",  "audio.survey / audio.amp",             "audio.survey audio.amp",        hdlAudio,  "audio.survey run",   "audio:audio.survey run" },
         { "cpu",    "cpu.",    "cpu.freq / cpu.lut",                   "cpu.freq cpu.lut",              hdlCpu,    "cpu.lut 0",          "cpu:cpu.lut 0" },

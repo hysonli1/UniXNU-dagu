@@ -54,7 +54,10 @@
 // reads it (opt=0x03) so a boot can see it was left alone.
 //
 // Zero IOKit, zero XNU, zero libc, zero allocation, zero global state: every function here is a pure
-// transformation of its arguments, which is what lets package/Power/charging/tests drive the whole
+// transformation of its arguments -- with exactly one read-only exception, daguChargingReadBatteryTemp(),
+// which pulls the pack temperature out of the HWMonitor value slot package/Power/battery publishes. That
+// is a memory read of one registry slot, not hardware: no lock is taken on this side and nothing blocks.
+// It is what lets package/Power/charging/tests drive the whole
 // policy -- four CC classes, the SDP 500 mA floor, the 3000 mA hard clamp, both JEITA directions and
 // their hysteresis, and an end-to-end run against a fake SPMI device -- without a kernel or a board.
 //
@@ -67,6 +70,9 @@
 #define DAGU_CHARGING_CORE_H
 
 #include "types.h"
+/* package/common/hwmonitor: the battery temperature this core reads (see the temperature node below).
+ * A pure C ABI header -- types.h only, no IOKit -- so this core stays host-testable. */
+#include "hwmonitor/HWMonitor.h"
 
 // ---------------------------------------------------------------------------------------------
 // Limits. Everything the module can ask for is bounded by these, and the encoders clamp to the
@@ -372,6 +378,46 @@ static inline BOOL daguChargingTempPlausible(INT32 tempDeciC)
 {
     return tempDeciC >= DAGU_CHG_TEMP_PLAUSIBLE_MIN_DECIC &&
            tempDeciC <= DAGU_CHG_TEMP_PLAUSIBLE_MAX_DECIC;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The battery temperature: one HWMonitor value slot, read with a freshness window.
+//
+// It used to be a weak import of package/Sensors' dagu_sensor_get_battery_temp_dc(). That made the
+// charger's software JEITA depend on the sensor hub's poll thread (and on the hub's snapshot lock), which
+// is exactly the coupling the package/Power/battery split removes. The authority is now the slot the
+// battery stack publishes from its own 2 s collection round:
+//
+//   power.battery.temp_deci_c   0.1 degC  I64  BASIC  group `power`
+//
+// and this side only accepts one answer: HW_MON_OK. HW_MON_ESTALE (the slot is older than the window
+// below, or the gauge failed and the hub invalidated it) and HW_MON_ENOENT (no battery stack in this
+// build) are both "no temperature": the caller then uses the temp-na row (both rails 1500 mA) instead of
+// guessing. That is the whole safety argument -- a stale or absent reading can only cost charge speed, it
+// can never walk past the 0 C / 48 C suspend lines.
+//
+// 10 s = five collection rounds of the battery hub. Short enough that a dead gauge stops steering the
+// charger within one thermal time constant, long enough that one missed I2C pass does not trip JEITA.
+#define DAGU_CHG_TEMP_NODE "power.battery.temp_deci_c"
+#define DAGU_CHG_TEMP_MAX_AGE_MS 10000U
+
+// True only when a *fresh* and plausible temperature was read. `maxAgeMs` is a parameter rather than the
+// constant alone so the host test can drive the real registry's clock across the window boundary without
+// sleeping for ten seconds; production always passes DAGU_CHG_TEMP_MAX_AGE_MS.
+static inline BOOL daguChargingReadBatteryTemp(INT32 *outDeciC, UINT64 maxAgeMs)
+{
+    if (outDeciC == NULL) {
+        return false;
+    }
+    INT64 value = 0;
+    if (hw_mon_read_i64_fresh(DAGU_CHG_TEMP_NODE, maxAgeMs, &value, NULL) != HW_MON_OK) {
+        return false;
+    }
+    if (!daguChargingTempPlausible((INT32)value)) {
+        return false;
+    }
+    *outDeciC = (INT32)value;
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------

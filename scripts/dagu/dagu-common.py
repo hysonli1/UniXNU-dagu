@@ -2,7 +2,7 @@
 """Build the device-common module: the Layer 0 shared services every other module links.
 
 Layer 0 means "owns no hardware engine": the logger (package/common/DebugUtil), the MMIO
-window authority (package/common/mmio) and the monitor family (package/common/monitor).  The
+window authority (package/common/mmio) and the HWMonitor family (package/common/hwmonitor).  The
 SoC-wide register authorities are *Layer 1* and live in their own archive,
 build/dagu-qcom/libDaguQcom.a (scripts/dagu/dagu-qcom.py): RPMh, the SPMI v5 bus, GCC, TLMM,
 the three GENI blocks, and Wave 2's SCM/PAS/MDT plus the SMEM/SMP2P/GLINK/QMP IPC quartet.
@@ -11,7 +11,7 @@ shared hardware, so each has to exist exactly once in the kernel -- which is now
 an archive boundary instead of as a comment.
 
 Every translation unit is compiled separately -- the console command parser, the trace ring and
-each monitor unit stay independent objects so a target only pulls in what it calls -- and all of
+each HWMonitor unit stay independent objects so a target only pulls in what it calls -- and all of
 them go into one archive:
 
     build/dagu-common/DebugUtil.o
@@ -20,13 +20,13 @@ them go into one archive:
     build/dagu-common/DaguCmdRegistry.o          (package/common/DebugUtil)
     build/dagu-common/DaguMmio.o                 (package/common/mmio)
     build/dagu-common/DaguInitTable.o            (package/common/init)
-    build/dagu-common/DaguNodeRegistry.o        (package/common/monitor/core)
-    build/dagu-common/KlogRing.o                (package/common/monitor/core)
-    build/dagu-common/DaguLogHub.o              (package/common/monitor/core)
-    build/dagu-common/DaguMonConsole.o          (package/common/monitor/export)
-    build/dagu-common/DaguDiagSysctl.o          (package/common/monitor/export)
-    build/dagu-common/DaguSysProviders.o        (package/common/monitor/providers)
-    build/dagu-common/DaguHud.o                 (package/common/monitor/hud)
+    build/dagu-common/HwMonRegistry.o           (package/common/hwmonitor/core)
+    build/dagu-common/KlogRing.o                (package/common/hwmonitor/core)
+    build/dagu-common/HwMonLogHub.o             (package/common/hwmonitor/core)
+    build/dagu-common/HwMonSysctl.o             (package/common/hwmonitor/export)
+    build/dagu-common/HwMonConsole.o            (package/common/hwmonitor/export)
+    build/dagu-common/HwMonSysProviders.o       (package/common/hwmonitor/providers)
+    build/dagu-common/DaguHud.o                 (package/common/hwmonitor/hud)
     build/dagu-common/DaguFatFs.o               (package/common/fs, plain C)
     build/dagu-common/libDaguCommon.a   (ar rcs over all fourteen)
 
@@ -43,7 +43,7 @@ cheap place to catch it.
 This archive is a first-class bottom library, not a passenger in the GPU one.  It is listed
 first in configs/dagu_defconfig CONFIG_XNU_EXTRA_LD_ARCHIVES
 (-Wl,-force_load,{tree}/build/dagu-common/libDaguCommon.a), immediately followed by
-libDaguQcom.a, so the kernel gets exactly one copy of the logger, one copy of the monitor family
+libDaguQcom.a, so the kernel gets exactly one copy of the logger, one copy of the HWMonitor family
 and one copy of each register authority.  It used to be expanded member-by-member into
 libDaguA650Gmu.a, which made every new TU here ride inside the GPU archive;
 scripts/dagu/dagu-gpu-a650-gmu.py no longer merges it, and a new Layer 0 file under
@@ -61,11 +61,11 @@ check-modules.py checks the whole force-load set for duplicate strong definition
 The kernel compile records are the same ones every component uses, so flags, defines and
 include paths stay identical to the kernel build.
 
-DaguMonitor v2 (package/common/monitor) rides here too: the registry, the klog
-reader, the log hub, the `mon.*` console family, the three runtime sysctls, the
+HWMonitor v3 (package/common/hwmonitor) rides here too: the registry, the klog
+reader, the log hub, the `hwmon.*` console family, the three runtime sysctls, the
 built-in sys/cpu/mem providers and the GOP HUD. Drivers register their own nodes
-by calling `dagu_mon_register*()`; no script change is needed to add one, which
-is the whole point of the registry. The monitor TUs keep the console's relaxed
+by calling `hw_mon_register*()`; no script change is needed to add one, which
+is the whole point of the registry. The HWMonitor TUs keep the console's relaxed
 warning set (they write MMIO through volatile pointers and the kernel record
 defines `volatile=__volatile`), and every one of them is gated for "0 static
 constructors" below.
@@ -112,10 +112,31 @@ CMD_REQUIRED = (
     "dagu_cmd_emit_features",
 )
 
-# The monitor TUs were compiled with this relaxed set inside dagu-usb.py before the move:
+# HWMonitor v3's public surface (package/common/hwmonitor): drivers hold handles and the console,
+# the five sysctl OIDs, the HUD and diagd all resolve through these symbols. The archive is
+# force-loaded, so an upstream rename would still link and then silently no-op at runtime.
+HW_MON_REQUIRED = (
+    "hw_mon_register_value",
+    "hw_mon_register",
+    "hw_mon_register_str",
+    "hw_mon_publish_u64",
+    "hw_mon_read",
+    "hw_mon_list",
+    "hw_mon_format_kv",
+    "hw_mon_write",
+    "hw_mon_set_mask",
+    "hw_mon_log_register",
+    "hw_mon_log_read",
+    "hw_mon_init",
+    "hw_mon_handle_command",
+    "hw_mon_klog_reader_init",
+    "hw_mon_klog_read",
+)
+
+# The HWMonitor TUs were compiled with this relaxed set inside dagu-usb.py before the move:
 # MMIO reads through volatile pointers, C99 designators in the fixed tables, and the
 # kernel record's `-D volatile=__volatile` make the C++20 deprecation warnings noisy.
-MONITOR_FLAGS = [
+HWMON_FLAGS = [
     "-Wno-c99-designator",
     "-Wno-reorder-init-list",
     "-Wno-deprecated-declarations",
@@ -188,7 +209,7 @@ def main():
             raise SystemExit(f"compile record missing: {record_path} (build the kernel once)")
         records[label] = json.loads(record_path.read_text().strip().rstrip(","))
 
-    monitor = device / "package/common/monitor"
+    hwmonitor = device / "package/common/hwmonitor"
     sources = [device / "package/common/DebugUtil" / name
                for name in ("DebugUtil.cpp", "DebugTrace.cpp", "DebugConsole.cpp",
                             "DaguCmdRegistry.cpp")]
@@ -202,16 +223,16 @@ def main():
     # is what makes that a boundary instead of a convention. Do not add them back: a second
     # DaguRpmh.o here and in libDaguQcom.a is two owners of the RPMh TCS slots, and
     # dagu-qcom.py fails the build when the two archives define the same strong symbol.
-    monitor_sources = [
-        monitor / "core" / "DaguNodeRegistry.cpp",
-        monitor / "core" / "KlogRing.cpp",
-        monitor / "core" / "DaguLogHub.cpp",
-        monitor / "export" / "DaguMonConsole.cpp",
-        monitor / "export" / "DaguDiagSysctl.cpp",
-        monitor / "providers" / "DaguSysProviders.cpp",
-        monitor / "hud" / "DaguHud.cpp",
+    hwmonitor_sources = [
+        hwmonitor / "core" / "HwMonRegistry.cpp",
+        hwmonitor / "core" / "KlogRing.cpp",
+        hwmonitor / "core" / "HwMonLogHub.cpp",
+        hwmonitor / "export" / "HwMonSysctl.cpp",
+        hwmonitor / "export" / "HwMonConsole.cpp",
+        hwmonitor / "providers" / "HwMonSysProviders.cpp",
+        hwmonitor / "hud" / "DaguHud.cpp",
     ]
-    sources.extend(monitor_sources)
+    sources.extend(hwmonitor_sources)
     # The one C unit: a pure FAT16/FAT32 reader with no IOKit, no MMIO and no file-scope
     # state. It is in Layer 0 because it owns nothing -- the caller hands it a block-read
     # callback -- and every loader that needs firmware off the boot volume uses the same copy.
@@ -243,7 +264,7 @@ def main():
         check_types_h(records["C"], C_FLAGS + includes + quote_includes, "C", Path(work))
 
     units = [(source, records["C++"], FLAGS + includes
-              + (MONITOR_FLAGS if source in monitor_sources else []))
+              + (HWMON_FLAGS if source in hwmonitor_sources else []))
              for source in sources if source is not fat]
     units.append((fat, records["C"], C_FLAGS + includes + quote_includes))
 
@@ -264,7 +285,7 @@ def main():
                    check=True)
 
     # Every object keeps the same promise: no code runs at load time. DaguMmio maps windows on
-    # demand, the console and the monitor family are called by their first user, and the archive
+    # demand, the console and the HWMonitor family are called by their first user, and the archive
     # is force-loaded -- a load-time initializer would run before the registry it publishes can
     # exist, and before the window it needs is mapped. Checked on the objects, before `ar` hides
     # them inside the archive.
@@ -286,10 +307,11 @@ def main():
             raise SystemExit(f"DaguCommon: {obj.name} defines static constructor(s): "
                              + ", ".join(ctors[:8]))
 
-    # The archive is force-loaded, so a caller's `extern "C"` reference to the FAT reader,
-    # boot init table, or console command registry resolves whether or not an upstream rename
-    # silently moved an entry point; check all required public exports by name.
-    required = list(FAT_REQUIRED) + list(INIT_REQUIRED) + list(CMD_REQUIRED)
+    # The archive is force-loaded, so a caller's `extern "C"` reference to the FAT reader, boot
+    # init table, console command registry, or HWMonitor node centre resolves whether or not an
+    # upstream rename silently moved an entry point; check all required public exports by name.
+    required = (list(FAT_REQUIRED) + list(INIT_REQUIRED) + list(CMD_REQUIRED)
+                + list(HW_MON_REQUIRED))
     try:
         macho_gate.assert_required_symbols(archive, required)
     except macho_gate.GateError as error:

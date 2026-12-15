@@ -15,13 +15,13 @@
  *   - package/qcom/rpmh/DaguRpmh.h & package/qcom/spmi/DaguSpmiV5.h
  *   - package/Buttons/DaguButtonsCore.h (PM8150 PON 0x008, GPIO6 0x0C5)
  *   - package/Power/rtc/DaguRtcCore.h (PM8150 RTC 0x060, ALARM 0x061, SDAM 0x0B1)
- *   - package/Power/charging/DaguChargingCore.h & package/Sensors/qcom/DaguPmicPowerCore.h
+ *   - package/Power/charging/DaguChargingCore.h & package/Power/battery/pmic/DaguPmicPowerCore.h
  *     (PM8150B SMB5 SID 2: CHGR 0x210, DCDC 0x211, USBIN 0x213, TYPEC 0x215)
  *   - package/Bluetooth/DaguBtCore.h (5 VRM rails: smpa4/smpa6/smpa5/smpc8/ldoa16)
  *   - package/Media/Audio/dsp/DaguRpmhVote.{h,cpp} (lcx.lvl / lmx.lvl TURBO=384)
  *   - package/Media/Video/core/Iris2Power.{h,cpp} (mmcx.lvl 64..256 / mx.lvl 128..192)
  *   - package/UsbDagu/DaguUsbCdc.cpp & DaguUsbHw.h (ldoa5/ldoa12/ldoa2/ldoa9/ldoa18 + xo.lvl + cx.lvl)
- *   - package/Power/DaguEpssCore.h (EPSS 0x18591000, stride 0x1000, 3 domains)
+ *   - package/Performance/epss/DaguEpssCore.h (EPSS 0x18591000, stride 0x1000, 3 domains)
  *   - dts/dagu.dts & fdt.dts:39515-39685 (reserved-memory & Bank 1 DRAM 0xC0000000+7 GiB)
  *
  * Pure header-only C++20 / C11-compatible data tables: types.h widths only, zero static

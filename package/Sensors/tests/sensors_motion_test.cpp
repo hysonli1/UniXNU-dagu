@@ -15,15 +15,10 @@
 #include "DaguSensorHub.h"
 #include <cstdio>
 
-/* ---- stand-ins for the two hooks the hub calls but this test does not care about ---- */
+/* ---- stand-in for the hall hook the hub calls but this test does not care about ---- */
 
 extern "C" VOID dagu_hall_set_override(UINT8 /* mode */)
 {
-}
-
-extern "C" INT32 dagu_power_source_match_status(VOID)
-{
-    return -1;
 }
 
 /* ---- strong motion hooks: what DaguSensorHid.cpp will provide in the kernel ---- */
@@ -527,18 +522,18 @@ static VOID TestStatusLine(VOID)
 {
     Capture cap;
 
-    /* No motion answer: the hub must print its five base lines (the Step 1 chg line included) and
-     * stay silent about motion rather than inventing a row of zeroes. */
+    /* No motion answer: the hub must print its three base lines (hub, hall and the battery
+     * pointer) and stay silent about motion rather than inventing a row of zeroes. */
     gStatus = DaguMotionStatus();
     gStatusAnswer = false;
     const UINT32 callsBefore = gStatusCalls;
     CHECK(Run("sensor.status", &cap));
     CHECK(gStatusCalls == callsBefore + 1u);
-    CHECK(cap.lines == 5);
-    CHECK(Contains(cap.text, "chg  own="));
+    CHECK(cap.lines == 3);
+    CHECK(Contains(cap.text, "battery.status"));
     CHECK(!Contains(cap.text, "motion on="));
 
-    /* Driver answering: a sixth line, with every field where the format promises it. */
+    /* Driver answering: a fourth line, with every field where the format promises it. */
     gStatusAnswer = true;
     gStatus.enabled = true;
     gStatus.stamped = true;
@@ -552,14 +547,14 @@ static VOID TestStatusLine(VOID)
     gStatus.tsInjected = 4u;
 
     CHECK(Run("sensor.status", &cap));
-    CHECK(cap.lines == 6);
+    CHECK(cap.lines == 4);
     CHECK(Contains(cap.text, "motion on=1 st=1 ori=lr ts=2 gv=(1000,0,0) rep=9 err=1 tsi=4"));
 
-    /* And the legacy lines are untouched by the extra one. */
+    /* And the base lines are untouched by the extra one; the battery is no longer here. */
     CHECK(Contains(cap.text, "hub mask="));
     CHECK(Contains(cap.text, "hall v="));
-    CHECK(Contains(cap.text, "fuel v="));
-    CHECK(Contains(cap.text, "pmic v="));
+    CHECK(!Contains(cap.text, "fuel v="));
+    CHECK(!Contains(cap.text, "pmic v="));
 }
 
 static VOID TestHelp(VOID)
@@ -575,7 +570,7 @@ static VOID TestHelp(VOID)
 
 int main(void)
 {
-    dagu_sensor_hub_init(DAGU_SENS_P0_DEFAULT);
+    dagu_sensor_hub_init(DAGU_SENS_DEFAULT);
 
     TestConstants();
     TestGravity();

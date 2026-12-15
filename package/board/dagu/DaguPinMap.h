@@ -12,9 +12,9 @@
  *                (SOUTH GPIO 125/126 qup9 = Wrap1 SE1, SOUTH GPIO 60/61 qup11 = Wrap1 SE3)
  *   - Touch:     package/Touch/DaguTouchBoard.h + DaguTouchRuntime.cpp
  *                (NORTH GPIO 8..11 qup4 SPI, SOUTH GPIO 39 IRQ, NORTH GPIO 100 RST PULL_UP=3u)
- *   - Hall:      package/Sensors/dagu/DaguHallCore.h + DaguHall.cpp
+ *   - Hall:      package/Sensors/qcom/hall/DaguHallCore.h + DaguHall.cpp
  *                (NORTH GPIO 110 lid, NORTH GPIO 121 tablet, PULL_UP=3u, OE=0)
- *   - FuelGauge: package/Sensors/dagu/DaguFuelGauge.cpp
+ *   - FuelGauge: package/Power/battery/fuel/DaguFuelGauge.cpp
  *                (SOUTH GPIO 36/37 qup13 master, NORTH GPIO 28/29 qup0 slave)
  *   - Audio:     package/Media/Audio/amp/DaguAudioAmpProbe.cpp
  *                (NORTH GPIO 4/5 qup1, NORTH GPIO 119/120 qup3, resets N6/S62/N78/W144),

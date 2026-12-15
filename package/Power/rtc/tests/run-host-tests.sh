@@ -24,7 +24,8 @@
 #   3. The same kernel half is compiled to a real object and scanned for a static constructor
 #      (__mod_init_func / __GLOBAL__sub_I_*). libDaguPowerReset.a is force-loaded into the kernel,
 #      and a C++ static initializer there runs before anything has set up the memory it would
-#      touch -- the property DaguPlatformReset.cpp, DaguEpss.cpp and DaguCharging.cpp also keep.
+#      touch -- the property platform/DaguPlatformReset.cpp, battery/DaguPowerSource.cpp (whose one
+#      deliberate slot is the metaclass registration) and charging/DaguCharging.cpp also keep.
 #
 # The script fails as soon as one step fails or one sanitizer fires, and prints the number of checks
 # the suite reported so the banner never drifts from what actually ran.

@@ -32,7 +32,7 @@
 
 /* ---- Live host-safe driver core headers cross-checked for exact agreement ---- */
 #include "Touch/DaguTouchBoard.h"
-#include "Sensors/dagu/DaguHallCore.h"
+#include "Sensors/qcom/hall/DaguHallCore.h"
 #include "Wifi/DaguWifiBoard.h"
 #include "Media/Audio/board/DaguAudioBoard.h"
 #include "Media/Audio/dsp/DaguRpmhVote.h"
@@ -48,8 +48,8 @@
 #include "Buttons/DaguButtonsCore.h"
 #include "Power/rtc/DaguRtcCore.h"
 #include "Power/charging/DaguChargingCore.h"
-#include "Power/DaguEpssCore.h"
-#include "Sensors/qcom/DaguPmicPowerCore.h"
+#include "Performance/epss/DaguEpssCore.h"
+#include "Power/battery/pmic/DaguPmicPowerCore.h"
 
 /* DaguUsbHw.h defines legacy DAGU_GCC_BASE/SIZE and DAGU_CMD_DB_SIZE that collide with
  * DaguAudioBoard.h (DAGU_CMD_DB_SIZE) and DaguBtCore.h (DAGU_GCC_BASE/SIZE). Capture

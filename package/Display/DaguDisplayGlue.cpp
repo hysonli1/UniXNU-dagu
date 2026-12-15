@@ -55,8 +55,8 @@
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
 #include "DebugUtil/DebugTrace.h"
-/* DaguMonitor v2：`disp.*` 只读节点走 package/common/monitor 的注册中心。 */
-#include "monitor/DaguMonitor.h"
+/* HWMonitor v3：`disp.*` 只读节点走 package/common/hwmonitor 的注册中心。 */
+#include "hwmonitor/HWMonitor.h"
 /* Layer-2 board boot manifest (Wave 4 W4-2 / D8-4): owns L0..L6 peripheral and late-GPU hooks. */
 #include "board/dagu/DaguBoardInit.h"
 
@@ -65,7 +65,7 @@
  */
 extern "C" int dagu_video_console_active;
 
-/* Optional Monitor Step 2 GOP scanout HUD overlay (weak so display archive stays decoupled). */
+/* Optional HWMonitor GOP scanout HUD overlay (weak so display archive stays decoupled). */
 extern "C" VOID dagu_hud_init(VOID) __attribute__((weak));
 extern "C" VOID dagu_hud_register_fb(volatile UINT8 *fb, UINT32 width, UINT32 height,
                                      UINT32 stride, UINT64 len) __attribute__((weak));
@@ -531,11 +531,11 @@ VOID dagu_display_get_monitor_stats(UINT64 *copy_calls,
 }
 
 /* ---------------------------------------------------------------------------------------------
- * DaguMonitor v2：`disp.*`（全部 Pull，数据源就是上面那个只读出口）。
+ * HWMonitor v3：`disp.*`（全部 Pull，数据源就是上面那个只读出口）。
  *
  * 语义对齐 Android/Linux sysfs：`disp.hz` 是标称刷新率，`disp.vsync` 是已投递的 vsync 计数，
  * `disp.copy_calls` / `disp.copy_us_last` / `disp.copy_us_total` 是 CPU 拷贝路径的次数与耗时。
- * 注册之后 `kern.dagu_mon_read`、`mon.*`、HUD 都能读，不需要新增 sysctl OID。
+ * 注册之后 `kern.hw_mon_read`、`hwmon.*`、HUD 都能读，不需要新增 sysctl OID。
  * ------------------------------------------------------------------------------------------- */
 namespace {
 
@@ -588,32 +588,32 @@ void RegisterDisplayNodes()
 
 	/* 背光并入 disp 组（disp.bl.*，由 package/Backlight 注册）。这里是 DPU 面板侧：
 	 * 型号/标称刷新率是 BASIC，vsync 计数是 DETAIL，拷贝耗时是 DEBUG。 */
-	(void)dagu_mon_register_str("disp.model", "disp", "", DAGU_MON_LVL_BASIC, "DPU · KTZ8866");
+	(void)hw_mon_register_str("disp.model", "disp", "", HW_MON_LVL_BASIC, "DPU · KTZ8866");
 
 	struct Entry {
 		const CHAR8 *path;
 		const CHAR8 *unit;
 		UINT32 level;
-		DaguMonReadU64Fn fn;
+		HwMonReadU64Fn fn;
 	};
 	const Entry nodes[] = {
-	    {"disp.panel.hz", "Hz", DAGU_MON_LVL_BASIC, &DispNodeHz},
-	    {"disp.panel.vsync", "", DAGU_MON_LVL_DETAIL, &DispNodeVsync},
-	    {"disp.panel.copy_calls", "", DAGU_MON_LVL_DEBUG, &DispNodeCopyCalls},
-	    {"disp.panel.copy_us_last", "us", DAGU_MON_LVL_DEBUG, &DispNodeCopyUsLast},
-	    {"disp.panel.copy_us_total", "us", DAGU_MON_LVL_DEBUG, &DispNodeCopyUsTotal},
+	    {"disp.panel.hz", "Hz", HW_MON_LVL_BASIC, &DispNodeHz},
+	    {"disp.panel.vsync", "", HW_MON_LVL_DETAIL, &DispNodeVsync},
+	    {"disp.panel.copy_calls", "", HW_MON_LVL_DEBUG, &DispNodeCopyCalls},
+	    {"disp.panel.copy_us_last", "us", HW_MON_LVL_DEBUG, &DispNodeCopyUsLast},
+	    {"disp.panel.copy_us_total", "us", HW_MON_LVL_DEBUG, &DispNodeCopyUsTotal},
 	};
 	for (UINTN i = 0; i < sizeof(nodes) / sizeof(nodes[0]); ++i) {
-		DaguMonNodeDesc desc{};
+		HwMonNodeDesc desc{};
 		desc.path = nodes[i].path;
 		desc.group = "disp";
 		desc.unit = nodes[i].unit;
-		desc.kind = DAGU_MON_PULL;
+		desc.kind = HW_MON_PULL;
 		desc.level = nodes[i].level;
 		desc.read_u64_fn = nodes[i].fn;
 		desc.read_fn = nullptr;
 		desc.ctx = nullptr;
-		(void)dagu_mon_register(&desc);
+		(void)hw_mon_register(&desc);
 	}
 }
 

@@ -4,18 +4,19 @@
  *
  * Linked against the real DaguBoardCmds.cpp, DaguCmdRegistry.cpp, and hosted DebugUtil
  * (DebugUtil.cpp + DebugTrace.cpp + DebugConsole.cpp with -DDEBUGUTIL_HOSTED), plus
- * deterministic stubs for the 9 optional weak-imported command families and 2 RTC exports.
+ * deterministic stubs for the 10 optional weak-imported command families and 2 RTC exports.
  *
  * Verifies:
- *   1. Idempotent registration of all 11 external command families.
+ *   1. Idempotent registration of all 12 external command families.
  *   2. Exact DebugUtil (`log.*`, `trace.*`) dispatch AND clean fallthrough (`FALSE`) for
  *      USB-owned `log`, `replay`, `log.on`, and `log.off`.
- *   3. Exact dispatch routing & verbatim raw-command forwarding across all 9 weak-imported
- *      families (`hud.`, `mon.`, `sensor.`, `audio.`, `cpu.`, `chg.`, `bt.`, `wifi.`, `video.`).
+ *   3. Exact dispatch routing & verbatim raw-command forwarding across all 10 weak-imported
+ *      families (`hud.`, `hwmon.`, `battery.`, `sensor.`, `audio.`, `cpu.`, `chg.`, `bt.`, `wifi.`,
+ *      `video.`).
  *   4. Full `rtc.*` surface (`rtc.status`, bare `rtc`, `rtc.set <unix_secs>` 64-bit parsing /
  *      overflow / refusal / usage, `rtc.help`, unknown `rtc.*` rejection).
  *   5. Unclaimed USB-owned and unknown commands return FALSE with zero output.
- *   6. `dagu_cmd_emit_features` and `dagu_cmd_emit_help` emit all 11 families cleanly in order.
+ *   6. `dagu_cmd_emit_features` and `dagu_cmd_emit_help` emit all 12 families cleanly in order.
  */
 #include "board/dagu/DaguBoardCmds.h"
 #include "DebugUtil/DaguCmdRegistry.h"
@@ -87,12 +88,13 @@ static BOOL sinkContains(const Sink &s, const CHAR8 *needle)
 }
 
 /* ========================================================================================= */
-/* Stubs for the 9 optional weak-imported command families and 2 RTC exports                 */
+/* Stubs for the 10 optional weak-imported command families and 2 RTC exports                */
 /* ========================================================================================= */
 
 enum FamilyId : UINT32 {
     FAM_HUD = 0u,
-    FAM_MON,
+    FAM_HWMON,
+    FAM_BATTERY,
     FAM_SENSOR,
     FAM_AUDIO,
     FAM_CPU,
@@ -137,7 +139,8 @@ static UINT32 totalFamilyHits(VOID)
     }
 
 DEFINE_STUB_HANDLER(dagu_hud_handle_command,     FAM_HUD,    "hud")
-DEFINE_STUB_HANDLER(dagu_mon_handle_command,     FAM_MON,    "mon")
+DEFINE_STUB_HANDLER(hw_mon_handle_command,       FAM_HWMON,  "hwmon")
+DEFINE_STUB_HANDLER(dagu_battery_handle_command, FAM_BATTERY, "battery")
 DEFINE_STUB_HANDLER(dagu_sensors_handle_command, FAM_SENSOR, "sensor")
 DEFINE_STUB_HANDLER(dagu_audio_handle_command,   FAM_AUDIO,  "audio")
 DEFINE_STUB_HANDLER(dagu_epss_handle_command,    FAM_CPU,    "cpu")
@@ -189,28 +192,28 @@ extern "C" INT32 dagu_rtc_set_wall(UINT64 unix_secs)
 }
 
 /* ========================================================================================= */
-/* Test 1: Idempotent registration of all 11 external command families                       */
+/* Test 1: Idempotent registration of all 12 external command families                       */
 /* ========================================================================================= */
 
 static VOID testRegistrationIdempotency(VOID)
 {
-    SECTION("registration and idempotency of all 11 board command families");
+    SECTION("registration and idempotency of all 12 board command families");
     dagu_cmd_reset_for_test();
     CHECK_U32(dagu_cmd_count(), 0u);
 
     dagu_board_cmds_register_all();
-    CHECK_U32(dagu_cmd_count(), 11u);
+    CHECK_U32(dagu_cmd_count(), 12u);
 
     /* Calling repeatedly must be a clean no-op with zero duplicate entries. */
     dagu_board_cmds_register_all();
     dagu_board_cmds_register_all();
-    CHECK_U32(dagu_cmd_count(), 11u);
+    CHECK_U32(dagu_cmd_count(), 12u);
 
-    /* Resetting for test and re-registering must restore all 11 families. */
+    /* Resetting for test and re-registering must restore all 12 families. */
     dagu_cmd_reset_for_test();
     CHECK_U32(dagu_cmd_count(), 0u);
     dagu_board_cmds_register_all();
-    CHECK_U32(dagu_cmd_count(), 11u);
+    CHECK_U32(dagu_cmd_count(), 12u);
 }
 
 /* ========================================================================================= */
@@ -275,12 +278,12 @@ static VOID testDebugFamilyAndUsbFallthrough(VOID)
 }
 
 /* ========================================================================================= */
-/* Test 3: All 9 weak-imported external command families                                     */
+/* Test 3: All 10 weak-imported external command families                                    */
 /* ========================================================================================= */
 
-static VOID testNineWeakImportedFamilies(VOID)
+static VOID testTenWeakImportedFamilies(VOID)
 {
-    SECTION("all 9 weak-imported external command families");
+    SECTION("all 10 weak-imported external command families");
     Sink sink;
 
     struct Case {
@@ -293,8 +296,10 @@ static VOID testNineWeakImportedFamilies(VOID)
         { FAM_HUD,    "hud.on",          "[hud] hud.on\r\n" },
         { FAM_HUD,    "hud.status",      "[hud] hud.status\r\n" },
         { FAM_HUD,    "  hud.status",    "[hud]   hud.status\r\n" },
-        { FAM_MON,    "mon.list",        "[mon] mon.list\r\n" },
-        { FAM_MON,    "mon.read gpu.",   "[mon] mon.read gpu.\r\n" },
+        { FAM_HWMON,  "hwmon.list",      "[hwmon] hwmon.list\r\n" },
+        { FAM_HWMON,  "hwmon.read gpu.", "[hwmon] hwmon.read gpu.\r\n" },
+        { FAM_BATTERY, "battery.status",  "[battery] battery.status\r\n" },
+        { FAM_BATTERY, "battery.help",    "[battery] battery.help\r\n" },
         { FAM_SENSOR, "sensor.status",   "[sensor] sensor.status\r\n" },
         { FAM_SENSOR, "sensor.lid open", "[sensor] sensor.lid open\r\n" },
         { FAM_AUDIO,  "audio.amp",       "[audio] audio.amp\r\n" },
@@ -481,7 +486,7 @@ static VOID testUnknownAndUsbCommandsReturnFalse(VOID)
 
 static VOID testFeaturesAndHelpEmission(VOID)
 {
-    SECTION("features and help emission cover all 11 families cleanly");
+    SECTION("features and help emission cover all 12 families cleanly");
     Sink sink;
 
     sinkReset(&sink);
@@ -494,7 +499,8 @@ static VOID testFeaturesAndHelpEmission(VOID)
     static const CHAR8 *const kFeatTokens[] = {
         "log.help", "log.level", "trace.status",
         "hud.status",
-        "mon.list", "mon.read",
+        "hwmon.list", "hwmon.read",
+        "battery.status", "battery.help",
         "sensor.status",
         "audio.amp",
         "cpu.freq",
@@ -510,11 +516,11 @@ static VOID testFeaturesAndHelpEmission(VOID)
 
     sinkReset(&sink);
     dagu_cmd_emit_help(sinkEmit, &sink);
-    CHECK_U32(sink.calls, 11u);
+    CHECK_U32(sink.calls, 12u);
     CHECK(sink.len > 0u && sink.buf[sink.len - 1u] == '\n');
 
     static const CHAR8 *const kHelpTags[] = {
-        "debug:", "hud:", "mon:", "sensor:", "audio:",
+        "debug:", "hud:", "hwmon:", "battery:", "sensor:", "audio:",
         "cpu:", "chg:", "bt:", "wifi:", "video:", "rtc:",
     };
     for (UINTN i = 0u; i < sizeof(kHelpTags) / sizeof(kHelpTags[0]); ++i) {
@@ -526,7 +532,7 @@ int main(void)
 {
     testRegistrationIdempotency();
     testDebugFamilyAndUsbFallthrough();
-    testNineWeakImportedFamilies();
+    testTenWeakImportedFamilies();
     testRtcFamily();
     testUnknownAndUsbCommandsReturnFalse();
     testFeaturesAndHelpEmission();
