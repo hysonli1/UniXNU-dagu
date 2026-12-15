@@ -384,106 +384,139 @@ void handle_logs_userspace(int fd, const diagd_request *req, const char *req_bod
     NSString *process_filter = process[0] != '\0' ? @(process) : nil;
     NSString *subsystem_filter = subsystem[0] != '\0' ? @(subsystem) : nil;
     NSMutableData *entries_data = [NSMutableData dataWithCapacity:4096];
-    NSUInteger count = 0;
-    NSString *failure = nil;
-    char *fragment = static_cast<char *>(malloc(kEntryJson));
-
-    if (fragment == nullptr) {
-        send_error(fd, 500, "out of memory");
-        return;
-    }
+    NSMutableData *frag_data = [NSMutableData dataWithLength:kEntryJson];
+    NSObject *lock = [[NSObject alloc] init];
+    __block NSUInteger count = 0;
+    __block NSUInteger scanned = 0;
+    __block BOOL finished = NO;
+    __block NSString *failure = nil;
+    __block id active_stream = nil;
 
     @try {
         @autoreleasepool {
-            Class store_class = NSClassFromString(@"OSLogStore");
+            Class store_cls = NSClassFromString(@"OSLogEventStore");
+            Class stream_cls = NSClassFromString(@"OSLogEventStream");
             const char *dl_err = nullptr;
-            if (store_class == nil) {
-                if (dlopen("/System/Library/Frameworks/OSLog.framework/OSLog", RTLD_LAZY) == nullptr) {
+            if (store_cls == nil || stream_cls == nil) {
+                if (dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport",
+                           RTLD_LAZY) == nullptr) {
                     dl_err = dlerror();
                 }
-                store_class = NSClassFromString(@"OSLogStore");
+                store_cls = NSClassFromString(@"OSLogEventStore");
+                stream_cls = NSClassFromString(@"OSLogEventStream");
             }
-            if (store_class == nil) {
+            if (store_cls == nil || stream_cls == nil) {
                 failure = dl_err != nullptr
-                    ? [NSString stringWithFormat:@"OSLogStore unavailable (dlopen: %s)", dl_err]
-                    : @"OSLogStore is not available (com.apple.private.logging.* "
-                      @"entitlements missing?)";
+                    ? [NSString stringWithFormat:@"LoggingSupport unavailable (dlopen: %s)", dl_err]
+                    : @"OSLogEventStore / OSLogEventStream class not found";
             } else {
-                NSError *error = nil;
-                id store = ((id (*)(Class, SEL, NSInteger, NSError **))objc_msgSend)(
-                    store_class, @selector(storeWithScope:error:), (NSInteger)0, &error);
+                id store = ((id (*)(Class, SEL))objc_msgSend)(store_cls, @selector(localStore));
                 if (store == nil) {
-                    failure = [NSString stringWithFormat:@"storeWithScope:error: %@",
-                                                         error != nil ? error : @"nil store"];
+                    failure = @"OSLogEventStore localStore returned nil";
                 } else {
-                    id position = nil;
-                    if (boot_relative != 0) {
-                        position = ((id (*)(id, SEL, NSTimeInterval))objc_msgSend)(
-                            store, @selector(positionWithTimeIntervalSinceLatestBoot:),
-                            (NSTimeInterval)since_s);
-                    } else {
-                        position = ((id (*)(id, SEL, NSDate *))objc_msgSend)(
-                            store, @selector(positionWithDate:),
-                            [NSDate dateWithTimeIntervalSinceNow:-(NSTimeInterval)since_s]);
-                    }
-                    if (position == nil) {
-                        failure = @"OSLogStore returned no position";
-                    } else {
-                        id entries = ((id (*)(id, SEL, NSUInteger, id, id, NSError **))objc_msgSend)(
-                            store, @selector(entriesEnumeratorWithOptions:position:predicate:error:),
-                            (NSUInteger)0, position, nil, &error);
-                        if (entries == nil) {
-                            failure = [NSString stringWithFormat:@"entriesEnumerator: %@",
-                                                                 error != nil ? error : @"nil"];
-                        } else {
-                            for (id entry in entries) {
-                                @autoreleasepool {
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                    const NSUInteger max_entries = (NSUInteger)limit;
+                    const NSUInteger max_scan = 120000u;
+                    const long req_since = since_s;
+                    const int req_boot = boot_relative;
+
+                    void (^prep_block)(id, NSError *) = ^(id source, NSError *err) {
+                        if (source == nil) {
+                            @synchronized(lock) {
+                                failure = [NSString stringWithFormat:@"OSLogEventStore prepare: %@",
+                                           err != nil ? err.localizedDescription : @"nil source"];
+                            }
+                            dispatch_semaphore_signal(sem);
+                            return;
+                        }
+                        id stream = ((id (*)(id, SEL, id))objc_msgSend)(
+                            [stream_cls alloc], @selector(initWithSource:), source);
+                        if (stream == nil) {
+                            @synchronized(lock) {
+                                failure = @"OSLogEventStream initWithSource: returned nil";
+                            }
+                            dispatch_semaphore_signal(sem);
+                            return;
+                        }
+                        @synchronized(lock) {
+                            active_stream = stream;
+                        }
+                        __weak id weak_stream = stream;
+
+                        void (^evt_block)(id) = ^(id proxy) {
+                            @autoreleasepool {
+                                @synchronized(lock) {
+                                    if (finished) return;
+                                    if (++scanned > max_scan) {
+                                        finished = YES;
+                                        id st = weak_stream;
+                                        if (st != nil) {
+                                            ((void (*)(id, SEL))objc_msgSend)(st, @selector(invalidate));
+                                        }
+                                        return;
+                                    }
+                                    NSString *message =
+                                        [proxy respondsToSelector:@selector(composedMessage)]
+                                            ? ((id (*)(id, SEL))objc_msgSend)(proxy, @selector(composedMessage))
+                                            : nil;
+                                    if (message == nil || message.length == 0) return;
+
                                     NSString *entry_process =
-                                        [entry respondsToSelector:@selector(process)]
-                                            ? (NSString *)[entry valueForKey:@"process"]
+                                        [proxy respondsToSelector:@selector(process)]
+                                            ? ((id (*)(id, SEL))objc_msgSend)(proxy, @selector(process))
                                             : @"";
+                                    if (entry_process == nil) entry_process = @"";
                                     NSString *entry_subsystem =
-                                        [entry respondsToSelector:@selector(subsystem)]
-                                            ? (NSString *)[entry valueForKey:@"subsystem"]
+                                        [proxy respondsToSelector:@selector(subsystem)]
+                                            ? ((id (*)(id, SEL))objc_msgSend)(proxy, @selector(subsystem))
                                             : @"";
+                                    if (entry_subsystem == nil) entry_subsystem = @"";
+
                                     if (process_filter != nil &&
                                         [entry_process rangeOfString:process_filter
                                                              options:NSCaseInsensitiveSearch]
                                                 .location == NSNotFound) {
-                                        continue;
+                                        return;
                                     }
                                     if (subsystem_filter != nil &&
-                                        [entry_subsystem
-                                            rangeOfString:subsystem_filter
-                                                  options:NSCaseInsensitiveSearch]
+                                        [entry_subsystem rangeOfString:subsystem_filter
+                                                               options:NSCaseInsensitiveSearch]
                                                 .location == NSNotFound) {
-                                        continue;
+                                        return;
                                     }
 
-                                    NSString *message =
-                                        [entry valueForKey:@"composedMessage"];
-                                    if (message == nil) message = @"";
                                     BOOL truncated = NO;
                                     if (message.length > kMessageChars) {
                                         message = [message substringToIndex:kMessageChars];
                                         truncated = YES;
                                     }
                                     NSString *category =
-                                        [entry respondsToSelector:@selector(category)]
-                                            ? (NSString *)[entry valueForKey:@"category"]
+                                        [proxy respondsToSelector:@selector(category)]
+                                            ? ((id (*)(id, SEL))objc_msgSend)(proxy, @selector(category))
                                             : @"";
-                                    id pid_value =
-                                        [entry respondsToSelector:@selector(processIdentifier)]
-                                            ? [entry valueForKey:@"processIdentifier"]
-                                            : @0;
-                                    const int pid = [pid_value intValue];
-                                    const NSInteger level =
-                                        [entry respondsToSelector:@selector(level)]
-                                            ? [[entry valueForKey:@"level"] integerValue]
+                                    if (category == nil) category = @"";
+                                    const int pid =
+                                        [proxy respondsToSelector:@selector(processIdentifier)]
+                                            ? ((int (*)(id, SEL))objc_msgSend)(proxy, @selector(processIdentifier))
                                             : 0;
+                                    NSUInteger level = 3u;
+                                    if ([proxy respondsToSelector:@selector(logType)]) {
+                                        const NSUInteger lt = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                                            proxy, @selector(logType));
+                                        if (lt == 0x02u) level = 1u;      /* debug */
+                                        else if (lt == 0x01u) level = 2u; /* info */
+                                        else if (lt == 0x00u) level = 3u; /* default/notice */
+                                        else if (lt == 0x10u) level = 4u; /* error */
+                                        else if (lt == 0x11u) level = 5u; /* fault */
+                                    }
+                                    NSDate *dt =
+                                        [proxy respondsToSelector:@selector(date)]
+                                            ? ((id (*)(id, SEL))objc_msgSend)(proxy, @selector(date))
+                                            : nil;
                                     char stamp[32];
-                                    format_iso8601([entry valueForKey:@"date"], stamp, sizeof(stamp));
+                                    format_iso8601(dt, stamp, sizeof(stamp));
 
+                                    char *fragment = static_cast<char *>(frag_data.mutableBytes);
                                     diagd_sb esb;
                                     diagd_sb_init(&esb, fragment, kEntryJson);
                                     diagd_sb_puts(&esb, "{\"ts\":");
@@ -506,21 +539,63 @@ void handle_logs_userspace(int fd, const diagd_request *req, const char *req_bod
                                     if (count != 0) [entries_data appendBytes:"," length:1];
                                     [entries_data appendBytes:fragment length:esb.len];
                                     ++count;
-                                    if (count >= (NSUInteger)limit) break;
+                                    if (count >= max_entries) {
+                                        finished = YES;
+                                        id st = weak_stream;
+                                        if (st != nil) {
+                                            ((void (*)(id, SEL))objc_msgSend)(st, @selector(invalidate));
+                                        }
+                                    }
                                 }
                             }
+                        };
+
+                        void (^inv_block)(NSUInteger, id) = ^(NSUInteger reason, id pos) {
+                            (void)reason;
+                            (void)pos;
+                            @synchronized(lock) {
+                                finished = YES;
+                            }
+                            dispatch_semaphore_signal(sem);
+                        };
+
+                        ((void (*)(id, SEL, id))objc_msgSend)(stream, @selector(setEventHandler:), evt_block);
+                        ((void (*)(id, SEL, id))objc_msgSend)(stream, @selector(setInvalidationHandler:), inv_block);
+                        if (req_boot != 0) {
+                            ((void (*)(id, SEL))objc_msgSend)(stream, @selector(activateStreamFromLastBoot));
+                        } else {
+                            NSDate *start = [NSDate dateWithTimeIntervalSinceNow:-(NSTimeInterval)req_since];
+                            ((void (*)(id, SEL, id))objc_msgSend)(stream, @selector(activateStreamFromDate:), start);
                         }
+                    };
+
+                    ((void (*)(id, SEL, id))objc_msgSend)(
+                        store, @selector(prepareWithCompletionHandler:), prep_block);
+                    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) != 0) {
+                        id st = nil;
+                        @synchronized(lock) {
+                            finished = YES;
+                            st = active_stream;
+                        }
+                        if (st != nil) {
+                            ((void (*)(id, SEL))objc_msgSend)(st, @selector(invalidate));
+                        }
+                        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
+                    }
+                    @synchronized(lock) {
+                        active_stream = nil;
                     }
                 }
             }
         }
     } @catch (NSException *exception) {
-        failure = [NSString stringWithFormat:@"OSLogStore raised %@: %@", exception.name,
-                                             exception.reason != nil ? exception.reason : @""];
-        count = 0;
-        [entries_data setLength:0];
+        @synchronized(lock) {
+            failure = [NSString stringWithFormat:@"OSLogEventStore raised %@: %@", exception.name,
+                                                 exception.reason != nil ? exception.reason : @""];
+            count = 0;
+            [entries_data setLength:0];
+        }
     }
-    free(fragment);
 
     const size_t cap = 256u * 1024u + (size_t)limit * kEntryJson;
     char *body = static_cast<char *>(malloc(cap));
