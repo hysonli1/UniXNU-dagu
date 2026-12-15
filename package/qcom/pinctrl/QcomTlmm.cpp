@@ -28,12 +28,11 @@
 
 namespace {
 
-/* Sixteen pages is more than every driver in this tree asks for together (Touch: pads 8..11 plus
- * 100 on NORTH and 39 on SOUTH = five pages; Wifi: four NORTH pads; Hall: two NORTH pads), and the
- * table is one small .bss array. It is a ceiling, not a resource: a probe that runs out of slots
- * has pinned more distinct pages than this board has pads in use, which is a bug -- and it surfaces
- * as "could not map" rather than as a second window onto a page someone else already owns. */
-constexpr UINT32 kPageSlots = 16u;
+/* SM8250 exposes 180 physical GPIOs across the three tiles (Backlight + Touch + Hall + FuelGauge +
+ * Audio 4x CS35L41 I2C/resets + Bluetooth UART/reset/sw_ctrl + Wi-Fi + TDM/DMIC already exceed 30
+ * distinct pads at boot). 192 slots (~9 KiB of zero-initialised .bss) covers every physical pad on
+ * the SoC so legitimate drivers can never starve later probes like Audio amps or Bluetooth. */
+constexpr UINT32 kPageSlots = 192u;
 
 struct PageEntry {
     DaguMmioWindow win;   /* win.state == READY once usable; .phys is the key */

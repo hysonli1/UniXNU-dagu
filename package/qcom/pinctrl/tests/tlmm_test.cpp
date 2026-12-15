@@ -348,6 +348,30 @@ VOID HallPadSequence()
     Check(high == FALSE, "IO bit 0 clear reads low (a magnet, ACTIVE_LOW)");
 }
 
+/* Regression for Wave 1/2 real-device bringup: Backlight + Touch + Hall + FuelGauge + Audio amps
+   + Bluetooth touch ~30 distinct pad pages. A 16-slot table starved Audio BL/TL/TR and Bluetooth. */
+FakePage gManyPages[40];
+
+VOID BoardWidePadCapacity()
+{
+    Section("board-wide pad capacity (> 16 distinct pads across all 3 tiles)");
+
+    const UINT32 tiles[3] = {QCOM_TLMM_NORTH, QCOM_TLMM_SOUTH, QCOM_TLMM_WEST};
+    for (UINT32 i = 0u; i < 40u; ++i) {
+        const UINT32 tile = tiles[i % 3u];
+        const UINT32 gpio = 120u + i; /* disjoint from earlier test GPIOs */
+        std::memset(&gManyPages[i], 0, sizeof(gManyPages[i]));
+        gManyPages[i].words[QCOM_TLMM_CTL / 4u] = 0xAA000000u;
+        Check(qcomTlmmBindHostPage(tile, gpio, &gManyPages[i]) != FALSE,
+              "bind pad beyond old 16-slot cap");
+        Check(qcomTlmmConfig(tile, gpio, 1u, QCOM_TLMM_PULL_UP, QCOM_TLMM_DRV_2MA, TRUE) != FALSE,
+              "configure pad beyond old 16-slot cap");
+        UINT32 ctl = 0u;
+        Check(qcomTlmmReadCtl(tile, gpio, &ctl) != FALSE, "read back pad beyond old 16-slot cap");
+        CheckU32(ctl & 0xFFFFFC00u, 0xAA000000u, "high bits preserved on >16th pad");
+    }
+}
+
 } /* namespace */
 
 int main()
@@ -362,6 +386,7 @@ int main()
     TilesDoNotAlias();
     Guards();
     HallPadSequence();
+    BoardWidePadCapacity();
 
     if (gFailures != 0u) {
         std::printf("tlmm: %u checks, %u FAILED\n", gChecks, gFailures);
