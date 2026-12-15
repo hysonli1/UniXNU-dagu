@@ -11,46 +11,52 @@
  * package/Sensors/dagu/DaguFuelGauge.cpp is kept for the case the engine came up unclocked.
  *
  * Every transfer is a 4-byte big-endian register address write with the stop condition held
- * (GENI's write phase) followed by a 4-byte read -- geni_i2c_start_read_buffer accepts a
- * command length of 1..8 bytes and an arbitrary read length, so 4+4 is directly supported and
- * no byte-splitting is needed. Polling is bounded (kWordTimeoutUs) and a transfer that stops
- * answering is cancelled, then aborted, before the probe gives up on that amplifier. A bus
- * whose FW revision does not report the I2C protocol (ABL did not preload it) or whose
- * GENI_IF_DISABLE is set is recorded and skipped: this file never waits for hardware that is
- * not there. Register writes are deliberately not issued here; Phase A only identifies.
+ * (GENI's write phase) followed by a 4-byte read. Who issues it, after Wave 1: package/qcom/geni.
+ * QcomGeniI2cBus accepts any command length and any read length the firmware can pack, so 4+4 is
+ * one call, and the slave address is part of the transaction -- this file used to write
+ * geni->address from the outside, which is precisely the race two amplifiers on one engine would
+ * lose. The bus also owns the bounded poll, the cancel->abort recovery and the 400 kHz fallback;
+ * the hand-written pumpTransfer/quiesce copies are gone.
+ *
+ * package/qcom/clk owns GCC 0x52008 (qcomGccVoteSet is set-only, so a neighbour's engine cannot be
+ * gated off from here) and package/qcom/pinctrl owns every pad (qcomTlmmConfig writes ctl[9:0] only,
+ * so the egpio/reserved state above bit 9 survives both the I2C mux and a reset pulse).
+ *
+ * A bus whose FW revision does not report the I2C protocol (ABL did not preload it) or whose
+ * GENI_IF_DISABLE is set is recorded and skipped: this file never waits for hardware that is not
+ * there. Register writes are deliberately not issued by the survey; only Phase C's power-up/down
+ * programs write.
  *
  * No OSMetaClass, no workloop, no interrupt: the driver that calls this decides when. All
  * globals are constant-initialized PODs, so the object has no __GLOBAL__sub_I_* constructor. */
 #include "types.h"
 #include "DaguAudioAmpProbe.h"
 #include "DaguCs35l41Core.h"
-
-/* Compiled in place under package/Media/Audio/amp: the relative paths reach the shared units. A
- * build that stages sources elsewhere supplies -I package/common -I package/Backlight
- * -I package/common/qcom instead. */
-#if __has_include("../../../common/DebugUtil/DebugUtil.h")
-#include "../../../common/DebugUtil/DebugUtil.h"
-#include "../../../Backlight/GeniI2c.h"
-#include "../../../common/qcom/Sm8250Qcom.h"
-#else
 #include "DebugUtil/DebugUtil.h"
-#include "GeniI2c.h"
-#include "Sm8250Qcom.h"
-#endif
+
+/* package/qcom on the include path (the build that stages these sources passes
+ * -I <device>/package/qcom -I <device>/package/common/mmio). */
+#include "qcom/clk/QcomClk.h"
+#include "qcom/geni/QcomGeniI2cBus.h"
+#include "qcom/pinctrl/QcomTlmm.h"
 
 #include <IOKit/IOLib.h>
-#include <IOKit/IOMemoryDescriptor.h>
 
 namespace {
 
-constexpr UINT64 kGccBase = DAGU_GCC_BASE;
-constexpr UINT32 kGccSize = DAGU_GCC_SIZE;
-constexpr UINT32 kGccVote = DAGU_GCC_QUP_VOTE;
-constexpr UINT32 kGccAudioBits = DAGU_VOTE_WRAP0_AUDIO;
+constexpr UINT32 kGccVote = QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE;
+/* wrap0's four fabric branches plus the two serial engines the four speakers hang off: SE1
+ * (i2c@984000, BIT(11)) and SE3 (i2c@98c000, BIT(13)). Bit for bit the pre-Wave-1
+ * DAGU_VOTE_WRAP0_AUDIO; the static_assert keeps a rename in KonaClkTable.h from dropping one. */
+constexpr UINT32 kGccAudioBits =
+    QCOM_GCC_VOTE_WRAP0_FABRIC | QCOM_GCC_VOTE_WRAP0_S1 | QCOM_GCC_VOTE_WRAP0_S3;
+static_assert(kGccAudioBits == 0x00002BC0u, "audio wrap0 vote bits drifted");
 
 /* QUPv3 wrap0 SE1 and SE3 (qupv3_se1_i2c / qupv3_se3_i2c), 16 KiB windows. */
 constexpr UINT64 kEngineBase[DAGU_AUDIO_AMP_BUS_COUNT] = {0x00984000ull, 0x0098C000ull};
-constexpr UINT64 kEngineSize = 0x4000;
+constexpr UINT32 kEngineSize = 0x4000;
+/* The address the buses are prepared with; every transfer carries the amplifier's own. */
+constexpr UINT8 kDefaultAddress = 0x40u;
 
 /* SDA/SCL per bus, all NORTH and all function 1 (qup1 / qup3). Never GPIO 110/121: those
  * are the hall sensor's. */
@@ -59,8 +65,8 @@ struct Pin {
     UINT32 gpio;
 };
 constexpr Pin kBusPins[DAGU_AUDIO_AMP_BUS_COUNT][2] = {
-    {{DAGU_TLMM_NORTH, 4u}, {DAGU_TLMM_NORTH, 5u}},
-    {{DAGU_TLMM_NORTH, 119u}, {DAGU_TLMM_NORTH, 120u}},
+    {{QCOM_TLMM_NORTH, 4u}, {QCOM_TLMM_NORTH, 5u}},
+    {{QCOM_TLMM_NORTH, 119u}, {QCOM_TLMM_NORTH, 120u}},
 };
 constexpr UINT32 kQupFunc = 1u;
 
@@ -70,33 +76,22 @@ struct AmpReset {
     UINT32 gpio;
 };
 constexpr AmpReset kReset[DAGU_AUDIO_AMP_COUNT] = {
-    {DAGU_TLMM_NORTH, 6u},
-    {DAGU_TLMM_SOUTH, 62u},
-    {DAGU_TLMM_NORTH, 78u},
-    {DAGU_TLMM_WEST, 144u},
+    {QCOM_TLMM_NORTH, 6u},
+    {QCOM_TLMM_SOUTH, 62u},
+    {QCOM_TLMM_NORTH, 78u},
+    {QCOM_TLMM_WEST, 144u},
 };
-
-/* SM8250 i2c-qcom-geni.c 400 kHz: {div = 2, high = 7, low = 10, cycle = 24}. */
-constexpr UINT32 kSclCounters400k = (7u << 20) | (10u << 10) | 24u;
-constexpr UINT32 kClkCfg400k = (2u << 4) | 1u;
 
 constexpr UINT32 kResetLowUs = 5000;   /* reset held low */
 constexpr UINT32 kResetHighUs = 15000; /* release settling time */
 constexpr UINT32 kWordTimeoutUs = 10000;
-constexpr UINT32 kPollUs = 50;
-constexpr UINT32 kQuiescePollUs = 1;
 /* Phase C: the amplifier's own power-up/down handshake, not an I2C deadline. */
 constexpr UINT32 kPowerHandshakeUs = 50000;
 constexpr UINT32 kPowerPollUs = 100;
 
-struct Window {
-    IOMemoryMap *map;
-    volatile UINT32 *va;
-};
-
 struct BusRuntime {
-    GeniI2c geni;
-    Window se;
+    QcomGeniI2cBus bus;
+    DaguMmioWindow se;
 };
 
 /* Board identities are constant, and so is the object: no dynamic initializer. */
@@ -112,69 +107,36 @@ DaguAudioAmpSurvey gSurvey = {
     0u,
 };
 
-UINT32 rd(volatile UINT32 *base, UINT32 reg) { return base[reg / 4]; }
-
-void wr(volatile UINT32 *base, UINT32 reg, UINT32 value)
+/* The engine as the shared GENI core wants it: one injected read and one injected write over the
+ * window this call owns. DaguMmio owns the barrier and the bounds check. */
+UINT32 ioRead(VOID *ctx, UINT32 reg)
 {
-    base[reg / 4] = value;
-    /* Device registers: the engine must not see the next access before this one landed. */
-    __asm__ volatile("dsb sy" ::: "memory");
+    return daguMmioRd32(static_cast<const DaguMmioWindow *>(ctx), reg);
 }
 
-UINT32 ioRead(void *ctx, UINT32 reg) { return rd(static_cast<volatile UINT32 *>(ctx), reg); }
-
-void ioWrite(void *ctx, UINT32 reg, UINT32 value)
+VOID ioWrite(VOID *ctx, UINT32 reg, UINT32 value)
 {
-    wr(static_cast<volatile UINT32 *>(ctx), reg, value);
+    daguMmioWr32(static_cast<const DaguMmioWindow *>(ctx), reg, value);
 }
 
-/* One physical window, uncached: reads and writes go straight to the device. */
-BOOL mapWindow(Window &window, UINT64 base, UINT64 size)
-{
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
-        (IOPhysicalAddress)base, (IOByteCount)size, kIODirectionNone);
-    if (!memory) return false;
-    window.map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
-    memory->release();
-    window.va = window.map ? reinterpret_cast<volatile UINT32 *>(window.map->getVirtualAddress())
-                           : nullptr;
-    return window.va != nullptr;
-}
-
-void unmapWindow(Window &window)
-{
-    if (window.map) window.map->release();
-    window.map = nullptr;
-    window.va = nullptr;
-}
-
-/* Brings a wedged engine back to idle: cancel, then abort, then give up (GeniI2c.c). */
-BOOL quiesce(GeniI2c *geni)
-{
-    for (UINTN stage = 0; stage < 3 && geni_i2c_busy(geni); ++stage) {
-        (void)geni_i2c_timeout(geni);
-        for (UINT32 us = 0; us < 2000 && geni_i2c_busy(geni); ++us) {
-            (void)geni_i2c_poll(geni);
-            IODelay(kQuiescePollUs);
-        }
-    }
-    return !geni_i2c_busy(geni);
-}
+/* QcomGeniI2cBus's poll delay: the bus owns the loop and the cancel->abort recovery. */
+VOID delayUs(UINT32 us) { IODelay(us); }
 
 /* One I2C line: function 1 (qup), no pull, 2 mA, input (the engine drives the pad). A pin
  * the boot loader already muxed off GPIO is left as found; a pin on a third function is
- * reported and left alone, since the bus will then stay silent and the survey records it. */
+ * reported and left alone, since the bus will then stay silent and the survey records it.
+ * QcomTlmm writes ctl[9:0] only, so the egpio/reserved state above bit 9 survives. */
 BOOL muxPin(const Pin &pin)
 {
-    Window window = {nullptr, nullptr};
-    if (!mapWindow(window, dagu_tlmm_pin_base(pin.tile, pin.gpio), DAGU_TLMM_GPIO_STRIDE)) {
-        return false;
-    }
-    const UINT32 ctl = rd(window.va, DAGU_TLMM_CTL);
-    const UINT32 func = (ctl & DAGU_TLMM_CFG_FUNC_MASK) >> 2;
+    UINT32 ctl = 0u;
+    if (qcomTlmmReadCtl(pin.tile, pin.gpio, &ctl) == FALSE) return false;
+    const UINT32 func = (ctl & QCOM_TLMM_CFG_FUNC_MASK) >> QCOM_TLMM_CFG_FUNC_SHIFT;
     BOOL usable = true;
     if (func == 0u) {
-        wr(window.va, DAGU_TLMM_CTL, dagu_tlmm_pin_cfg(kQupFunc, DAGU_TLMM_PULL_NONE, 0u, 0));
+        if (qcomTlmmConfig(pin.tile, pin.gpio, kQupFunc, QCOM_TLMM_PULL_NONE, QCOM_TLMM_DRV_2MA,
+                           FALSE) == FALSE) {
+            return false;
+        }
         LOG_DEBUG(TAG_AUDIO, AUDIO_AMP, "gpio %u muxed to func %u (ctl 0x%x)\n",
                   (unsigned)pin.gpio, (unsigned)kQupFunc, (unsigned)ctl);
     } else if (func == kQupFunc) {
@@ -185,7 +147,6 @@ BOOL muxPin(const Pin &pin)
         LOG_WARN(TAG_AUDIO, AUDIO_AMP, "gpio %u is func %u, not %u; bus may stay silent\n",
                  (unsigned)pin.gpio, (unsigned)func, (unsigned)kQupFunc);
     }
-    unmapWindow(window);
     return usable;
 }
 
@@ -193,52 +154,59 @@ BOOL muxPin(const Pin &pin)
  * amplifier settle for 15 ms before the first transfer. The line is left high (released). */
 BOOL pulseReset(UINT32 index)
 {
-    Window window = {nullptr, nullptr};
     const AmpReset &reset = kReset[index];
-    if (!mapWindow(window, dagu_tlmm_pin_base(reset.tile, reset.gpio), DAGU_TLMM_GPIO_STRIDE)) {
+    /* Function 0 (plain GPIO), no pull, 2 mA, output enable. */
+    if (qcomTlmmConfig(reset.tile, reset.gpio, 0u, QCOM_TLMM_PULL_NONE, QCOM_TLMM_DRV_2MA, TRUE) ==
+        FALSE) {
         return false;
     }
-    /* Function 0 (plain GPIO), no pull, 2 mA, output enable. */
-    wr(window.va, DAGU_TLMM_CTL, dagu_tlmm_pin_cfg(0u, DAGU_TLMM_PULL_NONE, 0u, 1));
-    wr(window.va, DAGU_TLMM_IO, 0u);
+    /* The latch is written while the pad is driven: low first, so the amplifier sees the full
+     * reset pulse, then high to release it. */
+    if (qcomTlmmSetOut(reset.tile, reset.gpio, FALSE) == FALSE) return false;
     IODelay(kResetLowUs);
-    wr(window.va, DAGU_TLMM_IO, DAGU_TLMM_IO_OUT);
+    if (qcomTlmmSetOut(reset.tile, reset.gpio, TRUE) == FALSE) return false;
     IODelay(kResetHighUs);
-    unmapWindow(window);
     LOG_DEBUG(TAG_AUDIO, AUDIO_AMP, "reset gpio %u pulsed low %u us, high %u us\n",
               (unsigned)reset.gpio, (unsigned)kResetLowUs, (unsigned)kResetHighUs);
     return true;
 }
 
 /* Votes the QUPv3 wrap0 branches in (they may have been gated off by whatever ran before),
- * leaving every other bit in the register alone. */
+ * leaving every other bit in the register alone: qcomGccVoteSet() is set-only, so a neighbour's
+ * engine cannot be stopped from here. The readback is checked, because a vote register that is
+ * clock-gated reads back 0. */
 BOOL voteClocks()
 {
-    Window gcc = {nullptr, nullptr};
-    if (!mapWindow(gcc, kGccBase, kGccSize)) return false;
-    wr(gcc.va, kGccVote, rd(gcc.va, kGccVote) | kGccAudioBits);
-    unmapWindow(gcc);
+    UINT32 readback = 0u;
+    if (qcomGccVoteSet(kGccVote, kGccAudioBits, &readback) == FALSE) {
+        LOG_ERROR(TAG_AUDIO, AUDIO_AMP, "wrap0 vote short: wanted 0x%x read 0x%x\n",
+                  (unsigned)kGccAudioBits, (unsigned)readback);
+        return false;
+    }
     return true;
 }
 
-/* Maps one engine, records what the boot loader left behind, applies the SM8250 400 kHz
- * fallback only when the timing reads back as unset, then prepares FIFO mode. When the
- * engine does not report the I2C protocol (or GENI_IF_DISABLE is set) nothing is written:
- * the bus is recorded and skipped, which is the whole safety contract of this file. */
+/* Maps one engine, records what the boot loader left behind (reads only), applies the SM8250
+ * 400 kHz fallback only when the timing reads back as unset -- QcomGeniI2cBus does that now --
+ * then prepares FIFO mode. When the engine does not report the I2C protocol (or GENI_IF_DISABLE is
+ * set) nothing is written: the bus is recorded and skipped, which is the whole safety contract of
+ * this file. */
 BOOL prepareEngine(BusRuntime &runtime, UINT32 index, DaguAudioAmpBusInfo *info)
 {
-    if (!mapWindow(runtime.se, kEngineBase[index], kEngineSize)) return false;
-    volatile UINT32 *va = runtime.se.va;
+    if (daguMmioMapOnce(&runtime.se, kEngineBase[index], kEngineSize, DAGU_MMIO_CACHE_INHIBIT) ==
+        FALSE) {
+        return false;
+    }
     info->base = kEngineBase[index];
-    info->fw_rev = rd(va, GENI_FW_REVISION);
-    info->if_dis = rd(va, GENI_IF_DISABLE);
-    info->scl_raw = rd(va, GENI_SCL_COUNTERS);
+    info->fw_rev = daguMmioRd32(&runtime.se, SE_GENI_FW_REVISION);
+    info->if_dis = daguMmioRd32(&runtime.se, SE_GENI_IF_DISABLE);
+    info->scl_raw = daguMmioRd32(&runtime.se, SE_I2C_SCL_COUNTERS);
 
-    const UINT32 proto = (info->fw_rev >> 8) & 0xffu;
-    const UINT32 clock = rd(va, GENI_CLK_CFG);
-    /* geni_i2c_prepare() would report the same word; fill it even when the bus is skipped. */
+    const UINT32 proto = qcomGeniSeProtoFromRevision(info->fw_rev);
+    const UINT32 clock = daguMmioRd32(&runtime.se, SE_GENI_SER_M_CLK_CFG);
+    /* The same word qcom_i2c_bus_init() would report; filled even when the bus is skipped. */
     info->proto_clk = (proto << 24) | (clock & 0xFFFFFFu);
-    if (proto != GENI_PROTO_I2C || (info->if_dis & 1u) != 0u) {
+    if (proto != QCOM_GENI_PROTO_I2C || (info->if_dis & 1u) != 0u) {
         info->prepared = false;
         LOG_WARN(TAG_AUDIO, AUDIO_AMP,
                  "bus %u engine not I2C (fw=0x%x proto=%u if_dis=0x%x scl=0x%x); skipped\n",
@@ -247,59 +215,34 @@ BOOL prepareEngine(BusRuntime &runtime, UINT32 index, DaguAudioAmpBusInfo *info)
         return false;
     }
 
-    if ((clock & 1u) == 0u || info->scl_raw == 0u) {
-        wr(va, 0x28u, rd(va, 0x28u) | 0x7fu);  /* GENI_CGC_CTRL */
-        wr(va, 0xe30u, rd(va, 0xe30u) | 0xfu); /* SE_DMA_GENERAL_CFG */
-        wr(va, 0x24u, 0x7fu);                  /* GENI_OUTPUT_CTRL */
-        wr(va, 0x20u, 1u);                     /* GENI_FORCE_DEFAULT_REG */
-        wr(va, 0xe18u, 0u);                    /* SE_GSI_EVENT_EN */
-        if ((clock & 1u) == 0u) wr(va, GENI_CLK_CFG, kClkCfg400k);
-        if (info->scl_raw == 0u) wr(va, GENI_SCL_COUNTERS, kSclCounters400k);
-        LOG_DEBUG(TAG_AUDIO, AUDIO_AMP, "bus %u applied 400 kHz fallback (clk=0x%x scl=0x%x)\n",
-                  (unsigned)index, (unsigned)clock, (unsigned)info->scl_raw);
-    }
-
-    const GeniIo io = {ioRead, ioWrite, (void *)va};
-    /* The address is set per amplifier before each transfer; any legal value prepares. */
-    info->prepared = geni_i2c_prepare(&runtime.geni, &io, 0u, &info->proto_clk) == 0;
+    const QcomGeniIo io = {&runtime.se, ioRead, ioWrite};
+    QcomGeniI2cBusConfig config = QCOM_I2C_BUS_CONFIG_INIT;
+    config.address = kDefaultAddress;
+    config.timeoutUs = kWordTimeoutUs;
+    config.udelay = delayUs;
+    const INT32 rc = qcom_i2c_bus_init(&runtime.bus, &io, &config);
+    info->proto_clk = runtime.bus.protoClock;
+    info->prepared = rc == QCOM_I2C_OK;
     if (!info->prepared) {
-        LOG_WARN(TAG_AUDIO, AUDIO_AMP, "bus %u GENI prepare failed (cfg=0x%x if_dis=0x%x)\n",
-                 (unsigned)index, (unsigned)info->proto_clk, (unsigned)info->if_dis);
+        LOG_WARN(TAG_AUDIO, AUDIO_AMP, "bus %u GENI prepare failed rc=%d (cfg=0x%x if_dis=0x%x)\n",
+                 (unsigned)index, (INT32)rc, (unsigned)info->proto_clk, (unsigned)info->if_dis);
     }
     return info->prepared;
 }
 
-/* Feeds one started transfer until the engine reports done or failed, bounded by the per-word
- * deadline; a step that stops answering is cancelled, then aborted, before it is reported. */
-BOOL pumpTransfer(GeniI2c *geni)
-{
-    for (UINT32 us = 0;; us += kPollUs) {
-        const INT32 result = geni_i2c_busy(geni) ? geni_i2c_poll(geni) : GeniDone;
-        if (result == GeniDone) return true;
-        if (result == GeniFailed) return false;
-        if (us >= kWordTimeoutUs) {
-            (void)geni_i2c_timeout(geni);
-            (void)quiesce(geni);
-            return false;
-        }
-        IODelay(kPollUs);
-    }
-}
+/* Removes one engine's mapping again: the buses of a call are mapped only while that call runs. */
+void unmapWindow(BusRuntime &runtime) { daguMmioUnmap(&runtime.se); }
 
 /* One 4-byte big-endian register read: the command phase writes {reg[31:24]..reg[7:0]}
  * holding the stop condition, the read phase clocks 4 value bytes back. */
 BOOL readRegister(BusRuntime &runtime, UINT8 address, UINT32 reg, UINT32 *value)
 {
-    GeniI2c *geni = &runtime.geni;
     UINT8 command[4];
     UINT8 data[4] = {0u, 0u, 0u, 0u};
     dagu_cs35l41_be32_encode(command, reg);
-    geni->address = address;
-    if (geni_i2c_start_read_buffer(geni, command, 4u, data, 4u) != 0) {
-        (void)quiesce(geni);
+    if (qcom_i2c_write_read(&runtime.bus, address, command, 4u, data, 4u) != QCOM_I2C_OK) {
         return false;
     }
-    if (!pumpTransfer(geni)) return false;
     *value = dagu_cs35l41_be32_decode(data);
     return true;
 }
@@ -307,16 +250,10 @@ BOOL readRegister(BusRuntime &runtime, UINT8 address, UINT32 reg, UINT32 *value)
 /* One 8-byte big-endian register write: {reg[31:24]..reg[7:0], value[31:24]..value[7:0]}. */
 BOOL writeRegister(BusRuntime &runtime, UINT8 address, UINT32 reg, UINT32 value)
 {
-    GeniI2c *geni = &runtime.geni;
     UINT8 frame[8];
     dagu_cs35l41_be32_encode(frame, reg);
     dagu_cs35l41_be32_encode(frame + 4, value);
-    geni->address = address;
-    if (geni_i2c_start_write_buffer(geni, frame, 8u) != 0) {
-        (void)quiesce(geni);
-        return false;
-    }
-    return pumpTransfer(geni);
+    return qcom_i2c_write_raw(&runtime.bus, address, frame, 8u) == QCOM_I2C_OK;
 }
 
 /* The two engines of one call, mapped only while that call runs. */
@@ -336,7 +273,7 @@ BOOL ensureBus(BusSet &set, UINT32 bus)
                  (unsigned)bus);
     }
     if (!prepareEngine(set.runtime[bus], bus, &info)) {
-        unmapWindow(set.runtime[bus].se);
+        unmapWindow(set.runtime[bus]);
         return false;
     }
     set.open[bus] = true;
@@ -347,7 +284,7 @@ void closeBuses(BusSet &set)
 {
     for (UINT32 bus = 0; bus < DAGU_AUDIO_AMP_BUS_COUNT; ++bus) {
         if (!set.open[bus]) continue;
-        unmapWindow(set.runtime[bus].se);
+        unmapWindow(set.runtime[bus]);
         set.open[bus] = false;
     }
 }
@@ -445,7 +382,7 @@ void surveyBus(UINT32 bus, BOOL pulse_reset, DaguAudioAmpSurvey *survey)
 {
     BusRuntime runtime = {};
     if (!prepareEngine(runtime, bus, &survey->bus[bus])) {
-        unmapWindow(runtime.se);
+        unmapWindow(runtime);
         return;
     }
 
@@ -463,7 +400,7 @@ void surveyBus(UINT32 bus, BOOL pulse_reset, DaguAudioAmpSurvey *survey)
             LOG_WARN(TAG_AUDIO, AUDIO_AMP,
                      "%s (bus %u addr 0x%02x) DEVID read failed err=%u/0x%x\n",
                      amp->name, (unsigned)bus, (unsigned)amp->addr,
-                     (unsigned)runtime.geni.error, (unsigned)runtime.geni.error_status);
+                     (unsigned)runtime.bus.eng.error, (unsigned)runtime.bus.eng.errorStatus);
             continue;
         }
         amp->rc = 0;
@@ -472,7 +409,7 @@ void surveyBus(UINT32 bus, BOOL pulse_reset, DaguAudioAmpSurvey *survey)
         if (!readRegister(runtime, amp->addr, DAGU_CS35L41_REG_REVID, &revid)) {
             amp->rc = -1;
             LOG_WARN(TAG_AUDIO, AUDIO_AMP, "%s REVID read failed err=%u/0x%x\n", amp->name,
-                     (unsigned)runtime.geni.error, (unsigned)runtime.geni.error_status);
+                     (unsigned)runtime.bus.eng.error, (unsigned)runtime.bus.eng.errorStatus);
         } else {
             amp->revid = revid;
         }
@@ -485,9 +422,9 @@ void surveyBus(UINT32 bus, BOOL pulse_reset, DaguAudioAmpSurvey *survey)
                                     "err=%u/0x%x to=%u\n",
               (unsigned)bus, (unsigned long long)survey->bus[bus].base,
               (unsigned)survey->bus[bus].proto_clk, (unsigned)survey->bus[bus].if_dis,
-              (unsigned)survey->bus[bus].scl_raw, (unsigned)runtime.geni.error,
-              (unsigned)runtime.geni.error_status, (unsigned)runtime.geni.timeouts);
-    unmapWindow(runtime.se);
+              (unsigned)survey->bus[bus].scl_raw, (unsigned)runtime.bus.eng.error,
+              (unsigned)runtime.bus.eng.errorStatus, (unsigned)runtime.bus.eng.timeouts);
+    unmapWindow(runtime);
 }
 
 /* Resets the volatile half of the survey, keeping the constant board identities. */

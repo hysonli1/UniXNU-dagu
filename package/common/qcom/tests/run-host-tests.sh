@@ -1,9 +1,13 @@
 #!/bin/sh
-# Host unit tests for the shared qcom layer in package/common/qcom: DaguSpmiV5.h (the SPMI v5
-# arbiter interface that Buttons, Sensors and Power/charging all call instead of re-deriving
-# the PMIC arbiter addresses) and DaguRpmh.h/.cpp (the AOP cmd-db parser, the leased Active TCS
-# slots of APPS RSC DRV-2, and the per-client ARC level aggregation that UsbDagu, Media/Audio
-# and Media/Video now vote through).
+# Host unit tests for the shared qcom layer as this tree's include paths still see it:
+# package/common/qcom/DaguSpmiV5.h and package/common/qcom/DaguRpmh.h are the forwarders that
+# keep `#include "qcom/..."` working for Buttons, Sensors, Power/charging, UsbDagu, Media/Audio
+# and Media/Video; the implementations live in package/qcom/{spmi,rpmh} (wave 1) and are what
+# these suites exercise. DaguSpmiV5.h is header-only; the RPMh module -- the AOP cmd-db parser,
+# the leased Active TCS slots of APPS RSC DRV-2, and the per-client ARC level aggregation -- is
+# compiled here from its one canonical source, package/qcom/rpmh/DaguRpmh.cpp. The forwarder TU
+# package/common/qcom/DaguRpmh.cpp is deliberately gone: two objects of one module would be two
+# owners of the TCS slot bitmap.
 #
 # Two device-free suites:
 #   1. tests/spmi_v5_test.cpp, over a fake register file that answers the same four windows the
@@ -30,6 +34,7 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 QCOM=$(cd "$HERE/.." && pwd -P)
 COMMON=$(cd "$QCOM/.." && pwd -P)
+RPMH=$(cd "$COMMON/../qcom/rpmh" && pwd -P)
 CXX=${CXX:-clang++}
 CC=${CC:-clang}
 OUT=${TMPDIR:-/tmp}/dagu-spmi-v5-host-tests.$$
@@ -92,15 +97,18 @@ if [ -z "$CHECKS" ]; then
 fi
 
 echo "== rpmh: cmd-db parser, Active TCS leasing/contention/timeout, ARC aggregation"
-# The unit under test is the real package/common/qcom/DaguRpmh.cpp. Built without -DKERNEL, so
-# the IOKit backend is out and the suite injects its own register file through RpmhBackend: if
-# the pure half (or the transaction code) ever grew a kernel-only dependency, this link fails.
+# The unit under test is the real package/qcom/rpmh/DaguRpmh.cpp, the one implementation. There is
+# no package/common/qcom/DaguRpmh.cpp any more: that transitional forwarder TU is gone so nothing
+# can compile a second object of the same module, and this script names the canonical file
+# directly. Built without -DKERNEL, so the IOKit backend is out and the suite injects its own
+# register file through RpmhBackend: if the pure half (or the transaction code) ever grew a
+# kernel-only dependency, this link fails.
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=gnu++2b $CODESIGN_FLAG \
     -I"$COMMON" \
     -I"$QCOM" \
     "$HERE/rpmh_test.cpp" \
-    "$QCOM/DaguRpmh.cpp" \
+    "$RPMH/DaguRpmh.cpp" \
     -o "$OUT/rpmh-test"
 
 if ! "$OUT/rpmh-test" > "$OUT/rpmh.log" 2>&1; then
@@ -124,7 +132,7 @@ echo "== rpmh: DaguRpmh.o carries no static constructor"
 $CXX $SYSROOT_FLAG -Wall -Wextra -Werror -O1 -std=gnu++2b \
     -I"$COMMON" \
     -I"$QCOM" \
-    -c "$QCOM/DaguRpmh.cpp" -o "$OUT/DaguRpmh.o"
+    -c "$RPMH/DaguRpmh.cpp" -o "$OUT/DaguRpmh.o"
 
 TOOLCHAIN_PREFIX=""
 if command -v xcrun >/dev/null 2>&1; then

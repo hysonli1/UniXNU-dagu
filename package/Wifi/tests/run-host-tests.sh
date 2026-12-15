@@ -46,6 +46,8 @@ set -eu
 
 WIFI=$(cd "$(dirname "$0")/.." && pwd -P)
 REPO=$(cd "$WIFI/../.." && pwd -P)
+COMMON=$(cd "$REPO/package/common" && pwd -P)
+QCOM=$(cd "$REPO/package/qcom" && pwd -P)
 CXX=${CXX:-clang++}
 OUT=${TMPDIR:-/tmp}/dagu-wifi-host-tests.$$
 rm -rf "$OUT"
@@ -87,6 +89,8 @@ ulimit -s 65532 2>/dev/null || true
     "$WIFI/DaguWifiPhaseB.cpp" \
     "$WIFI/DaguWifiPhaseC.cpp" \
     "$WIFI/DaguWifiPhaseC2.cpp" \
+    "$QCOM/clk/QcomClk.cpp" \
+    "$COMMON/mmio/DaguMmio.cpp" \
     -o "$OUT/wifi-host-test"
 
 if ! "$OUT/wifi-host-test" > "$OUT/suite.log" 2>&1; then

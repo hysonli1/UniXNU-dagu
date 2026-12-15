@@ -16,20 +16,27 @@
 // this kernel does not own the controller's GPIO interrupt, and a poll every 2 ms costs less than a spurious
 // interrupt storm through a pin whose function nobody has claimed.
 //
-// Register facts come from DaguTouchBoard.h and common/qcom/Sm8250Qcom.h; the wire protocol from GeniSpi.h and
-// Hx83121.h. Nothing in this file hardcodes a pin or a controller command.
+// Every hardware fact now comes from a shared authority, none of it from this file:
+//   clocks   qcomGccVoteSet() (package/qcom/clk) -- the one place in the tree that read-modify-writes the
+//            shared QUP vote register, so this driver cannot clear a neighbour's branch (it has no clear path);
+//   pins     qcomTlmmConfig()/qcomTlmmSetOut()/qcomTlmmReadIn() (package/qcom/pinctrl) -- the ctl word is an
+//            in-lock RMW of bits 9:0, so the egpio bits above them survive and DAGU_TOUCH_PULL_UP is the real
+//            pull-up (3), not the keeper this board used to write (bug D6-2);
+//   engine   qcom_geni_spi_*() (package/qcom/geni) -- the shared SE core plus the SPI master, i.e. the same
+//            implementation the I2C and Bluetooth drivers run.
+// The board rows (window addresses, GPIO numbers, the vote mask, the panel size) are in DaguTouchBoard.h; the
+// wire protocol in Hx83121.h. Nothing here hardcodes a pin, a vote bit or a controller command.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
-#include "Sm8250Qcom.h"
+#include "qcom/clk/QcomClk.h"
+#include "qcom/geni/QcomGeniSpi.h"
+#include "qcom/pinctrl/QcomTlmm.h"
 #include "DaguTouchBoard.h"
-extern "C" {
-#include "GeniSpi.h"
 #include "Hx83121.h"
-}
 #include "DaguHidInput.h"
 
 namespace {
@@ -75,41 +82,22 @@ VOID wr(const Window &window, UINT32 reg, UINT32 value)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-/* One GPIO block: its ctl word, its IO word. */
-struct Pin {
-    Window block;
-};
-
-UINT64 pinBase(UINT32 tile, UINT32 gpio)
+/* One pad, through the shared pin controller: func slot, pull, drive code, output enable. The
+ * qcomTlmmConfig() read-modify-write is what keeps the egpio/reserved bits above bit 9 intact. */
+BOOL configurePin(UINT32 tile, UINT32 gpio, UINT32 func, UINT32 pull, UINT32 drive, BOOL output)
 {
-    return dagu_tlmm_pin_base(tile, gpio);
-}
-
-BOOL mapPin(Pin &pin, UINT32 tile, UINT32 gpio)
-{
-    return mapWindow(pin.block, pinBase(tile, gpio), (UINT64)DAGU_TLMM_GPIO_STRIDE);
-}
-
-/* ctl word: function slot, pull (0 none / 1 down / 2 up), drive code (mA/2-1), output enable. */
-VOID configure(Pin &pin, UINT32 func, UINT32 pull, UINT32 drive, BOOL output)
-{
-    wr(pin.block, DAGU_TLMM_CTL, dagu_tlmm_pin_cfg(func, pull, drive, output ? 1 : 0));
-}
-
-VOID drive(Pin &pin, BOOL high)
-{
-    wr(pin.block, DAGU_TLMM_IO, high ? DAGU_TLMM_IO_OUT : 0u);
+    if (!qcomTlmmConfig(tile, gpio, func, pull, drive, output)) {
+        LOG_ERROR(TAG_TOUCH, TOUCH_RT, "GPIO %u ctl not programmed (tile 0x%x)\n", gpio, tile);
+        return false;
+    }
+    return true;
 }
 
 /* Everything this thread owns; it lives for the boot (the engine cannot be torn down safely). */
 struct Session {
-    Window gcc;        /* the one GCC QUP vote register, mapped through its own page */
-    Pin spiPins[DAGU_TOUCH_SPI_GPIO_COUNT];
-    Pin irqPin;
-    Pin rstPin;
     Window wrapper;
     Window engine;
-    geni_spi spi;
+    QcomGeniSpi spi;
     UINT32 idValue;
 };
 
@@ -128,43 +116,54 @@ VOID ioDelay(VOID *, UINTN us)
     IODelay((UINT32)us);
 }
 
-/* Every wrap-0 QUP branch is voted through one register (Sm8250Qcom.h); when the branch is already running the
- * clock branch's CBCR clears once, so the vote only has to be written, not waited for. */
-BOOL enableClocks(Session &session)
+/* Every wrap-0 QUP branch is voted through one shared register; when the branch is already running the
+ * clock branch's CBCR clears once, so the vote only has to be written, not waited for. qcomGccVoteSet()
+ * owns the read-modify-write, the readback and the "set-only" rule (QcomClk.h R2a): a driver physically
+ * cannot clear a bit here, which matters because the same register is also the enable of the fuel
+ * gauge, the backlight I2C engines and the Bluetooth UART (QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE). */
+BOOL enableClocks(Session &)
 {
-    if (!mapWindow(session.gcc, DAGU_GCC_BASE + (UINT64)(DAGU_GCC_QUP_VOTE & ~0xfffu), 0x1000u)) return false;
-    /* Reads decode the register offset within the mapped page; write the vote as-is (the page holds it). */
-    volatile UINT32 *vote = session.gcc.va + ((DAGU_GCC_QUP_VOTE & 0xfffu) / 4u);
-    const UINT32 before = *vote;
-    *vote = before | DAGU_TOUCH_GCC_VOTE;
-    __asm__ volatile("dsb sy" ::: "memory");
-    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "wrap0 vote 0x%08x -> 0x%08x\n", before, before | DAGU_TOUCH_GCC_VOTE);
+    UINT32 readback = 0;
+    const BOOL voted = qcomGccVoteSet(QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE, DAGU_TOUCH_GCC_VOTE, &readback);
+    if (!voted) {
+        LOG_ERROR(TAG_TOUCH, TOUCH_RT, "wrap0 vote 0x%08x did not land (readback 0x%08x)\n",
+                  (UINT32)DAGU_TOUCH_GCC_VOTE, readback);
+        return false;
+    }
+    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "wrap0 vote | 0x%08x -> 0x%08x\n", (UINT32)DAGU_TOUCH_GCC_VOTE, readback);
     return true;
 }
 
-BOOL preparePins(Session &session)
+BOOL preparePins(Session &)
 {
     for (UINT32 index = 0; index < DAGU_TOUCH_SPI_GPIO_COUNT; index++) {
-        if (!mapPin(session.spiPins[index], DAGU_TOUCH_SPI_TILE, DAGU_TOUCH_SPI_GPIO_FIRST + index)) {
-            LOG_ERROR(TAG_TOUCH, TOUCH_RT, "GPIO %u window missing\n", DAGU_TOUCH_SPI_GPIO_FIRST + index);
+        /* Peripheral-muxed QUP4 pins: let the QUP engine own line direction (OE=0). */
+        if (!configurePin(DAGU_TOUCH_SPI_TILE, DAGU_TOUCH_SPI_GPIO_FIRST + index, DAGU_TOUCH_QUP4_FUNC,
+                          DAGU_TOUCH_PULL_NONE, DAGU_TOUCH_DRIVE_6MA, false)) {
             return false;
         }
-        /* Peripheral-muxed QUP4 pins: let the QUP engine own line direction (OE=0). */
-        configure(session.spiPins[index], DAGU_TOUCH_QUP4_FUNC, DAGU_TOUCH_PULL_NONE, DAGU_TOUCH_DRIVE_6MA,
-                  false);
     }
-    if (!mapPin(session.irqPin, DAGU_TOUCH_IRQ_TILE, DAGU_TOUCH_IRQ_GPIO)) return false;
-    configure(session.irqPin, DAGU_TOUCH_GPIO_FUNC_GPIO, DAGU_TOUCH_PULL_NONE, DAGU_TOUCH_DRIVE_6MA, false);
-    if (!mapPin(session.rstPin, DAGU_TOUCH_RST_TILE, DAGU_TOUCH_RST_GPIO)) return false;
-    /* Reset stays an output at the level the boot loader chose (usually high): the controller keeps whatever it
-     * was already running. A high level is written before the output enable so no low glitch is driven. */
-    const BOOL level = (rd(session.rstPin.block, DAGU_TLMM_IO) & DAGU_TLMM_IO_OUT) != 0;
-    drive(session.rstPin, level);
-    configure(session.rstPin, DAGU_TOUCH_GPIO_FUNC_GPIO, DAGU_TOUCH_PULL_UP, DAGU_TOUCH_DRIVE_6MA, true);
-    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "pins: qup4 on %u..%u, irq %u in, rst %u out (%s)\n",
-              DAGU_TOUCH_SPI_GPIO_FIRST,
-              DAGU_TOUCH_SPI_GPIO_FIRST + DAGU_TOUCH_SPI_GPIO_COUNT - 1, DAGU_TOUCH_IRQ_GPIO,
-              DAGU_TOUCH_RST_GPIO, level ? "high" : "low");
+    /* The controller's attention line: a plain GPIO input. */
+    if (!configurePin(DAGU_TOUCH_IRQ_TILE, DAGU_TOUCH_IRQ_GPIO, DAGU_TOUCH_GPIO_FUNC_GPIO, DAGU_TOUCH_PULL_NONE,
+                      DAGU_TOUCH_DRIVE_6MA, false)) {
+        return false;
+    }
+    /* Reset stays an output at the level the boot loader chose (usually high): the controller keeps whatever
+     * it was already running. The output latch is written before the output enable, so no low glitch is
+     * driven. The level is read from the pad itself (IO bit 0), which is what the line actually sits at. */
+    BOOL level = false;
+    if (!qcomTlmmReadIn(DAGU_TOUCH_RST_TILE, DAGU_TOUCH_RST_GPIO, &level)) {
+        LOG_ERROR(TAG_TOUCH, TOUCH_RT, "GPIO %u level unreadable\n", (UINT32)DAGU_TOUCH_RST_GPIO);
+        return false;
+    }
+    if (!qcomTlmmSetOut(DAGU_TOUCH_RST_TILE, DAGU_TOUCH_RST_GPIO, level)) return false;
+    if (!configurePin(DAGU_TOUCH_RST_TILE, DAGU_TOUCH_RST_GPIO, DAGU_TOUCH_GPIO_FUNC_GPIO, DAGU_TOUCH_PULL_UP,
+                      DAGU_TOUCH_DRIVE_6MA, true)) {
+        return false;
+    }
+    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "pins: qup4 on %u..%u, irq %u in, rst %u out (%s)\n", DAGU_TOUCH_SPI_GPIO_FIRST,
+              DAGU_TOUCH_SPI_GPIO_FIRST + DAGU_TOUCH_SPI_GPIO_COUNT - 1, (UINT32)DAGU_TOUCH_IRQ_GPIO,
+              (UINT32)DAGU_TOUCH_RST_GPIO, level ? "high" : "low");
     return true;
 }
 
@@ -176,26 +175,24 @@ BOOL initEngine(Session &session)
         return false;
     }
     for (UINTN index = 0; index < sizeof session.spi; index++) reinterpret_cast<UINT8 *>(&session.spi)[index] = 0;
-    session.spi.se.ctx = &session.engine;
-    session.spi.se.rd = ioRead;
-    session.spi.se.wr = ioWrite;
-    session.spi.se.delay_us = ioDelay;
-    session.spi.wrapper.ctx = &session.wrapper;
-    session.spi.wrapper.rd = ioRead;
-    session.spi.wrapper.wr = ioWrite;
-    session.spi.wrapper.delay_us = ioDelay;
+    /* The register pair and the poll delay are separate on purpose (QcomGeniSpi.h): the I/O pair stays two
+     * functions so the SE core can take the same pair, and the delay is the engine's own. */
+    session.spi.se = (QcomGeniIo){&session.engine, ioRead, ioWrite};
+    session.spi.wrapper = (QcomGeniIo){&session.wrapper, ioRead, ioWrite};
+    session.spi.delayUs = ioDelay;
+    session.spi.delayCtx = nullptr;
     /* FIFO mode even when the engine reports its FIFO interface disabled (no GPI channel exists on this board),
-     * and the engine's interrupt outputs left on (poll_only = 2): the level is never routed to the GIC. */
-    session.spi.allow_fifo_disabled = 1;
-    session.spi.poll_only = 2;
-    session.spi.poll_limit = 400000;
+     * and the engine's interrupt outputs left on (pollOnly = 2): the level is never routed to the GIC. */
+    session.spi.allowFifoDisabled = 1;
+    session.spi.pollOnly = 2;
+    session.spi.pollLimit = 400000;
 
-    INT32 result = geni_spi_init(&session.spi);
-    if (result == 0) result = geni_spi_set_clock(&session.spi, DAGU_TOUCH_SPI_MAX_HZ, kSeRefClockHz, 0);
-    if (result == 0) result = geni_spi_setup(&session.spi, (UINTN)SPI_MODE_3, (UINTN)DAGU_TOUCH_SPI_CS);
+    INT32 result = qcom_geni_spi_init(&session.spi);
+    if (result == 0) result = qcom_geni_spi_set_clock(&session.spi, DAGU_TOUCH_SPI_MAX_HZ, kSeRefClockHz, 0);
+    if (result == 0) result = qcom_geni_spi_setup(&session.spi, (UINTN)QCOM_GENI_SPI_MODE_3, (UINTN)DAGU_TOUCH_SPI_CS);
     LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "spi init proto=%u fifoDis=%u depth=%u width=%u rc=%d\n",
-              session.spi.info.protocol, (UINT32)session.spi.info.fifo_disabled,
-              (UINT32)session.spi.info.tx_fifo_depth, (UINT32)session.spi.info.fifo_width_bits,
+              session.spi.info.protocol, (UINT32)session.spi.info.fifoDisabled,
+              (UINT32)session.spi.info.txFifoDepth, (UINT32)session.spi.info.fifoWidthBits,
               result);
     return result == 0;
 }
@@ -210,20 +207,23 @@ INT32 probe(Session &session)
 }
 
 /* Pulse the reset line because the controller did not answer: low, then high, then let it boot. */
-VOID pulseReset(Session &session)
+VOID pulseReset(UINT32)
 {
-    drive(session.rstPin, false);
+    /* The pad is already a driven output with its pull-up programmed (preparePins); only the latch moves. */
+    if (!qcomTlmmSetOut(DAGU_TOUCH_RST_TILE, DAGU_TOUCH_RST_GPIO, false)) return;
     IOSleep(kResetLowMs);
-    drive(session.rstPin, true);
+    if (!qcomTlmmSetOut(DAGU_TOUCH_RST_TILE, DAGU_TOUCH_RST_GPIO, true)) return;
     IOSleep(kResetHighMs);
     LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "controller reset pulsed (%u ms low, %u ms high)\n", kResetLowMs,
               kResetHighMs);
 }
 
-BOOL attention(Pin &irqPin)
+BOOL attention(VOID)
 {
-    /* DAGU_TLMM_IO bit 0 is the pad level; the line is active low. */
-    return (rd(irqPin.block, DAGU_TLMM_IO) & DAGU_TLMM_IO_IN) == 0u;
+    /* The line is active low; qcomTlmmReadIn() is IO bit 0 (the pad level). */
+    BOOL high = true;
+    if (!qcomTlmmReadIn(DAGU_TOUCH_IRQ_TILE, DAGU_TOUCH_IRQ_GPIO, &high)) return false;
+    return !high;
 }
 
 VOID poll(Session &session)
@@ -234,14 +234,14 @@ VOID poll(Session &session)
     UINT32 errors = 0;
     for (;;) {
         IOSleep(kPollMs);
-        if (!attention(session.irqPin)) continue;
+        if (!attention()) continue;
         HxTouchFrame frame = {};
         const INT32 result = hx83121_read_frame(&session.spi, &frame);
         if (result < 0) {
             errors++;
             if (errors == 1 || (errors % 100u) == 0) {
                 LOG_ERROR(TAG_TOUCH, TOUCH_RT, "read failed rc=%d errors=%u irq=%08x status=%08x\n", result,
-                          errors, session.spi.snap_irq, session.spi.snap_status);
+                          errors, session.spi.snapIrq, session.spi.snapStatus);
             }
             if (errors >= kMaxReadErrors) {
                 LOG_ERROR(TAG_TOUCH, TOUCH_RT, "bus dead after %u errors; runtime stopped\n", errors);
@@ -289,7 +289,7 @@ VOID run(VOID *, wait_result_t)
                                       "pulsing reset and retrying\n", result, session->idValue & 0xffu,
                  (session->idValue >> 8) & 0xffu, (session->idValue >> 16) & 0xffu,
                  (session->idValue >> 24) & 0xffu);
-        pulseReset(*session);
+        pulseReset(0);
         result = probe(*session);
         if (result != 0) {
             LOG_ERROR(TAG_TOUCH, TOUCH_RT, "controller absent after reset (rc=%d id=%02x%02x%02x%02x)\n", result,
@@ -303,10 +303,14 @@ VOID run(VOID *, wait_result_t)
              (session->idValue >> 16) & 0xffu, (session->idValue >> 24) & 0xffu);
     LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "resetting to run flash fw\n");
     /* Ensure the IC exits safe mode and reloads its 255 KiB NOR flash firmware cleanly. */
-    pulseReset(*session);
+    pulseReset(0);
     IOSleep(200u);
-    LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "polling every %u ms (irq=%u)\n", kPollMs,
-              (rd(session->irqPin.block, DAGU_TLMM_IO) & DAGU_TLMM_IO_IN) ? 1u : 0u);
+    {
+        BOOL high = true;
+        if (qcomTlmmReadIn(DAGU_TOUCH_IRQ_TILE, DAGU_TOUCH_IRQ_GPIO, &high)) {
+            LOG_DEBUG(TAG_TOUCH, TOUCH_RT, "polling every %u ms (irq=%u)\n", kPollMs, high ? 1u : 0u);
+        }
+    }
     poll(*session);
 }
 

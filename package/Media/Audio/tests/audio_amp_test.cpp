@@ -5,27 +5,29 @@
  *   1. DaguCs35l41Core: the 32-bit big-endian codec, the DEVID mask, the 4000 mA boost
  *      field, the ASP direct-to-DAC route and the power-up/down patch order. A wrong value
  *      here is a speaker that pops, a boost that trips, or an amplifier that never enables.
- *   2. GeniI2c (the real package/Backlight/GeniI2c.c, linked in as C) against a fake serial
- *      engine: this pins the exact frame the probe issues -- a 4-byte big-endian register
- *      address write holding the stop condition, then a 4-byte read, and the 4+4 byte write
- *      form -- including the address/STOP_STRETCH bits of M_CMD0 and the FIFO word packing.
- *      The fake raises the same M_IRQ bits the hardware does, so the state machine (not a
- *      hand-written shortcut) is what is being checked.
+ *   2. the real GENI I2C stack, linked in as C/C++ (package/qcom/geni: QcomGeniSe.c,
+ *      QcomGeniI2c.c and QcomGeniI2cBus.cpp) against a fake serial engine: this pins the exact
+ *      frame the probe issues -- a 4-byte big-endian register address write holding the stop
+ *      condition, then a 4-byte read, and the 4+4 byte write form -- including the
+ *      address/STOP_STRETCH bits of M_CMD0 and the FIFO word packing. Section 5 drives the state
+ *      machine directly, section 5b drives the same four shapes through QcomGeniI2cBus, which is
+ *      the layer DaguAudioAmpProbe.cpp actually calls (qcom_i2c_write_read / qcom_i2c_write_raw),
+ *      so the per-transaction slave address the probe relies on is pinned too.
  *
- * Build/run (from the device repository root):
- *   clang -std=c11 -Wall -Wextra -Werror -I package/common \
- *       -c package/Backlight/GeniI2c.c -o /tmp/geni.o
- *   clang -std=c11 -Wall -Wextra -Werror -I package/common -I package/Audio/amp \
- *       -c package/Audio/amp/DaguCs35l41Core.c -o /tmp/core.o
- *   clang++ -std=c++17 -Wall -Wextra -Werror -I package/common -I package/Audio/amp \
- *       -I package/Backlight package/Audio/tests/audio_amp_test.cpp /tmp/geni.o /tmp/core.o \
- *       -o /tmp/audio_amp_test && /tmp/audio_amp_test
+ * Build/run: scripts/dagu/dagu-media-audio.py compiles the same objects with the XNU record's
+ * flags, and tests/run-host-tests.sh runs this suite; the minimum is
+ *   clang -std=c11 -Wall -Wextra -Werror -I package/common -I package/common/mmio -I package/qcom/geni
+ *       -c package/qcom/geni/QcomGeniSe.c package/qcom/geni/QcomGeniI2c.c
+ *   clang++ ... QcomGeniI2cBus.cpp DaguCs35l41Core.c audio_amp_test.cpp ...
  */
 #include <cstdio>
 
 #include "types.h"
 #include "DaguCs35l41Core.h"
-#include "GeniI2c.h"
+/* The shared GENI stack, exactly the units libDaguQcom.a builds (package/qcom/geni). */
+#include "QcomGeniSe.h"
+#include "QcomGeniI2c.h"
+#include "QcomGeniI2cBus.h"
 
 static UINT32 gFail;
 static UINT32 gPass;
@@ -219,7 +221,7 @@ static void TestPowerPrograms()
     CHECK(status[0].reg == DAGU_CS35L41_REG_DEVID && status[1].reg == DAGU_CS35L41_REG_REVID);
 }
 
-/* ---- 5. the real GeniI2c state machine against a fake serial engine ---- */
+/* ---- 5. the real QcomGeniI2c state machine against a fake serial engine ---- */
 
 namespace {
 
@@ -280,24 +282,24 @@ UINT32 FakeRead(void *ctx, UINT32 reg)
 {
     FakeSe *se = static_cast<FakeSe *>(ctx);
     switch (reg) {
-    case GENI_FW_REVISION:
-        return (UINT32)GENI_PROTO_I2C << 8;
-    case GENI_IF_DISABLE:
+    case SE_GENI_FW_REVISION:
+        return (UINT32)QCOM_GENI_PROTO_I2C << 8;
+    case SE_GENI_IF_DISABLE:
         return 0u;
-    case GENI_CLK_CFG:
+    case SE_GENI_SER_M_CLK_CFG:
         return 1u;
-    case GENI_SCL_COUNTERS:
+    case SE_I2C_SCL_COUNTERS:
         return 0x00123456u;
-    case GENI_HW_PARAM_0:
-    case GENI_HW_PARAM_1:
+    case SE_GENI_HW_PARAM_0:
+    case SE_GENI_HW_PARAM_1:
         return 16u << 16;
-    case GENI_M_IRQ_STATUS:
+    case SE_GENI_M_IRQ_STATUS:
         return se->irq;
-    case GENI_TX_FIFO_STATUS:
+    case SE_GENI_TX_FIFO_STATUS:
         return 0u;
-    case GENI_RX_FIFO_STATUS:
+    case SE_GENI_RX_FIFO_STATUS:
         return se->rxAvailWords;
-    case GENI_RX_FIFO: {
+    case SE_GENI_RX_FIFOn: {
         if (se->rxAvailWords == 0u) return 0u;
         --se->rxAvailWords;
         const UINT32 base = se->rxPopped++ * 4u;
@@ -316,25 +318,25 @@ void FakeWrite(void *ctx, UINT32 reg, UINT32 value)
 {
     FakeSe *se = static_cast<FakeSe *>(ctx);
     switch (reg) {
-    case GENI_M_IRQ_CLEAR:
+    case SE_GENI_M_IRQ_CLEAR:
         se->irq &= ~value;
         return;
-    case GENI_TX_LEN:
+    case SE_GENI_TX_TRANS_LEN:
         se->txLen = value;
         return;
-    case GENI_RX_LEN:
+    case SE_GENI_RX_TRANS_LEN:
         se->rxLen = value;
         return;
-    case GENI_M_CMD0:
+    case SE_GENI_M_CMD0:
         se->cmdOp = (value >> 27) & 0x7u;
         se->addressSeen = (value >> 9) & 0xFFu;
-        if (se->cmdOp == GENI_OP_WRITE) {
-            se->holdSeen = (value & GENI_STOP_STRETCH) != 0u;
+        if (se->cmdOp == QCOM_GENI_I2C_OP_WRITE) {
+            se->holdSeen = (value & QCOM_GENI_I2C_STOP_STRETCH) != 0u;
             se->txNeedWords = (se->txLen + 3u) / 4u;
             se->txGotWords = 0u;
             se->cmdCount = 0u;
-            se->irq |= GENI_M_TX_WATERMARK;
-        } else if (se->cmdOp == GENI_OP_READ) {
+            se->irq |= QCOM_GENI_M_TX_FIFO_WATERMARK_EN;
+        } else if (se->cmdOp == QCOM_GENI_I2C_OP_READ) {
             const UINT32 reg32 = dagu_cs35l41_be32_decode(se->cmd);
             const UINT32 v = FakeGetAmp(se, reg32);
             se->rxBytes[0] = (UINT8)(v >> 24);
@@ -344,21 +346,21 @@ void FakeWrite(void *ctx, UINT32 reg, UINT32 value)
             se->rxByteCount = se->rxLen ? se->rxLen : 4u;
             se->rxAvailWords = (se->rxByteCount + 3u) / 4u;
             se->rxPopped = 0u;
-            se->irq |= GENI_M_CMD_DONE;
+            se->irq |= QCOM_GENI_M_CMD_DONE_EN;
         }
         return;
-    case GENI_TX_FIFO:
+    case SE_GENI_TX_FIFOn:
         for (UINT32 k = 0; k < 4u; ++k) {
             if (se->cmdCount < sizeof se->cmd) {
                 se->cmd[se->cmdCount++] = (UINT8)(value >> (8u * k));
             }
         }
         ++se->txGotWords;
-        se->irq |= GENI_M_TX_WATERMARK;
+        se->irq |= QCOM_GENI_M_TX_FIFO_WATERMARK_EN;
         if (se->txGotWords >= se->txNeedWords) {
-            se->irq |= GENI_M_CMD_DONE;
+            se->irq |= QCOM_GENI_M_CMD_DONE_EN;
             /* A 4+4 byte write is a register write; a 4-byte one is a read's command. */
-            if (se->cmdOp == GENI_OP_WRITE && se->txLen == 8u) {
+            if (se->cmdOp == QCOM_GENI_I2C_OP_WRITE && se->txLen == 8u) {
                 const UINT32 writeReg = dagu_cs35l41_be32_decode(se->cmd);
                 const UINT32 writeValue = dagu_cs35l41_be32_decode(se->cmd + 4);
                 FakeSetAmp(se, writeReg, writeValue);
@@ -372,15 +374,15 @@ void FakeWrite(void *ctx, UINT32 reg, UINT32 value)
     }
 }
 
-UINT32 Pump(GeniI2c *geni)
+UINT32 Pump(QcomGeniI2c *geni)
 {
     for (UINT32 step = 0; step < 2000u; ++step) {
-        if (!geni_i2c_busy(geni)) return GeniDone;
-        const INT32 result = geni_i2c_poll(geni);
-        if (result == GeniDone) return (UINT32)GeniDone;
-        if (result == GeniFailed) return (UINT32)GeniFailed;
+        if (!qcom_geni_i2c_busy(geni)) return QcomGeniI2cDone;
+        const INT32 result = qcom_geni_i2c_poll(geni);
+        if (result == QcomGeniI2cDone) return (UINT32)QcomGeniI2cDone;
+        if (result == QcomGeniI2cFailed) return (UINT32)QcomGeniI2cFailed;
     }
-    return (UINT32)GeniErrTimeout;
+    return (UINT32)QcomGeniI2cErrTimeout;
 }
 
 }  // namespace
@@ -388,13 +390,13 @@ UINT32 Pump(GeniI2c *geni)
 static void TestGeni4ByteFrames()
 {
     FakeSe se = {};
-    GeniI2c geni;
-    const GeniIo io = {FakeRead, FakeWrite, &se};
+    QcomGeniI2c geni;
+    const QcomGeniIo io = {&se, FakeRead, FakeWrite};
     UINT32 config = 0u;
 
     /* prepare must accept the fake: proto = I2C, clock enabled, SCL counters set. */
-    CHECK(geni_i2c_prepare(&geni, &io, 0x40u, &config) == 0);
-    CHECK(((config >> 24) & 0xFFu) == GENI_PROTO_I2C);
+    CHECK(qcom_geni_i2c_prepare(&geni, &io, 0x40u, &config) == 0);
+    CHECK(((config >> 24) & 0xFFu) == QCOM_GENI_PROTO_I2C);
     CHECK((config & 0xFFu) == 1u);
 
     /* (a) 4-byte big-endian register address write (STOP held) + 4-byte read. */
@@ -402,8 +404,8 @@ static void TestGeni4ByteFrames()
     UINT8 command[4];
     UINT8 data[4] = {0xEEu, 0xEEu, 0xEEu, 0xEEu};
     dagu_cs35l41_be32_encode(command, DAGU_CS35L41_REG_DAC_PCM1_SRC);
-    CHECK(geni_i2c_start_read_buffer(&geni, command, 4u, data, 4u) == 0);
-    CHECK(Pump(&geni) == (UINT32)GeniDone);
+    CHECK(qcom_geni_i2c_start_read_buffer(&geni, command, 4u, data, 4u) == 0);
+    CHECK(Pump(&geni) == (UINT32)QcomGeniI2cDone);
     CHECK(se.cmdCount == 4u);
     CHECK(se.cmd[0] == 0x00u && se.cmd[1] == 0x00u && se.cmd[2] == 0x4Cu && se.cmd[3] == 0x00u);
     CHECK(se.addressSeen == 0x40u); /* the amplifier's 7-bit address went into M_CMD0 */
@@ -412,8 +414,8 @@ static void TestGeni4ByteFrames()
 
     /* (b) DEVID reads back as the 4-byte big-endian value the decoder expects. */
     dagu_cs35l41_be32_encode(command, DAGU_CS35L41_REG_DEVID);
-    CHECK(geni_i2c_start_read_buffer(&geni, command, 4u, data, 4u) == 0);
-    CHECK(Pump(&geni) == (UINT32)GeniDone);
+    CHECK(qcom_geni_i2c_start_read_buffer(&geni, command, 4u, data, 4u) == 0);
+    CHECK(Pump(&geni) == (UINT32)QcomGeniI2cDone);
     CHECK(dagu_cs35l41_be32_decode(data) == DAGU_CS35L41_DEVID_EXPECTED);
     CHECK(dagu_cs35l41_devid_valid(dagu_cs35l41_be32_decode(data)));
 
@@ -421,8 +423,8 @@ static void TestGeni4ByteFrames()
     UINT8 writeFrame[8];
     dagu_cs35l41_be32_encode(writeFrame, DAGU_CS35L41_REG_DAC_PCM1_SRC);
     dagu_cs35l41_be32_encode(writeFrame + 4, 0xA5A5u);
-    CHECK(geni_i2c_start_write_buffer(&geni, writeFrame, 8u) == 0);
-    CHECK(Pump(&geni) == (UINT32)GeniDone);
+    CHECK(qcom_geni_i2c_start_write_buffer(&geni, writeFrame, 8u) == 0);
+    CHECK(Pump(&geni) == (UINT32)QcomGeniI2cDone);
     CHECK(se.writes == 1u);
     CHECK(!se.holdSeen);
     CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_DAC_PCM1_SRC) == 0xA5A5u);
@@ -431,14 +433,70 @@ static void TestGeni4ByteFrames()
     CHECK(se.cmd[4] == 0x00u && se.cmd[5] == 0x00u && se.cmd[6] == 0xA5u && se.cmd[7] == 0xA5u);
 
     /* The bus stays usable for the next amplifier's read. */
-    CHECK(geni_i2c_start_read_buffer(&geni, command, 4u, data, 4u) == 0);
-    CHECK(Pump(&geni) == (UINT32)GeniDone);
+    CHECK(qcom_geni_i2c_start_read_buffer(&geni, command, 4u, data, 4u) == 0);
+    CHECK(Pump(&geni) == (UINT32)QcomGeniI2cDone);
     CHECK(dagu_cs35l41_be32_decode(data) == DAGU_CS35L41_DEVID_EXPECTED);
 
     /* (d) the documented boundary: 1..8 command bytes, so 9 is rejected, not truncated. */
     UINT8 nine[9] = {};
-    CHECK(geni_i2c_start_read_buffer(&geni, nine, 9u, data, 4u) == -1);
-    CHECK(!geni_i2c_busy(&geni));
+    CHECK(qcom_geni_i2c_start_read_buffer(&geni, nine, 9u, data, 4u) == -1);
+    CHECK(!qcom_geni_i2c_busy(&geni));
+}
+
+/* ---- 5b. the same four shapes through QcomGeniI2cBus, the layer the probe calls ------------
+ *
+ * DaguAudioAmpProbe.cpp no longer touches the state machine: readRegister() is one
+ * qcom_i2c_write_read(4 + 4) and writeRegister() is one qcom_i2c_write_raw(8). This section pins
+ * exactly those two calls -- including the point of the shared layer, that the slave address
+ * travels with the transaction instead of being written into the engine from the outside. */
+static void TestBusProbePath()
+{
+    FakeSe se = {};
+    QcomGeniI2cBus bus;
+    const QcomGeniIo io = {&se, FakeRead, FakeWrite};
+    QcomGeniI2cBusConfig cfg = QCOM_I2C_BUS_CONFIG_INIT;
+    cfg.address = 0x40u;
+    cfg.timeoutUs = 4000u;
+    cfg.udelay = nullptr; /* poll without waiting: the fake answers on the first status read */
+
+    CHECK(qcom_i2c_bus_init(&bus, &io, &cfg) == QCOM_I2C_OK);
+    CHECK(qcomI2cBusReady(&bus));
+    CHECK(((bus.protoClock >> 24) & 0xFFu) == QCOM_GENI_PROTO_I2C);
+    CHECK((bus.protoClock & 0xFFu) == 1u);
+
+    /* (a) the probe's read: 4-byte big-endian register address (stop held) + 4 bytes back. */
+    FakeSetAmp(&se, DAGU_CS35L41_REG_DAC_PCM1_SRC, 0x00000008u);
+    UINT8 command[4];
+    UINT8 data[4] = {0xEEu, 0xEEu, 0xEEu, 0xEEu};
+    dagu_cs35l41_be32_encode(command, DAGU_CS35L41_REG_DAC_PCM1_SRC);
+    CHECK(qcom_i2c_write_read(&bus, 0x40u, command, 4u, data, 4u) == QCOM_I2C_OK);
+    CHECK(se.cmdCount == 4u);
+    CHECK(se.cmd[0] == 0x00u && se.cmd[1] == 0x00u && se.cmd[2] == 0x4Cu && se.cmd[3] == 0x00u);
+    CHECK(se.addressSeen == 0x40u); /* the amplifier's 7-bit address went into M_CMD0 */
+    CHECK(se.holdSeen);             /* the address phase held the stop condition */
+    CHECK(dagu_cs35l41_be32_decode(data) == 0x00000008u);
+    CHECK(qcom_geni_i2c_busy(&bus.eng) == 0); /* the bus hands the engine back idle */
+
+    /* (b) the probe's write: 8-byte big-endian {register, value}, no stop hold. */
+    UINT8 frame[8];
+    dagu_cs35l41_be32_encode(frame, DAGU_CS35L41_REG_PWR_CTRL1);
+    dagu_cs35l41_be32_encode(frame + 4, DAGU_CS35L41_PWR_CTRL1_GLOBAL_EN);
+    CHECK(qcom_i2c_write_raw(&bus, 0x42u, frame, 8u) == QCOM_I2C_OK);
+    CHECK(se.addressSeen == 0x42u); /* the address is per transaction, not engine state */
+    CHECK(!se.holdSeen);
+    CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_PWR_CTRL1) == DAGU_CS35L41_PWR_CTRL1_GLOBAL_EN);
+
+    /* (c) a 9-byte command phase is refused, not truncated, and nothing is left running. */
+    UINT8 nine[9] = {};
+    CHECK(qcom_i2c_write_read(&bus, 0x40u, nine, 9u, data, 4u) == QCOM_I2C_ERR_PARAM);
+    CHECK(qcom_geni_i2c_busy(&bus.eng) == 0);
+
+    /* (d) two amplifiers on one engine, back to back: each transfer carries its own address. */
+    dagu_cs35l41_be32_encode(command, DAGU_CS35L41_REG_DEVID);
+    CHECK(qcom_i2c_write_read(&bus, 0x43u, command, 4u, data, 4u) == QCOM_I2C_OK);
+    CHECK(se.addressSeen == 0x43u);
+    CHECK(dagu_cs35l41_devid_valid(dagu_cs35l41_be32_decode(data)));
+    CHECK(qcom_geni_i2c_busy(&bus.eng) == 0);
 }
 
 /* ---- 6. Tertiary TDM: the exact 6.144 MHz encodings, read from the vendor driver ---- */
@@ -683,17 +741,17 @@ static void TestTdmPrograms()
     CHECK(down[downCount - 1u].reg == DAGU_CS35L41_REG_SP_ENABLES);
 }
 
-/* ---- 8. the TDM programs over the real GeniI2c state machine ---- */
+/* ---- 8. the TDM programs over the real QcomGeniI2c state machine ---- */
 
 namespace {
 
 /* Walks a program exactly as DaguAudioAmpProbe.cpp does: WRITE and UPDATE are 8-byte
  * big-endian frames, UPDATE reads first (except the write-1-to-clear status register), READ is
  * a 4+4 byte transfer and DELAY_MS is skipped so the test stays instant. */
-BOOL ExecProgram(FakeSe *se, GeniI2c *geni, UINT8 address, const DaguCs35l41Step *steps,
+BOOL ExecProgram(FakeSe *se, QcomGeniI2c *geni, UINT8 address, const DaguCs35l41Step *steps,
                  UINT32 count, UINT32 *lastIrq1)
 {
-    const GeniIo io = {FakeRead, FakeWrite, se};
+    const QcomGeniIo io = {se, FakeRead, FakeWrite};
     geni->io = io;
     for (UINT32 i = 0; i < count; ++i) {
         const DaguCs35l41Step &step = steps[i];
@@ -702,8 +760,8 @@ BOOL ExecProgram(FakeSe *se, GeniI2c *geni, UINT8 address, const DaguCs35l41Step
         case DAGU_CS35L41_OP_WRITE: {
             dagu_cs35l41_be32_encode(frame, step.reg);
             dagu_cs35l41_be32_encode(frame + 4, step.value);
-            if (geni_i2c_start_write_buffer(geni, frame, 8u) != 0) return false;
-            if (Pump(geni) != (UINT32)GeniDone) return false;
+            if (qcom_geni_i2c_start_write_buffer(geni, frame, 8u) != 0) return false;
+            if (Pump(geni) != (UINT32)QcomGeniI2cDone) return false;
             break;
         }
         case DAGU_CS35L41_OP_READ: {
@@ -711,8 +769,8 @@ BOOL ExecProgram(FakeSe *se, GeniI2c *geni, UINT8 address, const DaguCs35l41Step
             UINT8 data[4] = {};
             dagu_cs35l41_be32_encode(command, step.reg);
             geni->address = address;
-            if (geni_i2c_start_read_buffer(geni, command, 4u, data, 4u) != 0) return false;
-            if (Pump(geni) != (UINT32)GeniDone) return false;
+            if (qcom_geni_i2c_start_read_buffer(geni, command, 4u, data, 4u) != 0) return false;
+            if (Pump(geni) != (UINT32)QcomGeniI2cDone) return false;
             if (step.reg == DAGU_CS35L41_REG_IRQ1_STATUS1) {
                 *lastIrq1 = dagu_cs35l41_be32_decode(data);
             }
@@ -725,14 +783,14 @@ BOOL ExecProgram(FakeSe *se, GeniI2c *geni, UINT8 address, const DaguCs35l41Step
                 UINT8 data[4] = {};
                 dagu_cs35l41_be32_encode(command, step.reg);
                 geni->address = address;
-                if (geni_i2c_start_read_buffer(geni, command, 4u, data, 4u) != 0) return false;
-                if (Pump(geni) != (UINT32)GeniDone) return false;
+                if (qcom_geni_i2c_start_read_buffer(geni, command, 4u, data, 4u) != 0) return false;
+                if (Pump(geni) != (UINT32)QcomGeniI2cDone) return false;
                 value = dagu_cs35l41_be32_decode(data);
             }
             dagu_cs35l41_be32_encode(frame, step.reg);
             dagu_cs35l41_be32_encode(frame + 4, (value & ~step.mask) | (step.value & step.mask));
-            if (geni_i2c_start_write_buffer(geni, frame, 8u) != 0) return false;
-            if (Pump(geni) != (UINT32)GeniDone) return false;
+            if (qcom_geni_i2c_start_write_buffer(geni, frame, 8u) != 0) return false;
+            if (Pump(geni) != (UINT32)QcomGeniI2cDone) return false;
             break;
         }
         case DAGU_CS35L41_OP_DELAY_MS:
@@ -749,10 +807,10 @@ BOOL ExecProgram(FakeSe *se, GeniI2c *geni, UINT8 address, const DaguCs35l41Step
 static void TestTdmSequenceOnGeni()
 {
     FakeSe se = {};
-    GeniI2c geni;
-    const GeniIo io = {FakeRead, FakeWrite, &se};
+    QcomGeniI2c geni;
+    const QcomGeniIo io = {&se, FakeRead, FakeWrite};
     UINT32 config = 0u;
-    CHECK(geni_i2c_prepare(&geni, &io, 0x40u, &config) == 0);
+    CHECK(qcom_geni_i2c_prepare(&geni, &io, 0x40u, &config) == 0);
 
     DaguCs35l41TdmConfig cfg;
     cfg.rx_slot = 3u;
@@ -825,6 +883,7 @@ int main()
     TestInitProgram();
     TestPowerPrograms();
     TestGeni4ByteFrames();
+    TestBusProbePath();
     TestTdmEncodings();
     TestTdmPrograms();
     TestTdmSequenceOnGeni();

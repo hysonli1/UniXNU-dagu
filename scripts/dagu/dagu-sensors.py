@@ -243,8 +243,11 @@ def main():
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
     # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h"; the
-    # collectors reach Sm8250Qcom.h through package/common/qcom and GeniI2c.h through package/Backlight
-    # (DaguFuelGauge.cpp's __has_include fallback), and each Sensors subdirectory supplies its own headers.
+    # collectors reach the shared SoC layer through package/qcom (qcom/clk, qcom/geni, qcom/pinctrl), whose
+    # headers include "mmio/DaguMmio.h"/"DaguMmio.h" out of package/common and package/common/mmio, and each
+    # Sensors subdirectory supplies its own headers. package/Backlight is deliberately gone: no Sensors source
+    # includes package/Backlight's GENI header or the package/common/qcom transition shim any more -- the GCC vote, the
+    # pads and the I2C transactions are libDaguQcom.a's (QcomClk, QcomTlmm, QcomGeniI2cBus).
     # DaguSensorHid.cpp includes <IOKit/hid/IOHIDDevice.h>, which no XNU export header provides: it is
     # the 21H461 declaration dagu-gop-display.py generates from this board's own kernel audit. It must
     # already be in the tree (the display component is built first), and it goes after the XNU headers
@@ -257,8 +260,8 @@ def main():
     includes = []
     for path in (device / "package",
                  device / "package/common",
-                 device / "package/common/qcom",
-                 device / "package/Backlight",
+                 device / "package/common/mmio",
+                 device / "package/qcom",
                  sensors / "hub",
                  sensors / "dagu",
                  sensors / "qcom",

@@ -39,6 +39,11 @@
 // Media/Video are one voter set through this header -- scripts/dagu/dagu-usb.py puts
 // package/common on -I, so it resolves as "qcom/DaguRpmh.h".
 #include "qcom/DaguRpmh.h"
+// The shared SPMI arbiter (package/qcom/spmi, reached through package/common/qcom/DaguSpmiV5.h,
+// which is a thin forwarder): one permanent mapping of the four windows, one transaction lock, one
+// PPID->APID search. That is what the reboot-reason path needs now instead of mapping a 4 KiB page of
+// the arbiter per transfer, and it is the same bus the buttons poll and the smb5 mirror read through.
+#include "qcom/DaguSpmiV5.h"
 // The usbmux wire core. Its version-frame codec (parse + build) and its device-side TCP state
 // machine are both pinned byte for byte by package/UsbDagu/tests, which is why this file only
 // decides *when* to feed them and *what* to do with the action they report.
@@ -3462,38 +3467,38 @@ static UINT64 daguPsciCall(UINT64 fid, UINT64 a1)
     return x0;
 }
 
-// Poll PMIC_ARB_STATUS until the arbiter reports done. Returns 0 done, 2 failure/denied/
-// dropped, 1 timeout.
-static INT32 daguSpmiWaitDone(volatile UINT32 *engine)
+// One SPMI byte out of the PM8150 through the board's ONE shared arbiter bus
+// (package/qcom/spmi/DaguSpmiV5.h + DaguSpmiV5.cpp). This file used to map a fresh 4 KiB page of
+// "core", of "cnfg" and of the observer channel for every transfer, encode fmt_cmd_v2 itself and poll
+// STATUS itself -- a third private copy of the arbiter, on the same observer channel the buttons poll
+// and the smb5 mirror use, with no mutual exclusion. The shared bus owns all of that: one mapping for
+// the boot, one transaction lock, one command encoding.
+//
+// Return codes are kept exactly as they were, because the reboot facts and the console line that
+// reports them speak them: 0 = done, 1 = timeout, 2 = failure/denied/dropped, 3 = no channel.
+static INT32 daguSpmiRead8(UINT32 apid, UINT8 reg, UINT8 *out)
 {
-    for (UINT32 i = 0; i < DAGU_SPMI_MAX_POLLS; ++i) {
-        const UINT32 st = engine[DAGU_SPMI_CH_STATUS / 4u];
-        if (st & DAGU_SPMI_STATUS_DONE) return (st & DAGU_SPMI_STATUS_ERR) ? 2 : 0;
+    DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
+
+    if (!bus || !out) return 3;
+    if (!daguSpmiV5ReadByte(bus, apid, static_cast<UINT32>(reg), out)) {
+        return (bus->lastError == DAGU_SPMI_V5_ERR_TIMEOUT) ? 1 : 2;
     }
-    return 1;
+    return 0;
 }
 
-// One SPMI extended read of 1 byte from peripheral `reg` of the PMIC behind APID `apid`.
-// fmt_cmd_v2 (the v5 arbiter's): (opc << 27) | ((addr & 0xff) << 4) | (bc & 7).
-static INT32 daguSpmiRead8(volatile UINT32 *obs, UINT8 reg, UINT8 *out)
+// The write side. `ownerEe` is the EE the ownership table named for this APID: the header's write gate
+// refuses unless that is the AP's EE 0 AND the bus runs as EE 0, so a stale owner can never put a byte
+// in the FIFO even if this caller got it wrong.
+static INT32 daguSpmiWrite8(UINT32 apid, UINT32 ownerEe, UINT8 reg, UINT8 val)
 {
-    if (!obs || !out) return 3;
-    obs[DAGU_SPMI_CH_CMD / 4u] =
-        (DAGU_SPMI_OP_EXT_READL << DAGU_SPMI_CMD_OPCODE_SHIFT) |
-        (static_cast<UINT32>(reg) << DAGU_SPMI_CMD_ADDR_SHIFT);
-    const INT32 rc = daguSpmiWaitDone(obs);
-    if (!rc) *out = static_cast<UINT8>(obs[DAGU_SPMI_CH_RDATA0 / 4u]);
-    return rc;
-}
+    DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
 
-static INT32 daguSpmiWrite8(volatile UINT32 *chnl, UINT8 reg, UINT8 val)
-{
-    if (!chnl) return 3;
-    chnl[DAGU_SPMI_CH_WDATA0 / 4u] = val;
-    chnl[DAGU_SPMI_CH_CMD / 4u] =
-        (DAGU_SPMI_OP_EXT_WRITEL << DAGU_SPMI_CMD_OPCODE_SHIFT) |
-        (static_cast<UINT32>(reg) << DAGU_SPMI_CMD_ADDR_SHIFT);
-    return daguSpmiWaitDone(chnl);
+    if (!bus) return 3;
+    if (!daguSpmiV5WriteByte(bus, apid, ownerEe, static_cast<UINT32>(reg), val)) {
+        return (bus->lastError == DAGU_SPMI_V5_ERR_TIMEOUT) ? 1 : 2;
+    }
+    return 0;
 }
 
 // Everything the reboot decision depends on, read (never written) in one pass:
@@ -3531,48 +3536,27 @@ static VOID daguRebootFactsRead(DaguRebootFacts &f)
     f.featReset = static_cast<INT64>(daguPsciCall(DAGU_PSCI_FEATURES, DAGU_PSCI_SYSTEM_RESET));
     f.featOff = static_cast<INT64>(daguPsciCall(DAGU_PSCI_FEATURES, DAGU_PSCI_SYSTEM_OFF));
 
-    IOMemoryMap *coreMap = nullptr;
-    IOMemoryMap *cnfgMap = nullptr;
-    volatile UINT32 *core = reinterpret_cast<volatile UINT32 *>(
-        mapRangeUncached(DAGU_SPMI_CORE_BASE, DAGU_SPMI_CORE_SIZE, coreMap));
-    volatile UINT32 *cnfg = reinterpret_cast<volatile UINT32 *>(
-        mapRangeUncached(DAGU_SPMI_CNFG_BASE, DAGU_SPMI_CNFG_SIZE, cnfgMap));
-    if (core && cnfg) {
-        f.spmiVersion = core[0];
-        f.apidCount = core[1] & DAGU_SPMI_APID_COUNT_MASK;
-        // Only a v5 arbiter has the layout these offsets are for. A v6 board (or v1) would be
-        // reading a different map, so refuse rather than write somewhere undefined.
-        if (f.spmiVersion >= DAGU_SPMI_VERSION_V5_MIN && f.spmiVersion < DAGU_SPMI_VERSION_V6_MIN &&
-            f.apidCount > 0u && f.apidCount <= DAGU_SPMI_MAX_APIDS) {
-            for (UINT32 i = 0; i < f.apidCount; ++i) {
-                const UINT32 m = core[(DAGU_SPMI_APID_MAP_OFF + 4u * i) / 4u];
-                if (!m) continue;
-                if (((m >> DAGU_SPMI_PPID_SHIFT) & DAGU_SPMI_PPID_MASK) != DAGU_PM8150_PON_PPID) continue;
-                const INT32 own = static_cast<INT32>(cnfg[(DAGU_SPMI_CNFG_OWNER_OFF + 4u * i) / 4u] & 7u);
-                // Several APIDs can carry the same PPID on v5; prefer the one this EE owns,
-                // because only that APID may be written.
-                if (f.ponApid < 0 || own == static_cast<INT32>(DAGU_SPMI_EE)) {
-                    f.ponApid = static_cast<INT32>(i);
-                    f.ponOwner = own;
-                }
-            }
+    // The arbiter's version, APID count, PPID->APID search and the byte read all come from the board's
+    // one shared bus. It is NULL when this board has no v5 arbiter (or an APID count that cannot be
+    // walked), which leaves ponApid at -1 and the facts reporting exactly that.
+    DaguSpmiV5Bus *spmi = daguSpmiV5SharedBus();
+    if (spmi) {
+        f.spmiVersion = daguSpmiV5SharedVersion();
+        f.apidCount = daguSpmiV5SharedApidCount();
+        UINT32 apid = 0u;
+        UINT32 own = DAGU_SPMI_V5_OWNER_UNKNOWN;
+        // Several APIDs can carry the same PPID on v5; the search prefers the one this EE owns,
+        // because only that APID may be written.
+        if (daguSpmiV5SharedFindApid(DAGU_PM8150_PON_PPID, &apid, &own)) {
+            f.ponApid = static_cast<INT32>(apid);
+            f.ponOwner = static_cast<INT32>(own);
         }
     }
     if (f.ponApid >= 0) {
-        const UINT64 obsPhys =
-            DAGU_SPMI_OBSRVR_BASE + DAGU_SPMI_OBS_APID_STRIDE * static_cast<UINT64>(f.ponApid);
-        IOMemoryMap *obsMap = nullptr;
-        const UINTPTR obsPage = mapRangeUncached(obsPhys & ~0xFFFULL, 0x1000u, obsMap);
-        volatile UINT32 *obs =
-            obsPage ? reinterpret_cast<volatile UINT32 *>(obsPage + (obsPhys & 0xFFFu)) : nullptr;
-        if (obs) {
-            f.ponReadRc = daguSpmiRead8(obs, DAGU_PON_SOFT_RB_SPARE, &f.ponBefore);
-            f.ponAfter = f.ponBefore;
-        }
-        if (obsMap) obsMap->release();
+        f.ponReadRc = daguSpmiRead8(static_cast<UINT32>(f.ponApid), DAGU_PON_SOFT_RB_SPARE,
+                                    &f.ponBefore);
+        f.ponAfter = f.ponBefore;
     }
-    if (coreMap) coreMap->release();
-    if (cnfgMap) cnfgMap->release();
 
     IOMemoryMap *imemMap = nullptr;
     const UINTPTR imemVa = mapRangeUncached(DAGU_IMEM_BASE, DAGU_IMEM_SIZE, imemMap);
@@ -3592,55 +3576,35 @@ static VOID daguRebootFactsRead(DaguRebootFacts &f)
 // to tell why.
 static VOID daguRebootFactsWrite(DaguRebootFacts &f, UINT8 ponReason, UINT32 imemReason)
 {
-    IOMemoryMap *coreMap = nullptr;
-    IOMemoryMap *cnfgMap = nullptr;
-    volatile UINT32 *core = reinterpret_cast<volatile UINT32 *>(
-        mapRangeUncached(DAGU_SPMI_CORE_BASE, DAGU_SPMI_CORE_SIZE, coreMap));
-    volatile UINT32 *cnfg = reinterpret_cast<volatile UINT32 *>(
-        mapRangeUncached(DAGU_SPMI_CNFG_BASE, DAGU_SPMI_CNFG_SIZE, cnfgMap));
-    if (core && cnfg && f.ponApid >= 0) {
+    DaguSpmiV5Bus *spmi = daguSpmiV5SharedBus();
+    if (spmi && f.ponApid >= 0) {
         // Re-check the owner immediately before writing: between the probe and the write another
-        // agent could have taken the APID, and writing it then would be an arbiter violation.
-        const INT32 own = static_cast<INT32>(
-            cnfg[(DAGU_SPMI_CNFG_OWNER_OFF + 4u * static_cast<UINT32>(f.ponApid)) / 4u] & 7u);
-        f.ponOwner = own;
-        if (own != static_cast<INT32>(DAGU_SPMI_EE)) {
-            f.ponReadRc = -2;   // this EE does not own the APID
+        // agent could have taken the APID, and writing it then would be an arbiter violation. The
+        // search answers with the ownership word it read this time, and daguSpmiV5WriteByte() checks
+        // that same word again on the byte itself -- the third gate, past this one and the console's.
+        UINT32 apid = 0u;
+        UINT32 own = DAGU_SPMI_V5_OWNER_UNKNOWN;
+        const BOOL resolved = daguSpmiV5SharedFindApid(DAGU_PM8150_PON_PPID, &apid, &own);
+        f.ponOwner = static_cast<INT32>(own);
+        if (!resolved || static_cast<INT32>(apid) != f.ponApid) {
+            f.ponReadRc = -2; // the APID moved (or vanished): do not write a channel that changed
+        } else if (own != static_cast<UINT32>(DAGU_SPMI_V5_OWNER_AP)) {
+            f.ponReadRc = -2; // this EE does not own the APID
         } else {
             const UINT8 next = static_cast<UINT8>(
                 (f.ponBefore & ~DAGU_PON_REASON_MASK) |
                 ((static_cast<UINT32>(ponReason) << DAGU_PON_REASON_SHIFT) & DAGU_PON_REASON_MASK));
-            const UINT64 chPhys = DAGU_SPMI_CHNLS_BASE +
-                                    DAGU_SPMI_CHNL_APID_STRIDE * static_cast<UINT64>(f.ponApid);
-            IOMemoryMap *chMap = nullptr;
-            volatile UINT32 *ch = reinterpret_cast<volatile UINT32 *>(
-                mapRangeUncached(chPhys, 0x1000u, chMap));
-            if (ch) {
-                f.ponReadRc = daguSpmiWrite8(ch, DAGU_PON_SOFT_RB_SPARE, next);
-                if (f.ponReadRc == 0) {
-                    // Read back through the observer, which is the only path that reflects what
-                    // the PMIC actually latched.
-                    const UINT64 obsPhys = DAGU_SPMI_OBSRVR_BASE +
-                                             DAGU_SPMI_OBS_APID_STRIDE * static_cast<UINT64>(f.ponApid);
-                    IOMemoryMap *obsMap = nullptr;
-                    const UINTPTR obsPage = mapRangeUncached(obsPhys & ~0xFFFULL, 0x1000u, obsMap);
-                    volatile UINT32 *obs =
-                        obsPage ? reinterpret_cast<volatile UINT32 *>(obsPage + (obsPhys & 0xFFFu))
-                                : nullptr;
-                    if (obs) {
-                        const INT32 rc = daguSpmiRead8(obs, DAGU_PON_SOFT_RB_SPARE, &f.ponAfter);
-                        if (rc == 0 && f.ponAfter != next) f.ponReadRc = -3;
-                    }
-                    if (obsMap) obsMap->release();
-                }
-            } else {
-                f.ponReadRc = -4;
+            f.ponReadRc = daguSpmiWrite8(static_cast<UINT32>(f.ponApid), own, DAGU_PON_SOFT_RB_SPARE,
+                                         next);
+            if (f.ponReadRc == 0) {
+                // Read back through the observer, which is the only path that reflects what the
+                // PMIC actually latched.
+                const INT32 rc = daguSpmiRead8(static_cast<UINT32>(f.ponApid), DAGU_PON_SOFT_RB_SPARE,
+                                               &f.ponAfter);
+                if (rc == 0 && f.ponAfter != next) f.ponReadRc = -3;
             }
-            if (chMap) chMap->release();
         }
     }
-    if (coreMap) coreMap->release();
-    if (cnfgMap) cnfgMap->release();
 
     IOMemoryMap *imemMap = nullptr;
     const UINTPTR imemVa = mapRangeUncached(DAGU_IMEM_BASE, DAGU_IMEM_SIZE, imemMap);

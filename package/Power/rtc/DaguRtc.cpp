@@ -4,9 +4,15 @@
 // The header next to this file says what the module is for and which two independent sources put
 // the RTC at PPID 0x060 / RTC_CTRL 0x46 / counter 0x48. DaguRtcCore.h holds every register offset,
 // the torn-read rule, the epoch clamp and the "counter, offset or build epoch" decision, so all of
-// it is host-tested; this file only does what a host cannot: map the SPMI arbiter's observer window,
-// resolve one PPID to an APID, run the read through package/common/qcom/DaguSpmiV5.h, and talk to
+// it is host-tested; this file only does what a host cannot: reach the arbiter through
+// package/qcom/spmi/DaguSpmiV5.h's one shared bus, resolve one PPID to an APID, and talk to
 // ArmDTPlatform and kern/clock.
+//
+// The read shapes are the shared header's, chosen per transfer width because the two hazards differ:
+//   CTRL (1 byte)          daguSpmiV5ReadStable -- the boot log and the console read the same channel,
+//                          so a value is only taken when two reads in a row agree byte for byte;
+//   counter (4 bytes)      daguSpmiV5ReadBytes -- ONE transfer, because four one-byte reads tear on a
+//                          carry by construction, plus the core's own two-read step rule.
 //
 // Everything here is POD. The archive this object rides in (libDaguPowerReset.a) is force-loaded into
 // the kernel, so there is no class with a non-trivial initialiser and therefore no
@@ -16,14 +22,14 @@
 // EE Android's time services run in, and the offset this driver needs is kept in memory and relearned
 // from settime. The SDAM cell the DTB declares at 0xb100 is the fuel gauge's (see DaguRtcCore.h).
 
-#include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 
 #include "types.h"
 
 #include "DebugUtil/DebugUtil.h"
-// package/common/qcom: the one shared SPMI v5 arbiter (window geometry, command encoding, poll loop).
+// package/qcom/spmi: the one shared SPMI v5 arbiter bus (window geometry, mapping, transaction lock,
+// command encoding, poll loop, multi-byte and stable reads).
 #include "qcom/DaguSpmiV5.h"
 
 #include "DaguRtcCore.h"
@@ -31,8 +37,6 @@
 
 extern "C" {
 INT32 snprintf(CHAR8 *, UINTN, const CHAR8 *, ...) __printflike(3, 4);
-VOID IODelay(UINT32 microseconds);
-VOID OSSynchronizeIO(VOID);
 
 /* ArmDTPlatform's board-clock hook (UniXNU/drivers/ArmDTPlatform/ArmDTPlatform.cpp:58-68). Its real
  * signature is `void armdt_platform_clock_register (int (*read)(uint64_t *), void (*set)(uint64_t))`;
@@ -67,22 +71,6 @@ enum : INT32 {
     kStageNoPpid    = 6, // PPID 0x060 is not in this arbiter's map
 };
 
-// One physical window, uncached: a register write must reach the arbiter, not a cache line.
-struct Window {
-    IOMemoryMap *mapping;
-    volatile UINT8 *va;
-};
-
-Window gCore;
-Window gObs;
-// Optional: the per-APID ownership table. Never needed for a read, mapped only so the report can say
-// which EE owns the RTC (EE1 on a phone, i.e. Android's time services -- the reason this driver never
-// writes it) and so daguSpmiV5FindApid() prefers the APID this EE owns when a PPID is mapped twice.
-Window gCnfg;
-
-// The shared arbiter bus (package/common/qcom/DaguSpmiV5.h). POD, zeroed by the loader.
-DaguSpmiV5Bus gBus;
-
 volatile INT32 gStage;
 BOOL gEnabled;      // `dagu-rtc=1` was parsed
 BOOL gRegistered;   // armdt_platform_clock_register() took our pair
@@ -109,100 +97,51 @@ UINT32 gUnstable;       // read pairs that straddled a carry through every try
 UINT32 gCalendarWrites; // times this module pushed a wall time into XNU
 UINT32 gCalendarSkips;  // times a resolved wall time was not newer than the calendar
 
-constexpr ADDRESS kNoWindow = (ADDRESS)0;
-
-// ---- MMIO primitives for DaguSpmiV5Bus. The windows are mapped kIOMapInhibitCache, so a plain
-// volatile access is the register access; fence() is OSSynchronizeIO() at the same point the kernel's
-// arbiter driver puts it (after the command write, before the first STATUS poll). ----
-UINT32 spmiRead32(VOID *context, ADDRESS address)
-{
-    (VOID)context;
-    return *ADDR_TO_PTR(address, volatile UINT32);
-}
-
-VOID spmiWrite32(VOID *context, ADDRESS address, UINT32 value)
-{
-    (VOID)context;
-    *ADDR_TO_PTR(address, volatile UINT32) = value;
-}
-
-VOID spmiUDelay(VOID *context, UINT32 microseconds)
-{
-    (VOID)context;
-    IODelay(microseconds);
-}
-
-VOID spmiFence(VOID *context)
-{
-    (VOID)context;
-    OSSynchronizeIO();
-}
-
-BOOL mapWindow(Window *window, UINT64 physical, UINT64 bytes, BOOL required)
-{
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
-        (IOPhysicalAddress)physical, (IOByteCount)bytes, kIODirectionNone);
-    if (memory == NULL) {
-        if (required) {
-            LOG_ERROR(TAG_POWER, POWER_RTC,
-                      "PM8150 RTC window phys=0x%llx bytes=0x%llx: descriptor failed\n",
-                      (unsigned long long)physical, (unsigned long long)bytes);
-        }
-        return FALSE;
-    }
-    window->mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
-    memory->release();
-    window->va = (window->mapping != NULL)
-                     ? (volatile UINT8 *)window->mapping->getVirtualAddress()
-                     : NULL;
-    if (window->va == NULL) {
-        if (required) {
-            LOG_ERROR(TAG_POWER, POWER_RTC,
-                      "PM8150 RTC window phys=0x%llx bytes=0x%llx: map failed\n",
-                      (unsigned long long)physical, (unsigned long long)bytes);
-        }
-        return FALSE;
-    }
-    return TRUE;
-}
-
-// One observer read of `bytes` (1..4) little-endian bytes at `reg`, in one transaction.
+// One observer read of `bytes` (1..8) little-endian bytes at `reg`.
 //
-// package/common/qcom/DaguSpmiV5.h offers daguSpmiV5ReadByte() for the single-byte case, and that is
-// all the charger/buttons/sensors readers ever need. The RTC counter is four bytes that must be read
-// *together* (four one-byte transactions would tear by construction), so this uses the header's own
-// command encoder, poll loop and RDATA0 layout for the 2..4 byte case: the encoding and the status
-// decode stay in the one shared copy, and nothing here re-derives an arbiter offset.
+// Two transfer widths, because the two hazards are different:
+//
+//   1 byte   daguSpmiV5ReadStable(): RTC_CTRL is the register the boot log and the console also read,
+//            so a value is only taken when two reads in a row agree byte for byte. That is the rule
+//            refs/other/SM8550_UniXNU-sheng-UniXNU/package/BoardClock.h:79-92 uses (bc_read_stable),
+//            and it is what a shared observer channel needs: without it a second user can put its own
+//            transfer between our command and our data and hand us the other reader's answer.
+//   2..8     daguSpmiV5ReadBytes(): ONE transfer. The counter is four unlatched bytes, so reading them
+//            with four one-byte transactions tears on a carry by construction; the core's own
+//            two-read step rule (daguRtcReadCounterStable) then rejects the pair that straddled it.
+//
+// Both entry points take the shared bus's transaction lock, so nothing here re-derives an arbiter
+// offset, encodes a command or polls a status word. The little-endian assembly is the caller's view:
+// the bus hands back bytes, the core wants a word.
 BOOL spmiReadWord(VOID *context, UINT32 reg, UINT32 bytes, UINT32 *value)
 {
-    ADDRESS channel;
-    UINT32 data;
+    DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
+    UINT8 raw[DAGU_SPMI_V5_MAX_TRANS_BYTES];
+    UINT32 index;
+    UINT32 word = 0U;
 
     (VOID)context;
     if (value == NULL) {
         return FALSE;
     }
     *value = 0U;
-    if ((gRtcApid < 0) || (bytes == 0U) || (bytes > 4U) ||
-        (gBus.obsrvr == kNoWindow) || (gBus.read32 == NULL) || (gBus.write32 == NULL)) {
+    if ((bus == NULL) || (gRtcApid < 0) || (bytes == 0U) ||
+        (bytes > (UINT32)DAGU_SPMI_V5_MAX_TRANS_BYTES)) {
         return FALSE;
     }
 
-    channel = gBus.obsrvr +
-              (ADDRESS)daguSpmiV5ObserverOffsetForEe((UINT32)gRtcApid, gBus.ee);
-    gBus.write32(gBus.context, channel + (ADDRESS)DAGU_SPMI_V5_REG_CMD,
-                 daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, reg, bytes));
-    if (gBus.fence != NULL) {
-        gBus.fence(gBus.context);
-    }
-    if (!daguSpmiV5WaitDone(&gBus, channel)) {
+    if (bytes == 1U) {
+        if (!daguSpmiV5ReadStable(bus, (UINT32)gRtcApid, reg, raw, 1U, (UINT32)DAGU_RTC_READ_TRIES)) {
+            return FALSE;
+        }
+    } else if (!daguSpmiV5ReadBytes(bus, (UINT32)gRtcApid, reg, raw, bytes)) {
         return FALSE;
     }
 
-    data = gBus.read32(gBus.context, channel + (ADDRESS)DAGU_SPMI_V5_REG_RDATA0);
-    // A 4-byte transfer fills RDATA0; a shorter one leaves the upper bytes belonging to the next
-    // bytes of the register space and they must not leak into the answer.
-    *value = (bytes >= 4U) ? data : (data & ((1U << (8U * bytes)) - 1U));
+    for (index = 0U; index < bytes; index++) {
+        word |= (UINT32)raw[index] << (8U * index);
+    }
+    *value = word;
     return TRUE;
 }
 
@@ -442,15 +381,16 @@ extern "C" VOID dagu_rtc_init(VOID)
     armdt_platform_clock_register(rtcRead, rtcSet);
     gRegistered = TRUE;
 
-    DaguSpmiV5Bus *bus = &gBus;
-    daguSpmiV5BusReset(bus);
-    // The observer window is all a read needs; the write window is deliberately never mapped, so
-    // this driver cannot write a PMIC register even by accident.
-    if (!mapWindow(&gCore, DAGU_SPMI_V5_CORE_BASE, DAGU_SPMI_V5_CORE_BYTES, TRUE) ||
-        !mapWindow(&gObs, DAGU_SPMI_V5_OBSRVR_BASE, DAGU_SPMI_V5_OBSRVR_BYTES, TRUE)) {
+    // The four windows, the v5 check, the APID count and the transaction lock are the shared bus's
+    // (package/qcom/spmi/DaguSpmiV5.cpp): mapped once for the boot, so nothing here maps or releases
+    // anything. This module still never writes a PMIC register -- it simply never calls the write
+    // path, and the shared bus's own write gate would refuse it anyway.
+    DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
+    if (bus == NULL) {
         __atomic_store_n(&gStage, (INT32)kStageNoArbiter, __ATOMIC_RELEASE);
         LOG_ERROR(TAG_POWER, POWER_RTC,
-                  "PMIC arbiter windows unavailable; clock falls back to the build anchor\n");
+                  "PMIC arbiter unavailable (absent, not v5, or bad APID count); clock falls back "
+                  "to the build anchor\n");
         resolveWall();
         if (gSource != DAGU_RTC_SOURCE_NONE) {
             (VOID)applyCalendar(gResolvedWall, FALSE);
@@ -458,31 +398,15 @@ extern "C" VOID dagu_rtc_init(VOID)
         return;
     }
 
-    bus->core = PTR_TO_ADDR(gCore.va);
-    bus->obsrvr = PTR_TO_ADDR(gObs.va);
-    // Not required: without it the PPID still resolves and every read still works, only the reported
-    // owner becomes "unknown".
-    if (mapWindow(&gCnfg, DAGU_SPMI_V5_CNFG_BASE, DAGU_SPMI_V5_CNFG_BYTES, FALSE)) {
-        bus->cnfg = PTR_TO_ADDR(gCnfg.va);
-    }
-    bus->read32 = spmiRead32;
-    bus->write32 = spmiWrite32;
-    bus->udelay = spmiUDelay;
-    bus->fence = spmiFence;
-    bus->ee = DAGU_SPMI_V5_EE_AP;
+    gArbiterVersion = daguSpmiV5SharedVersion();
+    gApids = daguSpmiV5SharedApidCount();
 
-    if (!daguSpmiV5ReadVersion(bus, &gArbiterVersion)) {
-        __atomic_store_n(&gStage, (INT32)kStageNoArbiter, __ATOMIC_RELEASE);
-        LOG_ERROR(TAG_POWER, POWER_RTC, "arbiter 0x%08x is not v5; layout unknown\n",
-                  gArbiterVersion);
-    } else if (!daguSpmiV5RefreshApidCount(bus)) {
-        __atomic_store_n(&gStage, (INT32)kStageNoArbiter, __ATOMIC_RELEASE);
-        LOG_ERROR(TAG_POWER, POWER_RTC, "arbiter reports an unusable APID count\n");
-    } else {
+    // Not required: without the ownership table the PPID still resolves and every read still works,
+    // only the reported owner becomes "unknown".
+    {
         UINT32 apid = 0U;
         UINT32 owner = DAGU_SPMI_V5_OWNER_UNKNOWN;
-        gApids = bus->apidCount;
-        if (!daguSpmiV5FindApid(bus, (UINT32)DAGU_RTC_PPID, &apid, &owner)) {
+        if (!daguSpmiV5SharedFindApid((UINT32)DAGU_RTC_PPID, &apid, &owner)) {
             __atomic_store_n(&gStage, (INT32)kStageNoPpid, __ATOMIC_RELEASE);
             LOG_ERROR(TAG_POWER, POWER_RTC,
                       "PPID 0x%03x (PM8150 RTC) is not in the arbiter map; build anchor only\n",

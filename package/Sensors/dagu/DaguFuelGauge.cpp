@@ -13,8 +13,16 @@
  * firmware, clocks both engines and sets their SCL timing (the Android kernel owns these
  * two buses, so they are up before us); this file only votes the QUP branches back on,
  * muxes the four pins where they still read as GPIO, and prepares FIFO mode. The SM8250
- * 400 kHz timing is written only when GENI_SCL_COUNTERS (0x278) reads zero, the same
- * fallback package/Backlight/DualKtz8866.cpp proved on this board.
+ * 400 kHz timing is written by QcomGeniI2cBus only when GENI_SER_M_CLK_CFG (0x48) or
+ * SE_I2C_SCL_COUNTERS (0x278) reads back as unset -- the fallback DualKtz8866.cpp proved on this
+ * board, now in the one shared place instead of three.
+ *
+ * Who owns each register access, after Wave 1: package/qcom/clk votes 0x52008 (set-only, so this
+ * file cannot gate off a neighbouring serial engine), package/qcom/pinctrl muxes the four pins
+ * (writing ctl[9:0] only, so the egpio/reserved state above bit 9 survives), and
+ * package/qcom/geni moves the bytes. The hand-written waitTransfer/quiesce copies and the
+ * __has_include fallback onto package/Backlight's GENI header are gone: one transaction is one
+ * bounded call.
  *
  * Transfers are polled on M_IRQ status -- no work loop, no GIC attachment, no DMA -- and
  * every step is bounded (kWordTimeoutUs), so a call may come from any kernel context.
@@ -26,53 +34,40 @@
  *   - GCC enable bits, drivers/clk/qcom/gcc-kona.c (all through enable_reg 0x52008):
  *     gcc_qupv3_wrap1_s5_clk BIT(27), gcc_qupv3_wrap0_s0_clk BIT(10),
  *     wrap1 core_2x/core BIT(18)/BIT(19), wrap0 core_2x/core BIT(9)/BIT(8), plus the
- *     wrapper AHB votes already documented in package/common/qcom/Sm8250Qcom.h.
+ *     wrapper AHB votes documented in package/qcom/clk/KonaClkTable.h.
  *   - Register map, drivers/power/supply/qcom/bq27z561_fg_dagu.c:110-131.
  */
 #include "DaguFuelGauge.h"
 #include "DaguFuelGaugeCore.h"
 #include "DebugUtil/DebugUtil.h"
 
-/* package/Sensors/dagu lives beside package/Backlight and package/common: compiled in
- * place, the relative paths resolve; a build that stages the sources elsewhere supplies
- * -I package/Backlight -I package/common/qcom instead. */
-#if __has_include("../../Backlight/GeniI2c.h")
-#include "../../Backlight/GeniI2c.h"
-#else
-#include "GeniI2c.h"
-#endif
-#if __has_include("../../common/qcom/Sm8250Qcom.h")
-#include "../../common/qcom/Sm8250Qcom.h"
-#else
-#include "Sm8250Qcom.h"
-#endif
+/* The three shared authorities this file delegates to (package/qcom on the include path; a build
+ * that stages these sources passes -I <device>/package/qcom -I <device>/package/common/mmio). */
+#include "qcom/clk/QcomClk.h"
+#include "qcom/geni/QcomGeniI2cBus.h"
+#include "qcom/pinctrl/QcomTlmm.h"
 
 #include <IOKit/IOLib.h>
-#include <IOKit/IOMemoryDescriptor.h>
 
 namespace {
 
-constexpr UINT64 kGccBase = DAGU_GCC_BASE;
-constexpr UINT32 kGccSize = DAGU_GCC_SIZE;
-constexpr UINT32 kGccVote = DAGU_GCC_QUP_VOTE;
-/* Every branch both engines need, and nothing else: DAGU_VOTE_WRAP1_FG is wrap1 SE13 (qup13,
- * s5) and DAGU_VOTE_WRAP0_FG is wrap0 SE0 (qup0, s0), both out of package/common/qcom/
- * Sm8250Qcom.h (gcc-kona.c enable_reg 0x52008). */
-constexpr UINT32 kVoteBits = DAGU_VOTE_WRAP1_FG | DAGU_VOTE_WRAP0_FG;
+constexpr UINT32 kGccVote = QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE;
+/* Every branch both engines need, and nothing else: wrap1's four fabric branches plus SE13
+ * (qup13, s5) and wrap0's four fabric branches plus SE0 (qup0, s0), all out of
+ * package/qcom/clk/KonaClkTable.h (gcc-kona.c enable_reg 0x52008). Bit for bit the pre-Wave-1
+ * DAGU_VOTE_WRAP1_FG | DAGU_VOTE_WRAP0_FG; the static_assert keeps a rename in the table from
+ * dropping one of the eight. */
+constexpr UINT32 kFuelGaugeVote = QCOM_GCC_VOTE_WRAP1_FABRIC | QCOM_GCC_VOTE_WRAP1_S5 |
+                                  QCOM_GCC_VOTE_WRAP0_FABRIC | QCOM_GCC_VOTE_WRAP0_S0;
+static_assert(kFuelGaugeVote == 0x083C07C0u, "fuel-gauge vote bits drifted");
 
 /* QUPv3 wrap1 SE13 (master) and wrap0 SE0 (slave); 16 KiB window each. */
 constexpr UINT64 kEngineBase[2] = {0x00a94000ull, 0x00980000ull};
-constexpr UINT64 kEngineSize = 0x4000;
+constexpr UINT32 kEngineSize = 0x4000;
 
 constexpr UINT8 kAddress = 0x55;
 
-/* SM8250 i2c-qcom-geni.c 400 kHz: {div = 2, high = 7, low = 10, cycle = 24}. */
-constexpr UINT32 kSclCounters400k = (7u << 20) | (10u << 10) | 24u;
-constexpr UINT32 kClkCfg400k = (2u << 4) | 1u;
-
 constexpr UINT32 kWordTimeoutUs = 10000; /* a 2-byte polled read is ~100 us when healthy */
-constexpr UINT32 kPollUs = 50;
-constexpr UINT32 kQuiescePollUs = 1;
 
 /* One I2C pin: tile plus GPIO number. Both pins of a gauge share the tile. */
 struct Pin {
@@ -81,100 +76,56 @@ struct Pin {
 };
 /* master SCL/SDA = 36/37, slave SCL/SDA = 28/29; both pairs are qup function 1. */
 constexpr Pin kPins[2][2] = {
-    {{DAGU_TLMM_SOUTH, 36u}, {DAGU_TLMM_SOUTH, 37u}},
-    {{DAGU_TLMM_NORTH, 28u}, {DAGU_TLMM_NORTH, 29u}},
+    {{QCOM_TLMM_SOUTH, 36u}, {QCOM_TLMM_SOUTH, 37u}},
+    {{QCOM_TLMM_NORTH, 28u}, {QCOM_TLMM_NORTH, 29u}},
 };
 constexpr UINT32 kQupFunc = 1u;
 
-struct Window {
-    IOMemoryMap *map;
-    volatile UINT32 *va;
-};
-
 struct Gauge {
-    GeniI2c bus;
-    Window se;
+    QcomGeniI2cBus bus;
+    DaguMmioWindow se;
     BOOL prepared;
     BOOL online;  /* answered the last poll */
     UINT32 fails; /* consecutive failed polls, DEBUG only */
     UINT32 config; /* proto << 24 | M_CLK_CFG, for the init line */
-    UINT32 ifDis;  /* GENI_IF_DISABLE (0x64) as found */
-    UINT32 sclRaw; /* GENI_SCL_COUNTERS (0x278) before the fallback */
+    UINT32 ifDis;  /* SE_GENI_IF_DISABLE (0x64) as found */
+    UINT32 sclRaw; /* SE_I2C_SCL_COUNTERS (0x278) before the fallback */
 };
 
 enum { kMaster = 0, kSlave = 1 };
 
-Window gGcc;
 Gauge gGauge[2];
 BOOL gReady;
 BOOL gInitDone;
 
-UINT32 rd(volatile UINT32 *base, UINT32 reg) { return base[reg / 4]; }
-
-void wr(volatile UINT32 *base, UINT32 reg, UINT32 value)
+/* The engine as the shared GENI core wants it: one injected read and one injected write over the
+ * window this file owns. DaguMmio owns the barrier and the bounds check, so there is no volatile
+ * pointer arithmetic left here. */
+UINT32 ioRead(VOID *ctx, UINT32 reg)
 {
-    base[reg / 4] = value;
-    /* Device registers: the engine must not see the next access before this one landed. */
-    __asm__ volatile("dsb sy" ::: "memory");
+    return daguMmioRd32(static_cast<const DaguMmioWindow *>(ctx), reg);
 }
 
-UINT32 ioRead(void *ctx, UINT32 reg) { return rd(static_cast<volatile UINT32 *>(ctx), reg); }
-void ioWrite(void *ctx, UINT32 reg, UINT32 value)
+VOID ioWrite(VOID *ctx, UINT32 reg, UINT32 value)
 {
-    wr(static_cast<volatile UINT32 *>(ctx), reg, value);
+    daguMmioWr32(static_cast<const DaguMmioWindow *>(ctx), reg, value);
 }
 
-/* One physical window, uncached: reads and writes go straight to the device. */
-bool mapWindow(Window &window, UINT64 base, UINT64 size)
-{
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
-        (IOPhysicalAddress)base, (IOByteCount)size, kIODirectionNone);
-    if (!memory) return false;
-    window.map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
-    memory->release();
-    window.va = window.map ? reinterpret_cast<volatile UINT32 *>(window.map->getVirtualAddress())
-                           : nullptr;
-    return window.va != nullptr;
-}
+/* QcomGeniI2cBus's poll delay: the bus owns the loop and the cancel->abort recovery, this file
+ * owns the clock the loop waits on. */
+VOID delayUs(UINT32 us) { IODelay(us); }
 
-/* Brings a wedged engine back to idle: cancel, then abort, then give up (GeniI2c.c). */
-bool quiesce(Gauge &gauge)
+/* One 16-bit little-endian SMBus word: the bus writes the register byte holding the stop
+ * condition, then reads two bytes. The whole step is bounded by kWordTimeoutUs, and a transfer
+ * that stops answering is cancelled, then aborted, before the failure comes back -- so nothing
+ * here quiesces the engine by hand any more.
+ *
+ * Returns the bus's own code, not a bool: QCOM_I2C_ERR_TIMEOUT, _BUS (NACK), _NODATA and _STATE
+ * are different failures a field report needs to tell apart. */
+INT32 readWord(Gauge &gauge, UINT8 reg, UINT16 *value)
 {
-    for (UINTN stage = 0; stage < 3 && geni_i2c_busy(&gauge.bus); ++stage) {
-        (void)geni_i2c_timeout(&gauge.bus);
-        for (UINT32 us = 0; us < 2000 && geni_i2c_busy(&gauge.bus); ++us) {
-            (void)geni_i2c_poll(&gauge.bus);
-            IODelay(kQuiescePollUs);
-        }
-    }
-    return !geni_i2c_busy(&gauge.bus);
-}
-
-/* One 16-bit little-endian SMBus word: GENI writes the register byte holding the stop
- * condition, then reads two bytes (first byte in g->rx bits 7:0, hence the plain AND).
- * The whole step is bounded by kWordTimeoutUs; a transfer that stops answering is
- * cancelled, then aborted, before the failure is reported. */
-bool readWord(Gauge &gauge, UINT8 reg, UINT16 *value)
-{
-    if (!gauge.prepared) return false;
-    const UINT8 command = reg;
-    if (geni_i2c_start_read_bytes(&gauge.bus, &command, 1u, 2u) != 0) {
-        (void)quiesce(gauge);
-        return false;
-    }
-    for (UINT32 us = 0;; us += kPollUs) {
-        const INT32 result = geni_i2c_busy(&gauge.bus) ? geni_i2c_poll(&gauge.bus) : GeniDone;
-        if (result == GeniDone) break;
-        if (result == GeniFailed) return false;
-        if (us >= kWordTimeoutUs) {
-            (void)geni_i2c_timeout(&gauge.bus);
-            (void)quiesce(gauge);
-            return false;
-        }
-        IODelay(kPollUs);
-    }
-    *value = (UINT16)(gauge.bus.rx & 0xFFFFu);
-    return true;
+    if (!gauge.prepared) return QCOM_I2C_ERR_NOTREADY;
+    return qcom_i2c_read_reg16_le(&gauge.bus, kAddress, reg, value);
 }
 
 /* Every word the combine needs, read back to back so both halves of the pack describe the
@@ -195,11 +146,12 @@ bool readGauge(Gauge &gauge, DaguRawGauge *raw)
     };
     BOOL ok = true;
     for (UINTN i = 0; i < ARRAY_SIZE(fields); ++i) {
-        if (!readWord(gauge, fields[i].reg, fields[i].slot)) {
+        const INT32 rc = readWord(gauge, fields[i].reg, fields[i].slot);
+        if (rc != QCOM_I2C_OK) {
             ok = false;
-            LOG_DEBUG(TAG_SENSOR, SENSOR_FUEL, "reg 0x%x failed (err=%u status=0x%x)\n",
-                      (unsigned)fields[i].reg, (unsigned)gauge.bus.error,
-                      (unsigned)gauge.bus.error_status);
+            LOG_DEBUG(TAG_SENSOR, SENSOR_FUEL, "reg 0x%x failed rc=%d (err=%u status=0x%x)\n",
+                      (unsigned)fields[i].reg, (INT32)rc, (unsigned)gauge.bus.eng.error,
+                      (unsigned)gauge.bus.eng.errorStatus);
         }
     }
     raw->ok = ok;
@@ -209,18 +161,23 @@ bool readGauge(Gauge &gauge, DaguRawGauge *raw)
 /* GPIO mux for one I2C line: function 1 (qup), bias-disable, 2 mA, input (the engine
  * drives the pad). A pin the boot loader already muxed off GPIO is left exactly as it is;
  * one muxed to some third function is reported and left alone, since the engine will then
- * not answer and the other gauge still describes the pack. */
+ * not answer and the other gauge still describes the pack.
+ *
+ * QcomTlmm owns the pad: it maps the 4 KiB page itself and writes ctl[9:0] only, so the
+ * egpio/reserved state above bit 9 survives the mux (the old whole-word write cleared it). */
 bool muxPin(const Pin &pin)
 {
-    Window window = {nullptr, nullptr};
-    if (!mapWindow(window, dagu_tlmm_pin_base(pin.tile, pin.gpio), DAGU_TLMM_GPIO_STRIDE)) {
-        return false;
-    }
-    const UINT32 ctl = rd(window.va, DAGU_TLMM_CTL);
-    const UINT32 func = (ctl & DAGU_TLMM_CFG_FUNC_MASK) >> 2;
+    UINT32 ctl = 0u;
+    if (qcomTlmmReadCtl(pin.tile, pin.gpio, &ctl) == FALSE) return false;
+    const UINT32 func = (ctl & QCOM_TLMM_CFG_FUNC_MASK) >> QCOM_TLMM_CFG_FUNC_SHIFT;
     bool usable = true;
     if (func == 0u) {
-        wr(window.va, DAGU_TLMM_CTL, dagu_tlmm_pin_cfg(kQupFunc, 0u, 0u, 0));
+        if (qcomTlmmConfig(pin.tile, pin.gpio, kQupFunc, QCOM_TLMM_PULL_NONE, QCOM_TLMM_DRV_2MA,
+                           FALSE) == FALSE) {
+            LOG_WARN(TAG_SENSOR, SENSOR_FUEL, "gpio %u mux write failed; gauge may stay silent\n",
+                     (unsigned)pin.gpio);
+            return false;
+        }
         LOG_DEBUG(TAG_SENSOR, SENSOR_FUEL, "gpio %u muxed to func %u (ctl 0x%x)\n",
                   (unsigned)pin.gpio, (unsigned)kQupFunc, (unsigned)ctl);
     } else if (func == kQupFunc) {
@@ -231,44 +188,44 @@ bool muxPin(const Pin &pin)
         LOG_WARN(TAG_SENSOR, SENSOR_FUEL, "gpio %u is func %u, not %u; gauge may stay silent\n",
                  (unsigned)pin.gpio, (unsigned)func, (unsigned)kQupFunc);
     }
-    window.map->release();
     return usable;
 }
 
 /* Votes the QUP branches back on (they may have been gated off by whatever owned them
- * before), leaving any other bit in the register alone. */
+ * before), leaving any other bit in the register alone: qcomGccVoteSet() is set-only, so this
+ * file cannot stop a neighbour's serial engine. The readback is checked because a vote register
+ * that is clock-gated reads back 0. */
 bool voteClocks()
 {
-    if (!mapWindow(gGcc, kGccBase, kGccSize)) return false;
-    wr(gGcc.va, kGccVote, rd(gGcc.va, kGccVote) | kVoteBits);
+    UINT32 readback = 0u;
+    if (qcomGccVoteSet(kGccVote, kFuelGaugeVote, &readback) == FALSE) {
+        LOG_ERROR(TAG_SENSOR, SENSOR_FUEL, "wrap0/1 vote short: wanted 0x%x read 0x%x\n",
+                  (unsigned)kFuelGaugeVote, (unsigned)readback);
+        return false;
+    }
     return true;
 }
 
-/* Maps one engine, records what the boot loader left behind, fills the SM8250 400 kHz
- * timing when SCL_COUNTERS reads zero (same sequence as DualKtz8866.cpp), then prepares
- * FIFO mode. *config receives proto << 24 | M_CLK_CFG for the init line either way. */
+/* Maps one engine, records what the boot loader left behind (reads only), then hands the engine
+ * to QcomGeniI2cBus: the QUP bring-up defaults and -- only when the clock or the SCL timing reads
+ * back as unset -- the SM8250 400 kHz fallback are the bus's job now. gauge.config receives
+ * proto << 24 | M_CLK_CFG for the init line either way. */
 bool prepareEngine(Gauge &gauge, UINT64 base)
 {
-    if (!mapWindow(gauge.se, base, kEngineSize)) return false;
-    volatile UINT32 *va = gauge.se.va;
-    gauge.ifDis = rd(va, GENI_IF_DISABLE);
-    gauge.sclRaw = rd(va, GENI_SCL_COUNTERS);
-
-    const UINT32 proto = (rd(va, GENI_FW_REVISION) >> 8) & 0xffu;
-    const UINT32 clock = rd(va, GENI_CLK_CFG);
-    if (proto == GENI_PROTO_I2C && (gauge.ifDis & 1u) == 0u &&
-        ((clock & 1u) == 0u || gauge.sclRaw == 0u)) {
-        wr(va, 0x28u, rd(va, 0x28u) | 0x7fu);  /* GENI_CGC_CTRL */
-        wr(va, 0xe30u, rd(va, 0xe30u) | 0xfu); /* SE_DMA_GENERAL_CFG */
-        wr(va, 0x24u, 0x7fu);                  /* GENI_OUTPUT_CTRL */
-        wr(va, 0x20u, 1u);                     /* GENI_FORCE_DEFAULT_REG */
-        wr(va, 0xe18u, 0u);                    /* SE_GSI_EVENT_EN */
-        if ((clock & 1u) == 0u) wr(va, GENI_CLK_CFG, kClkCfg400k);
-        if (gauge.sclRaw == 0u) wr(va, GENI_SCL_COUNTERS, kSclCounters400k);
+    if (daguMmioMapOnce(&gauge.se, base, kEngineSize, DAGU_MMIO_CACHE_INHIBIT) == FALSE) {
+        return false;
     }
+    gauge.ifDis = daguMmioRd32(&gauge.se, SE_GENI_IF_DISABLE);
+    gauge.sclRaw = daguMmioRd32(&gauge.se, SE_I2C_SCL_COUNTERS);
 
-    const GeniIo io = {ioRead, ioWrite, (void *)va};
-    gauge.prepared = geni_i2c_prepare(&gauge.bus, &io, kAddress, &gauge.config) == 0;
+    const QcomGeniIo io = {&gauge.se, ioRead, ioWrite};
+    QcomGeniI2cBusConfig config = QCOM_I2C_BUS_CONFIG_INIT;
+    config.address = kAddress;
+    config.timeoutUs = kWordTimeoutUs;
+    config.udelay = delayUs;
+    const INT32 rc = qcom_i2c_bus_init(&gauge.bus, &io, &config);
+    gauge.config = gauge.bus.protoClock;
+    gauge.prepared = rc == QCOM_I2C_OK;
     return gauge.prepared;
 }
 
@@ -355,11 +312,13 @@ BOOL dagu_fuel_gauge_init(void)
               "master[cfg=0x%x ifDis=0x%x scl=0x%x err=%u/0x%x to=%u] "
               "slave[cfg=0x%x ifDis=0x%x scl=0x%x err=%u/0x%x to=%u]\n",
               (unsigned)gGauge[kMaster].config, (unsigned)gGauge[kMaster].ifDis,
-              (unsigned)gGauge[kMaster].sclRaw, (unsigned)gGauge[kMaster].bus.error,
-              (unsigned)gGauge[kMaster].bus.error_status, (unsigned)gGauge[kMaster].bus.timeouts,
-              (unsigned)gGauge[kSlave].config, (unsigned)gGauge[kSlave].ifDis,
-              (unsigned)gGauge[kSlave].sclRaw, (unsigned)gGauge[kSlave].bus.error,
-              (unsigned)gGauge[kSlave].bus.error_status, (unsigned)gGauge[kSlave].bus.timeouts);
+              (unsigned)gGauge[kMaster].sclRaw, (unsigned)gGauge[kMaster].bus.eng.error,
+              (unsigned)gGauge[kMaster].bus.eng.errorStatus,
+              (unsigned)gGauge[kMaster].bus.eng.timeouts, (unsigned)gGauge[kSlave].config,
+              (unsigned)gGauge[kSlave].ifDis, (unsigned)gGauge[kSlave].sclRaw,
+              (unsigned)gGauge[kSlave].bus.eng.error,
+              (unsigned)gGauge[kSlave].bus.eng.errorStatus,
+              (unsigned)gGauge[kSlave].bus.eng.timeouts);
     return gReady;
 }
 

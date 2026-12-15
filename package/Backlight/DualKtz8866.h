@@ -5,10 +5,11 @@
  * 11-bit value the vendor driver's bl_level_remap table produces; both chips
  * are always given the same one.
  *
- * This header is the whole contract: DualKtz8866.cpp owns the MMIO, the GENI
- * transfers and the LOG_*(TAG_DISPLAY, DISP_BL, ...) lines. Transfers are polled (no
- * work loop, no interrupts), so a call makes the caller wait for at most a few
- * milliseconds and may be made from any kernel context. */
+ * This header is the whole contract: DualKtz8866.cpp owns the engine windows, the
+ * LOG_*(TAG_DISPLAY, DISP_BL, ...) lines and nothing else -- the GCC vote, the HWEN pad and the
+ * I2C transfers are package/qcom/clk, package/qcom/pinctrl and package/qcom/geni. Transfers are
+ * polled by QcomGeniI2cBus (no work loop, no interrupts), so a call makes the caller wait for at
+ * most a few milliseconds and may be made from any kernel context. */
 #pragma once
 #include "types.h"
 #ifdef __cplusplus

@@ -58,12 +58,33 @@ COMMON_FLAGS="-Wall -Wextra -Werror"
 echo "== bt: Phase A core (H4 frames, parsers, clock arithmetic, TLMM map, HCI trace ring)"
 # ASan + UBSan: a warning here is a warning in the kernel build, and an out-of-bounds index here
 # is the same mistake that would take a boot down once the header is linked in.
+#
+# package/qcom/rpmh/DaguRpmh.cpp *is* the implementation (package/common/qcom/DaguRpmh.h is the
+# three-line forwarder every caller includes), and it is linked in directly rather than through any
+# forwarding translation unit: the command-database lookup this suite pins is the shared parser
+# dagu_qcom::ParseCmdDbEntry -- one geometry for Bluetooth, UsbDagu, Media/Audio and Media/Video, so
+# a fixture that resolves "smpa6" here is asking the same code the rail vote asks on a boot.
+#
+# The include roots are the ones the kernel build uses for the same headers: package/common for
+# types.h / qcom/DaguRpmh.h, package/qcom for geni|clk|pinctrl (DaguBtCore.h names them as
+# "qcom/geni/QcomGeniSe.h", which resolves from the package root), and package/common/mmio for
+# DaguMmio.h, which QcomTlmm.h includes as "mmio/DaguMmio.h". The register authorities themselves are not linked here: this half only reads
+# their headers, and the probe TU below is type-checked (-fsyntax-only), not linked.
+if [ "$(uname -s)" = "Darwin" ]; then
+    CODESIGN_FLAG="-Wl,-adhoc_codesign"
+else
+    CODESIGN_FLAG=""
+fi
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 -g -fsanitize=address,undefined \
-    -fno-omit-frame-pointer \
+    -fno-omit-frame-pointer $CODESIGN_FLAG \
+    -I"$REPO/package" \
     -I"$REPO/package/common" \
+    -I"$REPO/package/common/mmio" \
+    -I"$REPO/package/qcom" \
     -I"$BT" \
     "$BT/tests/bt_host_tests.cpp" \
+    "$REPO/package/qcom/rpmh/DaguRpmh.cpp" \
     -o "$OUT/bt-host-test"
 
 if ! "$OUT/bt-host-test" > "$OUT/suite.log" 2>&1; then
@@ -87,7 +108,10 @@ PRINTFLIKE='-D__printflike(a,b)=__attribute__((format(printf,a,b)))'
 $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -fsyntax-only \
     "$PRINTFLIKE" \
     -I"$BT/tests/stubs" \
+    -I"$REPO/package" \
     -I"$REPO/package/common" \
+    -I"$REPO/package/common/mmio" \
+    -I"$REPO/package/qcom" \
     -I"$BT" \
     "$BT/DaguBtProbe.cpp"
 echo "bt: DaguBtProbe.cpp type-checks (stubs: IOKit/IOMemoryDescriptor.h, IOKit/IOService.h,"
@@ -101,7 +125,10 @@ echo "== bt: interrupt engine compiles (DaguBtIrqTransport.cpp, -fsyntax-only ag
 $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -fsyntax-only \
     "$PRINTFLIKE" \
     -I"$BT/tests/stubs" \
+    -I"$REPO/package" \
     -I"$REPO/package/common" \
+    -I"$REPO/package/common/mmio" \
+    -I"$REPO/package/qcom" \
     -I"$BT" \
     "$BT/DaguBtIrqTransport.cpp"
 echo "bt: DaguBtIrqTransport.cpp type-checks (stubs: IOKit/IOReturn.h, kern/sched_prim.h, kern/thread.h)"
@@ -114,7 +141,10 @@ echo "== bt: Skywalk transport compiles (DaguBtSkywalk.cpp, -fsyntax-only agains
 $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -fsyntax-only \
     "$PRINTFLIKE" \
     -I"$BT/tests/stubs" \
+    -I"$REPO/package" \
     -I"$REPO/package/common" \
+    -I"$REPO/package/common/mmio" \
+    -I"$REPO/package/qcom" \
     -I"$BT" \
     "$BT/DaguBtSkywalk.cpp"
 echo "bt: DaguBtSkywalk.cpp type-checks (stubs: skywalk/os_skywalk.h, sys/kern_control.h, sys/sysctl.h)"
@@ -132,7 +162,10 @@ if [ "$(uname -s)" = "Darwin" ]; then
         $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -arch arm64 -S -o "$OUT/$TU.s" \
             "$PRINTFLIKE" \
             -I"$BT/tests/stubs" \
-            -I"$REPO/package/common" \
+            -I"$REPO/package" \
+    -I"$REPO/package/common" \
+            -I"$REPO/package/common/mmio" \
+            -I"$REPO/package/qcom" \
             -I"$BT" \
             "$BT/$TU.cpp"
         if grep -q '__GLOBAL__sub_I' "$OUT/$TU.s"; then

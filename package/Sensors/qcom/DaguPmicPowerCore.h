@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* qpnp-smb5 (PM8150B) charger state for dagu (Xiaomi Pad 5 Pro 12.4, SM8250-AC "kona", iPadOS
  * 17.7.11-21H461): the register map and the pure decode. No IOKit, no MMIO here -- DaguPmicPower.cpp
- * maps the three SPMI windows this header describes, and a host test can drive dagu_smb5_decode()
- * and dagu_smb5_decode_ctrl() without a device.
+ * reads through package/qcom/spmi/DaguSpmiV5.h's one shared arbiter bus, and a host test can drive
+ * dagu_smb5_decode() and dagu_smb5_decode_ctrl() without a device.
  *
  * Where the charger state lives (all read-only, SPMI observer channels):
  *
@@ -27,66 +27,30 @@
  *   the USBIN/JEITA enable bits) comes back through an SPMI observer read, so the PMIC's own charge
  *   control keeps running untouched. This header declares no write path at all.
  *
- * The arbiter constants are repeated here on purpose: this module must not depend on
- * package/Buttons (a different product, and an archive that may not be linked in at all), and the
- * two files are the only users of the constants, so a shared header would cost more than it saves.
- * DaguButtonsCore.h documents the same v5 layout from the PON/GPIO side. */
+ * The arbiter constants used to be repeated here on purpose ("the two files are the only users").
+ * That stopped being true when Power/charging and Power/rtc grew their own copies: four modules then
+ * disagreed about the "cnfg" window size (0x1000 here and in Buttons, 0x26000 in the device tree) and
+ * two of them searched the PPID->APID table independently while both reading the same observer
+ * channel -- the board's `perr=4`. They all go through package/qcom/spmi/DaguSpmiV5.h now, which owns
+ * the window layout, the command encoding and the transaction lock, so this header keeps only the
+ * smb5 register map and the decode. */
 #ifndef DAGU_PMIC_POWER_CORE_H
 #define DAGU_PMIC_POWER_CORE_H
 
 #include "types.h"
 #include "DaguSensorTypes.h"
 
-/* ---- SPMI PMIC arbiter v5 (spmi-pmic-arb.c: PMIC_ARB_VERSION_V5_MIN, pmic_arb_offset_v5) ---- */
-/* "core": version, APID count and the PPID->APID table (kona.dtsi:2901-2907 reg[0]). */
-#define DAGU_SMB5_SPMI_CORE             0x0C440000ULL
-#define DAGU_SMB5_SPMI_CORE_BYTES       0x1100ULL
-/* "cnfg": the per-APID ownership table at 0x700 + 4*apid (reg[4]). Optional -- it only decides
- * which of several APIDs for one PPID this execution environment may read. */
-#define DAGU_SMB5_SPMI_CNFG             0x0C40A000ULL
-#define DAGU_SMB5_SPMI_CNFG_BYTES       0x1000ULL
-/* "obsrvr": one 0x80-byte read-only observer channel per APID, per EE (reg[2]). */
-#define DAGU_SMB5_SPMI_OBSRVR           0x0E600000ULL
-#define DAGU_SMB5_SPMI_OBSRVR_BYTES     0x100000ULL
-/* The AP the kernel runs as; Linux/Android bind the charger to EE 0 as well. */
-#define DAGU_SMB5_EE                    0U
-/* PPID -> APID table inside "core": PMIC_ARB_REG_CHNLn, 0x900 + 4*n. */
-#define DAGU_SMB5_APID_MAP              0x900U
-/* PMIC_ARB_MAX_PERIPHS, and the mask of the APID count word at core+0x4. */
-#define DAGU_SMB5_MAX_APIDS             512U
-#define DAGU_SMB5_APID_COUNT_MASK       0x7FFU
-/* Entry layout: PPID in bits 19:8, so the compare is (entry >> 8) & 0xFFF. */
-#define DAGU_SMB5_PPID_SHIFT            8U
-#define DAGU_SMB5_PPID_MASK             0xFFFU
-/* obsrvr offset of one observer channel: 0x10000 * ee + 0x80 * apid. */
-#define DAGU_SMB5_OBS_STRIDE            0x80U
-#define DAGU_SMB5_OBS_EE_BASE           0x10000U
-/* Ownership table: SPMI_OWNERSHIP_TABLE_REG(n) = 0x700 + 4*n, low 3 bits = owning EE. */
-#define DAGU_SMB5_OWNERSHIP_MAP         0x700U
-#define DAGU_SMB5_OWNERSHIP_EE_MASK     0x7U
-/* Short spellings of the same windows, for the bring-up notes and the host test. */
-#define DAGU_SMB5_CORE                  DAGU_SMB5_SPMI_CORE
-#define DAGU_SMB5_CNFG                  DAGU_SMB5_SPMI_CNFG
-#define DAGU_SMB5_OBSRVR                DAGU_SMB5_SPMI_OBSRVR
-/* PMIC_ARB_VERSION lives at core+0x00 and must be in [V5_MIN, V6_MIN): the observer channel
- * layout and the 27-bit command below only hold for v5. */
-#define DAGU_SMB5_SPMI_VERSION          0x00U
-#define DAGU_SMB5_SPMI_VERSION_V5_MIN   0x50000000U
-#define DAGU_SMB5_SPMI_VERSION_V6_MIN   0x70000000U
-#define DAGU_SMB5_SPMI_APID_COUNT       0x04U
+/* ---- the arbiter itself lives in package/qcom/spmi/DaguSpmiV5.h ----------------------
+ * Window bases and sizes, the channel geometry, the command encoding, the STATUS bits and the
+ * PPID->APID table all have exactly one definition there (asserted against the device tree and the
+ * kernel driver by package/qcom/spmi/tests). What this header needs from that side is one number: the
+ * encoding of a PPID, which daguSpmiV5Ppid(sid, peripheralAddress) computes.
+ *
+ * DaguPmicPower.cpp does not map a window and does not search the arbiter's table any more either: it
+ * asks daguSpmiV5SharedBus() / daguSpmiV5SharedFindApid() for both. */
+#include "qcom/DaguSpmiV5.h"
 
-/* ---- one observer channel (pmic_arb_offset_v5 + PMIC_ARB_*) ---- */
-#define DAGU_SMB5_SPMI_CMD              0x00U
-#define DAGU_SMB5_SPMI_STATUS           0x08U
-#define DAGU_SMB5_SPMI_RDATA0           0x18U
-/* fmt_cmd_v2 with opcode PMIC_ARB_OP_EXT_READL (1) and byte count 0: (1 << 27) | (addr << 4). */
-#define DAGU_SMB5_SPMI_CMD_EXT_READL    (1U << 27)
-#define DAGU_SMB5_SPMI_CMD_ADDR_SHIFT   4U
-/* PMIC_ARB_STATUS_DONE = bit 0; FAILURE|DENIED|DROPPED = bits 1..3, any of which means no data. */
-#define DAGU_SMB5_SPMI_STS_DONE         (1U << 0)
-#define DAGU_SMB5_SPMI_STS_ERR          0xEU
-/* PMIC_ARB_TIMEOUT_US: one poll per microsecond, a thousand tries (1 ms per byte). */
-#define DAGU_SMB5_SPMI_MAX_POLLS        1000U
+
 
 /* ---- PM8150B (SID 2) peripherals, as PPIDs ---- */
 #define DAGU_SMB5_SID                   2U

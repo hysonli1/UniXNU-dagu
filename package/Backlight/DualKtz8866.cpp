@@ -13,38 +13,49 @@
  * Nothing else was reprogrammed: the boot loader left the GENI I2C firmware
  * loaded, the engine clocked and its SCL timing set, so this file votes the QUP
  * branches back on, prepares the two engines and moves bytes through their
- * FIFOs, as the SM8550 reference board's backlight does. Transfers are polled
- * (no work loop, no GIC attachment); each is bounded by kStepTimeoutUs and a
- * step that stops answering is cancelled, then aborted, through GeniI2c.c. */
+ * FIFOs, as the SM8550 reference board's backlight does.
+ *
+ * Who owns which register access, after Wave 1, because that is where the risk went:
+ *   - package/qcom/clk owns GCC 0x52008. qcomGccVoteSet() is set-only, so this file cannot gate
+ *     off a neighbouring serial engine by writing a value it assembled itself, and the vote's
+ *     readback is checked instead of assumed.
+ *   - package/qcom/pinctrl owns the HWEN pad. qcomTlmmConfig() writes ctl[9:0] only, so the
+ *     egpio/reserved state above bit 9 survives (the old whole-word write cleared it).
+ *   - package/qcom/geni owns the transfer. QcomGeniI2cBus is the one poll/quiesce layer, so the
+ *     hand-written waitTransfer/quiesce/400 kHz-fallback copies this file used to carry -- and
+ *     package/Backlight's own GENI state machine (GeniI2c.{c,h}, deleted in Wave 1) -- are gone:
+ *     one transfer is one bounded call. */
 #include "DualKtz8866.h"
-#include "GeniI2c.h"
 #include "DebugUtil/DebugUtil.h"
-/* Compiled in place from package/Backlight; a build that stages the sources
- * elsewhere supplies -I <device>/package/common/qcom instead. */
-#if __has_include("../common/qcom/Sm8250Qcom.h")
-#include "../common/qcom/Sm8250Qcom.h"
-#else
-#include "Sm8250Qcom.h"
-#endif
+/* The three shared authorities this file delegates to (package/qcom on the include path; the
+ * build that stages these sources passes -I <device>/package/qcom -I <device>/package/common/mmio). */
+#include "qcom/clk/QcomClk.h"
+#include "qcom/geni/QcomGeniI2cBus.h"
+#include "qcom/pinctrl/QcomTlmm.h"
 
 #include <IOKit/IOLib.h>
-#include <IOKit/IOMemoryDescriptor.h>
-#include <pexpert/pexpert.h>
 
 namespace {
 
-constexpr UINT64 kGccBase = DAGU_GCC_BASE;
-constexpr UINT32 kGccSize = DAGU_GCC_SIZE;
-constexpr UINT32 kGccVote = DAGU_GCC_QUP_VOTE;
-constexpr UINT32 kVoteBits = DAGU_VOTE_WRAP1_ALL;
+/* One register enables every QUP branch on this SoC, and qcomGccVoteSet() is set-only (QcomClk.h
+ * R2a): a neighbour's engine cannot be stopped from here.
+ *
+ * kWrap1BacklightVote is wrap1's four fabric branches (M_AHB, S_AHB, CORE, CORE_2X) plus the two
+ * serial engines the chips sit on -- SE1 = i2c@a84000, BIT(23); SE3 = i2c@a8c000, BIT(25) -- which
+ * is bit for bit the mask the pre-Wave-1 code passed as DAGU_VOTE_WRAP1_ALL. The static_assert is
+ * deliberate: a rename in KonaClkTable.h must not be able to drop one of the six silently. */
+constexpr UINT32 kGccVote = QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE;
+constexpr UINT32 kWrap1BacklightVote =
+    QCOM_GCC_VOTE_WRAP1_FABRIC | QCOM_GCC_VOTE_WRAP1_S1 | QCOM_GCC_VOTE_WRAP1_S3;
+static_assert(kWrap1BacklightVote == 0x02BC0000u, "wrap1 backlight vote bits drifted");
 
 /* QUPv3 wrap1 SE3 (chip A) and SE1 (chip B), 0x4000 bytes each. */
 constexpr UINT64 kChipBase[2] = {0x00a8c000ull, 0x00a84000ull};
 constexpr UINT64 kChipSize = 0x4000;
 
-constexpr UINT32 kHwenTile = DAGU_TLMM_WEST;
+constexpr UINT32 kHwenTile = QCOM_TLMM_WEST;
 constexpr UINT32 kHwenGpio = 139;
-constexpr UINT32 kAddress = 0x11;
+constexpr UINT8 kAddress = 0x11;
 
 /* KTZ8866 register map (dualktz8866.h). */
 constexpr UINT8 kRegBrtLsb = 0x04;     /* KTZ8866_DISP_BB_LSB, bits 2:0 */
@@ -55,8 +66,9 @@ constexpr UINT8 kBlEnableOn = 0x4f;    /* the vendor config: LED1+LED2, no blink
 constexpr UINT8 kBlEnableOff = 0x0f;
 
 constexpr UINT32 kMaxLevel = 2047;
-constexpr UINT32 kStepTimeoutUs = 20000;    /* a polled 5-access transfer is ~200 us */
-constexpr UINT32 kPollUs = 1;
+/* One polled QcomGeniI2cBus transaction is ~200 us when healthy; this is what a wedged engine
+ * gets before the bus cancels it and aborts it. */
+constexpr UINT32 kStepTimeoutUs = 20000;
 constexpr UINT32 kPowerUpUs = 5000;         /* HWEN to the first register access */
 
 /* The vendor's fader, verbatim. */
@@ -191,149 +203,123 @@ static const UINT16 kBlRemap[kMaxLevel + 1] = {
     2043, 2044, 2044, 2044, 2044, 2045, 2045, 2045, 2045, 2045, 2046, 2046, 2046, 2047, 2047, 2047,
 };
 
-struct Window {
-    IOMemoryMap *map;
-    volatile UINT32 *va;
-};
-
 struct Chip {
-    GeniI2c bus;
-    Window se;
+    QcomGeniI2cBus bus;
+    DaguMmioWindow se;
     BOOL prepared;
     UINT32 config;     /* proto << 24 | M_CLK_CFG, for the init line */
-    UINT32 ifDis;      /* GENI_IF_DISABLE (0x64) */
-    UINT32 sclRaw;     /* GENI_SCL_COUNTERS (0x278) before fallback init */
+    UINT32 ifDis;      /* SE_GENI_IF_DISABLE (0x64) */
+    UINT32 sclRaw;     /* SE_I2C_SCL_COUNTERS (0x278) before the bus's 400 kHz fallback */
     UINT32 status;     /* SE_GENI_STATUS (0x40) */
     UINT32 dmaMode;    /* SE_GENI_DMA_MODE_EN (0x258) */
     UINT32 gsiEn;      /* SE_GSI_EVENT_EN (0xe18) */
     UINT32 ios;        /* SE_GENI_IOS (0x908) */
 };
 
-Window gGcc;
-Window gHwen;
 Chip gChip[2];
 BOOL gReady;
 UINT32 gLevel;
 UINT32 gErrors;
 
-UINT32 rd(volatile UINT32 *base, UINT32 reg) { return base[reg / 4]; }
-
-void wr(volatile UINT32 *base, UINT32 reg, UINT32 value)
+/* The engine as the shared GENI core wants it: one injected read and one injected write over the
+ * window this file owns. DaguMmio does the barrier and the bounds check, so there is no volatile
+ * pointer arithmetic left in this file. */
+UINT32 ioRead(VOID *ctx, UINT32 reg)
 {
-    base[reg / 4] = value;
-    /* Device registers: the engine must not see the next access before this one landed. */
-    __asm__ volatile("dsb sy" ::: "memory");
+    return daguMmioRd32(static_cast<const DaguMmioWindow *>(ctx), reg);
 }
 
-UINT32 ioRead(void *ctx, UINT32 reg) { return rd(static_cast<volatile UINT32 *>(ctx), reg); }
-void ioWrite(void *ctx, UINT32 reg, UINT32 value)
+VOID ioWrite(VOID *ctx, UINT32 reg, UINT32 value)
 {
-    wr(static_cast<volatile UINT32 *>(ctx), reg, value);
+    daguMmioWr32(static_cast<const DaguMmioWindow *>(ctx), reg, value);
 }
 
-/* One physical window, uncached: reads and writes go straight to the device. */
-bool mapWindow(Window &window, UINT64 base, UINT64 size)
-{
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
-        (IOPhysicalAddress)base, (IOByteCount)size, kIODirectionNone);
-    if (!memory) return false;
-    window.map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
-    memory->release();
-    window.va = window.map ? reinterpret_cast<volatile UINT32 *>(window.map->getVirtualAddress())
-                           : nullptr;
-    return window.va != nullptr;
-}
+/* QcomGeniI2cBus's poll delay: the bus owns the loop (and the cancel/abort recovery), this file
+ * owns the clock the loop waits on. */
+VOID delayUs(UINT32 us) { IODelay(us); }
 
-/* Brings a wedged engine back to idle: cancel, then abort, then give up. */
-bool quiesce(Chip &chip)
+/* Votes the two engines' branches on again -- they may have been gated off by whatever owned them
+ * before -- and leaves every other bit of the register alone: qcomGccVoteSet() is set-only, so
+ * this call cannot stop a neighbour's serial engine. The readback is part of the sequence, not a
+ * diagnostic (a vote register that is clock-gated reads back 0), so a shortfall is reported. */
+bool voteClocks(void)
 {
-    for (UINTN stage = 0; stage < 3 && geni_i2c_busy(&chip.bus); ++stage) {
-        (void)geni_i2c_timeout(&chip.bus);
-        for (UINT32 us = 0; us < 2000 && geni_i2c_busy(&chip.bus); ++us) {
-            (void)geni_i2c_poll(&chip.bus);
-            IODelay(kPollUs);
-        }
+    UINT32 readback = 0u;
+    if (qcomGccVoteSet(kGccVote, kWrap1BacklightVote, &readback) == FALSE) {
+        LOG_ERROR(TAG_DISPLAY, DISP_BL, "wrap1 vote short: wanted 0x%x read 0x%x\n",
+                  (unsigned)kWrap1BacklightVote, (unsigned)readback);
+        return false;
     }
-    return !geni_i2c_busy(&chip.bus);
+    return true;
 }
 
-/* Polls one started transfer to its end. */
-bool waitTransfer(Chip &chip)
+/* The shared HWEN pin: function 0 (GPIO), no pull, 6 mA, output enable, driven high. The vendor's
+ * ktz8866,hwen-gpio = <&tlmm 139 0x00> is active high, so the boost comes up while the pin stays
+ * driven.
+ *
+ * R2 of this file: the panel's backlight enable is NEVER dropped from here. This is the only place
+ * that touches the pad, it runs on the init path, and both operations only ever drive it high --
+ * the output latch is preloaded while the pad is still an input, so enabling the driver cannot
+ * glitch a low pulse into the boost. */
+bool hwenRaise(void)
 {
-    for (UINT32 us = 0;; ++us) {
-        const INT32 result = geni_i2c_busy(&chip.bus) ? geni_i2c_poll(&chip.bus) : GeniDone;
-        if (result == GeniDone) return true;
-        if (result == GeniFailed) { gErrors = gErrors + 1; return false; }
-        if (us >= kStepTimeoutUs) {
-            gErrors = gErrors + 1;
-            (void)quiesce(chip);
-            return false;
-        }
-        IODelay(kPollUs);
+    if (qcomTlmmSetOut(kHwenTile, kHwenGpio, TRUE) == FALSE) return false;
+    return qcomTlmmConfig(kHwenTile, kHwenGpio, 0u, QCOM_TLMM_PULL_NONE, QCOM_TLMM_DRV_6MA,
+                          TRUE) != FALSE;
+}
+
+/* Maps one engine, records the GENI state the boot loader left behind (reads only: nothing that
+ * was already right is reprogrammed), then hands the engine to QcomGeniI2cBus, which applies the
+ * QUP bring-up defaults and -- only when the clock or the SCL timing reads back as unset -- the
+ * SM8250 400 kHz fallback. chip.config receives proto << 24 | M_CLK_CFG either way. */
+bool prepareChip(Chip &chip, UINT64 base)
+{
+    if (daguMmioMapOnce(&chip.se, base, (UINT32)kChipSize, DAGU_MMIO_CACHE_INHIBIT) == FALSE) {
+        LOG_ERROR(TAG_DISPLAY, DISP_BL, "engine 0x%llx map failed\n", (unsigned long long)base);
+        return false;
     }
+    chip.ifDis   = daguMmioRd32(&chip.se, SE_GENI_IF_DISABLE);
+    chip.sclRaw  = daguMmioRd32(&chip.se, SE_I2C_SCL_COUNTERS);
+    chip.status  = daguMmioRd32(&chip.se, SE_GENI_STATUS);
+    chip.dmaMode = daguMmioRd32(&chip.se, SE_GENI_DMA_MODE_EN);
+    chip.gsiEn   = daguMmioRd32(&chip.se, SE_GSI_EVENT_EN);
+    chip.ios     = daguMmioRd32(&chip.se, 0x908u);
+
+    const QcomGeniIo io = {&chip.se, ioRead, ioWrite};
+    QcomGeniI2cBusConfig config = QCOM_I2C_BUS_CONFIG_INIT;
+    config.address = kAddress;
+    config.timeoutUs = kStepTimeoutUs;
+    config.udelay = delayUs;
+    const INT32 rc = qcom_i2c_bus_init(&chip.bus, &io, &config);
+    chip.config = chip.bus.protoClock;
+    chip.prepared = rc == QCOM_I2C_OK;
+    if (!chip.prepared) {
+        LOG_ERROR(TAG_DISPLAY, DISP_BL,
+                  "engine 0x%llx not usable rc=%d cfg=0x%x if_dis=0x%x scl=0x%x\n",
+                  (unsigned long long)base, (INT32)rc, (unsigned)chip.config,
+                  (unsigned)chip.ifDis, (unsigned)chip.sclRaw);
+    }
+    return chip.prepared;
 }
 
 bool writeReg(Chip &chip, UINT8 reg, UINT8 value)
 {
     if (!chip.prepared) return false;
-    if (geni_i2c_start_write(&chip.bus, reg, value) != 0) { gErrors = gErrors + 1; return false; }
-    return waitTransfer(chip);
+    if (qcom_i2c_write_reg8(&chip.bus, kAddress, reg, value) != QCOM_I2C_OK) {
+        gErrors = gErrors + 1;
+        return false;
+    }
+    return true;
 }
 
 bool readReg(Chip &chip, UINT8 reg, UINT8 *value)
 {
     if (!chip.prepared) return false;
-    if (geni_i2c_start_read(&chip.bus, reg) != 0) { gErrors = gErrors + 1; return false; }
-    if (!waitTransfer(chip)) return false;
-    *value = chip.bus.data;
-    return true;
-}
-
-/* The shared HWEN pin: function 0 (GPIO), no pull, 6 mA, output, high. The
- * vendor's ktz8866,hwen-gpio = <&tlmm 139 0x00> is active high, so the boost
- * comes up while the pin stays driven. */
-bool hwenRaise(void)
-{
-    const UINT64 pin = DAGU_TLMM_BASE + (UINT64)kHwenTile +
-                       (UINT64)kHwenGpio * DAGU_TLMM_GPIO_STRIDE;
-    if (!mapWindow(gHwen, pin, (UINT64)DAGU_TLMM_GPIO_STRIDE)) return false;
-    wr(gHwen.va, DAGU_TLMM_CTL, dagu_tlmm_pin_cfg(0, 0, 2, 1));
-    wr(gHwen.va, DAGU_TLMM_IO, DAGU_TLMM_IO_OUT);
-    return true;
-}
-
-/* Maps one engine, records initial GENI state, fills SM8250 400 kHz SCL timing
- * if the boot loader left SCL_COUNTERS zero (with FIFO enabled), then prepares
- * FIFO mode; *config receives proto << 24 | M_CLK_CFG either way. */
-bool prepareChip(Chip &chip, UINT64 base)
-{
-    if (!mapWindow(chip.se, base, kChipSize)) return false;
-    volatile UINT32 *va = chip.se.va;
-    chip.ifDis   = rd(va, GENI_IF_DISABLE);
-    chip.sclRaw  = rd(va, GENI_SCL_COUNTERS);
-    chip.status  = rd(va, 0x40u);
-    chip.dmaMode = rd(va, GENI_DMA_MODE);
-    chip.gsiEn   = rd(va, 0xe18u);
-    chip.ios     = rd(va, 0x908u);
-
-    const UINT32 proto = (rd(va, GENI_FW_REVISION) >> 8) & 0xffu;
-    const UINT32 clk   = rd(va, GENI_CLK_CFG);
-    if (proto == GENI_PROTO_I2C && (chip.ifDis & 1u) == 0 &&
-        ((clk & 1u) == 0 || chip.sclRaw == 0)) {
-        /* SM8250 i2c-qcom-geni.c: geni_se_io_init + 400 kHz {div=2, high=7, low=10, cycle=24}. */
-        wr(va, 0x28u, rd(va, 0x28u) | 0x7fu);   /* GENI_CGC_CTRL */
-        wr(va, 0xe30u, rd(va, 0xe30u) | 0xfu);  /* SE_DMA_GENERAL_CFG */
-        wr(va, 0x24u, 0x7fu);                   /* GENI_OUTPUT_CTRL */
-        wr(va, 0x20u, 1u);                      /* GENI_FORCE_DEFAULT_REG */
-        wr(va, 0xe18u, 0u);                     /* SE_GSI_EVENT_EN */
-        if ((clk & 1u) == 0) wr(va, GENI_CLK_CFG, (2u << 4) | 1u);
-        if (chip.sclRaw == 0) wr(va, GENI_SCL_COUNTERS, (7u << 20) | (10u << 10) | 24u);
+    if (qcom_i2c_read_reg8(&chip.bus, kAddress, reg, value) != QCOM_I2C_OK) {
+        gErrors = gErrors + 1;
+        return false;
     }
-
-    const GeniIo io = {ioRead, ioWrite, (void *)va};
-    const INT32 status = geni_i2c_prepare(&chip.bus, &io, kAddress, &chip.config);
-    chip.prepared = status == 0;
-    return chip.prepared;
+    return true;
 }
 
 }  // namespace
@@ -342,13 +328,18 @@ BOOL dagu_bl_init(void)
 {
     if (gReady) return true;
 
-    if (!mapWindow(gGcc, kGccBase, kGccSize)) {
+    /* QcomClk maps the one GCC window the whole kext shares; without it nothing below can be
+     * clocked, which is the same "both chips stay dark" outcome the local map used to report. */
+    if (qcomGccWindow() == nullptr) {
         LOG_ERROR(TAG_DISPLAY, DISP_BL, "gcc window map failed; both chips stay dark\n");
         return false;
     }
-    /* Vote the two engines' branches on again (they may have been gated off by
-     * whatever owned them before), leaving any other bit alone. */
-    wr(gGcc.va, kGccVote, rd(gGcc.va, kGccVote) | kVoteBits);
+    if (!voteClocks()) {
+        /* A short vote is not fatal here: the boot loader may still have left the engines clocked,
+         * and prepareChip()'s bounded reads decide that. It is logged because a 0x52008 that reads
+         * back without these bits is the usual reason a serial engine looks dead. */
+        LOG_ERROR(TAG_DISPLAY, DISP_BL, "wrap1 vote short; the engines may stay gated\n");
+    }
 
     if (!hwenRaise()) {
         LOG_ERROR(TAG_DISPLAY, DISP_BL, "hwen gpio %u map failed; boost stays off\n", kHwenGpio);
@@ -390,9 +381,11 @@ BOOL dagu_bl_init(void)
     LOG_DEBUG(TAG_DISPLAY, DISP_BL, "se A[ifDis=0x%x scl=0x%x st=0x%x dma=0x%x gsi=0x%x ios=0x%x err=%u/0x%x] "
               "B[ifDis=0x%x scl=0x%x st=0x%x dma=0x%x gsi=0x%x ios=0x%x err=%u/0x%x]\n",
               gChip[0].ifDis, gChip[0].sclRaw, gChip[0].status, gChip[0].dmaMode,
-              gChip[0].gsiEn, gChip[0].ios, (unsigned)gChip[0].bus.error, gChip[0].bus.error_status,
+              gChip[0].gsiEn, gChip[0].ios, (unsigned)gChip[0].bus.eng.error,
+              (unsigned)gChip[0].bus.eng.errorStatus,
               gChip[1].ifDis, gChip[1].sclRaw, gChip[1].status, gChip[1].dmaMode,
-              gChip[1].gsiEn, gChip[1].ios, (unsigned)gChip[1].bus.error, gChip[1].bus.error_status);
+              gChip[1].gsiEn, gChip[1].ios, (unsigned)gChip[1].bus.eng.error,
+              (unsigned)gChip[1].bus.eng.errorStatus);
 
     gReady = a || b;
     return gReady;
@@ -420,7 +413,7 @@ bool dagu_bl_set_brightness(UINT32 level_0_to_2047)
             failed = true;
             LOG_ERROR(TAG_DISPLAY, DISP_BL, "chip %c write failed level=%u errors=%u err=%u/0x%x\n",
                       i ? 'B' : 'A', level_0_to_2047, gErrors,
-                      (unsigned)chip.bus.error, chip.bus.error_status);
+                      (unsigned)chip.bus.eng.error, (unsigned)chip.bus.eng.errorStatus);
         }
     }
 

@@ -206,7 +206,7 @@ fi
 note "v144 SPS gate: codec/SpsParser.cpp compiled, 0 static ctors"
 
 # ---------------------------------------------------------------------------
-# v150: package/common/qcom/DaguRpmh.cpp —— Video 的 OPP 电压投票走它
+# v150: package/qcom/rpmh/DaguRpmh.cpp —— Video 的 OPP 电压投票走它
 # ---------------------------------------------------------------------------
 # core/Iris2Power.cpp 的内核后端用 VoteArcBatch(RpmhClient::kVideo)/ClearClientVotes
 # 投 mmcx.lvl + mx.lvl，core/DaguVideoEntry.cpp 的 `video.opp` 用 QueryResource/GetStats
@@ -214,8 +214,8 @@ note "v144 SPS gate: codec/SpsParser.cpp compiled, 0 static ctors"
 # 这个脚本要自己编一份，否则 test_iris2_session.cpp（它 #include DaguVideoEntry.cpp 与
 # Iris2Device.cpp）链接时缺符号。与其余 TU 同一道零静态构造器门禁。
 COMMON="$VIDEO/../.."
-$CXX $CXXFLAGS $INCS -c "$COMMON/common/qcom/DaguRpmh.cpp" -o "$OUT/kernel-DaguRpmh.o" ||
-    fail "package/common/qcom/DaguRpmh.cpp is not host-buildable"
+$CXX $CXXFLAGS $INCS -c "$COMMON/qcom/rpmh/DaguRpmh.cpp" -o "$OUT/kernel-DaguRpmh.o" ||
+    fail "package/qcom/rpmh/DaguRpmh.cpp is not host-buildable"
 ctors=$(nm -pa "$OUT/kernel-DaguRpmh.o" 2>/dev/null \
         | grep -E '__GLOBAL__sub_I_|__mod_init_func' || true)
 if [ -n "$ctors" ]; then

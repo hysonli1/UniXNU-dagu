@@ -176,39 +176,14 @@
 #define DAGU_IMEM_REASON_RECOVERY 0x77665502u
 #define DAGU_IMEM_REASON_NORMAL 0x77665501u
 
-// spmi@c440000, PMIC arbiter v5 (qcom,ee = 0).
-#define DAGU_SPMI_CORE_BASE 0x0C440000ULL
-#define DAGU_SPMI_CORE_SIZE 0x00001100ULL
-#define DAGU_SPMI_CHNLS_BASE 0x0C600000ULL
-#define DAGU_SPMI_OBSRVR_BASE 0x0E600000ULL
-#define DAGU_SPMI_CNFG_BASE 0x0C40A000ULL
-#define DAGU_SPMI_CNFG_SIZE 0x00026000ULL
-#define DAGU_SPMI_EE 0u
-// PMIC_ARB_REG_CHNLn: PPID -> APID map inside "core" (spmi-pmic-arb.c v5).
-#define DAGU_SPMI_APID_MAP_OFF 0x0900u
-// SPMI_OWNERSHIP_TABLE_REG(n) = 0x700 + 4n inside "cnfg".
-#define DAGU_SPMI_CNFG_OWNER_OFF 0x0700u
-#define DAGU_SPMI_MAX_APIDS 512u
-#define DAGU_SPMI_APID_COUNT_MASK 0x7FFu
-#define DAGU_SPMI_PPID_MASK 0xFFFu
-#define DAGU_SPMI_PPID_SHIFT 8u
-#define DAGU_SPMI_OBS_APID_STRIDE 0x0080ULL
-#define DAGU_SPMI_CHNL_APID_STRIDE 0x10000ULL
-#define DAGU_SPMI_VERSION_V5_MIN 0x50000000u
-#define DAGU_SPMI_VERSION_V6_MIN 0x70000000u
-// One PMIC arbiter channel's command/status/data window.
-#define DAGU_SPMI_CH_CMD 0x00u
-#define DAGU_SPMI_CH_STATUS 0x08u
-#define DAGU_SPMI_CH_RDATA0 0x18u
-#define DAGU_SPMI_CH_WDATA0 0x10u
-#define DAGU_SPMI_STATUS_DONE (1u << 0)
-#define DAGU_SPMI_STATUS_ERR 0x0Eu
-// pmic_arb_fmt_cmd_v2 is what v5 uses: (opc << 27) | ((addr & 0xff) << 4) | (bc & 7).
-#define DAGU_SPMI_OP_EXT_WRITEL 0u
-#define DAGU_SPMI_OP_EXT_READL 1u
-#define DAGU_SPMI_CMD_OPCODE_SHIFT 27u
-#define DAGU_SPMI_CMD_ADDR_SHIFT 4u
-#define DAGU_SPMI_MAX_POLLS 1000u
+// SPMI PMIC arbiter v5 (spmi@c440000, qcom,ee = 0). The window bases, sizes, channel geometry,
+// command encoding and STATUS bits are NOT here: they live once in package/qcom/spmi/DaguSpmiV5.h,
+// and DaguUsbCdc.cpp reaches the PMIC through that header's shared bus (daguSpmiV5SharedBus()) instead
+// of mapping a 4 KiB page per transfer. Two readers disagreeing about the "cnfg" size -- 0x1000 in one
+// module, the device tree's 0x26000 in another -- is exactly the drift that move removed.
+//
+// What is left here is the board's own fact: the PM8150 PON block's PPID, the spare-reason register
+// inside it, and the GEN2 bit layout of the reason field.
 
 // PM8150 PON at peripheral 0x800 -> PPID (sid << 8 | periph >> 8) = 0x008, and
 // QPNP_PON_SOFT_RB_SPARE is offset 0x8F inside it. PM8150's PON is a GEN2 block

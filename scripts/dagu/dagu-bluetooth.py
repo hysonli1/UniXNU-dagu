@@ -370,10 +370,13 @@ def main():
     for name in HEADERS:
         if not (bluetooth / name).is_file():
             raise SystemExit(f"bluetooth header missing: {bluetooth / name}")
-    # The shared register definitions (SE6 index/stride, TLMM bases, QUPv3 wrap0) belong to
-    # package/common; a private copy here would be a second source of truth for the same SoC.
-    if not (device / "package/common/qcom/Sm8250Qcom.h").is_file():
-        raise SystemExit("package/common/qcom/Sm8250Qcom.h missing; the SoC map is shared")
+    # The shared register authorities belong to package/qcom; DaguBtCore.h aliases them and keeps
+    # no private copy, so a missing one is a missing include, not a link error much later.
+    for shared in ("package/qcom/geni/QcomGeniSe.h",     # the GENI serial-engine window and fields
+                   "package/qcom/clk/KonaClkTable.h",    # GCC base, the QUP vote, SE6's bit, GPLL0
+                   "package/qcom/pinctrl/QcomTlmm.h"):   # TLMM tiles, the ctl encoder, the pulls
+        if not (device / shared).is_file():
+            raise SystemExit(f"{shared} missing; the SoC map is shared")
     record_path = tree / CXX_RECORD
     if not record_path.is_file():
         raise SystemExit(f"compile record missing: {record_path} (build the kernel once)")
@@ -382,11 +385,15 @@ def main():
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
     # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h" and
-    # the SoC map as "qcom/Sm8250Qcom.h" -- both of those hang off package/common, which is why it
-    # has to be on the search path. The module's own headers come from its directory.
+    # the shared authorities as "qcom/geni/QcomGeniSe.h" / "qcom/clk/KonaClkTable.h" /
+    # "qcom/pinctrl/QcomTlmm.h" from package/qcom, which is why both roots are on the search path
+    # (package/common/mmio is there for DaguMmio.h, which QcomTlmm.h includes as "mmio/DaguMmio.h").
+    # The module's own headers come from its directory.
     includes = []
     for path in (device / "package",
                  device / "package/common",
+                 device / "package/common/mmio",
+                 device / "package/qcom",
                  bluetooth):
         includes += ["-I", str(path)]
 

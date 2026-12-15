@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Himax HX83121A protocol layer over GeniSpi: bus framing, chip probe and touch event decoding.
+/* Himax HX83121A protocol layer over the shared GENI SPI master (qcom/geni/QcomGeniSpi.h): bus framing,
+ * chip probe and touch event decoding.
  *
  * The register and register-bank numbering follows the vendor hxchipset driver shipped with this board's kernel
  * (drivers/input/touchscreen/hxchipset/himax_ic_HX83121.c), reproduced here without its code:
@@ -45,7 +46,7 @@
 #define HX_EVENT_SUM_BYTES     ((UINT8)0x00)   /* sum(packet) & 0xFF == 0 */
 
 /* One address/data phase of len bytes: tx = {F3, cmd, 00, 0 * len}, data arrives in rx[3 .. 3+len-1]. */
-static INT32 hx_read(struct geni_spi *spi, UINT8 cmd, UINT8 *buf, UINTN len)
+static INT32 hx_read(QcomGeniSpi *spi, UINT8 cmd, UINT8 *buf, UINTN len)
 {
     UINT8 tx[HX_SPI_MAX_TX];
     UINT8 rx[HX_SPI_MAX_TX];
@@ -54,25 +55,25 @@ static INT32 hx_read(struct geni_spi *spi, UINT8 cmd, UINT8 *buf, UINTN len)
     tx[1] = cmd;
     tx[2] = 0x00;
     for (UINTN i = 0; i < len; ++i) tx[HX_SPI_PREFIX + i] = 0x00;
-    INT32 ret = geni_spi_transfer(spi, tx, rx, HX_SPI_PREFIX + len, 0);
+    INT32 ret = qcom_geni_spi_transfer(spi, tx, rx, HX_SPI_PREFIX + len, 0);
     if (ret) return ret;
     for (UINTN i = 0; i < len; ++i) buf[i] = rx[HX_SPI_PREFIX + i];
     return 0;
 }
 
 /* One write phase: tx = {F2, cmd, data...}, the controller drives nothing back. */
-static INT32 hx_write(struct geni_spi *spi, UINT8 cmd, const UINT8 *data, UINTN len)
+static INT32 hx_write(QcomGeniSpi *spi, UINT8 cmd, const UINT8 *data, UINTN len)
 {
     UINT8 tx[HX_SPI_MAX_TX];
     if (!spi || len > HX_SPI_MAX_TX - 2) return GENI_ERR_PARAM;
     tx[0] = HX_SPI_WRITE;
     tx[1] = cmd;
     for (UINTN i = 0; i < len; ++i) tx[2 + i] = data[i];
-    return geni_spi_transfer(spi, tx, 0, 2 + len, 0);
+    return qcom_geni_spi_transfer(spi, tx, 0, 2 + len, 0);
 }
 
 /* Register read of 1..256 bytes: the controller latches an address written without data. */
-static INT32 hx_reg_read(struct geni_spi *spi, UINT8 addr[4], UINT8 *buf, UINTN len)
+static INT32 hx_reg_read(QcomGeniSpi *spi, UINT8 addr[4], UINT8 *buf, UINTN len)
 {
     UINT8 ctl = HX_READ_CTL;
     if (len > HX_SPI_MAX_TX - HX_SPI_PREFIX) return GENI_ERR_PARAM;
@@ -84,7 +85,7 @@ static INT32 hx_reg_read(struct geni_spi *spi, UINT8 addr[4], UINT8 *buf, UINTN 
 }
 
 /* Safe mode: short bus writes F2 31 27 then F2 32 95 (himax_ic_HX83121.c:169,174). */
-static INT32 hx_safe_mode(struct geni_spi *spi)
+static INT32 hx_safe_mode(QcomGeniSpi *spi)
 {
     UINT8 one = HX_SAFE_MODE_LOW, two = HX_SAFE_MODE_HIGH;
     INT32 ret = hx_write(spi, HX_REG_31, &one, 1);
@@ -93,7 +94,7 @@ static INT32 hx_safe_mode(struct geni_spi *spi)
 }
 
 /* Soft exit safe mode: F2 31 00 then F2 32 00 (himax_ic_HX83121.c:250-266). */
-static INT32 hx_exit_safe_mode(struct geni_spi *spi)
+static INT32 hx_exit_safe_mode(QcomGeniSpi *spi)
 {
     UINT8 zero = 0x00;
     INT32 ret = hx_write(spi, HX_REG_31, &zero, 1);
@@ -102,7 +103,7 @@ static INT32 hx_exit_safe_mode(struct geni_spi *spi)
 }
 
 /* The 4-byte chip ID at 0x900000D0. */
-static INT32 hx_read_id(struct geni_spi *spi, UINT8 outId[4])
+static INT32 hx_read_id(QcomGeniSpi *spi, UINT8 outId[4])
 {
     UINT8 id[4] = {0, 0, 0, 0};
     INT32 ret = hx_reg_read(spi, (UINT8[4]){HX_ID_ADDR, 0x00, 0x00, 0x90}, id, 4);
@@ -115,7 +116,7 @@ static BOOL hx_id_ok(const UINT8 outId[4])
     return outId[3] == HX_ID_MODEL && outId[2] == HX_ID_SERIES && outId[1] == HX_ID_VARIANT;
 }
 
-INT32 hx83121_probe(struct geni_spi *spi, UINT8 outId[4])
+INT32 hx83121_probe(QcomGeniSpi *spi, UINT8 outId[4])
 {
     if (!spi || !outId) return GENI_ERR_PARAM;
     /* Vendor liveness check: read reg 0x13 (1 byte); only checks bus status, not value. */
@@ -135,7 +136,7 @@ INT32 hx83121_probe(struct geni_spi *spi, UINT8 outId[4])
     return hx_id_ok(outId) ? 0 : GENI_ERR_NODEV;
 }
 
-INT32 hx83121_read_frame(struct geni_spi *spi, HxTouchFrame *frame)
+INT32 hx83121_read_frame(QcomGeniSpi *spi, HxTouchFrame *frame)
 {
     UINT8 buf[HX83121_EVENT_LEN];
     UINTN i;

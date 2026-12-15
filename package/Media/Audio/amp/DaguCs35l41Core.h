@@ -9,7 +9,7 @@
  * below is the one the boot loader / Android kernel reads back.
  *
  * This unit is pure: no IOKit, no MMIO, no logging, no globals. The hardware half lives
- * in DaguAudioAmpProbe.cpp and the register transfers in package/Backlight/GeniI2c.
+ * in DaguAudioAmpProbe.cpp and the register transfers in package/qcom/geni (QcomGeniI2cBus).
  * Everything here is plain C so the host tests compile it directly.
  *
  * Register map and patch sequences: mainline sound/soc/codecs/cs35l41.c and

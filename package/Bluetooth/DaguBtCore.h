@@ -32,7 +32,8 @@
  *   GENI registers  include/linux/qcom-geni-se.h (common SE block) plus the UART-only words at
  *                   the top of drivers/tty/serial/msm_geni_serial.c.
  *   GCC             0x00100000 window (qcom,gcc@100000), every QUP branch voted through
- *                   0x52008 (gcc-kona.c: enable_reg of every gcc_qupv3_wrapN_sM_clk) and SE6's
+ *                   the QUP branch-enable vote register (gcc-kona.c: enable_reg of every
+ *                   gcc_qupv3_wrapN_sM_clk) and SE6's
  *                   reset generator at 0x17730 (gcc-kona.c:720-728, gcc_qupv3_wrap0_s6_clk_src:
  *                   .cmd_rcgr = 0x17730, .mnd_width = 16, .hid_width = 5,
  *                   .parent_map = gcc_parent_map_0, .flags = HW_CLK_CTRL_MODE).
@@ -57,10 +58,30 @@
 
 #include "types.h"
 
-/* The TLMM helpers (dagu_tlmm_pin_base / dagu_tlmm_pin_cfg and the DAGU_TLMM_* field masks) and
- * the GCC base/QUP-vote constants already live in the shared SM8250 header. Reusing it instead of
- * copying the numbers means a pin-map fix lands in one place. */
-#include "qcom/Sm8250Qcom.h"
+/* The three shared authorities this header used to restate, and now only aliases:
+ *
+ *   package/qcom/geni/QcomGeniSe.h     the GENI serial-engine window: every generic SE register
+ *                                      offset and QUP field below is *that* macro, so the BT UART,
+ *                                      the SPI touch controller and the I2C engines cannot drift
+ *                                      apart. Only what the UART firmware alone defines (S_CMD0
+ *                                      at 0x630, the SER_S divider, IOS, M_GP_LENGTH, the H4
+ *                                      framing) stays declared here.
+ *   package/qcom/clk/KonaClkTable.h    GCC: the controller base, the QUP branch-enable vote
+ *                                      register, wrap0's fabric bits, SE6's own bit, GPLL0 status.
+ *   package/qcom/pinctrl/QcomTlmm.h    TLMM: tile offsets, the ctl-word encoder and the pull
+ *                                      encoding (0 none / 1 down / 2 keeper / 3 up).
+ *
+ * The DAGU_BT_* names are kept so the probe, the console output and the host test keep reading the
+ * same vocabulary; every one of them is an alias, never a second value. */
+#include "qcom/clk/KonaClkTable.h"
+#include "qcom/geni/QcomGeniSe.h"
+#include "qcom/pinctrl/QcomTlmm.h"
+
+/* The shared RPMh module (package/qcom/rpmh/DaguRpmh.h): the AOP cmd-db parser, the leased Active
+ * TCS pool of APPS RSC DRV-2 and the max-of-clients ARC aggregation. This probe votes its five
+ * rails through it (dagu_qcom::QueryResource + SendActive) instead of mapping 0x18220000 and
+ * 0x80860000 and claiming TCS 1 for itself. */
+#include "qcom/DaguRpmh.h"
 
 /* ---------------------------------------------------------------------------------------------
  * 1. Windows.
@@ -74,53 +95,56 @@
 /* ---------------------------------------------------------------------------------------------
  * 2. GENI serial-engine registers (include/linux/qcom-geni-se.h, plus msm_geni_serial.c:31-41).
  * ------------------------------------------------------------------------------------------- */
-#define DAGU_BT_GENI_FORCE_DEFAULT_REG   0x020u /* write 1 to take the SE out of reset defaults */
-#define DAGU_BT_GENI_OUTPUT_CTRL         0x024u
-#define DAGU_BT_GENI_CGC_CTRL            0x028u
-#define DAGU_BT_GENI_STATUS              0x040u
-#define DAGU_BT_GENI_SER_M_CLK_CFG       0x048u
+#define DAGU_BT_GENI_FORCE_DEFAULT_REG SE_GENI_FORCE_DEFAULT
+#define DAGU_BT_GENI_OUTPUT_CTRL SE_GENI_OUTPUT_CTRL
+#define DAGU_BT_GENI_CGC_CTRL SE_GENI_CGC_CTRL
+#define DAGU_BT_GENI_STATUS SE_GENI_STATUS
+#define DAGU_BT_GENI_SER_M_CLK_CFG SE_GENI_SER_M_CLK_CFG
 #define DAGU_BT_GENI_SER_S_CLK_CFG       0x04cu
 #define DAGU_BT_GENI_CLK_CTRL_RO         0x060u
-#define DAGU_BT_GENI_IF_FIFO_DISABLE_RO  0x064u
-#define DAGU_BT_GENI_FW_REVISION_RO      0x068u
-#define DAGU_BT_GENI_CLK_SEL             0x07cu
+#define DAGU_BT_GENI_IF_FIFO_DISABLE_RO SE_GENI_IF_DISABLE
+#define DAGU_BT_GENI_FW_REVISION_RO SE_GENI_FW_REVISION
+#define DAGU_BT_GENI_CLK_SEL SE_GENI_CLK_SEL
 /* CLK_SEL bits 2:0 (include/linux/qcom-geni-se.h:169-170, CLK_SEL_MSK). 0 selects the SE's own
  * clock domain, which is what every proven port on this SoC writes and what the kernel leaves in
  * place for a FIFO-mode UART; a bootloader that left this SE on another domain would make the
  * divider in SER_M/S_CLK_CFG mean nothing. Written explicitly instead of assumed. */
 #define DAGU_BT_GENI_CLK_SEL_SE          0x0u
 #define DAGU_BT_GENI_CLK_SEL_MASK        0x7u
-#define DAGU_BT_GENI_DMA_MODE_EN         0x258u /* bit 0: DMA mode; clear for FIFO mode */
-#define DAGU_BT_GENI_BYTE_GRAN           0x254u /* protocol words per FIFO entry, (bpw / 16) */
-#define DAGU_BT_GENI_TX_PACKING_CFG0     0x260u
-#define DAGU_BT_GENI_TX_PACKING_CFG1     0x264u
-#define DAGU_BT_GENI_RX_PACKING_CFG0     0x284u
-#define DAGU_BT_GENI_RX_PACKING_CFG1     0x288u
-#define DAGU_BT_GENI_DMA_MODE_EN_BIT     BIT(0)
-#define DAGU_BT_GENI_M_CMD0              0x600u
-#define DAGU_BT_GENI_M_CMD_CTRL_REG      0x604u
-#define DAGU_BT_GENI_M_IRQ_STATUS        0x610u
-#define DAGU_BT_GENI_M_IRQ_EN            0x614u
-#define DAGU_BT_GENI_M_IRQ_CLEAR         0x618u
+#define DAGU_BT_GENI_DMA_MODE_EN SE_GENI_DMA_MODE_EN
+#define DAGU_BT_GENI_BYTE_GRAN SE_GENI_BYTE_GRAN
+#define DAGU_BT_GENI_TX_PACKING_CFG0 SE_GENI_TX_PACKING_CFG0
+#define DAGU_BT_GENI_TX_PACKING_CFG1 SE_GENI_TX_PACKING_CFG1
+#define DAGU_BT_GENI_RX_PACKING_CFG0 SE_GENI_RX_PACKING_CFG0
+#define DAGU_BT_GENI_RX_PACKING_CFG1 SE_GENI_RX_PACKING_CFG1
+#define DAGU_BT_GENI_DMA_MODE_EN_BIT QCOM_GENI_DMA_MODE_EN
+#define DAGU_BT_GENI_M_CMD0 SE_GENI_M_CMD0
+#define DAGU_BT_GENI_M_CMD_CTRL_REG SE_GENI_M_CMD_CTRL_REG
+#define DAGU_BT_GENI_M_IRQ_STATUS SE_GENI_M_IRQ_STATUS
+#define DAGU_BT_GENI_M_IRQ_EN SE_GENI_M_IRQ_EN
+#define DAGU_BT_GENI_M_IRQ_CLEAR SE_GENI_M_IRQ_CLEAR
+/* The UART's slave side is private to this header: QcomGeniSe.h names 0x640 SE_GENI_S_CMD0 (the
+ * name Linux's geni-se.h gives 0x630), so aliasing either of these to it would be a lie about which
+ * word the UART firmware reads. */
 #define DAGU_BT_GENI_S_CMD0              0x630u
 #define DAGU_BT_GENI_S_CMD_CTRL_REG      0x634u
 #define DAGU_BT_GENI_S_IRQ_STATUS        0x640u
-#define DAGU_BT_GENI_S_IRQ_EN            0x644u
-#define DAGU_BT_GENI_S_IRQ_CLEAR         0x648u
-#define DAGU_BT_GENI_TX_FIFOn            0x700u
-#define DAGU_BT_GENI_RX_FIFOn            0x780u
-#define DAGU_BT_GENI_TX_FIFO_STATUS      0x800u
-#define DAGU_BT_GENI_RX_FIFO_STATUS      0x804u
-#define DAGU_BT_GENI_TX_WATERMARK_REG    0x80cu
-#define DAGU_BT_GENI_RX_WATERMARK_REG    0x810u /* RX FIFO words that raise the RX WM status */
-#define DAGU_BT_GENI_RX_RFR_WATERMARK_REG 0x814u /* RX FIFO level at which RFR de-asserts */
+#define DAGU_BT_GENI_S_IRQ_EN SE_GENI_S_IRQ_EN
+#define DAGU_BT_GENI_S_IRQ_CLEAR SE_GENI_S_IRQ_CLEAR
+#define DAGU_BT_GENI_TX_FIFOn SE_GENI_TX_FIFOn
+#define DAGU_BT_GENI_RX_FIFOn SE_GENI_RX_FIFOn
+#define DAGU_BT_GENI_TX_FIFO_STATUS SE_GENI_TX_FIFO_STATUS
+#define DAGU_BT_GENI_RX_FIFO_STATUS SE_GENI_RX_FIFO_STATUS
+#define DAGU_BT_GENI_TX_WATERMARK_REG SE_GENI_TX_WATERMARK_REG
+#define DAGU_BT_GENI_RX_WATERMARK_REG SE_GENI_RX_WATERMARK_REG
+#define DAGU_BT_GENI_RX_RFR_WATERMARK_REG SE_GENI_RX_RFR_WATERMARK_REG
 #define DAGU_BT_GENI_IOS                 0x908u
 #define DAGU_BT_GENI_M_GP_LENGTH          0x910u
-#define DAGU_BT_GENI_GSI_EVENT_EN        0xe18u
-#define DAGU_BT_GENI_SE_IRQ_EN           0xe1cu /* top-level GENI IRQ enable; 0 = polled only */
-#define DAGU_BT_GENI_DMA_GENERAL_CFG     0xe30u /* SE_DMA_GENERAL_CFG: the four *CGC_ON bits */
-#define DAGU_BT_GENI_HW_PARAM_0          0xe24u /* TX FIFO width bits 29:24 -> bytes */
-#define DAGU_BT_GENI_HW_PARAM_1          0xe28u /* RX FIFO width 29:24, RX FIFO depth 21:16 */
+#define DAGU_BT_GENI_GSI_EVENT_EN SE_GSI_EVENT_EN
+#define DAGU_BT_GENI_SE_IRQ_EN SE_IRQ_EN
+#define DAGU_BT_GENI_DMA_GENERAL_CFG SE_DMA_GENERAL_CFG
+#define DAGU_BT_GENI_HW_PARAM_0 SE_GENI_HW_PARAM_0
+#define DAGU_BT_GENI_HW_PARAM_1 SE_GENI_HW_PARAM_1
 
 /* UART protocol block (msm_geni_serial.c:31-96). The I2C driver uses some of these offsets for
  * different registers -- protocol firmware decides what a word means. */
@@ -182,38 +206,40 @@ static inline BOOL daguBtLoopbackMatches(const UINT8 *got, UINTN length)
 
 /* GENI_FW_REVISION_RO: protocol in bits 15:8, firmware version in bits 7:0. */
 #define DAGU_BT_FW_PROTOCOL_MASK         0x00ffu
-#define DAGU_BT_FW_PROTOCOL_SHIFT        8u
+#define DAGU_BT_FW_PROTOCOL_SHIFT QCOM_GENI_FW_PROTO_SHIFT
 #define DAGU_BT_FW_VERSION_MASK          0x00ffu
-#define DAGU_BT_FW_PROTOCOL_UART         2u /* enum se_protocol_types; 1 = SPI, 3 = I2C */
+#define DAGU_BT_FW_PROTOCOL_UART QCOM_GENI_PROTO_UART
 
 /* GENI_IF_FIFO_DISABLE_RO */
 #define DAGU_BT_FIFO_IF_DISABLE          BIT(0)
 
 /* GENI_SER_M_CLK_CFG / GENI_SER_S_CLK_CFG */
+/* SER_M_CLK_CFG bit 0 runs the serial clock; the divider is bits 15:4. QcomGeniSe.h does not own
+ * this one (it is the protocol clock mux, not the SE window), so it stays a local bit. */
 #define DAGU_BT_SER_CLK_EN               BIT(0)
 #define DAGU_BT_SER_CLK_DIV_SHIFT        4u
 #define DAGU_BT_SER_CLK_DIV_MASK         0xfffu
 
 /* GENI_M_CMD0 / GENI_S_CMD0: opcode in bits 31:27, parameters in bits 26:0. */
-#define DAGU_BT_CMD_OPCODE_SHIFT         27u
-#define DAGU_BT_CMD_PARAM_MASK           0x07ffffffu
+#define DAGU_BT_CMD_OPCODE_SHIFT QCOM_GENI_M_OPCODE_SHIFT
+#define DAGU_BT_CMD_PARAM_MASK QCOM_GENI_M_PARAMS_MASK
 #define DAGU_BT_UART_START_TX            0x1u
 #define DAGU_BT_UART_START_READ          0x1u
 #define DAGU_BT_UART_PARAM_RFR_OPEN      BIT(7)
 
 /* GENI_M_CMD_CTRL_REG / GENI_S_CMD_CTRL_REG */
 #define DAGU_BT_GENI_CMD_DISABLE         BIT(0)
-#define DAGU_BT_GENI_CMD_ABORT           BIT(1)
-#define DAGU_BT_GENI_CMD_CANCEL          BIT(2)
+#define DAGU_BT_GENI_CMD_ABORT QCOM_GENI_M_CMD_ABORT
+#define DAGU_BT_GENI_CMD_CANCEL QCOM_GENI_M_CMD_CANCEL
 
 /* GENI_M_IRQ_STATUS / GENI_M_IRQ_EN (the UART subset this probe polls) */
-#define DAGU_BT_M_CMD_DONE               BIT(0)
-#define DAGU_BT_M_CMD_OVERRUN            BIT(1)
-#define DAGU_BT_M_ILLEGAL_CMD            BIT(2)
-#define DAGU_BT_M_CMD_FAILURE            BIT(3)
-#define DAGU_BT_M_CMD_CANCEL             BIT(4)
-#define DAGU_BT_M_CMD_ABORT              BIT(5)
-#define DAGU_BT_M_TX_FIFO_WATERMARK      BIT(30)
+#define DAGU_BT_M_CMD_DONE QCOM_GENI_M_CMD_DONE_EN
+#define DAGU_BT_M_CMD_OVERRUN QCOM_GENI_M_CMD_OVERRUN_EN
+#define DAGU_BT_M_ILLEGAL_CMD QCOM_GENI_M_ILLEGAL_CMD_EN
+#define DAGU_BT_M_CMD_FAILURE QCOM_GENI_M_CMD_FAILURE_EN
+#define DAGU_BT_M_CMD_CANCEL QCOM_GENI_M_CMD_CANCEL_EN
+#define DAGU_BT_M_CMD_ABORT QCOM_GENI_M_CMD_ABORT_EN
+#define DAGU_BT_M_TX_FIFO_WATERMARK QCOM_GENI_M_TX_FIFO_WATERMARK_EN
 
 /* GENI_S_IRQ_STATUS / GENI_S_IRQ_EN: only the two bits that make the secondary sequencer keep
  * re-arming its own RX watermark / "last entry" latch while it is polled and never serviced. */
@@ -221,17 +247,17 @@ static inline BOOL daguBtLoopbackMatches(const UINT8 *got, UINTN length)
 #define DAGU_BT_S_RX_FIFO_LAST           BIT(27)
 
 /* GENI_S_IRQ_STATUS */
-#define DAGU_BT_S_CMD_DONE               BIT(0)
+#define DAGU_BT_S_CMD_DONE QCOM_GENI_S_CMD_DONE_EN
 #define DAGU_BT_S_CMD_FAILURE            BIT(3)
 #define DAGU_BT_S_CMD_CANCEL             BIT(4)
 #define DAGU_BT_S_CMD_ABORT              BIT(5)
 
 /* GENI_TX_FIFO_STATUS / GENI_RX_FIFO_STATUS */
-#define DAGU_BT_TX_FIFO_WC_MASK          0x0fffffffu
-#define DAGU_BT_RX_FIFO_WC_MASK          0x01ffffffu
-#define DAGU_BT_RX_LAST_BYTE_VALID_SHIFT 28u
-#define DAGU_BT_RX_LAST_BYTE_VALID_MASK  0x7u
-#define DAGU_BT_RX_LAST                  BIT(31)
+#define DAGU_BT_TX_FIFO_WC_MASK QCOM_GENI_TX_FIFO_WC_MASK
+#define DAGU_BT_RX_FIFO_WC_MASK QCOM_GENI_RX_FIFO_WC_MASK
+#define DAGU_BT_RX_LAST_BYTE_VALID_SHIFT QCOM_GENI_RX_FIFO_LAST_VALID_SHIFT
+#define DAGU_BT_RX_LAST_BYTE_VALID_MASK QCOM_GENI_RX_FIFO_LAST_VALID_MASK
+#define DAGU_BT_RX_LAST QCOM_GENI_RX_FIFO_LAST
 
 /* UART_TRANS_CFG / parity / word length / stop bits (msm_geni_serial.c:50-68) */
 #define DAGU_BT_UART_TX_PAR_EN           BIT(0)
@@ -245,45 +271,47 @@ static inline BOOL daguBtLoopbackMatches(const UINT8 *got, UINTN length)
 
 /* TX FIFO width: SE_HW_PARAM_0 bits 29:24 hold the FIFO width in *bits* (32 on this SE), and the
  * driver packs fifo_width/8 bytes per 32-bit FIFO write (msm_geni_serial.c:1769-1834). */
-#define DAGU_BT_TX_FIFO_WIDTH_SHIFT      24u
-#define DAGU_BT_TX_FIFO_WIDTH_MASK       0x3fu
+#define DAGU_BT_TX_FIFO_WIDTH_SHIFT QCOM_GENI_FIFO_WIDTH_SHIFT
+#define DAGU_BT_TX_FIFO_WIDTH_MASK QCOM_GENI_FIFO_WIDTH_MASK
 #define DAGU_BT_TX_FIFO_WIDTH_BITS_DEF   32u
 #define DAGU_BT_TX_FIFO_BYTES_DEF        4u
 
 /* FIFO depths live in SE_HW_PARAM_n bits 21:16 (include/linux/qcom-geni-se.h: SE_HW_PARAM_0
  * TX_FIFO_DEPTH_MSK / SE_HW_PARAM_1 RX_FIFO_DEPTH_MSK). */
-#define DAGU_BT_FIFO_DEPTH_SHIFT         16u
-#define DAGU_BT_FIFO_DEPTH_MASK          0x3fu
+#define DAGU_BT_FIFO_DEPTH_SHIFT QCOM_GENI_FIFO_DEPTH_SHIFT
+#define DAGU_BT_FIFO_DEPTH_MASK QCOM_GENI_FIFO_DEPTH_MASK
 
 /* SE_UART_RX_STALE_CNT: msm_geni_serial.c:83 STALE_COUNT = 10 bits/char x 16 stale bit-times. */
 #define DAGU_BT_UART_RX_STALE_BITS       160u
 
 /* geni_se_io_init() (drivers/soc/qcom/qcom-geni-se.c:203-217): every *CGC_ON bit, every
  * DMA *CGC_ON bit, and the default output-ctrl mask. Written before the SE is programmed. */
-#define DAGU_BT_GENI_CGC_DEFAULT_EN      0x0000007fu
-#define DAGU_BT_GENI_DMA_CFG_DEFAULT     0x0000000fu
-#define DAGU_BT_GENI_OUTPUT_CTRL_DEFAULT 0x0000007fu
+#define DAGU_BT_GENI_CGC_DEFAULT_EN QCOM_GENI_DEFAULT_CGC_EN
+#define DAGU_BT_GENI_DMA_CFG_DEFAULT                                                       \
+    (QCOM_GENI_DMA_RX_CGC_ON | QCOM_GENI_DMA_TX_CGC_ON | QCOM_GENI_DMA_AHB_SLV_CGC_ON |     \
+     QCOM_GENI_AHB_SEC_SLV_CGC_ON)
+#define DAGU_BT_GENI_OUTPUT_CTRL_DEFAULT QCOM_GENI_DEFAULT_IO_OUTPUT_CTRL
 
 /* ---------------------------------------------------------------------------------------------
  * 3. GCC: the QUPv3 wrap0 fabric, SE6's branch and SE6's reset generator.
  *
- * 0x52008 is the single vote register every QUP branch of this SoC routes through
- * (gcc-kona.c: each gcc_qupv3_wrapN_sM_clk has .enable_reg = 0x52008 with its own bit). Wrap0's
- * fabric bits are the ones package/common/qcom/Sm8250Qcom.h already names for touch/audio.
+ * QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE is the single vote register every QUP branch of this SoC
+ * routes through (gcc-kona.c: each gcc_qupv3_wrapN_sM_clk has that register as .enable_reg with
+ * its own bit). The offset, wrap0's fabric bits and SE6's own bit all come from
+ * package/qcom/clk/KonaClkTable.h, which is the one authority the touch and Wi-Fi votes read too.
  *
  * SE6's branch is bit 16 of that same register (gcc-kona.c:2815-2832: gcc_qupv3_wrap0_s6_clk has
  * .enable_mask = BIT(16), .halt_reg = 0x1772c); bit 31 of the halt register reads 1 while the
  * branch is off.
  * ------------------------------------------------------------------------------------------- */
-#define DAGU_BT_GCC_SE6_CLK_EN_REG       DAGU_GCC_QUP_VOTE
-#define DAGU_BT_GCC_WRAP0_S6_CLK_EN      BIT(16)
+#define DAGU_BT_GCC_SE6_CLK_EN_REG QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE
+#define DAGU_BT_GCC_WRAP0_S6_CLK_EN QCOM_GCC_VOTE_WRAP0_S6
 /* Everything SE6 needs: the two fabric branches, the core and core_2x branches, and SE6's own
- * branch. Deliberately narrower than DAGU_VOTE_WRAP0_ALL -- this vote must not turn on SE4/SE1.
+ * branch. Deliberately narrower than QCOM_GCC_VOTE_WRAP0_FABRIC | every SE bit: this vote must
+ * not turn on SE4 (touch) or SE1 (the backlight bus).
  * The two halves are voted at different points on purpose: the fabric first (geni_se_clks_on()
  * enables the wrapper's AHB clocks before se->clk), SE6's branch after the RCG holds its rate. */
-#define DAGU_BT_GCC_WRAP0_FABRIC_VOTE                                                      \
-    (DAGU_VOTE_WRAP0_M_AHB | DAGU_VOTE_WRAP0_S_AHB | DAGU_VOTE_WRAP0_CORE |                \
-     DAGU_VOTE_WRAP0_CORE_2X)
+#define DAGU_BT_GCC_WRAP0_FABRIC_VOTE QCOM_GCC_VOTE_WRAP0_FABRIC
 #define DAGU_BT_GCC_WRAP0_BT_VOTE  (DAGU_BT_GCC_WRAP0_FABRIC_VOTE | DAGU_BT_GCC_WRAP0_S6_CLK_EN)
 
 /* SE6 reset generator, gcc_qupv3_wrap0_s6_clk_src.cmd_rcgr = 0x17730 (gcc-kona.c:720-728:
@@ -372,17 +400,17 @@ static inline BOOL daguBtLoopbackMatches(const UINT8 *got, UINTN length)
 /* SE6 branch halt status (gcc-kona.c:2815-2816: gcc_qupv3_wrap0_s6_clk.halt_reg = 0x1772c,
  * BRANCH_HALT_VOTED); bit 31 reads 1 while the branch is off. */
 #define DAGU_BT_GCC_SE6_HALT_REG        0x1772cu
-#define DAGU_BT_BRANCH_CLK_OFF          BIT(31)
+#define DAGU_BT_BRANCH_CLK_OFF QCOM_CBCR_CLK_OFF
 
 /* GPLL0, the parent SE6's RCG row divides down. The probe does not vote it (every QUP consumer on
  * this board already needs it and the USB bring-up enables it at boot), but it does check it: a
  * GPLL0 that is off or unlocked means the RCG below cannot produce a clock, and that is a
  * different fact from "the controller is silent". Offsets as the working USB code uses them
  * (package/UsbDagu/DaguUsbHw.h: GCC_GPLL0_MODE 0x0, GCC_GPLL0_ENABLE 0x52018, LOCK BIT(31)). */
-#define DAGU_BT_GCC_GPLL0_MODE_REG      0x00000u
+#define DAGU_BT_GCC_GPLL0_MODE_REG QCOM_GCC_GPLL0_STATUS
 #define DAGU_BT_GCC_GPLL0_ENABLE_REG    0x52018u
 #define DAGU_BT_GCC_GPLL0_ENABLE_BIT    BIT(0)
-#define DAGU_BT_GCC_GPLL0_LOCK          BIT(31)
+#define DAGU_BT_GCC_GPLL0_LOCK QCOM_GCC_GPLL_LOCK_DET
 /* UART oversampling. msm_geni_serial.c:80 says UART_OVERSAMPLING = 32, but that is only half of
  * the story on this SoC: QUPv3 2.5.0 (kona, SE_HW_PARAM reports the same version here) samples the
  * RX line at 16x, and Qualcomm's driver reaches that by *doubling the divider* -- see
@@ -402,7 +430,10 @@ static inline BOOL daguBtLoopbackMatches(const UINT8 *got, UINTN length)
  *
  * Every one of them is on the NORTH tile (pinctrl-kona.c:1450-1466 and :1666), so the physical
  * block is 0x0F000000 + 0x00900000 + 0x1000 * gpio. The explicit constants below are what the
- * probe maps and what the host test asserts against dagu_tlmm_pin_base()/dagu_tlmm_pin_cfg().
+ * probe hands to qcomTlmmConfig() and what the host test asserts against qcomTlmmEncodeCtl().
+ * Nothing here writes a pad: the ctl word below is the *encoder's* answer, and the probe reaches
+ * the hardware through package/qcom/pinctrl so the write is an in-lock read-modify-write of bits
+ * 9:0 (the egpio/reserved bits above them survive, which a whole-word write would clear).
  *
  * Function numbers come out of the PINGROUP() macro's funcs[] initialiser, which starts with
  * msm_mux_gpio at slot 0 and then takes f1..f9 as slots 1..9:
@@ -518,55 +549,74 @@ static inline const CHAR8 *daguBtUartRoleName(UINT32 role)
  * Reset pad: GPIO function, no pull, 2 mA, output enable -- the level itself goes to the IO word
  * (bit 1), and the QCA bt-reset line idles low (kona-mtp.dtsi's bt_en_sleep is output-low).
  * SW_CTRL pad: GPIO function, no pull, input -- the module drives the line, the SoC only reads. */
-#define DAGU_BT_UART_PIN_CFG     0x00000007u /* dagu_tlmm_pin_cfg(1, PULL_UP, 0, 0): RX */
-#define DAGU_BT_RESET_PIN_CFG    0x00000200u /* dagu_tlmm_pin_cfg(0, PULL_NONE, 0, 1) */
-#define DAGU_BT_SW_CTRL_PIN_CFG  0x00000000u /* dagu_tlmm_pin_cfg(0, PULL_NONE, 0, 0) */
+#define DAGU_BT_UART_PIN_CFG     qcomTlmmEncodeCtl(DAGU_BT_PIN_FUNC_QUP6, QCOM_TLMM_PULL_UP, 0u, 0)
+#define DAGU_BT_RESET_PIN_CFG    qcomTlmmEncodeCtl(DAGU_BT_PIN_FUNC_GPIO, QCOM_TLMM_PULL_NONE, 0u, 1)
+#define DAGU_BT_SW_CTRL_PIN_CFG  qcomTlmmEncodeCtl(DAGU_BT_PIN_FUNC_GPIO, QCOM_TLMM_PULL_NONE, 0u, 0)
 
+/* The ctl word each role asks for. These are *arguments* for qcomTlmmConfig() now, not words the
+ * probe writes itself: the encoder is package/qcom/pinctrl's, so the field shifts and the pull
+ * order cannot disagree with the unit that programs the pad. */
 static inline UINT32 daguBtPinCfgUartTx(VOID)
 {
-    return dagu_tlmm_pin_cfg(DAGU_BT_PIN_FUNC_QUP6, DAGU_TLMM_PULL_NONE, 0u, 0);
+    return qcomTlmmEncodeCtl(DAGU_BT_PIN_FUNC_QUP6, QCOM_TLMM_PULL_NONE, 0u, 0);
 }
 
 static inline UINT32 daguBtPinCfgUartRx(VOID)
 {
-    return dagu_tlmm_pin_cfg(DAGU_BT_PIN_FUNC_QUP6, DAGU_TLMM_PULL_UP, 0u, 0);
+    return qcomTlmmEncodeCtl(DAGU_BT_PIN_FUNC_QUP6, QCOM_TLMM_PULL_UP, 0u, 0);
 }
 
 static inline UINT32 daguBtPinCfgUartCts(VOID)
 {
-    return dagu_tlmm_pin_cfg(DAGU_BT_PIN_FUNC_QUP6, DAGU_TLMM_PULL_DOWN, 0u, 0);
+    return qcomTlmmEncodeCtl(DAGU_BT_PIN_FUNC_QUP6, QCOM_TLMM_PULL_DOWN, 0u, 0);
 }
 
 static inline UINT32 daguBtPinCfgUartRts(VOID)
 {
-    return dagu_tlmm_pin_cfg(DAGU_BT_PIN_FUNC_QUP6, DAGU_TLMM_PULL_NONE, 0u, 0);
+    return qcomTlmmEncodeCtl(DAGU_BT_PIN_FUNC_QUP6, QCOM_TLMM_PULL_NONE, 0u, 0);
 }
 
 static inline UINT32 daguBtPinCfgReset(VOID)
 {
-    return dagu_tlmm_pin_cfg(DAGU_BT_PIN_FUNC_GPIO, DAGU_TLMM_PULL_NONE, 0u, 1);
+    return qcomTlmmEncodeCtl(DAGU_BT_PIN_FUNC_GPIO, QCOM_TLMM_PULL_NONE, 0u, 1);
 }
 
 static inline UINT32 daguBtPinCfgSwCtrl(VOID)
 {
-    return dagu_tlmm_pin_cfg(DAGU_BT_PIN_FUNC_GPIO, DAGU_TLMM_PULL_NONE, 0u, 0);
+    return qcomTlmmEncodeCtl(DAGU_BT_PIN_FUNC_GPIO, QCOM_TLMM_PULL_NONE, 0u, 0);
 }
 
-/* IO word for a GPIO output: bit 1 is the driven level, bit 0 reads back. */
+/* IO word for a GPIO output: bit 1 is the driven level, bit 0 reads back (QCOM_TLMM_IO_*). The
+ * probe drives the latch through qcomTlmmSetOut() and reads the pad through qcomTlmmReadIn();
+ * these two decode the same bits for a report or a host check. */
 static inline UINT32 daguBtGpioOutWord(BOOL high)
 {
-    return (high != false) ? DAGU_TLMM_IO_OUT : 0u;
+    return (high != false) ? QCOM_TLMM_IO_OUT : 0u;
 }
 
 static inline UINT32 daguBtGpioLevel(UINT32 ioWord)
 {
-    return ((ioWord & DAGU_TLMM_IO_IN) != 0u) ? 1u : 0u;
+    return ((ioWord & QCOM_TLMM_IO_IN) != 0u) ? 1u : 0u;
 }
 
 static inline UINT64 daguBtGpioPhys(UINT32 gpio)
 {
-    return dagu_tlmm_pin_base(DAGU_TLMM_NORTH, gpio);
+    return qcomTlmmPinBase(QCOM_TLMM_NORTH, gpio);
 }
+
+/* The names the board rows above and the host suite spell (DAGU_BT_* rows, tests/bt_host_tests.cpp).
+ * Aliases, never values: they all point at package/qcom/pinctrl or package/qcom/clk, so a changed
+ * field mask moves every user at once. */
+#define DAGU_TLMM_NORTH QCOM_TLMM_NORTH
+#define DAGU_TLMM_IO_IN QCOM_TLMM_IO_IN
+#define DAGU_TLMM_IO_OUT QCOM_TLMM_IO_OUT
+#define DAGU_TLMM_CFG_OE QCOM_TLMM_CFG_OE
+#define DAGU_TLMM_CFG_DRIVE_MASK QCOM_TLMM_CFG_DRV_MASK
+#define DAGU_GCC_BASE QCOM_GCC_BASE
+#define DAGU_GCC_SIZE QCOM_GCC_QUP_WINDOW_BYTES
+#define DAGU_GCC_QUP_VOTE QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE
+#define DAGU_VOTE_WRAP0_S1 QCOM_GCC_VOTE_WRAP0_S1
+#define DAGU_VOTE_WRAP0_S4 QCOM_GCC_VOTE_WRAP0_S4
 
 /* ---------------------------------------------------------------------------------------------
  * 5. RPMh: the regulator resources the QCA6390 rail set resolves to on this board, and the vote
@@ -672,35 +722,26 @@ static inline UINT32 daguBtRailMillivolts(UINT32 rail)
 #define DAGU_BT_VRM_ENABLED     1u
 
 /* ---------------------------------------------------------------------------------------------
- * 5b. The AOP command database (name -> RPMh address) and the RSC TCS command words.
+ * 5b. The AOP command database and the RSC transaction: one authority, not a private copy.
  *
  * A rail vote needs the RPMh register address of the resource, and that address is not a constant:
- * it is an entry in the AOP's command database, a reserved-memory window at 0x80860000
- * (package/UsbDagu/DaguUsbHw.h:90-91, package/Audio/board/DaguAudioBoard.h:53-54). The layout is
- * cmd-db.c's and is already documented once in this tree
- * (package/Audio/dsp/DaguRpmhVote.h:24-40, and the byte-for-byte lookup is
- * package/UsbDagu/DaguUsbCdc.cpp:767-806):
+ * it is an entry in the AOP's command database ("qcom,cmd-db", reserved-memory@80860000 via this
+ * board's FDT; package/UsbDagu/DaguUsbHw.h:90-91). Bluetooth used to carry a private
+ * byte-for-byte copy of the cmd-db parser, a private 8 KiB mirror of 0x80860000 and a private
+ * DRV-2 map of 0x18220000 with TCS 1 hard-wired as "its" slot. All three are gone: the database
+ * geometry, the parse, the Active-TCS claim and the register sequence live in
+ * package/qcom/rpmh/DaguRpmh.cpp, which UsbDagu, Media/Audio, Media/Video and this probe share --
+ * one parser, one leased slot pool, one completion-latch sequence, so an offset cannot be right in
+ * one driver and wrong in another. What stays here is what is genuinely Bluetooth's:
  *
- *   0     u32 version
- *   4     u32 magic   0x0c0330db
- *   8     8 * 16-byte slave records
- *         {u16 id, u16 header_offset, u16 data_offset, u16 count, u16 version, u16 reserved[3]}
- *   144   data area; both offsets are relative to this byte
- *
- *   an entry is 24 bytes: {u8 name[8], u32 priority0, u32 priority1, u32 address,
- *                          u16 aux_len, u16 aux_offset}
- *
- * Only the address is used here (the aux table is an ARC level list, and a VRM regulator votes a
- * voltage, not a level). The parser is pure: it takes the caller's bytes, so the host test can feed
- * it a synthetic database and pin the lookup against the same fixture the USB code uses.
+ *   - the rail table (resource name + mV), §5;
+ *   - the three VRM command words, in rpmh-regulator.c's order (daguBtRailVoteWords below);
+ *   - the console's status vocabulary (DaguBtCmdDbStatus), which `bt.status` prints and whose
+ *     meaning must not change just because the lookup moved.
  * ------------------------------------------------------------------------------------------- */
-#define DAGU_BT_CMDDB_MAGIC       0x0c0330dbu
-#define DAGU_BT_CMDDB_HEADER      144u
-#define DAGU_BT_CMDDB_SLAVES      8u
-#define DAGU_BT_CMDDB_SLAVE_BYTES 16u
-#define DAGU_BT_CMDDB_ENTRY       24u
-#define DAGU_BT_CMDDB_NAME        8u
-#define DAGU_BT_CMDDB_ADDR_AT     16u
+
+/* An 8-byte command-database name field: the longest resource name that can be looked up. */
+#define DAGU_BT_CMDDB_NAME 8u
 
 static inline UINT16 daguBtReadLe16(const UINT8 *bytes)
 {
@@ -713,8 +754,9 @@ static inline UINT32 daguBtReadLe32(const UINT8 *bytes)
            ((UINT32)bytes[3] << 24);
 }
 
-
-/* Reasons a lookup can fail, so `bt.status` can say which rather than "no rails". */
+/* Reasons a lookup can fail, so `bt.status` can say which rather than "no rails". The values are
+ * part of the console's output and are unchanged by the move to the shared parser; the mapping
+ * from the shared module's kRpmh* codes is daguBtCmdDbStatusForRpmh() below. */
 enum DaguBtCmdDbStatus : UINT32 {
     DAGU_BT_CMDDB_OK = 0,
     DAGU_BT_CMDDB_ARGUMENT = 1,
@@ -723,65 +765,50 @@ enum DaguBtCmdDbStatus : UINT32 {
     DAGU_BT_CMDDB_NOT_FOUND = 4 /* a well-formed database without that resource name */
 };
 
-static inline BOOL daguBtFits(UINTN at, UINTN length, UINTN size)
+/* dagu_qcom::kRpmh* -> the console's own vocabulary. Total on purpose: every failure the shared
+ * parser and the shared window path can report lands on one of the four codes above, so
+ * `bt.status` never prints a number that means nothing.
+ *   kRpmhNotFound   -> NOT_FOUND   the database is fine, this rail is not in it
+ *   kRpmhNoMagic    -> NO_MAGIC    a short image or a bad magic
+ *   kRpmhNoWindow   -> NO_MAGIC    the window itself is unavailable (nothing to parse)
+ *   kRpmhCorrupt    -> CORRUPT     offsets/counts leave the image, or a zero address
+ *   anything else   -> ARGUMENT    a null argument or a code this probe does not produce
+ */
+static inline UINT32 daguBtCmdDbStatusForRpmh(INT32 rc)
 {
-    return at <= size && length <= size - at;
+    switch (rc) {
+    case dagu_qcom::kRpmhOk: return DAGU_BT_CMDDB_OK;
+    case dagu_qcom::kRpmhNotFound: return DAGU_BT_CMDDB_NOT_FOUND;
+    case dagu_qcom::kRpmhNoMagic: return DAGU_BT_CMDDB_NO_MAGIC;
+    case dagu_qcom::kRpmhNoWindow: return DAGU_BT_CMDDB_NO_MAGIC;
+    case dagu_qcom::kRpmhCorrupt: return DAGU_BT_CMDDB_CORRUPT;
+    default: return DAGU_BT_CMDDB_ARGUMENT;
+    }
 }
 
-/* Look up one 8-character resource name and return its RPMh register address in *address.
- * Names shorter than 8 characters are zero padded, which is how cmd-db stores them. */
+/* Look up one resource name and return its RPMh register address in *address. The parse itself is
+ * dagu_qcom::ParseCmdDbEntry (package/qcom/rpmh/DaguRpmh.cpp) -- the same geometry UsbDagu and the
+ * audio survey use -- behind the console's status codes. The host test still feeds it a synthetic
+ * image, so the fixture that pins "smpa6 -> 0x00123400" still runs; it now runs against the one
+ * parser the whole tree uses. */
 static inline UINT32 daguBtCmdDbLookup(const UINT8 *db, UINTN bytes, const CHAR8 *name,
                                        UINT32 *address)
 {
     if (db == nullptr || name == nullptr || address == nullptr) {
         return DAGU_BT_CMDDB_ARGUMENT;
     }
-    if (bytes < DAGU_BT_CMDDB_HEADER || daguBtReadLe32(db + 4) != DAGU_BT_CMDDB_MAGIC) {
-        return DAGU_BT_CMDDB_NO_MAGIC;
+    dagu_qcom::RpmhResource resource;
+    const UINT32 status =
+        daguBtCmdDbStatusForRpmh(dagu_qcom::ParseCmdDbEntry(db, bytes, name, &resource));
+    if (status == DAGU_BT_CMDDB_OK) {
+        *address = resource.addr;
     }
-
-    UINT8 id[DAGU_BT_CMDDB_NAME];
-    for (UINT32 i = 0u; i < DAGU_BT_CMDDB_NAME; i++) {
-        id[i] = 0u;
-    }
-    for (UINT32 i = 0u; i < DAGU_BT_CMDDB_NAME && name[i] != '\0'; i++) {
-        id[i] = (UINT8)name[i];
-    }
-
-    for (UINT32 s = 0u; s < DAGU_BT_CMDDB_SLAVES; s++) {
-        const UINT8 *slave = db + 8u + (UINTN)DAGU_BT_CMDDB_SLAVE_BYTES * s;
-        if (daguBtReadLe16(slave) == 0u) {
-            break; /* an empty slave record ends the list */
-        }
-        const UINTN heads = DAGU_BT_CMDDB_HEADER + (UINTN)daguBtReadLe16(slave + 2);
-        const UINTN count = (UINTN)daguBtReadLe16(slave + 6);
-        if (!daguBtFits(heads, count * DAGU_BT_CMDDB_ENTRY, bytes)) {
-            return DAGU_BT_CMDDB_CORRUPT;
-        }
-        for (UINTN e = 0u; e < count; e++) {
-            const UINT8 *entry = db + heads + (UINTN)DAGU_BT_CMDDB_ENTRY * e;
-            BOOL same = true;
-            for (UINT32 i = 0u; i < DAGU_BT_CMDDB_NAME; i++) {
-                if (entry[i] != id[i]) {
-                    same = false;
-                    break;
-                }
-            }
-            if (!same) {
-                continue;
-            }
-            const UINT32 addr = daguBtReadLe32(entry + DAGU_BT_CMDDB_ADDR_AT);
-            if (addr == 0u) {
-                return DAGU_BT_CMDDB_CORRUPT;
-            }
-            *address = addr;
-            return DAGU_BT_CMDDB_OK;
-        }
-    }
-    return DAGU_BT_CMDDB_NOT_FOUND;
+    return status;
 }
 
-/* The three command words one VRM vote needs, in the order rpmhSendActive() programs them. */
+/* The three command words one VRM vote needs, in the order rpmh-regulator.c writes them and in the
+ * order dagu_qcom::SendActive() programs them into one Active TCS: MODE at +8, VOLTAGE at +0 (mV),
+ * ENABLE at +4. */
 static inline VOID daguBtRailVoteWords(UINT32 baseAddress, UINT32 millivolts, UINT32 *addrs,
                                        UINT32 *values)
 {
@@ -793,56 +820,13 @@ static inline VOID daguBtRailVoteWords(UINT32 baseAddress, UINT32 millivolts, UI
     values[2] = DAGU_BT_VRM_ENABLED;
 }
 
-/* ---- One active-set RPMh request through a Resource State Coordinator TCS.
- * The register geometry is this board's and is already proven by the other two voters
- * (package/UsbDagu/DaguUsbHw.h:96 and package/Audio/dsp/DaguRpmhVote.cpp:239-256):
- *   rsc + 0x0D00        IRQ_ENABLE / IRQ_STATUS / IRQ_CLEAR, one bit per TCS
- *   rsc + 0x0D00 + 672*TCS   the TCS block: CMD[0..3] at +0x00, stride 20
- *                            (+0x30 msgid, +0x34 addr, +0x38 data), +0x10 wait-for-complete,
- *                            +0x14 control, +0x1C command-enable
- * WHICH TCS: this board's rsc@18200000 declares `qcom,tcs-config = <2 2, 0 3, 1 3, 3 1>`
- * (fdt.dts:5910) and rpmh-rsc.c:828-846 hands the slots out sequentially in exactly that order, so
- * ACTIVE is only TCS 0 and TCS 1; TCS 2-4 are SLEEP and 5-7 WAKE, and a sleep/wake TCS ignores the
- * AMC trigger this vote needs (Linux only triggers ACTIVE groups: rpmh_rsc_send_data() vs
- * rpmh_rsc_write_ctrl_data()). There is therefore no free ACTIVE slot on this board:
- *
- *   TCS 0  the USB console's synchronous votes   (package/UsbDagu/DaguUsbHw.h:98-102)
- *   TCS 1  the ADSP proxy vote                   (package/Audio/board/DaguAudioBoard.h:58)
- *
- * Bluetooth takes TCS 1 rather than 0 for two reasons: both are one-shot boot votes (the ADSP one
- * runs once when the audio stack comes up), whereas USB has a teardown/re-init path that re-votes,
- * and a *console-driven* `bt.probe` must not be able to interrupt that. rpmhSendActive() also
- * refuses to program the TCS while another request is still in flight (CMD_ENABLE or
- * WAIT_FOR_COMPLETE non-zero) and reports EBUSY instead of clearing somebody else's commands --
- * the failure the audio header warns about. */
-#define DAGU_BT_RSC_TCS_INDEX   1u
-#define DAGU_BT_RSC_TCS_OFFSET  0x0D00u
-#define DAGU_BT_RSC_TCS_STRIDE  672u
-#define DAGU_BT_RSC_CMD_STRIDE  20u
-#define DAGU_BT_RSC_IRQ_ENABLE  0x00u
-#define DAGU_BT_RSC_IRQ_STATUS  0x04u
-#define DAGU_BT_RSC_IRQ_CLEAR   0x08u
-#define DAGU_BT_RSC_WAIT_FOR_COMPLETE 0x10u
-#define DAGU_BT_RSC_CONTROL     0x14u
-#define DAGU_BT_RSC_CMD_ENABLE  0x1Cu
-#define DAGU_BT_RSC_CMD_MSGID   0x30u
-#define DAGU_BT_RSC_CMD_ADDR    0x34u
-#define DAGU_BT_RSC_CMD_DATA    0x38u
-#define DAGU_BT_RSC_AMC_ENABLE  (1u << 16)
-#define DAGU_BT_RSC_AMC_TRIGGER (1u << 24)
-/* rpmh-rsc.c's message id for "write this word, tell me when it landed": length 8 (a u32 payload),
- * response bit, write bit. Identical to the two existing voters. */
-#define DAGU_BT_RSC_MSGID       (8u | (1u << 8) | (1u << 16))
-#define DAGU_BT_RSC_POLL_TRIES  10000u /* 10 000 x 5 us = 50 ms, the reference bound */
-#define DAGU_BT_RSC_POLL_DELAY_US 5u
-/* The two windows, from this board's own FDT (and the same pair the USB and audio voters map):
- *   reserved-memory@80860000, compatible "qcom,cmd-db"  (package/UsbDagu/DaguUsbHw.h:90-91)
- *   rsc@18200000 -> reg[2] "drv-2", qcom,drv-id = 2, qcom,tcs-offset = 0xd00
- *                                                        (package/UsbDagu/DaguUsbHw.h:93-96) */
-#define DAGU_BT_CMD_DB_BASE  0x80860000ULL
-#define DAGU_BT_CMD_DB_SIZE  0x00020000ULL
-#define DAGU_BT_RSC_DRV_BASE 0x18220000ULL
-#define DAGU_BT_RSC_DRV_SIZE 0x00010000ULL
+/* ---- The transaction itself is dagu_qcom::SendActive(): one Active TCS leased out of DRV-2's two
+ * (qcom,tcs-config = <2 2 0 3 1 3 3 1>, fdt.dts:5910), claimed in the module's software ownership
+ * bitmap, confirmed against CONTROL.TRIGGER / CMD_ENABLE, triggered, polled on the completion latch
+ * inside the TCS region (DRV-2 + 0x0D04) and reclaimed on every path. This probe no longer names a
+ * slot, a stride or a poll budget: with UsbDagu, Media/Audio and Media/Video already voting through
+ * that pool there is no "Bluetooth's TCS 1" to own, and a request that arrives while both slots are
+ * genuinely busy gets -EBUSY with nothing written instead of a stolen or half-programmed TCS. */
 
 /* ---------------------------------------------------------------------------------------------
  * 6. Timings. The reset pulse is the QCA6390's BT_EN sequence: hold the line low long enough for

@@ -38,6 +38,13 @@
 
 #include "DaguWifiPhaseA.h"
 
+// The GCC vote / branch / GDSC sequences themselves live in package/qcom/clk now. Included by
+// relative path because this TU's include set is package/common + package/Wifi in the host suite
+// and package/ + package/common + package/Wifi in the kernel archive; a path relative to this
+// file resolves identically in both, and it keeps the "one authority" rule visible at the point
+// where the vote is actually cast.
+#include "../qcom/clk/QcomClk.h"
+
 // The console's `wifi.phasec` forwarding target and the record `wifi.status` prints. Included here
 // (not in the header) because only this TU's kernel half calls into it.
 #include "DaguWifiPhaseC.h"
@@ -95,6 +102,47 @@ inline VOID regSet(const DaguWifiHal *hal, volatile UINT32 *base, UINT32 offset,
 inline VOID regClear(const DaguWifiHal *hal, volatile UINT32 *base, UINT32 offset, UINT32 bits)
 {
     regWrite(hal, base, offset, regRead(hal, base, offset) & ~bits);
+}
+
+// ---- QcomClk over this probe's HAL -----------------------------------------------------------
+// QcomClk's sequences poll through a QcomRegIo (read, write, and optionally delay, all over one
+// opaque context). This probe's accesses have to go through DaguWifiHal -- that is the whole
+// reason QcomClk exposes the Io-level entry points -- so the context is this POD rather than a
+// file-scope pointer, and every access still lands in the fake device's event log.
+struct GccBackend {
+    const DaguWifiHal *hal;
+    volatile UINT32  *gcc;
+};
+
+UINT32 gccRd32(VOID *ctx, UINT32 offset)
+{
+    const GccBackend *b = static_cast<const GccBackend *>(ctx);
+    return regRead(b->hal, b->gcc, offset);
+}
+
+VOID gccWr32(VOID *ctx, UINT32 offset, UINT32 value)
+{
+    const GccBackend *b = static_cast<const GccBackend *>(ctx);
+    regWrite(b->hal, b->gcc, offset, value);
+}
+
+VOID gccDelayUs(VOID *ctx, UINT32 us)
+{
+    const GccBackend *b = static_cast<const GccBackend *>(ctx);
+    b->hal->delayUs(b->hal->ctx, us);
+}
+
+QcomRegIo gccBackendIo(GccBackend *backing, const DaguWifiHal *hal, volatile UINT32 *gcc)
+{
+    QcomRegIo io;
+
+    backing->hal = hal;
+    backing->gcc = gcc;
+    io.ctx = backing;
+    io.rd32 = gccRd32;
+    io.wr32 = gccWr32;
+    io.udelay = gccDelayUs;
+    return io;
 }
 
 struct Windows {
@@ -218,12 +266,11 @@ VOID pulseBcr(const DaguWifiHal *hal, volatile UINT32 *gcc, UINT32 offset)
 
 // TRUE when the branch is running: CLK_OFF clear, or (for the two hardware-gated branches)
 // the hardware-gate acknowledge set. This is the vendor driver's own predicate.
+// The predicate itself is qcomClkBranchRunning() (QcomClk, clk-branch.c's own check); this wrapper
+// only supplies the row's hwcg flag, so the "is this branch running" rule exists once.
 BOOL clockBranchRunning(UINT32 value, const DaguWifiClockBranch &branch)
 {
-    if ((value & DAGU_WIFI_CBCR_OFF) == 0u) {
-        return true;
-    }
-    return branch.hwcg && ((value & DAGU_WIFI_CBCR_HWCG) != 0u);
+    return qcomClkBranchRunning(value, branch.hwcg) != FALSE;
 }
 
 UINT32 pollClockBranches(const DaguWifiHal *hal, volatile UINT32 *gcc)
@@ -314,8 +361,17 @@ INT32 daguWifiPhaseARun(const DaguWifiHal *hal, DaguWifiPhaseAResult *out)
         return fail(DAGU_WIFI_STAGE_POWER, DAGU_WIFI_ERR_GDSC_BASE);
     }
 
+    // From here on every GCC write goes through QcomClk: the vote registers and the GDSC are
+    // shared with the rest of the SoC, so their read-modify-write is the tree's single copy.
+    GccBackend gccBacking;
+    QcomRegIo gccIo = gccBackendIo(&gccBacking, hal, gcc);
+
     // GPLL0 must be locked: phy_refgen_clk_src is GPLL0_OUT_MAIN / 12. Vote, then poll lock.
-    regSet(hal, gcc, DAGU_WIFI_GCC_APCS_GPLL_ENA_VOTE, DAGU_WIFI_GCC_GPLL0_VOTE);
+    UINT32 gpllVote = 0u;
+    if (qcomGccVoteSetIo(&gccIo, DAGU_WIFI_GCC_APCS_GPLL_ENA_VOTE, DAGU_WIFI_GCC_GPLL0_VOTE,
+                         &gpllVote) == FALSE) {
+        return fail(DAGU_WIFI_STAGE_POWER, DAGU_WIFI_ERR_CLOCK);
+    }
     BOOL gpllLocked = false;
     for (UINT32 i = 0u; i < DAGU_WIFI_GPLL_POLLS; i++) {
         if ((regRead(hal, gcc, DAGU_WIFI_GCC_GPLL0_STATUS) & DAGU_WIFI_GCC_GPLL_LOCK_DET) != 0u) {
@@ -328,17 +384,16 @@ INT32 daguWifiPhaseARun(const DaguWifiHal *hal, DaguWifiPhaseAResult *out)
         return fail(DAGU_WIFI_STAGE_POWER, DAGU_WIFI_ERR_CLOCK);
     }
 
-    // pcie_0_gdsc: clear SW_COLLAPSE, wait for PWR_ON.
-    regClear(hal, gcc, DAGU_WIFI_GDSC_GCC_OFFSET, DAGU_WIFI_GDSC_SW_COLLAPSE);
-    BOOL gdscOn = false;
-    for (UINT32 i = 0u; i < DAGU_WIFI_GDSC_POLLS; i++) {
-        out->gdsc = regRead(hal, gcc, DAGU_WIFI_GDSC_GCC_OFFSET);
-        if ((out->gdsc & DAGU_WIFI_GDSC_PWR_ON) != 0u) {
-            gdscOn = true;
-            break;
-        }
-        hal->delayUs(hal->ctx, DAGU_WIFI_GDSC_POLL_US);
-    }
+    // pcie_0_gdsc: clear SW_COLLAPSE, wait for PWR_ON -- QcomClk's sequence (gdsc.c's core: one
+    // bit written, one bit polled). The budget is the same 500 x 100 us this probe always used,
+    // handed over as (timeout, poll interval) so the read count does not change.
+    UINT32 gdscLast = 0u;
+    const BOOL gdscOn = qcomGdscSetIo(&gccIo, DAGU_WIFI_GDSC_GCC_OFFSET, TRUE,
+                                      DAGU_WIFI_GDSC_POLLS * DAGU_WIFI_GDSC_POLL_US,
+                                      DAGU_WIFI_GDSC_POLL_US, nullptr, &gdscLast) != FALSE;
+    // The record keeps the last word read, exactly as before: "wanted PWR_ON, last 0x0" is the
+    // diagnosis a failed probe should print.
+    out->gdsc = gdscLast;
     if (!gdscOn) {
         return fail(DAGU_WIFI_STAGE_POWER, DAGU_WIFI_ERR_GDSC);
     }
@@ -363,8 +418,13 @@ INT32 daguWifiPhaseARun(const DaguWifiHal *hal, DaguWifiPhaseAResult *out)
     regSet(hal, gcc, DAGU_WIFI_GCC_PCIE_TBU_CBCR, BIT(0));
     regSet(hal, gcc, DAGU_WIFI_GCC_DDRSS_PCIE_SF_TBU_CBCR, BIT(0));
 
-    // The six controller branches are vote-only, so set them all at once.
-    regSet(hal, gcc, DAGU_WIFI_GCC_APCS_CLOCK_BRANCH_ENA_VOTE, DAGU_WIFI_GCC_PCIE0_VOTE_MASK);
+    // The six controller branches are vote-only, so set them all at once -- through QcomClk, the
+    // only writer of 0x52008 in this tree (and set-only: nothing here can ever clear a neighbour's
+    // QUP engine bit).
+    if (qcomGccVoteSetIo(&gccIo, DAGU_WIFI_GCC_APCS_CLOCK_BRANCH_ENA_VOTE,
+                         DAGU_WIFI_GCC_PCIE0_VOTE_MASK, nullptr) == FALSE) {
+        return fail(DAGU_WIFI_STAGE_POWER, DAGU_WIFI_ERR_CLOCK);
+    }
     hal->delayUs(hal->ctx, DAGU_WIFI_REFCLK_SETTLE_US);
 
     out->clocksOffMask = pollClockBranches(hal, gcc);

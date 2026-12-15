@@ -195,7 +195,9 @@ enum {
 
 #if defined(DAGU_AUDIO_KERNEL) || defined(__DOXYGEN__)
 
-/* Maps DAGU_CMD_DB_PHYS read-only, parses it and unmaps. Nothing is written to the window. */
+/* Parses the shared cmd-db image and reports it. package/qcom/rpmh maps DAGU_CMD_DB_PHYS once
+ * (dagu_qcom::CmdDbImage(): one mapping, kept for the kernel's lifetime, no per-call map/unmap) and
+ * hands the bytes over; this survey only reads them, and writes nothing to the region. */
 INT32 dagu_audio_cmddb_survey(DaguAudioCmdDbInfo *out);
 
 /* Casts (enable) or drops (!enable) the lcx.lvl and lmx.lvl proxy votes of the ADSP.

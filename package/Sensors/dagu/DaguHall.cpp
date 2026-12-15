@@ -6,92 +6,79 @@
 // Why a pad read instead of an SLPI sensor: the lid has to be known before the
 // display stack is up and it must survive suspend, so the magnet stays a plain
 // GPIO. Sequencing, once, on the first init/poll:
-//   map    each pad's own 0x1000-byte register block, uncached (TLMM NORTH tile:
-//          dagu_tlmm_pin_base(DAGU_TLMM_NORTH, 110) = 0x0f96e000,
-//          ... (DAGU_TLMM_NORTH, 121) = 0x0f979000);
 //   config bare GPIO input with a pull-up: func 0 (gpio), pull 3 (up), drive 0
 //          (2 mA), OE 0. GPIO 110 is shared with the NFC reader, so the output
-//          driver must stay off -- every write here is ctl-only;
+//          driver must stay off -- the pad is never driven, and no other pad's
+//          pinctrl state is replayed from here;
+//   read   the pad's level (TLMM IO bit 0), ACTIVE_LOW: low = magnet in place;
 //   debounce 3 identical samples before a change is believed. The magnet is
 //          mechanical and the line rings while the folio moves.
 //
-// Register facts come from common/qcom/Sm8250Qcom.h and the frozen pin facts from
-// DaguHallCore.h (DaguSensorTypes.h carries the sample struct); nothing in this
-// file hardcodes a register offset.
+// Who owns the register accesses: package/qcom/pinctrl (QcomTlmm). This file used to open its own
+// IOMemoryMap per pad and write a whole ctl word; both are gone. QcomTlmm maps the 4 KiB page per
+// pad, and its read-modify-write preserves every ctl bit above bit 9 -- which on a kona pad with
+// egpio is the egpio present/enable pair, and on the rest is state that reads back non-zero. That
+// is not a refactor detail: a whole-word write of `pull | func | drive` silently clears those
+// bits, and the symptom is a pin that reads as never asserted.
+//
+// The pin facts (DAGU_HALL_LID_GPIO / DAGU_HALL_TABLET_GPIO) stay in DaguHallCore.h; the tile is
+// the one board fact this file still names, because that header is deliberately hardware-free.
 #include <IOKit/IOLib.h>
-#include <IOKit/IOMemoryDescriptor.h>
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
-#include "Sm8250Qcom.h"
+#include "../../qcom/pinctrl/QcomTlmm.h"
 #include "DaguSensorTypes.h"
 #include "DaguHallCore.h"
 #include "DaguHall.h"
 
-/* DaguHallCore.h owns the pin facts (DAGU_HALL_LID_GPIO / DAGU_HALL_TABLET_GPIO).
- * Both pads sit in the TLMM north bank on this board, which that header does not
- * name, so the tile is the one board fact repeated here. */
-#define DAGU_HALL_LID_TILE DAGU_TLMM_NORTH
-#define DAGU_HALL_TABLET_TILE DAGU_TLMM_NORTH
+/* Both pads sit in the TLMM north bank on this board. */
+#define DAGU_HALL_LID_TILE QCOM_TLMM_NORTH
+#define DAGU_HALL_TABLET_TILE QCOM_TLMM_NORTH
+
+/* Bare GPIO, pulled up, 2 mA, input. The three values that matter:
+ *   - function slot 0 (gpio), because neither pad has an alternate mux on this board;
+ *   - pull 3 = PULL_UP. 2 is KEEPER on this controller, which holds the last driven level and
+ *     leaves an unconnected pad floating -- a missing magnet would then read as "magnet present"
+ *     and switch the backlight off;
+ *   - OE 0, because GPIO 110 is shared with the NFC reader: enabling the output driver from here
+ *     would fight whatever the NFC stack left on the pad. */
+#define DAGU_HALL_PAD_FUNC 0u
+#define DAGU_HALL_PAD_PULL QCOM_TLMM_PULL_UP
+#define DAGU_HALL_PAD_DRIVE QCOM_TLMM_DRV_2MA
+#define DAGU_HALL_PAD_OE FALSE
 
 namespace {
 
-
-/* One physical window, uncached: reads and writes go straight to the pad. */
-struct Window {
-    IOMemoryMap *mapping;
-    volatile UINT32 *va;
-};
-
-/* One GPIO block: its ctl word and its IO word. */
-struct Pin {
-    Window block;
-};
-
-/* Zero-initialized: no static constructor, nothing runs before the kernel is up. */
-Pin gLidPin;
-Pin gTabletPin;
-
-/* Set once the lid pad is mapped. The tablet pad may be missing without blocking the lid (D4). */
+/* Set once the lid pad is configured. The tablet pad may be missing without blocking the lid (D4). */
 BOOL gPadsReady = false;
+BOOL gTabletReady = false;
 
 /* Test/bench override: 0 auto, 1 force open, 2 force closed. */
 volatile UINT8 gOverrideMode = 0u;
 
-/* Debounce state. DaguHallCore.h owns the rule (three identical samples, the first
- * sample seeds the baseline instead of counting as a change); this is the POD that
- * carries it, so no static constructor runs at boot. */
+/* Debounce state. DaguHallCore.h owns the rule (three identical samples, the first sample seeds the
+ * baseline instead of counting as a change); this is the POD that carries it, so no static
+ * constructor runs at boot. */
 DaguHallDebouncer gDebounce;
 
-BOOL mapWindow(Window &window, UINT64 base, UINT64 bytes)
-{
-    IOMemoryDescriptor *memory =
-        IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)base, (IOByteCount)bytes, kIODirectionNone);
-    if (memory == nullptr) return false;
-    window.mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
-    memory->release();
-    window.va = window.mapping != nullptr ? reinterpret_cast<volatile UINT32 *>(window.mapping->getVirtualAddress())
-                                          : nullptr;
-    return window.va != nullptr;
-}
-
-UINT32 rd(const Window &window, UINT32 reg)
-{
-    return window.va[reg / 4u];
-}
-
-VOID wr(const Window &window, UINT32 reg, UINT32 value)
-{
-    window.va[reg / 4u] = value;
-    /* Device registers: the pad must not see the next access before this one landed. */
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
 /* ACTIVE_LOW on both pads: a low line means the magnet is in place. */
-BOOL asserted(UINT32 in)
+BOOL asserted(BOOL high)
 {
-    return (in & DAGU_TLMM_IO_IN) == 0u;
+    return (high != FALSE) ? FALSE : TRUE;
 }
 
+/* One pad configuration, failing loudly and touch-nothing. Shared by the two pads so the red lines
+ * above cannot be applied to only one of them. */
+BOOL configurePad(UINT32 gpio, const char *name)
+{
+    if (qcomTlmmConfig(DAGU_HALL_LID_TILE, gpio, DAGU_HALL_PAD_FUNC, DAGU_HALL_PAD_PULL,
+                       DAGU_HALL_PAD_DRIVE, DAGU_HALL_PAD_OE) == FALSE) {
+        LOG_ERROR(TAG_SENSOR, SENSOR_HALL, "%s pad %u@0x%llx could not be configured\n", name,
+                  (UINT32)gpio, (unsigned long long)qcomTlmmPinBase(DAGU_HALL_LID_TILE, gpio));
+        return false;
+    }
+    return true;
+}
 
 } // namespace
 
@@ -100,44 +87,48 @@ BOOL dagu_hall_init(VOID)
     if (gPadsReady) return true;
 
     /* The lid pad is the one the display stack cannot work without; the tablet/folio pad only adds
-     * context. A failed tablet map is therefore logged once and skipped instead of taking the lid
-     * down with it -- the poll then reports tablet mode as off (D4). */
-    const UINT64 lidBase = dagu_tlmm_pin_base(DAGU_HALL_LID_TILE, DAGU_HALL_LID_GPIO);
-    if (!mapWindow(gLidPin.block, lidBase, (UINT64)DAGU_TLMM_GPIO_STRIDE)) {
-        LOG_ERROR(TAG_SENSOR, SENSOR_HALL, "lid pad 0x%llx not mapped\n", (unsigned long long)lidBase);
+     * context. A failed tablet configure is therefore logged once and skipped instead of taking the
+     * lid down with it -- the poll then reports tablet mode as off (D4). */
+    if (!configurePad(DAGU_HALL_LID_GPIO, "lid")) {
         return false;
     }
 
-    const UINT64 tabletBase = dagu_tlmm_pin_base(DAGU_HALL_TABLET_TILE, DAGU_HALL_TABLET_GPIO);
-    const BOOL tabletReady = mapWindow(gTabletPin.block, tabletBase, (UINT64)DAGU_TLMM_GPIO_STRIDE);
-    if (!tabletReady) {
-        LOG_ERROR(TAG_SENSOR, SENSOR_HALL, "tablet pad 0x%llx not mapped; lid kept alone\n",
-                  (unsigned long long)tabletBase);
+    gTabletReady = configurePad(DAGU_HALL_TABLET_GPIO, "tablet");
+    if (!gTabletReady) {
+        LOG_ERROR(TAG_SENSOR, SENSOR_HALL, "tablet pad kept out of the poll; lid kept alone\n");
     }
 
-    /* func 0 = gpio, pull 3 = up (kona TLMM: 0 none, 1 down, 2 keeper, 3 up), drive 0 = 2 mA,
-     * output 0 = input. GPIO 110 is shared with NFC: its output driver is never enabled from here.
-     * The real pull-up is what keeps an unconnected pad high, so a missing magnet cannot read as
-     * "magnet present" and switch the backlight off. */
-    wr(gLidPin.block, DAGU_TLMM_CTL, dagu_tlmm_pin_cfg(0u, DAGU_TLMM_PULL_UP, 0u, 0));
-    if (tabletReady) {
-        wr(gTabletPin.block, DAGU_TLMM_CTL, dagu_tlmm_pin_cfg(0u, DAGU_TLMM_PULL_UP, 0u, 0));
-    }
+    /* The boot state, once: the ctl word the RMW left behind and the level each pad reads. The
+     * level is the only thing the policy uses; ctl is here because a pull that did not take is the
+     * difference between a working lid and a lid that reports "closed" forever. */
+    UINT32 lidCtl = 0u;
+    UINT32 tabletCtl = 0u;
+    BOOL lidHigh = FALSE;
+    BOOL tabletHigh = FALSE;
 
-    const UINT32 lidCtl = rd(gLidPin.block, DAGU_TLMM_CTL);
-    const UINT32 lidIo = rd(gLidPin.block, DAGU_TLMM_IO);
-    const UINT32 tabletCtl = tabletReady ? rd(gTabletPin.block, DAGU_TLMM_CTL) : 0u;
-    const UINT32 tabletIo = tabletReady ? rd(gTabletPin.block, DAGU_TLMM_IO) : DAGU_TLMM_IO_IN;
+    if (qcomTlmmReadCtl(DAGU_HALL_LID_TILE, DAGU_HALL_LID_GPIO, &lidCtl) == FALSE) {
+        LOG_ERROR(TAG_SENSOR, SENSOR_HALL, "lid pad ctl not readable\n");
+        return false;
+    }
+    (VOID)qcomTlmmReadIn(DAGU_HALL_LID_TILE, DAGU_HALL_LID_GPIO, &lidHigh);
+    if (gTabletReady) {
+        (VOID)qcomTlmmReadCtl(DAGU_HALL_TABLET_TILE, DAGU_HALL_TABLET_GPIO, &tabletCtl);
+        (VOID)qcomTlmmReadIn(DAGU_HALL_TABLET_TILE, DAGU_HALL_TABLET_GPIO, &tabletHigh);
+    }
 
     LOG_DEBUG(TAG_SENSOR, SENSOR_HALL,
-              "lid %u@0x%llx ctl=0x%08x io=0x%08x | tablet %u@0x%llx ctl=0x%08x io=0x%08x\n",
-              (UINT32)DAGU_HALL_LID_GPIO, (unsigned long long)lidBase, lidCtl, lidIo,
-              (UINT32)DAGU_HALL_TABLET_GPIO, (unsigned long long)tabletBase, tabletCtl, tabletIo);
+              "lid %u@0x%llx ctl=0x%08x level=%u | tablet %u@0x%llx ctl=0x%08x level=%s\n",
+              (UINT32)DAGU_HALL_LID_GPIO,
+              (unsigned long long)qcomTlmmPinBase(DAGU_HALL_LID_TILE, DAGU_HALL_LID_GPIO), lidCtl,
+              (UINT32)(lidHigh ? 1u : 0u), (UINT32)DAGU_HALL_TABLET_GPIO,
+              (unsigned long long)qcomTlmmPinBase(DAGU_HALL_TABLET_TILE, DAGU_HALL_TABLET_GPIO),
+              tabletCtl,
+              !gTabletReady ? "unmapped" : ((tabletHigh != FALSE) ? "high" : "low"));
 
     /* One concise line: the bench needs the boot state, not the register dump. */
     LOG_INFO(TAG_SENSOR, SENSOR_HALL, "pads ready, lid %s tablet %s\n",
-             asserted(lidIo) ? "closed" : "open",
-             !tabletReady ? "unmapped" : (asserted(tabletIo) ? "on" : "off"));
+             asserted(lidHigh) ? "closed" : "open",
+             !gTabletReady ? "unmapped" : (asserted(tabletHigh) ? "on" : "off"));
 
     gPadsReady = true;
     /* The core seeds its baseline from the first sample, so a board that boots with
@@ -159,14 +150,19 @@ BOOL dagu_hall_poll(DaguHallSample *out)
 
     if (!dagu_hall_init()) return false;
 
-    const BOOL tabletReady = gTabletPin.block.va != nullptr;
-    const UINT32 lidIn = rd(gLidPin.block, DAGU_TLMM_IO) & DAGU_TLMM_IO_IN;
-    /* An unmapped tablet pad reads as open, never as asserted: a zeroed word must not look like a magnet. */
-    const UINT32 tabletIn =
-        tabletReady ? (rd(gTabletPin.block, DAGU_TLMM_IO) & DAGU_TLMM_IO_IN) : DAGU_TLMM_IO_IN;
+    BOOL lidHigh = FALSE;
+    BOOL tabletHigh = FALSE;
 
-    const BOOL settled =
-        dagu_hall_debounce_step(&gDebounce, asserted(lidIn), tabletReady && asserted(tabletIn));
+    if (qcomTlmmReadIn(DAGU_HALL_LID_TILE, DAGU_HALL_LID_GPIO, &lidHigh) == FALSE) return false;
+    /* A pad that never came up reads as open (high), never as asserted: a failed read must not look
+     * like a magnet. */
+    if (!gTabletReady || (qcomTlmmReadIn(DAGU_HALL_TABLET_TILE, DAGU_HALL_TABLET_GPIO, &tabletHigh) ==
+                          FALSE)) {
+        tabletHigh = TRUE;
+    }
+
+    const BOOL settled = dagu_hall_debounce_step(&gDebounce, asserted(lidHigh),
+                                                 (gTabletReady != FALSE) && asserted(tabletHigh));
     if (settled) {
         LOG_DEBUG(TAG_SENSOR, SENSOR_HALL, "settled lid=%u tablet=%u\n",
                   (UINT32)dagu_hall_mask_lid_closed(gDebounce.stableMask),
@@ -187,8 +183,8 @@ BOOL dagu_hall_poll(DaguHallSample *out)
     out->lidClosed = lidClosed;
     out->tabletMode = dagu_hall_mask_tablet_mode(gDebounce.stableMask);
     out->overrideMode = mode;
-    out->rawLid = lidIn;
-    out->rawTablet = tabletIn;
+    out->rawLid = (UINT32)(lidHigh ? 1u : 0u);
+    out->rawTablet = (UINT32)(tabletHigh ? 1u : 0u);
     return true;
 }
 

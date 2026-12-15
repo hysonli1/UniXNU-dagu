@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Himax HX83121A touch controller: its SPI framing and the 68-byte touch event packet, as measured on this board's
 // controller (Xiaomi Pad 6, dagu). The controller speaks plain 4-wire SPI mode 3 behind the QUPv3 engine driven by
-// GeniSpi.h; every exchange is one full-duplex transfer whose first three bytes are the address phase.
+// the shared GENI SPI master (package/qcom/geni/QcomGeniSpi.h); every exchange is one full-duplex transfer whose
+// first three bytes are the address phase.
 //
 // Frame format (empirical):
 //   write: {0xF2, cmd, ...}                          the controller samples on the trailing clock edge
@@ -19,7 +20,7 @@
 #ifndef HX83121_H
 #define HX83121_H
 #include "types.h"
-#include "GeniSpi.h"
+#include "qcom/geni/QcomGeniSpi.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -46,13 +47,13 @@ typedef struct {
  * if the first ID read does not match, safe mode (F2 31 27, F2 32 95) is written and the ID is read once more; the
  * caller resets the controller afterwards.
  * Returns 0 on success, a negative value on failure; outId[4] always receives the last 4 bytes read (for logging). */
-INT32 hx83121_probe(struct geni_spi *spi, UINT8 outId[4]);
+INT32 hx83121_probe(QcomGeniSpi *spi, UINT8 outId[4]);
 
 /* Read one 68-byte event packet (F3 30 00 + 68B), check sum(68B)&0xFF==0 and that it is not all zero, then decode the
  * 10 point slots into frame.
  * Returns 1 = valid frame (including a 0-point release frame), 0 = invalid / all zero / checksum mismatch, negative =
  * SPI transfer error. */
-INT32 hx83121_read_frame(struct geni_spi *spi, HxTouchFrame *frame);
+INT32 hx83121_read_frame(QcomGeniSpi *spi, HxTouchFrame *frame);
 
 #ifdef __cplusplus
 }

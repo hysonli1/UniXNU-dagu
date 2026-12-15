@@ -30,6 +30,11 @@
 #define DAGU_WIFI_BOARD_H
 
 #include "types.h"
+// The GCC and TLMM facts themselves live in package/qcom now; everything below is this board's
+// own choice OF those facts (which pins, which branches, in which order), never a second copy of
+// an offset. KonaClkTable.h also carries the authority table the host suite cross-checks.
+#include "../qcom/clk/KonaClkTable.h"
+#include "../qcom/pinctrl/QcomTlmm.h"
 
 // ---------------------------------------------------------------------------------------------
 // PCIe0 MMIO windows (dagu fdt.dts pcie0 reg/reg-names, in the same order as the DT).
@@ -69,84 +74,71 @@
 #define DAGU_WIFI_DBI_BUS_NUMBERS_RC_VALUE 0x00010100u
 
 // ---------------------------------------------------------------------------------------------
-// GCC: global clock controller. dagu fdt.dts says qcom,gcc@100000 reg <0x100000 0x1f0000>, i.e.
-// the window runs to 0x2EFFFF. The 0x1F0000 size matters: two of the ten branches Phase A waits
-// for live above 0x90000 (pcie_tbu_clk 0x9000C, ddrss_pcie_sf_tbu_clk 0x8D058), past the 0x60000
-// window package/common/Sm8250Qcom.h declares for the QUP-only users.
-#define DAGU_WIFI_GCC_BASE           0x00100000ULL
-#define DAGU_WIFI_GCC_SIZE           ((UINT32)0x1F0000u)
+// GCC: global clock controller. The window is the DT's own reg length (qcom,gcc@100000 reg
+// <0x100000 0x1f0000>, fdt.dts:3699-3710), i.e. it runs to 0x2EFFFF, because two of the ten
+// branches Phase A waits for live above 0x90000 (pcie_tbu_clk 0x9000C, ddrss_pcie_sf_tbu_clk
+// 0x8D058). QCOM_GCC_WINDOW_BYTES is that number; the QUP-only 0x60000 subrange
+// (QCOM_GCC_QUP_WINDOW_BYTES) would not even reach pcie_tbu.
+#define DAGU_WIFI_GCC_BASE           QCOM_GCC_BASE
+#define DAGU_WIFI_GCC_SIZE           QCOM_GCC_WINDOW_BYTES
 
 // APCS votes (gcc-kona.c enable_reg of every branch below).
-#define DAGU_WIFI_GCC_GPLL0_STATUS            ((UINT32)0x00000u)  // bit 31 = PLL lock detect
-#define DAGU_WIFI_GCC_GPLL_LOCK_DET           BIT(31)
-#define DAGU_WIFI_GCC_APCS_GPLL_ENA_VOTE      ((UINT32)0x52000u)  // bit 0 = GPLL0
-#define DAGU_WIFI_GCC_GPLL0_VOTE              BIT(0)
-#define DAGU_WIFI_GCC_APCS_CLOCK_BRANCH_ENA_VOTE ((UINT32)0x52008u)
+#define DAGU_WIFI_GCC_GPLL0_STATUS            QCOM_GCC_GPLL0_STATUS  // bit 31 = PLL lock detect
+#define DAGU_WIFI_GCC_GPLL_LOCK_DET           QCOM_GCC_GPLL_LOCK_DET
+#define DAGU_WIFI_GCC_APCS_GPLL_ENA_VOTE      QCOM_GCC_APCS_GPLL_ENA_VOTE  // bit 0 = GPLL0
+#define DAGU_WIFI_GCC_GPLL0_VOTE              QCOM_GCC_GPLL0_VOTE
+#define DAGU_WIFI_GCC_APCS_CLOCK_BRANCH_ENA_VOTE QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE
 
 // The six PCIe0 branches voted through 0x52008 (gcc-kona.c enable_mask of each clk_branch):
 // bit0 slv_axi, bit1 mstr_axi, bit2 cfg_ahb, bit3 aux, bit4 pipe, bit5 slv_q2a.
-#define DAGU_WIFI_GCC_PCIE0_VOTE_MASK         ((UINT32)0x0000003Fu)
+#define DAGU_WIFI_GCC_PCIE0_VOTE_MASK         QCOM_GCC_VOTE_PCIE0_ALL
 
 // pcie_0_gdsc. The DT gives it its own node at 0x0016B004; gdsc.c drives that same word through
 // the GCC regmap, so absolute address == GCC + 0x6B004. Power on = clear SW_COLLAPSE, wait PWR_ON.
 // (gdsc.c:26,32 are the two bit positions; the DT node is fdt.dts:3805-3811.)
-#define DAGU_WIFI_GDSC_BASE           0x0016B004ULL
-#define DAGU_WIFI_GDSC_GCC_OFFSET     ((UINT32)0x0006B004u)
-#define DAGU_WIFI_GDSC_SW_COLLAPSE    BIT(0)
-#define DAGU_WIFI_GDSC_PWR_ON         BIT(31)
+#define DAGU_WIFI_GDSC_BASE           (QCOM_GCC_BASE + (UINT64)QCOM_GCC_GDSCR_PCIE_0)
+#define DAGU_WIFI_GDSC_GCC_OFFSET     QCOM_GCC_GDSCR_PCIE_0
+#define DAGU_WIFI_GDSC_SW_COLLAPSE    QCOM_GDSC_SW_COLLAPSE
+#define DAGU_WIFI_GDSC_PWR_ON         QCOM_GDSC_PWR_ON
 
 // PCIe0 PHY's own resets (gcc-kona.c reset_map: GCC_PCIE_0_BCR 0x6b000, GCC_PCIE_0_PHY_BCR
 // 0x6c01c). Assert = bit 0 set, deassert = bit 0 clear; the vendor driver pulses each one.
-#define DAGU_WIFI_GCC_PCIE0_BCR       ((UINT32)0x0006B000u)
-#define DAGU_WIFI_GCC_PCIE0_PHY_BCR   ((UINT32)0x0006C01Cu)
-#define DAGU_WIFI_GCC_BCR_ASSERT      BIT(0)
+#define DAGU_WIFI_GCC_PCIE0_BCR       QCOM_GCC_BCR_PCIE_0
+#define DAGU_WIFI_GCC_PCIE0_PHY_BCR   QCOM_GCC_BCR_PCIE_0_PHY
+#define DAGU_WIFI_GCC_BCR_ASSERT      QCOM_GCC_BCR_ASSERT
 
 // pcie_0_aux_clk_src: 19.2 MHz from the always-on crystal (src 0, div 1, M=N=D=0).
-#define DAGU_WIFI_GCC_PCIE0_AUX_CMD_RCGR  ((UINT32)0x0006B038u)
-#define DAGU_WIFI_GCC_PCIE0_AUX_CFG_RCGR  ((UINT32)0x0006B03Cu)
-#define DAGU_WIFI_GCC_AUX_CFG_SRC_XO      ((UINT32)0x00000000u)
-#define DAGU_WIFI_GCC_RCG_CMD_ROOT_EN     BIT(0)
+#define DAGU_WIFI_GCC_PCIE0_AUX_CMD_RCGR  QCOM_GCC_PCIE_0_AUX_CMD_RCGR
+#define DAGU_WIFI_GCC_PCIE0_AUX_CFG_RCGR  QCOM_GCC_PCIE_0_AUX_CFG_RCGR
+#define DAGU_WIFI_GCC_AUX_CFG_SRC_XO      QCOM_GCC_PCIE_0_AUX_CFG_XO
+#define DAGU_WIFI_GCC_RCG_CMD_ROOT_EN     QCOM_GCC_RCG_CMD_ROOT_EN
 
 // pcie_phy_refgen_clk_src: GPLL0_OUT_MAIN (1200 MHz) / (hid 11 + 1) = 100 MHz.
-#define DAGU_WIFI_GCC_PCIE_PHY_REFGEN_CMD ((UINT32)0x0006F014u)
-#define DAGU_WIFI_GCC_PCIE_PHY_REFGEN_CFG ((UINT32)0x0006F018u)
-#define DAGU_WIFI_GCC_REFGEN_CFG_VALUE    ((UINT32)0x0000010Bu)  // src_sel 1 | hid 11
+#define DAGU_WIFI_GCC_PCIE_PHY_REFGEN_CMD QCOM_GCC_PCIE_PHY_REFGEN_CMD
+#define DAGU_WIFI_GCC_PCIE_PHY_REFGEN_CFG QCOM_GCC_PCIE_PHY_REFGEN_CFG
+#define DAGU_WIFI_GCC_REFGEN_CFG_VALUE    QCOM_GCC_PCIE_PHY_REFGEN_CFG_VALUE  // src_sel 1 | hid 11
 
-// The ten branches Phase A waits for, in the order the probe reports them as a bit mask. Every
-// offset and the two hardware-gated flags are gcc-kona.c's halt_reg/hwcg_bit rows.
-#define DAGU_WIFI_CBCR_COUNT          10u
-#define DAGU_WIFI_CBCR_OFF            BIT(31)  // CLK_OFF: branch is not clocked
-#define DAGU_WIFI_CBCR_HWCG           BIT(1)   // hardware clock gating ack (slv_axi, cfg_ahb)
+// The ten branches Phase A waits for, in the order the probe reports them as a bit mask. The rows
+// are KonaClkTable.h's kQcomClkPcie0Branches -- one table, aliased here, not a transcription:
+// every offset, the register that gates each branch and the two hardware-gated flags are
+// gcc-kona.c's halt_reg/enable_reg/hwcg_bit rows, checked by package/qcom/clk's own suite.
+#define DAGU_WIFI_CBCR_COUNT          QCOM_CLK_BRANCH_COUNT
+#define DAGU_WIFI_CBCR_OFF           QCOM_CBCR_CLK_OFF   // CLK_OFF: branch is not clocked
+#define DAGU_WIFI_CBCR_HWCG          QCOM_CBCR_HWCG_ACK  // hw gate ack (slv_axi, cfg_ahb)
 // Bits 0..4 are the branches the controller itself cannot be reached without: slv_axi,
 // mstr_axi, cfg_ahb, aux, slv_q2a. A probe that finds any of them off must stop before PARF.
 #define DAGU_WIFI_CBCR_REQUIRED_MASK  ((UINT32)0x0000001Fu)
 
-typedef struct DaguWifiClockBranch {
-    const CHAR8 *name;    // log/report name, e.g. "pcie0_slv_axi"
-    UINT32       offset;  // GCC-relative CBCR offset
-    BOOL         hwcg;    // TRUE: BIT(1) ack counts as "the branch is running"
-} DaguWifiClockBranch;
-
-static const DaguWifiClockBranch kDaguWifiClockBranches[DAGU_WIFI_CBCR_COUNT] = {
-    {"pcie0_slv_axi",    0x0006B014u, true},   // gcc_pcie_0_slv_axi_clk,     hwcg_bit 1
-    {"pcie0_mstr_axi",   0x0006B01Cu, false},  // gcc_pcie_0_mstr_axi_clk
-    {"pcie0_cfg_ahb",    0x0006B024u, true},   // gcc_pcie_0_cfg_ahb_clk,     hwcg_bit 1
-    {"pcie0_aux",        0x0006B028u, false},  // gcc_pcie_0_aux_clk
-    {"pcie0_slv_q2a",    0x0006B010u, false},  // gcc_pcie_0_slv_q2a_axi_clk
-    {"pcie_phy_aux",     0x0006F004u, false},  // gcc_pcie_phy_aux_clk
-    {"pcie0_refgen",     0x0006F02Cu, false},  // gcc_pcie_0_refgen_clk
-    {"pcie_wifi_clkref", 0x0008C004u, false},  // gcc_pcie_wifi_clkref_en
-    {"pcie_tbu",         0x0009000Cu, false},  // gcc_aggre_noc_pcie_tbu_clk
-    {"ddrss_pcie_sf_tbu", 0x0008D058u, false}, // gcc_ddrss_pcie_sf_tbu_clk
-};
+typedef QcomClkBranchRow DaguWifiClockBranch;
+#define kDaguWifiClockBranches kQcomClkPcie0Branches
 
 // The five directly-enabled branches again as named offsets, so the power sequence below reads as
 // register names instead of table indices. The test asserts each one equals its row above.
-#define DAGU_WIFI_GCC_PCIE_PHY_AUX_CBCR     ((UINT32)0x0006F004u)
-#define DAGU_WIFI_GCC_PCIE0_REFGEN_CBCR     ((UINT32)0x0006F02Cu)
-#define DAGU_WIFI_GCC_PCIE_WIFI_CLKREF_EN   ((UINT32)0x0008C004u)
-#define DAGU_WIFI_GCC_PCIE_TBU_CBCR         ((UINT32)0x0009000Cu)
-#define DAGU_WIFI_GCC_DDRSS_PCIE_SF_TBU_CBCR ((UINT32)0x0008D058u)
+#define DAGU_WIFI_GCC_PCIE_PHY_AUX_CBCR     QCOM_GCC_PCIE_PHY_AUX_CBCR
+#define DAGU_WIFI_GCC_PCIE0_REFGEN_CBCR     QCOM_GCC_PCIE_0_REFGEN_CBCR
+#define DAGU_WIFI_GCC_PCIE_WIFI_CLKREF_EN   QCOM_GCC_PCIE_WIFI_CLKREF_EN
+#define DAGU_WIFI_GCC_PCIE_TBU_CBCR         QCOM_GCC_AGGRE_NOC_PCIE_TBU_CBCR
+#define DAGU_WIFI_GCC_DDRSS_PCIE_SF_TBU_CBCR QCOM_GCC_DDRSS_PCIE_SF_TBU_CBCR
 
 // ---------------------------------------------------------------------------------------------
 // TLMM (pin controller): one 16 MiB window, three offset tiles. dagu fdt.dts pinctrl@f000000
@@ -161,18 +153,19 @@ static const DaguWifiClockBranch kDaguWifiClockBranches[DAGU_WIFI_CBCR_COUNT] = 
 //
 // The ctl words are pinctrl-kona.c's own field layout (pull 1:0, mux 5:2, drive 8:6 = mA/2-1,
 // OE 9, from PINGROUP's mux_bit/pull_bit/drv_bit/oe_bit) applied to the dts values above.
-#define DAGU_WIFI_TLMM_BASE           0x0F000000ULL
-#define DAGU_WIFI_TLMM_SIZE           ((UINT32)0x01000000u)
-// Phase A maps only the NORTH tile (1 MiB): every pin it touches lives there, and a 1 MiB
-// uncached mapping is cheaper to keep than the whole 16 MiB controller window.
+// Every one of these is QcomTlmm's number, aliased. The ONE thing that stays local is
+// DAGU_WIFI_TLMM_NORTH_SIZE: how much of the tile Phase A asks its own HAL to map (1 MiB is
+// cheaper to hold uncached than the controller's 16 MiB, and every pin this probe touches is in
+// NORTH). QcomTlmm itself maps one 4 KiB page per pad, so it needs no tile size at all.
+#define DAGU_WIFI_TLMM_BASE           QCOM_TLMM_BASE
 #define DAGU_WIFI_TLMM_NORTH_SIZE     ((UINT32)0x00100000u)
-#define DAGU_WIFI_TLMM_NORTH          ((UINT32)0x00900000u)
-#define DAGU_WIFI_TLMM_GPIO_STRIDE    ((UINT32)0x00001000u)
-#define DAGU_WIFI_TLMM_REG_CTL        ((UINT32)0x00000000u)  // ctl word
-#define DAGU_WIFI_TLMM_REG_IO         ((UINT32)0x00000004u)  // bit0 in, bit1 out
+#define DAGU_WIFI_TLMM_NORTH          QCOM_TLMM_NORTH
+#define DAGU_WIFI_TLMM_GPIO_STRIDE    QCOM_TLMM_STRIDE
+#define DAGU_WIFI_TLMM_REG_CTL        QCOM_TLMM_CTL  // ctl word
+#define DAGU_WIFI_TLMM_REG_IO         QCOM_TLMM_IO   // bit0 in, bit1 out
 
-#define DAGU_WIFI_TLMM_DRIVE_2MA      ((UINT32)0u)           // mA/2 - 1
-#define DAGU_WIFI_TLMM_DRIVE_16MA     ((UINT32)7u)
+#define DAGU_WIFI_TLMM_DRIVE_2MA      QCOM_TLMM_DRV_2MA   // mA/2 - 1
+#define DAGU_WIFI_TLMM_DRIVE_16MA     QCOM_TLMM_DRV_16MA
 
 #define DAGU_WIFI_GPIO_WLAN_EN        20u
 #define DAGU_WIFI_GPIO_PCIE0_PERST    79u
@@ -193,15 +186,26 @@ typedef struct DaguWifiPinPlan {
 
 // Order matters: PERST# is held low and CLKREQ#/WAKE# are muxed before WLAN_EN is even driven,
 // which is the order the vendor driver and the already-working QCA6390 tree use.
+//
+// The ctl words are *encoded*, not transcribed: qcomTlmmEncodeCtl is constexpr in C++, so this
+// table is still a constant initialiser (no static constructor) while the field layout has exactly
+// one source. The comments carry the resulting value, and package/Wifi/tests asserts both the
+// number and the encoder's agreement.
 static const DaguWifiPinPlan kDaguWifiPins[DAGU_WIFI_PIN_COUNT] = {
     // pull-down(1) | func 0 | 2 mA | OE                 = 0x201
-    {"pcie0_perst", DAGU_WIFI_GPIO_PCIE0_PERST, 0x00000201u, DAGU_WIFI_PIN_LEVEL_LOW},
+    {"pcie0_perst", DAGU_WIFI_GPIO_PCIE0_PERST,
+     qcomTlmmEncodeCtl(0u, QCOM_TLMM_PULL_DOWN, QCOM_TLMM_DRV_2MA, true), DAGU_WIFI_PIN_LEVEL_LOW},
     // pull-up(3)   | func 1 (pci_e0) | 2 mA, input       = 0x007
-    {"pcie0_clkreq", DAGU_WIFI_GPIO_PCIE0_CLKREQ, 0x00000007u, DAGU_WIFI_PIN_LEVEL_INPUT},
+    {"pcie0_clkreq", DAGU_WIFI_GPIO_PCIE0_CLKREQ,
+     qcomTlmmEncodeCtl(1u, QCOM_TLMM_PULL_UP, QCOM_TLMM_DRV_2MA, false),
+     DAGU_WIFI_PIN_LEVEL_INPUT},
     // pull-up(3)   | func 0 | 2 mA, input                = 0x003
-    {"pcie0_wake", DAGU_WIFI_GPIO_PCIE0_WAKE, 0x00000003u, DAGU_WIFI_PIN_LEVEL_INPUT},
+    {"pcie0_wake", DAGU_WIFI_GPIO_PCIE0_WAKE,
+     qcomTlmmEncodeCtl(0u, QCOM_TLMM_PULL_UP, QCOM_TLMM_DRV_2MA, false),
+     DAGU_WIFI_PIN_LEVEL_INPUT},
     // pull-up(3)   | func 0 | 16 mA | OE                 = 0x3C3, starts low
-    {"wlan_en", DAGU_WIFI_GPIO_WLAN_EN, 0x000003C3u, DAGU_WIFI_PIN_LEVEL_LOW},
+    {"wlan_en", DAGU_WIFI_GPIO_WLAN_EN,
+     qcomTlmmEncodeCtl(0u, QCOM_TLMM_PULL_UP, QCOM_TLMM_DRV_16MA, true), DAGU_WIFI_PIN_LEVEL_LOW},
 };
 
 // ---------------------------------------------------------------------------------------------

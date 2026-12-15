@@ -40,12 +40,13 @@ from the four DMICs for `audio.mic`. The archive holds all of them:
 
 Three things this script decides, all of them deliberate:
 
-1. GeniI2c.c is NOT compiled here. package/Backlight/GeniI2c.c is already built into
-   libNativeLegacyDisplay.late.a (scripts/dagu/dagu-gop-display.py compiles it for the
-   backlight and defines _geni_i2c_* globally, and those symbols are in kernel.macho today).
-   Archiving a second copy would put two definitions of the same ten functions into the link;
-   DaguAudioAmpProbe.o therefore only *imports* geni_i2c_prepare/start_read_buffer/poll/...,
-   and the gate below fails the build if a member ever defines one of them again.
+1. The GENI I2C engine is NOT compiled here. package/qcom/geni (QcomGeniSe.c, QcomGeniI2c.c,
+   QcomGeniI2cBus.cpp) is built once into libDaguQcom.a by scripts/dagu/dagu-qcom.py, and the
+   board force-loads that archive: one copy of _qcom_geni_* / _qcom_i2c_* in the kernel, one
+   owner of the per-SE lock. DaguAudioAmpProbe.o therefore only *imports*
+   qcom_i2c_bus_init/qcom_i2c_write_read/qcom_i2c_write_raw/..., and the gate below fails the
+   build if a member of this archive ever defines one of those symbols again. Two copies would
+   be two owners of one GENI engine, which is exactly the race the shared lock removes.
 
 2. Every object must carry no __DATA,__mod_init_func entry and no defined
    __GLOBAL__sub_I_* symbol. This archive has no OSMetaClass and no IOKit class at all: the
@@ -106,10 +107,9 @@ SOURCES = [
     ("storage", "DaguFatFs.c"),
 ]
 
-# The GENI I2C engine stays in libNativeLegacyDisplay.late.a (docstring rule 1): this archive
-# must only import these.
-FOREIGN_PROVIDER = "GeniI2c.c"
-FOREIGN_SYMBOL_PREFIX = "_geni_i2c_"
+# The GENI cores and their transaction layer are libDaguQcom.a's (docstring rule 1): this archive
+# must only import these, never define them, or the kernel would get a second owner of one engine.
+SHARED_GENI_PREFIXES = ("_qcom_geni_", "_qcom_i2c_")
 
 # What the board glue and the console link against once the archive is built.
 REQUIRED = ["_dagu_audio_probe", "_dagu_audio_run_survey", "_dagu_audio_last_survey",
@@ -261,14 +261,17 @@ def main():
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h".
-    # The subdirectories are added even though every source includes its neighbours relatively,
-    # so the archive also survives a future staging of these sources elsewhere.
+    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h", and the
+    # shared SoC layer as "qcom/..." out of package/qcom (whose headers in turn ask for "DaguMmio.h" in
+    # package/common/mmio). package/Backlight is gone: nothing here includes its GENI header any more.
+    # The subdirectories are added even though every source includes its neighbours relatively, so the
+    # archive also survives a future staging of these sources elsewhere.
     includes = []
     for path in (device / "package",
                  device / "package/common",
+                 device / "package/common/mmio",
+                 device / "package/qcom",
                  device / "package/common/qcom",
-                 device / "package/Backlight",
                  audio / "board",
                  audio / "ipc",
                  audio / "storage",
@@ -300,14 +303,15 @@ def main():
         listing = symbols(obj, global_only=False)
         if defines_initializer(listing):
             raise SystemExit(f"{obj.name}: unexpected static initializer (__GLOBAL__sub_I_*)")
-        # The GENI I2C engine must not be duplicated (docstring rule 1): only imports allowed.
+        # The GENI engine must not be duplicated (docstring rule 1): only imports are allowed, because
+        # package/qcom/geni is compiled once into libDaguQcom.a and force-loaded by the board.
         for line in listing.splitlines():
             fields = line.split()
             if (len(fields) >= 2 and fields[-2] not in ("U", "u")
-                    and fields[-1].startswith(FOREIGN_SYMBOL_PREFIX)):
-                raise SystemExit(f"{obj.name}: defines {fields[-1]}; {FOREIGN_PROVIDER} already "
-                                 "provides it through libNativeLegacyDisplay.late.a -- do not "
-                                 "archive a second copy")
+                    and fields[-1].startswith(SHARED_GENI_PREFIXES)):
+                raise SystemExit(f"{obj.name}: defines {fields[-1]}; libDaguQcom.a (package/qcom/geni) "
+                                 "is the only provider of the GENI/I2C core -- do not archive a second "
+                                 "copy")
 
     archive = out / ARCHIVE_NAME
     archive.unlink(missing_ok=True)

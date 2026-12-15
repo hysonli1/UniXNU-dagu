@@ -1,14 +1,16 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Read-only bring-up survey of the four CS35L41 speakers on dagu (Xiaomi Pad 6).
  *
- * The probe never writes a register: it votes the QUPv3 wrap0 branches on, muxes the two
- * I2C pin pairs and the four reset lines, optionally pulses each reset line, prepares each
+ * The probe never writes a register in the survey: it votes the QUPv3 wrap0 branches on, muxes
+ * the two I2C pin pairs and the four reset lines, optionally pulses each reset line, prepares each
  * serial engine in FIFO mode and reads DEVID (0x00) / REVID (0x04) over 4-byte big-endian
  * transfers. A bus that the boot loader did not leave running the I2C firmware, or whose
  * GENI_IF_DISABLE says disabled, is recorded and skipped rather than waited on, so a dead
  * amplifier can never hold the boot.
  *
- * DaguAudioAmpProbe.cpp owns the MMIO half (IOMemoryMap, IODelay) and the only logging. */
+ * DaguAudioAmpProbe.cpp owns the engine windows (DaguMmio) and the only logging; the GCC vote, the
+ * pads and the I2C transactions are package/qcom/clk, package/qcom/pinctrl and package/qcom/geni
+ * (QcomGeniI2cBus), so no transfer layer is compiled into this archive. */
 #ifndef DAGU_AUDIO_AMP_PROBE_H
 #define DAGU_AUDIO_AMP_PROBE_H
 #include "types.h"
@@ -34,8 +36,8 @@ typedef struct DaguCs35l41Info {
 /* One bus: what the serial engine looked like before any transfer. */
 typedef struct DaguAudioAmpBusInfo {
     UINT64 base;      /* GENI window base (0x00984000 / 0x0098C000) */
-    BOOL prepared;    /* geni_i2c_prepare() accepted the engine */
-    UINT32 proto_clk; /* proto << 24 | GENI_M_CLK_CFG, as left by the boot loader */
+    BOOL prepared;    /* qcom_i2c_bus_init() accepted the engine (I2C firmware, clock, timing) */
+    UINT32 proto_clk; /* proto << 24 | GENI_SER_M_CLK_CFG, as QcomGeniI2cBus prepared it */
     UINT32 fw_rev;    /* GENI_FW_REVISION (0x68) */
     UINT32 if_dis;    /* GENI_IF_DISABLE (0x64) */
     UINT32 scl_raw;   /* GENI_SCL_COUNTERS (0x278) */

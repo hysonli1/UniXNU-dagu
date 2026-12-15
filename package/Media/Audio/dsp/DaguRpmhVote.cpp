@@ -6,7 +6,8 @@
  *   dagu_audio_cmddb_parse()        pure, no IOKit; each entry's address and ARC level table
  *                                   come from dagu_qcom::ParseCmdDbEntry
  *   dagu_audio_cmddb_level_index()  the RPMh index of a level (dagu_qcom::LookupLevelIndex)
- *   dagu_audio_cmddb_survey()       the same parse over the mapped 0x80860000 window
+ *   dagu_audio_cmddb_survey()       the same parse over the shared cmd-db image
+ *                                   (dagu_qcom::CmdDbImage: one mapping, no per-call map/unmap)
  *   dagu_audio_rpmh_vote_adsp()     the ADSP's two proxy corners through the shared RPMh
  *                                   aggregator -- no private TCS, no private slot
  *   dagu_audio_smmu_bypass_adsp()   stream 0x1801 into the shared bypass bank
@@ -330,19 +331,26 @@ INT32 dagu_audio_cmddb_survey(DaguAudioCmdDbInfo *out)
 {
     if (!out) return DaguAudioCmdDbArgument;
 
-    DaguAudioWindow window = {};
-    if (!mapWindow(&window, DAGU_CMD_DB_PHYS, DAGU_CMD_DB_SIZE, kIOMapAnywhere | kIOMapInhibitCache)) {
+    /* The database is not this driver's window any more. package/qcom/rpmh maps
+     * reserved-memory@80860000 once (best effort, on the first caller) and hands the bytes out, so
+     * this survey -- and the rail vote that follows it -- read the same image, and a console command
+     * run twice does not map, parse and unmap a private copy each time. What stays local is the
+     * parse: its report (version, checksum, slave id, the two priorities, the absolute aux offset)
+     * is the console's, not the shared module's.
+     */
+    const UINT8 *db = nullptr;
+    UINTN bytes = 0u;
+    const INT32 windowRc = dagu_qcom::CmdDbImage(&db, &bytes);
+    if (windowRc != dagu_qcom::kRpmhOk || db == nullptr || bytes == 0u) {
         memset(out, 0, sizeof(*out));
         out->rc = -12; /* no window: not a parse result at all */
-        LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "cmd-db window 0x%llx+0x%x map failed\n",
-                 (unsigned long long)DAGU_CMD_DB_PHYS, (unsigned)DAGU_CMD_DB_SIZE);
+        LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "cmd-db window unavailable (rc=%d), no survey\n",
+                 (int)windowRc);
         return out->rc;
     }
-    /* The database is ordinary reserved RAM, not a register block, so it is read through a
-     * plain (non-volatile) pointer: the parser has no MMIO side effects to preserve. */
-    const INT32 rc = dagu_audio_cmddb_parse(const_cast<const UINT8 *>(window.va),
-                                            (UINTN)DAGU_CMD_DB_SIZE, out);
-    unmapWindow(&window);
+    /* The database is ordinary reserved RAM, not a register block, and the shared module hands it
+     * out as a plain byte image: the parser has no MMIO side effects to preserve. */
+    const INT32 rc = dagu_audio_cmddb_parse(db, bytes, out);
 
     LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP,
               "cmd-db rc=%d ver=%u slaves=%u entries=%u lcx=%u/0x%x lmx=%u/0x%x turbo=%u/%u\n",

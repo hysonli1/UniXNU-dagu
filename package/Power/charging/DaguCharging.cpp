@@ -20,21 +20,19 @@
 // ordered plan. This file only does what a host cannot: map the arbiter, resolve PPIDs to APIDs,
 // prove write ownership, run one SPMI observer pass per cycle, and hand the plan to the executor.
 //
-// Arbiter facts live in package/common/qcom/DaguSpmiV5.h, the one copy this tree shares
-// (drivers/spmi/spmi-pmic-arb.c, kona.dtsi:2901-2907 for the four windows):
-//
-//   "core"    0x0C440000  version + the PPID->APID table (0x900 + 4*apid)
-//   "cnfg"    0x0C40A000  the ownership table (0x700 + 4*apid, low 3 bits = owning EE)
-//   "obsrvr"  0x0E600000  read channels:  0x10000 * ee + 0x80 * apid       (pmic_arb_offset_v5)
-//   "chnls"   0x0C600000  write channels: 0x10000 * apid, EE0 only        (same function)
-//   channel:  CMD 0x00, STATUS 0x08, WDATA0 0x10, RDATA0 0x18
-//   command:  fmt_cmd_v2 = (opcode << 27) | ((addr & 0xff) << 4) | byte_count
-//             opcode 1 = EXT_READL (sample count 0), opcode 0 = EXT_WRITEL (byte count 0)
-//   status:   DONE bit 0; FAILURE|DENIED|DROPPED bits 1..3 mean no data (DENIED = not this EE's write)
+// The four windows ("core", "cnfg", "obsrvr", "chnls"), the channel registers, the fmt_cmd_v2 command
+// word and the STATUS bits are documented, with the device-tree and driver cross-check that makes each
+// number load-bearing, in package/qcom/spmi/DaguSpmiV5.h -- the one copy this tree shares. They are
+// deliberately NOT restated here: a second copy of an arbiter address is exactly the drift that made
+// this module's "cnfg" size disagree with the device tree, so this file only references them through
+// the bus. DaguSpmiV5.cpp owns the mapping of those windows and the transaction lock.
 //
 // A write is attempted only after the ownership table says this EE (0) owns the peripheral; that is
-// the same test the arbiter itself makes (`write_ee != ee` is -EPERM), and DaguSpmiV5WriteByte()
-// enforces it again on every byte, so a mis-resolved PPID cannot even put a byte in the FIFO.
+// the same test the arbiter itself makes (`write_ee != ee` is -EPERM), and daguSpmiV5WriteByte()
+// enforces it again on every byte, so a mis-resolved PPID cannot even put a byte in the FIFO. The
+// policy layer keeps its own two gates above that (DaguChargingCore.h refuses any address outside the
+// four writable registers, then checks the value against the mask and the 3000 mA clamp), so the
+// charger still has three independent refusals between a plan entry and the PMIC.
 //
 // The archive this lands in must carry no static C++ constructor, so nothing here is a class with a
 // nontrivial initializer: the state is POD, zero-initialised by the loader, and
@@ -44,18 +42,18 @@
 
 #include "DaguChargingCore.h"
 #include "DebugUtil/DebugUtil.h"
-// package/common/qcom: the one shared SPMI v5 arbiter (window layout, command encoding, ownership
-// decode, poll loop, and the write gate that refuses a byte unless EE0 owns the peripheral).
+// package/qcom/spmi: the one shared SPMI v5 arbiter bus (window layout, mapping, transaction lock,
+// command encoding, ownership decode, poll loop, and the write gate that refuses a byte unless EE0
+// owns the peripheral).
 #include "qcom/DaguSpmiV5.h"
 
+// No IOMemoryDescriptor here any more: the mappings are the shared bus's. IOLockAlloc is still this
+// module's own -- it serialises the console cycles, not the bus.
 #include <IOKit/IOLocks.h>
-#include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
 
 extern "C" {
 INT32 snprintf(CHAR8 *, UINTN, const CHAR8 *, ...) __printflike(3, 4);
-VOID IODelay(UINT32 microseconds);
-VOID OSSynchronizeIO(VOID);
 }
 
 // The temperature hook. package/Sensors owns the fuel gauge (BQ27Z561, 0.1 degC) and this module
@@ -67,41 +65,11 @@ extern "C" INT32 dagu_sensor_get_battery_temp_dc(INT32 *outDeciC) __attribute__(
 namespace {
 
 // ---------------------------------------------------------------------------------------------
-// SPMI PMIC arbiter v5. Every constant, the command encoding, the ownership decode and the poll loop
-// live in package/common/qcom/DaguSpmiV5.h -- one copy shared with the other PMIC readers/writers in
-// this tree, so this module owns no arbiter arithmetic and cannot drift from them. What is left here
-// is the board half: the window bases (the header's DAGU_SPMI_V5_*_BASE/BYTES, taken from this
-// board's device tree), the four MMIO primitives the bus struct wants, and the ownership gate that
-// decides whether a write channel may be opened at all.
-
-// ---- MMIO primitives for DaguSpmiV5Bus. The windows are mapped kIOMapInhibitCache, so a plain
-// volatile access is the register access. fence() is OSSynchronizeIO(): the header calls it after the
-// command (and, for a write, after the data) so the posted register write is visible to the arbiter
-// before the first status poll -- exactly where the kernel's arbiter driver puts it. ----
-
-UINT32 spmiRead32(VOID *context, ADDRESS address)
-{
-    (VOID)context;
-    return *ADDR_TO_PTR(address, volatile UINT32);
-}
-
-VOID spmiWrite32(VOID *context, ADDRESS address, UINT32 value)
-{
-    (VOID)context;
-    *ADDR_TO_PTR(address, volatile UINT32) = value;
-}
-
-VOID spmiUDelay(VOID *context, UINT32 microseconds)
-{
-    (VOID)context;
-    IODelay(microseconds);
-}
-
-VOID spmiFence(VOID *context)
-{
-    (VOID)context;
-    OSSynchronizeIO();
-}
+// SPMI PMIC arbiter v5. Every constant, the command encoding, the ownership decode, the poll loop, the
+// window mapping and the transaction lock live in package/qcom/spmi/DaguSpmiV5.h/.cpp -- one shared bus
+// for every PMIC consumer in this tree. What is left here is the board half and the policy gates: the
+// PPID table of the four smb5 peripherals, the ownership check that decides whether the write window
+// may be used at all, and the whitelist hand-off to DaguChargingCore.h.
 
 // DaguSpmiV5Status -> the return codes the executor and the Step-1 mirror already speak: -110 for the
 // one timeout, -5 for every "the bus answered no". The status itself stays in bus.lastError, so a log
@@ -119,50 +87,12 @@ struct Periph {
     UINT8  owner;  // owning EE from the cnfg table; 0xFF = unknown
 };
 
-// One physical window, uncached: a register write must reach the arbiter, not a cache line.
-struct Window {
-    IOMemoryMap *mapping;
-    volatile UINT8 *va;
-};
-
-BOOL mapWindow(Window *window, UINT64 physical, UINT64 bytes, BOOL required)
-{
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
-        (IOPhysicalAddress)physical, (IOByteCount)bytes, kIODirectionNone);
-    if (memory == NULL) {
-        if (required) {
-            LOG_ERROR(TAG_CORE, CORE_POWER, "chg window phys=0x%llx bytes=0x%llx: descriptor failed\n",
-                      physical, bytes);
-        }
-        return false;
-    }
-    window->mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
-    memory->release();
-    window->va = window->mapping != NULL ? (volatile UINT8 *)window->mapping->getVirtualAddress()
-                                         : NULL;
-    if (window->va == NULL) {
-        if (required) {
-            LOG_ERROR(TAG_CORE, CORE_POWER, "chg window phys=0x%llx bytes=0x%llx: map failed\n",
-                      physical, bytes);
-        }
-        return false;
-    }
-    return true;
-}
-
 // ---------------------------------------------------------------------------------------------
 // Board state. POD only, zero-initialised by the loader (no static constructor in the archive).
-
-Window gCore;
-Window gCnfg;
-Window gObs;
-Window gChnls;
-
-// The shared arbiter bus (package/common/qcom/DaguSpmiV5.h). POD, zeroed by the loader; the window
-// bases are filled in from the mappings above and the callbacks are the four functions at the top of
-// this file. Every register access this module makes goes through it, so the command encoding, the
-// poll loop and the ownership gate are the ones the header's host tests already exercise.
-DaguSpmiV5Bus gBus;
+//
+// There is no bus and no window here any more: both are package/qcom/spmi/DaguSpmiV5.cpp's, reached
+// through daguSpmiV5SharedBus(), so the charger writer shares one mapping and one transaction lock with
+// the buttons poll and the smb5 mirror instead of racing them on the same observer channel.
 
 Periph gPeriph[] = {
     {0x1000u, 0x210u, -1, DAGU_SPMI_V5_OWNER_UNKNOWN},  // CHGR
@@ -208,14 +138,17 @@ const Periph *periphFor(UINT16 addr)
 
 // The read side of one peripheral register, through the shared bus. A channel that never resolved
 // answers -5 like any other bus refusal: refreshSample decides whether that costs one displayed field
-// or the whole cycle.
+// or the whole cycle. A bus that is not up at all answers the same -5: the caller cannot tell the two
+// apart, and neither should it -- both mean "no reading this cycle".
 INT32 readPeriph(const Periph *periph, UINT8 offset, UINT8 *value)
 {
-    if (periph == NULL || periph->apid < 0 || value == NULL) {
+    DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
+
+    if ((bus == NULL) || (periph == NULL) || (periph->apid < 0) || (value == NULL)) {
         return -5;
     }
-    if (!daguSpmiV5ReadByte(&gBus, (UINT32)periph->apid, (UINT32)offset, value)) {
-        return spmiStatusRc(gBus.lastError);
+    if (!daguSpmiV5ReadByte(bus, (UINT32)periph->apid, (UINT32)offset, value)) {
+        return spmiStatusRc(bus->lastError);
     }
     return 0;
 }
@@ -244,9 +177,13 @@ INT32 transportWrite(VOID *ctx, UINT16 addr, UINT8 value)
                  (UINT32)DAGU_SPMI_V5_OWNER_AP);
         return -5;
     }
-    if (!daguSpmiV5WriteByte(&gBus, (UINT32)periph->apid, periph->owner,
-                             (UINT32)(addr & 0x00FFu), value)) {
-        return spmiStatusRc(gBus.lastError);
+    DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
+    if (bus == NULL) {
+        return -5;
+    }
+    if (!daguSpmiV5WriteByte(bus, (UINT32)periph->apid, periph->owner, (UINT32)(addr & 0x00FFu),
+                             value)) {
+        return spmiStatusRc(bus->lastError);
     }
     return 0;
 }
@@ -647,48 +584,28 @@ extern "C" VOID dagu_charging_init(VOID)
         LOG_WARN(TAG_CORE, CORE_POWER, "chg: IOLockAlloc failed; cycles run unlocked\n");
     }
 
-    if (!mapWindow(&gCore, DAGU_SPMI_V5_CORE_BASE, DAGU_SPMI_V5_CORE_BYTES, true) ||
-        !mapWindow(&gObs, DAGU_SPMI_V5_OBSRVR_BASE, DAGU_SPMI_V5_OBSRVR_BYTES, true)) {
-        __atomic_store_n(&gStage, -4, __ATOMIC_RELEASE);  // -4: the arbiter windows themselves
-        LOG_ERROR(TAG_CORE, CORE_POWER, "chg: PMIC arbiter windows unavailable; driver idle\n");
+    // The four windows, the v5 check, the APID count and the transaction lock are the shared bus's
+    // (package/qcom/spmi/DaguSpmiV5.cpp): mapped once for the boot, so nothing here maps or releases
+    // anything. NULL means absent / not v5 / an APID count that cannot be walked.
+    DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
+    if (bus == NULL) {
+        __atomic_store_n(&gStage, -4, __ATOMIC_RELEASE);  // -4: the arbiter itself is unusable
+        LOG_ERROR(TAG_CORE, CORE_POWER,
+                  "chg: PMIC arbiter unavailable (absent, not v5, or bad APID count); driver idle\n");
         return;
     }
-    if (!mapWindow(&gCnfg, DAGU_SPMI_V5_CNFG_BASE, DAGU_SPMI_V5_CNFG_BYTES, false)) {
+    if (bus->cnfg == (ADDRESS)0) {
         // Without the ownership table a write cannot be proven legal, so the driver degrades to the
         // Step-1 role (read and report) instead of writing blind.
         LOG_WARN(TAG_CORE, CORE_POWER, "chg: no ownership table; writes stay off\n");
     }
-
-    // Hand the mappings to the shared bus. The callbacks are the four functions at the top of this
-    // file and `ee` is what the header's write gate compares the ownership word against.
-    daguSpmiV5BusReset(&gBus);
-    gBus.core = PTR_TO_ADDR(gCore.va);
-    gBus.obsrvr = PTR_TO_ADDR(gObs.va);
-    gBus.cnfg = (gCnfg.va != NULL) ? PTR_TO_ADDR(gCnfg.va) : (ADDRESS)0;
-    gBus.read32 = spmiRead32;
-    gBus.write32 = spmiWrite32;
-    gBus.udelay = spmiUDelay;
-    gBus.fence = spmiFence;
-    gBus.ee = DAGU_SPMI_V5_EE_AP;
-
-    // The header refuses a non-v5 arbiter (its offsets and 27-bit command only hold for v5) and a
-    // mapped-APID count it cannot walk, which is exactly the pair of checks this init needs.
-    if (!daguSpmiV5ReadVersion(&gBus, &gVersion)) {
-        __atomic_store_n(&gStage, -2, __ATOMIC_RELEASE);
-        LOG_ERROR(TAG_CORE, CORE_POWER, "chg: arbiter 0x%08x is not v5; layout unknown\n", gVersion);
-        return;
-    }
-    if (!daguSpmiV5RefreshApidCount(&gBus)) {
-        __atomic_store_n(&gStage, -2, __ATOMIC_RELEASE);
-        LOG_ERROR(TAG_CORE, CORE_POWER, "chg: arbiter reports an unusable APID count\n");
-        return;
-    }
-    gApids = gBus.apidCount;
+    gVersion = daguSpmiV5SharedVersion();
+    gApids = daguSpmiV5SharedApidCount();
 
     for (UINTN i = 0u; i < kPeriphCount; i++) {
         UINT32 apid = 0u;
         UINT32 owner = DAGU_SPMI_V5_OWNER_UNKNOWN;
-        if (daguSpmiV5FindApid(&gBus, gPeriph[i].ppid, &apid, &owner)) {
+        if (daguSpmiV5SharedFindApid(gPeriph[i].ppid, &apid, &owner)) {
             gPeriph[i].apid = (INT32)apid;
             gPeriph[i].owner = (UINT8)owner;
         } else {
@@ -705,15 +622,14 @@ extern "C" VOID dagu_charging_init(VOID)
 
     // Write capability needs the write window plus EE0 ownership of both writable peripherals. The
     // header's write gate repeats the ownership test on every byte, so an APID that changed owner
-    // (or a PPID that resolved to another EE's copy) can never get a byte into the FIFO.
+    // (or a PPID that resolved to another EE's copy) can never get a byte into the FIFO. This is the
+    // outer of the three refusals the module keeps; DaguChargingCore.h still owns the other two.
     BOOL armed = true;
-    if (!mapWindow(&gChnls, DAGU_SPMI_V5_CHNLS_BASE, DAGU_SPMI_V5_CHNLS_BYTES, false)) {
+    if (bus->chnls == (ADDRESS)0) {
         armed = false;
         LOG_WARN(TAG_CORE, CORE_POWER, "chg: write window unavailable; driver stays read-only\n");
-    } else {
-        gBus.chnls = PTR_TO_ADDR(gChnls.va);
     }
-    if (gBus.cnfg == (ADDRESS)0 || gPeriph[0].owner != DAGU_SPMI_V5_OWNER_AP ||
+    if (bus->cnfg == (ADDRESS)0 || gPeriph[0].owner != DAGU_SPMI_V5_OWNER_AP ||
         gPeriph[2].owner != DAGU_SPMI_V5_OWNER_AP) {
         armed = false;
         LOG_WARN(TAG_CORE, CORE_POWER,

@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* SM8250 Bluetooth Phase A probe for dagu (Xiaomi Pad 5 Pro 12.4).
  *
- * This file is the half that has hardware in it: three mappings (GCC, SE6, one 0x1000-byte TLMM
- * block per pad), the QUPv3 wrap0 vote, SE6's reset generator, the GENI UART programming and the
- * HCI exchange. Every decision -- which clock row, which divider, which bytes, whether an answer
- * is the right answer -- lives in DaguBtCore.h, which has no IOKit in it and is covered by
+ * This file is the half that has hardware in it: two mappings of its own (GCC and SE6), the QUPv3
+ * wrap0 vote, SE6's reset generator, the GENI UART programming and the HCI exchange. The pads are
+ * not a mapping of its own any more either: package/qcom/pinctrl owns them. The one hardware half
+ * it does NOT own is RPMh: the
+ * five module rails go through package/qcom/rpmh (dagu_qcom::QueryResource + SendActive), which is
+ * the tree's single authority for the AOP command database and for DRV-2's two leased Active TCS.
+ * Every decision -- which clock row, which divider, which bytes, whether an answer is the right
+ * answer -- lives in DaguBtCore.h, which has no IOKit in it and is covered by
  * package/Bluetooth/tests. Keeping the split there is what makes the host test meaningful: a wrong
  * frame or a wrong TLMM address fails on the host, not on a boot.
  *
@@ -45,10 +49,13 @@
  * and run a 3 s passive BLE scan. Its pure half lives in DaguBtPhaseB.h; nothing here runs it at
  * boot.
  *
- * Safety posture: read-modify-write only where a vote register is shared (0x52008 preserves the
- * bits the audio/touch/backlight votes already own; DRV-2's Active TCS 1 preserves the USB console's
- * TCS 0 and is the slot the ADSP proxy vote shares), no clock is ever gated off, no rail is ever
- * *disabled* -- the five
+ * Safety posture: no vote register is ever written whole. The QUP branches go through
+ * qcomGccVoteSet() (package/qcom/clk), which read-modify-writes the shared enable register and so
+ * preserves the bits the audio/touch/backlight votes already own -- and has no clear path at all;
+ * the pads go through qcomTlmmConfig() (package/qcom/pinctrl), an in-lock RMW of ctl[9:0]; the
+ * RPMh rail votes are one leased Active TCS
+ * transaction each, so they preserve whatever UsbDagu, the ADSP proxy vote or IRIS2 has in flight),
+ * no clock is ever gated off, no rail is ever *disabled* -- the five
  * votes only ask for a supply the module needs at a voltage this board's own DT already lists -- and
  * every poll is bounded. A failure leaves the SE where it was found as closely as the hardware
  * allows and never halts the boot.
@@ -70,7 +77,8 @@
 
 #include "DaguBtCore.h"
 #include "DaguBtHciTrace.h"
-#include "qcom/Sm8250Qcom.h"
+#include "qcom/clk/QcomClk.h"     /* qcomGccVoteSet: the one owner of the shared vote register */
+#include "qcom/pinctrl/QcomTlmm.h" /* qcomTlmmConfig/SetOut/ReadIn: the one owner of a pad */
 #include "DebugUtil/DebugUtil.h"
 
 #include "DaguBtPhaseB.h"
@@ -103,17 +111,11 @@ struct BtWindow {
     volatile UINT32  *va;
 };
 
-/* Pad indices, in the order the probe maps them. */
-/* Pad indices, in the order the probe maps them. Each index is a *role*, and the role->pin and
- * role->block tables beside it are built from DaguBtCore.h's DaguBtUartRole order (CTS 12, RTS 13,
- * TX 14, RX 15), so the ctl writes below land on the pad the SoC actually uses for that signal and
- * the log line names the same pad the hardware does. */
-constexpr UINT32 kPadTx = 0u;
-constexpr UINT32 kPadRx = 1u;
-constexpr UINT32 kPadCts = 2u;
-constexpr UINT32 kPadRts = 3u;
-constexpr UINT32 kPadReset = 4u;
-constexpr UINT32 kPadSwCtrl = 5u;
+/* The six pads this bring-up touches, each with the block address DaguBtCore.h pins for it. There
+ * is no index-by-role table any more: the pin controller takes (tile, gpio) and a role, so a role
+ * cannot point at another pad's window. These two arrays exist for one reason -- to prove the pin
+ * map still agrees with package/qcom/pinctrl before the first write -- and the host suite checks
+ * the same numbers independently. */
 constexpr UINT32 kPadCount = 6u;
 constexpr UINT32 kPadGpio[kPadCount] = {DAGU_BT_GPIO_UART_TX, DAGU_BT_GPIO_UART_RX,
                                         DAGU_BT_GPIO_UART_CTS, DAGU_BT_GPIO_UART_RTS,
@@ -125,10 +127,12 @@ constexpr UINT64 kPadPhys[kPadCount] = {
 
 BtWindow gGcc;
 BtWindow gSe6;
-BtWindow gPads[kPadCount];
-/* The two RPMh windows the rail vote needs (AOP command database + the AP's RSC drv-2). */
-BtWindow gCmdDb;
-BtWindow gRsc;
+/* No per-pad window and no pad mapping: package/qcom/pinctrl owns the 4 KiB page of every pad it
+ * programs (one mapping per page, kept for the life of the kext), which is also what makes the
+ * ctl read-modify-write single-owner. The block addresses below are still pinned here so a wrong
+ * pin row is caught before the first write. */
+/* Deliberately no RPMh windows here: the rail vote goes through package/qcom/rpmh, which owns the
+ * one map of DRV-2 (0x18220000) and of the AOP database (0x80860000). */
 
 /* The whole module state. POD on purpose; `bt.status` reads it, nothing else does. */
 struct BtState {
@@ -141,7 +145,7 @@ struct BtState {
     UINT32 parseStatus;   /* DAGU_BT_PARSE_* for the last event */
 
     UINT32 voteBefore;
-    UINT32 voteFabric;   /* 0x52008 after the wrap0 fabric bits, before SE6's own */
+    UINT32 voteFabric;   /* the vote register after the wrap0 fabric bits, before SE6's own */
     UINT32 voteReadback; /* read back right after that write */
     UINT32 voteAfter;
     UINT32 haltStatus;
@@ -404,7 +408,6 @@ UINT32 gBusy;
 
 constexpr UINT32 kSe6WindowBytes = DAGU_BT_SE6_WINDOW_BYTES;
 constexpr UINT32 kGccWindowBytes = DAGU_GCC_SIZE;
-constexpr UINT32 kPadWindowBytes = DAGU_TLMM_GPIO_STRIDE;
 
 /* ---------------------------------------------------------------------------------------------
  * MMIO and small helpers.
@@ -493,9 +496,8 @@ const CHAR8 *triggerName(BOOL fromBoot)
 /* ---------------------------------------------------------------------------------------------
  * Stage 2: pads.
  * ------------------------------------------------------------------------------------------- */
-BOOL mapPads(VOID)
+BOOL verifyPadMap(VOID)
 {
-    BOOL ok = true;
     for (UINT32 i = 0u; i < kPadCount; i++) {
         const UINT64 phys = daguBtGpioPhys(kPadGpio[i]);
         if (phys != kPadPhys[i]) {
@@ -507,25 +509,38 @@ BOOL mapPads(VOID)
                       (unsigned long long)kPadPhys[i], (unsigned long long)phys);
             return false;
         }
-        if (!mapWindow(&gPads[i], phys, (UINT64)kPadWindowBytes)) {
+        /* Reach the pad once through the pin controller: this is what maps its 4 KiB page, and a
+         * page that cannot be reached is the same refusal the probe used to make when it mapped
+         * the blocks itself (stage 0, outcome=no-window). Read-only: nothing is written here. */
+        UINT32 ctl = 0u;
+        if (!qcomTlmmReadCtl(QCOM_TLMM_NORTH, kPadGpio[i], &ctl)) {
             LOG_ERROR(TAG_BLUETOOTH, BT_CORE, "gpio%u pad 0x%llx not mapped\n",
                       (unsigned)kPadGpio[i], (unsigned long long)phys);
-            ok = false;
+            return false;
         }
     }
-    return ok;
+    return true;
 }
 
-/* Write a pad's ctl word and count a readback that does not match (a muxed pad that reads back
- * another function is the clearest possible sign that the pin is owned by something else). */
-VOID writePadCtl(UINT32 pad, UINT32 cfg, const CHAR8 *what)
+/* Program one pad through package/qcom/pinctrl (an in-lock read-modify-write of ctl[9:0], so the
+ * egpio/reserved bits above bit 9 survive) and count a readback that does not agree with the word
+ * DaguBtCore.h's pin table asks for. A muxed pad that reads back another function is the clearest
+ * possible sign that the pin is owned by something else. `expected` is that encoded word; only the
+ * writable field is compared, because the high bits are not ours to decide. */
+VOID applyPad(UINT32 gpio, UINT32 func, UINT32 pull, UINT32 driveCode, BOOL output, UINT32 expected,
+              const CHAR8 *what)
 {
-    wr(gPads[pad], DAGU_TLMM_CTL, cfg);
-    const UINT32 readback = rd(gPads[pad], DAGU_TLMM_CTL);
-    if (readback != cfg) {
+    if (!qcomTlmmConfig(QCOM_TLMM_NORTH, gpio, func, pull, driveCode, output)) {
         gState.padCfgBad++;
-        LOG_WARN(TAG_BLUETOOTH, BT_CORE, "gpio%u %s ctl wrote 0x%08x read 0x%08x\n",
-                 (unsigned)kPadGpio[pad], what, (unsigned)cfg, (unsigned)readback);
+        LOG_WARN(TAG_BLUETOOTH, BT_CORE, "gpio%u %s ctl not programmed\n", (unsigned)gpio, what);
+        return;
+    }
+    UINT32 readback = 0u;
+    if (!qcomTlmmReadCtl(QCOM_TLMM_NORTH, gpio, &readback) ||
+        (readback & QCOM_TLMM_CFG_MASK) != (expected & QCOM_TLMM_CFG_MASK)) {
+        gState.padCfgBad++;
+        LOG_WARN(TAG_BLUETOOTH, BT_CORE, "gpio%u %s ctl wrote 0x%08x read 0x%08x\n", (unsigned)gpio,
+                 what, (unsigned)expected, (unsigned)readback);
     }
 }
 
@@ -538,10 +553,14 @@ VOID configureUartPads(VOID)
     const UINT32 rxCfg = daguBtPinCfgUartRx();
     const UINT32 ctsCfg = daguBtPinCfgUartCts();
     const UINT32 rtsCfg = daguBtPinCfgUartRts();
-    writePadCtl(kPadTx, txCfg, "uart-tx");
-    writePadCtl(kPadRx, rxCfg, "uart-rx");
-    writePadCtl(kPadCts, ctsCfg, "uart-cts");
-    writePadCtl(kPadRts, rtsCfg, "uart-rts");
+    applyPad(DAGU_BT_GPIO_UART_TX, DAGU_BT_PIN_FUNC_QUP6, QCOM_TLMM_PULL_NONE, 0u, false, txCfg,
+             "uart-tx");
+    applyPad(DAGU_BT_GPIO_UART_RX, DAGU_BT_PIN_FUNC_QUP6, QCOM_TLMM_PULL_UP, 0u, false, rxCfg,
+             "uart-rx");
+    applyPad(DAGU_BT_GPIO_UART_CTS, DAGU_BT_PIN_FUNC_QUP6, QCOM_TLMM_PULL_DOWN, 0u, false, ctsCfg,
+             "uart-cts");
+    applyPad(DAGU_BT_GPIO_UART_RTS, DAGU_BT_PIN_FUNC_QUP6, QCOM_TLMM_PULL_NONE, 0u, false, rtsCfg,
+             "uart-rts");
     LOG_DEBUG(TAG_BLUETOOTH, BT_CORE,
               "uart pads cts/rts/tx/rx %u/%u/%u/%u -> qup6 func %u "
               "ctl=0x%08x/0x%08x/0x%08x/0x%08x\n",
@@ -566,17 +585,29 @@ VOID configureUartPads(VOID)
  * high while the module is meant to be held in reset (the same order pulseReset() relies on). */
 VOID holdBtResetLow(VOID)
 {
-    wr(gPads[kPadReset], DAGU_TLMM_IO, daguBtGpioOutWord(false));
-    writePadCtl(kPadReset, daguBtPinCfgReset(), "bt-reset-hold");
+    /* The latch first, then the output driver: qcomTlmmSetOut() writes IO bit 1 while the pad is
+     * still an input, so it cannot glitch high when qcomTlmmConfig() raises OE. */
+    if (!qcomTlmmSetOut(QCOM_TLMM_NORTH, DAGU_BT_GPIO_RESET, false)) {
+        gState.padCfgBad++;
+        LOG_WARN(TAG_BLUETOOTH, BT_CORE, "gpio%u bt-reset-hold latch not driven\n",
+                 (unsigned)DAGU_BT_GPIO_RESET);
+    }
+    applyPad(DAGU_BT_GPIO_RESET, DAGU_BT_PIN_FUNC_GPIO, QCOM_TLMM_PULL_NONE, 0u, true,
+             daguBtPinCfgReset(), "bt-reset-hold");
     LOG_INFO(TAG_BLUETOOTH, BT_CORE, "bt-reset gpio%u held low from before the rail vote\n",
              (unsigned)DAGU_BT_GPIO_RESET);
 }
 
 VOID configureSwCtrlPad(VOID)
 {
-    writePadCtl(kPadSwCtrl, daguBtPinCfgSwCtrl(), "sw-ctrl");
-    gState.swCtrlCtl = rd(gPads[kPadSwCtrl], DAGU_TLMM_CTL);
-    gState.swCtrlIo = rd(gPads[kPadSwCtrl], DAGU_TLMM_IO);
+    applyPad(DAGU_BT_GPIO_SW_CTRL, DAGU_BT_PIN_FUNC_GPIO, QCOM_TLMM_PULL_NONE, 0u, false,
+             daguBtPinCfgSwCtrl(), "sw-ctrl");
+    gState.swCtrlCtl = 0u;
+    (void)qcomTlmmReadCtl(QCOM_TLMM_NORTH, DAGU_BT_GPIO_SW_CTRL, &gState.swCtrlCtl);
+    BOOL high = true;
+    gState.swCtrlIo = qcomTlmmReadIn(QCOM_TLMM_NORTH, DAGU_BT_GPIO_SW_CTRL, &high)
+                          ? (high ? QCOM_TLMM_IO_IN : 0u)
+                          : 0u;
     gState.swCtrlLevel = daguBtGpioLevel(gState.swCtrlIo);
 }
 /* Stage 5: release the QCA6390 from reset. The line is already a driven output held low since stage
@@ -588,15 +619,28 @@ VOID configureSwCtrlPad(VOID)
  * 150 ms after EN high before its first command (hci_qca.c:509-513). This probe waits 160 ms. */
 VOID pulseReset(VOID)
 {
-    wr(gPads[kPadReset], DAGU_TLMM_IO, daguBtGpioOutWord(false));
-    writePadCtl(kPadReset, daguBtPinCfgReset(), "bt-reset");
+    if (!qcomTlmmSetOut(QCOM_TLMM_NORTH, DAGU_BT_GPIO_RESET, false)) {
+        gState.padCfgBad++;
+        LOG_WARN(TAG_BLUETOOTH, BT_CORE, "gpio%u bt-reset latch low not driven\n",
+                 (unsigned)DAGU_BT_GPIO_RESET);
+    }
+    applyPad(DAGU_BT_GPIO_RESET, DAGU_BT_PIN_FUNC_GPIO, QCOM_TLMM_PULL_NONE, 0u, true,
+             daguBtPinCfgReset(), "bt-reset");
     IOSleep(DAGU_BT_RESET_LOW_MS);
 
-    wr(gPads[kPadReset], DAGU_TLMM_IO, daguBtGpioOutWord(true));
+    if (!qcomTlmmSetOut(QCOM_TLMM_NORTH, DAGU_BT_GPIO_RESET, true)) {
+        gState.padCfgBad++;
+        LOG_WARN(TAG_BLUETOOTH, BT_CORE, "gpio%u bt-reset latch high not driven\n",
+                 (unsigned)DAGU_BT_GPIO_RESET);
+    }
     IOSleep(DAGU_BT_RESET_SETTLE_MS);
 
-    gState.resetCtl = rd(gPads[kPadReset], DAGU_TLMM_CTL);
-    gState.resetIo = rd(gPads[kPadReset], DAGU_TLMM_IO);
+    gState.resetCtl = 0u;
+    (void)qcomTlmmReadCtl(QCOM_TLMM_NORTH, DAGU_BT_GPIO_RESET, &gState.resetCtl);
+    BOOL resetHigh = true;
+    gState.resetIo = qcomTlmmReadIn(QCOM_TLMM_NORTH, DAGU_BT_GPIO_RESET, &resetHigh)
+                         ? (resetHigh ? QCOM_TLMM_IO_IN : 0u)
+                         : 0u;
     gState.resetPulsed = 1u;
     LOG_INFO(TAG_BLUETOOTH, BT_CORE,
              "bt-reset gpio%u low +%u ms, high, settle %u ms (ctl=0x%08x)\n",
@@ -614,163 +658,61 @@ VOID pulseReset(VOID)
  * then runs its GPIO sequence, and refs/.../J716fWcnProbe.cpp:355-400 votes the same rail set over
  * RPMh before touching BT_EN.
  *
- * The vote is an RPMh aggregated active-set request, the same one
- * package/UsbDagu/DaguUsbCdc.cpp:767-971 and package/Audio/dsp/DaguRpmhVote.cpp:268-331 already
- * run on this board. The rail list, voltages and register offsets are in DaguBtCore.h §5/§5b.
+ * The vote is a sequence of RPMh Active-set transactions, the same ones
+ * package/UsbDagu/DaguUsbCdc.cpp:700-760 and package/Audio/dsp/DaguRpmhVote.cpp:268-331 already
+ * run on this board -- through the shared module, so this probe no longer maps
+ * 0x18220000/0x80860000 or claims TCS 1. The rail list and voltages stay in DaguBtCore.h §5/§5b.
  * ------------------------------------------------------------------------------------------- */
 
-/* The command database is read into a bounded image so the pure lookup in DaguBtCore.h can take a
- * plain pointer: no cast away from `volatile`, and a torn read of a whole entry is impossible
- * because the copy happens before any lookup. 8 KiB is four times the largest database this SoC
- * ships (a few dozen 24-byte entries); an entry that claims to live past it is reported CORRUPT
- * rather than chased. */
-constexpr UINTN kCmdDbImageBytes = 8192u;
-UINT8 gCmdDbImage[kCmdDbImageBytes];
-
-BOOL mapRpmhWindows(VOID)
-{
-    if (gRsc.va == nullptr &&
-        !mapWindow(&gRsc, DAGU_BT_RSC_DRV_BASE, DAGU_BT_RSC_DRV_SIZE)) {
-        LOG_WARN(TAG_BLUETOOTH, BT_CORE, "RSC drv window 0x%llx not mapped, no rail vote\n",
-                 (unsigned long long)DAGU_BT_RSC_DRV_BASE);
-        return false;
-    }
-    if (gCmdDb.va == nullptr &&
-        !mapWindow(&gCmdDb, DAGU_BT_CMD_DB_BASE, DAGU_BT_CMD_DB_SIZE)) {
-        LOG_WARN(TAG_BLUETOOTH, BT_CORE, "AOP command database 0x%llx not mapped\n",
-                 (unsigned long long)DAGU_BT_CMD_DB_BASE);
-        return false;
-    }
-    /* Both windows again, explicitly: the copy below walks the AOP database through a raw pointer,
-     * so a map that answered true but left no `va` would be the one dereference rd()/wr() cannot
-     * cover. */
-    if (!windowMapped(gRsc) || !windowMapped(gCmdDb)) {
-        return false;
-    }
-    for (UINTN i = 0u; i < kCmdDbImageBytes; i++) {
-        gCmdDbImage[i] = reinterpret_cast<volatile const UINT8 *>(gCmdDb.va)[i];
-    }
-    return true;
-}
-
-/* One active-only request through DRV-2's TCS DAGU_BT_RSC_TCS_INDEX. The order is the kernel's
- * __tcs_buffer_write + rpmh_rsc_send_data and is byte-for-byte the one the other two voters use:
- * arm the TCS's completion IRQ, clear control and the stale latch, program the commands and their
- * wait mask, enable them, raise AMC mode, trigger, then poll IRQ_STATUS *inside* the TCS region at
- * rsc + 0x0D04 (rsc + 0x04 is not the latch and always reads 0). */
-INT32 rpmhSendActive(const UINT32 *addrs, const UINT32 *vals, UINT32 count)
-{
-    constexpr UINT32 kMaxCommands = 4u;
-    if (addrs == nullptr || vals == nullptr || count == 0u || count > kMaxCommands) {
-        return -22;
-    }
-    if (gRsc.va == nullptr) {
-        return -19;
-    }
-
-    const UINT32 tcsMask = 1u << DAGU_BT_RSC_TCS_INDEX;
-    const UINT32 tcsBase = DAGU_BT_RSC_TCS_OFFSET + DAGU_BT_RSC_TCS_STRIDE * DAGU_BT_RSC_TCS_INDEX;
-
-    /* This TCS is shared with the ADSP proxy vote (see DaguBtCore.h §5b for why there is no free
-     * Active slot on this board). A request that is still in flight -- CMD_ENABLE or
-     * WAIT_FOR_COMPLETE non-zero -- belongs to somebody else, and clearing it would drop their vote.
-     * Wait it out for a few milliseconds and otherwise report EBUSY with the TCS untouched. */
-    for (UINT32 i = 0u; i < 1000u; i++) {
-        const UINT32 busy = rd(gRsc, tcsBase + DAGU_BT_RSC_CMD_ENABLE) |
-                            rd(gRsc, tcsBase + DAGU_BT_RSC_WAIT_FOR_COMPLETE);
-        if (busy == 0u) {
-            break;
-        }
-        if (i == 999u) {
-            LOG_WARN(TAG_BLUETOOTH, BT_CORE,
-                     "RSC TCS %u still busy (enable=0x%08x wait=0x%08x), not stealing it\n",
-                     (unsigned)DAGU_BT_RSC_TCS_INDEX,
-                     (unsigned)rd(gRsc, tcsBase + DAGU_BT_RSC_CMD_ENABLE),
-                     (unsigned)rd(gRsc, tcsBase + DAGU_BT_RSC_WAIT_FOR_COMPLETE));
-            return -16;
-        }
-        IODelay(DAGU_BT_RSC_POLL_DELAY_US);
-    }
-
-    /* 1. Arm this TCS's completion bit without disturbing the others (USB owns 0, we share 1). */
-    wr(gRsc, DAGU_BT_RSC_TCS_OFFSET + DAGU_BT_RSC_IRQ_ENABLE,
-          rd(gRsc, DAGU_BT_RSC_TCS_OFFSET + DAGU_BT_RSC_IRQ_ENABLE) | tcsMask);
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    /* 2. Drop control and any completion latch left over from a previous request. */
-    wr(gRsc, tcsBase + DAGU_BT_RSC_CONTROL, 0u);
-    wr(gRsc, DAGU_BT_RSC_TCS_OFFSET + DAGU_BT_RSC_IRQ_CLEAR, tcsMask);
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    UINT32 cmdEnable = 0u;
-    UINT32 cmdComplete = 0u;
-    for (UINT32 c = 0u; c < count; c++) {
-        const UINT32 cmdBase = tcsBase + DAGU_BT_RSC_CMD_STRIDE * c;
-        wr(gRsc, cmdBase + DAGU_BT_RSC_CMD_MSGID, DAGU_BT_RSC_MSGID);
-        wr(gRsc, cmdBase + DAGU_BT_RSC_CMD_ADDR, addrs[c]);
-        wr(gRsc, cmdBase + DAGU_BT_RSC_CMD_DATA, vals[c]);
-        cmdEnable |= 1u << c;
-        cmdComplete |= 1u << c;
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-    wr(gRsc, tcsBase + DAGU_BT_RSC_WAIT_FOR_COMPLETE, cmdComplete);
-    wr(gRsc, tcsBase + DAGU_BT_RSC_CMD_ENABLE, cmdEnable);
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    /* 3. AMC mode, then enable+trigger. The two writes must not be merged by the memory system. */
-    wr(gRsc, tcsBase + DAGU_BT_RSC_CONTROL, DAGU_BT_RSC_AMC_ENABLE);
-    __asm__ volatile("dsb sy" ::: "memory");
-    wr(gRsc, tcsBase + DAGU_BT_RSC_CONTROL, DAGU_BT_RSC_AMC_ENABLE | DAGU_BT_RSC_AMC_TRIGGER);
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    BOOL done = false;
-    for (UINT32 i = 0u; i < DAGU_BT_RSC_POLL_TRIES; i++) {
-        if ((rd(gRsc, DAGU_BT_RSC_TCS_OFFSET + DAGU_BT_RSC_IRQ_STATUS) & tcsMask) != 0u) {
-            done = true;
-            break;
-        }
-        IODelay(DAGU_BT_RSC_POLL_DELAY_US);
-    }
-
-    /* 4. Reclaim the TCS whether it completed or not: a left-set CMD_ENABLE makes the next user of
-     * this slot report "incomplete". */
-    wr(gRsc, DAGU_BT_RSC_TCS_OFFSET + DAGU_BT_RSC_IRQ_CLEAR, tcsMask);
-    wr(gRsc, tcsBase + DAGU_BT_RSC_CONTROL, 0u);
-    wr(gRsc, tcsBase + DAGU_BT_RSC_CMD_ENABLE, 0u);
-    wr(gRsc, tcsBase + DAGU_BT_RSC_WAIT_FOR_COMPLETE, 0u);
-    __asm__ volatile("dsb sy" ::: "memory");
-    return (done != false) ? 0 : -110;
-}
+/* There is no private RSC window and no private database mirror here any more. The shared module
+ * (package/qcom/rpmh/DaguRpmh.h) owns the one map of DRV-2 (0x18220000) and of the AOP database
+ * (0x80860000), leases one of the two Active TCS per transaction under its own lock, and writes
+ * max(all clients) per ARC rail. This probe asks it two questions per rail: "what is smpa6's RPMh
+ * address?" (dagu_qcom::QueryResource) and "put these three words on the wire"
+ * (dagu_qcom::SendActive). Nothing below names a TCS, a register stride or a poll budget -- that is
+ * the point of the move: three drivers each owning one pinned slot was the bug, not the design.
+ */
 
 /* Ask for one rail: mode, voltage, enable -- in that order, exactly as rpmh-regulator.c does and as
- * refs/.../J716fWcnProbe.cpp:326-352 votes the same resources. */
+ * refs/.../J716fWcnProbe.cpp:326-352 votes the same resources. The return value keeps v150's
+ * semantics because `bt.status` prints it: 0 on success, a DAGU_BT_CMDDB_* code when the resource
+ * is not in the database, and (UINT32)(-rc) for a transaction failure (-16 both Active TCS busy,
+ * -110 the completion latch never rose, -22 a refused argument). */
 UINT32 voteRail(UINT32 rail)
 {
-    UINT32 addr = 0u;
-    const UINT32 found = daguBtCmdDbLookup(gCmdDbImage, kCmdDbImageBytes, daguBtRailName(rail),
-                                           &addr);
-    gState.railAddr[rail] = addr;
-    if (found != DAGU_BT_CMDDB_OK) {
+    dagu_qcom::RpmhResource resource;
+    const INT32 found = dagu_qcom::QueryResource(daguBtRailName(rail), &resource);
+    if (found != dagu_qcom::kRpmhOk || resource.addr == 0u) {
+        const UINT32 status = daguBtCmdDbStatusForRpmh(found);
+        gState.railAddr[rail] = 0u;
         if (gState.cmdDbStatus == DAGU_BT_CMDDB_OK) {
-            gState.cmdDbStatus = found;
+            gState.cmdDbStatus = status;
         }
         LOG_WARN(TAG_BLUETOOTH, BT_CORE, "rail %s: no RPMh address (cmd-db status %u)\n",
-                 daguBtRailName(rail), (unsigned)found);
-        return found;
+                 daguBtRailName(rail), (unsigned)status);
+        return status;
     }
+    gState.railAddr[rail] = resource.addr;
 
     UINT32 addrs[3];
     UINT32 vals[3];
-    daguBtRailVoteWords(addr, daguBtRailMillivolts(rail), addrs, vals);
-    const INT32 rc = rpmhSendActive(addrs, vals, 3u);
+    daguBtRailVoteWords(resource.addr, daguBtRailMillivolts(rail), addrs, vals);
+    /* One Active TCS transaction; the array order is the order the words reach the hardware. */
+    const dagu_qcom::RpmhCmd cmds[3] = {
+        dagu_qcom::RpmhCmd(addrs[0], vals[0], TRUE),
+        dagu_qcom::RpmhCmd(addrs[1], vals[1], TRUE),
+        dagu_qcom::RpmhCmd(addrs[2], vals[2], TRUE),
+    };
+    const INT32 rc = dagu_qcom::SendActive(cmds, 3u);
     if (rc != 0) {
         LOG_WARN(TAG_BLUETOOTH, BT_CORE, "rail %s (0x%08x, %u mV): vote failed rc=%d\n",
-                 daguBtRailName(rail), (unsigned)addr, (unsigned)daguBtRailMillivolts(rail),
-                 (int)rc);
+                 daguBtRailName(rail), (unsigned)resource.addr,
+                 (unsigned)daguBtRailMillivolts(rail), (int)rc);
         return (UINT32)(-rc);
     }
     LOG_DEBUG(TAG_BLUETOOTH, BT_CORE, "rail %s (0x%08x) = %u mV, HPM, enabled\n",
-              daguBtRailName(rail), (unsigned)addr, (unsigned)daguBtRailMillivolts(rail));
+              daguBtRailName(rail), (unsigned)resource.addr,
+              (unsigned)daguBtRailMillivolts(rail));
     return 0u;
 }
 
@@ -786,16 +728,30 @@ BOOL powerModule(VOID)
     gState.cmdDbStatus = DAGU_BT_CMDDB_OK;
     gState.rscDrvId = 0u;
 
-    if (!mapRpmhWindows()) {
+    /* One shared module, one set of windows. Init() maps DRV-2 (and the cmd-db, lazily) once and
+     * keeps the maps in .bss; GetStats() reports what it actually got, which is exactly what this
+     * probe used to discover by mapping the same two blocks a second time. */
+    const INT32 initRc = dagu_qcom::Init();
+    dagu_qcom::RpmhStats stats;
+    dagu_qcom::GetStats(&stats);
+    if (initRc != dagu_qcom::kRpmhOk || !stats.rscReady) {
+        LOG_WARN(TAG_BLUETOOTH, BT_CORE,
+                 "RSC drv window 0x%llx not mapped (init=%d), no rail vote\n",
+                 (unsigned long long)dagu_qcom::kAppsRscDrv2Phys, (int)initRc);
         return false;
     }
-    gState.rscDrvId = rd(gRsc, 0u);
+    if (!stats.cmdDbReady) {
+        LOG_WARN(TAG_BLUETOOTH, BT_CORE, "AOP command database 0x%llx not mapped\n",
+                 (unsigned long long)dagu_qcom::kCmdDbPhys);
+        return false;
+    }
+    gState.rscDrvId = stats.rscDrvId;
 
-    /* The TCS register geometry depends on the DRV's own id: rpmh-rsc.c (and the reference's
-     * qcom_rsc_layout(), refs/.../input/J716fQcomRpmh.c:53-57) uses a 20-byte command stride and
-     * the wait/control/enable offsets at 0x10/0x14/0x1c for DRV ids below 3, and a 24-byte stride
-     * with 0x20/0x24/0x28 for the rest. This board's rsc@18200000 drv-2 reports 2, which is the
-     * geometry below; anything else would be programmed wrongly, so refuse instead of guessing. */
+    /* The transaction geometry is the shared module's now (one layout for the whole tree), but the
+     * DRV id is still worth reporting and still worth refusing on: rpmh-rsc.c uses a 20-byte
+     * command stride and wait/control/enable at 0x10/0x14/0x1c for DRV ids below 3, and a 24-byte
+     * stride with 0x20/0x24/0x28 for the rest. This board's rsc@18200000 drv-2 reports 2; an id
+     * this tree has never been validated on is refused instead of guessed at. */
     const UINT32 drvIdField = (gState.rscDrvId >> 16) & 0xffu;
     if (drvIdField >= 3u) {
         LOG_ERROR(TAG_BLUETOOTH, BT_CORE,
@@ -860,14 +816,16 @@ BOOL programSe6Clock(VOID)
      * which is the clock whose prepare/enable programs this RCG. Voting the fabric first means the
      * RCG is never poked while the wrapper it belongs to has no fabric clock.
      *
-     * One read-modify-write for the four fabric bits, a second one for SE6's branch so the branch
-     * is enabled only after the RCG holds its new rate. Nothing is ever cleared: 0x52008 is shared
-     * with the audio, touch and fingerprint votes. */
+     * One vote for the four fabric bits, a second one for SE6's branch so the branch is enabled
+     * only after the RCG holds its new rate. Both go through qcomGccVoteSet() (package/qcom/clk):
+     * one owner of the read-modify-write, a post-write readback that is part of the sequence, and
+     * no clear path at all -- the register is shared with the audio, touch and Wi-Fi votes. */
     gState.voteBefore = rd(gGcc, DAGU_BT_GCC_SE6_CLK_EN_REG);
     gState.voteFabric = gState.voteBefore | DAGU_BT_GCC_WRAP0_FABRIC_VOTE;
-    wr(gGcc, DAGU_BT_GCC_SE6_CLK_EN_REG, gState.voteFabric);
-    gState.voteReadback = rd(gGcc, DAGU_BT_GCC_SE6_CLK_EN_REG);
-    if ((gState.voteReadback & DAGU_BT_GCC_WRAP0_FABRIC_VOTE) != DAGU_BT_GCC_WRAP0_FABRIC_VOTE) {
+    const BOOL fabricVoted =
+        qcomGccVoteSet(QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE, DAGU_BT_GCC_WRAP0_FABRIC_VOTE,
+                       &gState.voteReadback);
+    if (!fabricVoted) {
         LOG_WARN(TAG_BLUETOOTH, BT_CORE, "wrap0 fabric vote did not land: 0x%08x -> 0x%08x\n",
                  (unsigned)gState.voteBefore, (unsigned)gState.voteReadback);
     }
@@ -931,9 +889,15 @@ BOOL programSe6Clock(VOID)
     wr(gGcc, DAGU_BT_GCC_RCG_SE6 + DAGU_BT_RCG_CMD_REG,
        daguBtRcgCmdClearForceEnable(rd(gGcc, DAGU_BT_GCC_RCG_SE6 + DAGU_BT_RCG_CMD_REG)));
 
-    /* Step 5: SE6's own branch, bit 16 of the same vote register. */
-    gState.voteAfter = gState.voteReadback | DAGU_BT_GCC_WRAP0_S6_CLK_EN;
-    wr(gGcc, DAGU_BT_GCC_SE6_CLK_EN_REG, gState.voteAfter);
+    /* Step 5: SE6's own branch, bit 16 of the same vote register -- the same entry point as the
+     * fabric vote, so the register has one owner and this write cannot drop a neighbour's bit. */
+    const BOOL se6Voted = qcomGccVoteSet(QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE,
+                                        DAGU_BT_GCC_WRAP0_S6_CLK_EN, &gState.voteAfter);
+    if (!se6Voted) {
+        gState.voteAfter = gState.voteReadback | DAGU_BT_GCC_WRAP0_S6_CLK_EN;
+        LOG_WARN(TAG_BLUETOOTH, BT_CORE, "SE6 branch vote did not land: 0x%08x\n",
+                 (unsigned)gState.voteAfter);
+    }
 
     /* Branch halt: bit 31 of the halt register reads 1 while SE6's branch is off. */
     if (!waitBits(gGcc, DAGU_BT_GCC_SE6_HALT_REG, DAGU_BT_BRANCH_CLK_OFF, 0u,
@@ -1923,7 +1887,7 @@ VOID runProbe(BOOL fromBoot)
         gState.outcome = DAGU_BT_PROBE_NO_WINDOW;
         LOG_ERROR(TAG_BLUETOOTH, BT_CORE, "SE6 window 0x%llx not mapped\n",
                   (unsigned long long)DAGU_BT_SE6_BASE_PHYS);
-    } else if (!mapPads()) {
+    } else if (!verifyPadMap()) {
         gState.outcome = DAGU_BT_PROBE_NO_WINDOW;
     } else {
         gState.stage = 1u;

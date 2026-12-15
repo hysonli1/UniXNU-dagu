@@ -48,6 +48,11 @@ archives         = [
   "component:VirtioMmioBlock",
   "dagu/dagu-ufs-native.py",
   "dagu/dagu-common.py",
+  # Layer 1 bottom library (Wave 1): RPMh, the SPMI v5 arbiter, GCC, TLMM and the three GENI
+  # blocks -> build/dagu-qcom/libDaguQcom.a. It sits immediately after dagu-common.py because
+  # dagu-qcom.py refuses to build when a strong symbol it defines is also defined by
+  # libDaguCommon.a -- so the Layer 0 archive has to exist first.
+  "dagu/dagu-qcom.py",
   "dagu/dagu-gpu-kernel.py",
   "dagu/dagu-gpu-a650-gmu.py --no-carrier",
   "dagu/dagu-gpu-accelerator.py --no-carrier",

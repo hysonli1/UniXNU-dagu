@@ -8,11 +8,17 @@
 // own key handling (reset, bark, the boot loader's pull configuration) is untouched, and the poll loop cannot
 // disturb the power block that would otherwise reset the tablet mid-boot.
 //
+// The arbiter itself is package/qcom/spmi/DaguSpmiV5.h/.cpp: ONE shared bus (one mapping of core/cnfg/obsrvr/chnls,
+// one transaction lock, one PPID->APID search) that this reader, Sensors/qcom/DaguPmicPower, Power/charging and
+// Power/rtc all run through. That is what removed this board's `perr=4`: the keys and the smb5 mirror used to map
+// their own copies of the observer window and arm commands on the same channel with no mutual exclusion, so one
+// reader would occasionally consume the other's STATUS/DATA. Nothing in this file maps a window or encodes a
+// command any more.
+//
 // Sequence, once, at the thread's start:
-//   map      the arbiter's "core", "cnfg" and "obsrvr" windows (kona.dtsi:2901-2907), uncached;
-//   check    arbiter version in [0x50000000, 0x70000000): v5 is the layout this file is written against;
-//   resolve  PPID 0x008 (PON) and PPID 0x0C5 (GPIO6) to APIDs through the core's PPID->APID table, preferring the
-//            APID this EE owns when a PPID maps more than one;
+//   shared   daguSpmiV5SharedBus(): maps the four windows once, checks v5, reads the APID count, installs the lock;
+//   resolve  PPID 0x008 (PON) and PPID 0x0C5 (GPIO6) to APIDs through daguSpmiV5SharedFindApid(), which prefers
+//            the APID this EE owns when a PPID maps more than one;
 //   self-test GPIO6: TYPE == 0x10, EN_CTL bit 7 set, MODE_CTL a digital input, DIG_PULL_CTL logged;
 //   poll     both RT_STS registers every 10 ms, debounce three samples, report on change.
 //
@@ -23,13 +29,13 @@
 // Register facts and the decode/debounce live in DaguButtonsCore.h (host-tested); the HID side is
 // DaguHidInput::buttonSendLocked(), reached through the weak dagu_hid_button_send() so this archive links and runs
 // even when the digitizer was not built in.
-#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
-#include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread.h>
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
 #include "DaguButtonsCore.h"
+// package/qcom/spmi: the one shared SPMI v5 arbiter bus (mapping, transaction lock, PPID->APID search, byte read).
+#include "qcom/DaguSpmiV5.h"
 
 /* Defined by DaguHidInput.cpp. Weak: with no digitizer linked in, the keys still poll and log, and the archive
  * still links (the same pattern A650Publish.cpp uses for the accelerator entry points). */
@@ -37,92 +43,21 @@ extern "C" INT32 dagu_hid_button_send(UINT32 mask) __attribute__((weak_import));
 
 namespace {
 
-/* One physical window, uncached: a register read must reach the arbiter, and the answer must not be a cache line
- * left over from a previous transaction. */
-struct Window {
-    IOMemoryMap *mapping = nullptr;
-    volatile UINT8 *va = nullptr;
+/* One observer byte out of a peripheral, through the shared arbiter bus.
+ *
+ * The bus owns the observer window, the command encoding, the STATUS poll and the transaction lock;
+ * this module owns nothing but which APID and which register. Returns 0 on success, and the same
+ * negative errno-like codes the reference board and Linux use: -5 for a transaction the bus refused
+ * or that reported an error, -110 for a timeout (DONE never came). */
+INT32 read8(UINT32 apid, UINT8 address, UINT8 &value)
+{
+    DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
 
-    BOOL map(UINT64 physical, UINT64 bytes)
-    {
-        IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
-            (IOPhysicalAddress)physical, (IOByteCount)bytes, kIODirectionNone);
-        if (memory == nullptr) {
-            LOG_ERROR(TAG_CORE, CORE_BTN, "window phys=0x%llx bytes=0x%llx: descriptor failed\n", physical,
-                      bytes);
-            return false;
-        }
-        mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
-        memory->release();
-        va = mapping != nullptr ? (volatile UINT8 *)mapping->getVirtualAddress() : nullptr;
-        if (va == nullptr) {
-            LOG_ERROR(TAG_CORE, CORE_BTN, "window phys=0x%llx bytes=0x%llx: map failed\n", physical, bytes);
-            return false;
-        }
-        return true;
+    if (bus == NULL) return -5;
+    if (!daguSpmiV5ReadByte(bus, apid, (UINT32)address, &value)) {
+        return (bus->lastError == DAGU_SPMI_V5_ERR_TIMEOUT) ? -110 : -5;
     }
-};
-
-/* Device registers: the compiler must not fold two polls of STATUS into one, and the read must not be served
- * from anything but the mapping. */
-inline UINT32 rd(const volatile UINT8 *base, UINT32 offset)
-{
-    return *(const volatile UINT32 *)(base + offset);
-}
-
-inline void wr(volatile UINT8 *base, UINT32 offset, UINT32 value)
-{
-    *(volatile UINT32 *)(base + offset) = value;
-}
-
-/* One observer-channel byte read: PMIC_ARB_OP_EXT_READL with byte count 0, then poll STATUS until DONE. Returns 0
- * on success and a negative errno-like code otherwise (the reference board's read8 and Linux use the same shape:
- * -5 for a failed transaction, -110 for a timeout). */
-INT32 read8(volatile UINT8 *channel, UINT8 address, UINT8 &value)
-{
-    wr(channel, DAGU_SPMI_CMD,
-       DAGU_SPMI_CMD_EXT_READL | ((UINT32)address << DAGU_SPMI_CMD_ADDR_SHIFT));
-    /* The arbiter must see the command before the first status poll. */
-    OSSynchronizeIO();
-
-    for (UINT32 poll = 0; poll < DAGU_SPMI_MAX_POLLS; poll++) {
-        const UINT32 status = rd(channel, DAGU_SPMI_STATUS);
-        if ((status & DAGU_SPMI_STS_DONE) != 0u) {
-            if ((status & DAGU_SPMI_STS_ERR) != 0u) return -5;
-            value = (UINT8)rd(channel, DAGU_SPMI_RDATA0);
-            return 0;
-        }
-        IODelay(1);
-    }
-    return -110;
-}
-
-/* PPID -> APID over the core's PPID->APID table (pmic_arb_find_apid: entry = PPID << 8 for a valid channel).
- * Linux keeps the first entry and then prefers a later one owned by this EE; the ownership table lives in the
- * "cnfg" window at 0x700 + 4*apid. cnfg is optional: without it the first match is used, which is what the
- * reference board does. */
-INT32 findApid(const Window &core, const Window *cnfg, UINT32 count, UINT32 ppid)
-{
-    INT32 found = -1;
-    for (UINT32 apid = 0; apid < count; apid++) {
-        const UINT32 entry = rd(core.va, DAGU_SPMI_APID_MAP + 4u * apid);
-        if (entry == 0u) continue;   /* channel not mapped to any peripheral */
-        if (((entry >> DAGU_SPMI_PPID_SHIFT) & DAGU_SPMI_PPID_MASK) != ppid) continue;
-        if (found < 0) {
-            found = (INT32)apid;
-        }
-        if (cnfg == nullptr) continue;
-        if ((rd(cnfg->va, DAGU_SPMI_OWNERSHIP_MAP + 4u * apid) & DAGU_SPMI_OWNERSHIP_EE_MASK) == DAGU_SPMI_EE) {
-            return (INT32)apid;      /* this EE owns it: the arbiter will serve reads for it */
-        }
-    }
-    return found;
-}
-
-/* One observer channel: obsrvr + 0x10000 * ee + 0x80 * apid. */
-volatile UINT8 *observerChannel(const Window &observers, UINT32 apid)
-{
-    return observers.va + DAGU_SPMI_OBS_EE_BASE * DAGU_SPMI_EE + DAGU_SPMI_OBS_STRIDE * apid;
+    return 0;
 }
 
 /* [0] stage (1 mapped, 2 arbiter verified, 3 APIDs resolved, 4 GPIO6 verified, 5 polling; <0 failed),
@@ -161,44 +96,43 @@ VOID publish(UINT32 mask)
 
 VOID run(VOID *, wait_result_t)
 {
-    /* The mappings live for the boot: the thread never exits successfully, so there is nothing to unmap. */
-    Window core, cnfg, observers;
-    if (!core.map(DAGU_SPMI_CORE, DAGU_SPMI_CORE_BYTES) ||
-        !observers.map(DAGU_SPMI_OBSRVR, DAGU_SPMI_OBSRVR_BYTES)) {
+    /* The four windows, the v5 check, the APID count and the transaction lock are the shared bus's
+     * (package/qcom/spmi/DaguSpmiV5.cpp). It is mapped once for the boot, so there is nothing here to
+     * map and nothing to unmap; NULL means this board's arbiter is absent, is not the v5 this layout
+     * belongs to, or reports an APID count that cannot be walked. */
+    DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
+    if (bus == NULL) {
+        LOG_ERROR(TAG_CORE, CORE_BTN, "PMIC arbiter unavailable (absent, not v5, or bad APID count)\n");
         fail(1, -12);
         return;
     }
     /* Optional: only sharpens the APID choice, and a board whose cnfg window is absent still gets its keys. */
-    if (!cnfg.map(DAGU_SPMI_CNFG, DAGU_SPMI_CNFG_BYTES)) {
+    if (bus->cnfg == (ADDRESS)0) {
         LOG_WARN(TAG_CORE, CORE_BTN, "no ownership table; first APID match wins\n");
     }
     gButtonStats[0] = 1;
 
-    const UINT32 version = rd(core.va, DAGU_SPMI_VERSION);
-    const UINT32 count = rd(core.va, DAGU_SPMI_APID_COUNT) & DAGU_SPMI_APID_COUNT_MASK;
+    const UINT32 version = daguSpmiV5SharedVersion();
+    const UINT32 count = daguSpmiV5SharedApidCount();
     gButtonStats[3] = (INT32)version;
     gButtonStats[4] = (INT32)count;
-    if (version < DAGU_SPMI_VERSION_V5_MIN || version >= DAGU_SPMI_VERSION_V6_MIN) {
-        LOG_ERROR(TAG_CORE, CORE_BTN, "arbiter version 0x%08x is not v5; observer layout unknown\n",
-                  version);
-        fail(2, -19);
-        return;
-    }
-    if (count == 0u || count > DAGU_SPMI_MAX_APIDS) {
-        LOG_ERROR(TAG_CORE, CORE_BTN, "arbiter reports %u APIDs (limit %u)\n", count,
-                  DAGU_SPMI_MAX_APIDS);
-        fail(2, -19);
-        return;
-    }
     gButtonStats[0] = 2;
 
-    const INT32 ponApid = findApid(core, cnfg.va != nullptr ? &cnfg : nullptr, count, DAGU_PMIC_PON_PPID);
-    const INT32 gpioApid = findApid(core, cnfg.va != nullptr ? &cnfg : nullptr, count, DAGU_PMIC_GPIO6_PPID);
+    UINT32 ponApidValue = 0u;
+    UINT32 gpioApidValue = 0u;
+    UINT32 ponOwner = DAGU_SPMI_V5_OWNER_UNKNOWN;
+    UINT32 gpioOwner = DAGU_SPMI_V5_OWNER_UNKNOWN;
+    const BOOL havePon = daguSpmiV5SharedFindApid(DAGU_PMIC_PON_PPID, &ponApidValue, &ponOwner);
+    const BOOL haveGpio = daguSpmiV5SharedFindApid(DAGU_PMIC_GPIO6_PPID, &gpioApidValue, &gpioOwner);
+    const INT32 ponApid = havePon ? (INT32)ponApidValue : -1;
+    const INT32 gpioApid = haveGpio ? (INT32)gpioApidValue : -1;
     gButtonStats[1] = ponApid;
     gButtonStats[2] = gpioApid;
-    LOG_DEBUG(TAG_CORE, CORE_BTN, "arbiter=0x%08x ee=%u apids=%u pon_apid=%d gpio6_apid=%d\n", version,
-              DAGU_SPMI_EE, count, ponApid, gpioApid);
-    if (ponApid < 0 || gpioApid < 0) {
+    LOG_DEBUG(TAG_CORE, CORE_BTN,
+              "arbiter=0x%08x ee=%u apids=%u pon_apid=%d(own=%u) gpio6_apid=%d(own=%u)\n", version,
+              (UINT32)DAGU_SPMI_V5_EE_AP, count, ponApid, (UINT32)ponOwner, gpioApid,
+              (UINT32)gpioOwner);
+    if (!havePon || !haveGpio) {
         LOG_ERROR(TAG_CORE, CORE_BTN, "missing observer channel (pon=%d gpio6=%d)\n", ponApid,
                   gpioApid);
         fail(3, -19);
@@ -206,8 +140,10 @@ VOID run(VOID *, wait_result_t)
     }
     gButtonStats[0] = 3;
 
-    volatile UINT8 *pon = observerChannel(observers, (UINT32)ponApid);
-    volatile UINT8 *gpio = observerChannel(observers, (UINT32)gpioApid);
+    /* An APID, not a channel pointer: the bus derives the observer channel from it, so a change in the
+     * observer layout can never be applied here by halves. */
+    const UINT32 pon = ponApidValue;
+    const UINT32 gpio = gpioApidValue;
 
     /* Boot self-test of the volume+ pad. The firmware configures PM8150 GPIO6; this only reads it back, so a pad
      * that some earlier stage left as an output shows up here instead of as a key that never fires. */

@@ -10,153 +10,72 @@
 // Step 1 adds the control mirror (ICL/FCC/CC/override bytes) to that same pass: observing the
 // programming must not change it.
 //
+// The arbiter is package/qcom/spmi/DaguSpmiV5.h/.cpp: ONE shared bus (one mapping, one transaction
+// lock, one PPID->APID search) that this reader, Buttons, Power/charging and Power/rtc all run
+// through. It used to map its own copy of core/cnfg/obsrvr and walk the PPID->APID table itself, which
+// is how it ended up disagreeing with Buttons about the "cnfg" size and racing Buttons' key poll on the
+// same observer channel (the board's `perr=4`). Nothing here maps a window or encodes a command now.
+//
 // Sequence, once, on the first init or poll:
-//   map      the arbiter's "core", "cnfg" and "obsrvr" windows (kona.dtsi:2901-2907), uncached;
-//   check    arbiter version in [0x50000000, 0x70000000): v5 is what this board is, and the observer
-//            layout (0x80-byte channels, 27-bit command) only holds for it;
-//   resolve  PPID 0x210/0x211/0x213/0x215 to APIDs through the core's PPID->APID table, preferring
-//            the APID this EE owns when a PPID maps more than one, and record the owning EE that
-//            each peripheral's cnfg entry names (0 = this AP may write, 0xff = cannot say);
+//   shared   daguSpmiV5SharedBus(): maps the four windows once, checks v5, reads the APID count,
+//            installs the transaction lock;
+//   resolve  PPID 0x210/0x211/0x213/0x215 to APIDs through daguSpmiV5SharedFindApid(), which prefers
+//            the APID this EE owns when a PPID maps more than one and reports the owning EE that each
+//            peripheral's cnfg entry names (0 = this AP may write, 0xff = cannot say);
 //   read     the eight status bytes and the twelve control-mirror bytes (DaguPmicPowerCore.h), then
 //            decode both.
 //
 // The state is POD only and lives for the boot: the archive must carry no static C++ constructor, so
 // nothing here is a class with a nontrivial initializer. `dagu-sensors.py` proves that on the object
 // (no __mod_init_func entry, no __GLOBAL__sub_I_*).
-#include <IOKit/IODeviceMemory.h>
-#include <IOKit/IOLib.h>
-#include <IOKit/IOMemoryDescriptor.h>
-
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
 #include "DaguPmicPower.h"
 #include "DaguPmicPowerCore.h"
+// package/qcom/spmi: the one shared SPMI v5 arbiter bus (mapping, transaction lock, PPID->APID search).
+#include "qcom/DaguSpmiV5.h"
 
 namespace {
 
-/* One physical window, uncached: a register read must reach the arbiter, and the answer must not be a
- * cache line left over from a previous transaction. POD, zero-initialised by the loader. */
-struct Window {
-    IOMemoryMap *mapping;
-    volatile UINT8 *va;
-};
-
-inline UINT32 rd(const volatile UINT8 *base, UINT32 offset)
+/* One observer byte out of a peripheral, through the shared arbiter bus.
+ *
+ * The bus owns the observer window, the command encoding, the STATUS poll and the transaction lock;
+ * this module owns only which APID and which register. Returns 0 on success, -5 for a transaction the
+ * bus refused or the arbiter reported an error on, -110 for a timeout -- the two codes the reference
+ * board's read8 and Linux's spmi-pmic-arb already speak. */
+INT32 read8(UINT32 apid, UINT8 address, UINT8 *value)
 {
-    return *(const volatile UINT32 *)(base + offset);
-}
+    DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
 
-inline VOID wr(volatile UINT8 *base, UINT32 offset, UINT32 value)
-{
-    *(volatile UINT32 *)(base + offset) = value;
-}
-
-/* `required` windows are the ones without which there is nothing to read; the optional ones (cnfg) are
- * allowed to fail quietly so the caller can say what that costs in one WARN instead of an ERROR pair. */
-BOOL mapWindow(Window *window, UINT64 physical, UINT64 bytes, BOOL required)
-{
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
-        (IOPhysicalAddress)physical, (IOByteCount)bytes, kIODirectionNone);
-    if (memory == NULL) {
-        if (required) {
-            LOG_ERROR(TAG_SENSOR, SENSOR_PMIC, "window phys=0x%llx bytes=0x%llx: descriptor failed\n",
-                      physical, bytes);
-        }
-        return FALSE;
-    }
-    window->mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
-    memory->release();
-    window->va = window->mapping != NULL ? (volatile UINT8 *)window->mapping->getVirtualAddress() : NULL;
-    if (window->va == NULL) {
-        if (required) {
-            LOG_ERROR(TAG_SENSOR, SENSOR_PMIC, "window phys=0x%llx bytes=0x%llx: map failed\n", physical,
-                      bytes);
-        }
-        return FALSE;
-    }
-    return TRUE;
-}
-
-/* One observer-channel byte read: PMIC_ARB_OP_EXT_READL with byte count 0, then poll STATUS until
- * DONE. Returns 0 on success, -5 for a failed transaction and -110 for a timeout (the reference
- * board's read8 and Linux's spmi-pmic-arb use the same two codes). */
-INT32 read8(volatile UINT8 *channel, UINT8 address, UINT8 *value)
-{
-    if (channel == NULL) {
+    if ((bus == NULL) || (value == NULL)) {
         return -5;
     }
-    wr(channel, DAGU_SMB5_SPMI_CMD,
-       DAGU_SMB5_SPMI_CMD_EXT_READL | ((UINT32)address << DAGU_SMB5_SPMI_CMD_ADDR_SHIFT));
-    /* The arbiter must see the command before the first status poll. */
-    OSSynchronizeIO();
-
-    for (UINT32 poll = 0; poll < DAGU_SMB5_SPMI_MAX_POLLS; poll++) {
-        const UINT32 status = rd(channel, DAGU_SMB5_SPMI_STATUS);
-        if ((status & DAGU_SMB5_SPMI_STS_DONE) != 0u) {
-            if ((status & DAGU_SMB5_SPMI_STS_ERR) != 0u) {
-                return -5;
-            }
-            *value = (UINT8)rd(channel, DAGU_SMB5_SPMI_RDATA0);
-            return 0;
-        }
-        IODelay(1);
+    if (!daguSpmiV5ReadByte(bus, apid, (UINT32)address, value)) {
+        return (bus->lastError == DAGU_SPMI_V5_ERR_TIMEOUT) ? -110 : -5;
     }
-    return -110;
+    return 0;
 }
 
-/* PPID -> APID over the core's PPID->APID table (pmic_arb_find_apid: entry = PPID << 8 for a valid
- * channel). The first match is kept, and a later entry owned by this EE wins: the ownership table is
- * how the arbiter decides whether it will serve reads for that channel at all. cnfg is optional --
- * without it the first match is used, which is what the reference board does. */
-INT32 findApid(const Window *core, const Window *cnfg, UINT32 count, UINT32 ppid)
+/* Resolve one smb5 peripheral through the shared bus, recording both its APID and the EE the ownership
+ * table names for it. A miss leaves the APID at -1 and the owner "unknown", which is "cannot say" --
+ * never "owned by us", because charging Step 1 is a question about ownership. */
+VOID resolvePeripheral(UINT32 ppid, INT32 *apid, UINT8 *owner)
 {
-    INT32 found = -1;
-    for (UINT32 apid = 0; apid < count; apid++) {
-        const UINT32 entry = rd(core->va, DAGU_SMB5_APID_MAP + 4u * apid);
-        if (entry == 0u) {
-            continue; /* channel not mapped to any peripheral */
-        }
-        if (((entry >> DAGU_SMB5_PPID_SHIFT) & DAGU_SMB5_PPID_MASK) != ppid) {
-            continue;
-        }
-        if (found < 0) {
-            found = (INT32)apid;
-        }
-        if (cnfg == NULL) {
-            continue;
-        }
-        if ((rd(cnfg->va, DAGU_SMB5_OWNERSHIP_MAP + 4u * apid) & DAGU_SMB5_OWNERSHIP_EE_MASK) ==
-            DAGU_SMB5_EE) {
-            return (INT32)apid; /* this EE owns it: the arbiter will serve reads for it */
-        }
+    UINT32 value = 0U;
+    UINT32 ownerEe = DAGU_SPMI_V5_OWNER_UNKNOWN;
+
+    if (daguSpmiV5SharedFindApid(ppid, &value, &ownerEe)) {
+        *apid = (INT32)value;
+        *owner = (UINT8)ownerEe;
+        return;
     }
-    return found;
+    *apid = -1;
+    *owner = (UINT8)DAGU_SPMI_V5_OWNER_UNKNOWN;
 }
 
-/* Owning EE of one APID, from the cnfg table's SPMI_OWNERSHIP_TABLE_REG (low 3 bits). 0 is the AP's
- * own EE0 -- the value Step 1 cares about, because a write would only be legal from there -- and
- * 0xff means "cannot say": either the APID never resolved or the cnfg window itself is absent. */
-UINT8 ownerEe(const Window *cnfg, INT32 apid)
-{
-    if ((cnfg == NULL) || (apid < 0)) {
-        return 0xFFu;
-    }
-    return (UINT8)(rd(cnfg->va, DAGU_SMB5_OWNERSHIP_MAP + 4u * (UINT32)apid) &
-                   DAGU_SMB5_OWNERSHIP_EE_MASK);
-}
-
-/* One observer channel: obsrvr + 0x10000 * ee + 0x80 * apid. */
-volatile UINT8 *observerChannel(const Window *observers, UINT32 apid)
-{
-    return observers->va + DAGU_SMB5_OBS_EE_BASE * DAGU_SMB5_EE + DAGU_SMB5_OBS_STRIDE * apid;
-}
-
-/* 0 = not initialised, 1 = mapped and APIDs resolved, <0 = this arbiter cannot serve us. The mapping
- * itself is never released: the windows live for the boot. */
+/* 0 = not initialised, 1 = shared bus up and APIDs resolved, <0 = this arbiter cannot serve us. The
+ * shared bus's mappings live for the boot (package/qcom/spmi/DaguSpmiV5.cpp never releases them). */
 volatile INT32 gStage = 0;
-Window gCore;
-Window gCnfg;
-Window gObs;
 INT32 gChgrApid = -1;
 INT32 gDcdcApid = -1;
 INT32 gUsbinApid = -1;
@@ -207,32 +126,28 @@ extern "C" BOOL dagu_pmic_power_init(VOID)
 
     openLogMasks();
 
-    if (!mapWindow(&gCore, DAGU_SMB5_SPMI_CORE, DAGU_SMB5_SPMI_CORE_BYTES, TRUE) ||
-        !mapWindow(&gObs, DAGU_SMB5_SPMI_OBSRVR, DAGU_SMB5_SPMI_OBSRVR_BYTES, TRUE)) {
-        failStage(-1, "PMIC arbiter windows unavailable");
+    /* The four windows, the v5 check, the APID count and the transaction lock are the shared bus's
+     * (package/qcom/spmi/DaguSpmiV5.cpp): mapped once for the boot, so there is nothing here to map or
+     * release. NULL means absent / not v5 / an APID count that cannot be walked. */
+    DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
+    if (bus == NULL) {
+        failStage(-1, "PMIC arbiter unavailable (absent, not v5, or bad APID count)");
         return FALSE;
     }
     /* Optional: only sharpens the APID choice, and a board whose cnfg window is absent still reads the
      * charger through the first match. */
-    if (!mapWindow(&gCnfg, DAGU_SMB5_SPMI_CNFG, DAGU_SMB5_SPMI_CNFG_BYTES, FALSE)) {
+    if (bus->cnfg == (ADDRESS)0) {
         LOG_WARN(TAG_SENSOR, SENSOR_PMIC, "no ownership table; first APID match wins\n");
     }
+    gVersion = daguSpmiV5SharedVersion();
+    gApids = daguSpmiV5SharedApidCount();
 
-    gVersion = rd(gCore.va, DAGU_SMB5_SPMI_VERSION);
-    gApids = rd(gCore.va, DAGU_SMB5_SPMI_APID_COUNT) & DAGU_SMB5_APID_COUNT_MASK;
-    if (gVersion < DAGU_SMB5_SPMI_VERSION_V5_MIN || gVersion >= DAGU_SMB5_SPMI_VERSION_V6_MIN) {
-        failStage(-2, "arbiter is not v5; observer layout unknown");
-        return FALSE;
-    }
-    if (gApids == 0u || gApids > DAGU_SMB5_MAX_APIDS) {
-        failStage(-2, "arbiter reports an unusable APID count");
-        return FALSE;
-    }
-
-    const Window *cnfg = gCnfg.va != NULL ? &gCnfg : NULL;
-    gChgrApid = findApid(&gCore, cnfg, gApids, DAGU_SMB5_CHGR_PPID);
-    gDcdcApid = findApid(&gCore, cnfg, gApids, DAGU_SMB5_DCDC_PPID);
-    gUsbinApid = findApid(&gCore, cnfg, gApids, DAGU_SMB5_USBIN_PPID);
+    /* Read-only ownership probe folded into the search: the same question Step 1 asks -- whether write
+     * ownership of CHGR/DCDC/USBIN/TYPEC already sits on the AP's EE0 or still belongs to another EE.
+     * Nothing is written to that table; only the low three bits are read. */
+    resolvePeripheral(DAGU_SMB5_CHGR_PPID, &gChgrApid, &gOwnerChgr);
+    resolvePeripheral(DAGU_SMB5_DCDC_PPID, &gDcdcApid, &gOwnerDcdc);
+    resolvePeripheral(DAGU_SMB5_USBIN_PPID, &gUsbinApid, &gOwnerUsbin);
     if (gChgrApid < 0 || gDcdcApid < 0 || gUsbinApid < 0) {
         failStage(-3, "smb5 PPID did not resolve to an APID");
         return FALSE;
@@ -240,17 +155,10 @@ extern "C" BOOL dagu_pmic_power_init(VOID)
     /* TYPEC is the fourth peripheral and only the charging Step 1 needs it (the CC Rp class). It is
      * not fatal: a socket that cannot resolve it still has a working charger, so the sample keeps
      * cc = 0 and the boot log says the class is unknown instead of failing the whole PMIC. */
-    gTypecApid = findApid(&gCore, cnfg, gApids, DAGU_SMB5_TYPEC_PPID);
+    resolvePeripheral(DAGU_SMB5_TYPEC_PPID, &gTypecApid, &gOwnerTypec);
     if (gTypecApid < 0) {
         LOG_WARN(TAG_SENSOR, SENSOR_PMIC, "TYPEC PPID 0x215 unresolved; CC class stays unknown\n");
     }
-    /* Read-only ownership probe: this is the whole Step-1 question -- whether write ownership of
-     * CHGR/DCDC/USBIN/TYPEC already sits on the AP's EE0 or still belongs to another EE. Nothing is
-     * written to that table; only the low three bits are read. */
-    gOwnerChgr = ownerEe(cnfg, gChgrApid);
-    gOwnerDcdc = ownerEe(cnfg, gDcdcApid);
-    gOwnerUsbin = ownerEe(cnfg, gUsbinApid);
-    gOwnerTypec = ownerEe(cnfg, gTypecApid);
 
     __atomic_store_n(&gStage, 1, __ATOMIC_RELEASE);
 
@@ -285,21 +193,22 @@ extern "C" BOOL dagu_pmic_power_poll(DaguPmicSample *out)
         }
     }
 
-    volatile UINT8 *chgr = observerChannel(&gObs, (UINT32)gChgrApid);
-    volatile UINT8 *dcdc = observerChannel(&gObs, (UINT32)gDcdcApid);
-    volatile UINT8 *usbin = observerChannel(&gObs, (UINT32)gUsbinApid);
-    /* NULL when TYPEC did not resolve; the plan below skips a channel it cannot address rather than
-     * failing the whole pass, so a missing CC class costs one field, not the charger state. */
-    volatile UINT8 *typec = (gTypecApid >= 0) ? observerChannel(&gObs, (UINT32)gTypecApid) : NULL;
+    /* The four APIDs the init resolved. -1 when TYPEC did not resolve; the plan below skips a
+     * peripheral it cannot address rather than failing the whole pass, so a missing CC class costs one
+     * field, not the charger state. */
+    const INT32 chgr = gChgrApid;
+    const INT32 dcdc = gDcdcApid;
+    const INT32 usbin = gUsbinApid;
+    const INT32 typec = gTypecApid;
 
     DaguSmb5Raw raw = {};
     DaguSmb5CtrlRaw ctrl = {};
 
-    /* One pass, one error path: each entry names its channel, the peripheral register, and the field
-     * the answer lands in. The status bytes stay first so their decode order is exactly what it was
-     * before the control mirror existed; the mirror follows in DaguSmb5CtrlRaw field order. */
+    /* One pass, one error path: each entry names its peripheral's APID, the register inside it, and
+     * the field the answer lands in. The status bytes stay first so their decode order is exactly what
+     * it was before the control mirror existed; the mirror follows in DaguSmb5CtrlRaw field order. */
     const struct {
-        volatile UINT8 *channel;
+        INT32 apid;
         UINT8 address;
         UINT8 *destination;
     } plan[] = {
@@ -327,10 +236,10 @@ extern "C" BOOL dagu_pmic_power_poll(DaguPmicSample *out)
 
     INT32 rc = 0;
     for (UINTN i = 0; (rc == 0) && (i < (sizeof(plan) / sizeof(plan[0]))); i++) {
-        if (plan[i].channel == NULL) {
+        if (plan[i].apid < 0) {
             continue; /* peripheral not resolved: its fields stay zero */
         }
-        rc = read8(plan[i].channel, plan[i].address, plan[i].destination);
+        rc = read8((UINT32)plan[i].apid, plan[i].address, plan[i].destination);
     }
     if (rc != 0) {
         const UINT32 errors = __atomic_fetch_add(&gErrors, 1u, __ATOMIC_RELAXED) + 1u;

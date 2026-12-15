@@ -5,11 +5,13 @@
  *   ParseCmdDbEntry()      pure: one AOP database entry out of a caller's byte buffer
  *   LookupLevelIndex()     pure: the RPMh index of an ARC level request, never clamped
  *   Init()                 map DRV-2 (+ cmd-db) once, keep the raw maps in .bss
- *   SendActive()           one Active-mode TCS transaction, slot picked under the lock
+ *   SendActive()           one Active-mode TCS transaction: software claim, hardware second
+ *                          opinion, program, trigger, poll, reclaim, release
  *   VoteArcLevel()         one client, one rail: max(all clients) -> one transaction
  *   VoteArcBatch()         one client, several rails: all-or-nothing, one transaction
  *   ClearClientVotes()     drop a client's votes, other clients keep their level
  *   QueryResource()        read-only cmd-db lookup for the console commands
+ *   CmdDbImage()           the one cmd-db mapping, handed out instead of re-mapped per call
  *   GetStats()             counters + the tracked rails and their aggregates
  *
  * Concurrency. One byte-sized TAS lock (__atomic_test_and_set) serialises the tracked table
@@ -18,6 +20,15 @@
  * interleave "compute max" with "write max" and leave the hardware on the lower of the two.
  * No IOLockAlloc(), no static constructor, no boot-order dependency -- the lock is a .bss
  * byte and the module therefore also works from UsbDagu's earliest probe thread.
+ *
+ * Slot ownership lives in a software bitmap (g_tcsOwned[], rpmh-rsc.c's tcs_in_use) and not in
+ * the hardware read-back. The order is: claim a free slot in the bitmap, then confirm with
+ * CONTROL.TRIGGER/CMD_ENABLE that no foreign request is still in flight, then write the first
+ * register. Reading the hardware first is what the old code did, and it is racy in exactly one
+ * way that matters: the reclaim writes of a previous transaction may not have reached the bus
+ * yet, so a slot this module had just released can read "free" while its command enable bit is
+ * still on its way out. The bitmap has no such lag -- it is cleared by the same thread that
+ * issued those writes -- so a slot is only ever re-programmed by the thread that owns it.
  *
  * There is no logging here on purpose: this unit is the shared hardware layer, its callers
  * own the log lines (they know which rail and which stream), and it stays free of DebugUtil
@@ -138,12 +149,19 @@ struct TrackState {
 TrackState g_tracks[kMaxArcResources];
 UINT32 g_rrNext; /* round-robin hint: the slot to try first */
 
+/* The software ownership bitmap, rpmh-rsc.c's `tcs_in_use` (find_next_zero_bit / set_bit /
+ * clear_bit at :552-583 and :661). One byte per Active TCS: a slot is "owned" from the moment a
+ * transaction claims it until the same transaction releases it, and the claim is recorded before
+ * any register of that transaction is written. Never read outside the module lock. */
+UINT8 g_tcsOwned[kActiveTcsCount];
+
 UINT32 g_sends;
 UINT32 g_failures;
 UINT32 g_timeouts;
 UINT32 g_busy;
 UINT32 g_lockTimeouts;
 UINT32 g_tcsUsed[kActiveTcsCount];
+UINT32 g_rscDrvId; /* DRV-2 + 0x00, read once when the window is armed */
 
 void delayUs(UINT32 microseconds)
 {
@@ -262,6 +280,11 @@ INT32 initLocked()
     }
     if (!backendReady()) return kRpmhArgument;
 
+    /* DRV-2 + 0x00: the firmware's own description of this DRV. Only one consumer reads it --
+     * Bluetooth's layout sanity check, which used to read the register out of its private map --
+     * and it is cached here so that check no longer needs a window of its own. Read-only. */
+    g_rscDrvId = g_backend.read32(g_backend.context, 0u);
+
     g_initialized = TRUE;
     return kRpmhOk;
 }
@@ -316,18 +339,39 @@ BOOL tcsBusy(UINT32 tcs)
     return FALSE;
 }
 
-/* Picks a free Active TCS, touching no register. kInvalidTcs means both stayed busy for the
- * whole budget, and the caller must then write nothing at all. */
-UINT32 pickFreeTcs()
+/* Claims a free Active TCS in the software bitmap, touching no register but the read-only busy
+ * probe. Two checks, in this order:
+ *
+ *   1. `g_tcsOwned[slot]` must be clear. This is authoritative: the bitmap is only ever set by
+ *      the transaction that is about to write that slot and cleared by the same transaction, so
+ *      a set bit cannot be a stale hardware artefact.
+ *   2. the hardware second opinion: CONTROL.TRIGGER must be clear and CMD_ENABLE zero. That is
+ *      what catches a request the *kernel's own* rpmh driver (or the firmware) still has in
+ *      flight on this DRV; our bitmap knows nothing about it.
+ *
+ * A slot that fails (2) is left unclaimed rather than marked: it is not ours to own, and the
+ * next attempt must be able to claim it once the foreign request completes.
+ *
+ * kInvalidTcs means no slot passed both checks for the whole budget; the caller must then write
+ * NOTHING at all. */
+UINT32 claimTcs()
 {
     for (UINT32 attempt = 0; attempt < kBusyRetries; ++attempt) {
         for (UINT32 step = 0; step < kActiveTcsCount; ++step) {
             const UINT32 tcs = (g_rrNext + step) % kActiveTcsCount;
-            if (!tcsBusy(tcs)) return tcs;
+            if (g_tcsOwned[tcs] != 0u) continue; /* (1) software ownership first */
+            if (tcsBusy(tcs)) continue;          /* (2) hardware second opinion */
+            g_tcsOwned[tcs] = 1u;
+            return tcs;
         }
         delayUs(kBusyRetryUs);
     }
     return kInvalidTcs;
+}
+
+void releaseTcs(UINT32 tcs)
+{
+    if (tcs < kActiveTcsCount) g_tcsOwned[tcs] = 0u;
 }
 
 /* The kernel's __tcs_buffer_write + rpmh_rsc_send_data order, with the reclaim the reference
@@ -343,7 +387,7 @@ INT32 sendActiveLocked(const RpmhCmd* cmds, UINT32 count)
         if (cmds[c].addr == 0u) return kRpmhArgument; /* a resource with no address is unusable */
     }
 
-    const UINT32 tcs = pickFreeTcs();
+    const UINT32 tcs = claimTcs();
     if (tcs == kInvalidTcs) {
         g_busy++;
         g_failures++;
@@ -400,6 +444,11 @@ INT32 sendActiveLocked(const RpmhCmd* cmds, UINT32 count)
     g_backend.write32(g_backend.context, base + kTcsControl, 0u);
     g_backend.write32(g_backend.context, base + kTcsCmdEnable, 0u);
     g_backend.write32(g_backend.context, base + kTcsCmdWaitForCmpl, 0u);
+
+    /* 7. Release the software claim. No return statement sits between step 1 and this line, so
+     *    the success path and the timeout path both pass through it: a leaked slot is impossible
+     *    without an exception, and this TU is built with exceptions off. */
+    releaseTcs(tcs);
 
     if (done) {
         g_sends++;
@@ -659,6 +708,8 @@ void SetBackendForTest(const RpmhBackend& backend)
     g_busy = 0u;
     g_lockTimeouts = 0u;
     zeroMem(g_tcsUsed, sizeof(g_tcsUsed));
+    zeroMem(g_tcsOwned, sizeof(g_tcsOwned));
+    g_rscDrvId = 0u;
     g_initialized = FALSE;
     lockRelease();
 }
@@ -679,9 +730,22 @@ void ResetForTest()
     g_busy = 0u;
     g_lockTimeouts = 0u;
     zeroMem(g_tcsUsed, sizeof(g_tcsUsed));
+    zeroMem(g_tcsOwned, sizeof(g_tcsOwned));
+    g_rscDrvId = 0u;
     g_initialized = FALSE;
     /* The kernel's window mappings deliberately survive: re-mapping would leak a map, and the
      * only caller of this is a host test. */
+    lockRelease();
+}
+
+void SetTcsOwnerForTest(UINT32 tcs, BOOL owned)
+{
+    if (tcs >= kActiveTcsCount) return;
+    if (!lockAcquire()) {
+        g_lockTimeouts++;
+        return;
+    }
+    g_tcsOwned[tcs] = (owned != FALSE) ? 1u : 0u;
     lockRelease();
 }
 
@@ -796,6 +860,35 @@ INT32 QueryResource(const char* res_name, RpmhResource* out)
     return rc;
 }
 
+/* The cmd-db image, shared instead of re-mapped per call. A caller that wants the whole database
+ * (Media/Audio's console survey reports its version, checksum, slave ids, priorities and aux
+ * geometry) walks this one mapping; there is exactly one 0x80860000 in the tree and it is the
+ * kernel backend's. Read-only: the caller must not write through the returned pointer. */
+INT32 CmdDbImage(const UINT8** out_db, UINTN* out_bytes)
+{
+    if (out_db == nullptr || out_bytes == nullptr) return kRpmhArgument;
+    *out_db = nullptr;
+    *out_bytes = 0u;
+
+    if (!lockAcquire()) {
+        g_lockTimeouts++;
+        return kRpmhBusy;
+    }
+    INT32 rc = ensureInitLocked();
+    if (rc == kRpmhOk) {
+        UINTN bytes = 0u;
+        const UINT8* db = cmdDbBytesLocked(&bytes);
+        if (db == nullptr || bytes == 0u) {
+            rc = kRpmhNoWindow;
+        } else {
+            *out_db = db;
+            *out_bytes = bytes;
+        }
+    }
+    lockRelease();
+    return rc;
+}
+
 void GetStats(RpmhStats* out)
 {
     if (out == nullptr) return;
@@ -806,6 +899,7 @@ void GetStats(RpmhStats* out)
          * a torn copy of the track table would be worse than no copy at all. */
         g_lockTimeouts++;
         out->initialized = g_initialized;
+        out->rscDrvId = g_rscDrvId;
         out->sends = g_sends;
         out->failures = g_failures;
         out->timeouts = g_timeouts;
@@ -818,12 +912,16 @@ void GetStats(RpmhStats* out)
     out->backendInjected = g_backendInjected;
     out->rscReady = backendReady();
     out->cmdDbReady = g_initialized ? cmdDbReadyLocked() : FALSE;
+    out->rscDrvId = g_rscDrvId;
     out->sends = g_sends;
     out->failures = g_failures;
     out->timeouts = g_timeouts;
     out->busy = g_busy;
     out->lockTimeouts = g_lockTimeouts;
-    for (UINT32 t = 0; t < kActiveTcsCount; ++t) out->tcs_used[t] = g_tcsUsed[t];
+    for (UINT32 t = 0; t < kActiveTcsCount; ++t) {
+        out->tcs_used[t] = g_tcsUsed[t];
+        out->tcs_owned[t] = (g_tcsOwned[t] != 0u) ? TRUE : FALSE;
+    }
 
     UINT32 tracked = 0u;
     for (UINT32 i = 0; i < kMaxArcResources; ++i) {

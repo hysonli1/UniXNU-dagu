@@ -806,6 +806,13 @@ def main():
     common_dir = (device / 'package/common' if device else
                   Path(__file__).resolve().parents[2] / 'package/common')
     qcom_dir = common_dir / 'qcom'
+    # The backlight and touch drivers no longer carry their own GENI/GCC/TLMM sources or register
+    # tables: they include package/qcom/{geni,clk,pinctrl} by name ("qcom/geni/QcomGeniSe.h"),
+    # and QcomTlmm.h in turn includes DaguMmio.h as "mmio/DaguMmio.h". Those three roots are what
+    # the kernel records use for the same headers, so the archive compiles against the same
+    # declarations the kernel links against.
+    pkg_dir = common_dir.parent
+    qcom_pkg = pkg_dir / 'qcom'
     extra = ['-I', str(out), '-I', str(component), '-I', str(tree / '.cache/xnu-work/osfmk')]
     # The board glue and the KeyStore probe log through DebugUtil (package/common/DebugUtil /
     # package/common/types.h), exactly like the backlight and touch objects below. The shared
@@ -839,23 +846,27 @@ def main():
               Path(__file__).resolve().parents[2] / 'package/Backlight')
     # common_dir / qcom_dir are defined next to `extra` above: the board glue and the KeyStore
     # probe already carry -I package/common, the backlight/touch objects take their own copy.
-    bl_geni = bl_dir / 'GeniI2c.c'
+    #
+    # There is no Backlight/GeniI2c.c here any more, and deliberately so: the GENI I2C controller is
+    # libDaguQcom.a's (package/qcom/geni/QcomGeniI2c.c), force-loaded once for the fuel gauge, the
+    # audio amp and this panel alike. Compiling a second copy into this archive was how the tree
+    # ended up with two implementations of one bus controller and a FOREIGN_PROVIDER fixup at link.
     bl_ktz = bl_dir / 'DualKtz8866.cpp'
     bl_svc = bl_dir / 'DaguBacklight.cpp'
     bl_probe = bl_dir / 'DaguBacklightProbe.cpp'
-    for bl_src in (bl_geni, bl_ktz, bl_svc, bl_probe):
+    for bl_src in (bl_ktz, bl_svc, bl_probe):
         if not bl_src.is_file():
             raise SystemExit(f'{bl_src} missing')
     # types.h and DebugUtil/DebugUtil.h are the project's shared headers (same -I
     # the DaguGpuEntry TU and dagu-common.py compile with): types.h resolves as
-    # "types.h", the logger as "DebugUtil/DebugUtil.h".
-    bl_extra = extra + ['-I', str(bl_dir), '-I', str(common_dir), '-I', str(qcom_dir)]
-    bl_geni_obj = out / 'GeniI2c.o'
+    # "types.h", the logger as "DebugUtil/DebugUtil.h". package/qcom and package/common/mmio are
+    # the shared GENI/GCC/TLMM headers and DaguMmio.h those headers name.
+    bl_extra = extra + ['-I', str(bl_dir), '-I', str(pkg_dir), '-I', str(common_dir),
+                        '-I', str(qcom_pkg), '-I', str(pkg_dir / 'common/mmio')]
     bl_ktz_obj = out / 'DualKtz8866.o'
     bl_svc_obj = out / 'DaguBacklight.o'
     bl_svc_late = out / 'DaguBacklight.late.o'
     bl_probe_obj = out / 'DaguBacklightProbe.o'
-    compile_recipe(tree, bl_geni, bl_geni_obj, bl_extra)
     compile_recipe(tree, bl_ktz, bl_ktz_obj, bl_extra)
     compile_recipe(tree, bl_svc, bl_svc_obj, bl_extra)
     compile_recipe(tree, bl_probe, bl_probe_obj, bl_extra)
@@ -863,17 +874,21 @@ def main():
          '--globalize-symbol=__GLOBAL__sub_I_DaguBacklight.cpp',
          bl_svc_obj, bl_svc_late])
 
-    # The touch stack (package/Touch/): the board facts, the GENI SPI engine, the HX83121A protocol, the owned
-    # digitizer, its runtime thread and the boot-arg probe. All six objects follow DaguBacklight's staging: the
-    # service's own initializer leaves __DATA,__mod_init_func and is globalized, so the classes are registered
-    # between preModLoad and postModLoad (DaguTouchProbe.cpp) instead of by a module initializer.
+    # The touch stack (package/Touch/): the board facts, the HX83121A protocol, the owned digitizer, its runtime
+    # thread and the boot-arg probe. All objects follow DaguBacklight's staging: the service's own initializer
+    # leaves __DATA,__mod_init_func and is globalized, so the classes are registered between preModLoad and
+    # postModLoad (DaguTouchProbe.cpp) instead of by a module initializer.
+    #
+    # The GENI SPI engine is NOT here: Touch/GeniSpi.{c,h} is gone, and DaguTouchRuntime.cpp drives
+    # libDaguQcom.a's qcom_geni_spi_* (package/qcom/geni/QcomGeniSpi.c) -- one engine for every SPI
+    # consumer, one GCC vote owner and one pin controller, exactly as the I2C side now is.
     touch_dir = (device / 'package/Touch' if device else
                  Path(__file__).resolve().parents[2] / 'package/Touch')
-    # The whole directory is packaged: five sources, plus the board facts and interop headers they share (sorted
-    # for a stable archive). The hardware half (DaguTouchBoard.h, GeniSpi, Hx83121) is owned separately.
+    # The whole directory is packaged: four sources, plus the board facts and interop headers they share (sorted
+    # for a stable archive).
     touch_inputs = sorted(path for path in touch_dir.iterdir()
                           if path.is_file() and path.suffix in ('.c', '.cpp', '.h'))
-    for touch_name in ('GeniSpi.c', 'Hx83121.c', 'DaguHidInput.cpp', 'DaguTouchRuntime.cpp',
+    for touch_name in ('Hx83121.c', 'DaguHidInput.cpp', 'DaguTouchRuntime.cpp',
                        'DaguTouchProbe.cpp', 'DaguTouchBoard.h'):
         if not (touch_dir / touch_name).is_file():
             raise SystemExit(f'{touch_dir / touch_name} missing')
@@ -881,7 +896,9 @@ def main():
     # header write_hid_header() wrote; it is searched after the XNU export headers, in front of -I out.
     buttons_dir = (device / 'package/Buttons' if device else
                    Path(__file__).resolve().parents[2] / 'package/Buttons')
-    touch_extra = extra + ['-I', str(touch_dir), '-I', str(buttons_dir), '-I', str(common_dir), '-I', str(qcom_dir)]
+    touch_extra = extra + ['-I', str(touch_dir), '-I', str(buttons_dir), '-I', str(pkg_dir),
+                           '-I', str(common_dir), '-I', str(qcom_pkg),
+                           '-I', str(pkg_dir / 'common/mmio')]
     touch_objects = []
     for touch_src in touch_inputs:
         if touch_src.suffix == '.h':
@@ -928,27 +945,32 @@ def main():
     archive.unlink(missing_ok=True)
     run(['xcrun', 'ar', 'rcs', archive, out / 'original-bindings.o', *late, glue_object,
          keystore_late, keystore_probe_obj,
-         bl_geni_obj, bl_ktz_obj, bl_svc_late, bl_probe_obj,
+         bl_ktz_obj, bl_svc_late, bl_probe_obj,
          *touch_link_objects,
          stub_object])
     if not args.keep_objects:
         for path in late + [out / 'original-bindings.o', *objects, glue_object,
                             keystore_obj, keystore_late, keystore_probe_obj,
-                            bl_geni_obj, bl_ktz_obj, bl_svc_obj, bl_svc_late, bl_probe_obj,
+                            bl_ktz_obj, bl_svc_obj, bl_svc_late, bl_probe_obj,
                             touch_hid_obj, touch_hid_late,
                             *[path for path in touch_objects if path != touch_hid_obj],
                             stub_object]:
             path.unlink(missing_ok=True)
 
-    # The backlight objects also depend on package/common (types.h, DebugUtil.h), and the touch
-    # digitizer on the generated 21H461 IOHIDDevice header: a rewrite of either forces this archive
-    # to be rebuilt.
+    # The backlight objects also depend on package/common (types.h, DebugUtil.h) and on the shared
+    # package/qcom headers, and the touch digitizer on the generated 21H461 IOHIDDevice header: a
+    # rewrite of any of them forces this archive to be rebuilt. The entry lives under the file's own
+    # name, so geni/QcomGeniI2c.c -- the one implementation now that Backlight/GeniI2c.c is gone --
+    # is tracked at its real path instead of a second copy compiled in here.
     tracked = sources + [glue, keystore_source, keystore_probe,
-                         bl_geni, bl_ktz, bl_svc, bl_probe,
+                         bl_ktz, bl_svc, bl_probe,
                          *touch_inputs, buttons_dir / 'DaguButtonsCore.h',
                          common_dir / 'types.h', common_dir / 'DebugUtil/DebugUtil.h',
                          common_dir / 'DebugUtil/DebugTags.def',
-                         qcom_dir / 'Sm8250Qcom.h',
+                         qcom_pkg / 'clk/KonaClkTable.h', qcom_pkg / 'clk/QcomClk.h',
+                         qcom_pkg / 'pinctrl/QcomTlmm.h',
+                         qcom_pkg / 'geni/QcomGeniSe.h', qcom_pkg / 'geni/QcomGeniI2c.h',
+                         qcom_pkg / 'geni/QcomGeniI2cBus.h', qcom_pkg / 'geni/QcomGeniSpi.h',
                          stub_source, hid_header,
                          component / 'NativeLegacyRequest.h', component / 'NativeGOPWire.h',
                          component / 'NativeHalfCodes.h', component / 'NativeGpuTrace.h', header]

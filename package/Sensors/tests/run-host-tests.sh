@@ -23,6 +23,13 @@ fi
 # test to define all of them. -U marks exactly those symbols as allowed-undefined: they still
 # read as address 0, which is what makes the hub's `!= nullptr` guards answer "not loaded", and
 # every other symbol stays link-checked. Empty on ELF, where no help is needed.
+# An unsigned arm64 binary on this host is killed at exec (STAT=U) instead of failing a check,
+# which would look like a hang, so every link here carries an ad-hoc signature.
+CODESIGN_FLAG=
+if [ "$(uname -s)" = "Darwin" ]; then
+    CODESIGN_FLAG="-Wl,-adhoc_codesign"
+fi
+
 WEAK_FLAG=
 if [ "$(uname -s)" = "Darwin" ]; then
     WEAK_FLAG="-Wl,-U,_dagu_hall_set_override -Wl,-U,_dagu_power_source_match_status"
@@ -33,7 +40,7 @@ fi
 
 # 1. Pure hardware core tests (Hall debounce, dual BQ27Z561 1S2P, SMB5 decode).
 # shellcheck disable=SC2086
-$CXX $SYSROOT_FLAG -std=c++17 -Wall -Wextra -Werror \
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
     -I"$REPO/package/common" \
     -I"$SENSORS/hub" \
     -I"$SENSORS/dagu" \
@@ -44,7 +51,7 @@ $CXX $SYSROOT_FLAG -std=c++17 -Wall -Wextra -Werror \
 
 # 2. Sensor Hub hosted tests (snapshot/USB commands/weak hooks).
 # shellcheck disable=SC2086
-$CXX $SYSROOT_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
     -DDAGU_SENSORS_HOSTED -DDEBUGUTIL_HOSTED -include cstdlib \
     -I"$REPO/package/common" \
     -I"$REPO/package/common/DebugUtil" \
@@ -62,7 +69,7 @@ $CXX $SYSROOT_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
 #    strongly defined by the test, so the "driver linked" branch is exercised too (section 2
 #    covers the opposite case, where the hooks are absent).
 # shellcheck disable=SC2086
-$CXX $SYSROOT_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
     -DDAGU_SENSORS_HOSTED -DDEBUGUTIL_HOSTED -include cstdlib \
     -I"$REPO/package/common" \
     -I"$REPO/package/common/DebugUtil" \

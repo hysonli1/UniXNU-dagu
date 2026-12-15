@@ -1109,11 +1109,17 @@ static VOID TestConstants(VOID)
     CheckEq(railVals[2], 1u, "enable is 1");
     CheckEq(DAGU_BT_VRM_MODE_HPM, 7u, "RPMH_REGULATOR_MODE_HPM");
     /* fdt.dts:5910 declares <2 2, 0 3, 1 3, 3 1>, so ACTIVE is TCS 0 and 1 only (rpmh-rsc.c:828-846
-     * hands the slots out sequentially): USB owns 0, the ADSP vote owns 1, and there is no third.
-     * Bluetooth therefore shares 1 and backs off if it is busy rather than programming a SLEEP TCS
-     * the AMC trigger would never fire. */
-    CheckEq(DAGU_BT_RSC_TCS_INDEX, 1u, "BT votes through Active TCS 1 (USB owns 0)");
-    Check(DAGU_BT_RSC_TCS_INDEX < 2u, "the chosen TCS is inside the board's ACTIVE group");
+     * hands the slots out sequentially). Bluetooth used to pin itself to TCS 1 next to the ADSP
+     * proxy vote; that slot is gone from this driver. What it must still agree with the shared
+     * module on is the *count*: two Active slots, leased per transaction, never named here. */
+    static_assert(dagu_qcom::kActiveTcsCount == 2u,
+                  "DRV-2 declares two Active TCS; the shared module leases both");
+    CheckEq((UINT32)dagu_qcom::kActiveTcsCount, 2u,
+            "BT shares the module's two Active TCS instead of owning one");
+    /* The rail vote is a raw VRM write (three words, no ARC index), so it must not be routed through
+     * the level aggregator: a VRM resource has no table and VoteArcLevel would refuse it. */
+    CheckEq((UINT32)dagu_qcom::RpmhClient::kBluetooth < dagu_qcom::kMaxClients, 1u,
+            "Bluetooth is a registered aggregate column for a future ARC vote");
 
     CheckEq(DAGU_BT_RAIL_SETTLE_MS, 25u, "rails settle for 25 ms before BT_EN");
 
@@ -1157,7 +1163,8 @@ static VOID TestCmdDb(VOID)
     UINT8 db[192];
     std::memset(db, 0, sizeof(db));
     PutLe32(db + 0, 1u);
-    PutLe32(db + 4, DAGU_BT_CMDDB_MAGIC);
+    /* The one magic in the tree: package/qcom/rpmh/DaguRpmh.h. */
+    PutLe32(db + 4, dagu_qcom::kCmdDbMagic);
     /* slave 0: id 1, header offset 0, data offset 48, two entries */
     PutLe16(db + 8 + 0, 1u);
     PutLe16(db + 8 + 2, 0u);
@@ -1220,6 +1227,53 @@ static VOID TestCmdDb(VOID)
             "a null name is refused");
     CheckEq(daguBtCmdDbLookup(db, sizeof(db), "smpa6", nullptr), DAGU_BT_CMDDB_ARGUMENT,
             "a null output is refused");
+
+    /* The shared module's codes -> the console's closed vocabulary. `bt.status` prints these
+     * numbers, so every failure the shared parser/window path can report has to land on one of the
+     * four, and the four have to keep their values. */
+    CheckEq(daguBtCmdDbStatusForRpmh(dagu_qcom::kRpmhOk), DAGU_BT_CMDDB_OK,
+            "kRpmhOk -> OK");
+    CheckEq(daguBtCmdDbStatusForRpmh(dagu_qcom::kRpmhNotFound), DAGU_BT_CMDDB_NOT_FOUND,
+            "kRpmhNotFound -> NOT_FOUND");
+    CheckEq(daguBtCmdDbStatusForRpmh(dagu_qcom::kRpmhNoMagic), DAGU_BT_CMDDB_NO_MAGIC,
+            "kRpmhNoMagic -> NO_MAGIC");
+    CheckEq(daguBtCmdDbStatusForRpmh(dagu_qcom::kRpmhNoWindow), DAGU_BT_CMDDB_NO_MAGIC,
+            "an unavailable window reads as NO_MAGIC (nothing to parse)");
+    CheckEq(daguBtCmdDbStatusForRpmh(dagu_qcom::kRpmhCorrupt), DAGU_BT_CMDDB_CORRUPT,
+            "kRpmhCorrupt -> CORRUPT");
+    CheckEq(daguBtCmdDbStatusForRpmh(dagu_qcom::kRpmhArgument), DAGU_BT_CMDDB_ARGUMENT,
+            "kRpmhArgument -> ARGUMENT");
+    CheckEq(daguBtCmdDbStatusForRpmh(dagu_qcom::kRpmhTimeout), DAGU_BT_CMDDB_ARGUMENT,
+            "a transaction code never reaches the cmd-db vocabulary; it lands on ARGUMENT");
+
+    /* A name longer than the 8-byte field can never be stored, so the shared parser refuses it as an
+     * argument rather than letting it alias a shorter resource. */
+    CheckEq(daguBtCmdDbLookup(db, sizeof(db), "smpa6long", &addr), DAGU_BT_CMDDB_ARGUMENT,
+            "a name longer than the field is refused, not looked up");
+
+    /* Every rail the probe votes must resolve through the shared parser when the database carries
+     * it: this is the exact path voteRail() takes (QueryResource -> ParseCmdDbEntry). */
+    UINT8 rails[1024];
+    std::memset(rails, 0, sizeof(rails));
+    PutLe32(rails + 0, 1u);
+    PutLe32(rails + 4, dagu_qcom::kCmdDbMagic);
+    PutLe16(rails + 8 + 0, 1u);
+    PutLe16(rails + 8 + 2, 0u);
+    PutLe16(rails + 8 + 4, (UINT16)(DAGU_BT_RAIL_COUNT * dagu_qcom::kCmdDbEntryBytes));
+    PutLe16(rails + 8 + 6, (UINT16)DAGU_BT_RAIL_COUNT);
+    for (UINT32 rail = 0u; rail < DAGU_BT_RAIL_COUNT; rail++) {
+        UINT8 *entry = rails + dagu_qcom::kCmdDbHeaderBytes + rail * dagu_qcom::kCmdDbEntryBytes;
+        const CHAR8 *name = daguBtRailName(rail);
+        const UINTN len = std::strlen(name);
+        std::memcpy(entry, name, len);
+        PutLe32(entry + 16, 0x0043C000u + 0x40u * rail);
+    }
+    for (UINT32 rail = 0u; rail < DAGU_BT_RAIL_COUNT; rail++) {
+        UINT32 railAddr = 0u;
+        CheckEq(daguBtCmdDbLookup(rails, sizeof(rails), daguBtRailName(rail), &railAddr),
+                DAGU_BT_CMDDB_OK, "every BT rail resolves through the shared parser");
+        CheckEq(railAddr, 0x0043C000u + 0x40u * rail, "and resolves to its own address");
+    }
 
     /* The two sequencer words. START_TX carries no parameters; START_READ carries RFR_OPEN, which
      * is what tells the SE to drive RFR -- without it the module is never told it may send. */
