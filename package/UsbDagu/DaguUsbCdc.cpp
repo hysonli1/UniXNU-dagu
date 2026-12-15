@@ -830,6 +830,7 @@ static bool daguUsbConfigureSmmuBypass(DaguUsbHw &hw)
     req.streamId = DAGU_USB0_SMMU_SID;
     req.streamMask = 0u;
     req.keepIfTranslating = TRUE;
+    req.keepIfFirmwareBypass = TRUE;
     req.allowReleaseFirmwareExact = FALSE;
 
     const dagu_qcom::QcomSmmuStatus st =

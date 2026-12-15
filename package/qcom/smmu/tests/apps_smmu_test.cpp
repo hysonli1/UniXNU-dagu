@@ -343,6 +343,16 @@ VOID TestPureHelpersAndGeometry()
     CHECK(QcomSmmuStreamsOverlap(0x1800u, 0x000Fu, 0x1801u, 0x0000u) == TRUE);
     CHECK(QcomSmmuStreamsOverlap(0x8000u, 0x0000u, 0x0000u, 0x0000u) == TRUE); /* 15-bit SID */
 
+    /* Stream coverage (superset) helper. */
+    CHECK(QcomSmmuStreamCovers(0x0000u, 0x0000u, 0x0000u, 0x0000u) == TRUE);
+    CHECK(QcomSmmuStreamCovers(0x0000u, 0x000Fu, 0x0000u, 0x0000u) == TRUE);
+    CHECK(QcomSmmuStreamCovers(0x0820u, 0x0402u, 0x0822u, 0x0000u) == TRUE);
+    CHECK(QcomSmmuStreamCovers(0x0820u, 0x0402u, 0x0820u, 0x0400u) == TRUE);
+    CHECK(QcomSmmuStreamCovers(0x0000u, 0x0000u, 0x0000u, 0x0003u) == FALSE);
+    CHECK(QcomSmmuStreamCovers(0x0820u, 0x0402u, 0x0820u, 0x0403u) == FALSE);
+    CHECK(QcomSmmuStreamCovers(0x0001u, 0x0000u, 0x0000u, 0x0000u) == FALSE);
+    CHECK(QcomSmmuStreamCovers(0x8000u, 0x0000u, 0x0000u, 0x0000u) == TRUE); /* 15-bit SID */
+
     /* IDR2 address width decode. */
     CHECK_EQ(QcomSmmuAddressBits(0u), 32u);
     CHECK_EQ(QcomSmmuAddressBits(1u), 36u);
@@ -743,6 +753,180 @@ VOID TestSharedBypassAndFallback()
     CHECK_EQ((UINT32)badMaskH.failReg, (UINT32)QcomSmmuCbReg::Smr);
     CHECK_EQ(gFake.RawRd32(SmmuSmrOff(0u)), 0u);
     CHECK_EQ(gFake.RawRd32(SmmuS2crOff(0u)), 0u);
+
+    /* 3D. Live SM8250 UEFI USB0 firmware bypass handoff (slot=5 -> cb=5, refs=2, SCTLR=0x000000e0,
+     * CBAR=0x0001f000, CBA2R=0x00000001): keepIfFirmwareBypass preserves boot state with 0 writes,
+     * while rejecting any faulting/stage-2/VMID/partial-cover/translating/driver-owned mismatch. */
+    gFake.Reset();
+    gFake.RawWr32(SmmuSmrOff(5u), kSmmuSmrValid | 0x0000u);
+    gFake.RawWr32(SmmuS2crOff(5u), 5u);
+    gFake.RawWr32(SmmuSmrOff(6u), kSmmuSmrValid | 0x0001u); /* second Bootloader stream sharing cb5 */
+    gFake.RawWr32(SmmuS2crOff(6u), 5u);
+    const UINT32 cb5 = SmmuCbPageOff(FakeAppsSmmu::kLivePages, 5u);
+    gFake.RawWr32(cb5 + kSmmuCbSctlr, 0x000000E0u);
+    gFake.RawWr32(SmmuCbarOff(5u), 0x0001F000u);
+    gFake.RawWr32(SmmuCba2rOff(5u), 0x00000001u);
+    /* Superset masked bootloader bypass SMR (0x0200/0x000F) on slot 8 -> cb=6. */
+    gFake.RawWr32(SmmuSmrOff(8u), kSmmuSmrValid | (0x000Fu << 16u) | 0x0200u);
+    gFake.RawWr32(SmmuS2crOff(8u), 6u);
+    gFake.RawWr32(SmmuCbPageOff(FakeAppsSmmu::kLivePages, 6u) + kSmmuCbSctlr, 0x000000E0u);
+    gFake.RawWr32(SmmuCbarOff(6u), 0x0001F000u);
+    gFake.RawWr32(SmmuCba2rOff(6u), 0x00000001u);
+    gFake.Bind();
+
+    /* Default (keepIfFirmwareBypass=FALSE) still rejects slot 5 with StreamConflict. */
+    QcomSmmuBypassReq usbFwReq{};
+    usbFwReq.owner = QcomSmmuOwner::Usb;
+    usbFwReq.streamId = 0x0000u;
+    usbFwReq.streamMask = 0u;
+    usbFwReq.keepIfTranslating = TRUE;
+    usbFwReq.keepIfFirmwareBypass = FALSE;
+    QcomSmmuBypassHandle usbFwH{};
+    gFake.ClearTrace();
+    CHECK_STATUS(QcomAppsSmmu::AttachBypass(usbFwReq, &usbFwH), QcomSmmuStatus::StreamConflict);
+    CHECK_EQ(usbFwH.conflictSlot, 5u);
+    CHECK_EQ(usbFwH.conflictSmr, kSmmuSmrValid | 0x0000u);
+    CHECK_EQ(usbFwH.conflictS2cr, 5u);
+    CHECK_EQ(gFake.totalWrites, 0u);
+
+    /* Opt-in keepIfFirmwareBypass preserves slot 5 -> cb 5 intact with 0 hardware writes. */
+    usbFwReq.keepIfFirmwareBypass = TRUE;
+    gFake.ClearTrace();
+    CHECK_STATUS(QcomAppsSmmu::AttachBypass(usbFwReq, &usbFwH), QcomSmmuStatus::Ok);
+    CHECK(usbFwH.active == TRUE);
+    CHECK_EQ((UINT32)usbFwH.owner, (UINT32)QcomSmmuOwner::Usb);
+    CHECK_EQ(usbFwH.slot, 5u);
+    CHECK_EQ(usbFwH.bank, 5u);
+    CHECK_EQ(usbFwH.streamId, 0x0000u);
+    CHECK_EQ(usbFwH.streamMask, 0x0000u);
+    CHECK(usbFwH.keptFirmware == TRUE);
+    CHECK(usbFwH.bankWasReady == TRUE);
+    CHECK(usbFwH.reused == FALSE);
+    CHECK(usbFwH.createdSmr == FALSE);
+    CHECK(usbFwH.wroteBank == FALSE);
+    CHECK_EQ(usbFwH.smr, kSmmuSmrValid | 0x0000u);
+    CHECK_EQ(usbFwH.s2cr, 5u);
+    CHECK_EQ(gFake.totalWrites, 0u);
+
+    QcomSmmuCbInfo cb5Info{};
+    CHECK_STATUS(QcomAppsSmmu::ReadCbInfo(5u, &cb5Info), QcomSmmuStatus::Ok);
+    CHECK_EQ((UINT32)cb5Info.owner, (UINT32)QcomSmmuOwner::Bootloader);
+    CHECK_EQ(cb5Info.refCount, 2u);
+    CHECK_EQ(cb5Info.sctlr, 0x000000E0u);
+    CHECK_EQ(cb5Info.cbar, 0x0001F000u);
+
+    /* usb.teardown (DetachBypass) leaves boot state intact (0 writes); usb.reinit re-attaches cleanly. */
+    gFake.ClearTrace();
+    CHECK_STATUS(QcomAppsSmmu::DetachBypass(&usbFwH), QcomSmmuStatus::Ok);
+    CHECK(usbFwH.active == FALSE);
+    CHECK_EQ(gFake.totalWrites, 0u);
+    CHECK_EQ(gFake.RawRd32(SmmuSmrOff(5u)), kSmmuSmrValid | 0x0000u);
+    CHECK_EQ(gFake.RawRd32(SmmuS2crOff(5u)), 5u);
+    CHECK_EQ(gFake.RawRd32(cb5 + kSmmuCbSctlr), 0x000000E0u);
+
+    CHECK_STATUS(QcomAppsSmmu::AttachBypass(usbFwReq, &usbFwH), QcomSmmuStatus::Ok);
+    CHECK(usbFwH.active == TRUE);
+    CHECK(usbFwH.keptFirmware == TRUE);
+    CHECK_EQ(usbFwH.slot, 5u);
+    CHECK_EQ(usbFwH.bank, 5u);
+    CHECK_EQ(gFake.totalWrites, 0u);
+
+    /* Wider masked request (0x0000/0x0003) NOT covered by exact SMR[5] (0x0000/0x0000) -> StreamConflict. */
+    QcomSmmuBypassReq widerReq = usbFwReq;
+    widerReq.streamMask = 0x0003u;
+    QcomSmmuBypassHandle widerH{};
+    gFake.ClearTrace();
+    CHECK_STATUS(QcomAppsSmmu::AttachBypass(widerReq, &widerH), QcomSmmuStatus::StreamConflict);
+    CHECK_EQ(widerH.conflictSlot, 5u);
+    CHECK_EQ(gFake.totalWrites, 0u);
+
+    /* Superset masked Bootloader bypass SMR[8] (0x0200/0x000F) covers exact (0x0205/0x0000) -> Ok. */
+    QcomSmmuBypassReq subReq{};
+    subReq.owner = QcomSmmuOwner::Other;
+    subReq.streamId = 0x0205u;
+    subReq.streamMask = 0x0000u;
+    subReq.keepIfFirmwareBypass = TRUE;
+    QcomSmmuBypassHandle subH{};
+    gFake.ClearTrace();
+    CHECK_STATUS(QcomAppsSmmu::AttachBypass(subReq, &subH), QcomSmmuStatus::Ok);
+    CHECK(subH.keptFirmware == TRUE);
+    CHECK(subH.bankWasReady == TRUE);
+    CHECK_EQ(subH.slot, 8u);
+    CHECK_EQ(subH.bank, 6u);
+    CHECK_EQ(gFake.totalWrites, 0u);
+
+    /* Negative safety checks: unsafe CBAR/S2CR/SCTLR or non-Bootloader owner MUST return StreamConflict! */
+    const UINT32 badCbars[] = {
+        0x00000000u, /* kSmmuCbarTypeS2 (uninitialized / stage-2) */
+        0x00020000u, /* kSmmuCbarTypeS1TransS2Fault */
+        0x00030000u, /* kSmmuCbarTypeS1TransS2Trans */
+        0x00010009u, /* non-zero VMID */
+    };
+    for (UINT32 bi = 0u; bi < sizeof(badCbars) / sizeof(badCbars[0]); ++bi) {
+        gFake.Reset();
+        gFake.RawWr32(SmmuSmrOff(5u), kSmmuSmrValid | 0x0000u);
+        gFake.RawWr32(SmmuS2crOff(5u), 5u);
+        gFake.RawWr32(SmmuCbPageOff(FakeAppsSmmu::kLivePages, 5u) + kSmmuCbSctlr, 0x000000E0u);
+        gFake.RawWr32(SmmuCbarOff(5u), badCbars[bi]);
+        gFake.Bind();
+        QcomSmmuBypassHandle negH{};
+        gFake.ClearTrace();
+        CHECK_STATUS(QcomAppsSmmu::AttachBypass(usbFwReq, &negH), QcomSmmuStatus::StreamConflict);
+        CHECK_EQ(negH.conflictSlot, 5u);
+        CHECK_EQ(gFake.totalWrites, 0u);
+    }
+
+    /* S2CR TYPE=FAULT -> StreamConflict even with keepIfFirmwareBypass=TRUE. */
+    gFake.Reset();
+    gFake.RawWr32(SmmuSmrOff(5u), kSmmuSmrValid | 0x0000u);
+    gFake.RawWr32(SmmuS2crOff(5u), (kSmmuS2crTypeFault << kSmmuS2crTypeShift) | 5u);
+    gFake.RawWr32(SmmuCbarOff(5u), 0x0001F000u);
+    gFake.Bind();
+    {
+        QcomSmmuBypassHandle negH{};
+        gFake.ClearTrace();
+        CHECK_STATUS(QcomAppsSmmu::AttachBypass(usbFwReq, &negH), QcomSmmuStatus::StreamConflict);
+        CHECK_EQ(gFake.totalWrites, 0u);
+    }
+
+    /* Translating bank (SCTLR.M=1) with keepIfTranslating=FALSE, keepIfFirmwareBypass=TRUE -> StreamConflict. */
+    gFake.Reset();
+    gFake.RawWr32(SmmuSmrOff(5u), kSmmuSmrValid | 0x0000u);
+    gFake.RawWr32(SmmuS2crOff(5u), 5u);
+    gFake.RawWr32(SmmuCbPageOff(FakeAppsSmmu::kLivePages, 5u) + kSmmuCbSctlr, 0x00001167u);
+    gFake.RawWr32(SmmuCbarOff(5u), 0x0001F000u);
+    gFake.Bind();
+    {
+        QcomSmmuBypassReq onlyFwBypass = usbFwReq;
+        onlyFwBypass.keepIfTranslating = FALSE;
+        QcomSmmuBypassHandle negH{};
+        gFake.ClearTrace();
+        CHECK_STATUS(QcomAppsSmmu::AttachBypass(onlyFwBypass, &negH), QcomSmmuStatus::StreamConflict);
+        CHECK_EQ(gFake.totalWrites, 0u);
+    }
+
+    /* Driver-owned superset stream (Audio 0x1800/0x000F on bypassBank=73) is NEVER kept as
+     * Bootloader firmware bypass even though QcomSmmuStreamCovers() is TRUE. */
+    gFake.Reset();
+    gFake.Bind();
+    {
+        QcomSmmuBypassReq drvReq{};
+        drvReq.owner = QcomSmmuOwner::Audio;
+        drvReq.streamId = 0x1800u;
+        drvReq.streamMask = 0x000Fu;
+        QcomSmmuBypassHandle drvH{};
+        CHECK_STATUS(QcomAppsSmmu::AttachBypass(drvReq, &drvH), QcomSmmuStatus::Ok);
+
+        QcomSmmuBypassReq probeReq{};
+        probeReq.owner = QcomSmmuOwner::Other;
+        probeReq.streamId = 0x1801u;
+        probeReq.streamMask = 0x0000u;
+        probeReq.keepIfFirmwareBypass = TRUE;
+        QcomSmmuBypassHandle probeH{};
+        gFake.ClearTrace();
+        CHECK_STATUS(QcomAppsSmmu::AttachBypass(probeReq, &probeH), QcomSmmuStatus::StreamConflict);
+        CHECK_EQ(gFake.totalWrites, 0u);
+    }
 }
 
 /* ============================================================================================

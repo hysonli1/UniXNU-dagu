@@ -189,6 +189,19 @@ inline constexpr BOOL QcomSmmuStreamsOverlap(UINT16 sidA, UINT16 maskA,
                : FALSE;
 }
 
+/* Returns TRUE iff ARM SMMUv2 stream match pair (coverSid, coverMask) matches EVERY 15-bit
+ * StreamID matched by (sid, mask). */
+inline constexpr BOOL QcomSmmuStreamCovers(UINT16 coverSid, UINT16 coverMask,
+                                           UINT16 sid, UINT16 mask)
+{
+    const UINT32 cm = (UINT32)coverMask & kSmmuSmrSidMask;
+    const UINT32 rm = (UINT32)mask & kSmmuSmrSidMask;
+    return (((rm & ~cm) == 0u) &&
+            ((((UINT32)(coverSid ^ sid) & kSmmuSmrSidMask) & ~cm) == 0u))
+               ? TRUE
+               : FALSE;
+}
+
 /* ARM SMMUv2 IDR2 IAS/OAS/UBS 4-bit encoding -> address bit width (0 if reserved). */
 inline constexpr UINT32 QcomSmmuAddressBits(UINT32 code)
 {
@@ -314,6 +327,7 @@ struct QcomSmmuBypassReq {
     BOOL forceQuiescedFirmwareRelease = FALSE;/* with allowReleaseFirmwareExact: allow immutable exact SMR release when device queue is quiesced (old CB untouched) */
     BOOL preferHighSmr = FALSE;
     BOOL clearCacheLockIfSet = TRUE;
+    BOOL keepIfFirmwareBypass = FALSE;        /* USB: keep live firmware S1-off/S2-bypass CB intact */
 };
 
 struct QcomSmmuBypassHandle {

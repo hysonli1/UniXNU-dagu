@@ -206,6 +206,18 @@ inline BOOL IsCleanBypassBankState(UINT32 sctlr, UINT32 cbar, UINT32 cba2r)
                : FALSE;
 }
 
+/* Returns TRUE iff a firmware context bank is already non-translating Stage-1 with Stage-2
+ * bypass (SCTLR.M == 0, CBAR.TYPE == S1_TRANS_S2_BYPASS, CBAR.VMID == 0), e.g. SM8250 UEFI
+ * USB0 cb5 (SCTLR=0x000000e0, CBAR=0x0001f000, CBA2R=0x00000001). */
+inline BOOL IsFirmwareBypassBankState(UINT32 sctlr, UINT32 cbar)
+{
+    return ((sctlr & IoSmmuCbFormat::kSctlrM) == 0u &&
+            CbarTypeOf(cbar) == kSmmuCbarTypeS1TransS2Bypass &&
+            (cbar & kSmmuCbarVmidMask) == 0u)
+               ? TRUE
+               : FALSE;
+}
+
 inline BOOL BankHardwareBusy(UINT32 cbar, UINT32 sctlr, UINT64 ttbr0)
 {
     if ((sctlr & IoSmmuCbFormat::kSctlrM) != 0u) return TRUE;
@@ -860,6 +872,35 @@ QcomSmmuStatus QcomAppsSmmu::AttachBypass(const QcomSmmuBypassReq &req, QcomSmmu
                 out->streamId = sid;
                 out->streamMask = mask;
                 out->keptFirmware = TRUE;
+                out->smr = IoRead32Locked(SmmuSmrOff(firstHitSlot));
+                out->s2cr = IoRead32Locked(SmmuS2crOff(firstHitSlot));
+                out->status = QcomSmmuStatus::Ok;
+                return QcomSmmuStatus::Ok;
+            }
+        }
+
+        /* Case B2: Caller asked to preserve a live firmware non-translating bypass stream (e.g.
+         * SM8250 UEFI USB0 slot=5 -> cb=5 with SCTLR.M=0, CBAR.TYPE=S1_TRANS_S2_BYPASS, VMID=0,
+         * often shared across multiple bootloader SMRs). Requires full stream coverage, Bootloader
+         * ownership on the SMR and Bootloader/SharedBypass ownership on the CB, and verified live
+         * S1-disabled / S2-bypass CB state; performs zero hardware writes. */
+        if (req.keepIfFirmwareBypass && hit.owner == (UINT8)QcomSmmuOwner::Bootloader &&
+            hitType == kSmmuS2crTypeTranslate && hitBank < gState.numCb &&
+            (gState.cb[hitBank].owner == (UINT8)QcomSmmuOwner::Bootloader ||
+             gState.cb[hitBank].owner == (UINT8)QcomSmmuOwner::SharedBypass) &&
+            QcomSmmuStreamCovers(hit.sid, hit.mask, sid, mask)) {
+            const UINT32 cbOff = SmmuCbPageOff(gState.pages, hitBank);
+            const UINT32 liveSctlr = IoRead32Locked(cbOff + kSmmuCbSctlr);
+            const UINT32 liveCbar = IoRead32Locked(SmmuCbarOff(hitBank));
+            if (IsFirmwareBypassBankState(liveSctlr, liveCbar)) {
+                out->active = TRUE;
+                out->owner = req.owner;
+                out->slot = firstHitSlot;
+                out->bank = hitBank;
+                out->streamId = sid;
+                out->streamMask = mask;
+                out->keptFirmware = TRUE;
+                out->bankWasReady = TRUE;
                 out->smr = IoRead32Locked(SmmuSmrOff(firstHitSlot));
                 out->s2cr = IoRead32Locked(SmmuS2crOff(firstHitSlot));
                 out->status = QcomSmmuStatus::Ok;
