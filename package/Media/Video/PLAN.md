@@ -2,7 +2,7 @@
 
 > 这是**计划与进度**的唯一权威文档；架构、契约、寄存器、判据见 [`ARCHITECTURE.md`](ARCHITECTURE.md)。
 > 规则：每次推进**就地修订**对应小节，并在 §9 变更记录留一行；**不要只在文末追加**。
-> 时间基准：北京时间。最近更新：**2026-12-14（v154）**（**M0–M4.5 解码全线真机验收通过**：M1/M1.5 `v136`/`v137` 双 bit-exact、M2 `AppleD5500` 双归档 `v138`–`v145`、M3 真实 SPS 准入 + 四档 OPP `v146`–`v151`、M4 `NV12_128` 零拷贝 `v152`、M4.5 多会话/拆锁 `v153`/`v154`；**下一焦点 = M5 硬件编码**）。
+> 时间基准：北京时间。最近更新：**2026-12-15（v159）**（**M0–M4.5 解码 + M5.0/M5.1 编码全线真机验收通过**：M1/M1.5 `v136`/`v137` 双 bit-exact、M2 双归档 `v138`–`v145`、M3 SPS 准入 + 四档 OPP `v146`–`v151`、M4 `NV12_128` 零拷贝 `v152`、M4.5 多会话/拆锁 `v153`/`v154`、M5.0 IRIS2 编码引擎、**M5.1 `VtParavirt`（`,ver=3`）`v155`–`v159`**）。
 >
 > 目录归属：本包位于统一媒体目录 **`package/Media/Video/`**（同层 `package/Media/Audio/`，暂无 `Camera/`）。
 > 旧路径 `package/Video/` 已作废，文档/脚本中一律不再使用。
@@ -11,11 +11,11 @@
 
 ## §0 一句话现状
 
-**M0–M4.5 解码全线真机验收通过（v136 → v154）：**M0（协议/ABI/DT/文档）、M1（128×128 I_PCM）、M1.5（1080p 真实码流 + scatter-gather SMMU）、**M2（`AppleD5500`/`AppleD5500UserClient` 双归档、`dagu-video=1` 开机自动发布、`IOSurface` 13 符号绑定）、M3（真实 SPS 准入 + 共享 `DaguRpmh` + IRIS2 四档 OPP + 63 槽记录环，720p60/1080p60/4K30/4K60 全通）、M4（`COLOR_FMT_NV12_128` + SMMU Dummy-Page 零拷贝直出 `IOSurface`）、M4.5（IRIS2 多会话并发 + fail-closed `dc civac` 门禁 + `OpenSession` 两阶段拆锁）。**
-**下一焦点 = M5 硬件编码**（路线 A `AppleVideoToolboxParavirtualizationDriver`，见 §2.7）。
+**M0–M4.5 解码 + M5.0/M5.1 编码全线真机验收通过（v136 → v159）：**M0（协议/ABI/DT/文档）、M1（128×128 I_PCM）、M1.5（1080p 真实码流 + scatter-gather SMMU）、**M2（`AppleD5500`/`AppleD5500UserClient` 双归档、`dagu-video=1` 开机自动发布、`IOSurface` 13 符号绑定）、M3（真实 SPS 准入 + 共享 `DaguRpmh` + IRIS2 四档 OPP + 63 槽记录环，720p60/1080p60/4K30/4K60 全通）、M4（`COLOR_FMT_NV12_128` + SMMU Dummy-Page 零拷贝直出 `IOSurface`）、M4.5（IRIS2 多会话并发 + fail-closed `dc civac` 门禁 + `OpenSession` 两阶段拆锁）、M5.0（IRIS2 `venc` 编码引擎 + `video.enctest`）、M5.1（路线 A `AppleVideoToolboxParavirtualizationDriver` `,ver=3`：`VtParavirt` 服务 + 协议状态机 + 硬件编码桥，WebCodecs H.264/HEVC 全绿）。**
+**下一焦点 = M5 之后的顺延项**（`realtime`/`ftvc` 路由、长稳与 Jetsam 观察、UBWC、10-bit/P010、VP9 解码 P2，见 §8）。
 
-1. **宿主机门禁全绿**：Video **10 套 / 9,455 checks**（8 TU 门禁、0 静态构造器、0 告警）：`test_apple_d5500` 1,254 / `test_iris2_hw_bringup` 1,354 / `test_iris2_session_runner` 1,787 / `test_iris2_hfi` 1,367 / `test_iris2_session` 1,415 / `test_video_surface` 510 / `test_sps_caps` 441 / `test_d5500_annexb` 837 / `test_iris2_buffer_calc` 418 / `test_selftest_1080p` 72；共享 `package/common/qcom/tests` **2 套全绿（329 spmi + 314 rpmh）**；
-2. **双归档**：`scripts/dagu/dagu-media-video.py` → **`libDaguVideo.a`**（2,650,704 B / 15 成员 / **0 静态构造器**）；`scripts/dagu/dagu-media-video-service.py` → **`libDaguVideoService.a`**（365,912 B / 1 成员 `AppleD5500.o` / 唯一 `__GLOBAL__sub_I_AppleD5500.cpp`）；两者强符号链进 `kernel.macho`。`dagu-video=1`（`board.toml` 现行默认）⇒ 开机自动 bring-up 并发布 `AppleD5500`，**早于 `mediaplaybackd`**；USB CDC `video.*` 命令就位（`video.status/bringup/selftest/perf/opp/publish`）；
+1. **宿主机门禁全绿**：Video **12 套 / 11,049 checks**（11 TU 门禁、0 静态构造器、0 告警）：`test_apple_d5500` 1,297 / `test_d5500_annexb` 1,357 / `test_iris2_buffer_calc` 1,899 / `test_iris2_hfi` 1,563 / `test_iris2_hw_bringup` 1,415 / `test_iris2_session` 1,004 / `test_iris2_session_runner` 418 / `test_selftest_1080p` 72 / `test_sps_caps` 441 / `test_video_surface` 510 / **`test_vtparavirt_core` 361** / **`test_vtparavirt_wire` 712**；共享 `package/common/qcom/tests` **2 套全绿（329 spmi + 314 rpmh）**；
+2. **双归档**：`scripts/dagu/dagu-media-video.py` → **`libDaguVideo.a`**（2,650,704 B / 15 成员 / **0 静态构造器**）；`scripts/dagu/dagu-media-video-service.py` → **`libDaguVideoService.a`**（**2 成员**：`AppleD5500.o` + `VtParavirtService.o` / **2 条** `__GLOBAL__sub_I_*.cpp`，合计 16 B，逐 TU 一条由脚本门禁断言）；两者强符号链进 `kernel.macho`。`dagu-video=1`（`board.toml` 现行默认）⇒ 开机自动 bring-up 并发布 `AppleD5500` 与 `AppleVideoToolboxParavirtualizationDriver`，**早于 `mediaplaybackd`/`videocodecd`**；USB CDC `video.*` 命令就位（`video.status/bringup/selftest/enctest/perf/opp/publish/encpublish`）；
 3. **固件已入库**：`firmware/` 13 段 `venus.mdt` + `venus.b00..b10, b19`，合计 **946,028 B**，`.gitignore` 全量护栏；
 4. **v129 真机实测**：`video.bringup` 323 ms 打通 GDSC（`mvs0c→mvs0`）→ `apps_smmu@15000000` **CB=71（SID `0x2100`）**
    → PAS 9 → `Device-nGnRnE` 非缓存 HFI 队列 → GIC **INTID 206** → `SYS_INIT_DONE`（2 ms，`err=0, props=77`）
@@ -40,9 +40,13 @@
 - **M3（v146–v151）**：`SpsParser` + `VideoCodecCaps` 真实 SPS 准入（H.264/HEVC 8-bit 4:2:0 至 4K@60，10-bit/8K 精准拒回软解）；修复 260–515 B AVCC 帧起始码碰撞（v147）；共享 `package/common/qcom/DaguRpmh`（双 Active TCS 0/1 仲裁，Audio/USB/Video 共用）+ SM8250 IRIS2 **4 档双轨 OPP**（`240/338/366/444 MHz`，`mmcx+mx`）+ `kona` `msm_vidc_calc_freq_iris2` 自动升降频与 `video.opp`（v150–v151）；`kRingRecordCount` 扩至 **63 槽**（`% 63`）、`video.perf` 逐阶段微秒打点；**720p60 / 1080p60（含真 B 帧）/ 4K30 / 4K60 全通**。
 - **M4（v152）**：IRIS2 线性 OPB 切换为高通官方 `COLOR_FMT_NV12_128`（128×32/16）；SMMU Dummy-Page 零拷贝直出 `IOSurface`（6 规则 `PlanZeroCopyNv12_128` + 1 页常驻 4 KB `DummyPagePa`，`dagu-video-zc=<1|0>` 默认 1）+ `Iris2Smmu::Unmap` 空 L3 页表回收 + sel0 传递 coded 尺寸（消除首帧 570 ms 重建）；真机 Safari 4 路（含 90 Mbps 4K30、4K60）**1,798 帧 `zc hits=1798/1798 (100%)`、`copy=0/0us`、`err=0`**。
 - **M4.5（v153/v154）**：多会话并发（`Iris2Session sessions[6]`）+ fail-closed `dc civac` 门禁 + `OpenSession` 两阶段拆锁；v154 **`1903/1903` 帧 100% 零拷贝**、`err=0`、`stray=0`、`mapped=0`，`map` 均值 **66.0 → 11.0 ms（-83.3%）**、峰值 **1038.6 → 184.4 ms（-82.2%）**、`tot` 峰值 **1068.7 → 243.2 ms（-77.2%）**。
+- **M5.0（编码引擎）**：IRIS2 `venc` 会话（`HFI_BUFFER_INPUT` + `OUTPUT` 码流 + 码控属性，与解码共用 `HFI_PACKETIZATION_4XX` 单表）+ `Iris2EncSelfTest` + `video.enctest[ hevc|1080p|128s|noloop]`；**脱离苹果栈证明硬件出码流**。
+- **M5.1（v155–v159，`VtParavirt` `,ver=3`）**：`AppleVideoToolboxParavirtualizationDriver` / `...UserClient` + 纯 C++ 协议状态机（`VtParavirtCore`，host 可单测）+ `VtParavirtWire`（`vtpv` 头 / para / bplist / AVCC / `Eemt` 分片）；`esup` 10 键、`Epba` 两像素格式、`eset ProfileLevel` 透传 HFI profile；v157 参数集 4 槽淘汰、v158 `guest-reply`/`efrm` 采样诊断、**v159 补齐 `epfr`**（H.264 首帧丢帧的唯一根因）。
 - **10-bit HEVC 调研定论**：21H461 `H264H8.videodecoder` 的 10-bit 枚举字段**仅清零、从未赋值**，`SetProperty` 写死 `'420v'` ⇒ `AppleD5500` 路径**不可达**（10-bit 暂缓；若需则随 M5 `VtParavirt`）。
 
-**下一步 = M5 硬件编码（路线 A `AppleVideoToolboxParavirtualizationDriver`）**，方案与排期见 §2.7。M2/M4 的 21H461 静态规格仍可查：[`m2-apple-d5500-spec.md`](../../../_work/modules/video/m2-apple-d5500-spec.md)、[`m4-iosurface-nv12-spec.md`](../../../_work/modules/video/m4-iosurface-nv12-spec.md)、[`m2-iosurface-bind-table.md`](../../../_work/modules/video/m2-iosurface-bind-table.md)。
+**M5.1 真机验收矩阵（`v159`，`boot-v159-vtpv-epfr-20261215-0756.img`，SHA-256 `37fe42d1…4b4998c3`）**：WebCodecs H.264 & HEVC `quality` 7/7 用例**全 10/10、`ts=0` 零丢帧**；长序列 1080p 各 **90/90**（H.264 ~13.8 fps / HEVC ~13.6 fps）；`VideoDecoder` 硬解闭环 **90/90**；MediaRecorder 720p/1080p H.264 全通；内核 **`VtParavirt frames=504 err=0`**、`AppleD5500 frames=2136 err=0`（编解并存）、`HFI timeouts=0`。
+
+**下一焦点 = M5 之后的顺延项**（`latencyMode:'realtime'` 的 `ftvc` 路由、长时循环 Jetsam、UBWC、10-bit/P010、VP9 P2），清单见 §8。M2/M4 的 21H461 静态规格仍可查：[`m2-apple-d5500-spec.md`](../../../_work/modules/video/m2-apple-d5500-spec.md)、[`m4-iosurface-nv12-spec.md`](../../../_work/modules/video/m4-iosurface-nv12-spec.md)、[`m2-iosurface-bind-table.md`](../../../_work/modules/video/m2-iosurface-bind-table.md)。
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
@@ -53,7 +57,8 @@
 | **M3** | 真实 SPS 准入（H.264/HEVC 8-bit 4:2:0 至 4K@60）+ 共享 `DaguRpmh` + IRIS2 四档 OPP + 63 槽记录环；720p60/1080p60/4K30/4K60 | ✅ **完成（v146–v151 真机）** |
 | **M4** | `COLOR_FMT_NV12_128` + SMMU Dummy-Page 零拷贝直出 `IOSurface`（seed 递增）→ `dpu-scanout=2` 上屏 | ✅ **完成（v152 真机，1,798/1,798 帧零拷贝）** |
 | **M4.5** | IRIS2 多会话并发 + fail-closed `dc civac` 门禁 + `OpenSession` 两阶段拆锁；10-bit 调研定论 | ✅ **完成（v153/v154 真机，1,903/1,903 帧零拷贝）** |
-| **M5** | 硬件编码：路线 A `AppleVideoToolboxParavirtualizationDriver`（`VtParavirt`，`,ver=3`）；VP9 可选 | ⬜ **下一焦点** |
+| **M5.0** | IRIS2 编码引擎（`venc` 会话 / 码控属性）+ `Iris2EncSelfTest` + `video.enctest` | ✅ **完成（真机出码流）** |
+| **M5.1** | 路线 A `AppleVideoToolboxParavirtualizationDriver`（`VtParavirt`，`,ver=3`）：5 selector + 协议状态机 + 硬件编码桥 | ✅ **完成（v155–v159 真机，WebCodecs 10/10 零丢帧）** |
 
 ---
 
@@ -259,7 +264,7 @@ venus zc: hits=1903/1903 (100%) err=0 invskip=45/70
 venus perf: map_avg=11.0ms map_max=184.4ms tot_max=243.2ms
 ```
 
-### 2.7 M5 — 硬件编码（路线 A `AppleVideoToolboxParavirtualizationDriver`）⬜ ← **下一焦点**
+### 2.7 M5 — 硬件编码（路线 A `AppleVideoToolboxParavirtualizationDriver`）✅（M5.0 + M5.1，v155–v159）
 
 > **M5.0 编码规范已定稿（源码实证，无黑盒）**：[`m5-iris2-encode-spec.md`](../../../_work/modules/video/m5-iris2-encode-spec.md)——编码与解码**共用同一套 HFI id 空间与包布局**（`HFI_PACKETIZATION_4XX` 单表），只有 domain/codec 字段与缓冲变体不同；`SESSION_INIT` / 编码缓冲 / 码控属性逐条给了出处。
 
@@ -269,13 +274,44 @@ venus perf: map_avg=11.0ms map_max=184.4ms tot_max=243.2ms
 2. **entitlement 已经在位**：`videocodecd` 只授权 **paravirt UserClient**，**没有** AVE2 的 UserClient 授权 ⇒ `AppleAVE2Driver` 路线在现用户态栈上根本打不开（这是排除它的硬理由）；`encs` 协议版本 **`,ver=3`**；
 3. **硬件能力对得上**：SM8250 `enc=0xb002`，H.264 / HEVC 编码**至 4K@60**（能力矩阵见 §2.8）。
 
-**排期**：
+**排期（全部兑现）**：
 
-- **M5.0 — IRIS2 编码引擎**：venc 会话（`HFI_BUFFER_INPUT` 原始帧 + `OUTPUT` 码流 + 码控属性）、`video.enctest` 自测命令——**先脱离苹果栈证明硬件能出码流**（照 M1 自测的路数）；
-- **M5.1 — `VtParavirt` 服务接入**：按 `,ver=3` 实现 selector、把 `videocodecd` 的编码会话落到 IRIS2 venc；
-- **回退**：`AppleAVE2Driver` **仅**在 paravirt 被平台门控挡死时启用，且需额外 sandbox 授权（当前判断不需要）。
+- ~~**M5.0 — IRIS2 编码引擎**~~ ✅：venc 会话（`HFI_BUFFER_INPUT` 原始帧 + `OUTPUT` 码流 + 码控属性）、`Iris2EncSelfTest`、`video.enctest`——**先脱离苹果栈证明硬件能出码流**；
+- ~~**M5.1 — `VtParavirt` 服务接入**~~ ✅（v155–v159，见 §2.7.1）：按 `,ver=3` 实现 5 selector、把 `videocodecd` 的编码会话落到 IRIS2 venc；
+- **回退**：`AppleAVE2Driver` **仅**在 paravirt 被平台门控挡死时启用，且需额外 sandbox 授权（**未启用，也不需要**）。
 
 **可选**：VP9 解码（`vp9d`，8/10-bit，见 §2.8 能力表 **P2**）。
+
+### 2.7.1 M5.1 收官（v155–v159，真机全绿）
+
+**分层**（与解码侧同构，`ARCHITECTURE.md` §4.2 分层铁律不变）：
+
+| 单元 | 职责 |
+|---|---|
+| `services/VtParavirtWire.{h,cpp}` | `vtpv` 48 B 头、`para` TLV、bplist 读写（`BplistWriter`，`kMaxNodes=64`）、AVCC/HVCC 转换、`Eemt` 0x10 分片与 `,sbf` 原子树；纯逻辑、零 IOKit |
+| `services/VtParavirtCore.{h,cpp}` | **纯 C++ 协议状态机**（`encs/decs/+enc/eset/ecop/esup/esta/epfr/efrm/ecfr/einv/-enc/Bye!`）；硬件通过 `VtParavirtHostOps` 纯 POD 函数指针表注入（`enc_open/enc_encode/enc_flush/enc_close/map_surface_nv12/send_to_guest`）；零 STL/零静态构造器，`sizeof ≈ 25 KiB` 由 `IOMalloc()` 承载（避开 XNU 16 KiB 类体上限） |
+| `services/VtParavirtService.{h,cpp}` | IOKit 壳：两个 `OSMetaClass`、5 selector（0 buffers / 1,2 register,deregister UUID / 3 message / 4 drained）、`IOSharedDataQueue` 256 KiB、`IOSurface → NV12` 视图、OPP 升档；**与 `AppleD5500` 共用一把 `dagu_video_hw_lock()`**（锁序固定 `client lock → hw lock`） |
+| `core/Iris2Device.*` | 新增 `EncodeConfig.h264_profile` 透传（`eset ProfileLevel` → HFI `EncodeSetProfileLevel`，Baseline/Main/High，HEVC 忽略） |
+
+**逐版要点**：
+
+- **v155**：服务骨架 / 归档拆分（`libDaguVideoService.a` 变 2 TU、2 条 `__mod_init_func`，脚本门禁随之改成「逐 TU 一条 + 总数 = 16 B」）；`dagu-video-enc` / `-hevc` / `-max` 三个 boot arg + `video.encpublish`，弱符号四件套（`..._config/_publish/_published/_stats`）经 `DaguVideoEntry.cpp` 接入控制台；
+- **v156**：`AppleD5500` sel1 `DestroyDecodeDevice` 契约修正——`primaryBufferCount` **必须报 0**（此前遍历 `pool_[].valid` 会把 `kBitstreamSlot=0x80` 当成主缓冲上报，宿主 `BufferPool::releaseBuffer` 直接 `EXC_BAD_ACCESS`；实机 `videocodecd` / `mediaplaybackd` 两次 SIGSEGV 实锤）；
+- **v157**：参数集每类型 2 → **4 槽**（多 SPS 真实码流不再被 `kErrTooManyParams` 打死）；`eset` / `ecop` 每会话前 32 条诊断；`eset ProfileLevel` 透传；
+- **v158**：`esup` 补齐 **10 键**（guest 端的 `_vtCompressionSessionIsPropertyHandledByVideoEncoder` 只认 `esup` 里列出的键，漏列直接本地回 `-12900`）；`efrm` 诊断从「前 8 帧」放宽到前 8 + 每 30 帧采样；`guest-reply` 与 `Eemt` 应答单独计数（`eemt_rep`）；
+- **v159**：补齐 **`epfr`**（`0x65706672`，`_ParavirtualizedVideoEncoder_PrepareToEncodeFrames`）——H.264 的 `configureCompressionSession` 不做预热，首帧才懒触发，漏接即被 `default:` 回 `-12908` ⇒ 首帧 `efrm` 被跳过 ⇒ WebCodecs `ts=0` 丢帧 + `EncodingError`；有效会话回 `,err=0`、失效/未知 `-12903`；`default:` 补限频 `unknown`（≤16 条）留证据。
+
+**通过判据（真机已达成，`v159`）**：
+
+```
+[vid] service=VtParavirt published=1 opens=N active=M frames=504 err=0
+[vid] service=AppleD5500 published=1 ... frames=2136 err=0     # 编解并存
+venus hfi: timeouts=0
+```
+
+WebCodecs `quality` 对照 7/7 用例 **全 10/10（`ts=0` 零丢帧）**；长序列 1080p H.264 **90/90（~13.8 fps）** / HEVC **90/90（~13.6 fps）**；`VideoDecoder` 硬解闭环 90/90；MediaRecorder 720p/1080p H.264 全通。
+
+**已知观察点（不阻塞）**：① `latencyMode:'realtime'` 的编码请求被 Apple `VideoProcessing` 私有 `ftvc` 路由接走，paravirt 会话收不到（默认 `quality` 不受影响）；② 连续 25 s 1080p `VideoDecoder` 无限循环后 `WebKit.GPU` 3.0 GB + `videocodecd` 1.27 GB 被 Jetsam，待查是否 `IOSurface`/`CVPixelBuffer` 未及时释放。
 
 ### 2.8 SM8250-AC IRIS2 全编码能力表 × iPadOS 21H461
 
@@ -330,7 +366,7 @@ package/Media/
 - **类型一律取 [`package/common/types.h`](../../common/types.h)**：`UINT8/UINT16/UINT32/UINT64`、`INT32`、`BOOL`、
   `VOID`、`CHAR8`、`ADDRESS`；例外只有 IOKit 虚函数覆盖与 `extern "C"` XNU 签名，且须就近注释（`AGENTS.md` §3.1）；
 - **freestanding C++17**：零 STL、零异常、零 RTTI、**零静态构造器**（单测有静态断言把关）；
-- 日志一律 `LOG_VERBOSE/DEBUG/INFO/WARN/ERROR/ALWAYS(TAG, SUB, …)` 且先在 `DebugTags.def` 注册，**禁止裸 `kprintf`**；
+- 日志一律 `LOG_VERBOSE/DEBUG/INFO/WARN/ERROR/ALWAYS(TAG, SUB, …)` 且先在 `DebugTags.def` 注册，**禁止裸 `kprintf`**；分级瘦身口径 **`INFO` 极简（关键启动/会话里程碑 + 错误）/ `DEBUG` 细节 / `VERBOSE` 高频**。Video 包暂用自带的 `Iris2Device::Log()`（INFO，始终打印）与 **`Iris2Device::LogDebug()`（DEBUG，仅 `dagu-video=<mask>` bit2 打印）** 两个入口，语义与上表一致：`services/VtParavirtService.cpp` 把 core 的逐属性（`eset`/`ecop`）、逐帧（`efrm #n`）、逐应答（`guest-reply`）协议追踪统一降为 DEBUG，`enc_open`/`enc_close`/`-enc`/`ecfr`/`einv` 与所有 drop/失败保留 INFO；
 - `hfi/` 与 `codec/` 不 include 任何 IOKit 头（host 单测能跑的前提）；`core/` 不 include `services/`。
 
 ---
@@ -434,10 +470,10 @@ dtc -I dts -O dts \
 
 ## §8 下一步（按序）
 
-1. ~~v130 收口 M1~~ ✅（128×128 PASS，v136）；~~v137 收口 M1.5 1080p~~ ✅；~~M2 `AppleD5500` 服务~~ ✅（v145）；~~M3 真实码流/OPP/4K~~ ✅（v151）；~~M4 零拷贝直出~~ ✅（v152）；~~M4.5 多会话/拆锁~~ ✅（v154）；
-2. **M5.0（下一焦点）**：IRIS2 编码引擎 + `video.enctest`——先把 `venc` 会话、`HFI_BUFFER_INPUT` 原始帧、`OUTPUT` 码流与码控属性跑通，**脱离苹果栈证明硬件出码流**；
-3. **M5.1**：`VtParavirt` 服务（`AppleVideoToolboxParavirtualizationDriver` + `...UserClient`，`,ver=3`），把 `videocodecd` 的编码会话落到 IRIS2 venc；H.264/HEVC 至 4K@60 为验收线；
-4. 顺延项：UBWC（DPU 解码路径 + `IOSurface` tile 布局，收益是带宽）、10-bit/P010（须随 paravirt）、长稳与错误恢复（`SEQ_CHANGED` 抖动、看门狗恢复、Jetsam 下 surface 生命周期）、VP9 解码（P2 可选）。
+1. ~~v130 收口 M1~~ ✅（128×128 PASS，v136）；~~v137 收口 M1.5 1080p~~ ✅；~~M2 `AppleD5500` 服务~~ ✅（v145）；~~M3 真实码流/OPP/4K~~ ✅（v151）；~~M4 零拷贝直出~~ ✅（v152）；~~M4.5 多会话/拆锁~~ ✅（v154）；~~M5.0 IRIS2 编码引擎 + `video.enctest`~~ ✅；~~M5.1 `VtParavirt`（`,ver=3`）~~ ✅（v155–v159，WebCodecs 10/10 零丢帧）；
+2. **`latencyMode:'realtime'` 的 `ftvc` 路由**（当前唯一功能性缺口）：WebCodecs `realtime` 请求被 Apple `VideoProcessing` 私有 `ftvc` 通道接走，paravirt 会话收不到；需逆 `ftvc` 的 UserClient/selector 再决定是否接；
+3. **长稳与资源回收**：25 s 1080p 无限循环后的 `WebKit.GPU` 3.0 GB + `videocodecd` 1.27 GB Jetsam——先量 `IOSurface`/`CVPixelBuffer` 的持有链（`Eemt` `,sbf` 原子树、`Epba` 出去的 pixel buffer 属性），必要时加引用计数自检；
+4. 顺延项：UBWC（DPU 解码路径 + `IOSurface` tile 布局，收益是带宽）、10-bit/P010（`AppleD5500` 已定论不可达，只能随 paravirt 一起做）、解码侧错误恢复（`SEQ_CHANGED` 抖动、看门狗恢复）、VP9 解码（P2 可选）。
 
 ---
 
@@ -454,3 +490,4 @@ dtc -I dts -O dts \
 | 2026-12-13/14 | **M3 收官（v146–v151，真机）**。① `codec/SpsParser` + `codec/VideoCodecCaps.h` 真实 SPS 准入：H.264/HEVC 8-bit 4:2:0 至 4K@60 放行、10-bit/8K 精准拒回软解；② **v147** 修复 260–515 B AVCC 帧起始码碰撞（改按 NAL 长度切片）；③ **v150** 共享 `package/common/qcom/DaguRpmh`（双 Active TCS 0/1 仲裁，Audio/USB/Video 共用，全忙不写返回 `-EBUSY`）；**v150–v151** IRIS2 **4 档双轨 OPP**`240/338/366/444 MHz`（`mmcx+mx`）+ `kona` `msm_vidc_calc_freq_iris2` 自动升降频 + `video.opp`；④ `kRingRecordCount` 扩至 **63 槽**、`video.perf` 逐阶段微秒打点；⑤ 真机 **720p60 / 1080p60（含真 B 帧）/ 4K30 / 4K60 全通**。 |
 | 2026-12-14 | **M4 收官（v152，真机）**。① 线性 OPB 换高通官方 `COLOR_FMT_NV12_128`（`ALIGN(w,128)` / `ALIGN(h,32)` / `ALIGN((h+1)/2,16)`）；② SMMU **Dummy-Page 零拷贝**：`PlanZeroCopyNv12_128` 6 条安全规则 + 1 页常驻 4 KB `DummyPagePa` 填黑洞，任一不满足**整帧回退 memcpy**；`dagu-video-zc` 默认 1；③ `Iris2Smmu::Unmap` 回收空 L3（`kMaxL3=1024`/`kMaxMappings=512`/`kMaxDmaSlots=256`），消除第 4 路 4K 的 `kErrTableFull`；④ sel0 传递 coded 尺寸，消除首帧 570 ms 重建；⑤ 真机 Safari 4 路（含 90 Mbps 4K30、4K60）**1,798 帧 `zc hits=1798/1798 (100%)`、`copy=0/0us`、`err=0`**。 |
 | 2026-12-14 | **M4.5 收官（v153/v154，真机）+ M5 立项**。① **v153**（`79d36c46…f8e5638`）IRIS2 多会话（`sessions[6]`、单调 `next_sid`、`r.sid` 严格路由）+ `pmap_cache_attributes` fail-closed `dc civac` 门禁（`dagu-video-invclean-gate`）+ `video.perf` 拆 `map=` + `annexb::CopyFromUncached`；3 路 4K 并发 1,472 帧 `err=0`；② **v154**（`3ac184dc…bd3ba1`）`OpenSession` **两阶段拆锁**（`OpenBegin`/`StageSessionBuffers` 锁外 ~220 MB，`OpenFinish`/`CommitSessionBuffers` 持锁只做 HFI/SMMU）+ `MapSurfaceIovaThunk` 只让 `MapExternalPages` 持锁 + `zc pool miss attr` 诊断；`opens=14 peak=3`、**`1903/1903` 帧 100% 零拷贝**、`err=0`、`stray=0`、`mapped=0`，`map` 均值 **66.0→11.0 ms（-83.3%）**、峰值 **1038.6→184.4 ms（-82.2%）**、`tot` 峰值 **1068.7→243.2 ms（-77.2%）**，未跳过 25/70 面实锤 `attr=0x2`（`invskip=45/70`）；③ **10-bit 定论**：`H264H8` 10-bit 枚举字段只清零、`SetProperty` 写死 `'420v'` ⇒ `AppleD5500` 路径不可达，暂缓；④ **下一焦点 = M5 硬件编码**，路线 A `AppleVideoToolboxParavirtualizationDriver`（`videocodecd` 仅授权 paravirt UC、`,ver=3`、SM8250 `enc=0xb002` 至 4K@60），排期 M5.0 编码引擎 + `video.enctest` → M5.1 `VtParavirt`；⑤ 里程碑表 M2/M3/M4/M4.5 转 ✅、M5 标为下一焦点。 |
+| 2026-12-15 | **M5.0/M5.1 收官（v155–v159，真机全绿）**。① **M5.0**：IRIS2 `venc` 编码引擎 + `Iris2EncSelfTest` + `video.enctest`（H.264 128×128/1080p、HEVC、`NV12_128` stride）；② **M5.1** 分层落地：`VtParavirtWire`（`vtpv` 头/para/bplist/AVCC/`Eemt` 分片）、`VtParavirtCore`（纯 C++ 状态机，`VtParavirtHostOps` POD 注入，~25 KiB 走 `IOMalloc`）、`VtParavirtService`（两个 `OSMetaClass` + 5 selector + 256 KiB `IOSharedDataQueue` + `IOSurface→NV12`），与 `AppleD5500` 共用 `dagu_video_hw_lock()`（锁序 `client lock → hw lock`）；③ 归档 `libDaguVideoService.a` 变 **2 TU / 2 条 `__mod_init_func`（16 B）**，脚本门禁改为逐 TU 一条 + 总数断言；④ **v156** 修 `AppleD5500` sel1 `primaryBufferCount` 必须报 0（误报 `kBitstreamSlot=0x80` ⇒ 宿主 `BufferPool::releaseBuffer` `EXC_BAD_ACCESS`，实机两次 SIGSEGV 实锤）；⑤ **v157** 参数集 4 槽淘汰 + `eset/ecop` 诊断 + `ProfileLevel` 透传 HFI；**v158** `esup` 10 键、`efrm` 周期性采样、`guest-reply`/`eemt_rep` 计数；**v159** 补齐 `epfr`（H.264 首帧丢帧唯一根因）；⑥ 真机 `v159`：WebCodecs H.264/HEVC 7/7 **全 10/10、`ts=0` 零丢帧**，长序列 1080p 各 90/90，`VideoDecoder` 闭环 90/90，MediaRecorder 720p/1080p 全通，内核 `VtParavirt frames=504 err=0` / `AppleD5500 frames=2136 err=0` / `HFI timeouts=0`；⑦ 门禁扩到 **12 套 / 11,049 checks**（新增 `test_vtparavirt_core`/`test_vtparavirt_wire`），并完成一次日志分级瘦身（`INFO` 只留里程碑/错误，逐属性/逐帧/逐应答降 `DEBUG`，由 `dagu-video` bit2 门控）。 |
