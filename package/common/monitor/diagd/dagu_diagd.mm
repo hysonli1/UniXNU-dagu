@@ -379,8 +379,11 @@ NSObject *g_live_lock = nil;
 LiveLogEntry g_live_ring[kLiveRingCap];
 size_t g_live_head = 0u;  /* next write slot */
 size_t g_live_count = 0u; /* valid entries <= kLiveRingCap */
+id g_live_store = nil;
 id g_live_stream = nil;
 NSString *g_live_error = nil;
+NSString *g_live_state = @"init";
+uint64_t g_live_total = 0u;
 bool g_live_started = false;
 
 void live_log_start(void)
@@ -412,6 +415,8 @@ void live_log_start(void)
                 return;
             }
             id store = ((id (*)(Class, SEL))objc_msgSend)(store_cls, @selector(liveLocalStore));
+            g_live_store = store;
+            @synchronized(g_live_lock) { g_live_state = @"preparing"; }
             if (store == nil) {
                 @synchronized(g_live_lock) {
                     g_live_error = @"OSLogEventLiveStore liveLocalStore returned nil";
@@ -496,6 +501,7 @@ void live_log_start(void)
                             slot.truncated = truncated;
                             g_live_head = (g_live_head + 1u) % kLiveRingCap;
                             if (g_live_count < kLiveRingCap) ++g_live_count;
+                            ++g_live_total;
                         }
                     }
                 };
@@ -504,6 +510,13 @@ void live_log_start(void)
                     note("oslog live invalidated (reason=%lu)", (unsigned long)reason);
                     @synchronized(g_live_lock) {
                         g_live_stream = nil;
+                        g_live_state = [NSString stringWithFormat:@"invalidated(reason=%lu)",
+                                        (unsigned long)reason];
+                        if (g_live_count == 0u && g_live_error == nil) {
+                            g_live_error = [NSString stringWithFormat:
+                                            @"OSLogEventLiveStream invalidated (reason=%lu)",
+                                            (unsigned long)reason];
+                        }
                     }
                 };
                 ((void (*)(id, SEL, id))objc_msgSend)(stream, @selector(setEventHandler:), evt_block);
@@ -511,6 +524,7 @@ void live_log_start(void)
                 @synchronized(g_live_lock) {
                     g_live_stream = stream;
                     g_live_error = nil;
+                    g_live_state = @"active";
                 }
                 ((void (*)(id, SEL))objc_msgSend)(stream, @selector(activate));
                 note("oslog live stream activated (ring=%zu)", kLiveRingCap);
@@ -571,6 +585,9 @@ void handle_logs_userspace(int fd, const diagd_request *req, const char *req_bod
     NSMutableData *entries_data = [NSMutableData dataWithCapacity:8192];
     NSUInteger count = 0;
     NSString *failure = nil;
+    NSString *live_state = @"init";
+    uint64_t live_total = 0u;
+    size_t live_ring = 0u;
     char *fragment = static_cast<char *>(malloc(kEntryJson));
     if (fragment == nullptr) {
         send_error(fd, 500, "out of memory");
@@ -582,6 +599,9 @@ void handle_logs_userspace(int fd, const diagd_request *req, const char *req_bod
 
     @autoreleasepool {
         @synchronized(g_live_lock) {
+            live_state = g_live_state != nil ? g_live_state : @"unknown";
+            live_total = g_live_total;
+            live_ring = g_live_count;
             if (g_live_error != nil && g_live_count == 0u) {
                 failure = g_live_error;
             } else if (g_live_count > 0u) {
@@ -653,7 +673,13 @@ void handle_logs_userspace(int fd, const diagd_request *req, const char *req_bod
         free(body);
         return;
     }
-    diagd_sb_puts(&sb, "{\"ok\":true,\"count\":");
+    diagd_sb_puts(&sb, "{\"ok\":true,\"state\":");
+    append_json_string(&sb, live_state);
+    diagd_sb_puts(&sb, ",\"ring\":");
+    diagd_sb_u64(&sb, (uint64_t)live_ring);
+    diagd_sb_puts(&sb, ",\"total\":");
+    diagd_sb_u64(&sb, live_total);
+    diagd_sb_puts(&sb, ",\"count\":");
     diagd_sb_u64(&sb, (uint64_t)count);
     diagd_sb_puts(&sb, ",\"entries\":[");
     diagd_sb_putmem(&sb, static_cast<const char *>(entries_data.bytes), entries_data.length);

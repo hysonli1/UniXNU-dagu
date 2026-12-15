@@ -13,6 +13,12 @@
 -->
 <plist version="1.0">
 <dict>
+	<key>com.apple.diagnosticd.stream</key>
+	<true/>
+	<key>com.apple.logd.admin</key>
+	<true/>
+	<key>com.apple.private.logging.stream.darwinos</key>
+	<true/>
 	<key>com.apple.private.logging.admin</key>
 	<true/>
 	<key>com.apple.private.logging.diagnostic</key>
