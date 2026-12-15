@@ -19,23 +19,32 @@ what it calls - and all of them go into one archive:
     build/dagu-common/DaguHud.o                 (package/common/monitor/hud)
     build/dagu-common/libDaguCommon.a   (ar rcs over all of them)
 
-The A650 component expands every member of that archive into its own carrier
-(libDaguA650Gmu.a -> libShengUfs.a), so the kernel gets one copy of DebugUtil and
-new files under package/common/ are picked up without editing it. Other modules
-can opt in later.
+This archive is a first-class bottom library, not a passenger in the GPU one.  It is
+listed first in configs/dagu_defconfig CONFIG_XNU_EXTRA_LD_ARCHIVES
+(-Wl,-force_load,{tree}/build/dagu-common/libDaguCommon.a, ahead of
+libDaguA650Gmu.a), so the kernel gets exactly one copy of DebugUtil, the monitor family
+and DaguRpmh.  It used to be expanded member-by-member into libDaguA650Gmu.a, which
+made every new TU here ride inside the GPU archive; scripts/dagu/dagu-gpu-a650-gmu.py
+no longer merges it, and a new file under package/common/ only needs this script.
+Other modules can opt in later -- by force-loading, never by absorbing members.
 
 DaguRpmh (the RPMh / cmd-db / Active-TCS authority, package/common/qcom/DaguRpmh.h)
 rides in the same archive: it is the layer UsbDagu, Media/Audio and Media/Video
-vote their rails through, and it must exist exactly once in the kernel. Because the
-archive is expanded member-by-member into libDaguA650Gmu.a and that archive is
-force-loaded (configs/dagu_defconfig CONFIG_XNU_EXTRA_LD_ARCHIVES), DaguRpmh.o
-reaches kernel.macho without a second force_load row. The gate at the end of this
+vote their rails through, and it must exist exactly once in the kernel. Because this
+whole archive is force-loaded by configs/dagu_defconfig CONFIG_XNU_EXTRA_LD_ARCHIVES,
+DaguRpmh.o reaches kernel.macho from here; keeping it unique is now the defconfig row's
+job, not an accident of which archive expanded which member. The gate at the end of this
 script keeps its "0 static constructors" promise checkable: the module builds a
 spinlock and a fixed table in .bss and must never emit __mod_init_func or
 __GLOBAL__sub_I_*.
 
 The kernel compile records are the same ones every component uses, so flags,
 defines and include paths stay identical to the kernel build.
+
+DaguMmio (package/common/mmio, the board's MMIO window authority) joins this archive
+when its owner lands it: like DaguRpmh it is a bottom layer several targets call, so it
+belongs here and reaches the kernel through the same single force_load row.  Until that
+source exists this script must stay green, so nothing here references it yet.
 
 DaguMonitor v2 (package/common/monitor) rides here too: the registry, the klog
 reader, the log hub, the `mon.*` console family, the three runtime sysctls, the
@@ -115,6 +124,7 @@ def main():
     monitor = device / "package/common/monitor"
     sources = [device / "package/common/DebugUtil" / name
                for name in ("DebugUtil.cpp", "DebugTrace.cpp", "DebugConsole.cpp")]
+    sources.append(device / "package/common/mmio" / "DaguMmio.cpp")
     sources.append(device / "package/common/qcom" / "DaguRpmh.cpp")
     monitor_sources = [
         monitor / "core" / "DaguNodeRegistry.cpp",
@@ -132,7 +142,11 @@ def main():
 
     out = (args.directory or tree / "build/dagu-common").resolve()
     out.mkdir(parents=True, exist_ok=True)
-    includes = ["-I", str(device / "package"), "-I", str(device / "package/common")]
+    includes = [
+        "-I", str(device / "package"),
+        "-I", str(device / "package/common"),
+        "-I", str(device / "package/common/mmio"),
+    ]
 
     objects = []
     for source in sources:
@@ -157,7 +171,7 @@ def main():
     # TUs have the same promise: the archive is expanded into a force-loaded carrier, so a
     # load-time initializer would run before the registry's first user can exist. Checked on
     # the objects, before the archive hides them.
-    gated = [out / "DaguRpmh.o"] + [out / (s.stem + ".o") for s in monitor_sources]
+    gated = [out / "DaguMmio.o", out / "DaguRpmh.o"] + [out / (s.stem + ".o") for s in monitor_sources]
     for obj in gated:
         symbols = subprocess.run(["xcrun", "nm", "-a", str(obj)], capture_output=True,
                                  text=True, check=True).stdout

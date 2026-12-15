@@ -14,6 +14,20 @@ header.  Only the device repository is touched.
 The kit needs the official AdrenoFirmware headers (AdrenoHfiStartup.h, AdrenoFirmware.h,
 AdrenoHfiVotes.h); they are read from the UniXNU checkout, never copied.
 
+The SMMU kit (UniXNU kits/ArmSmmu4K) is deliberately not compiled here any more.  The
+A650 SMMU is owned by package/Adreno650/kernel/smmu/A650Smmu.cpp, which the
+dagu-gpu-kernel archive already carries, and nothing in this tree includes an ArmSmmu4K
+header or calls an ArmSmmu4K symbol: nm showed the archive's only undefined ArmSmmu4K*
+references were between the eight ArmSmmu4K objects themselves.  The kit stays in
+UniXNU because the Adreno740 driver (scripts/build-arm-driver.py) still uses it.
+
+device-common is not merged in either.  build/dagu-common/libDaguCommon.a used to be
+expanded member-by-member into this archive, which made it a parasite of the GPU one.
+It is now force-loaded directly by CONFIG_XNU_EXTRA_LD_ARCHIVES in
+configs/dagu_defconfig, so DebugUtil, the monitor family, DaguRpmh (and the later
+DaguMmio) are first-class bottom libraries, present exactly once in the kernel.  Only
+the kernel half of the GPU rewrite (dagu-gpu-kernel) is still expanded here.
+
 Like every other dagu probe this one is carried into build/sheng-ufs/libShengUfs.a, the one
 board archive the kernel build already force-loads, so nothing has to be added to the
 official link line.  Everything is gated by `dagu-a650`, so an image built with it present
@@ -54,12 +68,6 @@ FIRMWARE_SHA256 = "df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b
 # archive; this script has to do the same or the kernel link fails on those seven symbols.
 ADRENO_SOURCES = ["AdrenoFirmware.c", "AdrenoHfi.c", "AdrenoHfiStartup.c",
                   "AdrenoHfiVotes.c"]
-
-# ArmSmmu4K: the official kit. The test_*.c files are host tests and are not
-# part of the kernel archive.
-SMMU_SOURCES = ["ArmSmmu4K.c", "ArmSmmu4KAudit.c", "ArmSmmu4KContext.c",
-                "ArmSmmu4KLive.c", "ArmSmmu4KMmio.c", "ArmSmmu4KProgram.c",
-                "ArmSmmu4KStreams.c", "ArmSmmu4KTableMemory.c"]
 
 # Symbols the archive must expose; a rename upstream would fail here rather than at link.
 # A650GmuSetFreq is deliberately absent: it only ever existed in the vendored fork that
@@ -178,7 +186,6 @@ def main():
             raise SystemExit(f"kit source missing: {kit / name}")
 
     adreno_kit = unixnu_root(device) / "kits/AdrenoFirmware"
-    smmu_kit = unixnu_root(device) / "kits/ArmSmmu4K"
     if not (adreno_kit / "AdrenoHfiStartup.h").is_file():
         raise SystemExit(f"AdrenoFirmware kit missing: {adreno_kit}")
 
@@ -190,13 +197,11 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     includes = ["-I", str(kit), "-I", str(adreno_kit),
-                "-I", str(smmu_kit),
                 "-I", str(device / "package"), "-I", str(device / "package/common")]
 
     objects = []
     plan = [(kit / name, name) for name in KIT_SOURCES]
     plan += [(adreno_kit / name, name) for name in ADRENO_SOURCES]
-    plan += [(smmu_kit / name, name) for name in SMMU_SOURCES]
     for source, name in plan:
         if not source.is_file():
             raise SystemExit(f"source missing: {source}")
@@ -252,10 +257,12 @@ def main():
                          + (result.stderr or "")[-4000:])
     objects.append(fw_obj)
 
-    # Component archives consumed by this carrier: device-common (DebugUtil) and
-    # the kernel half of the GPU rewrite. Expand every member so new files are
-    # picked up without editing this script.
-    for rel in ("dagu-common/libDaguCommon.a", "dagu-gpu-kernel/libDaguGpuKernel.a"):
+    # Component archive consumed by this carrier: the kernel half of the GPU rewrite.
+    # Expand every member so new files are picked up without editing this script.
+    # device-common (libDaguCommon.a) is deliberately absent: it is force-loaded on
+    # its own by configs/dagu_defconfig, so DebugUtil/DaguRpmh/monitor members must
+    # not appear a second time here.
+    for rel in ("dagu-gpu-kernel/libDaguGpuKernel.a",):
         comp_archive = tree / "build" / rel
         if not comp_archive.is_file():
             raise SystemExit(

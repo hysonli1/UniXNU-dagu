@@ -77,7 +77,15 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-
 # UsbDagu/DaguUsbCdc.cpp are weak imports, so without -force_load the archive links and every
 # `wifi.*` command falls back to the null import. `dagu-wifi` stays 0: boot powers nothing, and
 # `wifi.probe` runs the one-shot PCIe0/PHY/L0 probe on demand.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a -Wl,-force_load,{tree}/build/dagu-sensors/libDaguSensors.a -Wl,-force_load,{tree}/build/dagu-charging/libDaguCharging.a -Wl,-force_load,{tree}/build/dagu-bluetooth/libDaguBluetooth.a -Wl,-force_load,{tree}/build/dagu-wifi/libDaguWifi.a -Wl,-force_load,{tree}/build/sheng-platform-power/libDaguPowerReset.a -Wl,-force_load,{tree}/build/dagu-audio/libDaguAudio.a -Wl,-force_load,{tree}/build/dagu-audio-hal/libDaguAudioHal.a -Wl,-force_load,{tree}/build/dagu-video/libDaguVideo.a -Wl,-force_load,{tree}/build/dagu-video-service/libDaguVideoService.a"
+# device-common (package/common, built by scripts/dagu/dagu-common.py) is the board's
+# bottom layer: DebugUtil, the monitor family (registry / klog / log hub / mon.* console /
+# sysctls / providers / HUD), DaguRpmh and the DaguMmio authority that will follow it.
+# It is listed FIRST and force-loaded on its own so it is a first-class static library
+# instead of a passenger inside the GPU archive -- scripts/dagu/dagu-gpu-a650-gmu.py no
+# longer expands its members. That also makes DebugUtil/DaguRpmh exist exactly once in
+# kernel.macho: if a component archive ever absorbs them again, the link fails on
+# duplicate symbols, which is the intended tripwire.
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-common/libDaguCommon.a -Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a -Wl,-force_load,{tree}/build/dagu-sensors/libDaguSensors.a -Wl,-force_load,{tree}/build/dagu-charging/libDaguCharging.a -Wl,-force_load,{tree}/build/dagu-bluetooth/libDaguBluetooth.a -Wl,-force_load,{tree}/build/dagu-wifi/libDaguWifi.a -Wl,-force_load,{tree}/build/sheng-platform-power/libDaguPowerReset.a -Wl,-force_load,{tree}/build/dagu-audio/libDaguAudio.a -Wl,-force_load,{tree}/build/dagu-audio-hal/libDaguAudioHal.a -Wl,-force_load,{tree}/build/dagu-video/libDaguVideo.a -Wl,-force_load,{tree}/build/dagu-video-service/libDaguVideoService.a"
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
 # Bisect 2026-11-18: off again until the owner-cache round is understood; the
 # PMGR shim (ApplePMGRNub) had never actually been compiled into this board.
