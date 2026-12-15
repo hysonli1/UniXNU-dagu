@@ -7,10 +7,10 @@
  * remote's inbound item (entries whose bit changes become events). Doorbells and SMEM
  * placement belong to the caller.
  *
- * The ADSP outbound entry is "master-kernel" and its inbound entry is "slave-kernel"; the
- * latter carries the FATAL/READY/HANDOVER/STOP_ACK bits. Phase B writes the outbound bits
- * through qcom_smp2p_raise()/qcom_smp2p_clear(), which ring the doorbell only when the
- * value actually changed. */
+ * By convention our outbound entry is "master-kernel" and the remote's inbound entry is
+ * "slave-kernel"; the latter carries that side's FATAL/READY/HANDOVER/STOP_ACK bits.
+ * Outbound bits are written through qcom_smp2p_raise()/qcom_smp2p_clear(), which ring the
+ * doorbell only when the value actually changed. */
 #ifndef QCOM_SMP2P_H
 #define QCOM_SMP2P_H
 
@@ -74,8 +74,8 @@ INT32 qcom_smp2p_check_in(const volatile UINT32 *in, UINT16 local_pid, UINT16 re
 INT32 qcom_smp2p_find_in(const QcomSmp2p *smp2p, const CHAR8 *name);
 UINT32 qcom_smp2p_in_value(const QcomSmp2p *smp2p, INT32 index);
 
-/* Reads the bits in mask of the named inbound entry ("slave-kernel" for the ADSP);
- * QcomSmp2pMissing when the remote has not published that entry. */
+/* Reads the bits in mask of the named inbound entry; QcomSmp2pMissing when the remote has
+ * not published that entry. */
 INT32 qcom_smp2p_in_bits(const QcomSmp2p *smp2p, const CHAR8 *name, UINT32 mask,
                          UINT32 *bits);
 
@@ -86,8 +86,8 @@ INT32 qcom_smp2p_in_bits(const QcomSmp2p *smp2p, const CHAR8 *name, UINT32 mask,
 INT32 qcom_smp2p_service(QcomSmp2p *smp2p, const CHAR8 *entry, UINT32 *value,
                          UINT32 *changed);
 
-/* Phase B: sets (or clears) the bits of outbound entry index and rings the remote through
- * kick when the value changed. Returns 1 when the remote was rung. */
+/* Sets (or clears) the bits of outbound entry index and rings the remote through kick when
+ * the value changed. Returns 1 when the remote was rung. */
 INT32 qcom_smp2p_raise(QcomSmp2p *smp2p, INT32 index, UINT32 bits, QcomSmp2pKick kick,
                        void *context);
 INT32 qcom_smp2p_clear(QcomSmp2p *smp2p, INT32 index, UINT32 bits, QcomSmp2pKick kick,

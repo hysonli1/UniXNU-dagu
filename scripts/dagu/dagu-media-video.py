@@ -667,8 +667,14 @@ def main():
     # (services/AppleD5500Core.cpp, services/DaguVideoSurface.cpp): AppleD5500Core.h reaches
     # "DaguVideoSurface.h" as a sibling, which needs that directory on the search path; the .cpp
     # files themselves sit right next to their own headers.
+    # `package/qcom/scm` and `package/common/mmio` are on the path because core/Iris2Pas.cpp boots
+    # through the shared PAS base (QcomMdt/QcomPas/QcomScm) and its policy table. The base's
+    # sources are deliberately NOT in SOURCES: Batch B builds package/qcom/scm into libDaguQcom.a,
+    # which the kernel force-loads once, so this archive only imports _qcomPas*/_qcom_mdt_*.
     includes = []
-    for path in (device / "package", device / "package/common", video, video / "include", video / "hfi", video / "codec", video / "codec/H264", video / "codec/HEVC", video / "core", video / "services"):
+    for path in (device / "package", device / "package/common", device / "package/qcom",
+                 device / "package/common/mmio", device / "package/qcom/scm",
+                 video, video / "include", video / "hfi", video / "codec", video / "codec/H264", video / "codec/HEVC", video / "core", video / "services"):
         includes += ["-I", str(path)]
 
     # The firmware blob first: it is an assembler pass with no dependencies on the C++ objects, and

@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* GLINK over shared memory: protocol engine for dagu (see QcomGlink.h).
+/* GLINK over shared memory: protocol engine (see QcomGlink.h).
  *
- * Ported from the j716f reference driver (package/audio/QcomGlink.c) and made D-019
- * clean (project types, no logging, no allocation). The wire protocol is unchanged:
- * VERSION/VERSION_ACK, OPEN/OPEN_ACK, CLOSE/CLOSE_ACK, INTENT, RX_INTENT_REQ(_ACK),
- * TX_DATA/TX_DATA_CONT, RX_DONE(_W_REUSE), READ_NOTIF. */
+ * The wire protocol - VERSION/VERSION_ACK, OPEN/OPEN_ACK, CLOSE/CLOSE_ACK, INTENT,
+ * RX_INTENT_REQ(_ACK), TX_DATA/TX_DATA_CONT, RX_DONE(_W_REUSE), READ_NOTIF - is the
+ * Qualcomm one; this file is the portable engine only (project types, no logging, no
+ * allocation, no client protocol knowledge). */
 #include "QcomGlink.h"
 
 /* The sender keeps 8 bytes so a full FIFO never looks empty, and 16 more for a READ_NOTIF
@@ -219,18 +219,6 @@ QcomGlinkChannel *qcom_glink_channel(QcomGlink *g, const CHAR8 *name, UINT32 int
         return c;
     }
     return 0;
-}
-
-QcomGlinkChannel *qcom_glink_open_apr(QcomGlink *g, QcomGlinkApr *apr,
-                                      const QcomGlinkClient *client, VOID *context,
-                                      UINT8 open_now)
-{
-    QcomGlinkChannel *c;
-    if (!g || !apr) return 0;
-    c = qcom_glink_channel(g, QCOM_GLINK_APR_CHANNEL, QCOM_GLINK_APR_INTENT_BYTES,
-                           QCOM_GLINK_APR_INTENT_COUNT, apr->intent, client, context, open_now);
-    apr->channel = c;
-    return c;
 }
 
 static QcomGlinkChannel *by_lcid(QcomGlink *g, UINT32 lcid)

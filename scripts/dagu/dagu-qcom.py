@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build the board's SoC-wide Qcom layer as a first-class bottom library.
 
-Eight translation units, one archive, one copy of every shared register authority:
+Fifteen translation units, one archive, one copy of every shared register authority and
+every shared firmware/IPC service:
 
     build/dagu-qcom/DaguRpmh.o          package/qcom/rpmh/DaguRpmh.cpp      RPMh / cmd-db / Active TCS
     build/dagu-qcom/DaguSpmiV5.o        package/qcom/spmi/DaguSpmiV5.cpp    the shared SPMI v5 arbiter bus
@@ -11,13 +12,30 @@ Eight translation units, one archive, one copy of every shared register authorit
     build/dagu-qcom/QcomGeniSe.o        package/qcom/geni/QcomGeniSe.c      the GENI serial-engine core
     build/dagu-qcom/QcomGeniI2c.o       package/qcom/geni/QcomGeniI2c.c     the GENI I2C protocol core
     build/dagu-qcom/QcomGeniSpi.o       package/qcom/geni/QcomGeniSpi.c     the GENI SPI master
-    build/dagu-qcom/libDaguQcom.a       (ar rcs over all eight)
+    build/dagu-qcom/QcomScm.o           package/qcom/scm/QcomScm.cpp        the one serialised `smc #0` window + PAS calls
+    build/dagu-qcom/QcomPas.o           package/qcom/scm/QcomPas.cpp        the parameterised PAS/PIL loader
+    build/dagu-qcom/QcomMdt.o           package/qcom/scm/QcomMdt.c          the ELF phdr/metadata reader
+    build/dagu-qcom/QcomSmem.o          package/qcom/ipc/QcomSmem.c         the shared-memory partition walk
+    build/dagu-qcom/QcomSmp2p.o         package/qcom/ipc/QcomSmp2p.c        the SMP2P mailbox pair
+    build/dagu-qcom/QcomGlink.o         package/qcom/ipc/QcomGlink.c        the GLINK FIFO/channel layer
+    build/dagu-qcom/QcomQmp.o           package/qcom/ipc/QcomQmp.c          the QMP mailbox/queue
+    build/dagu-qcom/libDaguQcom.a       (ar rcs over all fifteen)
+
+The last seven arrived with Wave 2 and belong here for the same reason the register owners
+do.  QcomScm serialises every SIP/PAS caller in the kernel behind one lock and one
+`smc #0` window -- two copies would mean two locks, which is the exact failure the unit was
+written to end (A650Zap.cpp, Iris2Pas.cpp and the ADSP loader used to interleave).  QcomPas
+is the single loader those three now call.  QcomSmem, QcomSmp2p, QcomGlink and QcomQmp each
+own a shared descriptor/TOC/mailbox region in the SMEM and IPC RAM windows, so a second
+copy would be a second view of one FIFO pair.  QcomMdt is pure (no state at all) but is the
+parser the other three call, so it ships with them.  QcomScm/QcomPas are C++, the other five
+are plain C11 with `extern "C"` entry points, which is why both records below are probed.
 
 Why a separate archive instead of more members in libDaguCommon.a
 ----------------------------------------------------------------
 `libDaguCommon.a` is *Layer 0*: the logger (DebugUtil/DebugTrace/DebugConsole), the MMIO window
 authority (DaguMmio) and the monitor family.  It has no hardware engine in it, and every
-module in the tree links it.  The eight TUs here are *Layer 1*: each one owns a register block
+module in the tree links it.  The fifteen TUs here are *Layer 1*: each one owns a register block
 or an engine -- the RPMh cmd-db and the leased Active TCS slots, the SPMI arbiter, the GCC vote
 register, the TLMM pad table, and the three GENI blocks.  They are exactly the files that must
 exist once per kernel, because each holds a lock or a software bitmap over shared hardware.
@@ -33,10 +51,10 @@ time instead of at link time (or, for a weak import, at runtime).
 
 The kernel compile records are the same ones every component uses
 ---------------------------------------------------------------
-C++ TUs compile with the iokit record (IOPlatformExpert.cpo.json), the three `.c` TUs with the
+C++ TUs compile with the iokit record (IOPlatformExpert.cpo.json), the eight `.c` TUs with the
 osfmk C record (startup.o.json), so `-mkernel`, `-nostdlibinc`, the sanitizer set, the defines
 and the arch match the kernel build byte for byte.  DEFINES AND INCLUDES are the record's; the
-only thing this script adds is the four device include roots below.
+only thing this script adds is the device include roots below.
 
 `-iquote`, not `-I`, on purpose
 -------------------------------
@@ -44,7 +62,7 @@ The records put the XNU header roots on `-I` (`.`, `EXPORT_HDRS/{iokit,osfmk,bsd
 osfmk C record additionally puts `.cache/xnu-work/osfmk/libsa` on `-I` -- a directory that
 carries its own `types.h`.  Every Layer 1 header includes `"types.h"` and means *ours*
 (`package/common/types.h`), not `bsd/sys/types.h` and not libsa's: a quoted include searches
-`-iquote` roots before `-I` roots, so naming our four roots that way makes `"types.h"` resolve to
+`-iquote` roots before `-I` roots, so naming the device roots that way makes `"types.h"` resolve to
 the right file no matter where the record puts its own.  This is not theoretical -- with plain
 `-I` the GENI C units get libsa's types -- so `assert_types_h_is_ours()` runs the record's real
 command line over a one-line probe and fails unless the dependency list says the winning header
@@ -54,7 +72,7 @@ The gate at the end
 -------------------
 Every object is checked through package/common/gate/macho_gate.py, not through a fourth private
 copy of the nm/otool parsing: **0** `__mod_init_func` slots and **no** `__GLOBAL__sub_I_*`
-(local symbol, hence `nm -a`).  These eight TUs are called from probe threads that run before
+(local symbol, hence `nm -a`).  These fifteen TUs are called from probe threads that run before
 IOKit exists, so a load-time initializer is a boot-order bug, not a style issue.  The archive is
 then checked for the entry points the rest of the tree links by name, so an upstream rename
 fails here instead of at the kernel link.
@@ -73,21 +91,30 @@ C_RECORD = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startu
 CXX_RECORD = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
 
 # Layer 1, C++ half: the register authorities (RPMh, SPMI, GCC, TLMM) plus the GENI transaction
-# layer, which is C++ because it deliberately reuses the C protocol cores through their headers.
+# layer, which is C++ because it deliberately reuses the C protocol cores through their headers,
+# and the SCM/PAS pair (SCM keeps the one `smc #0` lock as a class-free C++ TU over the ops table).
 CXX_SOURCES = (
     "rpmh/DaguRpmh.cpp",
     "spmi/DaguSpmiV5.cpp",
     "clk/QcomClk.cpp",
     "pinctrl/QcomTlmm.cpp",
     "geni/QcomGeniI2cBus.cpp",
+    "scm/QcomScm.cpp",
+    "scm/QcomPas.cpp",
 )
 
-# Layer 1, C half: the GENI serial-engine core and the two protocol cores. They are plain C11
-# with extern "C" entry points because the kernel C++ and a host test both compile them.
+# Layer 1, C half: the GENI serial-engine core and the two protocol cores, the MDT header reader
+# and the four IPC units (SMEM, SMP2P, GLINK, QMP). They are plain C11 with extern "C" entry
+# points because the kernel C++ and a host test both compile them.
 C_SOURCES = (
     "geni/QcomGeniSe.c",
     "geni/QcomGeniI2c.c",
     "geni/QcomGeniSpi.c",
+    "scm/QcomMdt.c",
+    "ipc/QcomSmem.c",
+    "ipc/QcomSmp2p.c",
+    "ipc/QcomGlink.c",
+    "ipc/QcomQmp.c",
 )
 
 CXX_FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
@@ -110,6 +137,21 @@ REQUIRED = (
     "qcom_geni_spi_init",
     "qcom_i2c_bus_xfer",
     "qcom_i2c_bus_init",
+    # Wave 2: SCM/PAS/MDT (package/qcom/scm) and the IPC quartet (package/qcom/ipc).
+    # The exact spellings are the C ABI in those headers -- e.g. there is no
+    # qcom_smp2p_init() and no qcom_qmp_open(), the entry points are qcom_smp2p_init_out()
+    # and qcom_qmp_init() -- so a rename now fails here instead of at the kernel link.
+    "qcomScmCall",
+    "qcomScmPasIsSupported",
+    "qcomScmPasInitImage",
+    "qcomPasLoad",
+    "qcomPasShutdown",
+    "qcom_mdt_parse",
+    "qcom_mdt_parse_buffer",
+    "qcom_smem_partition",
+    "qcom_smp2p_init_out",
+    "qcom_glink_init",
+    "qcom_qmp_init",
 )
 
 # The RPMh module lives in namespace dagu_qcom, so the namespace itself is part of the promise:
@@ -193,7 +235,10 @@ def main():
     includes = [
         "-iquote", str(device / "package/common"),
         "-iquote", str(device / "package/common/mmio"),
+        "-iquote", str(device / "package/common/fs"),
         "-iquote", str(device / "package/qcom"),
+        "-iquote", str(device / "package/qcom/scm"),
+        "-iquote", str(device / "package/qcom/ipc"),
         "-iquote", str(device / "package"),
     ]
 

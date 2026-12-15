@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "QcomQmp.h"
 
-/* Descriptor words, at byte offset / 4: magic, version, features; the AOP's link state,
+/* Descriptor words, at byte offset / 4: magic, version, features; the peer's link state,
  * its ack, channel state, its ack; our mailbox size and offset; then the same six for our
  * side. */
 #define QCOM_QMP_D_MAGIC        0u

@@ -823,3 +823,19 @@ VOID dagu_audio_gen_tone_tdm_s16le(INT16 *dst, UINT32 frames, UINT32 sample_rate
     }
     if (phase) *phase = ph;
 }
+
+/* The APR transport channel: see the declaration in DaguQ6Apr.h for why the name and the intent
+ * pool live here instead of in the shared GLINK engine. qcom_glink_channel() is only imported
+ * (the engine is package/qcom/ipc/QcomGlink.c, in libDaguQcom.a), so this archive owns exactly
+ * one definition of qcom_glink_open_apr. */
+QcomGlinkChannel *qcom_glink_open_apr(QcomGlink *g, QcomGlinkApr *apr,
+                                      const QcomGlinkClient *client, VOID *context,
+                                      UINT8 open_now)
+{
+    QcomGlinkChannel *c;
+    if (!g || !apr) return 0;
+    c = qcom_glink_channel(g, QCOM_GLINK_APR_CHANNEL, QCOM_GLINK_APR_INTENT_BYTES,
+                           QCOM_GLINK_APR_INTENT_COUNT, apr->intent, client, context, open_now);
+    apr->channel = c;
+    return c;
+}

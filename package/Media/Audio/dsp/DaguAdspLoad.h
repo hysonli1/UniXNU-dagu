@@ -21,13 +21,15 @@
  *      it simply polls, which is why the failure is recorded instead of fatal.
  *   5  AOSS QMP handshake, then {class: image, res: load_state, name: adsp, val: on}.
  *   6  command-database survey and the lcx.lvl / lmx.lvl TURBO (384) proxy vote on TCS 1.
- *   7  PAS_INIT_IMAGE(1, meta_pa) with the metadata in a physically contiguous buffer that is
- *      cleaned to the point of coherency first.
- *   8  PAS_MEM_SETUP(1, 0x8bb00000, 0x2500000).
- *   9  map the carveout, clear each segment's [0, p_memsz), copy p_filesz bytes of
- *      image/adsp.bNN into
- *      carveout + (p_paddr - min_paddr), clean to PoC, and **unmap before the AUTH call**.
- *  10  PAS_AUTH_AND_RESET(1).
+ *   7  the whole PAS sequence, in one qcomPasLoad() call with kQcomPasAdspPolicy
+ *      (package/qcom/scm/QcomPas.h): metadata in a physically contiguous buffer cleaned to the
+ *      point of coherency, PAS_INIT_IMAGE(1, meta_pa), PAS_MEM_SETUP(1, 0x8bb00000, 0x2500000),
+ *      one write-combined mapping of the carveout through which every PT_LOAD piece is zeroed to
+ *      p_memsz and filled with p_filesz bytes of image/adsp.bNN, a clean to PoC, **unmap before
+ *      the AUTH call**, then PAS_AUTH_AND_RESET(1). The four policy axes this board measured
+ *      (metadata in DMA32, MEM_SETUP of the whole carveout, pieces at p_paddr - min_paddr,
+ *      per-segment zero-fill, span from the length, PoC clean, metadata retained past auth) are
+ *      the loader's input, not folklore here.
  *  11  poll (50 ms, 5 s) for SMP2P item 443 "slave-kernel" READY/HANDOVER, recording item 423
  *      as soon as a crash reason appears, and remember the SMEM GLINK items 478/479/480 so the
  *      caller can open QcomGlink on the windows this unit already mapped.
@@ -178,6 +180,15 @@ BOOL dagu_audio_adsp_booted(VOID);
 
 /* The recorded state of the last boot (never null; reports rc != 0 before the first attempt). */
 const DaguAdspBootState *dagu_audio_adsp_last_boot(VOID);
+
+/* PAS_SHUTDOWN(1), the step the boot sequence never had: stops the ADSP through the secure world
+ * so a wedged or half-loaded remote can be retried. Clears the retained metadata descriptor and
+ * the "booted" latch on success, so the next dagu_audio_adsp_boot() runs the full sequence again
+ * (a second PAS_AUTH_AND_RESET over a live ADSP would be refused). Returns QcomPasOk (0) on
+ * success, a QcomPas* code otherwise; safe to call when no boot has happened. Blocking, bounded
+ * by the SCM transport's own budget, so run it on the same thread as the boot, never in an
+ * interrupt. */
+INT32 dagu_audio_adsp_shutdown(VOID);
 
 /* Rings one IPCC doorbell: the id is (client << 16) | signal (QcomScm.h's QcomIpccId). Wave 2
  * uses this for its GLINK kick; the audio bits are QCOM_IPCC_CLIENT_{AOP,LPASS} and

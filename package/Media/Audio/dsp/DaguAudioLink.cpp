@@ -25,11 +25,11 @@
 #include "types.h"
 #include "DaguAudioLink.h"
 #include "../board/DaguAudioBoard.h"
-#include "../ipc/DaguQ6Apr.h"
-#include "../ipc/QcomGlink.h"
-#include "../ipc/QcomScm.h"
-#include "../ipc/QcomSmem.h"
-#include "../ipc/QcomSmp2p.h"
+#include "DaguQ6Apr.h"                 /* ipc/: APR v2 framing + the "apr_audio_svc" channel */
+#include "qcom/ipc/QcomGlink.h"        /* package/qcom/ipc: the shared GLINK engine */
+#include "qcom/scm/QcomScm.h"          /* package/qcom/scm: SMC ids, IPCC doorbells */
+#include "qcom/ipc/QcomSmem.h"
+#include "qcom/ipc/QcomSmp2p.h"
 #include "DebugUtil/DebugUtil.h"
 
 #if defined(DAGU_AUDIO_KERNEL)

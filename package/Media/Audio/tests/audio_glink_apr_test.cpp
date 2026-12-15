@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Host test of the dagu M2 audio Phase B protocol cores: the SMEM GLINK engine
- * (QcomGlink.{h,c}) and the APR v2 / Q6AFE / Q6ADM / Q6ASM codec (DaguQ6Apr.{h,c}).
+ * (package/qcom/ipc/QcomGlink.{h,c}, libDaguQcom.a) and the APR v2 / Q6AFE / Q6ADM / Q6ASM codec
+ * (ipc/DaguQ6Apr.{h,c}, which also owns the "apr_audio_svc" channel it registers).
  *
  * Covered here, with no IOKit and no hardware:
  *   1. GLINK loopback on one 4-word SMEM descriptor and two FIFOs: VERSION handshake,
@@ -19,8 +20,8 @@
  *
  * Build (macOS): clang -std=c99 ... for the .c units, then clang++ -std=c++17 for this
  * file, both with -Wall -Wextra -Werror; the test also runs under ASan/UBSan. */
-#include "QcomGlink.h"
-#include "DaguQ6Apr.h"
+#include "qcom/ipc/QcomGlink.h"   /* package/qcom/ipc: the shared GLINK engine */
+#include "DaguQ6Apr.h"             /* ipc/: APR v2 + the "apr_audio_svc" channel (open_apr) */
 #include "DaguAudioBoard.h"
 
 #include <cstdio>

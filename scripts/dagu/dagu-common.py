@@ -4,8 +4,9 @@
 Layer 0 means "owns no hardware engine": the logger (package/common/DebugUtil), the MMIO
 window authority (package/common/mmio) and the monitor family (package/common/monitor).  The
 SoC-wide register authorities are *Layer 1* and live in their own archive,
-build/dagu-qcom/libDaguQcom.a (scripts/dagu/dagu-qcom.py): RPMh, the SPMI v5 bus, GCC, TLMM and
-the three GENI blocks.  Each of those owns a register block, a lock or a software bitmap over
+build/dagu-qcom/libDaguQcom.a (scripts/dagu/dagu-qcom.py): RPMh, the SPMI v5 bus, GCC, TLMM,
+the three GENI blocks, and Wave 2's SCM/PAS/MDT plus the SMEM/SMP2P/GLINK/QMP IPC quartet.
+Each of those owns a register block, a lock or a software bitmap over
 shared hardware, so each has to exist exactly once in the kernel -- which is now expressed as
 an archive boundary instead of as a comment.
 
@@ -24,7 +25,18 @@ them go into one archive:
     build/dagu-common/DaguDiagSysctl.o          (package/common/monitor/export)
     build/dagu-common/DaguSysProviders.o        (package/common/monitor/providers)
     build/dagu-common/DaguHud.o                 (package/common/monitor/hud)
-    build/dagu-common/libDaguCommon.a   (ar rcs over all eleven)
+    build/dagu-common/DaguFatFs.o               (package/common/fs, plain C)
+    build/dagu-common/libDaguCommon.a   (ar rcs over all twelve)
+
+DaguFatFs is the read-only FAT16/FAT32 reader the ADSP and GPU loaders use to find their
+firmware on the boot volume.  It is the only C (not C++) unit here, so it compiles with the
+osfmk record (startup.o.json) instead of the iokit one.  That record puts
+`.cache/xnu-work/osfmk/libsa` on `-I`, and libsa carries its own `types.h` -- the same trap
+scripts/dagu/dagu-qcom.py documents at length.  The FAT unit therefore takes its include
+roots as `-iquote`, and the C record is run over a one-line `#include "types.h"` probe with
+`-M` first (`assert_types_h_is_ours`, imported from dagu-qcom.py so there is exactly one
+copy of that check): a shadowed types.h still compiles, so the dependency list is the only
+cheap place to catch it.
 
 This archive is a first-class bottom library, not a passenger in the GPU one.  It is listed
 first in configs/dagu_defconfig CONFIG_XNU_EXTRA_LD_ARCHIVES
@@ -63,15 +75,26 @@ the window it needs is mapped, and the archive is force-loaded, so the whole log
 break at once rather than silently.
 """
 import argparse
+import importlib.util
 import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 CXX_RECORD = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
+# The FAT reader is plain C, so it follows the osfmk record the kernel uses for its own .c TUs.
+C_RECORD = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
 FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
          "-fno-exceptions", "-fno-rtti"]
+C_FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"]
+
+# The FAT reader's public surface (package/common/fs/DaguFatFs.h). The ADSP and GPU loaders
+# reference it through extern "C" declarations only; without this check a rename upstream
+# would still link, because libDaguCommon.a is force-loaded and nothing here is called by
+# name at link time.
+FAT_REQUIRED = ("dagu_fat_mount", "dagu_fat_find_path", "dagu_fat_read_file")
 
 # The monitor TUs were compiled with this relaxed set inside dagu-usb.py before the move:
 # MMIO reads through volatile pointers, C99 designators in the fixed tables, and the
@@ -113,6 +136,24 @@ def run(command, cwd, log_path):
     return result
 
 
+def types_h_probe():
+    """dagu-qcom.py's `assert_types_h_is_ours`, imported instead of copied.
+
+    The two scripts already share macho_gate; the include-order probe is the other piece
+    that must not drift, because what it asserts is positional ("the first `-iquote` root
+    is the one `"types.h"` resolves to") and a second, slightly different copy would prove
+    the wrong thing. The sibling script has no import-time side effects (main() is guarded),
+    and it lives next to this one in both the device checkout and the tree's scripts/.
+    """
+    path = Path(__file__).resolve().parent / "dagu-qcom.py"
+    if not path.is_file():
+        raise SystemExit(f"dagu-common: cannot find {path}, which owns assert_types_h_is_ours")
+    spec = importlib.util.spec_from_file_location("dagu_qcom_types_probe", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.assert_types_h_is_ours
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--directory", type=Path)
@@ -124,10 +165,12 @@ def main():
         raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/common")
     device = Path(device_env).resolve()
 
-    record_path = tree / CXX_RECORD
-    if not record_path.is_file():
-        raise SystemExit(f"compile record missing: {record_path} (build the kernel once)")
-    record = json.loads(record_path.read_text().strip().rstrip(","))
+    records = {}
+    for label, relative in (("C++", CXX_RECORD), ("C", C_RECORD)):
+        record_path = tree / relative
+        if not record_path.is_file():
+            raise SystemExit(f"compile record missing: {record_path} (build the kernel once)")
+        records[label] = json.loads(record_path.read_text().strip().rstrip(","))
 
     monitor = device / "package/common/monitor"
     sources = [device / "package/common/DebugUtil" / name
@@ -151,6 +194,11 @@ def main():
         monitor / "hud" / "DaguHud.cpp",
     ]
     sources.extend(monitor_sources)
+    # The one C unit: a pure FAT16/FAT32 reader with no IOKit, no MMIO and no file-scope
+    # state. It is in Layer 0 because it owns nothing -- the caller hands it a block-read
+    # callback -- and every loader that needs firmware off the boot volume uses the same copy.
+    fat = device / "package/common/fs" / "DaguFatFs.c"
+    sources.append(fat)
     for source in sources:
         if not source.is_file():
             raise SystemExit(f"common source missing: {source}")
@@ -162,11 +210,27 @@ def main():
         "-I", str(device / "package/common"),
         "-I", str(device / "package/common/mmio"),
     ]
+    # Only the FAT unit needs these: the osfmk C record puts libsa on `-I`, and libsa has its
+    # own types.h. `-iquote` roots are searched before every `-I` root for a quoted include,
+    # so naming the four device roots here keeps `"types.h"` ours wherever the record looks.
+    quote_includes = [
+        "-iquote", str(device / "package/common"),
+        "-iquote", str(device / "package/common/mmio"),
+        "-iquote", str(device / "package/common/fs"),
+        "-iquote", str(device / "package"),
+    ]
+    check_types_h = types_h_probe()
+    with tempfile.TemporaryDirectory(prefix="dagu-common-probe-") as work:
+        check_types_h(records["C"], C_FLAGS + includes + quote_includes, "C", Path(work))
+
+    units = [(source, records["C++"], FLAGS + includes
+              + (MONITOR_FLAGS if source in monitor_sources else []))
+             for source in sources if source is not fat]
+    units.append((fat, records["C"], C_FLAGS + includes + quote_includes))
 
     objects = []
-    for source in sources:
+    for source, record, extra in units:
         obj = out / (source.stem + ".o")
-        extra = FLAGS + includes + (MONITOR_FLAGS if source in monitor_sources else [])
         result = run(command_for(record, source, obj, extra),
                      cwd=record["directory"],
                      log_path=out / (source.stem + "-compile.log"))
@@ -202,6 +266,14 @@ def main():
         if ctors:
             raise SystemExit(f"DaguCommon: {obj.name} defines static constructor(s): "
                              + ", ".join(ctors[:8]))
+
+    # The archive is force-loaded, so a loader's `extern "C"` reference to the FAT reader
+    # resolves whether or not the reader is still in here; only a by-name check fails the
+    # build when an upstream rename moves the entry point.
+    try:
+        macho_gate.assert_required_symbols(archive, list(FAT_REQUIRED))
+    except macho_gate.GateError as error:
+        raise SystemExit(f"DaguCommon: {error}")
 
     print(f"DaguCommon: {archive} ({', '.join(obj.name for obj in objects)}; "
           f"{macho_gate.mod_init_slots(archive)} __mod_init_func slots)")

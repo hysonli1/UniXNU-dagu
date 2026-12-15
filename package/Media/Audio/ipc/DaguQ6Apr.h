@@ -45,6 +45,10 @@
 #define DAGU_Q6_APR_H
 
 #include "types.h"
+/* The generic GLINK protocol engine moved to package/qcom/ipc/QcomGlink.{h,c} (Wave 2,
+ * libDaguQcom.a). The APR half of it - the channel name and its intent pool - is a client
+ * protocol detail and lives at the bottom of this header instead. */
+#include "qcom/ipc/QcomGlink.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -421,6 +425,31 @@ VOID dagu_audio_gen_tone_tdm_s16le(INT16 *dst, UINT32 frames, UINT32 sample_rate
 VOID dagu_audio_gen_tone_s16le(INT16 *dst_stereo, UINT32 frames, UINT32 sample_rate,
                                UINT32 freq_l_hz, UINT32 freq_r_hz, INT16 peak_amp,
                                UINT32 *phase_l, UINT32 *phase_r);
+
+/* ---------------- APR over GLINK: the "apr_audio_svc" transport channel ----------------
+ *
+ * qcom_glink_channel() (package/qcom/ipc/QcomGlink.h) only moves bytes: a channel's NAME, its
+ * receive-intent size and its intent count belong to the client protocol on top. For audio that
+ * protocol is QDSP6 APR v2, and the ADSP expects the literal name "apr_audio_svc" with a 512-byte
+ * x 8 receive-intent pool on it, so both live here rather than in the shared engine (which used
+ * to carry them and would otherwise know about audio).
+ *
+ * One QcomGlinkApr per link, static or embedded in the owner's state: it is the 4 KiB intent
+ * pool. qcom_glink_open_apr() registers the channel with the same open_now semantics as
+ * qcom_glink_channel() and remembers it in apr->channel (null when the link has no slot left). */
+#define QCOM_GLINK_APR_CHANNEL         "apr_audio_svc"
+#define QCOM_GLINK_APR_INTENT_BYTES    512u
+#define QCOM_GLINK_APR_INTENT_COUNT    8u
+
+typedef struct {
+    UINT8             intent[QCOM_GLINK_APR_INTENT_BYTES * QCOM_GLINK_APR_INTENT_COUNT];
+    QcomGlinkChannel *channel;
+} QcomGlinkApr;
+
+/* Registers "apr_audio_svc" with its 512-byte x 8 intent pool (QcomGlinkApr holds the storage). */
+QcomGlinkChannel *qcom_glink_open_apr(QcomGlink *g, QcomGlinkApr *apr,
+                                      const QcomGlinkClient *client, VOID *context,
+                                      UINT8 open_now);
 #ifdef __cplusplus
 }
 #endif

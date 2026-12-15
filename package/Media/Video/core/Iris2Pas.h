@@ -3,6 +3,11 @@
  * Iris2Pas.h - Qualcomm SCM "PAS" (Peripheral Authentication Service) boot for the SM8250-AC
  * video core: PAS id 9 ("venus"), 5 MiB pil_video_region at 0x86e00000.
  *
+ * The boot itself now lives in package/qcom/scm (QcomScm + QcomMdt + QcomPas); this class is the
+ * video consumer: it owns the firmware table, the injected SCM/memory hooks and the IRIS2 policy
+ * (kQcomPasVenusPolicy - 64 KiB metadata reserve at the carveout tail, the pre-linked-or-
+ * relocatable placement rule, PAS_MEM_SETUP only for a relative image, write-combined flush).
+ *
  * The call contract is the one package/Adreno650/kernel/zap/A650Zap.cpp already proved on this
  * SoC family (GPU = PAS 13), parameterised to PAS 9:
  *
@@ -74,11 +79,11 @@ public:
     static constexpr UINT32 kCarveoutSize = 0x00500000u;
 
     /* SCM hooks. Every physical-memory touch goes through them, so the class stays free of
-     * IOKit and stays testable.
+     * IOKit and stays testable. They are the QcomPas backend for this consumer:
      *   scm_call     - 0 on success, negative on transport failure; *ret0 receives SMC x1.
-     *   copy_to_phys - write len bytes from src into [pa, pa+len)
-     *   zero_phys    - zero [pa, pa+len)
-     *   cache_clean  - clean [pa, pa+len) to the point of coherency (dc civac + dsb sy) */
+     *   copy_to_phys - write len bytes from src into [pa, pa+len)      (QcomPas writeRange)
+     *   zero_phys    - zero [pa, pa+len)                               (QcomPas zeroRange)
+     *   cache_clean  - clean [pa, pa+len) to the point of coherency    (QcomPas cleanDcache) */
     struct ScmOps {
         int (*scm_call)(void *ctx, UINT32 svc, UINT32 cmd, UINT32 arginfo,
                         const UINT64 *args, UINT32 nargs, UINT64 *ret0);
@@ -88,11 +93,13 @@ public:
         void *ctx;
     };
 
+    /* Status values. These are the QcomPas codes of the same number, so a QcomPas failure
+     * passes straight through; the names stay because they are this class's published contract. */
     enum Status : INT32 {
         kOk                  = 0,
         kErrArgument         = -1,
         kErrNotInitialised   = -2,
-        kErrNoFirmware       = -3,  /* table empty / symbols absent */
+        kErrNoFirmware       = -3,
         kErrBadElf           = -4,  /* magic, class, phdr table or e_phnum */
         kErrNoHashSegment    = -5,
         kErrSegmentMissing   = -6,  /* <.bNN> file absent from the table */
@@ -111,13 +118,13 @@ public:
     static constexpr UINT32 kPasCmdMemSetup = 0x02u;
     static constexpr UINT32 kPasCmdAuthAndReset = 0x05u;
     static constexpr UINT32 kPasCmdShutdown = 0x06u;
-    static constexpr UINT32 kArgInfoInitImage = 0x82u; /* A650Zap.cpp:249 */
+    static constexpr UINT32 kArgInfoInitImage = 0x82u;
     static constexpr UINT32 kArgInfoMemSetup = 0x03u;
     static constexpr UINT32 kArgInfoOneArg = 0x01u;
 
     /* Default metadata carve-out at the tail of pil_video_region (see the header comment). */
     static constexpr UINT32 kMetaReserve = 0x00010000u; /* 64 KiB */
-    static constexpr UINT32 kMaxPhdrs = 32u;
+    static constexpr UINT32 kMaxPhdrs = 32u;            /* was this class's own parser limit */
     static constexpr UINT32 kQcomMdtTypeHash = 2u;      /* QCOM_MDT_TYPE_MASK >> 24 == 2 */
     static constexpr UINT32 kQcomMdtRelocatable = 27u;  /* p_flags bit 27 */
 
@@ -143,42 +150,27 @@ public:
     bool UsedSplitMdt() const { return split_mdt_; }
     static const char *StatusName(int st);
 
-private:
-    struct ElfInfo {
-        bool is64;
-        UINT64 phoff;
-        UINT32 phentsize;
-        UINT32 phnum;
-        UINT64 file_size;
-    };
-
-    struct Phdr {
-        UINT32 type;
-        UINT32 flags;
-        UINT64 offset;
-        UINT64 paddr;
-        UINT64 filesz;
-        UINT64 memsz;
-    };
-
+    /* The firmware table in one value, and the "<base>.bNN" lookup QcomPas's piece callback uses
+     * (qcom_mdt_load names a split image's piece after its program-header index). */
     struct TableView {
         const DaguVideoFwSegment *segs;
         UINT32 count;
     };
+    static const DaguVideoFwSegment *FindSegmentFile(const TableView &table, const char *mdt_name,
+                                                     UINT32 index);
+
+private:
+    /* QcomPasScmFn context: the caller's hooks plus the object whose ScmCalls() counter the
+     * thunk owns (a static member function may touch the private counter). */
+    struct Thunk {
+        Iris2Pas *self;
+        const ScmOps *ops;
+    };
 
     bool Valid() const;
     TableView CurrentTable() const;
-    int CallScm(UINT32 cmd, UINT32 arginfo, const UINT64 *args, UINT32 nargs,
-                UINT64 *ret0);
-
-    static bool ParseEhdr(const UINT8 *data, UINT32 size, ElfInfo *out);
-    static bool ReadPhdr(const UINT8 *data, UINT32 size, const ElfInfo &elf, UINT32 index,
-                         Phdr *out);
-    static bool IsLoadable(const Phdr &p);
-    static bool IsHashSegment(const Phdr &p);
-    static bool IsRelocatable(const Phdr &p);
-    static const DaguVideoFwSegment *FindSegmentFile(const TableView &table, const char *mdt_name,
-                                                     UINT32 index);
+    static int ScmThunk(void *context, UINT32 cmd, UINT32 arginfo, const UINT64 *args,
+                        UINT32 nargs, UINT64 *ret0);
 
     const ScmOps *ops_ = nullptr;
     const DaguVideoFwSegment *table_ = nullptr;

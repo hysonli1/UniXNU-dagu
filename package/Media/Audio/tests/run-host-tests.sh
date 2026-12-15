@@ -5,8 +5,10 @@
 # them, "<n> passed, <m> failed" for the amplifier suite) and this script parses that count, so
 # the banner below reports what actually ran instead of a hard-coded total that drifts every
 # time a suite grows:
-#   1. audio_ipc_fat_test.cpp    the Phase A/A2 protocol and storage cores: SMEM TOC and the
-#                                APPS<->ADSP partition, SMP2P layout, the AOSS QMP read-only
+#   1. audio_ipc_fat_test.cpp    the Phase A/A2 protocol and storage cores, now the shared units
+#                                package/qcom/ipc (SMEM/SMP2P/QMP), package/qcom/scm (MDT, plus the
+#                                SCM/PAS pair the archive imports) and package/common/fs (FAT): SMEM
+#                                TOC and the APPS<->ADSP partition, SMP2P layout, the AOSS QMP read-only
 #                                descriptor and state machine, the ELF32 MDT relocation math
 #                                against the 37 MiB carveout, and the FAT32/FAT16 reader (plus
 #                                the retail NON-HLOS image when it is present).
@@ -102,39 +104,56 @@ run_suite() {
     fi
     CHECKS=$((CHECKS + count))
 }
-echo "== audio: protocol/storage cores"
+echo "== audio: protocol/storage cores (package/qcom + package/common/fs)"
+# Wave 2 moved the five cores these suites pin out of Media/Audio: SMEM/SMP2P/QMP are
+# package/qcom/ipc, the MDT parser and the SCM/PAS pair are package/qcom/scm, the FAT reader is
+# package/common/fs. They are compiled here as they ship (the same units libDaguQcom.a and
+# libDaguCommon.a build), so the test never sees a private copy that only exists for the test.
 # shellcheck disable=SC2086
 $CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
-    -I"$REPO/package/common" \
-    -I"$AUDIO/board" \
-    -I"$AUDIO/ipc" \
-    -I"$AUDIO/storage" \
-    -c "$AUDIO/ipc/QcomSmem.c" -o "$OUT/QcomSmem.o"
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/qcom/ipc" \
+    -I"$AUDIO/board" -I"$AUDIO/ipc" \
+    -c "$REPO/package/qcom/ipc/QcomSmem.c" -o "$OUT/QcomSmem.o"
 # shellcheck disable=SC2086
 $CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
-    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" \
-    -c "$AUDIO/ipc/QcomSmp2p.c" -o "$OUT/QcomSmp2p.o"
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/qcom/ipc" \
+    -I"$AUDIO/board" -I"$AUDIO/ipc" \
+    -c "$REPO/package/qcom/ipc/QcomSmp2p.c" -o "$OUT/QcomSmp2p.o"
 # shellcheck disable=SC2086
 $CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
-    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" \
-    -c "$AUDIO/ipc/QcomQmp.c" -o "$OUT/QcomQmp.o"
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/qcom/ipc" \
+    -I"$AUDIO/board" -I"$AUDIO/ipc" \
+    -c "$REPO/package/qcom/ipc/QcomQmp.c" -o "$OUT/QcomQmp.o"
 # shellcheck disable=SC2086
 $CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
-    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" \
-    -c "$AUDIO/ipc/QcomMdt.c" -o "$OUT/QcomMdt.o"
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/qcom/scm" \
+    -c "$REPO/package/qcom/scm/QcomMdt.c" -o "$OUT/QcomMdt.o"
 # shellcheck disable=SC2086
 $CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
-    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/storage" \
-    -c "$AUDIO/storage/DaguFatFs.c" -o "$OUT/DaguFatFs.o"
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/common/fs" \
+    -c "$REPO/package/common/fs/DaguFatFs.c" -o "$OUT/DaguFatFs.o"
+# The SCM/PAS pair is linked in as well: DagAudio imports _qcomScm* / _qcomPas*, and a host build
+# of those two units is the cheapest proof that the ABI the archive imports is really there.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $COMMON_FLAGS -std=gnu++2b -O1 \
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/qcom/scm" \
+    -c "$REPO/package/qcom/scm/QcomScm.cpp" -o "$OUT/QcomScm.o"
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $COMMON_FLAGS -std=gnu++2b -O1 \
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/qcom/scm" \
+    -c "$REPO/package/qcom/scm/QcomPas.cpp" -o "$OUT/QcomPas.o"
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c++17 -O1 \
+    -I"$REPO/package" \
     -I"$REPO/package/common" \
+    -I"$REPO/package/qcom/scm" \
+    -I"$REPO/package/qcom/ipc" \
+    -I"$REPO/package/common/fs" \
     -I"$AUDIO/board" \
     -I"$AUDIO/ipc" \
-    -I"$AUDIO/storage" \
     "$AUDIO/tests/audio_ipc_fat_test.cpp" \
     "$OUT/QcomSmem.o" "$OUT/QcomSmp2p.o" "$OUT/QcomQmp.o" "$OUT/QcomMdt.o" \
-    "$OUT/DaguFatFs.o" \
+    "$OUT/DaguFatFs.o" "$OUT/QcomScm.o" "$OUT/QcomPas.o" \
     -o "$OUT/audio-ipc-fat-test"
 run_suite "$OUT/audio-ipc-fat-test"
 
@@ -168,17 +187,22 @@ run_suite "$OUT/audio-amp-test"
 echo "== audio: GLINK + APR v2 protocol cores (loopback FIFOs, APR/Q6 builders)"
 # The GLINK engine and the APR codec are pure C11 with no IOKit: the loopback test binds both
 # sides of one four-word descriptor, so the whole VERSION/OPEN/intent/TX_DATA path runs here.
+# The engine is package/qcom/ipc/QcomGlink.c (libDaguQcom.a); DaguQ6Apr.c is the APR client on top
+# of it and owns qcom_glink_open_apr(), the "apr_audio_svc" channel and its 512 B x 8 intent pool.
 # shellcheck disable=SC2086
 $CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
-    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" \
-    -c "$AUDIO/ipc/QcomGlink.c" -o "$OUT/QcomGlink.o"
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/qcom/ipc" \
+    -I"$AUDIO/board" -I"$AUDIO/ipc" \
+    -c "$REPO/package/qcom/ipc/QcomGlink.c" -o "$OUT/QcomGlink.o"
 # shellcheck disable=SC2086
 $CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
-    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" \
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/qcom/ipc" \
+    -I"$AUDIO/board" -I"$AUDIO/ipc" \
     -c "$AUDIO/ipc/DaguQ6Apr.c" -o "$OUT/DaguQ6Apr.o"
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c++17 -O1 \
-    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" \
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/qcom/ipc" \
+    -I"$AUDIO/board" -I"$AUDIO/ipc" \
     "$AUDIO/tests/audio_glink_apr_test.cpp" \
     "$OUT/QcomGlink.o" "$OUT/DaguQ6Apr.o" \
     -o "$OUT/audio-glink-apr-test"
@@ -205,18 +229,21 @@ run_suite "$OUT/audio-cmddb-test"
 
 echo "== audio: Phase C tone engine (TDM frame, clock set, 4-channel generator)"
 # DaguQ6Apr.c again, this time with the Phase C half: AFE_SVC_CMD_SET_PARAM clock set,
-# the 4-channel TDM frame and the channel_mask generator. DaguAudioTone.cpp itself is the
+# the 4-channel TDM frame and the channel_mask generator. The GLINK engine object from suite 3 is
+# linked in because DaguQ6Apr.c also defines qcom_glink_open_apr() (it calls qcom_glink_channel). DaguAudioTone.cpp itself is the
 # IOKit half (MMIO + IOBufferMemoryDescriptor) and only its header is compiled here, which is
 # what pins the engine's published geometry and ABI without pulling in the kernel.
 # shellcheck disable=SC2086
 $CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
-    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" \
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/qcom/ipc" \
+    -I"$AUDIO/board" -I"$AUDIO/ipc" \
     -c "$AUDIO/ipc/DaguQ6Apr.c" -o "$OUT/DaguQ6Apr-tone.o"
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c++17 -O1 \
-    -I"$REPO/package/common" -I"$AUDIO/board" -I"$AUDIO/ipc" -I"$AUDIO/dsp" \
+    -I"$REPO/package" -I"$REPO/package/common" -I"$REPO/package/qcom/ipc" \
+    -I"$AUDIO/board" -I"$AUDIO/ipc" -I"$AUDIO/dsp" \
     "$AUDIO/tests/audio_tone_test.cpp" \
-    "$OUT/DaguQ6Apr-tone.o" \
+    "$OUT/DaguQ6Apr-tone.o" "$OUT/QcomGlink.o" \
     -o "$OUT/audio-tone-test"
 run_suite "$OUT/audio-tone-test"
 

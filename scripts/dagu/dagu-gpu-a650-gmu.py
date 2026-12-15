@@ -196,8 +196,13 @@ def main():
     out = (args.directory or tree / "build/dagu-a650-gmu").resolve()
     out.mkdir(parents=True, exist_ok=True)
 
+    # package/qcom (+ package/qcom/scm) and package/common/mmio are where the shared PAS base
+    # lives; kernel/zap/A650Zap.cpp boots PAS 13 through it. Its sources are not added here: they
+    # belong to libDaguQcom.a (one copy in the kernel), this archive only imports _qcomPas*.
     includes = ["-I", str(kit), "-I", str(adreno_kit),
-                "-I", str(device / "package"), "-I", str(device / "package/common")]
+                "-I", str(device / "package"), "-I", str(device / "package/common"),
+                "-I", str(device / "package/qcom"), "-I", str(device / "package/qcom/scm"),
+                "-I", str(device / "package/common/mmio")]
 
     objects = []
     plan = [(kit / name, name) for name in KIT_SOURCES]

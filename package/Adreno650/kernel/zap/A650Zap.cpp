@@ -1,13 +1,32 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Adreno 650 ZAP shader loader & TrustZone secure-mode exit.
  *
- * Adapted directly from SM8250_UniXNU-tb371fc/package/Tb371fcGpu/GpuProbe.cpp
- * lines 851-1004 (scmCall, cleanToPoc, zapLoad, leaveSecure) and matched to
- * dagu's stock DT pil_gpu_region@0x8681a000 (+0x2000, no-map). */
+ * Adapted from SM8250_UniXNU-tb371fc/package/Tb371fcGpu/GpuProbe.cpp lines 851-1004
+ * (scmCall, cleanToPoc, zapLoad, leaveSecure) and matched to dagu's stock DT
+ * pil_gpu_region@0x8681a000 (+0x2000, no-map).
+ *
+ * The PAS sequence itself now lives in package/qcom/scm - QcomMdt parses the embedded ELF32,
+ * QcomPas runs it with kQcomPasZapPolicy, QcomScm issues the single SMC instruction - so this file
+ * only the GPU half:
+ *   3. SCM PAS 13: PAS_INIT_IMAGE, PAS_MEM_SETUP (relocatable image only), the pieces copied into
+ *      pil_gpu_region, the mapping released, PAS_AUTH_AND_RESET.
+ *   4. Submit PM4 TYPE7 CP_SET_SECURE_MODE(0x66, payload=0) via GpuCp::SubmitDirect.
+ *   5. Fallback if SCM PAS 13 fails: direct write RBBM_SECVID_TRUST_CNTL(0xF400)=0.
+ *
+ * Kept verbatim from the original: the pil_gpu_region address/size, the XNU-RAM overlap check
+ * against vm_first_phys/vm_last_phys, the < 2^40 physically-contiguous metadata descriptor held
+ * for the object's lifetime (meta_desc_), and the direct-write fallback. */
 #include "A650Zap.h"
 #include "A650Pm4.h"
 #include "A650Regs.h"
 #include "DebugUtil/DebugUtil.h"
+
+/* The shared PAS base. This TU is built by scripts/dagu/dagu-gpu-kernel.py, whose include set is
+ * package/common + the Adreno650 directories; the base is reached relatively so adding it does not
+ * change that script (and so the archive stays free of qcom/scm objects: Batch B builds them into
+ * libDaguQcom.a, which the kernel force-loads once). */
+#include "../../../qcom/scm/QcomMdt.h"
+#include "../../../qcom/scm/QcomPas.h"
 
 #ifdef DAGU_GPU_KERNEL
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -16,13 +35,11 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
-#include <libkern/c++/OSSharedPtr.h>
 
 extern "C" {
 extern const unsigned char dagu_a650_zap_firmware[];
 extern const unsigned long dagu_a650_zap_firmware_bytes;
 extern uint64_t vm_first_phys, vm_last_phys;
-boolean_t ml_set_interrupts_enabled(boolean_t);
 }
 #endif
 
@@ -31,27 +48,13 @@ namespace dagu_gpu {
 #ifdef DAGU_GPU_KERNEL
 namespace {
 
-/* ARM_SMCCC_CALL_VAL(STD, SMC_64, OWNER_SIP, svc << 8 | cmd): PIL is service 2 (qcom_scm.h). */
-constexpr uint64_t kScmPil(uint32_t cmd) { return 0x42000000ull | (0x02ull << 8) | cmd; }
-constexpr uint32_t kGpuPasId = 13u;                  /* DT qcom,kgsl-hyp qcom,pas-id */
-constexpr uint64_t kZapPhys  = 0x8681a000ull;        /* DT pil_gpu_region@8681a000, no-map */
+constexpr uint32_t kGpuPasId = 13u;           /* DT qcom,kgsl-hyp qcom,pas-id */
+constexpr uint64_t kZapPhys = 0x8681a000ull;  /* DT pil_gpu_region@8681a000, no-map */
 constexpr uint64_t kZapBytes = 0x2000ull;
 
-struct ScmRes {
-    int64_t a0;
-    uint64_t a1;
-    uint32_t resumes;
-};
-
-uint32_t Le32(const uint8_t *p)
-{
-    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
-}
-
-uint16_t Le16(const uint8_t *p)
-{
-    return uint16_t(p[0] | (p[1] << 8));
-}
+/* Metadata: physically contiguous below 2^40, cleaned to PoC, held until this object dies. */
+constexpr uint64_t kMetaPhysMask = 0xFFFFFFF000ull;
+constexpr uint64_t kMetaLimit = 0x4000ull; /* ehdr + hash must stay under one 16 KiB page run */
 
 void CleanToPoc(const void *p, size_t len)
 {
@@ -73,55 +76,82 @@ uint32_t MsSince(uint64_t start)
     return static_cast<uint32_t>(ns / 1000000ull);
 }
 
-/* SIP SMC (qcom_scm-smc.c, GpuProbe.cpp:851-871):
- * x0 = function, x1 = arginfo, x2.. = arguments;
- * INTERRUPTED (1) resumes with x0 = 1 and returned x6;
- * V2_EBUSY (-12) retries after 30 ms up to 20 times.
- * IRQs stay masked on this core across the call and its resumes. */
-ScmRes ScmCall(uint64_t fn, uint64_t arginfo, uint64_t p0, uint64_t p1, uint64_t p2)
+/* The QcomPas backend for the GPU region: one write-combine mapping of pil_gpu_region and a
+ * metadata descriptor in the low-DMA window. `context` points at A650Zap's meta_desc_ slot. */
+void *ZapMapCarveout(void *, UINT64 pa, UINT64 size)
 {
-    const boolean_t was = ml_set_interrupts_enabled(FALSE);
-    ScmRes out{-1000, 0, 0};
-    uint64_t first = fn;
-    uint64_t a6 = 0;
-    for (uint32_t resume = 0, busy = 0; resume < 10000; out.resumes = resume) {
-        register uint64_t x0 asm("x0") = first;
-        register uint64_t x1 asm("x1") = arginfo;
-        register uint64_t x2 asm("x2") = p0;
-        register uint64_t x3 asm("x3") = p1;
-        register uint64_t x4 asm("x4") = p2;
-        register uint64_t x5 asm("x5") = 0;
-        register uint64_t x6 asm("x6") = a6;
-        register uint64_t x7 asm("x7") = 0;
-        __asm__ volatile(
-            "smc #0"
-            : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
-              "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
-            :
-            : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
-              "x16", "x17", "memory");
-        if (x0 == 1) {
-            first = 1;
-            a6 = x6;
-            ++resume;
-            continue;
-        }
-        if (static_cast<int64_t>(x0) == -12 && busy++ < 20) {
-            first = fn;
-            a6 = 0;
-            IODelay(30000);
-            continue;
-        }
-        out.a0 = static_cast<int64_t>(x0);
-        out.a1 = x1;
-        out.resumes = resume;
-        break;
+    IODeviceMemory *memory = IODeviceMemory::withRange(pa, size);
+    if (!memory) {
+        return nullptr;
     }
-    ml_set_interrupts_enabled(was);
-    return out;
+    IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+    memory->release();
+    return map; /* +1 retained; ZapUnmapCarveout releases it */
 }
 
-/* qcom_mdt_load for a650_zap.elf (GpuProbe.cpp:904-994). */
+void ZapUnmapCarveout(void *, void *va)
+{
+    if (va) {
+        static_cast<IOMemoryMap *>(va)->release();
+    }
+}
+
+INT32 ZapAllocMeta(void *context, UINT64 bytes, UINT64 *paOut, void **vaOut)
+{
+    auto *slot = static_cast<void **>(context);
+    IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) |
+            static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        static_cast<IOByteCount>(bytes), kMetaPhysMask);
+    if (!desc || desc->prepare() != kIOReturnSuccess) {
+        if (desc) {
+            desc->release();
+        }
+        LOG_ERROR(TAG_GPU, GPU_ZAP, "metadata buffer alloc/prepare failed (bytes=%llu)\n",
+                  (unsigned long long)bytes);
+        return -1;
+    }
+    auto *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+    const uint64_t pa = desc->getPhysicalSegment(0, nullptr);
+    if (!va || !pa) {
+        desc->complete();
+        desc->release();
+        LOG_ERROR(TAG_GPU, GPU_ZAP, "metadata VA/PA missing\n");
+        return -1;
+    }
+    /* Replace the descriptor from a previous load, exactly as the private copy did. */
+    if (slot && *slot) {
+        auto *old = static_cast<IOBufferMemoryDescriptor *>(*slot);
+        old->complete();
+        old->release();
+    }
+    if (slot) {
+        *slot = desc;
+    }
+    *paOut = pa;
+    *vaOut = va;
+    return 0;
+}
+
+void ZapFreeMeta(void *, void *, UINT64, UINT64)
+{
+    /* retainMeta: the descriptor is owned by A650Zap and released in its destructor. */
+}
+
+void ZapClean(void *, const void *va, UINT64, UINT64 len)
+{
+    if (va) {
+        CleanToPoc(va, static_cast<size_t>(len));
+    }
+}
+
+void ZapBarrier(void *)
+{
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* qcom_scm_pas_* for a650_zap.elf (GpuProbe.cpp:904-994). */
 bool ZapLoadPil(void **meta_desc_out)
 {
     /* The PIL region must not overlap XNU-managed RAM: TrustZone locks it after auth. */
@@ -135,160 +165,105 @@ bool ZapLoadPil(void **meta_desc_out)
 
     const uint8_t *fw = dagu_a650_zap_firmware;
     const uint64_t size = static_cast<uint64_t>(dagu_a650_zap_firmware_bytes);
-    if (!fw || size < 52 || fw[0] != 0x7f || fw[1] != 'E' || fw[2] != 'L' || fw[3] != 'F' || fw[4] != 1) {
+    QcomMdtImage image;
+
+    if (!fw || size < QCOM_MDT_EHDR32 || qcom_mdt_parse_buffer(&image, fw, size) != QcomMdtOk ||
+        image.elf_class != QCOM_MDT_ELFCLASS32) {
         LOG_ERROR(TAG_GPU, GPU_ZAP, "invalid ELF header (size=%llu)\n", (unsigned long long)size);
         return false;
     }
-
-    const uint32_t phoff = Le32(fw + 28);
-    const unsigned phent = Le16(fw + 42);
-    const unsigned phnum = Le16(fw + 44);
-    if (phent != 32 || phnum < 2 || phnum > 16 || phoff + uint64_t(phnum) * 32 > size) {
-        LOG_ERROR(TAG_GPU, GPU_ZAP, "invalid ELF phdr table (phoff=%u phent=%u phnum=%u)\n",
-                  phoff, phent, phnum);
-        return false;
-    }
-
-    auto ph = [&](unsigned i, unsigned field) -> uint32_t {
-        return Le32(fw + phoff + i * 32 + field * 4); /* type off va pa filesz memsz flags */
-    };
-    if (ph(0, 0) == 1) {
+    if (image.segment[0].type == QCOM_MDT_PT_LOAD) {
         LOG_ERROR(TAG_GPU, GPU_ZAP, "unexpected PT_LOAD at phdr[0]\n");
         return false;
     }
 
-    unsigned hash = 0;
-    for (unsigned i = 1; i < phnum && !hash; ++i) {
-        if (((ph(i, 6) >> 24) & 7u) == 2u) hash = i;
+    /* Hash segment, searched from phdr 1 exactly as before. */
+    INT32 hashIndex = -1;
+    for (UINT32 i = 1; i < image.count && hashIndex < 0; ++i) {
+        if (image.segment[i].hash) {
+            hashIndex = static_cast<INT32>(i);
+        }
     }
-    if (!hash) {
+    if (hashIndex < 0) {
         LOG_ERROR(TAG_GPU, GPU_ZAP, "hash segment not found in ELF\n");
         return false;
     }
 
-    uint64_t lo = ~0ull;
-    uint64_t hi = 0;
-    bool relocate = false;
-    for (unsigned i = 0; i < phnum; ++i) {
-        if (ph(i, 0) != 1 || ((ph(i, 6) >> 24) & 7u) == 2u || !ph(i, 5)) continue;
-        if (ph(i, 6) & (1u << 27)) relocate = true;
-        const uint64_t pa = ph(i, 3);
-        lo = lo < pa ? lo : pa;
-        const uint64_t end = (pa + ph(i, 5) + 0xfffu) & ~0xfffull;
-        hi = hi > end ? hi : end;
-    }
+    const uint64_t lo = image.min_paddr;
+    const uint64_t hi = AlignUp(image.max_end, static_cast<UINT64>(QCOM_MDT_PAGE));
     if (lo >= hi || (hi - lo) > kZapBytes) {
         LOG_ERROR(TAG_GPU, GPU_ZAP, "loadable span invalid (lo=0x%llx hi=0x%llx max=0x%llx)\n",
                   (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)kZapBytes);
         return false;
     }
 
-    const uint64_t ehdr = ph(0, 4);
-    const uint64_t hashBytes = ph(hash, 4);
-    const uint64_t hashOff = ph(hash, 1);
-    if (ehdr > size || hashOff + hashBytes > size || ehdr + hashBytes > 0x4000) {
+    const uint64_t ehdr = image.header_size;
+    const uint64_t hashBytes = image.segment[hashIndex].file_size;
+    const uint64_t hashOff = image.segment[hashIndex].file_offset;
+    if (ehdr > size || hashOff + hashBytes > size || ehdr + hashBytes > kMetaLimit) {
         LOG_ERROR(TAG_GPU, GPU_ZAP, "metadata bounds invalid (ehdr=%llu hashOff=%llu hashBytes=%llu)\n",
-                  (unsigned long long)ehdr, (unsigned long long)hashOff, (unsigned long long)hashBytes);
+                  (unsigned long long)ehdr, (unsigned long long)hashOff,
+                  (unsigned long long)hashBytes);
         return false;
     }
 
-    /* Metadata buffer: physically contiguous below 2^40, cleaned to PoC (GpuProbe.cpp:940-954). */
-    const size_t metaBytes = static_cast<size_t>((ehdr + hashBytes + 0xfffu) & ~0xfffull);
-    IOBufferMemoryDescriptor *metaDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task,
-        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-        metaBytes, 0xFFFFFFF000ULL);
-    if (!metaDesc || metaDesc->prepare() != kIOReturnSuccess) {
-        if (metaDesc) metaDesc->release();
-        LOG_ERROR(TAG_GPU, GPU_ZAP, "metadata buffer alloc/prepare failed (bytes=%zu)\n", metaBytes);
-        return false;
-    }
-    if (*meta_desc_out) {
-        auto *old = static_cast<IOBufferMemoryDescriptor *>(*meta_desc_out);
-        old->complete();
-        old->release();
-    }
-    *meta_desc_out = metaDesc;
+    QcomPasSource source = {};
+    source.imageData = fw;
+    source.imageSize = size;
 
-    auto *meta = static_cast<uint8_t *>(metaDesc->getBytesNoCopy());
-    const uint64_t metaPhys = metaDesc->getPhysicalSegment(0, nullptr);
-    if (!meta || !metaPhys) {
-        LOG_ERROR(TAG_GPU, GPU_ZAP, "metadata VA/PA missing\n");
-        return false;
-    }
+    QcomPasMemOps ops = {};
+    ops.mapCarveout = &ZapMapCarveout;
+    ops.unmapCarveout = &ZapUnmapCarveout;
+    ops.allocMeta = &ZapAllocMeta;
+    ops.freeMeta = &ZapFreeMeta;
+    ops.cleanDcache = &ZapClean;
+    ops.barrier = &ZapBarrier;
+    ops.context = meta_desc_out; /* the A650Zap meta_desc_ slot */
 
-    for (uint64_t i = 0; i < ehdr; ++i) meta[i] = fw[i];
-    for (uint64_t i = 0; i < hashBytes; ++i) meta[ehdr + i] = fw[hashOff + i];
-    for (size_t i = static_cast<size_t>(ehdr + hashBytes); i < metaBytes; ++i) meta[i] = 0;
-    CleanToPoc(meta, metaBytes);
+    QcomPasRequest request = {};
+    request.image = &image;
+    request.source = &source;
+    request.policy = &kQcomPasZapPolicy;
+    request.pasId = kGpuPasId;
+    request.carveoutPa = kZapPhys;
+    request.carveoutSize = kZapBytes;
+
+    const uint64_t start = mach_absolute_time();
+    QcomPasResult result;
+    const INT32 rc = qcomPasLoad(&request, &ops, &result);
+    const uint32_t totalMs = MsSince(start);
 
     LOG_DEBUG(TAG_GPU, GPU_ZAP,
-              "parsed a650_zap.elf: size=%llu phdrs=%u reloc=%u span=0x%llx meta=0x%llx(%zuB)\n",
-              (unsigned long long)size, phnum, relocate ? 1u : 0u,
-              (unsigned long long)(hi - lo), (unsigned long long)metaPhys, metaBytes);
-
-    /* 1. qcom_scm_pas_init_image: ARGS(2, VAL, RW). */
-    uint64_t start = mach_absolute_time();
-    ScmRes r = ScmCall(kScmPil(0x01u), 2u | (2u << 6), kGpuPasId, metaPhys, 0);
-    const uint32_t initMs = MsSince(start);
-    LOG_DEBUG(TAG_GPU, GPU_ZAP, "PAS_INIT_IMAGE(pas=%u): a0=%lld a1=0x%llx resumes=%u ms=%u\n",
-              kGpuPasId, (long long)r.a0, (unsigned long long)r.a1, r.resumes, initMs);
-    if (r.a0 || r.a1) return false;
-
-    /* 2. qcom_scm_pas_mem_setup: ARGS(3) (for relocatable image). */
-    if (relocate) {
-        start = mach_absolute_time();
-        r = ScmCall(kScmPil(0x02u), 3u, kGpuPasId, kZapPhys, hi - lo);
-        const uint32_t memMs = MsSince(start);
+              "parsed a650_zap.elf: size=%llu phdrs=%u reloc=%u span=0x%llx meta=0x%llx(%lluB)\n",
+              (unsigned long long)size, (unsigned)image.count, (unsigned)result.relocatable,
+              (unsigned long long)result.imageSpan, (unsigned long long)result.metaPa,
+              (unsigned long long)result.metaBytes);
+    LOG_DEBUG(TAG_GPU, GPU_ZAP, "PAS_INIT_IMAGE(pas=%u): a0=%lld a1=0x%llx resumes=%u\n", kGpuPasId,
+              (long long)result.scmStatus[QCOM_PAS_SCM_INIT_IMAGE],
+              (unsigned long long)result.scmValue[QCOM_PAS_SCM_INIT_IMAGE],
+              (unsigned)result.scmResumes[QCOM_PAS_SCM_INIT_IMAGE]);
+    if (result.scmRc[QCOM_PAS_SCM_MEM_SETUP] != QCOM_PAS_STEP_UNUSED) {
         LOG_DEBUG(TAG_GPU, GPU_ZAP,
-                  "PAS_MEM_SETUP(pas=%u pa=0x%llx len=0x%llx): a0=%lld a1=0x%llx resumes=%u ms=%u\n",
-                  kGpuPasId, (unsigned long long)kZapPhys, (unsigned long long)(hi - lo),
-                  (long long)r.a0, (unsigned long long)r.a1, r.resumes, memMs);
-        if (r.a0 || r.a1) return false;
+                  "PAS_MEM_SETUP(pas=%u pa=0x%llx len=0x%llx): a0=%lld a1=0x%llx resumes=%u\n",
+                  kGpuPasId, (unsigned long long)kZapPhys,
+                  (unsigned long long)result.imageSpan,
+                  (long long)result.scmStatus[QCOM_PAS_SCM_MEM_SETUP],
+                  (unsigned long long)result.scmValue[QCOM_PAS_SCM_MEM_SETUP],
+                  (unsigned)result.scmResumes[QCOM_PAS_SCM_MEM_SETUP]);
     }
+    LOG_DEBUG(TAG_GPU, GPU_ZAP,
+              "PAS_AUTH_AND_RESET(pas=%u): a0=%lld a1=0x%llx resumes=%u total=%ums\n", kGpuPasId,
+              (long long)result.scmStatus[QCOM_PAS_SCM_AUTH],
+              (unsigned long long)result.scmValue[QCOM_PAS_SCM_AUTH],
+              (unsigned)result.scmResumes[QCOM_PAS_SCM_AUTH], (unsigned)totalMs);
 
-    /* 3. Copy loadable segments into pil_gpu_region@0x8681a000 and unmap BEFORE auth_and_reset. */
-    {
-        IODeviceMemory *m = IODeviceMemory::withRange(kZapPhys, kZapBytes);
-        OSSharedPtr<IOMemoryMap> map;
-        if (m) {
-            map = OSSharedPtr<IOMemoryMap>(
-                m->map(kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
-            m->release();
-        }
-        if (!map) {
-            LOG_ERROR(TAG_GPU, GPU_ZAP, "failed to map pil_gpu_region 0x%llx+0x%llx\n",
-                      (unsigned long long)kZapPhys, (unsigned long long)kZapBytes);
-            return false;
-        }
-        auto *region = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
-        const uint64_t base = relocate ? lo : kZapPhys;
-        for (unsigned i = 0; i < phnum; ++i) {
-            if (ph(i, 0) != 1 || ((ph(i, 6) >> 24) & 7u) == 2u || !ph(i, 5)) continue;
-            const uint64_t pa = ph(i, 3);
-            const uint64_t at = pa - base;
-            const uint64_t file = ph(i, 4);
-            const uint64_t mem = ph(i, 5);
-            const uint64_t off = ph(i, 1);
-            if (pa < base || at + mem > kZapBytes || file > mem || off + file > size) {
-                LOG_ERROR(TAG_GPU, GPU_ZAP, "segment[%u] out of range (pa=0x%llx mem=0x%llx)\n",
-                          i, (unsigned long long)pa, (unsigned long long)mem);
-                return false;
-            }
-            for (uint64_t b = 0; b < file; ++b) region[at + b] = fw[off + b];
-            for (uint64_t b = file; b < mem; ++b) region[at + b] = 0;
-        }
-        __asm__ volatile("dsb sy" ::: "memory");
-    } /* CPU mapping released before TrustZone locks the region */
-
-    /* 4. qcom_scm_pas_auth_and_reset: ARGS(1). */
-    start = mach_absolute_time();
-    r = ScmCall(kScmPil(0x05u), 1u, kGpuPasId, 0, 0);
-    const uint32_t authMs = MsSince(start);
-    LOG_DEBUG(TAG_GPU, GPU_ZAP, "PAS_AUTH_AND_RESET(pas=%u): a0=%lld a1=0x%llx resumes=%u ms=%u\n",
-              kGpuPasId, (long long)r.a0, (unsigned long long)r.a1, r.resumes, authMs);
-    if (r.a0 || r.a1) return false;
-
+    if (rc != QcomPasOk) {
+        LOG_ERROR(TAG_GPU, GPU_ZAP, "PAS 13 load failed: %s (rc=%d)\n", qcomPasStatusName(rc),
+                  (int)rc);
+        return false;
+    }
+    LOG_DEBUG(TAG_GPU, GPU_ZAP, "PAS 13 loaded %u segment(s), 0x%llx bytes\n",
+              (unsigned)result.segments, (unsigned long long)result.loadedBytes);
     return true;
 }
 

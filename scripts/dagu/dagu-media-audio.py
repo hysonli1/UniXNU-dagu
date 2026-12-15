@@ -31,22 +31,30 @@ from the four DMICs for `audio.mic`. The archive holds all of them:
                                       front end (LPI GPIO 0/1/2 pads, master init, slave
                                       enumeration, chip ID, the 21-step codec init and the ADC
                                       route), which `audio.wcd` reports field by field;
-    ipc/      QcomGlink.c DaguQ6Apr.c the GLINK state machine and the APR v2 / Q6AFE-Q6ADM-Q6ASM
-                                     wire format (Phase B's probe packet lives here);
-              QcomSmem.c QcomSmp2p.c QcomQmp.c QcomMdt.c
-                                     the SMEM item reader, the SMP2P item layout, the AOSS QMP
-                                     mailbox (read-only probe) and the ELF32 MDT parser;
-    storage/  DaguFatFs.c             the zero-allocation FAT32/FAT16 reader for image/adsp.mdt.
+    ipc/      DaguQ6Apr.c             the APR v2 / Q6AFE-Q6ADM-Q6ASM wire format (Phase B's probe
+                                     packet lives here) and the "apr_audio_svc" GLINK channel,
+                                     qcom_glink_open_apr(), which is a client-protocol detail of
+                                     this archive's own.
+
+Twelve objects, and no protocol core of its own: Wave 2 moved every shared unit out of
+Media/Audio. The GLINK state machine, SMEM, SMP2P and QMP are package/qcom/ipc; the SIP SCM
+transport, the MDT parser and the PAS loader are package/qcom/scm; the FAT32/FAT16 reader and the
+firmware-name adapters are package/common/fs; the GENI engine is package/qcom/geni. They build once
+into libDaguQcom.a and libDaguCommon.a, the board force-loads those, and this archive only imports
+them - dagu_audio_probe()/dagu_audio_adsp_boot() issue no `smc` of their own and own no SMEM/FAT/
+MDT code path any more.
 
 Three things this script decides, all of them deliberate:
 
-1. The GENI I2C engine is NOT compiled here. package/qcom/geni (QcomGeniSe.c, QcomGeniI2c.c,
-   QcomGeniI2cBus.cpp) is built once into libDaguQcom.a by scripts/dagu/dagu-qcom.py, and the
-   board force-loads that archive: one copy of _qcom_geni_* / _qcom_i2c_* in the kernel, one
-   owner of the per-SE lock. DaguAudioAmpProbe.o therefore only *imports*
-   qcom_i2c_bus_init/qcom_i2c_write_read/qcom_i2c_write_raw/..., and the gate below fails the
-   build if a member of this archive ever defines one of those symbols again. Two copies would
-   be two owners of one GENI engine, which is exactly the race the shared lock removes.
+1. No shared core is compiled here, and the gate below enforces it. The GENI I2C engine
+   (package/qcom/geni, libDaguQcom.a), the GLINK engine / SMEM / SMP2P / QMP (package/qcom/ipc),
+   the SCM transport and the MDT parser and PAS loader (package/qcom/scm) and the FAT reader
+   (package/common/fs, libDaguCommon.a) each have exactly ONE owner in the kernel. DaguAudioAmpProbe.o
+   only imports qcom_i2c_*; DaguAudioLink.o only imports qcom_glink_*; DaguAudioProbe.o and
+   DaguAdspLoad.o only import qcom_smem_* / qcom_smp2p_* / qcom_qmp_* / qcom_mdt_* / qcomScm* /
+   qcomPas* / dagu_fat_*; and DaguQ6Apr.o imports qcom_glink_channel() while *defining*
+   qcom_glink_open_apr(), which is its own. Two copies would be two owners of one engine - the
+   exact race the shared locks remove - so a definition of any of those prefixes fails the build.
 
 2. Every object must carry no __DATA,__mod_init_func entry and no defined
    __GLOBAL__sub_I_* symbol. This archive has no OSMetaClass and no IOKit class at all: the
@@ -75,9 +83,10 @@ from pathlib import Path
 CXX_RECORD = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
 FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
          "-fno-exceptions", "-fno-rtti",
-         # The XNU record carries a C++ record's -std=gnu++2b; the four .c units in ipc/storage
-         # are C but compile cleanly as C++ (verified by hand and by the host tests), and the
-         # record's -xc++ forces that. Keep the two C++-only diagnostics the record implies.
+         # The XNU record carries a C++ record's -std=gnu++2b; the two .c units left (ipc/
+         # DaguQ6Apr.c, amp/DaguCs35l41Core.c) are C but compile cleanly as C++ (verified by hand and
+         # by the host tests), and the record's -xc++ forces that. Keep the two C++-only diagnostics
+         # the record implies.
          "-Wno-c99-designator", "-Wno-reorder-init-list"]
 
 ARCHIVE_NAME = "libDaguAudio.a"
@@ -98,24 +107,27 @@ SOURCES = [
     ("dsp", "DaguAudioStream.cpp"),
     ("dsp", "DaguSwrWcd.cpp"),
     ("dsp", "DaguRpmhVote.cpp"),
-    ("ipc", "QcomGlink.c"),
     ("ipc", "DaguQ6Apr.c"),
-    ("ipc", "QcomSmem.c"),
-    ("ipc", "QcomSmp2p.c"),
-    ("ipc", "QcomQmp.c"),
-    ("ipc", "QcomMdt.c"),
-    ("storage", "DaguFatFs.c"),
 ]
 
-# The GENI cores and their transaction layer are libDaguQcom.a's (docstring rule 1): this archive
-# must only import these, never define them, or the kernel would get a second owner of one engine.
+# Every core this archive used to carry a private copy of now has one owner (docstring rule 1): the
+# GENI/I2C engine in libDaguQcom.a, the GLINK/SMEM/SMP2P/QMP protocol engines in libDaguQcom.a, the
+# SCM transport + MDT parser + PAS loader in libDaguQcom.a, and the FAT reader in libDaguCommon.a.
+# This archive may only *import* those symbols; a definition here would be a second owner.
 SHARED_GENI_PREFIXES = ("_qcom_geni_", "_qcom_i2c_")
+SHARED_QCOM_PREFIXES = ("_qcom_smem_", "_qcom_smp2p_", "_qcom_glink_", "_qcom_qmp_", "_qcom_mdt_",
+                        "_qcomScm", "_qcomPas", "_dagu_fat_")
+# ... with exactly one exception: the "apr_audio_svc" channel is this archive's own client
+# protocol, so DaguQ6Apr.o defines qcom_glink_open_apr() (and only calls qcom_glink_channel()).
+SHARED_QCOM_OWNED = ("_qcom_glink_open_apr",)
 
 # What the board glue and the console link against once the archive is built.
+# What the archive itself has to DEFINE. The shared cores are deliberately absent: they are
+# libDaguQcom.a's / libDaguCommon.a's and this archive only imports them (nm would still list them
+# as "U", so requiring them here would hide a missing import behind a passing check).
 REQUIRED = ["_dagu_audio_probe", "_dagu_audio_run_survey", "_dagu_audio_last_survey",
             "_dagu_audio_handle_command", "_dagu_audio_amp_probe_run",
-            "_dagu_audio_amp_last_survey", "_dagu_fat_mount", "_dagu_fat_find_path",
-            "_qcom_smem_partition", "_qcom_smp2p_in_bits", "_qcom_qmp_probe", "_qcom_mdt_parse",
+            "_dagu_audio_amp_last_survey",
             # Phase B: the boot, the GLINK/APR link and the probe the console calls.
             "_dagu_audio_adsp_boot", "_dagu_audio_adsp_booted", "_dagu_audio_adsp_last_boot",
             "_dagu_audio_ipcc_ring", "_dagu_audio_adsp_smem_window",
@@ -124,8 +136,11 @@ REQUIRED = ["_dagu_audio_probe", "_dagu_audio_run_survey", "_dagu_audio_last_sur
             "_dagu_audio_phaseb_refresh", "_dagu_audio_link_open",
             "_dagu_audio_smmu_bypass_adsp", "_dagu_audio_rpmh_vote_adsp",
             "_dagu_audio_cmddb_parse", "_dagu_audio_cmddb_survey",
-            "_qcom_glink_init", "_qcom_glink_set_rx", "_qcom_glink_open_apr",
-            "_qcom_glink_poll", "_qcom_glink_send", "_qcom_glink_stats",
+            # The APR channel this archive owns (the engine behind it is libDaguQcom.a's).
+            "_qcom_glink_open_apr",
+            # PAS_SHUTDOWN(1), the step D4-3 recorded as missing: the ADSP can be stopped for a
+            # retry without a re-AUTH over a live remote.
+            "_dagu_audio_adsp_shutdown",
             "_dagu_apr_parse", "_dagu_apr_decode_probe_rsp",
             "_dagu_q6afe_build_probe_get_param_v2",
             # Phase C: the TDM tone engine, the generic APR transport it rides on, and the two
@@ -261,20 +276,26 @@ def main():
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h", and the
-    # shared SoC layer as "qcom/..." out of package/qcom (whose headers in turn ask for "DaguMmio.h" in
-    # package/common/mmio). package/Backlight is gone: nothing here includes its GENI header any more.
-    # The subdirectories are added even though every source includes its neighbours relatively, so the
-    # archive also survives a future staging of these sources elsewhere.
+    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h", the
+    # shared SoC layer as "qcom/..." out of package/qcom and the FAT/firmware layer as "common/fs/..."
+    # (whose headers in turn ask for "DaguMmio.h" in package/common/mmio). package/Backlight is gone:
+    # nothing here includes its GENI header any more. The subdirectories are added even though every
+    # source includes its neighbours relatively, so the archive also survives a future staging of these
+    # sources elsewhere.
     includes = []
+    # -iquote first: package/common/types.h has to win over the XNU record's own -I roots (osfmk/
+    # libsa/types.h has the same basename and would shadow it in the C units).
+    includes += ["-iquote", str(device / "package/common")]
     for path in (device / "package",
                  device / "package/common",
                  device / "package/common/mmio",
+                 device / "package/common/fs",
                  device / "package/qcom",
+                 device / "package/qcom/scm",
+                 device / "package/qcom/ipc",
                  device / "package/common/qcom",
                  audio / "board",
                  audio / "ipc",
-                 audio / "storage",
                  audio / "amp",
                  audio / "kernel",
                  audio / "dsp",
@@ -303,15 +324,24 @@ def main():
         listing = symbols(obj, global_only=False)
         if defines_initializer(listing):
             raise SystemExit(f"{obj.name}: unexpected static initializer (__GLOBAL__sub_I_*)")
-        # The GENI engine must not be duplicated (docstring rule 1): only imports are allowed, because
-        # package/qcom/geni is compiled once into libDaguQcom.a and force-loaded by the board.
+        # No shared core may be duplicated (docstring rule 1): only imports are allowed, because
+        # package/qcom/{geni,ipc,scm} is compiled once into libDaguQcom.a and package/common/fs into
+        # libDaguCommon.a, both force-loaded by the board.
         for line in listing.splitlines():
             fields = line.split()
-            if (len(fields) >= 2 and fields[-2] not in ("U", "u")
-                    and fields[-1].startswith(SHARED_GENI_PREFIXES)):
-                raise SystemExit(f"{obj.name}: defines {fields[-1]}; libDaguQcom.a (package/qcom/geni) "
+            if len(fields) < 2 or fields[-2] in ("U", "u"):
+                continue
+            symbol = fields[-1]
+            if symbol in SHARED_QCOM_OWNED:
+                continue
+            if symbol.startswith(SHARED_GENI_PREFIXES):
+                raise SystemExit(f"{obj.name}: defines {symbol}; libDaguQcom.a (package/qcom/geni) "
                                  "is the only provider of the GENI/I2C core -- do not archive a second "
                                  "copy")
+            if symbol.startswith(SHARED_QCOM_PREFIXES):
+                raise SystemExit(f"{obj.name}: defines {symbol}; libDaguQcom.a (package/qcom/{{ipc,scm}})"
+                                 " and libDaguCommon.a (package/common/fs) are the only providers of the "
+                                 "SMEM/SMP2P/GLINK/QMP/MDT/SCM/PAS/FAT cores -- do not archive a second copy")
 
     archive = out / ARCHIVE_NAME
     archive.unlink(missing_ok=True)

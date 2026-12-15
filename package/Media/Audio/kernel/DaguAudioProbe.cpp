@@ -18,9 +18,10 @@
  *     volume (package/Audio/storage) and then only *parsed* (ELF32 program headers).
  *
  * D-019: only the "types.h" spellings (the fixed-width UINT/INT families, UINTN, BOOL, CHAR8,
- * VOID, BYTES); the two IOKit/XNU declarations that cannot avoid a foreign type are the
- * memory-descriptor mapping and the SMC interrupt mask, both marked below. All logging goes
- * through DebugUtil v2 with TAG_AUDIO
+ * VOID, BYTES); the only IOKit/XNU declarations that cannot avoid a foreign type are the
+ * memory-descriptor mapping and the UFS partition reader, both marked below. The PAS_IS_SUPPORTED
+ * probe is a plain call into package/qcom/scm/QcomScm.cpp (Wave 2): this file issues no SMC
+ * of its own and masks no interrupts. All logging goes through DebugUtil v2 with TAG_AUDIO
  * and the AUDIO_ADSP / AUDIO_AMP sub-tags. There is no static constructor: gSurvey is
  * zero-initialised BSS, the MDT image/buffer are plain BSS arrays, everything else is
  * constexpr, so this object has no __GLOBAL__sub_I_* and no __DATA,__mod_init_func entry
@@ -32,13 +33,13 @@
 #include "types.h"
 #include "DaguAudioProbe.h"
 #include "../board/DaguAudioBoard.h"
-#include "../ipc/QcomScm.h"
-#include "../ipc/QcomSmem.h"
-#include "../ipc/QcomSmp2p.h"
-#include "../ipc/QcomQmp.h"
-#include "../ipc/QcomMdt.h"
+#include "qcom/scm/QcomScm.h"     /* package/qcom/scm: the SMC transport and the PAS wrappers */
+#include "qcom/scm/QcomMdt.h"      /* package/qcom/scm: the ELF32/ELF64 MDT parser */
+#include "qcom/ipc/QcomSmem.h"     /* package/qcom/ipc: SMEM TOC/partition/item reader */
+#include "qcom/ipc/QcomSmp2p.h"    /* package/qcom/ipc: the SMP2P item layout */
+#include "qcom/ipc/QcomQmp.h"      /* package/qcom/ipc: the AOSS QMP mailbox */
+#include "common/fs/DaguFatFs.h"   /* package/common/fs: the FAT32/FAT16 reader */
 #include "../dsp/DaguAudioLink.h"
-#include "../storage/DaguFatFs.h"
 #include "DebugUtil/DebugUtil.h"
 
 #include <IOKit/IOLib.h>
@@ -46,11 +47,6 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
-
-/* XNU prototypes whose declared type is XNU's own (boolean_t): the SMC section masks
- * interrupts across the call exactly as package/Adreno650/zap/A650Zap.cpp does, so it needs
- * the same prototype. This is the one "extern C XNU signature" exception in this file. */
-extern "C" boolean_t ml_set_interrupts_enabled(boolean_t);
 
 /* package/NativeUfs-dagu/NativeUfs.cpp:1750 and :1790 spell these `int`; INT32 is the same
  * arm64 type and the linkage is C, so the declaration is the same ABI (D-019: no bare int).
@@ -82,12 +78,6 @@ constexpr UINT32 kSmemHostAdsp = DAGU_SMEM_HOST_ADSP; /* 2 */
 constexpr UINT32 kMutexBit = 1u;
 constexpr UINT32 kMutexTries = 200u;
 constexpr UINT32 kMutexDelayUs = 20u;
-
-/* SMC retry budget, mirroring A650Zap.cpp:89-101: INTERRUPTED resumes with x0 = 1 and x6;
- * V2_EBUSY (-12) backs off 30 ms up to 20 times. */
-constexpr UINT32 kScmResumeMax = 64u;
-constexpr UINT32 kScmBusyMax = 20u;
-constexpr UINT32 kScmBusyDelayUs = 30000u;
 
 /* image/adsp.mdt is 8220 B on this board (s0-facts.md 1.3); 32 KiB covers the headers plus a
  * much larger hash table without a runtime allocation. BSS, not stack. */
@@ -149,62 +139,6 @@ VOID mutexRelease(volatile UINT8 *tcsr)
     volatile UINT32 *reg = (volatile UINT32 *)(tcsr + DAGU_TCSR_MUTEX_STRIDE * DAGU_TCSR_MUTEX_SMEM_INDEX);
     *reg = *reg & ~kMutexBit;
     __asm__ volatile("dsb sy" ::: "memory");
-}
-
-/* ---- SMC ----------------------------------------------------------------------- */
-
-struct ScmResult {
-    INT64 status;
-    UINT64 value;
-    UINT32 resumes;
-};
-
-/* ARM SMCCC SIP call (qcom_scm-smc.c shape): x0 = function id, x1 = argument-type word,
- * x2.. = arguments; INTERRUPTED resumes with x0 = 1 and x6 = the previous x6; V2_EBUSY backs
- * off. Interrupts stay masked on this core across the call and its resumes. */
-ScmResult scmCall(UINT64 function, UINT64 arginfo, UINT64 arg0)
-{
-    const boolean_t was = ml_set_interrupts_enabled(FALSE);
-    ScmResult out = {-1000, 0u, 0u};
-    UINT64 first = function;
-    UINT64 x6_in = 0u;
-    UINT32 resume = 0u;
-    UINT32 busy = 0u;
-
-    for (UINT32 guard = 0; guard < 100u; ++guard) {
-        register UINT64 x0 asm("x0") = first;
-        register UINT64 x1 asm("x1") = arginfo;
-        register UINT64 x2 asm("x2") = arg0;
-        register UINT64 x3 asm("x3") = 0u;
-        register UINT64 x4 asm("x4") = 0u;
-        register UINT64 x5 asm("x5") = 0u;
-        register UINT64 x6 asm("x6") = x6_in;
-        register UINT64 x7 asm("x7") = 0u;
-        __asm__ volatile("smc #0"
-                         : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5),
-                           "+r"(x6), "+r"(x7)
-                         :
-                         : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16",
-                           "x17", "memory");
-        if (x0 == 1u) {
-            if (++resume > kScmResumeMax) break;
-            first = 1u;
-            x6_in = x6;
-            continue;
-        }
-        if (static_cast<INT64>(x0) == -12 && busy++ < kScmBusyMax) {
-            first = function;
-            x6_in = 0u;
-            IODelay(kScmBusyDelayUs);
-            continue;
-        }
-        out.status = static_cast<INT64>(x0);
-        out.value = x1;
-        out.resumes = resume;
-        break;
-    }
-    ml_set_interrupts_enabled(was);
-    return out;
 }
 
 /* ---- RPMh command DB ----------------------------------------------------------- */
@@ -379,18 +313,21 @@ VOID probeFirmware(DaguAudioSurvey *survey)
 
 VOID probePas(DaguAudioSurvey *survey)
 {
-    const UINT32 fn = QcomScmFn(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_IS_SUPPORTED);
-    /* One value argument (the PAS id): QCOM_SCM_ARGS(1). */
-    const UINT32 arginfo = QcomScmArgs(1u, QCOM_SCM_VAL, 0u, 0u);
-    const ScmResult result = scmCall(fn, arginfo, DAGU_ADSP_PAS_ID);
+    /* One value argument (the PAS id): QCOM_SCM_ARGS(1). qcomScmPasIsSupported() answers through
+     * x1, so a non-zero supported value is a normal reply; only x0 != 0 (or a transport failure,
+     * rc != 0) is worth a warning. The transport itself - the lock, the INTERRUPTED resume and the
+     * V2_EBUSY backoff - is package/qcom/scm/QcomScm.cpp, the tree's only SMC instruction. */
+    QcomScmResult result = {};
+    UINT64 supported = 0u;
+    const INT32 rc = qcomScmPasIsSupported(DAGU_ADSP_PAS_ID, &supported, &result);
     survey->pasCalled = true;
     survey->pasStatus = result.status;
-    survey->pasSupported = result.value;
+    survey->pasSupported = supported;
     survey->pasResumes = result.resumes;
-    if (result.status != 0) {
+    if (result.status != 0 || rc != 0) {
         LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "PAS_IS_SUPPORTED(1) rc=%lld supported=0x%llx resumes=%u\n",
-                 (long long)result.status, (unsigned long long)result.value,
-                 (unsigned)result.resumes);
+                 (long long)(result.status != 0 ? result.status : rc),
+                 (unsigned long long)supported, (unsigned)result.resumes);
     }
 }
 

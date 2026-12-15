@@ -1,18 +1,18 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Zero-allocation, read-only FAT32 + FAT16 reader for the dagu firmware partition.
+/* Zero-allocation, read-only FAT32 + FAT16 reader for a firmware/boot volume.
  *
- * The block device is addressed in 4 KiB units, the shape native_ufs_part_read() has:
- * read_blocks(context, lba4k, count4k, dst) fills count4k * 4096 bytes. Logical sectors
- * of 512, 1024, 2048 or 4096 bytes and clusters of up to 64 KiB are handled by mapping
- * every volume byte range onto those 4 KiB blocks, so the same reader serves the retail
- * NON-HLOS image (FAT16, 4096-byte sectors) and a FAT32 card image.
+ * The block device is addressed in 4 KiB units: read_blocks(context, lba4k, count4k, dst)
+ * fills count4k * 4096 bytes, which is what a partition-read callback on a 4 KiB device
+ * naturally has. Logical sectors of 512, 1024, 2048 or 4096 bytes and clusters of up to
+ * 64 KiB are handled by mapping every volume byte range onto those 4 KiB blocks, so the
+ * same reader serves a FAT16 firmware image (4096-byte sectors) and a FAT32 card image.
  *
  * Supported: 8.3 short names, long file names (ASCII subset), subdirectories such as
- * "image/adsp.mdt", FAT16 fixed root and FAT32 cluster-chain root. Not supported: FAT12,
+ * "image/app.mdt", FAT16 fixed root and FAT32 cluster-chain root. Not supported: FAT12,
  * writes, allocation, fragmentation repair. The reader never allocates and never logs.
  *
- * This unit is pure: no IOKit, no MMIO, no globals; the host test compiles it directly
- * and the bring-up code passes native_ufs_part_read as the block callback. */
+ * This unit is pure: no IOKit, no MMIO, no globals; the host test compiles it directly and
+ * the caller passes its own block-read callback. */
 #ifndef DAGU_FAT_FS_H
 #define DAGU_FAT_FS_H
 
@@ -73,7 +73,7 @@ typedef INT32 (*DaguFatVisitor)(void *context, const CHAR8 *name, const DaguFatF
 INT32 dagu_fat_mount(DaguFatVolume *vol, DaguFatReadBlocks read_blocks, void *context,
                      UINT64 part_first_lba, UINT64 part_blocks);
 
-/* Locates a file or directory by case-insensitive path ("image/adsp.mdt", "/image"). */
+/* Locates a file or directory by case-insensitive path ("image/app.mdt", "/image"). */
 INT32 dagu_fat_find_path(const DaguFatVolume *vol, const CHAR8 *path, DaguFatFile *out);
 
 /* Reads length bytes of an opened file at offset (the range must lie inside the file). */

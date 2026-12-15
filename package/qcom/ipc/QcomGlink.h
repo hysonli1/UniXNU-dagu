@@ -1,24 +1,25 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* GLINK over shared memory for dagu (Xiaomi Pad 6, SM8250-AC).
+/* GLINK over shared memory: the Qualcomm inter-processor link transport.
  *
- * This is the native GLINK protocol engine that runs on the pair of SMEM FIFOs the
- * LPASS/ADSP and the APPS share (SMEM items 478/479/480 in DaguAudioBoard.h). It is
- * event driven and allocation free: the owner calls qcom_glink_poll() whenever the ADSP
- * rings the GLINK IPCC doorbell (and after it sent something), every call does a bounded
- * amount of work, and nothing here waits.
+ * This is the native GLINK protocol engine that runs on the pair of SMEM FIFOs two
+ * processors share; the owner binds them (typically a 4-word descriptor item plus a TX and
+ * an RX FIFO item) and supplies the doorbell callback. It is event driven and allocation
+ * free: the owner calls qcom_glink_poll() whenever the remote rings the GLINK IPCC
+ * doorbell (and after it sent something), every call does a bounded amount of work, and
+ * nothing here waits.
  *
  * SMEM layout (4-word descriptor + two FIFO buffers)
  * -------------------------------------------------
- * Item 478 holds four 32-bit indices that both sides read and write in place. The APPS
- * owns the tx head and the rx tail; the ADSP owns the tx tail and the rx head:
+ * The descriptor item holds four 32-bit indices that both sides read and write in place.
+ * We own the tx head and the rx tail; the remote owns the tx tail and the rx head:
  *
- *     word 0  tx_tail   (ADSP consumes our TX FIFO)
+ *     word 0  tx_tail   (the remote consumes our TX FIFO)
  *     word 1  tx_head   (we produce into our TX FIFO)
  *     word 2  rx_tail   (we consume the RX FIFO)
- *     word 3  rx_head   (ADSP produces into the RX FIFO)
+ *     word 3  rx_head   (the remote produces into the RX FIFO)
  *
- * Item 479 is our TX FIFO buffer, item 480 the RX FIFO buffer. Each FIFO is a byte
- * circular buffer: a message is an 8-byte header plus a payload, padded to 8 bytes. The
+ * The two following items are our TX FIFO buffer and our RX FIFO buffer. Each FIFO is a
+ * byte circular buffer: a message is an 8-byte header plus a payload, padded to 8 bytes. The
  * sender keeps 8 bytes so a full FIFO never looks empty and 16 more for a READ_NOTIF when
  * it runs out of room. qcom_glink_desc_fifos() binds one side of the descriptor to a
  * QcomGlink; the loopback host test binds both sides to the same four words.
@@ -26,10 +27,10 @@
  * Channels
  * --------
  * A channel is registered by name with its own receive-intent pool (count buffers of
- * size bytes supplied by the caller: no allocation here). "apr_audio_svc" is the QDSP6
- * APR v2 transport and gets the 512-byte x 8 pool the ADSP grants; qcom_glink_open_apr()
- * does that bookkeeping. Messages arrive through the client's receive callback one
- * complete message at a time; the buffer is only valid for the duration of the call.
+ * size bytes supplied by the caller: no allocation here). Channel names, intent sizes and
+ * intent counts belong to the client protocol that sits on top; this engine only moves
+ * them. Messages arrive through the client's receive callback one complete message at a
+ * time; the buffer is only valid for the duration of the call.
  *
  * A send that cannot go out yet (no free remote intent, no FIFO room) returns
  * QcomGlinkAgain and the owner tries again on the next event; an intent is asked for at
@@ -47,21 +48,16 @@ extern "C" {
 #endif
 
 #define QCOM_GLINK_MAX_CHANNELS        6u
-#define QCOM_GLINK_MAX_REMOTE_INTENTS  48u  /* the audio DSP offers 24 small intents before a larger one */
+#define QCOM_GLINK_MAX_REMOTE_INTENTS  48u  /* per channel; the smallest fit is chosen */
 #define QCOM_GLINK_MAX_LOCAL_INTENTS   24u
 #define QCOM_GLINK_NAME                32u
 #define QCOM_GLINK_UNKNOWN_NAMES       96u
 #define QCOM_GLINK_FEATURE_INTENT_REUSE 1u
 #define QCOM_GLINK_VERSION_1           1u
 
-/* The four-word SMEM descriptor of one APPS<->ADSP GLINK transport (item 478). */
+/* The four-word SMEM descriptor of one GLINK transport. */
 #define QCOM_GLINK_DESC_WORDS          4u
 #define QCOM_GLINK_DESC_BYTES          (QCOM_GLINK_DESC_WORDS * 4u)
-
-/* The QDSP6 APR v2 service channel and the intent pool the ADSP expects on it. */
-#define QCOM_GLINK_APR_CHANNEL         "apr_audio_svc"
-#define QCOM_GLINK_APR_INTENT_BYTES    512u
-#define QCOM_GLINK_APR_INTENT_COUNT    8u
 
 enum {
     QCOM_GLINK_VERSION = 0, QCOM_GLINK_VERSION_ACK = 1, QCOM_GLINK_OPEN = 2, QCOM_GLINK_CLOSE = 3, QCOM_GLINK_OPEN_ACK = 4,
@@ -130,15 +126,8 @@ typedef struct {
     CHAR8  unknown_names[QCOM_GLINK_UNKNOWN_NAMES];
 } QcomGlink;
 
-/* The APR channel's intent pool plus the channel it was registered as. Callers keep one
- * of these per link (static or embedded in their own state: it is 4 KiB). */
-typedef struct {
-    UINT8             intent[QCOM_GLINK_APR_INTENT_BYTES * QCOM_GLINK_APR_INTENT_COUNT];
-    QcomGlinkChannel *channel;
-} QcomGlinkApr;
-
-/* A snapshot of the link/channel state machine, so the bring-up code can print one line
- * ("apr: up=1 ver=1 open=1/1 tx=3 rx=2 intents=8/8"). */
+/* A snapshot of the link/channel state machine, so the owner can print one line
+ * ("link: up=1 ver=1 open=1/1 tx=3 rx=2 intents=8/8"). */
 typedef struct {
     UINT32 version_sent;
     UINT32 version_acked;
@@ -158,7 +147,7 @@ typedef struct {
     UINT32 dropped;
 } QcomGlinkStats;
 
-/* Binds one side of the four-word SMEM descriptor to a link. peer = 0 for the APPS side
+/* Binds one side of the four-word SMEM descriptor to a link. peer = 0 for our side
  * (words 0..3 = our tx tail/head, our rx tail/head), peer = 1 for the remote side of the
  * same descriptor (the loopback test), which sees the two pipes swapped. */
 VOID qcom_glink_desc_fifos(volatile UINT32 *desc, UINT8 peer,
@@ -181,12 +170,6 @@ QcomGlinkChannel *qcom_glink_channel(QcomGlink *g, const CHAR8 *name, UINT32 int
                                      UINT32 intent_count, UINT8 *storage,
                                      const QcomGlinkClient *client, VOID *context,
                                      UINT8 open_now);
-
-/* Registers "apr_audio_svc" with its 512-byte x 8 intent pool (QcomGlinkApr holds the
- * storage). Same open_now semantics as qcom_glink_channel(). */
-QcomGlinkChannel *qcom_glink_open_apr(QcomGlink *g, QcomGlinkApr *apr,
-                                      const QcomGlinkClient *client, VOID *context,
-                                      UINT8 open_now);
 
 /* Sends VERSION (once) and any channel OPEN that is due, then handles every complete
  * message in the receive FIFO. Returns the number of messages handled or a negative

@@ -14,12 +14,14 @@
  * Build (macOS): clang -std=c99 ... for the .c units, then clang++ -std=c++17 for this
  * file with the same -Wall -Wextra -Werror. No framework, no allocation in the cores. */
 #include "DaguAudioBoard.h"
-#include "QcomScm.h"
-#include "QcomSmem.h"
-#include "QcomSmp2p.h"
-#include "QcomQmp.h"
-#include "QcomMdt.h"
-#include "DaguFatFs.h"
+/* The five protocol/storage cores are package/qcom and package/common/fs as of Wave 2 (the private
+ * copies under Media/Audio/ipc + storage are gone), included the way the archive compiles them. */
+#include "qcom/scm/QcomScm.h"
+#include "qcom/scm/QcomMdt.h"
+#include "qcom/ipc/QcomSmem.h"
+#include "qcom/ipc/QcomSmp2p.h"
+#include "qcom/ipc/QcomQmp.h"
+#include "common/fs/DaguFatFs.h"
 
 #include <cstdio>
 #include <cstring>

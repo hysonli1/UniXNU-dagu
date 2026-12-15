@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* AOSS QMP mailbox.
+/* Qualcomm Message Protocol (QMP) mailbox.
  *
- * A message RAM shared with the always-on processor: a link and channel handshake, then
- * one text message at a time ("{class: image, res: load_state, name: adsp, val: on}").
- * The handshake is a state machine stepped on each doorbell from the AOP (or on a timer):
+ * A message RAM shared with a remote processor: a link and channel handshake, then one
+ * text message at a time ("{class: image, res: load_state, name: <peer>, val: on}").
+ * The handshake is a state machine stepped on each doorbell from the peer (or on a timer):
  * qcom_qmp_step() never waits, it returns the state it reached and the owner calls it
- * again when the AOP rings or the deadline passes. Ringing the AOP is the owner's kick
+ * again when the peer rings or the deadline passes. Ringing the peer is the owner's kick
  * callback.
  *
  * qcom_qmp_probe() reads the descriptor (starting at ram[0], the magic word) without
- * writing anything, for the Phase A survey where the ADSP must not be disturbed. */
+ * writing anything, for surveys where the remote must not be disturbed. */
 #ifndef QCOM_QMP_H
 #define QCOM_QMP_H
 
@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define QCOM_QMP_MESSAGE       0x64u  /* message bytes the AOP takes (zero padded) */
+#define QCOM_QMP_MESSAGE       0x64u  /* message bytes the peer takes (zero padded) */
 #define QCOM_QMP_MAGIC         0x4d41494cu /* "MAIL" */
 #define QCOM_QMP_VERSION       1u
 #define QCOM_QMP_UP            0x0000ffffu
