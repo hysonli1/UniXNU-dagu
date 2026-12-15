@@ -116,7 +116,7 @@ SOURCES = [
 # This archive may only *import* those symbols; a definition here would be a second owner.
 SHARED_GENI_PREFIXES = ("_qcom_geni_", "_qcom_i2c_")
 SHARED_QCOM_PREFIXES = ("_qcom_smem_", "_qcom_smp2p_", "_qcom_glink_", "_qcom_qmp_", "_qcom_mdt_",
-                        "_qcomScm", "_qcomPas", "_dagu_fat_")
+                        "_qcomScm", "_qcomPas", "_dagu_fat_", "__ZN9dagu_qcom12QcomAppsSmmu")
 # ... with exactly one exception: the "apr_audio_svc" channel is this archive's own client
 # protocol, so DaguQ6Apr.o defines qcom_glink_open_apr() (and only calls qcom_glink_channel()).
 SHARED_QCOM_OWNED = ("_qcom_glink_open_apr",)
@@ -293,7 +293,7 @@ def main():
                  device / "package/qcom",
                  device / "package/qcom/scm",
                  device / "package/qcom/ipc",
-                 device / "package/common/qcom",
+                 device / "package/qcom/smmu",
                  audio / "board",
                  audio / "ipc",
                  audio / "amp",

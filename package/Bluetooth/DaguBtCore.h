@@ -81,7 +81,7 @@
  * TCS pool of APPS RSC DRV-2 and the max-of-clients ARC aggregation. This probe votes its five
  * rails through it (dagu_qcom::QueryResource + SendActive) instead of mapping 0x18220000 and
  * 0x80860000 and claiming TCS 1 for itself. */
-#include "qcom/DaguRpmh.h"
+#include "qcom/rpmh/DaguRpmh.h"
 
 /* ---------------------------------------------------------------------------------------------
  * 1. Windows.

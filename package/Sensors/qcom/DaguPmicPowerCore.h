@@ -48,7 +48,7 @@
  *
  * DaguPmicPower.cpp does not map a window and does not search the arbiter's table any more either: it
  * asks daguSpmiV5SharedBus() / daguSpmiV5SharedFindApid() for both. */
-#include "qcom/DaguSpmiV5.h"
+#include "qcom/spmi/DaguSpmiV5.h"
 
 
 

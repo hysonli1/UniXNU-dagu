@@ -12,11 +12,9 @@
 #      timeout path alike), slot leasing under contention, a send timeout, the max-of-clients
 #      aggregation including RpmhClient::kBluetooth, the batch all-or-nothing rule, the
 #      "above the whole table is refused, never clamped" boundary, and CmdDbImage().
-#   2. The compatibility shim: package/common/qcom/DaguRpmh.{h,cpp} are the forwarders every
-#      existing caller still includes (and what scripts/dagu/dagu-common.py builds today). A
-#      probe that includes them exactly as a driver does must see the same module -- same
-#      constants, same clients, same declarations -- and the forwarder .cpp must compile to an
-#      object with no static constructor of its own.
+#   2. Public include-path probe: every caller includes `"qcom/rpmh/DaguRpmh.h"` via `-I package`,
+#      so a probe that includes it exactly as a driver does must see the same module -- same
+#      constants, same clients, same declarations.
 #   3. Zero static constructors in DaguRpmh.o: it is called from UsbDagu's earliest probe thread
 #      and from drivers that run before any IOKit class exists, so a __mod_init_func slot (or a
 #      __GLOBAL__sub_I_*) would be a boot-order bug, not a style issue. Both spellings are gated
@@ -33,7 +31,8 @@ set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 RPMH=$(cd "$HERE/.." && pwd -P)
-COMMON=$(cd "$RPMH/../../common" && pwd -P)
+PKG=$(cd "$RPMH/../.." && pwd -P)
+COMMON="$PKG/common"
 CXX=${CXX:-clang++}
 OUT=${TMPDIR:-/tmp}/dagu-rpmh-host-tests.$$
 rm -rf "$OUT"
@@ -52,9 +51,9 @@ else
 fi
 
 COMMON_FLAGS="-Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -O1"
-# The include order matters for the shim probe: package/common first, so `qcom/DaguRpmh.h`
-# resolves to the forwarder, exactly as it does in the kernel build.
-INCS="-I$COMMON -I$RPMH"
+# Package root + package/common: `"qcom/rpmh/DaguRpmh.h"` resolves from package/ and `"types.h"`
+# from package/common, matching the kernel build.
+INCS="-I$PKG -I$COMMON -I$RPMH"
 
 echo "== rpmh: cmd-db parser, software ownership bitmap, Active TCS leasing, ARC aggregation"
 # The unit under test is the real package/qcom/rpmh/DaguRpmh.cpp. Built without -DKERNEL, so the
@@ -80,13 +79,11 @@ if [ -z "$CHECKS" ]; then
     exit 1
 fi
 
-echo "== rpmh: the package/common/qcom shim still resolves to this module"
-# A driver includes "qcom/DaguRpmh.h" and gets whatever package/common/qcom/DaguRpmh.h says; that
-# file is now a forwarder, so this probe is what proves a Batch-B-free tree still builds against
-# today's header. It pins the R1 static_assert, the client table and one declaration per section,
-# which is exactly the surface the four callers use.
-cat > "$OUT/shim_probe.cpp" <<'PROBE'
-#include "qcom/DaguRpmh.h"
+echo "== rpmh: public include path qcom/rpmh/DaguRpmh.h resolves cleanly"
+# A driver includes "qcom/rpmh/DaguRpmh.h" via `-I package`. This probe pins the R1 static_assert,
+# the client table and one declaration per section, which is exactly the surface callers use.
+cat > "$OUT/public_include_probe.cpp" <<'PROBE'
+#include "qcom/rpmh/DaguRpmh.h"
 
 #include "types.h"
 
@@ -96,7 +93,7 @@ static_assert(dagu_qcom::kMaxClients == static_cast<UINT32>(dagu_qcom::RpmhClien
 static_assert(static_cast<UINT32>(dagu_qcom::RpmhClient::kBluetooth) < dagu_qcom::kMaxClients,
               "Bluetooth is a client column");
 
-void DaguRpmhShimProbe()
+void DaguRpmhPublicIncludeProbe()
 {
     dagu_qcom::RpmhStats stats;
     dagu_qcom::RpmhResource res;
@@ -119,8 +116,8 @@ PROBE
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG -Wall -Wextra -Werror -std=gnu++2b -c \
     $INCS \
-    "$OUT/shim_probe.cpp" -o "$OUT/shim_probe.o"
-echo "rpmh: package/common/qcom/DaguRpmh.h forwards to package/qcom/rpmh/DaguRpmh.h"
+    "$OUT/public_include_probe.cpp" -o "$OUT/public_include_probe.o"
+echo "rpmh: qcom/rpmh/DaguRpmh.h compiles cleanly via -I package"
 
 
 echo "== rpmh: DaguRpmh.o carries no static constructor"
@@ -154,4 +151,4 @@ if command -v xcrun >/dev/null 2>&1; then
     fi
 fi
 
-echo "== qcom/rpmh: all host test suites PASS ($CHECKS rpmh checks, shim + zero-ctor gates)"
+echo "== qcom/rpmh: all host test suites PASS ($CHECKS rpmh checks, public-include + zero-ctor gates)"

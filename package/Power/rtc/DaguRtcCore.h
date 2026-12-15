@@ -15,7 +15,7 @@
  *          interrupts = <0x00 0x61 0x01 0x00>;   (SID 0, peripheral 0x6100: the alarm IRQ)
  *      i.e. the RTC block sits at PMIC address 0x6000 of SID 0, so its PPID is 0x060 and the alarm
  *      block (0x6100) is PPID 0x061. Both are already resolved by the arbiter map the charger,
- *      buttons and sensors readers walk (package/common/qcom/DaguSpmiV5.h).
+ *      buttons and sensors readers walk (package/qcom/spmi/DaguSpmiV5.h).
  *   2. the vendor kernel this board ships, refs/dagu/Xiaomi_Kernel_OpenSource/drivers/rtc/
  *      rtc-pm8xxx.c:460-468 -- the `qcom,pm8941-rtc` row of that driver:
  *          .ctrl = 0x6046   .write = 0x6040   .read = 0x6048

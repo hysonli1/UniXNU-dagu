@@ -1274,14 +1274,25 @@ struct FakeSmmu {
     uint32_t cleans;
     bool tlb_active;
     bool oob;
-    /* v131 diagnostics: global (GR0) invalidates and syncs are counted separately from the
-     * per-bank ones, because the walk cache is only dropped by the global form. */
+    /* D1-3 diagnostics: localized per-bank TLBI (CB_S1_TLBIASID / CB_S1_TLBIALL + CB_TLBSYNC)
+     * is tracked alongside global GR0_TLBIALLNSNH / GR0_sTLBGSYNC so tests can assert ZERO global
+     * TLBI writes while verifying every localized invalidate & sync. */
     UINT32 gr0_tlbi;
     UINT32 gr0_sync;
+    UINT32 cb_tlbi_asid;
     UINT32 cb_tlbi;
-    /* v152 ordering trace: the empty-L3 reclaim must reach free_page() *after* the global
-     * invalidate, and a pair of counters cannot express "after". Appended in issue order. */
-    enum : uint8_t { kEvCbTlbi = 1, kEvGr0Tlbi = 2, kEvGr0Sync = 3, kEvFreePage = 4 };
+    UINT32 cb_tlb_sync;
+    UINT32 last_tlbi_asid;
+    /* v152 + D1-3 ordering trace: empty-L3 reclaim must reach free_page() *after* localized
+     * CB_S1_TLBIASID + CB_S1_TLBIALL + CB_TLBSYNC, with zero GR0 global invalidates. */
+    enum : uint8_t {
+        kEvCbTlbiAsid = 1,
+        kEvCbTlbiAll = 2,
+        kEvCbTlbSync = 3,
+        kEvGr0Tlbi = 4,
+        kEvGr0Sync = 5,
+        kEvFreePage = 6
+    };
     static constexpr uint32_t kMaxEvents = 64;
     uint8_t events[kMaxEvents];
     uint32_t event_count;
@@ -1308,7 +1319,10 @@ struct FakeSmmu {
         oob = false;
         gr0_tlbi = 0;
         gr0_sync = 0;
+        cb_tlbi_asid = 0;
         cb_tlbi = 0;
+        cb_tlb_sync = 0;
+        last_tlbi_asid = 0;
         memset(events, 0, sizeof(events));
         event_count = 0;
 
@@ -1369,12 +1383,19 @@ void SmmuWrite32(void *ctx, uint64_t off, uint32_t val)
             memcpy(&old, &f->regs[off], 4u);
             val = old & ~val;
         }
-        if (rel == Iris2Smmu::kCbS1TlbiAll) {
+        if (rel == Iris2Smmu::kCbS1TlbiAsid) {
+            f->tlb_active = true;
+            ++f->cb_tlbi_asid;
+            f->last_tlbi_asid = val;
+            f->Event(FakeSmmu::kEvCbTlbiAsid);
+        } else if (rel == Iris2Smmu::kCbS1TlbiAll) {
             f->tlb_active = true;
             ++f->cb_tlbi;
-            f->Event(FakeSmmu::kEvCbTlbi);
+            f->Event(FakeSmmu::kEvCbTlbiAll);
         } else if (rel == Iris2Smmu::kCbTlbSync) {
             f->tlb_active = false;
+            ++f->cb_tlb_sync;
+            f->Event(FakeSmmu::kEvCbTlbSync);
         }
     }
     memcpy(&f->regs[off], &val, 4u);
@@ -1581,8 +1602,14 @@ void TestSmmuTakeoverTranslate()
     CHECK_EQ(Iris2Smmu::kTtbcrT0sz32, SmmuRead32(&g_smmu, cb + Iris2Smmu::kCbTtbcr), "TTBCR");
     CHECK_EQ(Iris2Smmu::kMair0Value, SmmuRead32(&g_smmu, cb + Iris2Smmu::kCbMair0), "MAIR0");
     CHECK_EQ(Iris2Smmu::kSctlrTranslate, SmmuRead32(&g_smmu, cb + Iris2Smmu::kCbSctlr), "SCTLR");
-    CHECK_EQ(smmu.RootPa(), SmmuRead64(&g_smmu, cb + Iris2Smmu::kCbTtbr0), "TTBR0 = root");
+    const uint64_t ttbr0 = SmmuRead64(&g_smmu, cb + Iris2Smmu::kCbTtbr0);
+    CHECK_EQ(dagu_qcom::IoSmmuCbFormat::MakeTtbr0(72u, smmu.RootPa()), ttbr0,
+             "TTBR0 = ASID(72) | root");
+    CHECK_EQ(smmu.RootPa(), ttbr0 & Iris2Smmu::kPageMask, "TTBR0 PA = root");
+    CHECK_EQ(72u, smmu.Asid(), "unique per-bank ASID = bank 72");
     CHECK(smmu.RootPa() != 0u);
+    CHECK_EQ(0u, g_smmu.gr0_tlbi, "D1-3: zero global GR0_TLBIALLNSNH writes on Init");
+    CHECK_EQ(0u, g_smmu.gr0_sync, "D1-3: zero global GR0_sTLBGSYNC writes on Init");
 
     /* A PA above 4 GiB maps into the 32-bit IOVA window, page table level by level. */
     const uint64_t pa = 0x0000000123456000ull; /* 4.5 GiB + offset */
@@ -1650,6 +1677,8 @@ void TestSmmuTakeoverTranslate()
     CHECK_EQ(Iris2Smmu::kCbarBypass,
              SmmuRead32(&g_smmu, Iris2Smmu::kRegCbarBase + 73u * 4u), "bypass bank unchanged");
     CHECK(smmu.TeardownComplete());
+    CHECK_EQ(0u, g_smmu.gr0_tlbi, "D1-3: zero global GR0_TLBIALLNSNH across full lifecycle");
+    CHECK_EQ(0u, g_smmu.gr0_sync, "D1-3: zero global GR0_sTLBGSYNC across full lifecycle");
 }
 
 void TestSmmuBypassMode()
@@ -1661,16 +1690,20 @@ void TestSmmuBypassMode()
     Iris2Smmu smmu;
     CHECK(smmu.Init(true, &ops));
     CHECK(smmu.IsBypass());
-    CHECK_EQ(72, smmu.ContextBankIndex(), "same bank choice in bypass mode");
+    CHECK_EQ(73, smmu.ContextBankIndex(), "shared bypass bank (NUMCB-1) via QcomAppsSmmu");
+    CHECK_EQ(1, smmu.SmrIndex(), "first free SMR in bypass mode");
     CHECK_EQ(0u, smmu.RootPa(), "no page table in bypass mode");
 
-    const uint64_t cb = kSmmuBase + 72u * 0x1000u;
-    CHECK_EQ(Iris2Smmu::kCbarBypass, SmmuRead32(&g_smmu, Iris2Smmu::kRegCbarBase + 72u * 4u),
+    const uint64_t cb = kSmmuBase + 73u * 0x1000u;
+    CHECK_EQ(Iris2Smmu::kCbarBypass, SmmuRead32(&g_smmu, Iris2Smmu::kRegCbarBase + 73u * 4u),
              "bypass CBAR");
+    CHECK_EQ(Iris2Smmu::kCba2rVa64, SmmuRead32(&g_smmu, Iris2Smmu::kRegCba2rBase + 73u * 4u),
+             "bypass CBA2R");
     CHECK_EQ(Iris2Smmu::kSctlrBypass, SmmuRead32(&g_smmu, cb + Iris2Smmu::kCbSctlr),
              "bypass SCTLR (M clear)");
     CHECK_EQ(0u, SmmuRead32(&g_smmu, cb + Iris2Smmu::kCbSctlr) & Iris2Smmu::kSctlrM,
              "translation off");
+    CHECK_EQ(0u, g_smmu.gr0_tlbi, "D1-3: zero global TLBI in bypass mode");
 
     /* Identity mapping below 4 GiB, refusal above it. */
     uint32_t iova = 0;
@@ -1684,9 +1717,9 @@ void TestSmmuBypassMode()
     CHECK_EQ(0u, smmu.LiveMappings(), "no live mapping");
 
     smmu.Teardown();
-    CHECK_EQ(Iris2Smmu::kCbarBypass, SmmuRead32(&g_smmu, Iris2Smmu::kRegCbarBase + 72u * 4u),
-             "CBAR restored");
-    CHECK_EQ(0xE0u, SmmuRead32(&g_smmu, cb + Iris2Smmu::kCbSctlr) & 0xFFu, "handoff SCTLR back");
+    CHECK_EQ(Iris2Smmu::kCbarBypass, SmmuRead32(&g_smmu, Iris2Smmu::kRegCbarBase + 73u * 4u),
+             "shared bypass bank CBAR restored");
+    CHECK_EQ(0u, SmmuRead32(&g_smmu, cb + Iris2Smmu::kCbSctlr), "shared bypass bank SCTLR restored");
     CHECK_EQ(0u, SmmuRead32(&g_smmu, Iris2Smmu::kRegSmrBase + 4u), "SMR restored");
     CHECK_EQ(0u, g_smmu.allocated, "no page allocated in bypass mode");
 }
@@ -1764,11 +1797,15 @@ void TestSmmuFaultPath()
 
     /* A CB_FSR left set by the previous owner. It is write-1-to-clear, so Init() must write those
      * bits back or the first real fault cannot be told apart from this stale one. */
-    Put32(&g_smmu.regs[cb + Iris2Smmu::kCbFsr], 0x00000041u);
+    /* Real ARM SMMUv2 W1C fault bits (TLBLKF | TF inside kFsrFaultMask 0xC00001FE). */
+    Put32(&g_smmu.regs[cb + Iris2Smmu::kCbFsr], 0x00000042u);
     g_smmu.cleans = 0;
     g_smmu.gr0_tlbi = 0;
     g_smmu.gr0_sync = 0;
+    g_smmu.cb_tlbi_asid = 0;
     g_smmu.cb_tlbi = 0;
+    g_smmu.cb_tlb_sync = 0;
+    g_smmu.last_tlbi_asid = 0;
 
     Iris2Smmu smmu;
     CHECK(smmu.Init(false, &ops));
@@ -1781,20 +1818,30 @@ void TestSmmuFaultPath()
     CHECK_EQ(0x103u, SmmuRead32(&g_smmu, cb + Iris2Smmu::kCbActlr), "CB_ACTLR = qcom,actlr 0x103");
     CHECK_EQ(Iris2Smmu::kSctlrTranslate, SmmuRead32(&g_smmu, cb + Iris2Smmu::kCbSctlr), "SCTLR");
 
-    /* Init(): the per-bank invalidate takes the no-operand form, and the *global* one runs too --
-     * a per-bank S1_TLBIALL never drops the QSMMU-v500 walk cache. */
+    /* Init() (D1-3): strictly per-bank localized TLBI (CB_S1_TLBIASID + CB_S1_TLBIALL + CB_TLBSYNC),
+     * ZERO writes to global GR0_TLBIALLNSNH (0x68) or GR0_sTLBGSYNC (0x70). */
     CHECK_EQ(0u, SmmuRead32(&g_smmu, cb + Iris2Smmu::kCbS1TlbiAll), "CB TLBIALL operand = 0");
+    CHECK_EQ(72u, g_smmu.last_tlbi_asid, "CB_S1_TLBIASID targets domain ASID 72");
+    CHECK(g_smmu.cb_tlbi_asid >= 1u);
     CHECK(g_smmu.cb_tlbi >= 1u);
-    CHECK_EQ(0xFFFFFFFFu, SmmuRead32(&g_smmu, Iris2Smmu::kRegGr0TlbiAllNsnh),
-             "GR0 TLBIALLNSNH = all");
-    CHECK_EQ(1u, g_smmu.gr0_tlbi, "one global invalidate on Init");
-    CHECK_EQ(1u, g_smmu.gr0_sync, "one global sTLBGSYNC on Init");
+    CHECK(g_smmu.cb_tlb_sync >= 1u);
+    CHECK_EQ(0u, SmmuRead32(&g_smmu, Iris2Smmu::kRegGr0TlbiAllNsnh),
+             "D1-3: GR0 TLBIALLNSNH untouched");
+    CHECK_EQ(0u, g_smmu.gr0_tlbi, "D1-3: 0 global GR0_TLBIALLNSNH writes on Init");
+    CHECK_EQ(0u, g_smmu.gr0_sync, "D1-3: 0 global GR0_sTLBGSYNC writes on Init");
 
-    /* Map(): the new L2/L3 only becomes visible once the walk cache is dropped as well. */
+    /* Map() (D1-3): localized per-bank TLBI + CB_TLBSYNC, never global GR0_TLBIALLNSNH. */
+    const UINT32 asid_before_map = g_smmu.cb_tlbi_asid;
+    const UINT32 cb_before_map = g_smmu.cb_tlbi;
+    const UINT32 sync_before_map = g_smmu.cb_tlb_sync;
     uint32_t iova = 0;
     CHECK_EQ(Iris2Smmu::kOk, smmu.Map(0x0000000123456000ull, 0x2000u, &iova), "Map 2 pages");
-    CHECK_EQ(2u, g_smmu.gr0_tlbi, "global invalidate on Map");
-    CHECK_EQ(2u, g_smmu.gr0_sync, "global sTLBGSYNC on Map");
+    CHECK_EQ(0u, g_smmu.gr0_tlbi, "D1-3: 0 global GR0_TLBIALLNSNH writes on Map");
+    CHECK_EQ(0u, g_smmu.gr0_sync, "D1-3: 0 global GR0_sTLBGSYNC writes on Map");
+    CHECK_EQ(asid_before_map + 1u, g_smmu.cb_tlbi_asid, "localized CB_S1_TLBIASID on Map");
+    CHECK_EQ(cb_before_map + 1u, g_smmu.cb_tlbi, "localized CB_S1_TLBIALL on Map");
+    CHECK_EQ(sync_before_map + 1u, g_smmu.cb_tlb_sync, "localized CB_TLBSYNC on Map");
+    CHECK_EQ(72u, g_smmu.last_tlbi_asid, "Map CB_S1_TLBIASID = domain ASID 72");
     CHECK(g_smmu.cleans > 1u); /* L2/L3 allocations and every descriptor write are cleaned */
 
     /* Seed every fault register with a distinguishable value, then read the snapshot back. */
@@ -1831,12 +1878,18 @@ void TestSmmuFaultPath()
              diag.s2cr_val, "diag S2CR routes to bank 72");
     CHECK(!smmu.ReadFaultDiag(nullptr));
 
-    /* Teardown: global invalidate as well, CB_ACTLR restored from the journal, and the snapshot
+    /* Teardown (D1-3): localized per-bank TLBI only, CB_ACTLR restored, and the snapshot
      * refuses (and zeroes) once the instance is down. */
+    const UINT32 asid_before_td = g_smmu.cb_tlbi_asid;
+    const UINT32 cb_before_td = g_smmu.cb_tlbi;
+    const UINT32 sync_before_td = g_smmu.cb_tlb_sync;
     smmu.Teardown();
     CHECK(!g_smmu.oob);
-    CHECK_EQ(3u, g_smmu.gr0_tlbi, "global invalidate on Teardown");
-    CHECK_EQ(3u, g_smmu.gr0_sync, "global sTLBGSYNC on Teardown");
+    CHECK_EQ(0u, g_smmu.gr0_tlbi, "D1-3: 0 global GR0_TLBIALLNSNH writes on Teardown");
+    CHECK_EQ(0u, g_smmu.gr0_sync, "D1-3: 0 global GR0_sTLBGSYNC writes on Teardown");
+    CHECK_EQ(asid_before_td + 1u, g_smmu.cb_tlbi_asid, "localized CB_S1_TLBIASID on Teardown");
+    CHECK_EQ(cb_before_td + 1u, g_smmu.cb_tlbi, "localized CB_S1_TLBIALL on Teardown");
+    CHECK_EQ(sync_before_td + 1u, g_smmu.cb_tlb_sync, "localized CB_TLBSYNC on Teardown");
     CHECK_EQ(0u, SmmuRead32(&g_smmu, cb + Iris2Smmu::kCbActlr), "CB_ACTLR restored on Teardown");
 
     Iris2Smmu::FaultDiag zeroed;
@@ -1895,8 +1948,9 @@ void TestSmmuScatterMap()
     const uint64_t root = smmu.RootPa();
 
     const uint32_t cleans_before = g_smmu.cleans;
-    const UINT32 gr0_before = g_smmu.gr0_tlbi;
+    const UINT32 asid_before = g_smmu.cb_tlbi_asid;
     const UINT32 cb_before = g_smmu.cb_tlbi;
+    const UINT32 sync_before = g_smmu.cb_tlb_sync;
 
     uint32_t iova = 0;
     CHECK_EQ(Iris2Smmu::kOk, smmu.MapScatter(g_scatter_pa, kScatterPages, &iova), "MapScatter");
@@ -1941,14 +1995,18 @@ void TestSmmuScatterMap()
     CHECK(map_cleans <= 32u);
     CHECK(map_cleans * 64u < kScatterPages); /* >= 64x fewer than the per-page walk */
 
-    /* The new leaves only become visible to the walker after the invalidates. */
-    CHECK_EQ(gr0_before + 1u, g_smmu.gr0_tlbi, "one global invalidate for the whole MapScatter");
-    CHECK(g_smmu.cb_tlbi > cb_before);
+    /* D1-3: localized per-bank TLBI for the whole MapScatter, ZERO global GR0_TLBIALLNSNH. */
+    CHECK_EQ(0u, g_smmu.gr0_tlbi, "D1-3: 0 global GR0_TLBIALLNSNH on MapScatter");
+    CHECK_EQ(0u, g_smmu.gr0_sync, "D1-3: 0 global GR0_sTLBGSYNC on MapScatter");
+    CHECK_EQ(asid_before + 1u, g_smmu.cb_tlbi_asid, "one localized CB_S1_TLBIASID for MapScatter");
+    CHECK_EQ(cb_before + 1u, g_smmu.cb_tlbi, "one localized CB_S1_TLBIALL for MapScatter");
+    CHECK_EQ(sync_before + 1u, g_smmu.cb_tlb_sync, "one localized CB_TLBSYNC for MapScatter");
     CHECK(!g_smmu.tlb_active);
 
-    /* Unmap: every leaf cleared, TLB invalidated both ways, one record freed. */
+    /* Unmap: every leaf cleared, localized per-bank TLBI, one record freed. */
+    const UINT32 asid_before_unmap = g_smmu.cb_tlbi_asid;
     const UINT32 cb_before_unmap = g_smmu.cb_tlbi;
-    const UINT32 gr0_before_unmap = g_smmu.gr0_tlbi;
+    const UINT32 sync_before_unmap = g_smmu.cb_tlb_sync;
     const uint32_t cleans_before_unmap = g_smmu.cleans;
     CHECK_EQ(Iris2Smmu::kOk, smmu.Unmap(iova, kScatterBytes), "Unmap scatter mapping");
     uint32_t live = 0;
@@ -1959,10 +2017,15 @@ void TestSmmuScatterMap()
     }
     CHECK_EQ(0u, live, "every scatter leaf cleared");
     CHECK_EQ(0u, smmu.LiveMappings(), "record released");
-    CHECK(g_smmu.cb_tlbi > cb_before_unmap);
-    CHECK_EQ(gr0_before_unmap + 1u, g_smmu.gr0_tlbi, "global invalidate on Unmap");
+    CHECK_EQ(0u, g_smmu.gr0_tlbi, "D1-3: 0 global GR0_TLBIALLNSNH on Unmap");
+    CHECK_EQ(0u, g_smmu.gr0_sync, "D1-3: 0 global GR0_sTLBGSYNC on Unmap");
+    CHECK_EQ(asid_before_unmap + 1u, g_smmu.cb_tlbi_asid, "localized CB_S1_TLBIASID on Unmap");
+    CHECK_EQ(cb_before_unmap + 1u, g_smmu.cb_tlbi, "localized CB_S1_TLBIALL on Unmap");
+    CHECK_EQ(sync_before_unmap + 1u, g_smmu.cb_tlb_sync, "localized CB_TLBSYNC on Unmap");
     const uint32_t unmap_cleans = g_smmu.cleans - cleans_before_unmap;
-    CHECK(unmap_cleans <= 9u); /* one per L3 table, not per page */
+    /* IoSmmuPgtable cleans once per touched L3 range + one 8-byte L2 descriptor per reclaimed L3
+     * (2 * l3_used = 16 calls vs 4000 per-PTE; strictly O(L3 tables)). */
+    CHECK(unmap_cleans <= l3_used * 2u);
     CHECK_EQ(Iris2Smmu::kErrNoMapping, smmu.Unmap(iova, kScatterBytes), "double Unmap");
 
     /* Argument validation. Every refusal happens before any page-table work, so nothing is left
@@ -2234,15 +2297,19 @@ void TestSmmuL3SharedRangeNotReclaimed()
     CHECK_EQ(freed_before_b + 1u, g_smmu.freed, "exactly one page returned");
     CHECK_EQ(0u, smmu.LiveMappings(), "no mapping record left");
 
+    const int asid_at = EventIndex(g_smmu, FakeSmmu::kEvCbTlbiAsid);
+    const int cb_at = EventIndex(g_smmu, FakeSmmu::kEvCbTlbiAll);
+    const int sync_at = EventIndex(g_smmu, FakeSmmu::kEvCbTlbSync);
     const int free_at = EventIndex(g_smmu, FakeSmmu::kEvFreePage);
-    const int cb_at = EventIndex(g_smmu, FakeSmmu::kEvCbTlbi);
-    const int gr0_at = EventIndex(g_smmu, FakeSmmu::kEvGr0Tlbi);
-    const int sync_at = EventIndex(g_smmu, FakeSmmu::kEvGr0Sync);
     CHECK(free_at >= 0);
-    /* per-bank TLBIALL, the global TLBIALLNSNH (walk cache) and the sTLBGSYNC it drains must all
-     * be issued before free_page: anything else hands the walker a page it can still reference. */
-    CHECK(cb_at >= 0 && cb_at < free_at);
-    CHECK(gr0_at >= 0 && gr0_at < free_at);
+    /* D1-3 + v152: per-bank CB_S1_TLBIASID, CB_S1_TLBIALL, and CB_TLBSYNC must all complete
+     * BEFORE free_page(), and global GR0_TLBIALLNSNH / GR0_sTLBGSYNC must NEVER be written. */
+    CHECK_EQ(0u, g_smmu.gr0_tlbi, "D1-3: 0 global GR0_TLBIALLNSNH during L3 reclaim");
+    CHECK_EQ(0u, g_smmu.gr0_sync, "D1-3: 0 global GR0_sTLBGSYNC during L3 reclaim");
+    CHECK_EQ(-1, EventIndex(g_smmu, FakeSmmu::kEvGr0Tlbi), "D1-3: no GR0 TLBI event");
+    CHECK_EQ(-1, EventIndex(g_smmu, FakeSmmu::kEvGr0Sync), "D1-3: no GR0 sync event");
+    CHECK(asid_at >= 0 && asid_at < sync_at);
+    CHECK(cb_at >= 0 && cb_at < sync_at);
     CHECK(sync_at >= 0 && sync_at < free_at);
 
     /* The parent descriptor is gone as well: a walk from the root now stops at the L2. */

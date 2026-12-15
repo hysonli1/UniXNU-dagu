@@ -35,7 +35,7 @@
 #include "DebugUtil/DebugUtil.h"
 #include "DaguButtonsCore.h"
 // package/qcom/spmi: the one shared SPMI v5 arbiter bus (mapping, transaction lock, PPID->APID search, byte read).
-#include "qcom/DaguSpmiV5.h"
+#include "qcom/spmi/DaguSpmiV5.h"
 
 /* Defined by DaguHidInput.cpp. Weak: with no digitizer linked in, the keys still poll and log, and the archive
  * still links (the same pattern A650Publish.cpp uses for the accelerator entry points). */

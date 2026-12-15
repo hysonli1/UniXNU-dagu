@@ -180,7 +180,6 @@ def main():
     includes = []
     for path in (device / "package",
                  device / "package/common",
-                 device / "package/common/qcom",
                  audio / "board",
                  audio / "hal",
                  audio / "dsp",

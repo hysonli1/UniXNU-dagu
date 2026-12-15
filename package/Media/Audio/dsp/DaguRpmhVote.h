@@ -29,10 +29,10 @@
  *
  *   kernel  dagu_audio_cmddb_survey() maps the reserved cmd-db window read-only and runs the
  *           parser; dagu_audio_rpmh_vote_adsp() casts the two votes through the shared RPMh
- *           module (package/common/qcom/DaguRpmh.{h,cpp}), which owns DRV-2's two Active TCS,
+ *           module (package/qcom/rpmh/DaguRpmh.{h,cpp}), which owns DRV-2's two Active TCS,
  *           leases one of them per transaction and aggregates every client's request per rail;
- *           dagu_audio_smmu_bypass_adsp() puts stream 0x1801 (mask 0x0f) into the shared
- *           bypass bank of apps_smmu without touching a stream that belongs to another device.
+ *           dagu_audio_smmu_bypass_adsp() delegates stream 0x1801 (exact mask 0) to the shared
+ *           Apps SMMU authority (package/qcom/smmu/QcomAppsSmmu.{h,cpp}).
  *           Gated on DAGU_AUDIO_KERNEL (derived from KERNEL below) so the pure half compiles
  *           on the host.
  *
@@ -146,22 +146,13 @@ INT32 dagu_audio_cmddb_level_index(const DaguAudioCmdDbResource *resource, UINT3
 
 /* ---- apps-SMMU bypass (the stream the ADSP's DMA uses) ----
  *
- * The same model package/UsbDagu/DaguUsbCdc.cpp:637-770 and the UFS driver use: the last
- * context bank is the one every bypass stream shares (SCTLR = 0, CBAR.TYPE =
- * S1_TRANS_S2_BYPASS, CBA2R.VA64 = 1) and a stream selects it with S2CR (TYPE = translate,
- * because a TYPE = BYPASS S2CR reads back as FAULT on this firmware). S2CR is always written
- * before SMR: the reverse order briefly points a live stream at a context bank it does not own.
+ * Delegated to the single-authority Apps SMMU controller (package/qcom/smmu/QcomAppsSmmu.{h,cpp}).
+ * The controller owns the sole uncached apps_smmu mapping, freezes active bootloader translations
+ * as immutable (R2), checks SCTLR.M == 0 before configuring the shared bypass bank (D1-2), writes
+ * S2CR before SMR, and verifies readback.
  *
- * SMR.SID is written pre-masked (SID & ~mask = 0x1800 for SID 0x1801 / mask 0x0f) because the
- * hardware clears the SID bits the mask field declares don't-care. The read-back check requires
- * the slot to be enabled and every significant SID bit to match (either spelling), which is why
- * Phase B's "rc=-6" on a written S2CR is gone. DaguRpmhVote.cpp step 5 has the register view.
- *
- * The rules that are not stylistic: never write a stream-match slot that belongs to another
- * device (the protected list is this board's: UFS, SDC, the QUP/touch group incl. 0x05a3, and
- * the display/MDP group), skip slots 2/3/4 by number as well (their SMRs carry masks that make
- * the SID comparison unreliable in a partial boot), and never enable a context bank that is
- * translating for someone else. */
+ * The ADSP request passes streamId = DAGU_ADSP_SMMU_SID (0x1801) with exact streamMask = 0
+ * because SM8250 TZ-virtualised apps_smmu silently drops SMR writes with non-zero MASK bits. */
 typedef struct {
     INT32 rc;        /* DaguAudioSmmu* of the last attempt */
     BOOL mapped;     /* the apps_smmu window was mapped */
@@ -215,8 +206,9 @@ INT32 dagu_audio_cmddb_survey(DaguAudioCmdDbInfo *out);
  * unusable survey. */
 INT32 dagu_audio_rpmh_vote_adsp(const DaguAudioCmdDbInfo *db, BOOL enable);
 
-/* Puts the ADSP's stream (SID 0x1801, mask 0x0f) into the shared bypass bank of apps_smmu,
- * reusing an existing bypass mapping when the firmware already made one. `out` may be null. */
+/* Puts the ADSP's stream (SID 0x1801, exact mask 0) into the shared bypass bank via
+ * package/qcom/smmu/QcomAppsSmmu, reusing an existing bypass mapping when already present.
+ * `out` may be null. */
 INT32 dagu_audio_smmu_bypass_adsp(DaguAudioSmmuInfo *out);
 
 #endif /* DAGU_AUDIO_KERNEL */

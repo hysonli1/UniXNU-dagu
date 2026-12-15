@@ -50,6 +50,8 @@ extern "C" {
 #include "TransferPoll.h"
 #include "CompletionWait.h"
 #include "SmmuTakeover.h"
+#include "qcom/smmu/QcomAppsSmmu.h"
+#include "qcom/smmu/IoSmmuPgtable.h"
 
 // DebugUtil v2 (门控专用)：本 TU **保留 IOLog(...) 调用本体**（存储/中断路径约束），
 // 只在每个 IOLog 外面包一层 DebugUtil::ShouldLog<TAG_UFS>()；模块掩码默认全 0，
@@ -316,285 +318,267 @@ extern "C" volatile UINT32 native_ufs_extra_atos[8];
 extern "C" volatile UINT32 native_ufs_dpu_smmu[24];
 extern "C" volatile UINT32 native_ufs_dpu_state;
 extern "C" volatile UINT32 native_ufs_dpu_check[8];
-// The display bank's stage 1 table: L1, then L2 for the first GiB, then kDpuSlots * kDpuSlotTables L3 tables (one per 2 MiB of a slot).
-constexpr UINT32 kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
-static UINT64 *gDpuTables;
-static UINTPTR gDpuCb;
-static IOLock *gDpuLock;
-static UINTPTR gDpuLiveCb;
+// The display bank's stage 1 table: L1 (Page 0), L2 for 0..1 GiB (Page 1), then
+// kDpuSlots * kDpuSlotTables L3 tables (Pages 2..65, one per 2 MiB of a slot).
+constexpr UINT32 kDpuWindow = dagu_ufs_dpu::kWindow;
+constexpr UINT32 kDpuSlotBytes = dagu_ufs_dpu::kSlotBytes;
+constexpr UINT32 kDpuSlotTables = dagu_ufs_dpu::kSlotTables;
+static UINT64 *gDpuTables = nullptr;
+static dagu_qcom::QcomSmmuTranslateHandle gDpuDomain{};
+static IOLock *gDpuLock = nullptr;
+static UINT32 gDpuLiveCbOff = 0;
 // FSR fault bits (TF .. UUT, SS, MULTI); 0x600 is the format field.
-constexpr UINT32 kDpuFaults = 0xc00001feU;
+constexpr UINT32 kDpuFaults = dagu_qcom::IoSmmuCbFormat::kFsrFaultMask;
+static UINT32 smmuRead32 (UINT32 offset)
+{
+  UINT32 value = 0;
+  (VOID) dagu_qcom::QcomAppsSmmu::ReadReg32 (offset, &value);
+  return value;
+}
 static VOID dpuClean (const VOID *start, UINTN length)
 {
   for (UINTN off = 0; off < length; off += 64)
     __asm__ volatile ("dc civac, %0" :: "r" (static_cast<const UINT8 *> (start) + off) : "memory");
   __asm__ volatile ("dsb sy" ::: "memory");
 }
-static bool dpuTlbFlush (UINTPTR cb)
+// Builds the display bank's non-cyclic 3-level Stage-1 table via dagu_ufs_dpu::PopulateTables:
+//   Page 0 (L1): l1[0] -> Page 1 (real L2), l1[2..3] = 1 GiB identity blocks (0x80000000..0xffffffff,
+//                covering UEFI scanout at 0x9c000000), l1[4..511] = 0.
+//   Page 1 (L2): l2[128..191] -> Pages 2..65 (4 x 32 MiB scanout window at 0x10000000..0x17ffffff).
+//   Pages 2..65: 64 L3 tables filled on demand by native_ufs_dpu_map().
+static UINT64 *dpuBuildTables (UINT64 *pa, IOBufferMemoryDescriptor **outDesc)
 {
-  write32 (cb, 0x618, 0); write32 (cb, 0x7f0, 0);   // TLBIALL, TLBSYNC
-  __asm__ volatile ("dsb sy" ::: "memory");
-  for (unsigned spin = 0; spin < 100000; ++spin) if (!(read32 (cb, 0x7f4) & 1)) return true;
-  return false;
-}
-// Builds the display bank's stage 1 table: L1 (level 0/1), the two 1 GiB identity blocks at
-// 0x80000000 and 0xc0000000 (the boot loader's scanout at 0x9c000000 on dagu), and the
-// kDpuSlots * kDpuSlotTables level 3 tables of the window. pa receives its physical address.
-static UINT64 *dpuBuildTables (UINT64 *pa)
-{
-  const UINTN bytes = (2 + kDpuSlots * kDpuSlotTables) * 4096;
+  if (outDesc) *outDesc = nullptr;
+  const UINTN bytes = dagu_ufs_dpu::kTableBytes;
   IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
     static_cast<IOOptionBits> (kIOMemoryMapperNone), bytes, 4096);
   if (!tables) return nullptr;
   UINT64 *l1 = static_cast<UINT64 *> (tables->getBytesNoCopy ());
-  *pa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
-  if (!l1 || !*pa) return nullptr;
-  bzero (l1, bytes);
-  // Normal non-cacheable (attribute 0 = 0x44), not shareable, access flag, readable and writable at both privilege levels.
-  const UINT64 attrs = (1ULL << 10) | (1ULL << 6);
-  // i564: the first fetch faulted at once with FSYNR0 level 0, so the walk may start at level 0 although T0SZ 32 means level 1. One table
-  // serves every level: [0] points back at itself (level 0 -> level 1, level 1 -> level 2 for the window), [2] and [3] are the 1 GiB
-  // blocks, [128 + t] the window's level 3 tables. The second page stays unused.
-  l1[0] = *pa | 3;
-  l1[2] = 0x80000000ULL | attrs | 1;
-  l1[3] = 0xc0000000ULL | attrs | 1;
-  for (UINT32 t = 0; t < kDpuSlots * kDpuSlotTables; ++t) l1[(kDpuWindow >> 21) + t] = (*pa + (2 + t) * 4096ULL) | 3;
+  IOByteCount contig = 0;
+  *pa = tables->getPhysicalSegment (0, &contig, kIOMemoryMapperNone);
+  if (!l1 || !*pa || contig < bytes || !dagu_ufs_dpu::PopulateTables (l1, *pa)) {
+    tables->release ();
+    return nullptr;
+  }
   dpuClean (l1, bytes);
+  if (outDesc) *outDesc = tables;
   return l1;
-}
-// The bank's table registers; old receives what was there, for dpuRestoreBank.
-static VOID dpuProgramBank (UINTPTR cb, UINT64 pa, UINT32 *old)
-{
-  old[0] = read32 (cb, 0x20); old[1] = read32 (cb, 0x24); old[2] = read32 (cb, 0x10); old[3] = read32 (cb, 0x30); old[4] = read32 (cb, 0x38);
-  write32 (cb, 0x20, static_cast<UINT32> (pa)); write32 (cb, 0x24, static_cast<UINT32> (pa >> 32));
-  // TCR2 (PASIZE bits 2:0, SEP bits 17:15): 48-bit output and SEP 7 (the sign extension comes from the upstream address, as arm-smmu's AArch64 contexts set it). SEP 0 takes
-  // IA[31] as the sign bit, so every address with bit 31 set but zero above it (the display's own framebuffer at 0xb90f7500: i564, and the
-  // first fetch of every earlier try) is out of TTBR0's range and faults at level 0.
-  write32 (cb, 0x10, 5U | (7U << 15));
-  write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, non-cacheable walks, 4 KiB granule, no TTBR1
-  write32 (cb, 0x38, 0x44);                           // MAIR attribute 0: normal non-cacheable
-  __asm__ volatile ("dsb sy" ::: "memory");
-}
-// Translation off first, then the table registers back as dpuProgramBank found them; a stalled
-// transaction is resumed and the fault status cleared, so the bank can be handed out again.
-static VOID dpuRestoreBank (UINTPTR cb, const UINT32 *old, UINT32 oldSctlr)
-{
-  write32 (cb, 0x0, oldSctlr);
-  __asm__ volatile ("dsb sy; isb" ::: "memory");
-  write32 (cb, 0x20, old[0]); write32 (cb, 0x24, old[1]); write32 (cb, 0x10, old[2]); write32 (cb, 0x30, old[3]); write32 (cb, 0x38, old[4]);
-  const UINT32 fsr = read32 (cb, 0x58);
-  if (fsr & (1U << 30)) write32 (cb, 0x8, 1);        // RESUME: terminate a stalled transaction
-  if (fsr & kDpuFaults) write32 (cb, 0x58, fsr);     // write one to clear
-  dpuTlbFlush (cb);
 }
 // No check translation here (i563: IDR0 bit 26 ATOSNS, the SMMU has no ATOS), so watch the
 // display's own fetches for 50 ms (3 frames at the panel's 60 Hz) and report the first fault.
-static UINT32 dpuWatchFaults (UINTPTR cb, UINT32 *usOut)
+static UINT32 dpuWatchFaults (const dagu_qcom::QcomSmmuTranslateHandle &domain,
+                              dagu_qcom::QcomSmmuFaultDiag *diagOut, UINT32 *usOut)
 {
-  UINT32 fsr = 0, us = 0;
+  dagu_qcom::QcomSmmuFaultDiag diag{};
+  UINT32 us = 0;
   for (; us < 50000; us += 500) {
-    fsr = read32 (cb, 0x58);
-    if (fsr & kDpuFaults) break;
+    if (dagu_qcom::QcomAppsSmmu::ReadFaultDiag (domain, &diag) != dagu_qcom::QcomSmmuStatus::Ok) {
+      break;
+    }
+    if (diag.cbFsr & kDpuFaults) break;
     IODelay (500);
   }
+  if (diagOut) *diagOut = diag;
   if (usOut) *usOut = us;
-  return fsr;
+  return diag.cbFsr;
 }
-static VOID dpuEnable (UINTPTR smmu, UINTPTR cb, UINT32 bank, UINT32 oldSctlr)
+// Unified DPU unsec (0x0820 / mask 0x0402) Stage-1 attachment via single-authority QcomAppsSmmu:
+//   - Warm boot with non-translating bootloader SMR/CB (CBAR.TYPE=1, SCTLR.M=0): adopts existing CB
+//     without touching SMR/S2CR/CBAR.
+//   - Cold boot (dagu: sCR0.USFCFG=0, no SMR for 0x0820): allocates free (slot, bank), programs
+//     TTBCR2=0x00038011 (36-bit OAS, AS=1, SEP=7), TTBCR=32|(1<<23), MAIR0=0x44, CB_ACTLR=0x103,
+//     enables SCTLR=0x61 (M|CFRE|CFIE), verifies readback, and installs S2CR/SMR last.
+//   - R2 scanout safety: if bootloader already left 0x0820 translating (SCTLR.M=1), CreateTranslateDomain
+//     refuses with 0 hardware writes; if ANY fault fires during the 50 ms watch, DestroyTranslateDomain
+//     pulls SMR FIRST (1 write -> instant fallback to global bypass) before clearing fault & restoring CB.
+static VOID dpuAttachScanout (VOID)
 {
-  (VOID) smmu;
   UINT64 pa = 0;
-  UINT64 *l1 = dpuBuildTables (&pa);
-  gDpuLock = IOLockAlloc ();
-  if (!l1 || !gDpuLock) {native_ufs_dpu_state = 0xdead0002U; return;}
-  UINT32 old[5] = { 0, 0, 0, 0, 0 };
-  gDpuLiveCb = cb;
-  dpuProgramBank (cb, pa, old);
-  volatile UINT32 *c = native_ufs_dpu_check;
-  c[0] = read32 (cb, 0x20); c[1] = read32 (cb, 0x30); c[2] = read32 (cb, 0x58);
-  const auto undo = [&] (UINT32 why) {
-    dpuRestoreBank (cb, old, oldSctlr);
-    native_ufs_dpu_state = why;
-  };
-  if (c[0] != static_cast<UINT32> (pa) || c[1] != (32U | (1U << 23))) {undo (0xdead0003U); return;}   // the bank ignores our writes
-  if (!dpuTlbFlush (cb)) {undo (0xdead0004U); return;}
-  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE; a fault terminates instead of stalling the display
-  __asm__ volatile ("dsb sy; isb" ::: "memory");
-  UINT32 us = 0;
-  const UINT32 fsr = dpuWatchFaults (cb, &us);
-  c[3] = fsr; c[7] = us;
-  if (fsr & kDpuFaults) {
-    c[4] = read32 (cb, 0x60); c[5] = read32 (cb, 0x64); c[6] = read32 (cb, 0x68);
-    undo (0xdead0005U); return;
-  }
-  gDpuTables = l1; gDpuCb = cb;
-  native_ufs_dpu_state = 0x80000000U | bank;
-}
-// dagu cold boot: the boot loader hands apps_smmu over with sCR0.USFCFG=0 and no stream-match
-// entry for 0x0820, so there is no display bank to adopt and the global bypass carries the
-// display. Give the display's unsec stream 0x0820 (mask 0x0402 = 0x820/0x822/0xc20/0xc22) a bank
-// of its own with the same window: table and bank first, stream match last, so nothing ever
-// fetches through half-built state. The first fault pulls the stream match first (the display is
-// back on the global bypass within one write) and only then takes the bank down.
-static VOID dpuAttachFresh (UINTPTR s, UINT32 groups, UINT32 banks, UINT32 pages, UINT32 storageBank)
-{
-  const DpuSmmuPlan plan = planDpuSmmu (groups, banks, pages, storageBank, [&] (unsigned at) { return read32 (s, at); });
-  if (plan.error) {
-    native_ufs_dpu_state = 0xdead0001U;
-    if (DebugUtil::ShouldLog<TAG_UFS> (LVL_E, UFS_SMMU)) {
-      IOLog ("NativeUfs: display smmu: %s (groups=%u banks=%u storage bank=%u)\n", plan.error, groups, banks, storageBank);
-    }
-    return;
-  }
-  const UINT32 slot = plan.slot, bank = plan.bank;
-  const UINTPTR cb = s + (pages + bank) * 4096;
-  UINT64 pa = 0;
-  UINT64 *l1 = dpuBuildTables (&pa);
-  gDpuLock = IOLockAlloc ();
+  IOBufferMemoryDescriptor *desc = nullptr;
+  UINT64 *l1 = dpuBuildTables (&pa, &desc);
+  if (!gDpuLock) gDpuLock = IOLockAlloc ();
   if (!l1 || !gDpuLock) {
+    if (desc) desc->release ();
     native_ufs_dpu_state = 0xdead0002U;
     if (DebugUtil::ShouldLog<TAG_UFS> (LVL_E, UFS_SMMU)) IOLog ("NativeUfs: display smmu: no memory for the table\n");
     return;
   }
-  gDpuLiveCb = cb;
-  const UINT32 oldCba2r = read32 (s, 0x1800 + 4 * bank), oldCbar = read32 (s, 0x1000 + 4 * bank);
-  // Nothing references this bank yet (the planner proved it), so its stage 1 is off while the
-  // table goes in. Strip the bank back the way it was if any write does not read back.
-  write32 (cb, 0x0, 0);
-  __asm__ volatile ("dsb sy" ::: "memory");
-  write32 (s, 0x1800 + 4 * bank, 1);                 // CBA2R.VA64: inputs above 32 bits reach the table too
-  write32 (s, 0x1000 + 4 * bank, 0x10000);           // CBAR.TYPE 1: stage 1, stage 2 bypass
-  UINT32 old[5] = { 0, 0, 0, 0, 0 };
-  dpuProgramBank (cb, pa, old);
-  volatile UINT32 *c = native_ufs_dpu_check;
-  c[0] = read32 (cb, 0x20); c[1] = read32 (cb, 0x30); c[2] = read32 (cb, 0x58);
-  const auto restoreBank = [&] () {
-    write32 (cb, 0x0, 0);
-    __asm__ volatile ("dsb sy; isb" ::: "memory");
-    write32 (cb, 0x20, old[0]); write32 (cb, 0x24, old[1]); write32 (cb, 0x10, old[2]); write32 (cb, 0x30, old[3]); write32 (cb, 0x38, old[4]);
-    write32 (s, 0x1000 + 4 * bank, oldCbar); write32 (s, 0x1800 + 4 * bank, oldCba2r);
-    __asm__ volatile ("dsb sy" ::: "memory");
-  };
-  if (c[0] != static_cast<UINT32> (pa) || c[1] != (32U | (1U << 23)) ||
-      read32 (s, 0x1800 + 4 * bank) != 1 || read32 (s, 0x1000 + 4 * bank) != 0x10000) {
-    restoreBank (); native_ufs_dpu_state = 0xdead0003U;
+
+  dagu_qcom::QcomSmmuGeometry geom{};
+  (VOID) dagu_qcom::QcomAppsSmmu::GetGeometry (&geom);
+
+  dagu_qcom::QcomSmmuTranslateReq req{};
+  req.owner = dagu_qcom::QcomSmmuOwner::Dpu;
+  req.streamId = 0x0820u;
+  req.streamMask = 0x0402u;
+  req.rootPa = pa;
+  req.cbar = dagu_qcom::IoSmmuCbFormat::kCbarBypass;         // 0x00010000
+  req.cba2r = dagu_qcom::IoSmmuCbFormat::kCba2rVa64;         // 0x00000001
+  req.ttbcr2 = dagu_qcom::IoSmmuCbFormat::kTtbcr2Asid16Ps36; // 0x00038011 (36-bit OAS, AS=1, SEP=7)
+  req.ttbcr = 32U | (1U << 23);                              // T0SZ=32, 4 KiB granule, EPD1=1, NC walks
+  req.mair0 = 0x44u;                                         // Attr0: Normal Non-Cacheable
+  req.writeActlr = TRUE;
+  req.actlr = dagu_qcom::kSmmuCbActlrQcomDefault;            // 0x103 (fdt.dts:11865 qcom,actlr)
+  req.sctlr = 1U | (1U << 5) | (1U << 6);                    // M | CFRE | CFIE (terminate on fault)
+  req.s2crShcfg = dagu_qcom::kSmmuS2crShcfgDefault;
+  req.adoptExistingIfNonTranslating = TRUE;
+
+  dagu_qcom::QcomSmmuTranslateHandle domain{};
+  const dagu_qcom::QcomSmmuStatus st =
+      dagu_qcom::QcomAppsSmmu::CreateTranslateDomain (req, &domain);
+
+  if (domain.bank < geom.numCb) {
+    gDpuLiveCbOff = dagu_qcom::SmmuCbPageOff (geom.pages, domain.bank);
+  }
+  if (st != dagu_qcom::QcomSmmuStatus::Ok) {
+    if (desc) desc->release ();
+    UINT32 stateCode = 0xdead0001U;
+    if (st == dagu_qcom::QcomSmmuStatus::ReadbackMismatch) {
+      stateCode = 0xdead0003U;
+    } else if (st == dagu_qcom::QcomSmmuStatus::TlbSyncTimeout) {
+      stateCode = 0xdead0004U;
+    }
+    native_ufs_dpu_state = stateCode;
     if (DebugUtil::ShouldLog<TAG_UFS> (LVL_E, UFS_SMMU)) {
-      IOLog ("NativeUfs: display smmu: bank %u ignored the table (ttbr0=%08x tcr=%08x cba2r=%08x cbar=%08x)\n",
-             bank, c[0], c[1], read32 (s, 0x1800 + 4 * bank), read32 (s, 0x1000 + 4 * bank));
+      IOLog ("NativeUfs: display smmu: CreateTranslateDomain failed status=%s stage=%u reg=%u wrote=%08x read=%08x slot=%u bank=%u\n",
+             dagu_qcom::QcomSmmuStatusName (st), static_cast<UINT32> (domain.failStage),
+             static_cast<UINT32> (domain.failReg), domain.wroteVal, domain.readVal,
+             domain.slot, domain.bank);
     }
     return;
   }
-  if (!dpuTlbFlush (cb)) {
-    restoreBank (); native_ufs_dpu_state = 0xdead0004U;
-    if (DebugUtil::ShouldLog<TAG_UFS> (LVL_E, UFS_SMMU)) IOLog ("NativeUfs: display smmu: bank %u TLB sync timeout\n", bank);
-    return;
-  }
-  const UINT32 fsrBefore = read32 (cb, 0x58);
-  if (fsrBefore & kDpuFaults) write32 (cb, 0x58, fsrBefore);
-  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE
-  __asm__ volatile ("dsb sy; isb" ::: "memory");
+
+  gDpuDomain = domain;
+  gDpuLiveCbOff = gDpuDomain.cbPageOff;
+
+  volatile UINT32 *c = native_ufs_dpu_check;
+  c[0] = smmuRead32 (gDpuDomain.cbPageOff + dagu_qcom::kSmmuCbTtbr0);
+  c[1] = smmuRead32 (gDpuDomain.cbPageOff + dagu_qcom::kSmmuCbTtbcr);
+  c[2] = smmuRead32 (gDpuDomain.cbPageOff + dagu_qcom::kSmmuCbFsr);
+
   volatile UINT32 *r = &native_ufs_dpu_smmu[4];
-  r[0] = slot | (bank << 16); r[3] = read32 (s, 0x1000 + 4 * bank); r[4] = read32 (s, 0x1800 + 4 * bank);
-  r[5] = read32 (cb, 0x0); r[6] = read32 (cb, 0x20); r[7] = read32 (cb, 0x24); r[8] = read32 (cb, 0x30);
-  // The stream match last: S2CR first (the entry is still off), then SMR with the unsec mask.
-  write32 (s, 0xc00 + 4 * slot, bank);
-  __asm__ volatile ("dsb sy" ::: "memory");
-  write32 (s, 0x800 + 4 * slot, 0x80000000U | (0x0402U << 16) | 0x0820U);
-  __asm__ volatile ("dsb sy; isb" ::: "memory");
-  r[1] = read32 (s, 0x800 + 4 * slot); r[2] = read32 (s, 0xc00 + 4 * slot);
+  r[0] = gDpuDomain.slot | (gDpuDomain.bank << 16);
+  r[1] = gDpuDomain.smr;
+  r[2] = gDpuDomain.s2cr;
+  r[3] = smmuRead32 (dagu_qcom::SmmuCbarOff (gDpuDomain.bank));
+  r[4] = smmuRead32 (dagu_qcom::SmmuCba2rOff (gDpuDomain.bank));
+  r[5] = smmuRead32 (gDpuDomain.cbPageOff + dagu_qcom::kSmmuCbSctlr);
+  r[6] = smmuRead32 (gDpuDomain.cbPageOff + dagu_qcom::kSmmuCbTtbr0);
+  r[7] = smmuRead32 (gDpuDomain.cbPageOff + dagu_qcom::kSmmuCbTtbr0 + 4u);
+  r[8] = smmuRead32 (gDpuDomain.cbPageOff + dagu_qcom::kSmmuCbTtbcr);
+
+  dagu_qcom::QcomSmmuFaultDiag diag{};
   UINT32 us = 0;
-  const UINT32 fsr = dpuWatchFaults (cb, &us);
-  c[3] = fsr; c[7] = us;
+  const UINT32 fsr = dpuWatchFaults (gDpuDomain, &diag, &us);
+  c[3] = fsr;
+  c[7] = us;
   native_ufs_dpu_smmu[22] = fsr;
   if (fsr & kDpuFaults) {
-    c[4] = read32 (cb, 0x60); c[5] = read32 (cb, 0x64); c[6] = read32 (cb, 0x68);
-    // The display goes back on the global bypass before anything else: one SMR write.
-    write32 (s, 0x800 + 4 * slot, 0);
-    __asm__ volatile ("dsb sy; isb" ::: "memory");
-    write32 (s, 0xc00 + 4 * slot, 0);
-    __asm__ volatile ("dsb sy" ::: "memory");
-    const UINT32 f = read32 (cb, 0x58);
-    if (f & (1U << 30)) write32 (cb, 0x8, 1);
-    if (f & kDpuFaults) write32 (cb, 0x58, f);
-    write32 (cb, 0x0, 0);
-    __asm__ volatile ("dsb sy; isb" ::: "memory");
-    dpuTlbFlush (cb);
+    c[4] = static_cast<UINT32> (diag.cbFar);
+    c[5] = static_cast<UINT32> (diag.cbFar >> 32);
+    c[6] = diag.cbFsynr0;
+    const UINT32 failSlot = gDpuDomain.slot;
+    const UINT32 failBank = gDpuDomain.bank;
+    (VOID) dagu_qcom::QcomAppsSmmu::DestroyTranslateDomain (&gDpuDomain);
+    if (desc) desc->release ();
     native_ufs_dpu_state = 0xdead0005U;
     if (DebugUtil::ShouldLog<TAG_UFS> (LVL_E, UFS_SMMU)) {
       IOLog ("NativeUfs: display smmu: fetches faulted at once (slot=%u bank=%u fsr=%08x far=%08x%08x fsynr0=%08x); stream match removed\n",
-             slot, bank, fsr, c[5], c[4], c[6]);
+             failSlot, failBank, fsr, c[5], c[4], c[6]);
     }
     return;
   }
-  gDpuTables = l1; gDpuCb = cb;
-  native_ufs_dpu_state = 0x80000000U | bank;
+  gDpuTables = l1;
+  native_ufs_dpu_state = 0x80000000U | gDpuDomain.bank;
   if (DebugUtil::ShouldLog<TAG_UFS> (LVL_I, UFS_SMMU)) {
-    IOLog ("NativeUfs: display smmu ready state=%08x slot=%u bank=%u smr=%08x s2cr=%08x cbar=%08x cba2r=%08x sctlr=%08x fsr=%08x\n",
-           static_cast<UINT32> (native_ufs_dpu_state), slot, bank, r[1], r[2], r[3], r[4], r[5], fsr);
+    IOLog ("NativeUfs: display smmu ready state=%08x slot=%u bank=%u smr=%08x s2cr=%08x cbar=%08x cba2r=%08x sctlr=%08x actlr=%08x fsr=%08x adopted=%u\n",
+           static_cast<UINT32> (native_ufs_dpu_state), gDpuDomain.slot, gDpuDomain.bank,
+           r[1], r[2], r[3], r[4], r[5], gDpuDomain.actlrReadback, fsr,
+           gDpuDomain.adoptedExisting ? 1U : 0U);
   }
 }
 
-static UINTPTR gExtraSmmu, gExtraCb;
-static unsigned gExtraBank;
+static dagu_qcom::QcomSmmuTranslateHandle gExtraDomain{};
+static dagu_qcom::QcomSmmuBypassHandle gExtraBypass{};
 
-static VOID smmuBypassStream (UINT16 stream, OSSharedPtr<IOMemoryMap> &keep, UINT32 *report,
-                              UINT64 dma, UINT64 bytes)
+static VOID smmuBypassStream (UINT16 stream, UINT32 *report, UINT64 dma, UINT64 bytes,
+                              dagu_qcom::QcomSmmuBypassHandle *outHandle = nullptr,
+                              dagu_qcom::QcomSmmuOwner owner = dagu_qcom::QcomSmmuOwner::Ufs)
 {
-  UINTPTR smmu = mapPhys (0x15000000ULL, 0xd0000, keep);
-  if (!smmu) {
-    panic ("NATIVE_UFS smmu: map failed");
-  }
-  //
-  // dagu: the firmware leaves this stream mapped, to a context bank of its choosing.
-  // The planner refuses a stream that is already mapped to a bank other than the one
-  // it would pick, and adopting the firmware bank fails too because that bank is not
-  // in a clean bypass state. Release the stale mapping first: the UFS queue is
-  // quiesced by the time this runs, so the match group is ours to take. Only an exact,
-  // unmasked match is cleared, so no other master loses its translation.
-  //
-  for (unsigned i = 0; i < 128; i++) {
-    UINT32 stale = read32 (smmu, 0x800 + 4 * i);
-    if ((stale & 0x80000000U) && ((stale & 0xffffU) == stream) && (((stale >> 16) & 0x7fffU) == 0)) {
-      write32 (smmu, 0x800 + 4 * i, stale & ~0x80000000U);
-      __asm__ volatile ("dsb sy" ::: "memory");
-    }
-  }
-  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); });
-  gRootDiagnostic.smmuId1 = read32 (smmu, 0x24);
-  gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
-  gRootDiagnostic.smmuSlot = plan.slot;
-  if (plan.error) {
+  const dagu_qcom::QcomSmmuStatus adoptSt = dagu_qcom::QcomAppsSmmu::Adopt ();
+  dagu_qcom::QcomSmmuGeometry geom{};
+  (VOID) dagu_qcom::QcomAppsSmmu::GetGeometry (&geom);
+  gRootDiagnostic.smmuId1 = geom.idr1;
+  gRootDiagnostic.smmuId2 = geom.idr2;
+  if (adoptSt != dagu_qcom::QcomSmmuStatus::Ok) {
     gRootDiagnostic.stage = "SMMU planning";
     gRootDiagnostic.result = static_cast<UINT32> (kIOReturnNotReady);
-    gRootDiagnostic.smr = plan.smr; gRootDiagnostic.s2cr = plan.s2cr;
-    rootDiagnosticFailure (plan.error);
-    panic ("NATIVE_UFS smmu: %s slot=%u smr=%x s2cr=%x", plan.error, plan.slot, plan.smr, plan.s2cr);
+    const CHAR8 *err = dagu_qcom::QcomSmmuStatusName (adoptSt);
+    rootDiagnosticFailure (err);
+    panic ("NATIVE_UFS smmu: adopt failed (%s)", err);
   }
-  unsigned bank = plan.bank, index = plan.slot;
-  UINTPTR cb = smmu + (plan.pages + bank) * 4096;
-  const CHAR8 *failure = configureUfsSmmu (plan, stream,
-    [smmu](unsigned offset) { return read32 (smmu, offset); },
-    [smmu](unsigned offset, UINT32 value) {
-      write32 (smmu, offset, value);
-      __asm__ volatile ("dsb sy" ::: "memory");
-    });
-  UINT32 smr = read32 (smmu, 0x800 + 4 * index), s2cr = read32 (smmu, 0xc00 + 4 * index);
-  UINT32 cbar = read32 (smmu, 0x1000 + 4 * bank), sctlr = read32 (cb, 0x0);
-  gRootDiagnostic.smr = smr; gRootDiagnostic.s2cr = s2cr;
-  gRootDiagnostic.cbar = cbar; gRootDiagnostic.sctlr = sctlr;
-  gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
-  gRootDiagnostic.cba2r = read32 (smmu, 0x1800 + 4 * bank);
-  if (failure) {
-    gRootDiagnostic.stage = "SMMU readback";
+
+  // dagu: the firmware leaves the UFS stream mapped to a context bank of its choosing.
+  // The UFS queue is quiesced before this runs, so QcomAppsSmmu releases only the exact,
+  // unmasked Bootloader SMR (leaving its old CB untouched) and attaches onto the shared
+  // non-translating bypass bank under the single-authority SMMU lock.
+  dagu_qcom::QcomSmmuBypassReq req{};
+  req.owner = owner;
+  req.streamId = stream;
+  req.streamMask = 0u;
+  req.dmaBase = dma;
+  req.dmaBytes = bytes;
+  req.s2crShcfg = dagu_qcom::kSmmuS2crShcfgDefault;
+  req.allowReleaseFirmwareExact = TRUE;
+  req.forceQuiescedFirmwareRelease = TRUE;
+
+  dagu_qcom::QcomSmmuBypassHandle handle{};
+  const dagu_qcom::QcomSmmuStatus st = dagu_qcom::QcomAppsSmmu::AttachBypass (req, &handle);
+
+  gRootDiagnostic.smmuId1 = geom.idr1;
+  gRootDiagnostic.smmuId2 = geom.idr2;
+  gRootDiagnostic.smmuSlot =
+      (handle.slot != dagu_qcom::kSmmuInvalidSlot) ? handle.slot : handle.conflictSlot;
+
+  if (st != dagu_qcom::QcomSmmuStatus::Ok) {
+    const BOOL isReadback = (st == dagu_qcom::QcomSmmuStatus::ReadbackMismatch);
+    const CHAR8 *err = dagu_qcom::QcomSmmuStatusName (st);
+    gRootDiagnostic.stage = isReadback ? "SMMU readback" : "SMMU planning";
     gRootDiagnostic.result = static_cast<UINT32> (kIOReturnNotReady);
-    rootDiagnosticFailure (failure);
-    panic ("NATIVE_UFS smmu: %s idx=%u bank=%u cba2r=%x", failure, index, bank,
-           gRootDiagnostic.cba2r);
+    gRootDiagnostic.smr = handle.conflictSmr ? handle.conflictSmr : handle.smr;
+    gRootDiagnostic.s2cr = handle.conflictS2cr ? handle.conflictS2cr : handle.s2cr;
+    if (handle.bank < geom.numCb) {
+      gRootDiagnostic.cba2r = smmuRead32 (dagu_qcom::SmmuCba2rOff (handle.bank));
+    }
+    rootDiagnosticFailure (err);
+    if (isReadback) {
+      panic ("NATIVE_UFS smmu: %s reg=%u wrote=%x read=%x idx=%u bank=%u cba2r=%x",
+             err, static_cast<UINT32> (handle.failReg), handle.wroteVal, handle.readVal,
+             handle.slot, handle.bank, gRootDiagnostic.cba2r);
+    }
+    panic ("NATIVE_UFS smmu: %s slot=%u smr=%x s2cr=%x",
+           err, gRootDiagnostic.smmuSlot, gRootDiagnostic.smr, gRootDiagnostic.s2cr);
   }
+
+  const UINT32 index = handle.slot;
+  const UINT32 bank = handle.bank;
+  const UINT32 cbOff = dagu_qcom::SmmuCbPageOff (geom.pages, bank);
+  const UINT32 smr = smmuRead32 (dagu_qcom::SmmuSmrOff (index));
+  const UINT32 s2cr = smmuRead32 (dagu_qcom::SmmuS2crOff (index));
+  const UINT32 cbar = smmuRead32 (dagu_qcom::SmmuCbarOff (bank));
+  const UINT32 sctlr = smmuRead32 (cbOff + dagu_qcom::kSmmuCbSctlr);
+  gRootDiagnostic.smr = smr;
+  gRootDiagnostic.s2cr = s2cr;
+  gRootDiagnostic.cbar = cbar;
+  gRootDiagnostic.sctlr = sctlr;
+  gRootDiagnostic.smmuId2 = geom.idr2;
+  gRootDiagnostic.cba2r = smmuRead32 (dagu_qcom::SmmuCba2rOff (bank));
+
   report[0] = index | (bank << 16);
   report[1] = cbar;
   report[2] = sctlr;
+  if (outHandle) *outHandle = handle;
 }
 
 VOID NativeUfs::adoptAndRead (unsigned level)
@@ -634,7 +618,6 @@ VOID NativeUfs::adoptAndRead (unsigned level)
   if (doorbellBefore != 0 || read32 (hc, 0x78) != 0) {
     panic ("NATIVE_UFS adopt: firmware request outstanding doorbell=%08x hcs=%08x", doorbellBefore, hcsBefore);
   }
-  OSSharedPtr<IOMemoryMap> smmuMap;
   UINT32 smmuReport[3] = { 0, 0, 0 };
   write32 (hc, 0x24, 0);            // mask interrupts
   write32 (hc, 0x60, 0);            // stop the firmware's request list
@@ -642,7 +625,7 @@ VOID NativeUfs::adoptAndRead (unsigned level)
   unsigned stopLoops = 10000;
   while ((read32 (hc, 0x60) & 1) && stopLoops--) IODelay (10);
   if (read32 (hc, 0x60) & 1) panic ("NATIVE_UFS adopt: request list did not stop");
-  smmuBypassStream (0x0e0, smmuMap, smmuReport, phys, 16384);
+  smmuBypassStream (0x0e0, smmuReport, phys, 16384);
   write32 (hc, 0x50, static_cast<UINT32> (phys));
   write32 (hc, 0x54, static_cast<UINT32> (phys >> 32));
   write32 (hc, 0x20, 0xffffffffU);  // clear stale status
@@ -985,18 +968,17 @@ VOID NativeUfs::dumpFirmwareList (VOID)
          ucdPhys, ucd0, ucd1, ucd2, ucd3);
 }
 
-// Read-only dump of the apps SMMU (apps_smmu@15000000) global register space and the stream
+// Read-only dump of the apps SMMU (via single-authority QcomAppsSmmu) global register space and the stream
 // match entry for the UFS stream ID 0x60 (native-ufs-probe=7). SMMUv2 layout: sCR0 0x0,
 // IDR0 0x20, sGFSR 0x48, SMR(n) 0x800+4n, S2CR(n) 0xc00+4n. Nothing is written.
 VOID NativeUfs::inspectSmmu (VOID)
 {
-  OSSharedPtr<IOMemoryMap> map;
-  UINTPTR smmu = mapPhys (0x15000000ULL, 0x1000, map);
-  if (!smmu) {
+  UINT32 scr0 = 0;
+  if (dagu_qcom::QcomAppsSmmu::ReadReg32 (dagu_qcom::kSmmuRegScr0, &scr0) != dagu_qcom::QcomSmmuStatus::Ok) {
     panic ("NATIVE_UFS smmu: map failed");
   }
-  UINT32 scr0 = read32 (smmu, 0x00), idr0 = read32 (smmu, 0x20), idr1 = read32 (smmu, 0x24);
-  UINT32 gfsr = read32 (smmu, 0x48);
+  UINT32 idr0 = smmuRead32 (dagu_qcom::kSmmuRegIdr0), idr1 = smmuRead32 (dagu_qcom::kSmmuRegIdr1);
+  UINT32 gfsr = smmuRead32 (dagu_qcom::kSmmuRegGfsr);
   unsigned count = idr0 & 0xff;
   if (count > 128) {
     count = 128;
@@ -1004,8 +986,8 @@ VOID NativeUfs::inspectSmmu (VOID)
   unsigned match = 0xffff, valid = 0, typeCount[4] = { 0, 0, 0, 0 };
   UINT32 matchSmr = 0, matchS2cr = 0;
   for (unsigned index = 0; index < count; index++) {
-    UINT32 smr = read32 (smmu, 0x800 + 4 * index);
-    UINT32 s2cr = read32 (smmu, 0xc00 + 4 * index);
+    UINT32 smr = smmuRead32 (dagu_qcom::SmmuSmrOff (index));
+    UINT32 s2cr = smmuRead32 (dagu_qcom::SmmuS2crOff (index));
     if (smr & 0x80000000U) {
       valid++;
       typeCount[(s2cr >> 16) & 3]++;
@@ -1029,22 +1011,20 @@ VOID NativeUfs::inspectSmmu (VOID)
 // context banks, to find a bank the hypervisor leaves to us. Nothing is written.
 VOID NativeUfs::inspectContextBanks (VOID)
 {
-  OSSharedPtr<IOMemoryMap> map;
-  UINTPTR smmu = mapPhys (0x15000000ULL, 0xd0000, map);
-  if (!smmu) {
+  UINT32 idr1 = 0;
+  if (dagu_qcom::QcomAppsSmmu::ReadReg32 (dagu_qcom::kSmmuRegIdr1, &idr1) != dagu_qcom::QcomSmmuStatus::Ok) {
     panic ("NATIVE_UFS cb: map failed");
   }
-  UINT32 idr1 = read32 (smmu, 0x24);
   unsigned numCb = idr1 & 0xff;
   unsigned globalPages = 1U << (((idr1 >> 28) & 7) + 1);
-  if (globalPages > 128 || numCb > 128 || (globalPages + numCb) * 0x1000 > 0xd0000) {
+  if (globalPages > 128 || numCb > 128 || (globalPages + numCb) * 0x1000 > dagu_qcom::kAppsSmmuSize) {
     panic ("NATIVE_UFS cb: unexpected geometry idr1=%08x", idr1);
   }
   unsigned cbarZero = 0, sctlrZero = 0, mSet = 0, bothZero = 0;
   UINT32 firstZero = 0xffff;
   for (unsigned index = 0; index < numCb; index++) {
-    UINT32 cbar = read32 (smmu, 0x1000 + 4 * index);
-    UINT32 sctlr = read32 (smmu + (globalPages + index) * 0x1000, 0x0);
+    UINT32 cbar = smmuRead32 (dagu_qcom::SmmuCbarOff (index));
+    UINT32 sctlr = smmuRead32 (dagu_qcom::SmmuCbPageOff (globalPages, index) + dagu_qcom::kSmmuCbSctlr);
     cbarZero += cbar == 0;
     sctlrZero += sctlr == 0;
     mSet += (sctlr & 1) != 0;
@@ -1055,16 +1035,21 @@ VOID NativeUfs::inspectContextBanks (VOID)
       }
     }
   }
-  UINTPTR cb0 = smmu + globalPages * 0x1000, cb1 = cb0 + 0x1000, cbLast = cb0 + (numCb - 1) * 0x1000;
+  const UINT32 cb0 = dagu_qcom::SmmuCbPageOff (globalPages, 0);
+  const UINT32 cb1 = dagu_qcom::SmmuCbPageOff (globalPages, 1);
+  const UINT32 cbLast = dagu_qcom::SmmuCbPageOff (globalPages, numCb - 1);
   panic ("NATIVE_UFS cb survey\n"
          "ncb=%u pages=%u cbar0=%u sctlr0=%u msset=%u both0=%u first0=%x\n"
          "cbar[0]=%08x cbar[1]=%08x cbar[%u]=%08x\n"
          "sctlr[0]=%08x sctlr[1]=%08x sctlr[last]=%08x\n"
          "cba2r[0]=%08x cba2r[1]=%08x",
          numCb, globalPages, cbarZero, sctlrZero, mSet, bothZero, firstZero,
-         read32 (smmu, 0x1000), read32 (smmu, 0x1004), numCb - 1, read32 (smmu, 0x1000 + 4 * (numCb - 1)),
-         read32 (cb0, 0), read32 (cb1, 0), read32 (cbLast, 0),
-         read32 (smmu, 0x1800), read32 (smmu, 0x1804));
+         smmuRead32 (dagu_qcom::SmmuCbarOff (0)), smmuRead32 (dagu_qcom::SmmuCbarOff (1)),
+         numCb - 1, smmuRead32 (dagu_qcom::SmmuCbarOff (numCb - 1)),
+         smmuRead32 (cb0 + dagu_qcom::kSmmuCbSctlr),
+         smmuRead32 (cb1 + dagu_qcom::kSmmuCbSctlr),
+         smmuRead32 (cbLast + dagu_qcom::kSmmuCbSctlr),
+         smmuRead32 (dagu_qcom::SmmuCba2rOff (0)), smmuRead32 (dagu_qcom::SmmuCba2rOff (1)));
 }
 
 // ======================================================================================
@@ -1081,7 +1066,7 @@ namespace {
 #include "RootTransportLayout.h"
 
 struct UfsHost {
-  OSSharedPtr<IOMemoryMap> hcMap, smmuMap;
+  OSSharedPtr<IOMemoryMap> hcMap;
   UINTPTR hc;
   IOBufferMemoryDescriptor *dma;
   UINT8 *virt;
@@ -1090,9 +1075,11 @@ struct UfsHost {
   IOLock *lock;   // the command slot pool's (RootCommands.h)
   bool ready;
   bool poisoned = false;
-  UINTPTR smmu = 0, cb = 0;
+  bool smmuReady = false;
+  UINT32 smmuCbOff = 0;
+  dagu_qcom::QcomSmmuBypassHandle smmuHandle{};
 };
-UfsHost gHost = { OSSharedPtr<IOMemoryMap> (), OSSharedPtr<IOMemoryMap> (), 0, nullptr, nullptr, 0, 0, nullptr, false };
+UfsHost gHost = { OSSharedPtr<IOMemoryMap> (), 0, nullptr, nullptr, 0, 0, nullptr, false };
 // Command slots in use (1 to kSlots), for the log.
 extern "C" volatile UINT32 native_ufs_slots = 0;
 
@@ -1111,13 +1098,13 @@ static IOReturn recordTransport (IOReturn result, UINT32 ocs)
     gRootDiagnostic.runStop = read32 (gHost.hc, 0x60);
     gRootDiagnostic.ahit = read32 (gHost.hc, 0x18);
     for (unsigned i = 0; i < 5; ++i) gRootDiagnostic.uic[i] = read32 (gHost.hc, 0x38 + 4 * i);
-    if (gHost.smmu && gHost.cb) {
-      gRootDiagnostic.gfsr = read32 (gHost.smmu, 0x48);
-      gRootDiagnostic.gsyn = read32 (gHost.smmu, 0x54);
-      gRootDiagnostic.fsr = read32 (gHost.cb, 0x58);
-      gRootDiagnostic.fsyn = read32 (gHost.cb, 0x68);
-      gRootDiagnostic.far = UINT64 (read32 (gHost.cb, 0x60)) |
-                            (UINT64 (read32 (gHost.cb, 0x64)) << 32);
+    if (gHost.smmuReady && gHost.smmuCbOff) {
+      gRootDiagnostic.gfsr = smmuRead32 (dagu_qcom::kSmmuRegGfsr);
+      gRootDiagnostic.gsyn = smmuRead32 (dagu_qcom::kSmmuRegGfsynr1);
+      gRootDiagnostic.fsr = smmuRead32 (gHost.smmuCbOff + dagu_qcom::kSmmuCbFsr);
+      gRootDiagnostic.fsyn = smmuRead32 (gHost.smmuCbOff + dagu_qcom::kSmmuCbFsynr0);
+      gRootDiagnostic.far = UINT64 (smmuRead32 (gHost.smmuCbOff + dagu_qcom::kSmmuCbFar)) |
+                            (UINT64 (smmuRead32 (gHost.smmuCbOff + dagu_qcom::kSmmuCbFar + 4u)) << 32);
     }
   }
   return result;
@@ -1309,13 +1296,10 @@ extern "C" volatile UINT32 native_ufs_list_mode = 0;   // 0 list in region A (en
 static bool hostReachable (UINT64 phys, UINT64 bytes, bool wide)
 {
   if (!wide && phys + bytes > 0x100000000ULL) return false;
-  if (!gHost.smmu) return false;
-  const UINT32 idr2 = read32 (gHost.smmu, 0x28);
-  for (unsigned shift = 0; shift <= 8; shift += 4) {
-    const unsigned bits = ufsSmmuAddressBits ((idr2 >> shift) & 15);
-    if (!bits || phys >= (1ULL << bits) || bytes > (1ULL << bits) - phys) return false;
-  }
-  return true;
+  if (!gHost.smmuReady) return false;
+  dagu_qcom::QcomSmmuGeometry geom{};
+  if (dagu_qcom::QcomAppsSmmu::GetGeometry (&geom) != dagu_qcom::QcomSmmuStatus::Ok) return false;
+  return dagu_qcom::QcomSmmuDmaFitsIdr2 (geom.idr2, phys, bytes) != FALSE;
 }
 static IOBufferMemoryDescriptor *hostContiguous (UINT32 bytes, IOOptionBits cache, bool wide, UINT8 **virt, UINT64 *phys)
 {
@@ -1431,17 +1415,18 @@ static bool hostBringUp (const CHAR8 **why)
   UINT32 report[3] = { 0, 0, 0 };
   gRootDiagnostic.stage = "SMMU and request list";
   if (!hostStopQueue (why)) return false;
-  smmuBypassStream (0x0e0, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
-  gHost.smmu = gHost.smmuMap->getVirtualAddress ();
+  smmuBypassStream (0x0e0, report, gHost.phys, gHost.dmaBytes, &gHost.smmuHandle);
+  gHost.smmuReady = true;
+  dagu_qcom::QcomSmmuGeometry smmuGeom{};
+  if (dagu_qcom::QcomAppsSmmu::GetGeometry (&smmuGeom) == dagu_qcom::QcomSmmuStatus::Ok) {
+    gHost.smmuCbOff = dagu_qcom::SmmuCbPageOff (smmuGeom.pages, report[0] >> 16);
+  }
   // The board's WiFi endpoint (wifi=2 or more) needs a pass-through stream of its own, set up here with the same code and at the same moment as the
   // storage stream: the registers of the stream matching group are not safe to touch from another thread later (a read of the first one never returned).
   UINT32 wifi = 0;
   if (PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi)) && wifi >= 2) {
-    static OSSharedPtr<IOMemoryMap> extraMap;   // kept: the fault registers are read from it later
-    UINT32 extraReport[3] = { 0, 0, 0 };
-    smmuBypassStream (0x1401, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20);
     // The endpoint only produces 32-bit addresses and the memory here is above 4 GiB: give its context bank a stage 1 table (4 KiB granule,
-    // 32-bit input, L1 -> L2 with 2 MiB blocks) that maps kExtraIova upward onto one contiguous buffer. Own bank only: refused when it is the storage's.
+    // 32-bit input, L1 -> L2 with 2 MiB blocks) that maps kExtraIova upward onto one contiguous buffer via QcomAppsSmmu.
     // Mainline ath12k owns firmware memory, CE, DP refill and monitor rings.
     // The former 48 MiB window exhausted before HTC startup on WCN7850.
     constexpr UINT32 kExtraIova = 0x10000000U, kExtraBlocks = 64, kBlock = 2U << 20;
@@ -1451,7 +1436,7 @@ static bool hostBringUp (const CHAR8 **why)
     IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
       static_cast<IOOptionBits> (kIOMemoryMapperNone), 8192, 4096);
-    if (buffer && tables && (extraReport[0] >> 16) != (report[0] >> 16)) {
+    if (buffer && tables) {
       UINT8 *bva = static_cast<UINT8 *> (buffer->getBytesNoCopy ());
       UINT64 bpa = buffer->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
       UINT64 shift = (kBlock - (bpa & (kBlock - 1))) & (kBlock - 1);
@@ -1461,88 +1446,87 @@ static bool hostBringUp (const CHAR8 **why)
       UINT64 *l2 = l1 + 512;
       bzero (l1, 8192);
       const UINT64 tablesPa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
-      l1[0] = (tablesPa + 4096) | 3;
+      l1[0] = dagu_qcom::MakeTableDesc (tablesPa + dagu_qcom::kPageBytes);
       UINT32 attr = 0;
       PE_parse_boot_argn ("wifi-attr", &attr, sizeof (attr));   // 1: normal non-cacheable, non-shareable memory for the endpoint's accesses
-      const UINT64 share = attr == 1 ? 0 : (3ULL << 8);
+      const UINT64 share = attr == 1 ? dagu_qcom::kLeafShNon : dagu_qcom::kLeafShInner;
+      const UINT64 blockAttrs = dagu_qcom::kLeafNg | dagu_qcom::kLeafAf | share | dagu_qcom::kLeafApRwUnpriv;
       for (UINT32 i = 0; i < kExtraBlocks; ++i)
-        l2[(kExtraIova >> 21) + i] = (bpa + i * kBlock) | (1ULL << 11) | (1ULL << 10) | share | (1ULL << 6) | 1;   // block, non-global, AF, inner shareable, readable and writable by unprivileged requesters, attribute index 0
-      for (UINT32 off = 0; off < 8192; off += 64) __asm__ volatile ("dc civac, %0" :: "r" (reinterpret_cast<UINT8 *> (l1) + off) : "memory");
-      __asm__ volatile ("dsb sy" ::: "memory");
-      UINTPTR smmuBase = extraMap->getVirtualAddress ();
-      unsigned pages = 1U << (((read32 (smmuBase, 0x24) >> 28) & 7) + 1);
-      UINTPTR cb = smmuBase + (pages + (extraReport[0] >> 16)) * 4096;
-      write32 (cb, 0x0, 0);                               // stage 1 off while the table is set
-      write32 (cb, 0x20, static_cast<UINT32> (tablesPa)); write32 (cb, 0x24, static_cast<UINT32> (tablesPa >> 32));
-      write32 (cb, 0x10, 5);                              // TCR2: 48-bit output
-      write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, non-cacheable walks, 4 KiB granule, no TTBR1
-      write32 (cb, 0x38, attr == 1 ? 0x44 : 0xff);        // MAIR attribute 0: write-back (or non-cacheable)
-      write32 (cb, 0x618, 0); write32 (cb, 0x7f0, 0);     // TLB invalidate all, sync
-      __asm__ volatile ("dsb sy" ::: "memory");
-      write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE
-      __asm__ volatile ("dsb sy; isb" ::: "memory");
-      gExtraSmmu = smmuBase; gExtraCb = cb; gExtraBank = extraReport[0] >> 16;
-      // Ask the context bank to translate every page of the window (stage 1, privileged read): count the pages that fault or land elsewhere than the table says.
-      {
-        UINT32 tested = 0, faults = 0, wrong = 0, first = 0;
-        for (UINT64 iova = kExtraIova; iova < kExtraIova + static_cast<UINT64> (kExtraBlocks) * kBlock; iova += 4096) {
-          write32 (cb, 0x800, static_cast<UINT32> (iova)); write32 (cb, 0x804, 0);
-          UINT32 spin = 0;
-          while ((read32 (cb, 0x8f0) & 1) && ++spin < 100000) { }
-          if (spin >= 100000) { native_ufs_extra_atos[3] = 0xdead0000U | tested; break; }
-          const UINT32 parLo = read32 (cb, 0x50), parHi = read32 (cb, 0x54);
-          ++tested;
-          if (tested == 1) { native_ufs_extra_atos[4] = parLo; native_ufs_extra_atos[5] = parHi; native_ufs_extra_atos[6] = static_cast<UINT32> (bpa); native_ufs_extra_atos[7] = static_cast<UINT32> (bpa >> 32); }
-          if (parLo & 1) { if (!faults++) first = static_cast<UINT32> (iova); continue; }
-          const UINT64 pa = ((static_cast<UINT64> (parHi) << 32) | parLo) & 0x0000fffffffff000ULL;
-          if (pa != ((bpa + (iova - kExtraIova)) & ~0xfffULL)) { if (!wrong++ && !first) first = static_cast<UINT32> (iova); }
-        }
-        native_ufs_extra_atos[0] = tested; native_ufs_extra_atos[1] = faults; native_ufs_extra_atos[2] = wrong;
-        if (native_ufs_extra_atos[3] == 0) native_ufs_extra_atos[3] = first;
+        l2[(kExtraIova >> 21) + i] = dagu_qcom::MakeBlock2MDesc (bpa + i * kBlock, blockAttrs);
+      dpuClean (l1, 8192);
+
+      dagu_qcom::QcomSmmuTranslateReq extraReq{};
+      extraReq.owner = dagu_qcom::QcomSmmuOwner::Other;
+      extraReq.streamId = 0x1401u;
+      extraReq.streamMask = 0u;
+      extraReq.rootPa = tablesPa;
+      extraReq.cbar = dagu_qcom::IoSmmuCbFormat::kCbarBypass;
+      extraReq.cba2r = dagu_qcom::IoSmmuCbFormat::kCba2rVa64;
+      extraReq.ttbcr2 = dagu_qcom::IoSmmuCbFormat::kTtbcr2Asid16Ps36;
+      extraReq.ttbcr = 32U | (1U << 23);
+      extraReq.mair0 = attr == 1 ? 0x44u : 0xffu;
+      extraReq.sctlr = 1U | (1U << 5) | (1U << 6);
+      extraReq.s2crShcfg = dagu_qcom::kSmmuS2crShcfgDefault;
+      if (dagu_qcom::QcomAppsSmmu::CreateTranslateDomain (extraReq, &gExtraDomain) ==
+          dagu_qcom::QcomSmmuStatus::Ok) {
+        // The CPU reaches the buffer through a second mapping that is not cached (the buffer's own kernel mapping is cached), so what the CPU writes is in
+        // memory when the endpoint reads it and what the endpoint writes is seen at once, whether or not the link is cache coherent. The cached lines are
+        // written back and dropped first, and that mapping is not used again.
+        dpuClean (buffer->getBytesNoCopy (), (kExtraBlocks + 1) * static_cast<UINTN> (kBlock));
+        IOMemoryMap *wc = buffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+        native_ufs_extra_va = wc ? reinterpret_cast<UINT8 *> (wc->getVirtualAddress ()) + (bva - static_cast<UINT8 *> (buffer->getBytesNoCopy ())) : bva;
+        native_ufs_extra_uncached = wc != nullptr;
+        native_ufs_extra_bytes = kExtraBlocks * kBlock;
+        native_ufs_extra_iova = kExtraIova;
+        native_ufs_extra_stream = 0x80000000U | gExtraDomain.slot | (gExtraDomain.bank << 16);
+      } else {
+        buffer->release ();
+        tables->release ();
       }
-      // The CPU reaches the buffer through a second mapping that is not cached (the buffer's own kernel mapping is cached), so what the CPU writes is in
-      // memory when the endpoint reads it and what the endpoint writes is seen at once, whether or not the link is cache coherent. The cached lines are
-      // written back and dropped first, and that mapping is not used again.
-      for (UINT64 off = 0; off < (kExtraBlocks + 1) * static_cast<UINT64> (kBlock); off += 64)
-        __asm__ volatile ("dc civac, %0" :: "r" (static_cast<UINT8 *> (buffer->getBytesNoCopy ()) + off) : "memory");
-      __asm__ volatile ("dsb sy" ::: "memory");
-      IOMemoryMap *wc = buffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-      native_ufs_extra_va = wc ? reinterpret_cast<UINT8 *> (wc->getVirtualAddress ()) + (bva - static_cast<UINT8 *> (buffer->getBytesNoCopy ())) : bva;
-      native_ufs_extra_uncached = wc != nullptr;
-      native_ufs_extra_bytes = kExtraBlocks * kBlock - 0;
-      native_ufs_extra_iova = kExtraIova;
+    } else {
+      if (buffer) buffer->release ();
+      if (tables) tables->release ();
+      UINT32 extraReport[3] = { 0, 0, 0 };
+      smmuBypassStream (0x1401u, extraReport, 0x9c900000ULL, 8ULL << 20,
+                        &gExtraBypass, dagu_qcom::QcomSmmuOwner::Other);
+      native_ufs_extra_stream = 0x80000000U | extraReport[0];
     }
-    native_ufs_extra_stream = 0x80000000U | extraReport[0];
   }
   // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x0820 and 0x0821 (`iommus =
   // <&apps_smmu 0x820 0x402>` unsec, `<&apps_smmu 0x821 0x400>` sec), the first step of letting the display fetch the compositor's pages.
-  // dagu hands over with no entry for either (sCR0.USFCFG=0, 0x0820 on the global bypass): dpuAttachFresh builds one below.
+  // dagu hands over with no entry for either (sCR0.USFCFG=0, 0x0820 on the global bypass): dpuAttachScanout builds or adopts one via QcomAppsSmmu.
   UINT32 dpu = 0, scanout = 0;
   PE_parse_boot_argn ("dpu", &dpu, sizeof (dpu));
   PE_parse_boot_argn ("dpu-scanout", &scanout, sizeof (scanout));
   if (dpu >= 2 || scanout) {
-    const UINTPTR s = gHost.smmu;
-    const UINT32 idr0 = read32 (s, 0x20), idr1 = read32 (s, 0x24);
+    const UINT32 idr0 = smmuRead32 (dagu_qcom::kSmmuRegIdr0);
+    const UINT32 idr1 = smmuRead32 (dagu_qcom::kSmmuRegIdr1);
     const unsigned groups = (idr0 & 255) > 128 ? 128 : (idr0 & 255), banks = idr1 & 255;
     const unsigned pages = 1U << (((idr1 >> 28) & 7) + 1);
-    native_ufs_dpu_smmu[1] = read32 (s, 0x0); native_ufs_dpu_smmu[2] = idr0; native_ufs_dpu_smmu[3] = idr1;
+    native_ufs_dpu_smmu[1] = smmuRead32 (dagu_qcom::kSmmuRegScr0);
+    native_ufs_dpu_smmu[2] = idr0;
+    native_ufs_dpu_smmu[3] = idr1;
     unsigned valid = 0;
     for (unsigned k = 0; k < 2; ++k) native_ufs_dpu_smmu[4 + 9 * k] = 0xffffffffU;
     for (unsigned i = 0; i < groups; ++i) {
-      const UINT32 smr = read32 (s, 0x800 + 4 * i);
-      if (!(smr & 0x80000000U)) continue;
+      const UINT32 smr = smmuRead32 (dagu_qcom::SmmuSmrOff (i));
+      if (!(smr & dagu_qcom::kSmmuSmrValid)) continue;
       ++valid;
-      const UINT32 mask = (smr >> 16) & 0x7fff;
+      const UINT32 mask = (smr >> dagu_qcom::kSmmuSmrMaskShift) & dagu_qcom::kSmmuSmrSidMask;
       for (unsigned k = 0; k < 2; ++k) {
         volatile UINT32 *r = &native_ufs_dpu_smmu[4 + 9 * k];
         if (r[0] != 0xffffffffU || ((smr ^ (0x820U + k)) & 0x7fff & ~mask)) continue;
-        const UINT32 s2cr = read32 (s, 0xc00 + 4 * i), bank = s2cr & 255;
+        const UINT32 s2cr = smmuRead32 (dagu_qcom::SmmuS2crOff (i)), bank = s2cr & 255;
         r[0] = i | (bank << 16); r[1] = smr; r[2] = s2cr;
-        if (((s2cr >> 16) & 3) == 0 && bank < banks && (pages + banks) * 4096 <= 0xd0000) {
-          const UINTPTR cb = s + (pages + bank) * 4096;
-          r[3] = read32 (s, 0x1000 + 4 * bank); r[4] = read32 (s, 0x1800 + 4 * bank);
-          r[5] = read32 (cb, 0x0); r[6] = read32 (cb, 0x20); r[7] = read32 (cb, 0x24); r[8] = read32 (cb, 0x30);
-          native_ufs_dpu_smmu[22 + k] = read32 (cb, 0x58);
+        if (((s2cr >> 16) & 3) == 0 && bank < banks && (pages + banks) * 4096 <= dagu_qcom::kAppsSmmuSize) {
+          const UINT32 cbOff = dagu_qcom::SmmuCbPageOff (pages, bank);
+          r[3] = smmuRead32 (dagu_qcom::SmmuCbarOff (bank));
+          r[4] = smmuRead32 (dagu_qcom::SmmuCba2rOff (bank));
+          r[5] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbSctlr);
+          r[6] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbTtbr0);
+          r[7] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbTtbr0 + 4u);
+          r[8] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbTtbcr);
+          native_ufs_dpu_smmu[22 + k] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbFsr);
         }
       }
     }
@@ -1550,33 +1534,22 @@ static bool hostBringUp (const CHAR8 **why)
     // dpu-scanout=1 or more: stage 1 for the display's bank (i562: bank 3, CBAR type 1, SCTLR 0xe0 = translation off, so the display
     // fetched physical addresses; its pipe address registers are 32-bit and every kernel allocation is above 4 GiB). The table keeps
     // 0x80000000..0xffffffff as it was (two 1 GiB identity blocks, so the boot loader's scanout at 0x9c000000 carries on unchanged) and adds
-    // kDpuSlots windows of kDpuSlotBytes at kDpuWindow for the compositor's surfaces, filled by native_ufs_dpu_map. Undone at once when the
-    // bank does not take the table or a check translation of 0x9c000000 does not come back identical.
-    const UINT32 found = native_ufs_dpu_smmu[4], bank = found >> 16;
-    if (scanout && found != 0xffffffffU && bank < banks && ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&
-        ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {
-      dpuEnable (s, s + (pages + bank) * 4096, bank, native_ufs_dpu_smmu[9]);
-    } else if (scanout && found == 0xffffffffU) {
-      // Cold boot: no stream-match entry for 0x0820 to adopt. Plan a free (slot, bank), fill the bank's
-      // table, enable it, and only then mount the display's unsec stream; see dpuAttachFresh.
-      dpuAttachFresh (s, groups, banks, pages, static_cast<UINT32> (report[0] >> 16));
-    } else if (scanout) {
-      native_ufs_dpu_state = 0xdead0001U;
+    // kDpuSlots windows of kDpuSlotBytes at kDpuWindow for the compositor's surfaces, filled by native_ufs_dpu_map.
+    if (scanout) {
+      dpuAttachScanout ();
     }
   }
-  UINT32 idr1 = read32 (gHost.smmu, 0x24);
-  gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + (report[0] >> 16)) * 4096;
-  if (gRootDiagnosticEnabled) {
-    gRootDiagnostic.gfsrBefore = read32 (gHost.smmu, 0x48);
-    gRootDiagnostic.fsrBefore = read32 (gHost.cb, 0x58);
-    gRootDiagnostic.smmuId2 = read32 (gHost.smmu, 0x28);
-    gRootDiagnostic.cba2r = read32 (gHost.smmu, 0x1800 + 4 * (report[0] >> 16));
+  if (gRootDiagnosticEnabled && gHost.smmuReady && gHost.smmuCbOff) {
+    gRootDiagnostic.gfsrBefore = smmuRead32 (dagu_qcom::kSmmuRegGfsr);
+    gRootDiagnostic.fsrBefore = smmuRead32 (gHost.smmuCbOff + dagu_qcom::kSmmuCbFsr);
+    gRootDiagnostic.smmuId2 = smmuGeom.idr2;
+    gRootDiagnostic.cba2r = smmuRead32 (dagu_qcom::SmmuCba2rOff (report[0] >> 16));
   }
   {
     UINT64 limit = wide ? ~0ULL : 0x100000000ULL;
-    const UINT32 idr2 = gHost.smmu ? read32 (gHost.smmu, 0x28) : 0;
+    const UINT32 idr2 = gHost.smmuReady ? smmuGeom.idr2 : 0;
     for (unsigned shift = 0; shift <= 8; shift += 4) {
-      const unsigned bits = ufsSmmuAddressBits ((idr2 >> shift) & 15);
+      const unsigned bits = dagu_qcom::QcomSmmuAddressBits ((idr2 >> shift) & 15);
       const UINT64 width = bits ? (bits >= 64 ? ~0ULL : 1ULL << bits) : 0;
       if (width < limit) limit = width;
     }
@@ -1866,23 +1839,26 @@ extern "C" volatile UINT32 native_ufs_dpu_check[8] = {};
 // The display bank's SCTLR (reg 0) or FSR (reg 1) now, for the log; all ones before the bank was touched.
 extern "C" UINT32 native_ufs_dpu_live (unsigned reg)
 {
-  return gDpuLiveCb ? read32 (gDpuLiveCb, reg ? 0x58 : 0x0) : 0xffffffffU;
+  if (!gDpuLiveCbOff) return 0xffffffffU;
+  UINT32 value = 0xffffffffU;
+  const UINT32 regOff = reg ? dagu_qcom::kSmmuCbFsr : dagu_qcom::kSmmuCbSctlr;
+  return (dagu_qcom::QcomAppsSmmu::ReadReg32 (gDpuLiveCbOff + regOff, &value) ==
+          dagu_qcom::QcomSmmuStatus::Ok)
+             ? value
+             : 0xffffffffU;
 }
 
 // Points slot (0 .. kDpuSlots-1) of the display's window at count 4 KiB pages and returns the slot's address for the display, 0 when
 // translation is off or the pages do not fit. The caller makes sure the display is not fetching from the slot while it changes.
 extern "C" UINT32 native_ufs_dpu_map (unsigned slot, const UINT64 *pages, unsigned count)
 {
-  if (!gDpuTables || slot >= kDpuSlots || count > kDpuSlotBytes / 4096) return 0;
-  UINT64 *l3 = gDpuTables + 1024 + static_cast<UINTN> (slot) * kDpuSlotTables * 512;
-  const UINT64 attrs = (1ULL << 10) | (1ULL << 6);
-  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) {
-    if (i < count && (pages[i] & 0xfff)) return 0;
-    l3[i] = i < count ? (pages[i] | attrs | 3) : 0;
-  }
+  if (!gDpuTables || !gDpuDomain.active || !gDpuLock) return 0;
+  UINT64 *l3 = dagu_ufs_dpu::FillSlotL3 (gDpuTables, slot, pages, count);
+  if (!l3) return 0;
   dpuClean (l3, kDpuSlotTables * 4096);
   IOLockLock (gDpuLock);
-  const bool synced = dpuTlbFlush (gDpuCb);
+  const bool synced =
+      (dagu_qcom::QcomAppsSmmu::InvalidateDomainTlb (gDpuDomain) == dagu_qcom::QcomSmmuStatus::Ok);
   IOLockUnlock (gDpuLock);
   return synced ? kDpuWindow + slot * kDpuSlotBytes : 0;
 }
@@ -1943,11 +1919,44 @@ extern "C" int native_ufs_part_read (UINT32 lun, UINT64 lba, UINT32 blocks, VOID
 // The fault registers of the endpoint's stream: global fault status and syndrome, then the context bank's FSR, FAR (low, high) and FSYNR0.
 extern "C" int native_ufs_extra_fault (UINT32 *out)
 {
-  if (!gExtraSmmu || !gExtraCb) return 0;
-  out[0] = read32 (gExtraSmmu, 0x48); out[1] = read32 (gExtraSmmu, 0x50);
-  out[2] = read32 (gExtraCb, 0x58); out[3] = read32 (gExtraCb, 0x60); out[4] = read32 (gExtraCb, 0x64); out[5] = read32 (gExtraCb, 0x68);
-  out[6] = read32 (gExtraCb, 0x0); out[7] = read32 (gExtraCb, 0x30); out[8] = read32 (gExtraCb, 0x20); out[9] = read32 (gExtraSmmu, 0x1000 + 4 * gExtraBank);
-  return 1;
+  if (!out) return 0;
+  if (gExtraDomain.active) {
+    dagu_qcom::QcomSmmuFaultDiag diag{};
+    if (dagu_qcom::QcomAppsSmmu::ReadFaultDiag (gExtraDomain, &diag) != dagu_qcom::QcomSmmuStatus::Ok) {
+      return 0;
+    }
+    out[0] = diag.gr0Gfsr;
+    out[1] = diag.gr0Gfsynr0;
+    out[2] = diag.cbFsr;
+    out[3] = static_cast<UINT32> (diag.cbFar);
+    out[4] = static_cast<UINT32> (diag.cbFar >> 32);
+    out[5] = diag.cbFsynr0;
+    out[6] = diag.cbSctlr;
+    out[7] = smmuRead32 (gExtraDomain.cbPageOff + dagu_qcom::kSmmuCbTtbcr);
+    out[8] = smmuRead32 (gExtraDomain.cbPageOff + dagu_qcom::kSmmuCbTtbr0);
+    out[9] = smmuRead32 (dagu_qcom::SmmuCbarOff (gExtraDomain.bank));
+    return 1;
+  }
+  if (gExtraBypass.active) {
+    dagu_qcom::QcomSmmuGeometry geom{};
+    if (dagu_qcom::QcomAppsSmmu::GetGeometry (&geom) != dagu_qcom::QcomSmmuStatus::Ok ||
+        gExtraBypass.bank >= geom.numCb) {
+      return 0;
+    }
+    const UINT32 cbOff = dagu_qcom::SmmuCbPageOff (geom.pages, gExtraBypass.bank);
+    out[0] = smmuRead32 (dagu_qcom::kSmmuRegGfsr);
+    out[1] = smmuRead32 (dagu_qcom::kSmmuRegGfsynr0);
+    out[2] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbFsr);
+    out[3] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbFar);
+    out[4] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbFar + 4u);
+    out[5] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbFsynr0);
+    out[6] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbSctlr);
+    out[7] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbTtbcr);
+    out[8] = smmuRead32 (cbOff + dagu_qcom::kSmmuCbTtbr0);
+    out[9] = smmuRead32 (dagu_qcom::SmmuCbarOff (gExtraBypass.bank));
+    return 1;
+  }
+  return 0;
 }
 
 // ---- Diagnostic log window (log=1) --------------------------------------------------------------------------

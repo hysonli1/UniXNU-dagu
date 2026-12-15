@@ -171,7 +171,7 @@ BOOL dagu_audio_stream_ring_distance(UINT64 ring_frames, UINT64 from, UINT64 to,
 #include "../board/DaguAudioBoard.h"
 #include "../ipc/DaguQ6Apr.h"
 #include "DebugUtil/DebugUtil.h"
-#include "qcom/Sm8250Qcom.h"
+#include "qcom/pinctrl/QcomTlmm.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -295,10 +295,10 @@ struct StreamPin {
 };
 
 constexpr StreamPin kPinTable[kPins] = {
-    {133u, 1u, DAGU_TLMM_PULL_NONE, kDriveEightMa}, /* mi2s2_sck */
-    {134u, 1u, DAGU_TLMM_PULL_NONE, kDriveEightMa}, /* mi2s2_data0 */
-    {135u, 1u, DAGU_TLMM_PULL_NONE, kDriveEightMa}, /* mi2s2_ws */
-    {137u, 3u, DAGU_TLMM_PULL_NONE, kDriveEightMa}, /* mi2s2_data1: func 3, not 1 */
+    {133u, 1u, QCOM_TLMM_PULL_NONE, kDriveEightMa}, /* mi2s2_sck */
+    {134u, 1u, QCOM_TLMM_PULL_NONE, kDriveEightMa}, /* mi2s2_data0 */
+    {135u, 1u, QCOM_TLMM_PULL_NONE, kDriveEightMa}, /* mi2s2_ws */
+    {137u, 3u, QCOM_TLMM_PULL_NONE, kDriveEightMa}, /* mi2s2_data1: func 3, not 1 */
 };
 
 struct TlmmWindow {
@@ -678,19 +678,19 @@ BOOL waitDrain(UINT32 want, UINT32 timeoutMs)
 INT32 setupPins(VOID)
 {
     const UINT32 first = kPinTable[0].gpio;
-    if (!mapWindow(&gTlmm, dagu_tlmm_pin_base(DAGU_TLMM_WEST, first), kPinWindowBytes)) {
+    if (!mapWindow(&gTlmm, qcomTlmmPinBase(QCOM_TLMM_WEST, first), kPinWindowBytes)) {
         LOG_ERROR(TAG_AUDIO, AUDIO_HAL, "stream: TLMM WEST window 0x%llx map failed\n",
-                  (unsigned long long)dagu_tlmm_pin_base(DAGU_TLMM_WEST, first));
+                  (unsigned long long)qcomTlmmPinBase(QCOM_TLMM_WEST, first));
         return kStreamPins;
     }
     for (UINT32 i = 0u; i < kPins; ++i) {
-        const UINT32 offset = (kPinTable[i].gpio - first) * DAGU_TLMM_GPIO_STRIDE;
-        const UINT32 ctl = dagu_tlmm_pin_cfg(kPinTable[i].func, kPinTable[i].pull,
-                                             kPinTable[i].drive, 1);
+        const UINT32 offset = (kPinTable[i].gpio - first) * QCOM_TLMM_STRIDE;
+        const UINT32 ctl = qcomTlmmEncodeCtl(kPinTable[i].func, kPinTable[i].pull,
+                                             kPinTable[i].drive, true);
         wr32(gTlmm.va, offset, ctl);
         const UINT32 got = rd32(gTlmm.va, offset);
-        if (((got ^ ctl) & (DAGU_TLMM_CFG_FUNC_MASK | DAGU_TLMM_CFG_DRIVE_MASK |
-                            DAGU_TLMM_CFG_PULL_MASK)) != 0u) {
+        if (((got ^ ctl) & (QCOM_TLMM_CFG_FUNC_MASK | QCOM_TLMM_CFG_DRV_MASK |
+                            QCOM_TLMM_CFG_PULL_MASK)) != 0u) {
             LOG_ERROR(TAG_AUDIO, AUDIO_HAL, "stream: gpio %u readback 0x%x != 0x%x\n",
                       (unsigned)kPinTable[i].gpio, (unsigned)got, (unsigned)ctl);
             return kStreamPins;

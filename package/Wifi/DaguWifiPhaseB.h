@@ -927,13 +927,14 @@ static inline UINT32 daguWifiSmmuS2crBank(UINT32 s2cr)
 // Context-bank image. The SCTLR value is the only thing the two modes disagree about.
 static inline UINT64 daguWifiSmmuTtbr0(UINT64 rootPa, UINT64 asid)
 {
-    return ((asid & 0xFFu) << 48) | (rootPa & 0x0000FFFFFFFFFFFFULL);
+    return dagu_qcom::IoSmmuCbFormat::MakeTtbr0((UINT16)(asid & 0xFFu), rootPa);
 }
 
 static inline UINT32 daguWifiSmmuCbSctlr(UINT32 mode)
 {
-    return (mode == DAGU_WIFI_PHASEB_MODE_PASSTHROUGH) ? DAGU_WIFI_SMMU_CB_SCTLR_PASSTHROUGH
-                                                       : DAGU_WIFI_SMMU_CB_SCTLR_VALUE;
+    return (mode == DAGU_WIFI_PHASEB_MODE_PASSTHROUGH)
+               ? dagu_qcom::IoSmmuCbFormat::kSctlrStage1Passthrough
+               : dagu_qcom::IoSmmuCbFormat::kSctlrStage1Enable;
 }
 
 // CBn.TTBCR for an identity map of the given width. The base value is the image this board already
@@ -943,8 +944,7 @@ static inline UINT32 daguWifiSmmuCbTtbcr(UINT32 t0sz)
 {
     const UINT32 t0szValue = (t0sz == DAGU_WIFI_PT_T0SZ_28) ? DAGU_WIFI_PT_T0SZ_28
                                                             : DAGU_WIFI_PT_T0SZ_32;
-    return (DAGU_WIFI_SMMU_CB_TTBCR_VALUE & ~DAGU_WIFI_SMMU_CB_TTBCR_T0SZ_MASK) |
-           (t0szValue & DAGU_WIFI_SMMU_CB_TTBCR_T0SZ_MASK);
+    return dagu_qcom::IoSmmuCbFormat::MakeTtbcr4k(64u - t0szValue);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1139,27 +1139,27 @@ static inline UINT64 daguWifiPtVaLimit(UINT32 t0sz)
 
 static inline UINT32 daguWifiPtL1Index(UINT64 va)
 {
-    return (UINT32)((va >> DAGU_WIFI_PT_L1_SHIFT) & DAGU_WIFI_PT_L1_INDEX_MASK);
+    return dagu_qcom::L1Index(va) & DAGU_WIFI_PT_L1_INDEX_MASK;
 }
 
 static inline UINT32 daguWifiPtL2Index(UINT64 va)
 {
-    return (UINT32)((va >> DAGU_WIFI_PT_L2_SHIFT) & DAGU_WIFI_PT_INDEX_MASK);
+    return dagu_qcom::L2Index(va);
 }
 
 static inline UINT32 daguWifiPtL3Index(UINT64 va)
 {
-    return (UINT32)((va >> DAGU_WIFI_PT_L3_SHIFT) & DAGU_WIFI_PT_INDEX_MASK);
+    return dagu_qcom::L3Index(va);
 }
 
 static inline UINT64 daguWifiPtTableDesc(UINT64 pa)
 {
-    return (pa & ~0xFFFULL) | DAGU_WIFI_PT_TABLE_DESC_BITS;
+    return dagu_qcom::MakeTableDesc(pa);
 }
 
 static inline UINT64 daguWifiPtLeaf(UINT64 pa)
 {
-    return (pa & ~0xFFFULL) | DAGU_WIFI_PT_LEAF_BITS;
+    return dagu_qcom::MakePageLeafDesc(pa, dagu_qcom::kLeafGpuUnpriv);
 }
 
 // Identity-mapping eligibility. Everything the walker can reach must be page aligned, non-empty and

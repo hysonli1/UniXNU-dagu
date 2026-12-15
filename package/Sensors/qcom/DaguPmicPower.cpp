@@ -33,7 +33,7 @@
 #include "DaguPmicPower.h"
 #include "DaguPmicPowerCore.h"
 // package/qcom/spmi: the one shared SPMI v5 arbiter bus (mapping, transaction lock, PPID->APID search).
-#include "qcom/DaguSpmiV5.h"
+#include "qcom/spmi/DaguSpmiV5.h"
 
 namespace {
 

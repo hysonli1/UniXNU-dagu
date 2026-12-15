@@ -25,7 +25,12 @@
  *      access at all;
  *   6. the shared singleton: not ready before the bring-up, a host-injected bus visible through
  *      daguSpmiV5SharedBus()/Ready()/Version()/ApidCount()/FindApid(), a second bind refused,
- *      and the reset that drops it again.
+ *      and the reset that drops it again;
+ *   7. the core v5 arbiter helpers (window geometry equations, channel register/opcode/status
+ *      constants, command-word encoding, channel/observer/PPID/owner offsets, STATUS priority
+ *      ranking, bus reset/version/APID-count validation, PPID->APID resolution edge cases
+ *      including full 512-APID walk and EE0 tie-break, observer read polling/errors, chnls write
+ *      ordering/fencing/gate, and smb5/PON end-to-end flows).
  *
  * Everything is built with -Wall -Wextra -Werror -fsanitize=address,undefined: a warning or an
  * out-of-bounds index here is one in the kernel build, and the suite prints the number of checks
@@ -995,6 +1000,801 @@ void testSharedBus(void)
     }
 }
 
+/* ============================================================================================
+ * 7. Core v5 arbiter helpers, command encoding, offsets, STATUS ranking, bus plumbing,
+ *    PPID->APID search, observer read polling, chnls write ordering, and end-to-end flows
+ * ============================================================================================ */
+namespace v5_core {
+
+void checkU32(const char *what, UINT32 got, UINT32 want, int line)
+{
+    g_checks++;
+    if (got != want) {
+        g_failures++;
+        std::printf("FAIL %s:%d: %s got 0x%08x want 0x%08x\n", __FILE__, line, what,
+                    (unsigned)got, (unsigned)want);
+    }
+}
+
+void checkU64(const char *what, UINT64 got, UINT64 want, int line)
+{
+    g_checks++;
+    if (got != want) {
+        g_failures++;
+        std::printf("FAIL %s:%d: %s got 0x%llx want 0x%llx\n", __FILE__, line, what,
+                    (unsigned long long)got, (unsigned long long)want);
+    }
+}
+
+#define V5_CHECK_U32(got, want) checkU32(#got, (UINT32)(got), (UINT32)(want), __LINE__)
+#define V5_CHECK_U64(got, want) checkU64(#got, (UINT64)(got), (UINT64)(want), __LINE__)
+
+struct TraceOp {
+    ADDRESS address;
+    UINT32 value;
+};
+
+struct Mock {
+    ADDRESS coreBase;
+    ADDRESS chnlsBase;
+    ADDRESS obsBase;
+    ADDRESS cnfgBase;
+
+    UINT32 core[0x1100 / 4];
+    UINT32 cnfg[0x1000 / 4];
+
+    UINT32 rdata;
+
+    UINT32 status[8];
+    UINTN statusLen;
+    UINTN statusPos;
+    UINT32 statusFallback;
+
+    TraceOp writes[32];
+    UINTN writeLen;
+
+    UINTN reads;
+    UINTN delayCount;
+    UINTN fenceCount;
+    UINTN stray;
+};
+
+Mock *asMock(VOID *context)
+{
+    return static_cast<Mock *>(context);
+}
+
+BOOL inWindow(ADDRESS address, ADDRESS base, UINT64 bytes)
+{
+    return (address >= base && address < base + (ADDRESS)bytes) ? TRUE : FALSE;
+}
+
+UINT32 nextStatus(Mock *mock)
+{
+    UINT32 value;
+
+    if (mock->statusLen == 0U) {
+        return mock->statusFallback;
+    }
+    const UINT32 index = (mock->statusPos < mock->statusLen) ? (UINT32)mock->statusPos
+                                                             : (UINT32)(mock->statusLen - 1U);
+    value = mock->status[index];
+    if (mock->statusPos < mock->statusLen) {
+        ++mock->statusPos;
+    }
+    return value;
+}
+
+UINT32 mockRead32(VOID *context, ADDRESS address)
+{
+    Mock *mock = asMock(context);
+
+    ++mock->reads;
+
+    if (inWindow(address, mock->coreBase, DAGU_SPMI_V5_CORE_BYTES)) {
+        return mock->core[(address - mock->coreBase) / 4U];
+    }
+    if (inWindow(address, mock->cnfgBase, (UINT64)sizeof(mock->cnfg))) {
+        return mock->cnfg[(address - mock->cnfgBase) / 4U];
+    }
+    if (inWindow(address, mock->obsBase, DAGU_SPMI_V5_OBSRVR_BYTES)) {
+        const UINTN offset = (UINTN)(address - mock->obsBase) % DAGU_SPMI_V5_OBS_STRIDE;
+
+        if (offset == DAGU_SPMI_V5_REG_STATUS) {
+            return nextStatus(mock);
+        }
+        if (offset == DAGU_SPMI_V5_REG_RDATA0) {
+            return mock->rdata;
+        }
+        return 0U;
+    }
+    if (inWindow(address, mock->chnlsBase, DAGU_SPMI_V5_CHNLS_BYTES)) {
+        const UINTN offset = (UINTN)(address - mock->chnlsBase) % DAGU_SPMI_V5_CHNL_STRIDE;
+
+        if (offset == DAGU_SPMI_V5_REG_STATUS) {
+            return nextStatus(mock);
+        }
+        if (offset == DAGU_SPMI_V5_REG_RDATA0) {
+            return mock->rdata;
+        }
+        return 0U;
+    }
+
+    ++mock->stray;
+    return 0U;
+}
+
+VOID mockWrite32(VOID *context, ADDRESS address, UINT32 value)
+{
+    Mock *mock = asMock(context);
+
+    if (mock->writeLen < (sizeof(mock->writes) / sizeof(mock->writes[0]))) {
+        mock->writes[mock->writeLen].address = address;
+        mock->writes[mock->writeLen].value = value;
+        ++mock->writeLen;
+    }
+
+    if (!inWindow(address, mock->coreBase, DAGU_SPMI_V5_CORE_BYTES) &&
+        !inWindow(address, mock->cnfgBase, (UINT64)sizeof(mock->cnfg)) &&
+        !inWindow(address, mock->obsBase, DAGU_SPMI_V5_OBSRVR_BYTES) &&
+        !inWindow(address, mock->chnlsBase, DAGU_SPMI_V5_CHNLS_BYTES)) {
+        ++mock->stray;
+    }
+}
+
+VOID mockUDelay(VOID *context, UINT32 microseconds)
+{
+    Mock *mock = asMock(context);
+
+    ++mock->delayCount;
+    (VOID)microseconds;
+}
+
+VOID mockFence(VOID *context)
+{
+    Mock *mock = asMock(context);
+
+    ++mock->fenceCount;
+}
+
+VOID mockSetup(Mock *mock, DaguSpmiV5Bus *bus)
+{
+    *mock = Mock();
+    mock->coreBase = (ADDRESS)0x0C440000ULL;
+    mock->chnlsBase = (ADDRESS)0x0C600000ULL;
+    mock->obsBase = (ADDRESS)0x0E600000ULL;
+    mock->cnfgBase = (ADDRESS)0x0C40A000ULL;
+    mock->core[DAGU_SPMI_V5_REG_VERSION / 4U] = 0x50000000U;
+    mock->core[DAGU_SPMI_V5_REG_APID_CNT / 4U] = 0x40U;
+    mock->statusFallback = DAGU_SPMI_V5_STATUS_DONE;
+    mock->rdata = 0U;
+
+    daguSpmiV5BusReset(bus);
+    bus->core = mock->coreBase;
+    bus->chnls = mock->chnlsBase;
+    bus->obsrvr = mock->obsBase;
+    bus->cnfg = mock->cnfgBase;
+    bus->read32 = mockRead32;
+    bus->write32 = mockWrite32;
+    bus->udelay = mockUDelay;
+    bus->fence = mockFence;
+    bus->context = mock;
+    bus->ee = DAGU_SPMI_V5_EE_AP;
+    bus->apidCount = 0x40U;
+}
+
+VOID mockMapApid(Mock *mock, UINT32 apid, UINT32 ppid, UINT32 irqOwner)
+{
+    UINT32 entry = (ppid & DAGU_SPMI_V5_PPID_MASK) << DAGU_SPMI_V5_PPID_SHIFT;
+
+    if (irqOwner != 0U) {
+        entry |= DAGU_SPMI_V5_PPID_IRQ_OWNER;
+    }
+    mock->core[(DAGU_SPMI_V5_APID_MAP_BASE + (DAGU_SPMI_V5_APID_MAP_STRIDE * apid)) / 4U] = entry;
+}
+
+VOID mockOwn(Mock *mock, UINT32 apid, UINT32 ownerEe)
+{
+    mock->cnfg[(DAGU_SPMI_V5_OWNERSHIP_BASE + (DAGU_SPMI_V5_APID_MAP_STRIDE * apid)) / 4U] = ownerEe;
+}
+
+VOID mockStatusScript(Mock *mock, const UINT32 *words, UINTN count)
+{
+    for (UINTN i = 0; (i < count) && (i < (sizeof(mock->status) / sizeof(mock->status[0]))); ++i) {
+        mock->status[i] = words[i];
+    }
+    mock->statusLen = count;
+    mock->statusPos = 0U;
+}
+
+void testV5Constants(void)
+{
+    SECTION("v5 constants: window geometry equations, channel registers, opcodes, status bits");
+
+    V5_CHECK_U64(DAGU_SPMI_V5_CORE_BYTES,
+                 (UINT64)DAGU_SPMI_V5_APID_MAP_BASE +
+                     (UINT64)DAGU_SPMI_V5_APID_MAP_STRIDE * (UINT64)DAGU_SPMI_V5_MAX_APIDS);
+    V5_CHECK_U64(DAGU_SPMI_V5_CHNLS_BYTES,
+                 (UINT64)DAGU_SPMI_V5_CHNL_STRIDE * (UINT64)DAGU_SPMI_V5_MAX_APIDS);
+    V5_CHECK_U64(DAGU_SPMI_V5_OBSRVR_BYTES / DAGU_SPMI_V5_OBS_EE_STRIDE, 16ULL);
+    V5_CHECK_U64(DAGU_SPMI_V5_OBS_EE_STRIDE,
+                 (UINT64)DAGU_SPMI_V5_OBS_STRIDE * (UINT64)DAGU_SPMI_V5_MAX_APIDS);
+    V5_CHECK_U64(DAGU_SPMI_V5_OBSRVR_BYTES >=
+                     (UINT64)DAGU_SPMI_V5_OBS_STRIDE * (UINT64)DAGU_SPMI_V5_MAX_APIDS,
+                 1ULL);
+    V5_CHECK_U32(DAGU_SPMI_V5_APID_MAP_BASE + DAGU_SPMI_V5_APID_MAP_STRIDE *
+                                              (DAGU_SPMI_V5_MAX_APIDS - 1U),
+                 0x10FCU);
+    V5_CHECK_U64(DAGU_SPMI_V5_CNFG_BYTES > (UINT64)DAGU_SPMI_V5_OWNERSHIP_BASE +
+                                               (UINT64)DAGU_SPMI_V5_APID_MAP_STRIDE *
+                                                   (UINT64)DAGU_SPMI_V5_MAX_APIDS,
+                 1ULL);
+
+    V5_CHECK_U32(DAGU_SPMI_V5_REG_CMD, 0x00U);
+    V5_CHECK_U32(DAGU_SPMI_V5_REG_CONFIG, 0x04U);
+    V5_CHECK_U32(DAGU_SPMI_V5_REG_STATUS, 0x08U);
+    V5_CHECK_U32(DAGU_SPMI_V5_REG_WDATA0, 0x10U);
+    V5_CHECK_U32(DAGU_SPMI_V5_REG_WDATA1, 0x14U);
+    V5_CHECK_U32(DAGU_SPMI_V5_REG_RDATA0, 0x18U);
+    V5_CHECK_U32(DAGU_SPMI_V5_REG_RDATA1, 0x1CU);
+
+    V5_CHECK_U32(DAGU_SPMI_V5_OP_EXT_WRITEL, 0U);
+    V5_CHECK_U32(DAGU_SPMI_V5_OP_EXT_READL, 1U);
+
+    V5_CHECK_U32(DAGU_SPMI_V5_STATUS_DONE, 1U << 0);
+    V5_CHECK_U32(DAGU_SPMI_V5_STATUS_FAILURE, 1U << 1);
+    V5_CHECK_U32(DAGU_SPMI_V5_STATUS_DENIED, 1U << 2);
+    V5_CHECK_U32(DAGU_SPMI_V5_STATUS_DROPPED, 1U << 3);
+    V5_CHECK_U32(DAGU_SPMI_V5_STATUS_ERROR_MASK,
+                 DAGU_SPMI_V5_STATUS_FAILURE | DAGU_SPMI_V5_STATUS_DENIED |
+                     DAGU_SPMI_V5_STATUS_DROPPED);
+
+    V5_CHECK_U32(DAGU_SPMI_V5_APID_MAP_BASE, 0x900U);
+    V5_CHECK_U32(DAGU_SPMI_V5_OWNERSHIP_BASE, 0x700U);
+    V5_CHECK_U32(DAGU_SPMI_V5_OWNER_EE_MASK, 0x7U);
+    V5_CHECK_U32(DAGU_SPMI_V5_CHNL_STRIDE, 0x10000U);
+    V5_CHECK_U32(DAGU_SPMI_V5_OBS_STRIDE, 0x80U);
+    V5_CHECK_U32(DAGU_SPMI_V5_OBS_EE_STRIDE, 0x10000U);
+    V5_CHECK_U32(DAGU_SPMI_V5_MAX_APIDS, 512U);
+    V5_CHECK_U32(DAGU_SPMI_V5_PPID_MASK, 0xFFFU);
+    V5_CHECK_U32(DAGU_SPMI_V5_MAX_POLLS, 1000U);
+}
+
+void testCommand(void)
+{
+    SECTION("cmd: verified smb5 read words, byte-count clamping, register & opcode masks");
+
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0x06U, 1U), 0x08000060U);
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0x10U, 1U), 0x08000100U);
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0x90U, 1U), 0x08000900U);
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_WRITEL, 0x46U, 1U), 0x00000460U);
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_WRITEL, 0x61U, 1U), 0x00000610U);
+
+    for (UINT32 bytes = 1U; bytes <= 8U; ++bytes) {
+        V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0x00U, bytes) & DAGU_SPMI_V5_CMD_BC_MASK,
+                     bytes - 1U);
+    }
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0x00U, 0U) & DAGU_SPMI_V5_CMD_BC_MASK, 0U);
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0x00U, 9U) & DAGU_SPMI_V5_CMD_BC_MASK, 7U);
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0x00U, 0xFFFFU) & DAGU_SPMI_V5_CMD_BC_MASK,
+                 7U);
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0x00U, 8U), 0x08000007U);
+
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0x0106U, 1U), 0x08000060U);
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0x01FFU, 1U), 0x08000FF0U);
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0x00FFU, 1U), 0x08000FF0U);
+    V5_CHECK_U32((daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0xFFU, 1U) >> 4) & 0xFFU, 0xFFU);
+    V5_CHECK_U32((daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0xFFU, 1U) >> 12) & 0x7FFFU, 0U);
+    V5_CHECK_U32(daguSpmiV5Cmd(DAGU_SPMI_V5_OP_EXT_READL, 0xFFU, 1U) & 0x0FU, 0U);
+
+    V5_CHECK_U32(daguSpmiV5Cmd(0x1FU, 0x00U, 1U), 0xF8000000U);
+    V5_CHECK_U32(daguSpmiV5Cmd(0x20U, 0x00U, 1U), 0x00000000U);
+    V5_CHECK_U32(daguSpmiV5Cmd(0xFFFFFFFFU, 0x00U, 1U), 0xF8000000U);
+}
+
+void testOffsets(void)
+{
+    SECTION("offsets: channel/observer geometry, PPID encoding, owner EE decode");
+
+    V5_CHECK_U32(daguSpmiV5ChannelOffset(0U), 0x00000000U);
+    V5_CHECK_U32(daguSpmiV5ChannelOffset(1U), 0x00010000U);
+    V5_CHECK_U32(daguSpmiV5ChannelOffset(2U), 0x00020000U);
+    V5_CHECK_U32(daguSpmiV5ChannelOffset(5U), 0x00050000U);
+    V5_CHECK_U32(daguSpmiV5ChannelOffset(511U), 0x01FF0000U);
+    V5_CHECK_U64(DAGU_SPMI_V5_CHNLS_BASE + daguSpmiV5ChannelOffset(5U), 0x0C650000ULL);
+
+    V5_CHECK_U32(daguSpmiV5ObserverOffset(0U), 0x00000000U);
+    V5_CHECK_U32(daguSpmiV5ObserverOffset(1U), 0x00000080U);
+    V5_CHECK_U32(daguSpmiV5ObserverOffset(2U), 0x00000100U);
+    V5_CHECK_U32(daguSpmiV5ObserverOffset(5U), 0x00000280U);
+    V5_CHECK_U32(daguSpmiV5ObserverOffset(511U), 0x0000FF80U);
+    CHECK(daguSpmiV5ObserverOffset(5U) != daguSpmiV5ChannelOffset(5U));
+    V5_CHECK_U32(daguSpmiV5ObserverOffsetForEe(5U, 1U), 0x00010280U);
+    V5_CHECK_U32(daguSpmiV5ObserverOffsetForEe(5U, 2U), 0x00020280U);
+    V5_CHECK_U32(daguSpmiV5ObserverOffsetForEe(0U, 0U), 0x00000000U);
+    V5_CHECK_U64(DAGU_SPMI_V5_OBSRVR_BASE + daguSpmiV5ObserverOffset(5U), 0x0E600280ULL);
+
+    V5_CHECK_U32(daguSpmiV5Ppid(2U, 0x1000U), 0x210U);
+    V5_CHECK_U32(daguSpmiV5Ppid(2U, 0x1100U), 0x211U);
+    V5_CHECK_U32(daguSpmiV5Ppid(2U, 0x1300U), 0x213U);
+    V5_CHECK_U32(daguSpmiV5Ppid(2U, 0x1500U), 0x215U);
+    V5_CHECK_U32(daguSpmiV5Ppid(0U, 0x0800U), 0x008U);
+    V5_CHECK_U32(daguSpmiV5Ppid(0xFU, 0xFF00U), 0xFFFU);
+    V5_CHECK_U32(daguSpmiV5Ppid(2U, 0x10FFU), 0x210U);
+    V5_CHECK_U32(daguSpmiV5Ppid(0x12U, 0x1000U), 0x210U);
+
+    for (UINT32 ee = 0U; ee < 8U; ++ee) {
+        V5_CHECK_U32(daguSpmiV5DecodeOwnerEe(ee), ee);
+    }
+    V5_CHECK_U32(daguSpmiV5DecodeOwnerEe(0xFFFFFFF8U), 0U);
+    V5_CHECK_U32(daguSpmiV5DecodeOwnerEe(0x0EU), 6U);
+    V5_CHECK_U32(daguSpmiV5DecodeOwnerEe(0xFFFFFFFFU), 7U);
+    V5_CHECK_U32(daguSpmiV5DecodeOwnerEe(0x0EU) == DAGU_SPMI_V5_OWNER_AP ? 1U : 0U, 0U);
+    V5_CHECK_U32(DAGU_SPMI_V5_OWNER_AP, 0U);
+    V5_CHECK_U32(DAGU_SPMI_V5_OWNER_UNKNOWN, 0xFFU);
+    V5_CHECK_U32(DAGU_SPMI_V5_EE_AP, 0U);
+}
+
+void testStatusDecode(void)
+{
+    SECTION("status: DONE/DENIED/FAILURE/DROPPED priority ranking and v5/v6 version window");
+
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(DAGU_SPMI_V5_STATUS_DONE), (UINT32)DAGU_SPMI_V5_OK);
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(DAGU_SPMI_V5_STATUS_DONE | 0x400U), (UINT32)DAGU_SPMI_V5_OK);
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_DENIED),
+                 (UINT32)DAGU_SPMI_V5_ERR_DENIED);
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_FAILURE),
+                 (UINT32)DAGU_SPMI_V5_ERR_FAILURE);
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_DROPPED),
+                 (UINT32)DAGU_SPMI_V5_ERR_DROPPED);
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_DENIED |
+                                        DAGU_SPMI_V5_STATUS_FAILURE),
+                 (UINT32)DAGU_SPMI_V5_ERR_DENIED);
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_FAILURE |
+                                        DAGU_SPMI_V5_STATUS_DROPPED),
+                 (UINT32)DAGU_SPMI_V5_ERR_FAILURE);
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(0xFFFFFFFFU), (UINT32)DAGU_SPMI_V5_ERR_DENIED);
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(0U), (UINT32)DAGU_SPMI_V5_ERR_TIMEOUT);
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(DAGU_SPMI_V5_STATUS_FAILURE), (UINT32)DAGU_SPMI_V5_ERR_TIMEOUT);
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(DAGU_SPMI_V5_STATUS_DENIED), (UINT32)DAGU_SPMI_V5_ERR_TIMEOUT);
+    V5_CHECK_U32(daguSpmiV5DecodeStatus(0xE0U), (UINT32)DAGU_SPMI_V5_ERR_TIMEOUT);
+
+    CHECK(daguSpmiV5VersionSupported(0x50000000U));
+    CHECK(daguSpmiV5VersionSupported(0x50000001U));
+    CHECK(daguSpmiV5VersionSupported(0x60000000U));
+    CHECK(daguSpmiV5VersionSupported(0x6FFFFFFFU));
+    CHECK(!daguSpmiV5VersionSupported(0x4FFFFFFFU));
+    CHECK(!daguSpmiV5VersionSupported(0x70000000U));
+    CHECK(!daguSpmiV5VersionSupported(0U));
+    CHECK(!daguSpmiV5VersionSupported(0xFFFFFFFFU));
+}
+
+void testBusPlumbing(void)
+{
+    Mock mock;
+    DaguSpmiV5Bus bus;
+    UINT32 version = 0xDEADBEEFU;
+
+    SECTION("bus: reset, version validation, and APID count masking/bounds");
+    mockSetup(&mock, &bus);
+    daguSpmiV5BusReset(&bus);
+    CHECK(bus.core == (ADDRESS)0);
+    CHECK(bus.chnls == (ADDRESS)0);
+    CHECK(bus.obsrvr == (ADDRESS)0);
+    CHECK(bus.cnfg == (ADDRESS)0);
+    CHECK(bus.read32 == NULL);
+    CHECK(bus.write32 == NULL);
+    CHECK(bus.udelay == NULL);
+    CHECK(bus.fence == NULL);
+    CHECK(bus.context == NULL);
+    V5_CHECK_U32(bus.ee, DAGU_SPMI_V5_EE_AP);
+    V5_CHECK_U32(bus.apidCount, 0U);
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_OK);
+    CHECK(!daguSpmiV5ReadByte(&bus, 0U, 0x06U, NULL));
+    CHECK(!daguSpmiV5WriteByte(&bus, 0U, 0U, 0x06U, 0U));
+    CHECK(!daguSpmiV5FindApid(&bus, 0x210U, NULL, NULL));
+    V5_CHECK_U32(daguSpmiV5ApidLimit(&bus), DAGU_SPMI_V5_MAX_APIDS);
+    daguSpmiV5BusReset(NULL);
+
+    mockSetup(&mock, &bus);
+    CHECK(daguSpmiV5ReadVersion(&bus, &version));
+    V5_CHECK_U32(version, 0x50000000U);
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_OK);
+
+    mock.core[DAGU_SPMI_V5_REG_VERSION / 4U] = 0x60010000U;
+    version = 0U;
+    CHECK(daguSpmiV5ReadVersion(&bus, &version));
+    V5_CHECK_U32(version, 0x60010000U);
+
+    mock.core[DAGU_SPMI_V5_REG_VERSION / 4U] = 0x40000000U;
+    CHECK(!daguSpmiV5ReadVersion(&bus, &version));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_ARGUMENT);
+    mock.core[DAGU_SPMI_V5_REG_VERSION / 4U] = 0x70000000U;
+    CHECK(!daguSpmiV5ReadVersion(&bus, &version));
+
+    mockSetup(&mock, &bus);
+    mock.core[DAGU_SPMI_V5_REG_APID_CNT / 4U] = 0xABCD0140U;
+    CHECK(daguSpmiV5RefreshApidCount(&bus));
+    V5_CHECK_U32(bus.apidCount, 0x140U);
+    V5_CHECK_U32(daguSpmiV5ApidLimit(&bus), 0x140U);
+
+    mockSetup(&mock, &bus);
+    mock.core[DAGU_SPMI_V5_REG_APID_CNT / 4U] = 0U;
+    CHECK(!daguSpmiV5RefreshApidCount(&bus));
+    V5_CHECK_U32(bus.apidCount, 0x40U);
+
+    mockSetup(&mock, &bus);
+    mock.core[DAGU_SPMI_V5_REG_APID_CNT / 4U] = 0xFFFFFFFFU;
+    CHECK(!daguSpmiV5RefreshApidCount(&bus));
+
+    mockSetup(&mock, &bus);
+    mock.core[DAGU_SPMI_V5_REG_APID_CNT / 4U] = 512U;
+    CHECK(daguSpmiV5RefreshApidCount(&bus));
+    V5_CHECK_U32(bus.apidCount, 512U);
+}
+
+void testFindApid(void)
+{
+    Mock mock;
+    DaguSpmiV5Bus bus;
+    UINT32 apid = 0xFFFFU;
+    UINT32 owner = 0xFFFFU;
+
+    SECTION("findApid: unmapped skip, EE0 tie-break, no-cnfg, bounds, 512-APID walk, 12-bit mask");
+    mockSetup(&mock, &bus);
+    mockMapApid(&mock, 5U, 0x210U, 1U);
+    mockOwn(&mock, 5U, 0U);
+    CHECK(daguSpmiV5FindApid(&bus, 0x210U, &apid, &owner));
+    V5_CHECK_U32(apid, 5U);
+    V5_CHECK_U32(owner, 0U);
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_OK);
+    V5_CHECK_U32(mock.stray, 0U);
+
+    mockSetup(&mock, &bus);
+    mockMapApid(&mock, 0U, 0x000U, 0U);
+    mockMapApid(&mock, 1U, 0x008U, 1U);
+    mockOwn(&mock, 1U, 0U);
+    CHECK(daguSpmiV5FindApid(&bus, 0x008U, &apid, &owner));
+    V5_CHECK_U32(apid, 1U);
+
+    mockSetup(&mock, &bus);
+    mockMapApid(&mock, 2U, 0x213U, 0U);
+    mockMapApid(&mock, 7U, 0x213U, 1U);
+    mockOwn(&mock, 2U, 1U);
+    mockOwn(&mock, 7U, 0U);
+    CHECK(daguSpmiV5FindApid(&bus, 0x213U, &apid, &owner));
+    V5_CHECK_U32(apid, 7U);
+    V5_CHECK_U32(owner, 0U);
+
+    mockSetup(&mock, &bus);
+    mockMapApid(&mock, 3U, 0x215U, 0U);
+    mockMapApid(&mock, 4U, 0x215U, 0U);
+    mockOwn(&mock, 3U, 1U);
+    mockOwn(&mock, 4U, 2U);
+    CHECK(daguSpmiV5FindApid(&bus, 0x215U, &apid, &owner));
+    V5_CHECK_U32(apid, 3U);
+    V5_CHECK_U32(owner, 1U);
+    CHECK(owner != DAGU_SPMI_V5_OWNER_AP);
+
+    mockSetup(&mock, &bus);
+    mockMapApid(&mock, 1U, 0x210U, 1U);
+    bus.cnfg = (ADDRESS)0;
+    CHECK(daguSpmiV5FindApid(&bus, 0x210U, &apid, &owner));
+    V5_CHECK_U32(apid, 1U);
+    V5_CHECK_U32(owner, DAGU_SPMI_V5_OWNER_UNKNOWN);
+
+    mockSetup(&mock, &bus);
+    mockMapApid(&mock, 1U, 0x210U, 1U);
+    mockOwn(&mock, 1U, 0U);
+    apid = 0xFFFFU;
+    owner = 0xFFFFU;
+    CHECK(!daguSpmiV5FindApid(&bus, 0x211U, &apid, &owner));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_NO_APID);
+    V5_CHECK_U32(apid, 0U);
+    V5_CHECK_U32(owner, DAGU_SPMI_V5_OWNER_UNKNOWN);
+
+    mockSetup(&mock, &bus);
+    mockMapApid(&mock, 3U, 0x210U, 1U);
+    mockOwn(&mock, 3U, 0U);
+    bus.apidCount = 3U;
+    CHECK(!daguSpmiV5FindApid(&bus, 0x210U, &apid, &owner));
+    bus.apidCount = 4U;
+    CHECK(daguSpmiV5FindApid(&bus, 0x210U, &apid, &owner));
+    V5_CHECK_U32(apid, 3U);
+
+    mockSetup(&mock, &bus);
+    CHECK(!daguSpmiV5FindApid(NULL, 0x210U, &apid, &owner));
+    CHECK(!daguSpmiV5FindApid(&bus, 0x210U, NULL, &owner));
+    mockMapApid(&mock, 1U, 0x210U, 1U);
+    mockOwn(&mock, 1U, 0U);
+    CHECK(daguSpmiV5FindApid(&bus, 0x210U, &apid, NULL));
+    V5_CHECK_U32(apid, 1U);
+    bus.read32 = NULL;
+    CHECK(!daguSpmiV5FindApid(&bus, 0x210U, &apid, &owner));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_ARGUMENT);
+
+    mockSetup(&mock, &bus);
+    bus.apidCount = 0U;
+    mockMapApid(&mock, 511U, 0x2FFU, 1U);
+    mockOwn(&mock, 511U, 0U);
+    CHECK(daguSpmiV5FindApid(&bus, 0x2FFU, &apid, &owner));
+    V5_CHECK_U32(apid, 511U);
+    V5_CHECK_U32(owner, 0U);
+    V5_CHECK_U32(mock.stray, 0U);
+
+    mockSetup(&mock, &bus);
+    mockMapApid(&mock, 1U, 0x210U, 1U);
+    mockOwn(&mock, 1U, 0U);
+    CHECK(daguSpmiV5FindApid(&bus, 0xFFFFF210U, &apid, &owner));
+    V5_CHECK_U32(apid, 1U);
+}
+
+void testReadByte(void)
+{
+    Mock mock;
+    DaguSpmiV5Bus bus;
+    UINT8 value = 0xAAU;
+
+    SECTION("readByte: EE offsets, fencing, error clearing, slow-bus polling, timeouts, args");
+    mockSetup(&mock, &bus);
+    mock.rdata = 0x12345678U;
+    CHECK(daguSpmiV5ReadByte(&bus, 5U, 0x06U, &value));
+    V5_CHECK_U32(value, 0x78U);
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_OK);
+    V5_CHECK_U32(bus.lastStatus, DAGU_SPMI_V5_STATUS_DONE);
+    V5_CHECK_U32(mock.writeLen, 1U);
+    CHECK(mock.writes[0].address == DAGU_SPMI_V5_OBSRVR_BASE + daguSpmiV5ObserverOffset(5U));
+    CHECK(mock.writes[0].address == (ADDRESS)0x0E600280ULL);
+    V5_CHECK_U32(mock.writes[0].value, 0x08000060U);
+    V5_CHECK_U32(mock.stray, 0U);
+    V5_CHECK_U32(mock.delayCount, 0U);
+    V5_CHECK_U32(mock.fenceCount, 1U);
+
+    mockSetup(&mock, &bus);
+    bus.ee = 1U;
+    mock.rdata = 0x5AU;
+    CHECK(daguSpmiV5ReadByte(&bus, 5U, 0x06U, &value));
+    V5_CHECK_U32(value, 0x5AU);
+    CHECK(mock.writes[0].address == (ADDRESS)(0x0E600000ULL + 0x10000ULL + 0x280ULL));
+
+    mockSetup(&mock, &bus);
+    mock.rdata = 0x01U;
+    CHECK(daguSpmiV5ReadByte(&bus, 0U, 0x10U, &value));
+    V5_CHECK_U64(mock.writes[0].address, 0x0E600000ULL + DAGU_SPMI_V5_REG_CMD);
+    V5_CHECK_U32(mock.writes[0].value, 0x08000100U);
+
+    mockSetup(&mock, &bus);
+    {
+        const UINT32 script[] = {DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_DENIED};
+        mockStatusScript(&mock, script, 1U);
+    }
+    value = 0xAAU;
+    mock.rdata = 0x11U;
+    CHECK(!daguSpmiV5ReadByte(&bus, 5U, 0x06U, &value));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_DENIED);
+    V5_CHECK_U32(bus.lastStatus, DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_DENIED);
+    V5_CHECK_U32(value, 0U);
+
+    mockSetup(&mock, &bus);
+    {
+        const UINT32 script[] = {DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_FAILURE};
+        mockStatusScript(&mock, script, 1U);
+    }
+    CHECK(!daguSpmiV5ReadByte(&bus, 5U, 0x06U, &value));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_FAILURE);
+
+    mockSetup(&mock, &bus);
+    {
+        const UINT32 script[] = {DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_DROPPED};
+        mockStatusScript(&mock, script, 1U);
+    }
+    CHECK(!daguSpmiV5ReadByte(&bus, 5U, 0x06U, &value));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_DROPPED);
+
+    mockSetup(&mock, &bus);
+    {
+        const UINT32 script[] = {0U, 0U, 0U, DAGU_SPMI_V5_STATUS_DONE};
+        mockStatusScript(&mock, script, 4U);
+    }
+    mock.rdata = 0x34U;
+    CHECK(daguSpmiV5ReadByte(&bus, 2U, 0x0DU, &value));
+    V5_CHECK_U32(value, 0x34U);
+    V5_CHECK_U32(mock.delayCount, 3U);
+
+    mockSetup(&mock, &bus);
+    mock.statusFallback = 0U;
+    mock.statusLen = 0U;
+    CHECK(!daguSpmiV5ReadByte(&bus, 5U, 0x06U, &value));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_TIMEOUT);
+    V5_CHECK_U32(bus.lastStatus, 0U);
+    V5_CHECK_U32(mock.delayCount, DAGU_SPMI_V5_MAX_POLLS);
+    V5_CHECK_U32(mock.reads, DAGU_SPMI_V5_MAX_POLLS);
+
+    mockSetup(&mock, &bus);
+    mock.statusFallback = 0U;
+    mock.statusLen = 0U;
+    bus.maxPolls = 3U;
+    CHECK(!daguSpmiV5ReadByte(&bus, 5U, 0x06U, &value));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_TIMEOUT);
+    V5_CHECK_U32(mock.reads, 3U);
+    V5_CHECK_U32(mock.delayCount, 3U);
+
+    mockSetup(&mock, &bus);
+    bus.udelay = NULL;
+    {
+        const UINT32 script[] = {0U, 0U, DAGU_SPMI_V5_STATUS_DONE};
+        mockStatusScript(&mock, script, 3U);
+    }
+    mock.rdata = 0x77U;
+    CHECK(daguSpmiV5ReadByte(&bus, 1U, 0x00U, &value));
+    V5_CHECK_U32(value, 0x77U);
+    V5_CHECK_U32(mock.delayCount, 0U);
+
+    mockSetup(&mock, &bus);
+    CHECK(!daguSpmiV5ReadByte(NULL, 0U, 0U, &value));
+    CHECK(!daguSpmiV5ReadByte(&bus, 0U, 0U, NULL));
+    bus.apidCount = 4U;
+    CHECK(daguSpmiV5ReadByte(&bus, 3U, 0x00U, &value));
+    CHECK(!daguSpmiV5ReadByte(&bus, 4U, 0x00U, &value));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_ARGUMENT);
+
+    mockSetup(&mock, &bus);
+    bus.obsrvr = (ADDRESS)0;
+    CHECK(!daguSpmiV5ReadByte(&bus, 0U, 0x00U, &value));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_ARGUMENT);
+    V5_CHECK_U32(mock.writeLen, 0U);
+
+    mockSetup(&mock, &bus);
+    bus.write32 = NULL;
+    CHECK(!daguSpmiV5ReadByte(&bus, 0U, 0x00U, &value));
+}
+
+void testWriteByte(void)
+{
+    Mock mock;
+    DaguSpmiV5Bus bus;
+
+    SECTION("writeByte: WDATA0 before CMD, fencing, non-EE0 sweep, gate before bound, errors");
+    mockSetup(&mock, &bus);
+    CHECK(daguSpmiV5WriteByte(&bus, 5U, DAGU_SPMI_V5_OWNER_AP, 0x46U, 0xA5U));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_OK);
+    V5_CHECK_U32(mock.writeLen, 2U);
+    CHECK(mock.writes[0].address == (ADDRESS)(0x0C650000ULL + DAGU_SPMI_V5_REG_WDATA0));
+    V5_CHECK_U32(mock.writes[0].value, 0xA5U);
+    CHECK(mock.writes[1].address == (ADDRESS)(0x0C650000ULL + DAGU_SPMI_V5_REG_CMD));
+    V5_CHECK_U32(mock.writes[1].value, 0x00000460U);
+    V5_CHECK_U32(mock.stray, 0U);
+    V5_CHECK_U32(mock.fenceCount, 2U);
+    V5_CHECK_U32(mock.delayCount, 0U);
+
+    mockSetup(&mock, &bus);
+    CHECK(daguSpmiV5WriteByte(&bus, 1U, DAGU_SPMI_V5_OWNER_AP, 0x04U, 0x00U));
+    CHECK(mock.writes[0].address == (ADDRESS)(0x0C600000ULL + 0x10000ULL + DAGU_SPMI_V5_REG_WDATA0));
+    CHECK(mock.writes[0].address != DAGU_SPMI_V5_OBSRVR_BASE + daguSpmiV5ObserverOffset(1U));
+
+    mockSetup(&mock, &bus);
+    CHECK(!daguSpmiV5WriteByte(&bus, 5U, 1U, 0x46U, 0xFFU));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_NOT_OWNER);
+    V5_CHECK_U32(mock.writeLen, 0U);
+    V5_CHECK_U32(mock.reads, 0U);
+    V5_CHECK_U32(mock.delayCount, 0U);
+    V5_CHECK_U32(mock.fenceCount, 0U);
+
+    for (UINT32 owner = 1U; owner < 8U; ++owner) {
+        mockSetup(&mock, &bus);
+        CHECK(!daguSpmiV5WriteByte(&bus, 5U, owner, 0x46U, 0xFFU));
+        V5_CHECK_U32(mock.writeLen, 0U);
+        V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_NOT_OWNER);
+    }
+
+    mockSetup(&mock, &bus);
+    CHECK(!daguSpmiV5WriteByte(&bus, 5U, DAGU_SPMI_V5_OWNER_UNKNOWN, 0x46U, 0xFFU));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_NOT_OWNER);
+    V5_CHECK_U32(mock.writeLen, 0U);
+
+    mockSetup(&mock, &bus);
+    bus.ee = 1U;
+    CHECK(!daguSpmiV5WriteByte(&bus, 5U, DAGU_SPMI_V5_OWNER_AP, 0x46U, 0xFFU));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_NOT_OWNER);
+    V5_CHECK_U32(mock.writeLen, 0U);
+
+    mockSetup(&mock, &bus);
+    bus.apidCount = 4U;
+    CHECK(!daguSpmiV5WriteByte(&bus, 99U, 1U, 0x46U, 0xFFU));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_NOT_OWNER);
+    CHECK(!daguSpmiV5WriteByte(&bus, 99U, DAGU_SPMI_V5_OWNER_AP, 0x46U, 0xFFU));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_ARGUMENT);
+    V5_CHECK_U32(mock.writeLen, 0U);
+
+    mockSetup(&mock, &bus);
+    {
+        const UINT32 script[] = {DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_DENIED};
+        mockStatusScript(&mock, script, 1U);
+    }
+    CHECK(!daguSpmiV5WriteByte(&bus, 5U, DAGU_SPMI_V5_OWNER_AP, 0x46U, 0x01U));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_DENIED);
+    V5_CHECK_U32(bus.lastStatus, DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_DENIED);
+
+    mockSetup(&mock, &bus);
+    {
+        const UINT32 script[] = {DAGU_SPMI_V5_STATUS_DONE | DAGU_SPMI_V5_STATUS_FAILURE};
+        mockStatusScript(&mock, script, 1U);
+    }
+    CHECK(!daguSpmiV5WriteByte(&bus, 5U, DAGU_SPMI_V5_OWNER_AP, 0x46U, 0x01U));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_FAILURE);
+
+    mockSetup(&mock, &bus);
+    mock.statusFallback = 0U;
+    mock.statusLen = 0U;
+    bus.maxPolls = 5U;
+    CHECK(!daguSpmiV5WriteByte(&bus, 5U, DAGU_SPMI_V5_OWNER_AP, 0x46U, 0x01U));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_TIMEOUT);
+    V5_CHECK_U32(mock.delayCount, 5U);
+
+    mockSetup(&mock, &bus);
+    CHECK(!daguSpmiV5WriteByte(NULL, 0U, 0U, 0U, 0U));
+    bus.chnls = (ADDRESS)0;
+    CHECK(!daguSpmiV5WriteByte(&bus, 0U, DAGU_SPMI_V5_OWNER_AP, 0x00U, 0x00U));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_ARGUMENT);
+    V5_CHECK_U32(mock.writeLen, 0U);
+    mockSetup(&mock, &bus);
+    bus.write32 = NULL;
+    CHECK(!daguSpmiV5WriteByte(&bus, 0U, DAGU_SPMI_V5_OWNER_AP, 0x00U, 0x00U));
+}
+
+void testEndToEnd(void)
+{
+    Mock mock;
+    DaguSpmiV5Bus bus;
+    UINT32 apid = 0U;
+    UINT32 owner = 0U;
+    UINT8 value = 0U;
+
+    SECTION("end to end: smb5 CHGR STATUS_1 over PPID 0x210 and PON PPID 0x008 gate");
+    mockSetup(&mock, &bus);
+    mockMapApid(&mock, 5U, 0x210U, 1U);
+    mockOwn(&mock, 5U, 0U);
+    mock.rdata = 0x03U;
+
+    CHECK(daguSpmiV5FindApid(&bus, daguSpmiV5Ppid(2U, 0x1000U), &apid, &owner));
+    V5_CHECK_U32(apid, 5U);
+    V5_CHECK_U32(owner, DAGU_SPMI_V5_OWNER_AP);
+    CHECK(daguSpmiV5ReadByte(&bus, apid, 0x06U, &value));
+    V5_CHECK_U32(value, 0x03U);
+    CHECK(mock.writes[0].address == (ADDRESS)0x0E600280ULL);
+    V5_CHECK_U32(mock.writes[0].value, 0x08000060U);
+    V5_CHECK_U32(mock.stray, 0U);
+
+    mockSetup(&mock, &bus);
+    mockMapApid(&mock, 3U, daguSpmiV5Ppid(0U, 0x0800U), 1U);
+    mockOwn(&mock, 3U, 0U);
+    CHECK(daguSpmiV5FindApid(&bus, 0x008U, &apid, &owner));
+    V5_CHECK_U32(apid, 3U);
+    V5_CHECK_U32(owner, DAGU_SPMI_V5_OWNER_AP);
+    CHECK(daguSpmiV5WriteByte(&bus, apid, owner, 0x46U, 0x80U));
+    CHECK(mock.writes[0].address == (ADDRESS)(0x0C600000ULL + 0x30000ULL + DAGU_SPMI_V5_REG_WDATA0));
+    V5_CHECK_U32(mock.writes[0].value, 0x80U);
+    V5_CHECK_U32(mock.writes[1].value, 0x00000460U);
+
+    mockSetup(&mock, &bus);
+    mockMapApid(&mock, 3U, 0x008U, 1U);
+    mockOwn(&mock, 3U, 2U);
+    CHECK(daguSpmiV5FindApid(&bus, 0x008U, &apid, &owner));
+    V5_CHECK_U32(apid, 3U);
+    V5_CHECK_U32(owner, 2U);
+    CHECK(!daguSpmiV5WriteByte(&bus, apid, owner, 0x46U, 0x80U));
+    V5_CHECK_U32(bus.lastError, (UINT32)DAGU_SPMI_V5_ERR_NOT_OWNER);
+    V5_CHECK_U32(mock.writeLen, 0U);
+    mock.rdata = 0x2AU;
+    CHECK(daguSpmiV5ReadByte(&bus, apid, 0x08U, &value));
+    V5_CHECK_U32(value, 0x2AU);
+}
+
+#undef V5_CHECK_U32
+#undef V5_CHECK_U64
+
+} /* namespace v5_core */
+
 } /* namespace */
 
 int main(void)
@@ -1005,6 +1805,15 @@ int main(void)
     testReadStable();
     testWriteGate();
     testSharedBus();
+    v5_core::testV5Constants();
+    v5_core::testCommand();
+    v5_core::testOffsets();
+    v5_core::testStatusDecode();
+    v5_core::testBusPlumbing();
+    v5_core::testFindApid();
+    v5_core::testReadByte();
+    v5_core::testWriteByte();
+    v5_core::testEndToEnd();
 
     if (g_failures != 0U) {
         std::printf("spmi: %llu of %llu checks FAILED\n", (unsigned long long)g_failures,

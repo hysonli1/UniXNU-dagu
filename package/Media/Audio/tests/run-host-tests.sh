@@ -219,7 +219,7 @@ echo "== audio: RPMh command database (144-byte header, ARC level tables)"
 # pure half only: if those two functions ever grew a kernel dependency, this link would fail.
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c++17 -O1 \
-    -I"$REPO/package/common" -I"$REPO/package/common/qcom" \
+    -I"$REPO/package" -I"$REPO/package/common" \
     -I"$AUDIO/board" -I"$AUDIO/dsp" \
     "$AUDIO/tests/audio_cmddb_test.cpp" \
     "$AUDIO/dsp/DaguRpmhVote.cpp" \

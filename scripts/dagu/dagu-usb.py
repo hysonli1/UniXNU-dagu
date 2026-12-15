@@ -193,9 +193,9 @@ def main():
     if not objcopy:
         raise SystemExit("llvm-objcopy not found (brew install llvm / MacPorts llvm-20)")
 
-    # -I the driver's own directory, and package/common for "DebugUtil/DebugUtil.h" and
-    # "monitor/DaguMonitor.h" (the logger and the monitor facade both live under it).
-    includes = ["-I", str(usb_dir), "-I", str(common_dir)]
+    # -I the driver's own directory, package/ for "qcom/{rpmh/DaguRpmh.h,spmi/DaguSpmiV5.h,
+    # smmu/QcomAppsSmmu.h}", and package/common for "DebugUtil/DebugUtil.h" and "monitor/DaguMonitor.h".
+    includes = ["-I", str(usb_dir), "-I", str(device / "package"), "-I", str(common_dir)]
     compile_sources = [usb_dir / name for name in SOURCES + EARLY_CLASS_SOURCES]
     all_tracked = (
         [usb_dir / name for name in SOURCES + EARLY_CLASS_SOURCES + HEADERS]

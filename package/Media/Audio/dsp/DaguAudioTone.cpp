@@ -35,7 +35,7 @@
 #if defined(DAGU_AUDIO_KERNEL)
 
 #include "DebugUtil/DebugUtil.h"
-#include "qcom/Sm8250Qcom.h"
+#include "qcom/pinctrl/QcomTlmm.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -164,30 +164,30 @@ struct TonePin {
 };
 
 const TonePin kPins[4] = {
-    {133u, 1u, DAGU_TLMM_PULL_NONE, kDriveEightMa},
-    {134u, 1u, DAGU_TLMM_PULL_NONE, kDriveEightMa},
-    {135u, 1u, DAGU_TLMM_PULL_NONE, kDriveEightMa},
-    {137u, 3u, DAGU_TLMM_PULL_NONE, kDriveEightMa},
+    {133u, 1u, QCOM_TLMM_PULL_NONE, kDriveEightMa},
+    {134u, 1u, QCOM_TLMM_PULL_NONE, kDriveEightMa},
+    {135u, 1u, QCOM_TLMM_PULL_NONE, kDriveEightMa},
+    {137u, 3u, QCOM_TLMM_PULL_NONE, kDriveEightMa},
 };
 
 INT32 setupPins(VOID)
 {
     const UINT32 first = kPins[0].gpio;
-    if (!mapWindow(&gTlmm, dagu_tlmm_pin_base(DAGU_TLMM_WEST, first), kPinWindowBytes)) {
+    if (!mapWindow(&gTlmm, qcomTlmmPinBase(QCOM_TLMM_WEST, first), kPinWindowBytes)) {
         LOG_ERROR(TAG_AUDIO, AUDIO_ADSP, "tone: TLMM WEST window 0x%llx map failed\n",
-                  (unsigned long long)dagu_tlmm_pin_base(DAGU_TLMM_WEST, first));
+                  (unsigned long long)qcomTlmmPinBase(QCOM_TLMM_WEST, first));
         return DaguAudioTonePins;
     }
     for (UINT32 i = 0; i < 4u; ++i) {
-        const UINT32 offset = (kPins[i].gpio - first) * DAGU_TLMM_GPIO_STRIDE;
-        const UINT32 ctl = dagu_tlmm_pin_cfg(kPins[i].func, kPins[i].pull, kPins[i].drive, 1);
+        const UINT32 offset = (kPins[i].gpio - first) * QCOM_TLMM_STRIDE;
+        const UINT32 ctl = qcomTlmmEncodeCtl(kPins[i].func, kPins[i].pull, kPins[i].drive, true);
         wr32(gTlmm.va, offset, ctl);
         const UINT32 got = rd32(gTlmm.va, offset);
         LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP, "tone: gpio %u func=%u ctl=0x%x read=0x%x\n",
                   (unsigned)kPins[i].gpio, (unsigned)kPins[i].func, (unsigned)ctl,
                   (unsigned)got);
-        if (((got ^ ctl) & (DAGU_TLMM_CFG_FUNC_MASK | DAGU_TLMM_CFG_DRIVE_MASK |
-                            DAGU_TLMM_CFG_PULL_MASK)) != 0u) {
+        if (((got ^ ctl) & (QCOM_TLMM_CFG_FUNC_MASK | QCOM_TLMM_CFG_DRV_MASK |
+                            QCOM_TLMM_CFG_PULL_MASK)) != 0u) {
             LOG_ERROR(TAG_AUDIO, AUDIO_ADSP, "tone: gpio %u readback 0x%x != 0x%x\n",
                       (unsigned)kPins[i].gpio, (unsigned)got, (unsigned)ctl);
             return DaguAudioTonePins;

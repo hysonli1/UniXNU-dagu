@@ -3,7 +3,7 @@
  * register geometry, the ctl word's bit fields, and every read-modify-write of a pad.
  *
  * Why this file exists. Before Wave 1 four modules each carried their own copy of the same
- * arithmetic: package/common/qcom/Sm8250Qcom.h (tile offsets + a ctl encoder), and three drivers
+ * arithmetic: the legacy QUP/TLMM header (tile offsets + a ctl encoder), and three drivers
  * that opened their own IOMemoryMap per pad (Touch, Wifi, Sensors/DaguHall), plus a dozen call
  * sites that wrote a *whole* ctl word. The copies agreed on the easy part (pull 1:0, func 5:2,
  * drive 8:6, OE 9) and disagreed on the one part that matters: pull-up is 3, not 2 (see below),

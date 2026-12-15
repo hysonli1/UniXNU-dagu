@@ -82,6 +82,8 @@ echo "== wifi: Phase A core + Phase B core and sequences (host fake device)"
 ulimit -s 65532 2>/dev/null || true
 # shellcheck disable=SC2086
 "$CXX" $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -DDAGU_WIFI_HOSTED \
+    -DDAGU_MMIO_HOST=1 \
+    -I"$REPO/package" \
     -I"$REPO/package/common" \
     -I"$WIFI" \
     "$WIFI/tests/wifi_host_tests.cpp" \
@@ -90,6 +92,8 @@ ulimit -s 65532 2>/dev/null || true
     "$WIFI/DaguWifiPhaseC.cpp" \
     "$WIFI/DaguWifiPhaseC2.cpp" \
     "$QCOM/clk/QcomClk.cpp" \
+    "$QCOM/smmu/IoSmmuPgtable.cpp" \
+    "$QCOM/smmu/QcomAppsSmmu.cpp" \
     "$COMMON/mmio/DaguMmio.cpp" \
     -o "$OUT/wifi-host-test"
 
@@ -491,7 +495,7 @@ VOID daguWifiCxx11Touch(VOID)
 EOF
 # shellcheck disable=SC2086
 "$CXX" $SYSROOT_FLAG -Wall -Wextra -Werror -std=c++11 -c \
-    -I"$REPO/package/common" -I"$WIFI" \
+    -I"$REPO/package" -I"$REPO/package/common" -I"$WIFI" \
     "$OUT/cxx11.cpp" -o "$OUT/cxx11.o"
 
 echo "== wifi: the kernel half of each TU type-checks against the IOKit surface it uses"
@@ -510,9 +514,9 @@ for TU in DaguWifiPhaseA DaguWifiPhaseB DaguWifiPhaseC DaguWifiPhaseC2; do
     # -target arm64-apple-darwin because the kernel half really is arm64: its inline barriers
     # (`dsb sy`) only assemble there, and compiling it for the host would either fail or hide the
     # instruction-selection problems the kernel build would report.
-    "$CXX" $SYSROOT_FLAG -Wall -Wextra -Werror -Wno-unused-parameter -std=c++11 \
+    "$CXX" $SYSROOT_FLAG -Wall -Wextra -Werror -Wno-unused-parameter -std=c++14 \
         -target arm64-apple-darwin -c \
-        -I"$WIFI/tests/stubs" -I"$REPO/package/common" -I"$WIFI" \
+        -I"$WIFI/tests/stubs" -I"$REPO/package" -I"$REPO/package/common" -I"$WIFI" \
         "$WIFI/$TU.cpp" -o "$OUT/$TU.kernel.o" || fail "$TU.cpp: kernel half does not compile (see above)"
     # AGENTS.md 3.1 / the archive's staging rule: no static constructor in the object that becomes the
     # kext member. This is the *kernel* object, so it is the check that actually matters.
@@ -629,20 +633,20 @@ done
 
 echo "== wifi: each wifi TU has no static constructor"
 # shellcheck disable=SC2086
-"$CXX" $SYSROOT_FLAG $PLAIN_FLAGS -std=c++17 -DDAGU_WIFI_HOSTED -c \
-    -I"$REPO/package/common" -I"$WIFI" \
+"$CXX" $SYSROOT_FLAG $PLAIN_FLAGS -std=c++17 -DDAGU_WIFI_HOSTED -DDAGU_MMIO_HOST=1 -c \
+    -I"$REPO/package" -I"$REPO/package/common" -I"$WIFI" \
     "$WIFI/DaguWifiPhaseA.cpp" -o "$OUT/DaguWifiPhaseA.o"
 # shellcheck disable=SC2086
-"$CXX" $SYSROOT_FLAG $PLAIN_FLAGS -std=c++17 -DDAGU_WIFI_HOSTED -c \
-    -I"$REPO/package/common" -I"$WIFI" \
+"$CXX" $SYSROOT_FLAG $PLAIN_FLAGS -std=c++17 -DDAGU_WIFI_HOSTED -DDAGU_MMIO_HOST=1 -c \
+    -I"$REPO/package" -I"$REPO/package/common" -I"$WIFI" \
     "$WIFI/DaguWifiPhaseB.cpp" -o "$OUT/DaguWifiPhaseB.o"
 # shellcheck disable=SC2086
-"$CXX" $SYSROOT_FLAG $PLAIN_FLAGS -std=c++17 -DDAGU_WIFI_HOSTED -c \
-    -I"$REPO/package/common" -I"$WIFI" \
+"$CXX" $SYSROOT_FLAG $PLAIN_FLAGS -std=c++17 -DDAGU_WIFI_HOSTED -DDAGU_MMIO_HOST=1 -c \
+    -I"$REPO/package" -I"$REPO/package/common" -I"$WIFI" \
     "$WIFI/DaguWifiPhaseC.cpp" -o "$OUT/DaguWifiPhaseC.o"
 # shellcheck disable=SC2086
-"$CXX" $SYSROOT_FLAG $PLAIN_FLAGS -std=c++17 -DDAGU_WIFI_HOSTED -c \
-    -I"$REPO/package/common" -I"$WIFI" \
+"$CXX" $SYSROOT_FLAG $PLAIN_FLAGS -std=c++17 -DDAGU_WIFI_HOSTED -DDAGU_MMIO_HOST=1 -c \
+    -I"$REPO/package" -I"$REPO/package/common" -I"$WIFI" \
     "$WIFI/DaguWifiPhaseC2.cpp" -o "$OUT/DaguWifiPhaseC2.o"
 for OBJ in "$OUT/DaguWifiPhaseA.o" "$OUT/DaguWifiPhaseB.o" "$OUT/DaguWifiPhaseC.o" \
            "$OUT/DaguWifiPhaseC2.o"; do

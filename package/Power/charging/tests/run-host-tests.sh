@@ -51,7 +51,7 @@ PRINTFLIKE='-D__printflike(a,b)=__attribute__((format(printf,a,b)))'
 # The kernel build of this archive passes -Wno-unused-parameter (the arbiter's callbacks have fixed
 # signatures); mirror it so the type-check exercises the same warning set the real build does.
 KERNEL_FLAGS="$PRINTFLIKE -Wno-unused-parameter -Wno-c99-designator -Wno-reorder-init-list"
-INCLUDES="-I$REPO/package/common -I$CHG"
+INCLUDES="-I$REPO/package -I$REPO/package/common -I$CHG"
 
 echo "== chg: M5 charging core (encoder, port rows, SDP floor, clamp, SW JEITA, whitelist, plan)"
 # ASan + UBSan: an out-of-bounds plan index or a signed overflow here is the same mistake that would

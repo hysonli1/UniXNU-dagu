@@ -10,7 +10,7 @@
  *                                   (dagu_qcom::CmdDbImage: one mapping, no per-call map/unmap)
  *   dagu_audio_rpmh_vote_adsp()     the ADSP's two proxy corners through the shared RPMh
  *                                   aggregator -- no private TCS, no private slot
- *   dagu_audio_smmu_bypass_adsp()   stream 0x1801 into the shared bypass bank
+ *   dagu_audio_smmu_bypass_adsp()   stream 0x1801 (exact mask 0) via QcomAppsSmmu::AttachBypass
  *
  * Logging is DebugUtil v2 only (TAG_AUDIO / AUDIO_ADSP); all file-scope objects are POD and
  * zero-initialised, so this unit has no static constructor. */
@@ -18,18 +18,16 @@
 #include "DaguRpmhVote.h"
 /* The shared RPMh layer: the AOP database parser, the leased Active TCS slots of APPS RSC DRV-2
  * and the per-client ARC level aggregation. UsbDagu, Media/Audio and Media/Video all vote
- * through this one module; the include resolves as "qcom/DaguRpmh.h" in both builds because
- * scripts/dagu/dagu-media-audio.py and tests/run-host-tests.sh both put package/common on -I. */
-#include "qcom/DaguRpmh.h"
+ * through this one module; the include resolves as "qcom/rpmh/DaguRpmh.h" in both builds because
+ * scripts/dagu/dagu-media-audio.py and tests/run-host-tests.sh both put package/ on -I. */
+#include "qcom/rpmh/DaguRpmh.h"
 #include "../board/DaguAudioBoard.h"
 
 #include <string.h>
 
 #if defined(DAGU_AUDIO_KERNEL)
 #include "DebugUtil/DebugUtil.h"
-
-#include <IOKit/IOLib.h>
-#include <IOKit/IOMemoryDescriptor.h>
+#include "qcom/smmu/QcomAppsSmmu.h"
 #endif
 
 /* ============================================================================================
@@ -69,7 +67,7 @@ static BOOL daguIdEquals(const UINT8 *id, const CHAR8 *name)
 
 /* One entry into *res. The database geometry, the entry field offsets, the zero-padded level
  * table and the "an address of 0 is not a resource" rule now live in the shared parser
- * (dagu_qcom::ParseCmdDbEntry, package/common/qcom/DaguRpmh.cpp), so Audio, UsbDagu and Video
+ * (dagu_qcom::ParseCmdDbEntry, package/qcom/rpmh/DaguRpmh.cpp), so Audio, UsbDagu and Video
  * cannot drift apart on what the AOP published.
  *
  * What stays local is the survey bookkeeping this contract has always reported -- the slave that
@@ -207,122 +205,34 @@ INT32 dagu_audio_cmddb_parse(const UINT8 *db, UINTN bytes, DaguAudioCmdDbInfo *o
 
 namespace {
 
-/* -------------------------------------------------------------------------------------------
- * One uncached physical window. The two pointers are POD, so the file-scope instances below are
- * zero-initialised and contribute no static constructor.
- * ----------------------------------------------------------------------------------------- */
-struct DaguAudioWindow {
-    IOMemoryMap *map;
-    volatile UINT8 *va;
-};
-
-BOOL mapWindow(DaguAudioWindow *window, UINT64 base, UINT64 bytes, IOOptionBits options)
+INT32 mapSmmuStatus(dagu_qcom::QcomSmmuStatus st)
 {
-    /* IOKit signature: IOPhysicalAddress / IOByteCount / IOOptionBits are IOKit's own types. */
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
-        (IOPhysicalAddress)base, (IOByteCount)bytes, kIODirectionNone);
-    if (!memory) return false;
-    window->map = memory->map(options);
-    memory->release();
-    window->va = window->map
-                     ? reinterpret_cast<volatile UINT8 *>(window->map->getVirtualAddress())
-                     : nullptr;
-    return window->va != nullptr;
-}
-
-VOID unmapWindow(DaguAudioWindow *window)
-{
-    if (window->map) window->map->release();
-    window->map = nullptr;
-    window->va = nullptr;
-}
-
-UINT32 windowRd32(volatile UINT8 *base, UINT32 offset)
-{
-    return *reinterpret_cast<volatile UINT32 *>(base + offset);
-}
-
-VOID windowWr32(volatile UINT8 *base, UINT32 offset, UINT32 value)
-{
-    *reinterpret_cast<volatile UINT32 *>(base + offset) = value;
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
-/* -------------------------------------------------------------------------------------------
- * apps-SMMU register map (arm-smmu-v2): IDR0/IDR1 give the stream-match count and the context
- * bank geometry, SMRs live at 0x800, S2CRs at 0xC00, CBAR at 0x1000, CBA2R at 0x1800 and each
- * context bank's SCTLR at (pages + bank) * 4096.
- * ----------------------------------------------------------------------------------------- */
-/* The firmware's apps SMMU, the same window the USB bring-up maps
- * (package/UsbDagu/DaguUsbHw.h:49-50, reserved-memory apps_smmu@15000000). */
-constexpr UINT64 kAppsSmmuBase = 0x15000000ull;
-constexpr UINT64 kAppsSmmuBytes = 0x00100000ull;
-constexpr UINT32 kSmmuIdr0 = 0x20u;
-constexpr UINT32 kSmmuIdr1 = 0x24u;
-constexpr UINT32 kSmmuSmr = 0x800u;
-constexpr UINT32 kSmmuS2cr = 0xC00u;
-constexpr UINT32 kSmmuCbar = 0x1000u;
-constexpr UINT32 kSmmuCba2r = 0x1800u;
-constexpr UINT32 kSmmuSmrEnable = 0x80000000u;
-constexpr UINT32 kSmmuCbarS1TransS2Bypass = 0x10000u;
-constexpr UINT32 kSmmuMaxStreams = 128u;
-constexpr UINT32 kSmmuSidBits = 0x7FFFu;
-constexpr UINT32 kSmmuCbNumber = 0xFFu;
-constexpr UINT32 kSmmuS2crTypeShift = 16u;
-constexpr UINT32 kSmmuS2crTypeMask = 0x3u;
-/* Slot numbers this console must never write even when its SID test would allow it: UFS (2, 3)
- * and display (4) carry masks that make the SID comparison unreliable in a partial boot. */
-constexpr UINT32 kSmmuReservedSlot0 = 2u;
-constexpr UINT32 kSmmuReservedSlot1 = 4u;
-
-/* Streams that belong to another device on this board. Losing the UFS group loses the boot
- * device, the QUP group loses touch, the MDP group loses the panel. 0x05a3 is the QUP wrapper
- * stream the touch/backlight path owns. */
-constexpr UINT16 kSmmuProtectedSids[] = {
-    0x0060u, 0x00E0u, 0x04E0u,                          /* UFS */
-    0x00C0u, 0x04A0u,                                   /* SDC1 */
-    0x0043u, 0x0056u, 0x0076u, 0x05A3u, 0x05B6u,        /* QUP / touch */
-    0x0800u, 0x0820u, 0x0821u, 0x0822u, 0x0C20u, 0x0C21u, 0x0C22u, /* MDP / display */
-};
-
-BOOL smmuSlotReserved(UINT32 slot)
-{
-    return slot >= kSmmuReservedSlot0 && slot <= kSmmuReservedSlot1;
-}
-
-/* true when this stream-match slot names a stream of the protected set (the SMR's mask bits are
- * the don't-care bits, so the comparison has to ignore them too). */
-BOOL smmuProtectedStream(UINT32 smr)
-{
-    const UINT32 mask = (smr >> 16u) & kSmmuSidBits;
-    for (UINT32 p = 0; p < ARRAY_SIZE(kSmmuProtectedSids); ++p) {
-        if (((smr ^ (UINT32)kSmmuProtectedSids[p]) & kSmmuSidBits & ~mask) == 0u) return true;
-    }
-    return false;
-}
-
-/* Leaves the shared bypass bank in bypass state (SCTLR = 0, CBAR.S1_TRANS_S2_BYPASS, CBA2R.VA64
- * = 1) and reports whether it already was. A bank that is translating is never rewritten. */
-INT32 smmuReadyBypassBank(volatile UINT8 *smmu, UINT32 pages, UINT32 bank, BOOL *already)
-{
-    const UINT32 cb = (pages + bank) * 4096u;
-    const UINT32 sctlr = windowRd32(smmu, cb);
-    const UINT32 cbar = windowRd32(smmu, kSmmuCbar + 4u * bank);
-    const UINT32 cba2r = windowRd32(smmu, kSmmuCba2r + 4u * bank);
-
-    *already = (sctlr == 0u) && (cbar == kSmmuCbarS1TransS2Bypass) && (cba2r & 1u) != 0u;
-    if (*already) return DaguAudioSmmuOk;
-    if ((sctlr & 1u) != 0u) return DaguAudioSmmuBusyBank; /* someone is translating here */
-
-    windowWr32(smmu, cb, 0u);
-    windowWr32(smmu, kSmmuCba2r + 4u * bank, 1u);
-    windowWr32(smmu, kSmmuCbar + 4u * bank, kSmmuCbarS1TransS2Bypass);
-    if (windowRd32(smmu, cb) != 0u ||
-        windowRd32(smmu, kSmmuCba2r + 4u * bank) != 1u ||
-        windowRd32(smmu, kSmmuCbar + 4u * bank) != kSmmuCbarS1TransS2Bypass) {
+    switch (st) {
+    case dagu_qcom::QcomSmmuStatus::Ok:
+        return DaguAudioSmmuOk;
+    case dagu_qcom::QcomSmmuStatus::Argument:
+    case dagu_qcom::QcomSmmuStatus::InvalidHandle:
+        return DaguAudioSmmuArgument;
+    case dagu_qcom::QcomSmmuStatus::NoWindow:
+        return DaguAudioSmmuNoWindow;
+    case dagu_qcom::QcomSmmuStatus::UnsupportedGeom:
+    case dagu_qcom::QcomSmmuStatus::ClientPd:
+    case dagu_qcom::QcomSmmuStatus::CacheLock:
+    case dagu_qcom::QcomSmmuStatus::AddressWidth:
+        return DaguAudioSmmuGeometry;
+    case dagu_qcom::QcomSmmuStatus::NoFreeSmr:
+    case dagu_qcom::QcomSmmuStatus::NoFreeBank:
+    case dagu_qcom::QcomSmmuStatus::NotFound:
+        return DaguAudioSmmuNoSlot;
+    case dagu_qcom::QcomSmmuStatus::BusyBank:
+    case dagu_qcom::QcomSmmuStatus::StreamConflict:
+    case dagu_qcom::QcomSmmuStatus::ImmutableProtected:
+        return DaguAudioSmmuBusyBank;
+    case dagu_qcom::QcomSmmuStatus::ReadbackMismatch:
+    case dagu_qcom::QcomSmmuStatus::TlbSyncTimeout:
         return DaguAudioSmmuReadback;
     }
-    return DaguAudioSmmuOk;
+    return DaguAudioSmmuGeometry;
 }
 
 } /* namespace */
@@ -413,152 +323,77 @@ INT32 dagu_audio_smmu_bypass_adsp(DaguAudioSmmuInfo *out)
 {
     DaguAudioSmmuInfo info = {};
     info.sid = DAGU_ADSP_SMMU_SID;
-    info.sidMask = DAGU_ADSP_SMMU_SID_MASK;
-    info.slot = 0xFFFFFFFFu;
+    /* Exact mask 0: SM8250 TZ-virtualised apps_smmu silently drops SMR writes with non-zero MASK. */
+    info.sidMask = 0u;
+    info.slot = dagu_qcom::kSmmuInvalidSlot;
 
-    DaguAudioWindow window = {};
-    if (!mapWindow(&window, kAppsSmmuBase, kAppsSmmuBytes,
-                   kIOMapAnywhere | kIOMapInhibitCache)) {
-        info.rc = DaguAudioSmmuNoWindow;
-        if (out) *out = info;
-        LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "apps_smmu window 0x%llx map failed\n",
-                 (unsigned long long)kAppsSmmuBase);
-        return info.rc;
-    }
-    info.mapped = true;
-    volatile UINT8 *smmu = window.va;
+    dagu_qcom::QcomSmmuBypassReq req{};
+    req.owner = dagu_qcom::QcomSmmuOwner::Audio;
+    req.streamId = DAGU_ADSP_SMMU_SID;
+    /* MUST stay exact mask 0 (not DAGU_ADSP_SMMU_SID_MASK=0x0f): SM8250 TZ apps_smmu drops
+     * non-zero SMR MASK bits. */
+    req.streamMask = 0u;
+    req.keepIfTranslating = FALSE;
+    req.allowReleaseFirmwareExact = FALSE;
 
-    const UINT32 idr0 = windowRd32(smmu, kSmmuIdr0);
-    const UINT32 idr1 = windowRd32(smmu, kSmmuIdr1);
-    info.streams = idr0 & 0xFFu;
-    info.banks = idr1 & 0xFFu;
-    info.pages = 1u << (((idr1 >> 28u) & 7u) + 1u);
-    if (info.streams > kSmmuMaxStreams) info.streams = kSmmuMaxStreams;
+    dagu_qcom::QcomSmmuBypassHandle handle{};
+    const dagu_qcom::QcomSmmuStatus st = dagu_qcom::QcomAppsSmmu::AttachBypass(req, &handle);
 
-    /* The shared bypass bank is the last context bank, which is the one the firmware reserves for
-     * bypass streams (the USB and UFS drivers use the same one). Refuse a geometry this code does
-     * not understand rather than guessing a bank number. */
-    if (info.streams == 0u || info.banks < 2u || info.pages > 128u ||
-        (info.pages + info.banks) * 4096u > 0xD0000u) {
-        info.rc = DaguAudioSmmuGeometry;
-        unmapWindow(&window);
-        if (out) *out = info;
-        LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "apps_smmu geometry streams=%u banks=%u pages=%u\n",
-                 (unsigned)info.streams, (unsigned)info.banks, (unsigned)info.pages);
-        return info.rc;
-    }
-    info.bank = info.banks - 1u;
+    info.rc = mapSmmuStatus(st);
+    info.mapped = (st != dagu_qcom::QcomSmmuStatus::NoWindow);
 
-    /* 1. Does the ADSP's stream already have a slot? A slot matches when the SID agrees on every
-     *    bit the SMR's mask does not declare don't-care (so 0x1800 with mask 0x0f matches 0x1801
-     *    with mask 0x0f, and vice versa). */
-    UINT32 matchSlot = 0xFFFFFFFFu;
-    UINT32 freeSlot = 0xFFFFFFFFu;
-    UINT32 matchSmr = 0u;
-    UINT32 matchS2cr = 0u;
-    for (UINT32 i = 0; i < info.streams; ++i) {
-        if (smmuSlotReserved(i)) continue;
-        const UINT32 smr = windowRd32(smmu, kSmmuSmr + 4u * i);
-        const UINT32 mask = (smr >> 16u) & kSmmuSidBits;
-        if ((smr & kSmmuSmrEnable) == 0u) {
-            if (freeSlot == 0xFFFFFFFFu) freeSlot = i;
-            continue;
-        }
-        /* The protected check comes first: a stream that belongs to the boot device or the
-         * panel is never adopted, even if a wide SMR mask would make it look like ours. */
-        if (smmuProtectedStream(smr)) {
-            info.protectedStreams++;
-            continue;
-        }
-        if (((smr ^ DAGU_ADSP_SMMU_SID) & kSmmuSidBits & ~mask) == 0u) {
-            if (matchSlot == 0xFFFFFFFFu) {
-                matchSlot = i;
-                matchSmr = smr;
-                matchS2cr = windowRd32(smmu, kSmmuS2cr + 4u * i);
-            }
+    dagu_qcom::QcomSmmuGeometry geom{};
+    const dagu_qcom::QcomSmmuStatus geomSt = dagu_qcom::QcomAppsSmmu::GetGeometry(&geom);
+    if (geomSt == dagu_qcom::QcomSmmuStatus::Ok) {
+        info.mapped = true;
+        info.streams = geom.numSmr;
+        info.banks = geom.numCb;
+        info.pages = geom.pages;
+        if (geom.bypassBank != dagu_qcom::kSmmuInvalidBank) {
+            info.bank = geom.bypassBank;
         }
     }
 
-    if (matchSlot != 0xFFFFFFFFu) {
-        const UINT32 bank = matchS2cr & kSmmuCbNumber;
-        const UINT32 type = (matchS2cr >> kSmmuS2crTypeShift) & kSmmuS2crTypeMask;
-        info.slot = matchSlot;
-        info.smr = matchSmr;
-        info.s2cr = matchS2cr;
-        if (type == 0u && bank == info.bank) {
-            /* 2. Already bypassed: reuse it. Only the bank's own state is (re)checked, and a
-             *    bank that is translating is left alone. */
-            const INT32 rc = smmuReadyBypassBank(smmu, info.pages, info.bank, &info.bankReady);
-            info.reused = true;
-            info.bypassed = (rc == DaguAudioSmmuOk);
-            info.rc = rc;
-        } else if (type == 0u && bank < info.banks &&
-                   (windowRd32(smmu, (info.pages + bank) * 4096u) & 1u) == 0u) {
-            /* 3. Pointed at a context bank that is not translating: it is dead, so retarget this
-             *    slot at the shared bypass bank. The bank is prepared first, then S2CR, then SMR
-             *    is left as it is (it already selects this stream). */
-            const INT32 rc = smmuReadyBypassBank(smmu, info.pages, info.bank, &info.bankReady);
-            if (rc != DaguAudioSmmuOk) {
-                info.rc = rc;
-            } else {
-                windowWr32(smmu, kSmmuS2cr + 4u * matchSlot, info.bank);
-                if (windowRd32(smmu, kSmmuS2cr + 4u * matchSlot) != info.bank) {
-                    info.rc = DaguAudioSmmuReadback;
-                } else {
-                    info.s2cr = windowRd32(smmu, kSmmuS2cr + 4u * matchSlot);
-                    info.bypassed = true;
-                    info.rc = DaguAudioSmmuOk;
-                }
-            }
-        } else {
-            /* 4. A live translation owns this stream: the firmware made it and only the firmware
-             *    may change it. Report and leave every register exactly as found. */
-            info.foreign = true;
-            info.rc = DaguAudioSmmuOk;
-        }
-    } else if (freeSlot == 0xFFFFFFFFu) {
-        info.rc = DaguAudioSmmuNoSlot;
+    if (st == dagu_qcom::QcomSmmuStatus::Ok) {
+        info.bypassed = true;
+        info.reused = handle.reused ? true : false;
+        info.foreign = handle.keptFirmware ? true : false;
+        info.bankReady = handle.bankWasReady ? true : false;
+        info.sidMask = handle.streamMask;
+        info.bank = handle.bank;
+        info.slot = handle.slot;
+        info.smr = handle.smr;
+        info.s2cr = handle.s2cr;
+    } else if (handle.conflictSlot != dagu_qcom::kSmmuInvalidSlot) {
+        info.slot = handle.conflictSlot;
+        info.smr = handle.conflictSmr;
+        info.s2cr = handle.conflictS2cr;
+        info.foreign = true;
     } else {
-        /* 5. No slot maps the ADSP stream yet: claim the first free non-reserved slot. S2CR is
-         *    written before SMR, or a live stream would briefly reference an unrelated bank. */
-        const INT32 rc = smmuReadyBypassBank(smmu, info.pages, info.bank, &info.bankReady);
-        if (rc != DaguAudioSmmuOk) {
-            info.rc = rc;
-        } else {
-            /* SMR must name the exact SID with MASK = 0. The TZ-virtualised apps_smmu on
-             * SM8250 silently drops any SMR write whose MASK field is non-zero (Phase C saw
-             * slot=7 bank=73 smr=0x0 s2cr=0x49), so a 0x0f "don't care" group is not writable
-             * here; a precise stream match is what J716fSmmuBypass.h:76 uses as well. */
-            const UINT32 smr = kSmmuSmrEnable | (DAGU_ADSP_SMMU_SID & kSmmuSidBits);
-            info.slot = freeSlot;
-            windowWr32(smmu, kSmmuS2cr + 4u * freeSlot, info.bank);
-            if (windowRd32(smmu, kSmmuS2cr + 4u * freeSlot) != info.bank) {
-                info.rc = DaguAudioSmmuReadback;
-            } else {
-                windowWr32(smmu, kSmmuSmr + 4u * freeSlot, smr);
-                info.smr = windowRd32(smmu, kSmmuSmr + 4u * freeSlot);
-                info.s2cr = windowRd32(smmu, kSmmuS2cr + 4u * freeSlot);
-                /* Enabled, and the SID read back equals the SID asked for (MASK is 0, so
-                 * smrMask is 0 and the comparison degenerates to the exact SID). */
-                const UINT32 smrMask = (info.smr >> 16u) & kSmmuSidBits;
-                const BOOL smrEnabled = (info.smr & kSmmuSmrEnable) != 0u;
-                const BOOL smrMatches =
-                    (((info.smr ^ DAGU_ADSP_SMMU_SID) & kSmmuSidBits & ~smrMask) == 0u);
-                LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP,
-                          "apps_smmu slot=%u bank=%u smr want=0x%x got=0x%x s2cr=0x%x\n",
-                          (unsigned)freeSlot, (unsigned)info.bank, (unsigned)smr,
-                          (unsigned)info.smr, (unsigned)info.s2cr);
-                if (!smrEnabled || !smrMatches) {
-                    info.rc = DaguAudioSmmuReadback;
-                } else {
-                    info.bypassed = true;
-                    info.rc = DaguAudioSmmuOk;
-                }
+        if (handle.slot != dagu_qcom::kSmmuInvalidSlot) info.slot = handle.slot;
+        if (handle.bank != dagu_qcom::kSmmuInvalidBank) info.bank = handle.bank;
+        if (handle.failReg == dagu_qcom::QcomSmmuCbReg::Smr) {
+            info.smr = handle.readVal;
+        } else if (handle.failReg == dagu_qcom::QcomSmmuCbReg::S2cr) {
+            info.s2cr = handle.readVal;
+        }
+    }
+
+    if (geomSt == dagu_qcom::QcomSmmuStatus::Ok) {
+        for (UINT32 i = 0u; i < geom.numSmr; ++i) {
+            dagu_qcom::QcomSmmuSmrInfo smrInfo{};
+            if (dagu_qcom::QcomAppsSmmu::ReadSmrInfo(i, &smrInfo) !=
+                dagu_qcom::QcomSmmuStatus::Ok) {
+                continue;
+            }
+            if (smrInfo.valid && smrInfo.slot != info.slot &&
+                (smrInfo.immutable || (smrInfo.owner != dagu_qcom::QcomSmmuOwner::Free &&
+                                       smrInfo.owner != dagu_qcom::QcomSmmuOwner::Audio))) {
+                info.protectedStreams++;
             }
         }
     }
 
-    unmapWindow(&window);
     if (out) *out = info;
     if (info.rc == DaguAudioSmmuOk) {
         LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP,
@@ -568,13 +403,11 @@ INT32 dagu_audio_smmu_bypass_adsp(DaguAudioSmmuInfo *out)
                   (unsigned)info.bank, info.bypassed ? 1u : 0u, info.reused ? 1u : 0u,
                   info.foreign ? 1u : 0u, (unsigned)info.smr, (unsigned)info.s2cr);
     } else {
-        /* smr/s2cr are printed on the failure path too: the Phase B report of
-         * "rc=-6 slot=7 bank=73 s2cr=0x49" needed the read-back SMR to see that the only
-         * mismatch was the mask-cleared SID bit. */
         LOG_WARN(TAG_AUDIO, AUDIO_ADSP,
-                 "apps_smmu sid=0x%x rc=%d slot=%u bank=%u smr=0x%x s2cr=0x%x\n",
-                 (unsigned)info.sid, (int)info.rc, (unsigned)info.slot, (unsigned)info.bank,
-                 (unsigned)info.smr, (unsigned)info.s2cr);
+                 "apps_smmu sid=0x%x rc=%d status=%s slot=%u bank=%u smr=0x%x s2cr=0x%x\n",
+                 (unsigned)info.sid, (int)info.rc, dagu_qcom::QcomSmmuStatusName(st),
+                 (unsigned)info.slot, (unsigned)info.bank, (unsigned)info.smr,
+                 (unsigned)info.s2cr);
     }
     return info.rc;
 }

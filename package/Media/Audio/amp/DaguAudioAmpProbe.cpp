@@ -4,8 +4,8 @@
  *   bus 0  qupv3_se1_i2c @ 0x00984000  SDA/SCL TLMM 4/5   (NORTH, func 1)  BR @ 0x40, BL @ 0x41
  *   bus 1  qupv3_se3_i2c @ 0x0098C000  SDA/SCL TLMM 119/120 (NORTH, func 1) TL @ 0x41, TR @ 0x43
  *
- * Both engines live in QUPv3 wrap0 and are clocked through GCC 0x52008 (DAGU_VOTE_WRAP0_AUDIO
- * in package/common/qcom/Sm8250Qcom.h). The Android kernel owns these two busses, so the boot
+ * Both engines live in QUPv3 wrap0 and are clocked through GCC 0x52008 (wrap0 fabric + SE1/SE3
+ * in package/qcom/clk/KonaClkTable.h). The Android kernel owns these two busses, so the boot
  * loader already loaded the GENI I2C firmware; this file only re-votes the branches, muxes the
  * pins where they still read as GPIO, and prepares FIFO mode. The same 400 kHz fallback as
  * package/Sensors/dagu/DaguFuelGauge.cpp is kept for the case the engine came up unclocked.

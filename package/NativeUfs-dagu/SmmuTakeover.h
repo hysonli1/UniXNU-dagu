@@ -1,6 +1,74 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Plan before any SMMU write. Interface register facts: ARM SMMUv2.
+// Plan before any SMMU write, plus pure DPU Stage-1 page-table helpers.
+// Interface register facts: ARM SMMUv2 + ARMv8 4 KiB 3-level LPAE.
+#ifndef DAGU_NATIVE_UFS_SMMU_TAKEOVER_H
+#define DAGU_NATIVE_UFS_SMMU_TAKEOVER_H
+
 #include "types.h"
+#include "qcom/smmu/IoSmmuPgtable.h"
+
+namespace dagu_ufs_dpu {
+
+constexpr UINT32 kWindow = 0x10000000U;
+constexpr UINT32 kSlots = 4U;
+constexpr UINT32 kSlotBytes = 32U << 20;
+constexpr UINT32 kSlotTables = kSlotBytes >> 21; /* 16 L3 tables per 32 MiB slot */
+constexpr UINT32 kTotalL3Tables = kSlots * kSlotTables; /* 64 L3 tables */
+constexpr UINT32 kTablePages = 2U + kTotalL3Tables; /* Page 0 = L1, Page 1 = L2, Pages 2..65 = L3 */
+constexpr UINTN kTableBytes = static_cast<UINTN>(kTablePages) * 4096U;
+/* Normal non-cacheable (AttrIdx0 = 0x44), non-shareable, AF, EL1/EL0 RW (0x440). */
+constexpr UINT64 kLeafAttrs = dagu_qcom::kLeafAf | dagu_qcom::kLeafApRwUnpriv;
+
+/* Populate the contiguous 66-page (270,336-byte) DPU Stage-1 4K LPAE page table:
+ *   Page 0 (L1, PA = rootPa):
+ *     - l1[0] = Table -> Page 1 (rootPa + 4096) — real L2 table, NO self-loop cycle (D1-4 #1)
+ *     - l1[2] = 1 GiB identity block covering 0x80000000..0xBFFFFFFF (UEFI scanout 0x9C000000)
+ *     - l1[3] = 1 GiB identity block covering 0xC0000000..0xFFFFFFFF
+ *     - l1[1], l1[4..511] = 0
+ *   Page 1 (L2 = l1 + 512, PA = rootPa + 4096):
+ *     - l2[128..191] = Table -> Pages 2..65 (4 x 32 MiB scanout slots at 0x10000000..0x17FFFFFF)
+ *   Pages 2..65 (l1 + 1024..): zeroed L3 tables populated on demand by FillSlotL3().
+ */
+inline BOOL PopulateTables(UINT64 *tables, UINT64 rootPa)
+{
+  if (!tables || !rootPa || (rootPa & ~dagu_qcom::kPaMask) != 0ULL) return FALSE;
+  const UINTN totalEntries = static_cast<UINTN>(kTablePages) * dagu_qcom::kEntriesPerTable;
+  for (UINTN i = 0; i < totalEntries; ++i) tables[i] = 0ULL;
+
+  UINT64 *l1 = tables;
+  UINT64 *l2 = tables + dagu_qcom::kEntriesPerTable;
+
+  l1[0] = dagu_qcom::MakeTableDesc(rootPa + dagu_qcom::kPageBytes);
+  l1[2] = 0x80000000ULL | kLeafAttrs | dagu_qcom::kDescTypeBlock;
+  l1[3] = 0xC0000000ULL | kLeafAttrs | dagu_qcom::kDescTypeBlock;
+
+  const UINT32 windowL2Base = kWindow >> dagu_qcom::kBlockShift; /* 0x10000000 >> 21 == 128 */
+  for (UINT32 t = 0; t < kTotalL3Tables; ++t) {
+    l2[windowL2Base + t] =
+        dagu_qcom::MakeTableDesc(rootPa + static_cast<UINT64>(2U + t) * dagu_qcom::kPageBytes);
+  }
+  return TRUE;
+}
+
+/* Populate slot (0..kSlots-1)'s L3 table span (16 tables = 8192 entries) and return the L3 base
+ * pointer (or nullptr on invalid/unaligned inputs without modifying any entries). */
+inline UINT64 *FillSlotL3(UINT64 *tables, UINT32 slot, const UINT64 *pages, UINT32 count)
+{
+  if (!tables || slot >= kSlots || count > kSlotBytes / 4096U) return nullptr;
+  if (count > 0U && !pages) return nullptr;
+  for (UINT32 i = 0; i < count; ++i) {
+    if ((pages[i] & dagu_qcom::kPageMask) != 0ULL) return nullptr;
+  }
+  UINT64 *l3 = tables + 1024U + static_cast<UINTN>(slot) * kSlotTables * dagu_qcom::kEntriesPerTable;
+  const UINT32 slotEntries = kSlotTables * dagu_qcom::kEntriesPerTable;
+  for (UINT32 i = 0; i < slotEntries; ++i) {
+    l3[i] = (i < count) ? dagu_qcom::MakePageLeafDesc(pages[i], dagu_qcom::kLeafDpuUnprivNc) : 0ULL;
+  }
+  return l3;
+}
+
+} /* namespace dagu_ufs_dpu */
+
 struct UfsSmmuPlan {
   unsigned slot = 0xffffffffU, bank = 0, pages = 0;
   UINT32 smr = 0, s2cr = 0;
@@ -10,7 +78,7 @@ struct UfsSmmuPlan {
 // ARM IHI 0062D.c sections 1.6 and 3.7: VA64=0 still rejects inputs above
 // 32 bits with SCTLR.M=0. With VA64=1 the bypass range is bounded by all
 // three hardware widths, not TCR2.PASize (which only limits translation).
-static unsigned ufsSmmuAddressBits(unsigned code)
+static inline unsigned ufsSmmuAddressBits(unsigned code)
 {
   switch (code) {
     case 0: return 32; case 1: return 36; case 2: return 40;
@@ -171,3 +239,5 @@ static DpuSmmuPlan planDpuSmmu(unsigned groups, unsigned banks, unsigned pages, 
   p.error = "no free context bank";
   return p;
 }
+
+#endif /* DAGU_NATIVE_UFS_SMMU_TAKEOVER_H */

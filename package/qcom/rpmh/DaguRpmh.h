@@ -3,11 +3,11 @@
  * RSC DRV-2 Active TCS slots, and the per-client ARC level aggregation every driver in this
  * tree votes through.
  *
- * Where it lives. This file IS the module (package/qcom/rpmh, the wave-1 relocation of the old
- * package/common/qcom copy). package/common/qcom/DaguRpmh.h is a three-line forwarder to it, so
- * every existing caller -- UsbDagu, Media/Audio, Media/Video, and the kernel's libDaguCommon.a --
- * keeps its `#include "qcom/DaguRpmh.h"` and immediately links this implementation with no
- * duplicate symbols. Nothing else in the tree names a TCS or maps 0x18220000 / 0x80860000.
+ * Where it lives. This file IS the module (package/qcom/rpmh, built into libDaguQcom.a).
+ * Every caller -- UsbDagu, Bluetooth, Media/Audio and Media/Video -- includes
+ * `#include "qcom/rpmh/DaguRpmh.h"` directly via `-I package` and links this single
+ * implementation with no duplicate symbols. Nothing else in the tree names a TCS or maps
+ * 0x18220000 / 0x80860000.
  *
  * Why it exists. DRV-2 of APPS RSC (0x18220000) exposes exactly TWO Active TCS
  * (qcom,tcs-config = <2 2 0 3 1 3 3 1>: ACTIVE_TCS 2). Through v150 three modules each

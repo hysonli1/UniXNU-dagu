@@ -246,7 +246,7 @@ def main():
     # collectors reach the shared SoC layer through package/qcom (qcom/clk, qcom/geni, qcom/pinctrl), whose
     # headers include "mmio/DaguMmio.h"/"DaguMmio.h" out of package/common and package/common/mmio, and each
     # Sensors subdirectory supplies its own headers. package/Backlight is deliberately gone: no Sensors source
-    # includes package/Backlight's GENI header or the package/common/qcom transition shim any more -- the GCC vote, the
+    # includes package/Backlight's GENI header any more -- the GCC vote, the
     # pads and the I2C transactions are libDaguQcom.a's (QcomClk, QcomTlmm, QcomGeniI2cBus).
     # DaguSensorHid.cpp includes <IOKit/hid/IOHIDDevice.h>, which no XNU export header provides: it is
     # the 21H461 declaration dagu-gop-display.py generates from this board's own kernel audit. It must

@@ -498,6 +498,10 @@ def main():
     # are checked by path so a moved package/common fails loudly instead of "file not found".
     if not (common / "types.h").is_file():
         raise SystemExit(f"{common / 'types.h'} missing: package/common owns the project types")
+    for shared in ("package/qcom/smmu/QcomAppsSmmu.h",
+                   "package/qcom/smmu/IoSmmuPgtable.h"):
+        if not (device / shared).is_file():
+            raise SystemExit(f"{shared} missing: Apps SMMU and LPAE helpers live in package/qcom/smmu")
     tags = common / DEBUG_TAGS
     if not tags.is_file():
         raise SystemExit(f"{tags} missing: the archive logs through DebugUtil v2")
@@ -516,8 +520,9 @@ def main():
     if abi_problems:
         raise SystemExit("; ".join(abi_problems))
     # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h"; the
-    # module's own three headers come from package/Wifi. package/ itself is on the path because the
-    # board glue includes "Wifi/DaguWifiPhaseA.h" (DaguDisplayGlue.cpp / DaguUsbCdc.cpp).
+    # module's own headers come from package/Wifi. package/ itself is on the path so Wi-Fi includes
+    # the shared Apps SMMU controller ("qcom/smmu/QcomAppsSmmu.h", linked once in libDaguQcom.a)
+    # and the board glue includes "Wifi/DaguWifiPhaseA.h" (DaguDisplayGlue.cpp / DaguUsbCdc.cpp).
     includes = []
     if include_dir is not None:
         # The library's own ABI headers, so this archive sees exactly what the library was compiled

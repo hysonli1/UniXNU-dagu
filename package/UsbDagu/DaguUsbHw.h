@@ -10,7 +10,7 @@
 //   hsphy@88e3000          "qcom,usb-hsphy-snps-femto", vdd/vdda18/vdda33 = pm8150_l5/l12/l2
 //   ssphy@88e8000          vdd = pm8150_l18, core-supply = pm8150_l9
 //   qcom,msm-eud@ff0000    reg 0x88e0000 0x2000 | 0x88e2000 0x1000, "qcom,secure-eud-en"
-//   apps-smmu@15000000     reg 0x15000000 0x100000, "qcom,skip-init"
+//   apps-smmu              owned by package/qcom/smmu/QcomAppsSmmu.{h,cpp}
 //   rsc@18200000           drv-0/1/2 0x18200000/0x18210000/0x18220000, tcs-offset 0xd00
 //   reserved-memory@80860000  "qcom,cmd-db", 0x20000 bytes
 //   qcom,msm-imem@146bf000  restart_reason@65c (0x77665500 = bootloader)
@@ -44,32 +44,8 @@
 // ssusb@a600000 -> iommus = <&apps_smmu 0x00 0x00>: stream id 0, mask 0.
 #define DAGU_USB0_SMMU_SID 0x0000u
 
-// apps-smmu@15000000 -> reg[0] "base". 1 MiB covers the IDR/SMR/S2CR/CB registers and the
-// 128-entry context-bank table this board's firmware leaves configured ("qcom,skip-init").
-#define DAGU_APPS_SMMU_BASE 0x15000000ULL
-#define DAGU_APPS_SMMU_SIZE 0x00100000ULL
-
-// apps-smmu GR0 stream-mapping file (refs/dagu/Xiaomi_Kernel_OpenSource/drivers/iommu/
-// arm-smmu-regs.h:108-116,130-166):
-//   ARM_SMMU_GR0_IDR0 = 0x20, IDR1 = 0x24
-//   ARM_SMMU_GR0_SMR(n)  = 0x800 + (n << 2)   SMR_VALID = BIT(31), MASK = bits[30:16], SID = bits[14:0]
-//   ARM_SMMU_GR0_S2CR(n) = 0xc00 + (n << 2)   TYPE = bits[17:16] (0 trans, 1 bypass, 2 fault),
-//                                             CBNDX = bits[7:0]
-// The context-bank page arithmetic (a bank's page is (pages + bank) * 4 KiB, CBAR at +0x1000 and
-// CBA2R at +0x1800 inside the GR1 half) is the one this driver already uses to reach the bypass
-// bank; naming it here keeps the teardown readback and the restore from drifting from the writes.
-#define DAGU_SMMU_IDR0 0x0020u
-#define DAGU_SMMU_IDR1 0x0024u
-#define DAGU_SMMU_SMR(n) (0x0800u + ((n) * 0x04u))
-#define DAGU_SMMU_S2CR(n) (0x0C00u + ((n) * 0x04u))
-#define DAGU_SMMU_SMR_VALID (1u << 31)
-#define DAGU_SMMU_SMR_MASK_MASK 0x7FFFu
-#define DAGU_SMMU_SID_MASK 0x7FFFu
-#define DAGU_SMMU_S2CR_TYPE_MASK 0x3u
-#define DAGU_SMMU_S2CR_CBNDX_MASK 0xFFu
-#define DAGU_SMMU_CBAR(bank) (0x1000u + ((bank) * 0x04u))
-#define DAGU_SMMU_CBA2R(bank) (0x1800u + ((bank) * 0x04u))
-#define DAGU_SMMU_CB_PAGE(pages, bank) (((pages) + (bank)) * 0x1000u)
+// Apps SMMU MMIO window and register map are owned exclusively by the single-authority
+// controller in package/qcom/smmu/QcomAppsSmmu.{h,cpp}; USB0 only names its DT SID above.
 
 // hsphy@88e3000 -> reg[0] "hsusb_phy_base" 0x110 bytes. Map one page.
 // NEVER map or read 0x088e2000..0x088e2fff: that is "eud_mode_mgr2" inside the
@@ -88,7 +64,7 @@
 
 // reserved-memory@80860000, compatible "qcom,cmd-db" (the AOP's resource database). Kept here as
 // the board's DT fact; the window is mapped, validated and parsed by the shared RPMh module
-// (package/common/qcom/DaguRpmh.h, dagu_qcom::kCmdDbPhys), never by this driver.
+// (package/qcom/rpmh/DaguRpmh.h, dagu_qcom::kCmdDbPhys), never by this driver.
 #define DAGU_CMD_DB_BASE 0x80860000ULL
 #define DAGU_CMD_DB_SIZE 0x00020000ULL
 // rsc@18200000 -> reg[2] "drv-2". qcom,drv-id = 2, so this is the DRV the AP drives.
@@ -102,7 +78,7 @@
 // There is deliberately NO "the console's Active TCS" constant here any more. v150 pinned USB
 // to TCS 0 while Media/Audio pinned its ADSP vote to TCS 1: two slots, two hard-coded owners,
 // and a third client (Media/Video's IRIS2 corners) with nowhere to go. Both Active slots are
-// now leased per transaction by package/common/qcom/DaguRpmh.cpp, which also owns the register
+// now leased per transaction by package/qcom/rpmh/DaguRpmh.cpp, which also owns the register
 // sequence -- so this driver has no TCS number at all.
 //
 // DRV_PRNT_CHLD_CONFIG (rpmh-rsc.c) is read back into the command level index, so a

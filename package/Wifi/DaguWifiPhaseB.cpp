@@ -7,14 +7,11 @@
 //
 //   1. gate       Phase A's *record* must say "stage DONE, no error, link up, ep 0x110117CB".
 //                 Nothing is mapped or written before that check passes.
-//   2. map        TLMM (rollback only), PARF, DBI, iATU, config space, apps-SMMU.
-//   3. SMMU read  sCR0/sACR/ID0-2, then every SMR/S2CR and every CBAR/SCTLR/TTBR0. Pure reads.
-//                 CLIENTPD must be clear (the SMMU is serving UFS); CACHE_LOCK is cleared if set,
-//                 because otherwise SMR writes are silently dropped. A bank is then chosen from the
-//                 *tail* of the range that nothing routes to, nothing translates through, and that
-//                 owns no page table -- not from the range that reads all-zero, because on this
-//                 block an untouched bank reads CBAR 0x00010000 / SCTLR 0xE0 and never zero. The top
-//                 bank is left alone: it is the storage/display shared bypass bank.
+//   2. map        TLMM (rollback only), PARF, DBI, iATU, config space (apps-SMMU is mapped and
+//                 owned exclusively by package/qcom/smmu/QcomAppsSmmu).
+//   3. SMMU read  QcomAppsSmmu::Adopt() + read-only geometry/SMR/CB scan for bank-scan diagnostics.
+//                 CLIENTPD must be clear (the SMMU is serving UFS); CACHE_LOCK is cleared atomically
+//                 by QcomAppsSmmu when installing the domain.
 //   4. hash       PARF BDF->SID for BDF 0x0100 (CRC8 index 0x15), value 0x01000100. The table is
 //                 per-RC scratch SRAM that nothing clears at power-on, so the order is the
 //                 reference order: read slot 0x15 for the record, zero all 256 slots, clear the
@@ -22,12 +19,12 @@
 //                 previous boot stage left behind is *not* an option -- that was berr=-24.
 //   5. tables     B-2 only: one contiguous pool, one identity map for the DMA arena, cleaned to the
 //                 point of coherency before the walker can see it.
-//   6. context    CBAR/CBA2R, then TTBCR2/TTBCR/TTBR0/TTBR1/MAIR/FSR/SCTLR, then ACTLR.CPRE,
-//                 then a CB-local TLBIALL. SCTLR.M is the last write of the image.
-//   7. route      S2CR first, SMR second (the reverse leaves the SID briefly pointing at cbndx 0),
-//                 read both back, then TLBIALLNSNH + a status poll. If the SMR write does not stick
-//                 the PCIe TBU is halted, the write retried, and the TBU released again -- never
-//                 left halted, because that would stop translation for the whole PCIe segment.
+//   6. context &  Delegated to QcomAppsSmmu::CreateTranslateDomain() (B-2) / AttachBypass() (B-1):
+//   7. route      CBAR/CBA2R/TTBCR2/TTBCR/TTBR0/TTBR1/MAIR/FSR/SCTLR, post-enable ACTLR.CPRE clear
+//                 (MMU-500 errata 841119/826419), pre/post readback validation, localized per-bank
+//                 TLBI+TLBSYNC (never global GR0_TLBIALLNSNH), S2CR-before-SMR route install, and
+//                 atomic rollback on failure. If the SMR write does not stick, the PCIe TBU is
+//                 halted, the QcomAppsSmmu call retried, and the TBU released unconditionally.
 //   8. bar        size probe, BAR0 = 0x61000004, MEM_SPACE only (BUS_MASTER stays clear until
 //                 Phase C), iATU region 1, DBI MEM_BASE_LIMIT.
 //   9. mhi        map BAR0 and read REGLEN first, then the rest; everything is judged by a pure
@@ -54,6 +51,8 @@
 // cannot reach another bus: the table lives in PCIe0's own PARF at 0x01C02000 and indexes only the
 // requester IDs of this RC -- and the RC's own entry would encode to 0x00000000, i.e. nothing.
 #include "DaguWifiPhaseB.h"
+
+#include "qcom/smmu/QcomAppsSmmu.h"
 
 #if !defined(DAGU_WIFI_HOSTED)
 
@@ -101,11 +100,63 @@ inline VOID regWrite(const DaguWifiHal *hal, volatile UINT32 *base, UINT32 offse
     }
 }
 
-inline VOID regWrite64(const DaguWifiHal *hal, volatile UINT32 *base, UINT32 offset, UINT64 value)
+#if defined(DAGU_WIFI_HOSTED)
+// Host-test bridge: bind QcomAppsSmmu's injectable MMIO backend to the test's fake DaguWifiHal
+// SMMU window for the duration of one daguWifiPhaseBRun() call, and reset it on every exit.
+struct HostSmmuIoCtx {
+    const DaguWifiHal *hal;
+    volatile UINT32   *base;
+};
+
+UINT32 hostSmmuRd32(VOID *ctx, UINT32 offset)
 {
-    regWrite(hal, base, offset, (UINT32)(value & 0xFFFFFFFFu));
-    regWrite(hal, base, offset + 4u, (UINT32)(value >> 32));
+    const HostSmmuIoCtx *io = static_cast<const HostSmmuIoCtx *>(ctx);
+    return regRead(io->hal, io->base, offset);
 }
+
+VOID hostSmmuWr32(VOID *ctx, UINT32 offset, UINT32 value)
+{
+    const HostSmmuIoCtx *io = static_cast<const HostSmmuIoCtx *>(ctx);
+    regWrite(io->hal, io->base, offset, value);
+}
+
+struct HostSmmuIoGuard {
+    HostSmmuIoCtx ioCtx;
+    BOOL          bound;
+
+    HostSmmuIoGuard() : bound(false)
+    {
+        ioCtx.hal = nullptr;
+        ioCtx.base = nullptr;
+    }
+
+    BOOL bind(const DaguWifiHal *hal, volatile UINT32 *base)
+    {
+        dagu_qcom::QcomAppsSmmu::ResetForTest();
+        ioCtx.hal = hal;
+        ioCtx.base = base;
+        dagu_qcom::QcomAppsSmmuIo io{};
+        io.ctx = &ioCtx;
+        io.rd32 = hostSmmuRd32;
+        io.wr32 = hostSmmuWr32;
+        if (dagu_qcom::QcomAppsSmmu::BindHostIo(&io) != dagu_qcom::QcomSmmuStatus::Ok) {
+            return false;
+        }
+        bound = true;
+        return true;
+    }
+
+    VOID release()
+    {
+        if (bound) {
+            dagu_qcom::QcomAppsSmmu::ResetForTest();
+            bound = false;
+        }
+    }
+
+    ~HostSmmuIoGuard() { release(); }
+};
+#endif /* DAGU_WIFI_HOSTED */
 
 // ---------------------------------------------------------------------------------------------
 // Mappings. One flag and one base pointer per window; every window is unmapped on every exit.
@@ -172,20 +223,6 @@ BOOL zeroWords(volatile UINT32 *base, UINT32 bytes)
     return true;
 }
 
-// Poll until `bit` is clear. Used for sTLBGSTATUS.GSACTIVE and CBn.TLBSTATUS.SACTIVE -- both are
-// "the invalidate has drained" bits, and both are direct registers (never the command queue).
-BOOL pollBitClear(const DaguWifiHal *hal, volatile UINT32 *base, UINT32 offset, UINT32 bit,
-                  UINT32 polls, UINT32 delayUs)
-{
-    for (UINT32 i = 0u; i < polls; i++) {
-        if ((regRead(hal, base, offset) & bit) == 0u) {
-            return true;
-        }
-        hal->delayUs(hal->ctx, delayUs);
-    }
-    return (regRead(hal, base, offset) & bit) == 0u;
-}
-
 BOOL pollBitSet(const DaguWifiHal *hal, volatile UINT32 *base, UINT32 offset, UINT32 bit,
                 UINT32 polls)
 {
@@ -202,21 +239,40 @@ BOOL pollBitSet(const DaguWifiHal *hal, volatile UINT32 *base, UINT32 offset, UI
 // Context-bank image access. One sweep, in the order the sequence writes the registers, shared by
 // the two comparisons and by the `bctx` diagnostic -- a line that re-read a register could report a
 // value the failing check never saw, which is exactly the confusion `bstg=5 berr=-28` arrived in.
+// All Apps SMMU reads go exclusively through the single-authority QcomAppsSmmu controller.
 
-VOID readCbImage(const DaguWifiHal *hal, volatile UINT32 *smmu, UINT32 cb, UINT32 bank,
-                 DaguWifiCbImage *img)
+VOID readCbImageFromSmmu(UINT32 cbBaseOff, UINT32 bank, DaguWifiCbImage *img)
 {
-    img->cba2r = regRead(hal, smmu, DAGU_WIFI_SMMU_CBA2R_BASE + 4u * bank);
-    img->cbar = regRead(hal, smmu, DAGU_WIFI_SMMU_CBAR_BASE + 4u * bank);
-    img->ttbcr2 = regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBCR2);
-    img->ttbcr = regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBCR);
-    // TTBR0 is 64-bit on the wire (that is what CBA2R.RW64 buys); the low pair first, the way the
-    // walker would see it.
-    img->ttbr0 = ((UINT64)regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBR0 + 4u) << 32) |
-                 (UINT64)regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBR0);
-    img->mair0 = regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_S1_MAIR0);
-    img->mair1 = regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_S1_MAIR1);
-    img->sctlr = regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_SCTLR);
+    const UINT32 cb = cbBaseOff + bank * (UINT32)dagu_qcom::kPageBytes;
+    dagu_qcom::QcomSmmuCbInfo cbInfo{};
+
+    (VOID)dagu_qcom::QcomAppsSmmu::ReadCbInfo(bank, &cbInfo);
+    img->cba2r = cbInfo.cba2r;
+    img->cbar = cbInfo.cbar;
+    img->ttbcr2 = 0u;
+    img->ttbcr = 0u;
+    img->ttbr0 = cbInfo.ttbr0;
+    img->mair0 = 0u;
+    img->mair1 = 0u;
+    img->sctlr = cbInfo.sctlr;
+    (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(cb + dagu_qcom::kSmmuCbTtbcr2, &img->ttbcr2);
+    (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(cb + dagu_qcom::kSmmuCbTtbcr, &img->ttbcr);
+    (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(cb + dagu_qcom::kSmmuCbMair0, &img->mair0);
+    (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(cb + dagu_qcom::kSmmuCbMair1, &img->mair1);
+}
+
+UINT32 mapQcomCbRegToWifi(dagu_qcom::QcomSmmuCbReg reg)
+{
+    switch (reg) {
+    case dagu_qcom::QcomSmmuCbReg::Cba2r:  return DAGU_WIFI_CB_REG_CBA2R;
+    case dagu_qcom::QcomSmmuCbReg::Cbar:   return DAGU_WIFI_CB_REG_CBAR;
+    case dagu_qcom::QcomSmmuCbReg::Ttbcr2: return DAGU_WIFI_CB_REG_TTBCR2;
+    case dagu_qcom::QcomSmmuCbReg::Ttbcr:  return DAGU_WIFI_CB_REG_TTBCR;
+    case dagu_qcom::QcomSmmuCbReg::Ttbr0:  return DAGU_WIFI_CB_REG_TTBR0;
+    case dagu_qcom::QcomSmmuCbReg::Mair0:  return DAGU_WIFI_CB_REG_MAIR0;
+    case dagu_qcom::QcomSmmuCbReg::Sctlr:  return DAGU_WIFI_CB_REG_SCTLR;
+    default:                               return DAGU_WIFI_CB_REG_NONE;
+    }
 }
 
 // Publish a sweep on the record. The single-register fields the summary line and the console already
@@ -369,16 +425,16 @@ BOOL buildStage1Tables(PtPool &pool, const UINT64 *segPa, UINT32 segs, UINT32 se
         UINT64 va = vaBaseSeg;
 
         for (UINT64 pa = segPa[s]; pa < end; pa += DAGU_WIFI_PT_PAGE_BYTES, va += DAGU_WIFI_PT_PAGE_BYTES) {
-            const UINT32 l1 = daguWifiPtL1Index(va);
-            const UINT32 l2 = daguWifiPtL2Index(va);
-            const UINT32 l3 = daguWifiPtL3Index(va);
+            const UINT32 l1 = dagu_qcom::L1Index(va) & DAGU_WIFI_PT_L1_INDEX_MASK;
+            const UINT32 l2 = dagu_qcom::L2Index(va);
+            const UINT32 l3 = dagu_qcom::L3Index(va);
 
             if (l2Table[l1] == none) {
                 if (nextTable >= pool.count) {
                     return false;
                 }
                 l2Table[l1] = nextTable++;
-                const UINT64 desc = daguWifiPtTableDesc(pool.pa[l2Table[l1]]);
+                const UINT64 desc = dagu_qcom::MakeTableDesc(pool.pa[l2Table[l1]]);
                 pool.page[0][l1 * 2u] = (UINT32)(desc & 0xFFFFFFFFu);
                 pool.page[0][l1 * 2u + 1u] = (UINT32)(desc >> 32);
             }
@@ -400,12 +456,12 @@ BOOL buildStage1Tables(PtPool &pool, const UINT64 *segPa, UINT32 segs, UINT32 se
                 l3Table[l3Count] = l3Index;
                 l3Count++;
 
-                const UINT64 desc = daguWifiPtTableDesc(pool.pa[l3Index]);
+                const UINT64 desc = dagu_qcom::MakeTableDesc(pool.pa[l3Index]);
                 pool.page[l2Table[l1]][l2 * 2u] = (UINT32)(desc & 0xFFFFFFFFu);
                 pool.page[l2Table[l1]][l2 * 2u + 1u] = (UINT32)(desc >> 32);
             }
 
-            const UINT64 leaf = daguWifiPtLeaf(pa);
+            const UINT64 leaf = dagu_qcom::MakePageLeafDesc(pa, dagu_qcom::kLeafGpuUnpriv);
             pool.page[l3Index][l3 * 2u] = (UINT32)(leaf & 0xFFFFFFFFu);
             pool.page[l3Index][l3 * 2u + 1u] = (UINT32)(leaf >> 32);
         }
@@ -502,8 +558,11 @@ struct BCtx {
     UINT32                arenaRequest;
     BWindows             *w;
     DaguWifiPhaseBResult *out;
-    BOOL                  routeInstalled;
-    BOOL                  cbProgrammed;
+    BOOL                  smmuReady;
+    BOOL                  smmuTranslateActive;
+    dagu_qcom::QcomSmmuTranslateHandle smmuHandle;
+    BOOL                  smmuBypassActive;
+    dagu_qcom::QcomSmmuBypassHandle    smmuBypassHandle;
     BOOL                  barTouched;
     BOOL                  atuInstalled;
     // Every allocation the run owns, in the one place the rollback can reach it. The pool is a list
@@ -756,29 +815,18 @@ struct BCtx {
     // phase-b-design.md §8.1, in order: unroute -> unbar -> unatu -> unpin -> release -> unmap.
     INT32 fail(UINT32 stage, INT32 error)
     {
-        volatile UINT32 *smmu = w->va[DAGU_WIFI_WIN_SMMU];
-
         out->stage = stage;
         out->error = error;
 
-        if (routeInstalled && (smmu != nullptr)) {
-            regWrite(hal, smmu, DAGU_WIFI_SMMU_SMR_BASE + 4u * out->smrSlot, 0u);
-            regWrite(hal, smmu, DAGU_WIFI_SMMU_S2CR_BASE + 4u * out->smrSlot, 0u);
-            regWrite(hal, smmu, DAGU_WIFI_SMMU_TLBIALLNSNH, 0u);
-            (VOID)pollBitClear(hal, smmu, DAGU_WIFI_SMMU_TLBGSTATUS,
-                               DAGU_WIFI_SMMU_TLBGSTATUS_GSACTIVE, DAGU_WIFI_SMMU_TLB_POLLS,
-                               DAGU_WIFI_SMMU_TLB_POLL_US);
+        // Tear down the Apps SMMU route and restore/disable the context bank exclusively through
+        // QcomAppsSmmu before resetting the endpoint or freeing page tables/arena memory.
+        if (smmuTranslateActive) {
+            (VOID)dagu_qcom::QcomAppsSmmu::DestroyTranslateDomain(&smmuHandle);
+            smmuTranslateActive = false;
         }
-        // "Leave no dirty state": with the route gone nothing can reach this bank, but a CB left
-        // with SCTLR.M=1 and TTBR0 pointing at memory the rollback is about to free would be a
-        // landmine for whoever takes the bank next. Disable it while it is still ours.
-        if (cbProgrammed && (smmu != nullptr)) {
-            const UINT32 cb = out->cbBaseOff + out->bank * DAGU_WIFI_PT_PAGE_BYTES;
-            regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_SCTLR, 0u);
-            regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBR0, 0u);
-            regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBR0 + 4u, 0u);
-            regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_S1_TLBIALL, 0u);
-            regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TLBSYNC, 0u);
+        if (smmuBypassActive) {
+            (VOID)dagu_qcom::QcomAppsSmmu::DetachBypass(&smmuBypassHandle);
+            smmuBypassActive = false;
         }
         if (barTouched) {
             volatile UINT32 *cfg = w->va[DAGU_WIFI_WIN_CFG];
@@ -794,8 +842,8 @@ struct BCtx {
         }
         holdEndpointInReset(hal, w);
         releaseAlloc();
-        if (smmu != nullptr) {
-            out->gfsr = regRead(hal, smmu, DAGU_WIFI_SMMU_GFSR);
+        if (smmuReady) {
+            (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegGfsr, &out->gfsr);
         }
         unmapAll(hal, w);
         return error;
@@ -850,14 +898,18 @@ INT32 daguWifiPhaseBRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
 
     BWindows w;
     windowsClear(&w);
+#if defined(DAGU_WIFI_HOSTED)
+    HostSmmuIoGuard smmuGuard;
+#endif
 
     BCtx ctx;
     ctx.hal = hal;
     ctx.arenaRequest = arenaRequest;
     ctx.w = &w;
     ctx.out = out;
-    ctx.routeInstalled = false;
-    ctx.cbProgrammed = false;
+    ctx.smmuReady = false;
+    ctx.smmuTranslateActive = false;
+    ctx.smmuBypassActive = false;
     ctx.barTouched = false;
     ctx.atuInstalled = false;
     ctx.pool.count = 0u;
@@ -875,29 +927,57 @@ INT32 daguWifiPhaseBRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
     }
 
     // ---- 1. Windows -------------------------------------------------------------------------
+    // In kernel builds, Apps SMMU is mapped and owned exclusively by package/qcom/smmu/QcomAppsSmmu;
+    // package/Wifi never maps its MMIO window directly. Host tests bind QcomAppsSmmu::BindHostIo()
+    // to the fake HAL's DAGU_WIFI_WIN_SMMU backing store so the real QcomAppsSmmu code runs end-to-end.
     if (!mapWindow(hal, &w, DAGU_WIFI_WIN_TLMM,
                    DAGU_WIFI_TLMM_BASE + DAGU_WIFI_TLMM_NORTH, DAGU_WIFI_TLMM_NORTH_SIZE, false) ||
         !mapWindow(hal, &w, DAGU_WIFI_WIN_PARF, DAGU_WIFI_PARF_BASE, DAGU_WIFI_PARF_SIZE, false) ||
         !mapWindow(hal, &w, DAGU_WIFI_WIN_DBI, DAGU_WIFI_DBI_BASE, DAGU_WIFI_DBI_SIZE, false) ||
         !mapWindow(hal, &w, DAGU_WIFI_WIN_ATU, DAGU_WIFI_ATU_BASE, DAGU_WIFI_ATU_SIZE, false) ||
-        !mapWindow(hal, &w, DAGU_WIFI_WIN_CFG, DAGU_WIFI_CFG_BASE, DAGU_WIFI_CFG_SIZE, false) ||
-        !mapWindow(hal, &w, DAGU_WIFI_WIN_SMMU, DAGU_WIFI_SMMU_BASE, DAGU_WIFI_SMMU_SIZE, false)) {
+        !mapWindow(hal, &w, DAGU_WIFI_WIN_CFG, DAGU_WIFI_CFG_BASE, DAGU_WIFI_CFG_SIZE, false)) {
         return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_MAP);
     }
-    volatile UINT32 *smmu = w.va[DAGU_WIFI_WIN_SMMU];
+#if defined(DAGU_WIFI_HOSTED)
+    if (!mapWindow(hal, &w, DAGU_WIFI_WIN_SMMU, dagu_qcom::kAppsSmmuBase, DAGU_WIFI_SMMU_SIZE,
+                   false) ||
+        !smmuGuard.bind(hal, w.va[DAGU_WIFI_WIN_SMMU])) {
+        return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_MAP);
+    }
+#endif
     volatile UINT32 *parf = w.va[DAGU_WIFI_WIN_PARF];
     volatile UINT32 *dbi = w.va[DAGU_WIFI_WIN_DBI];
     volatile UINT32 *atu = w.va[DAGU_WIFI_WIN_ATU];
     volatile UINT32 *cfg = w.va[DAGU_WIFI_WIN_CFG];
 
     // ---- 2. apps-SMMU: first read (pure), then the bank choice ------------------------------
+    // Delegate read-only discovery, geometry, and bank/SMR inspection to QcomAppsSmmu.
     out->stage = DAGU_WIFI_B_STAGE_SMMU;
-    out->scr0 = regRead(hal, smmu, DAGU_WIFI_SMMU_SCR0);
-    out->acr = regRead(hal, smmu, DAGU_WIFI_SMMU_ACR);
-    out->idr0 = regRead(hal, smmu, DAGU_WIFI_SMMU_ID0);
-    out->idr1 = regRead(hal, smmu, DAGU_WIFI_SMMU_ID1);
-    out->idr2 = regRead(hal, smmu, DAGU_WIFI_SMMU_ID2);
-    out->gfsr = regRead(hal, smmu, DAGU_WIFI_SMMU_GFSR);
+    const dagu_qcom::QcomSmmuStatus adoptSt = dagu_qcom::QcomAppsSmmu::Adopt();
+    if (adoptSt == dagu_qcom::QcomSmmuStatus::NoWindow) {
+        return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_MAP);
+    }
+    ctx.smmuReady = true;
+    if (adoptSt != dagu_qcom::QcomSmmuStatus::Ok) {
+        (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegScr0, &out->scr0);
+        (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegAcr, &out->acr);
+        (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegIdr0, &out->idr0);
+        (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegIdr1, &out->idr1);
+        (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegIdr2, &out->idr2);
+        (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegGfsr, &out->gfsr);
+        return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_SMMU);
+    }
+
+    dagu_qcom::QcomSmmuGeometry geom{};
+    if (dagu_qcom::QcomAppsSmmu::GetGeometry(&geom) != dagu_qcom::QcomSmmuStatus::Ok) {
+        return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_SMMU);
+    }
+    out->scr0 = geom.scr0;
+    out->acr = geom.acr;
+    out->idr0 = geom.idr0;
+    out->idr1 = geom.idr1;
+    out->idr2 = geom.idr2;
+    (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegGfsr, &out->gfsr);
 
     DaguWifiSmmuCaps caps;
     if (!daguWifiSmmuDecodeCaps(out->idr0, out->idr1, out->idr2, &caps)) {
@@ -913,39 +993,35 @@ INT32 daguWifiPhaseBRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
     if ((out->scr0 & DAGU_WIFI_SMMU_SCR0_CLIENTPD) != 0u) {
         return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_SMMU);
     }
-    // CACHE_LOCK makes SMR/S2CR writes silently disappear (arm-smmu-regs.h:95, and the GPU's own
-    // "SMR reads back 0" accident). Clear it, then require the clear to have taken.
-    if ((out->acr & DAGU_WIFI_SMMU_ACR_CACHE_LOCK) != 0u) {
-        regWrite(hal, smmu, DAGU_WIFI_SMMU_ACR, out->acr & ~DAGU_WIFI_SMMU_ACR_CACHE_LOCK);
-        out->acr = regRead(hal, smmu, DAGU_WIFI_SMMU_ACR);
-        if ((out->acr & DAGU_WIFI_SMMU_ACR_CACHE_LOCK) != 0u) {
-            return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_SMMU);
-        }
-        out->cacheLockCleared = true;
-    }
+    // Record whether CACHE_LOCK was initially set; QcomAppsSmmu clears it atomically under lock
+    // when creating/attaching the domain in stages 5/6 (zero SMMU writes during Stage 2 scan).
+    const BOOL hadCacheLock = ((out->acr & DAGU_WIFI_SMMU_ACR_CACHE_LOCK) != 0u);
 
     DaguWifiSmmuScan scan;
     daguWifiSmmuScanReset(&scan, out->numSmr, out->numCb);
     for (UINT32 slot = 0u; slot < out->numSmr; slot++) {
-        const UINT32 smr = regRead(hal, smmu, DAGU_WIFI_SMMU_SMR_BASE + 4u * slot);
-        const UINT32 s2cr = regRead(hal, smmu, DAGU_WIFI_SMMU_S2CR_BASE + 4u * slot);
-        daguWifiSmmuScanSmr(&scan, slot, smr);
+        dagu_qcom::QcomSmmuSmrInfo smrInfo{};
+        if (dagu_qcom::QcomAppsSmmu::ReadSmrInfo(slot, &smrInfo) != dagu_qcom::QcomSmmuStatus::Ok) {
+            return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_SMMU);
+        }
+        daguWifiSmmuScanSmr(&scan, slot, smrInfo.smr);
         // The bank is claimed by the *pair*, not by a valid SMR: a TRANSLATE S2CR names a bank even
         // while its SMR is still invalid (Linux installs S2CR first), so the ownership test cannot
         // depend on VALID. ScanS2cr() still runs for the VALID entries because it also counts the
         // FAULT ones for the log.
-        daguWifiSmmuScanS2crAny(&scan, s2cr);
-        if ((smr & DAGU_WIFI_SMMU_SMR_VALID) != 0u) {
-            daguWifiSmmuScanS2cr(&scan, s2cr);
+        daguWifiSmmuScanS2crAny(&scan, smrInfo.s2cr);
+        if (smrInfo.valid) {
+            daguWifiSmmuScanS2cr(&scan, smrInfo.s2cr);
         }
     }
     for (UINT32 bank = 0u; bank < out->numCb; bank++) {
-        const UINT32 cbar = regRead(hal, smmu, DAGU_WIFI_SMMU_CBAR_BASE + 4u * bank);
-        const UINT32 cb = out->cbBaseOff + bank * DAGU_WIFI_PT_PAGE_BYTES;
-        const UINT32 sctlr = regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_SCTLR);
-        const UINT32 ttbr0Lo = regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBR0);
-        const UINT32 ttbr0Hi = regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBR0 + 4u);
-        const UINT64 ttbr0 = ((UINT64)ttbr0Hi << 32) | (UINT64)ttbr0Lo;
+        dagu_qcom::QcomSmmuCbInfo cbInfo{};
+        if (dagu_qcom::QcomAppsSmmu::ReadCbInfo(bank, &cbInfo) != dagu_qcom::QcomSmmuStatus::Ok) {
+            return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_SMMU);
+        }
+        const UINT32 cbar = cbInfo.cbar;
+        const UINT32 sctlr = cbInfo.sctlr;
+        const UINT64 ttbr0 = cbInfo.ttbr0;
 
         daguWifiSmmuScanBank(&scan, bank, cbar, sctlr, ttbr0);
 
@@ -966,9 +1042,19 @@ INT32 daguWifiPhaseBRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
     out->busyBanks = daguWifiBankMaskCount(scan.busyCb);
 
     out->smrSlot = scan.freeSmrSlot;
-    out->bank = daguWifiSmmuSelectBank(&scan);
-    if ((out->smrSlot == DAGU_WIFI_SMMU_SLOT_NONE) || (out->bank == DAGU_WIFI_SMMU_SLOT_NONE)) {
-        return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_BANK);
+    if (mode == DAGU_WIFI_PHASEB_MODE_PASSTHROUGH) {
+        out->bank = (geom.bypassBank != dagu_qcom::kSmmuInvalidBank) ? geom.bypassBank
+                                                                     : DAGU_WIFI_SMMU_SLOT_NONE;
+        if ((out->smrSlot == DAGU_WIFI_SMMU_SLOT_NONE) ||
+            (out->bank == DAGU_WIFI_SMMU_SLOT_NONE)) {
+            return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_BANK);
+        }
+    } else {
+        out->bank = daguWifiSmmuSelectBank(&scan);
+        if ((out->smrSlot == DAGU_WIFI_SMMU_SLOT_NONE) ||
+            (out->bank == DAGU_WIFI_SMMU_SLOT_NONE)) {
+            return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_BANK);
+        }
     }
 
     // ---- 3. PARF BDF -> SID ----------------------------------------------------------------
@@ -1121,135 +1207,108 @@ INT32 daguWifiPhaseBRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
         out->identityMap = (ctx.arenaSegs == 1u) && (ctx.arenaPa[0] == dmaBase);
     }
 
-    // ---- 5. Context-bank image -------------------------------------------------------------
+    // ---- 5 & 6. Context-bank image & Stream route via QcomAppsSmmu -------------------------
     //
-    // `bstg=5 berr=-28` is this block: one bank, eight registers. Three things were wrong with the
-    // version that produced it and all three are fixed here -- the write order, the readback masks,
-    // and the fact that "a register refused" arrived as a bare number.
+    // SMR/CB allocation, CBA2R/CBAR/TTBCR2/TTBCR/TTBR0/TTBR1/MAIR/FSR/SCTLR programming,
+    // post-enable ACTLR.CPRE clear (MMU-500 errata 841119/826419), pre/post readback validation
+    // with MMU-500 int-008/int-009 tolerances, strictly per-bank localized TLBI, S2CR-before-SMR
+    // route install, and atomic rollback on failure are all delegated to QcomAppsSmmu.
     out->stage = DAGU_WIFI_B_STAGE_CTX;
-    {
-        const UINT32 cb = out->cbBaseOff + out->bank * DAGU_WIFI_PT_PAGE_BYTES;
-        DaguWifiCbImage want;
-        DaguWifiCbImage got;
+    if (mode == DAGU_WIFI_PHASEB_MODE_PASSTHROUGH) {
+        dagu_qcom::QcomSmmuBypassReq breq{};
+        breq.owner = dagu_qcom::QcomSmmuOwner::Wifi;
+        breq.streamId = (UINT16)DAGU_WIFI_EP_SID;
+        breq.streamMask = 0u;
+        breq.s2crShcfg = dagu_qcom::kSmmuS2crShcfgNsh;
+        breq.preferHighSmr = FALSE;
+        breq.clearCacheLockIfSet = TRUE;
 
-        want.cba2r = DAGU_WIFI_SMMU_CBA2R_RW64;
-        want.cbar = DAGU_WIFI_SMMU_CBAR_VALUE;
-        want.ttbcr2 = DAGU_WIFI_SMMU_CB_TTBCR2_VALUE;
-        // T0SZ says how wide the walker believes stage-1 VA is, so it has to describe the table that
-        // was just built: 32 while the arena is below 4 GiB, 28 when it is not. Only the field is
-        // compared -- TTBCR carries implementation-defined bits whose readback is not the write --
-        // because a T0SZ that did not stick would not fail here, it would fault on the first device
-        // access above 4 GiB.
-        want.ttbcr = daguWifiSmmuCbTtbcr(out->t0sz);
-        want.ttbr0 = daguWifiSmmuTtbr0(rootPa, DAGU_WIFI_SMMU_ASID);
-        want.mair0 = DAGU_WIFI_SMMU_CB_MAIR0_VALUE;
-        want.mair1 = 0u;
-        want.sctlr = daguWifiSmmuCbSctlr(mode);
-
-        ctx.cbProgrammed = true;
-
-        // (a) Disable first. XBL hands a bank over *disabled but not blank* -- v66 read CB72 as
-        //     CBAR=0, SCTLR=0x1e79471a -- so "M is clear" is not "the bank is empty", and every
-        //     value below has to be installed from a known state to be judgeable at all.
-        regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_SCTLR, 0u);
-
-        // (b) CBA2R, then CBAR: the order arm-smmu.c:2307-2336 uses, and load-bearing for two
-        //     reasons. CBA2R picks 32- versus 64-bit CB registers, so the 64-bit shape has to be in
-        //     force before a 64-bit TTBR0 is written through it; and CBAR.Type is what makes this
-        //     bank a stage-1 translator with stage-2 bypass rather than a stage-2 bank this IP
-        //     (ID1.NUMS2CB=0) cannot run.
-        regWrite(hal, smmu, DAGU_WIFI_SMMU_CBA2R_BASE + 4u * out->bank, want.cba2r);
-        regWrite(hal, smmu, DAGU_WIFI_SMMU_CBAR_BASE + 4u * out->bank, want.cbar);
-
-        // (c) TTBCR2/TTBCR before the TTBRs: TTBCR decides how TTBR0[63:48] is interpreted, and the
-        //     reference driver spells that dependency out (arm-smmu.c:2340-2346).
-        regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBCR2, want.ttbcr2);
-        regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBCR, want.ttbcr);
-        regWrite64(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBR0, want.ttbr0);
-        // TTBR1 is not used for translation (EPD1=1); it carries the same ASID in [63:48] so a fault
-        // walker reports one consistent context across both bases (ArmSmmu4KContext.c:57).
-        regWrite64(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TTBR1,
-                   (DAGU_WIFI_SMMU_ASID & 0xFFu) << 48);
-        regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_S1_MAIR0, want.mair0);
-        regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_S1_MAIR1, want.mair1);
-        // CBn.FSR is a W1C latch: clear it before enabling, or the first context fault we read is
-        // the previous run's. The value written is the *fault* mask, which is what the kernel writes
-        // too (arm-smmu.c:4876 `writel_relaxed(FSR_FAULT, cb_base + ARM_SMMU_CB_FSR)`): AFR (bit 11)
-        // and PTWF (bit 10) are record qualifiers, not faults, and all-ones is not a documented
-        // clear for them (DaguWifiBoard.h, DAGU_WIFI_SMMU_CB_FSR_FAULT).
-        regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_FSR, DAGU_WIFI_SMMU_CB_FSR_FAULT);
-
-        // (d) Judge the configuration with M still clear. Enabling a bank whose granule or geometry
-        //     bits did not stick does not fail here -- it aborts the first device access -- so the
-        //     only safe order is validate-then-enable (ArmSmmu4KProgram.c:104-110).
-        DaguWifiCbImage pre = want;
-        UINT32 wroteWord = 0u;
-        UINT32 readWord = 0u;
-        UINT32 tolerated = 0u;
-        UINT32 bad;
-
-        pre.sctlr = 0u;
-        readCbImage(hal, smmu, cb, out->bank, &got);
-        bad = daguWifiCbImageFirstMismatch(&pre, &got, &wroteWord, &readWord, &tolerated);
-
-        if (bad == DAGU_WIFI_CB_REG_NONE) {
-            regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_SCTLR, want.sctlr);
-
-            // (e) MMU-500 errata 841119/826419: clear ACTLR.CPRE *after* SCTLR.M, then invalidate
-            //     what the prefetcher may already have cached. This is the order the GPU context
-            //     uses on this board (A650Smmu.cpp:430-455).
-            out->cbActlr = regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_ACTLR);
-            regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_ACTLR,
-                     out->cbActlr & ~DAGU_WIFI_SMMU_CB_ACTLR_CPRE);
-            out->cbActlr = regRead(hal, smmu, cb + DAGU_WIFI_SMMU_CB_ACTLR);
-            regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_S1_TLBIALL, 0u);
-            regWrite(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TLBSYNC, 0u);
-            if (!pollBitClear(hal, smmu, cb + DAGU_WIFI_SMMU_CB_TLBSTATUS, BIT(0),
-                              DAGU_WIFI_SMMU_RB_POLLS, DAGU_WIFI_SMMU_RB_POLL_US)) {
-                // The image matched and the bank is enabled, but the invalidate never drained. Same
-                // error, and the record says so by leaving ctxFailReg at NONE, which is how the
-                // log tells "a register refused" from "the TLB never settled".
-                recordCbImage(out, &got, tolerated);
-                out->ctxFailReg = DAGU_WIFI_CB_REG_NONE;
-                out->ctxDrainStuck = true;
+        dagu_qcom::QcomSmmuBypassHandle bh{};
+        dagu_qcom::QcomSmmuStatus st = dagu_qcom::QcomAppsSmmu::AttachBypass(breq, &bh);
+        if ((st == dagu_qcom::QcomSmmuStatus::ReadbackMismatch) &&
+            (bh.failStage == dagu_qcom::QcomSmmuFailStage::WriteSmr)) {
+            // phase-b-design.md §8.3: retry SMR write once with the PCIe TBU halted, then always
+            // release the TBU before judging the outcome.
+            if (!mapWindow(hal, &w, DAGU_WIFI_WIN_TBU, DAGU_WIFI_TBU_BASE, DAGU_WIFI_TBU_SIZE,
+                           false)) {
+                return ctx.fail(DAGU_WIFI_B_STAGE_ROUTE, DAGU_WIFI_B_ERR_ROUTE);
+            }
+            volatile UINT32 *tbu = w.va[DAGU_WIFI_WIN_TBU];
+            const UINT32 halt = regRead(hal, tbu, DAGU_WIFI_TBU_HALT_REG);
+            regWrite(hal, tbu, DAGU_WIFI_TBU_HALT_REG, halt | DAGU_WIFI_TBU_HALT_BIT);
+            out->tbuHalted = true;
+            (VOID)pollBitSet(hal, tbu, DAGU_WIFI_TBU_ACK_REG, DAGU_WIFI_TBU_ACK_BIT,
+                             DAGU_WIFI_TBU_POLLS);
+            st = dagu_qcom::QcomAppsSmmu::AttachBypass(breq, &bh);
+            regWrite(hal, tbu, DAGU_WIFI_TBU_HALT_REG, halt & ~DAGU_WIFI_TBU_HALT_BIT);
+        }
+        (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegAcr, &out->acr);
+        if (hadCacheLock && ((out->acr & DAGU_WIFI_SMMU_ACR_CACHE_LOCK) == 0u)) {
+            out->cacheLockCleared = true;
+        }
+        if (st != dagu_qcom::QcomSmmuStatus::Ok) {
+            if ((st == dagu_qcom::QcomSmmuStatus::NoFreeSmr) ||
+                (st == dagu_qcom::QcomSmmuStatus::NoFreeBank) ||
+                (st == dagu_qcom::QcomSmmuStatus::BusyBank)) {
+                return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_BANK);
+            }
+            if ((st == dagu_qcom::QcomSmmuStatus::CacheLock) ||
+                (bh.failStage == dagu_qcom::QcomSmmuFailStage::Adopt)) {
+                return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_SMMU);
+            }
+            if (bh.failStage == dagu_qcom::QcomSmmuFailStage::PrepareBypassBank) {
+                out->ctxFailReg = mapQcomCbRegToWifi(bh.failReg);
+                out->ctxFailWrote = bh.wroteVal;
+                out->ctxFailRead = bh.readVal;
                 return ctx.fail(DAGU_WIFI_B_STAGE_CTX, DAGU_WIFI_B_ERR_CTX);
             }
-
-            // (f) The authoritative sweep: everything again, this time with M set.
-            readCbImage(hal, smmu, cb, out->bank, &got);
-            tolerated = 0u;
-            bad = daguWifiCbImageFirstMismatch(&want, &got, &wroteWord, &readWord, &tolerated);
-        }
-
-        recordCbImage(out, &got, tolerated);
-        out->ctxFailReg = bad;
-        if (bad != DAGU_WIFI_CB_REG_NONE) {
-            out->ctxFailWrote = wroteWord;
-            out->ctxFailRead = readWord;
-            return ctx.fail(DAGU_WIFI_B_STAGE_CTX, DAGU_WIFI_B_ERR_CTX);
-        }
-    }
-
-    // ---- 6. Stream route: S2CR, then SMR ----------------------------------------------------
-    out->stage = DAGU_WIFI_B_STAGE_ROUTE;
-    {
-        const UINT32 s2crOffset = DAGU_WIFI_SMMU_S2CR_BASE + 4u * out->smrSlot;
-        const UINT32 smrOffset = DAGU_WIFI_SMMU_SMR_BASE + 4u * out->smrSlot;
-        const UINT32 s2cr = daguWifiSmmuS2crTranslate(out->bank);
-        const UINT32 smr = daguWifiSmmuSmrForSid(DAGU_WIFI_EP_SID);
-
-        // From here on the rollback must clear S2CR *and* SMR even if the SMR write never sticks:
-        // the S2CR is already live and points at our bank.
-        ctx.routeInstalled = true;
-        regWrite(hal, smmu, s2crOffset, s2cr);
-        if (regRead(hal, smmu, s2crOffset) != s2cr) {
             return ctx.fail(DAGU_WIFI_B_STAGE_ROUTE, DAGU_WIFI_B_ERR_ROUTE);
         }
-        regWrite(hal, smmu, smrOffset, smr);
-        UINT32 smrRead = regRead(hal, smmu, smrOffset);
-        if (smrRead != smr) {
+        ctx.smmuBypassActive = true;
+        ctx.smmuBypassHandle = bh;
+        out->smrSlot = bh.slot;
+        out->bank = bh.bank;
+        out->smr = bh.smr;
+        out->s2cr = bh.s2cr;
+        (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::SmmuCbFrSynraOff(bh.bank),
+                                                 &out->cbfrsynra);
+        (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(
+            out->cbBaseOff + bh.bank * (UINT32)dagu_qcom::kPageBytes + dagu_qcom::kSmmuCbActlr,
+            &out->cbActlr);
+        DaguWifiCbImage got;
+        readCbImageFromSmmu(out->cbBaseOff, bh.bank, &got);
+        recordCbImage(out, &got, 0u);
+        out->ctxFailReg = DAGU_WIFI_CB_REG_NONE;
+        out->stage = DAGU_WIFI_B_STAGE_ROUTE;
+    } else {
+        dagu_qcom::QcomSmmuTranslateReq req{};
+        req.owner = dagu_qcom::QcomSmmuOwner::Wifi;
+        req.streamId = (UINT16)DAGU_WIFI_EP_SID;
+        req.streamMask = 0u;
+        req.rootPa = rootPa;
+        req.asid = (UINT16)DAGU_WIFI_SMMU_ASID;
+        req.cbar = dagu_qcom::IoSmmuCbFormat::kCbarStage1Bypass;
+        req.cba2r = dagu_qcom::IoSmmuCbFormat::kCba2rVa64;
+        req.ttbcr2 = dagu_qcom::IoSmmuCbFormat::kTtbcr2Asid16Ps36;
+        req.ttbcr = daguWifiSmmuCbTtbcr(out->t0sz);
+        req.mair0 = dagu_qcom::IoSmmuCbFormat::kMair0Default;
+        req.mair1 = dagu_qcom::IoSmmuCbFormat::kMair1Default;
+        req.sctlr = dagu_qcom::IoSmmuCbFormat::kSctlrStage1Enable;
+        req.s2crShcfg = dagu_qcom::kSmmuS2crShcfgNsh;
+        req.clearActlrCpreAfterEnable = TRUE;   // MMU-500 errata 841119/826419
+        req.preferHighSmr = FALSE;
+        req.preferHighBank = TRUE;
+        req.clearCacheLockIfSet = TRUE;
+#if defined(DAGU_WIFI_HOSTED)
+        req.tlbPollTries = DAGU_WIFI_SMMU_RB_POLLS;
+#endif
+
+        dagu_qcom::QcomSmmuTranslateHandle th{};
+        dagu_qcom::QcomSmmuStatus st = dagu_qcom::QcomAppsSmmu::CreateTranslateDomain(req, &th);
+        if ((st == dagu_qcom::QcomSmmuStatus::ReadbackMismatch) &&
+            (th.failStage == dagu_qcom::QcomSmmuFailStage::WriteSmr)) {
             // phase-b-design.md §8.3: the GPU saw SMR writes read back 0 even after CACHE_LOCK was
-            // cleared, so try once more with the PCIe TBU halted. The TBU is released again before
+            // cleared, so retry once with the PCIe TBU halted. The TBU is released again before
             // anything is judged -- leaving it halted stops translation for the whole segment.
             if (!mapWindow(hal, &w, DAGU_WIFI_WIN_TBU, DAGU_WIFI_TBU_BASE, DAGU_WIFI_TBU_SIZE,
                            false)) {
@@ -1261,30 +1320,92 @@ INT32 daguWifiPhaseBRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
             out->tbuHalted = true;
             (VOID)pollBitSet(hal, tbu, DAGU_WIFI_TBU_ACK_REG, DAGU_WIFI_TBU_ACK_BIT,
                              DAGU_WIFI_TBU_POLLS);
-            regWrite(hal, smmu, smrOffset, smr);
-            smrRead = regRead(hal, smmu, smrOffset);
+            st = dagu_qcom::QcomAppsSmmu::CreateTranslateDomain(req, &th);
             regWrite(hal, tbu, DAGU_WIFI_TBU_HALT_REG, halt & ~DAGU_WIFI_TBU_HALT_BIT);
-            if (smrRead != smr) {
-                smrRead = regRead(hal, smmu, smrOffset);
-            }
-            if (smrRead != smr) {
-                return ctx.fail(DAGU_WIFI_B_STAGE_ROUTE, DAGU_WIFI_B_ERR_ROUTE);
-            }
         }
-        out->smr = smrRead;
-        out->s2cr = regRead(hal, smmu, s2crOffset);
-        out->cbfrsynra = regRead(hal, smmu, DAGU_WIFI_SMMU_CBFRSYNRA_BASE + 4u * out->bank);
+        (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegAcr, &out->acr);
+        if (hadCacheLock && ((out->acr & DAGU_WIFI_SMMU_ACR_CACHE_LOCK) == 0u)) {
+            out->cacheLockCleared = true;
+        }
 
-        // Direct register, never the command queue: the queue belongs to the firmware and stalling
-        // it would stall UFS's translations too.
-        regWrite(hal, smmu, DAGU_WIFI_SMMU_TLBIALLNSNH, 0u);
-        if (!pollBitClear(hal, smmu, DAGU_WIFI_SMMU_TLBGSTATUS,
-                          DAGU_WIFI_SMMU_TLBGSTATUS_GSACTIVE, DAGU_WIFI_SMMU_TLB_POLLS,
-                          DAGU_WIFI_SMMU_TLB_POLL_US)) {
+        if (st != dagu_qcom::QcomSmmuStatus::Ok) {
+            if (th.slot != dagu_qcom::kSmmuInvalidSlot) {
+                out->smrSlot = th.slot;
+            }
+            if (th.bank != dagu_qcom::kSmmuInvalidBank) {
+                out->bank = th.bank;
+            }
+            if ((st == dagu_qcom::QcomSmmuStatus::CacheLock) ||
+                (th.failStage == dagu_qcom::QcomSmmuFailStage::Adopt)) {
+                return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_SMMU);
+            }
+            if ((st == dagu_qcom::QcomSmmuStatus::NoFreeSmr) ||
+                (st == dagu_qcom::QcomSmmuStatus::NoFreeBank) ||
+                (st == dagu_qcom::QcomSmmuStatus::BusyBank)) {
+                return ctx.fail(DAGU_WIFI_B_STAGE_SMMU, DAGU_WIFI_B_ERR_BANK);
+            }
+            if ((th.failStage == dagu_qcom::QcomSmmuFailStage::PreEnableVerify) ||
+                (th.failStage == dagu_qcom::QcomSmmuFailStage::PostEnableVerify) ||
+                (th.failStage == dagu_qcom::QcomSmmuFailStage::TlbSync)) {
+                // Reconstruct the programmed CB image at the failure point (CreateTranslateDomain
+                // already atomically restored the bank on rollback) and patch the failing field
+                // with the exact readback reported by QcomAppsSmmu.
+                const UINT64 wantTtbr0 = dagu_qcom::IoSmmuCbFormat::MakeTtbr0(req.asid, req.rootPa);
+                DaguWifiCbImage diagImg;
+                diagImg.cba2r = req.cba2r;
+                diagImg.cbar = req.cbar;
+                diagImg.ttbcr2 = req.ttbcr2;
+                diagImg.ttbcr = req.ttbcr;
+                diagImg.ttbr0 = wantTtbr0;
+                diagImg.mair0 = req.mair0;
+                diagImg.mair1 = req.mair1;
+                diagImg.sctlr =
+                    (th.failStage == dagu_qcom::QcomSmmuFailStage::PreEnableVerify) ? 0u
+                                                                                    : req.sctlr;
+                switch (th.failReg) {
+                case dagu_qcom::QcomSmmuCbReg::Cba2r:  diagImg.cba2r = th.readVal; break;
+                case dagu_qcom::QcomSmmuCbReg::Cbar:   diagImg.cbar = th.readVal; break;
+                case dagu_qcom::QcomSmmuCbReg::Ttbcr2: diagImg.ttbcr2 = th.readVal; break;
+                case dagu_qcom::QcomSmmuCbReg::Ttbcr:  diagImg.ttbcr = th.readVal; break;
+                case dagu_qcom::QcomSmmuCbReg::Ttbr0:
+                    if (th.wroteVal == (UINT32)(wantTtbr0 >> 32)) {
+                        diagImg.ttbr0 = ((UINT64)th.readVal << 32) | (wantTtbr0 & 0xFFFFFFFFULL);
+                    } else {
+                        diagImg.ttbr0 = (wantTtbr0 & 0xFFFFFFFF00000000ULL) | (UINT64)th.readVal;
+                    }
+                    break;
+                case dagu_qcom::QcomSmmuCbReg::Mair0:  diagImg.mair0 = th.readVal; break;
+                case dagu_qcom::QcomSmmuCbReg::Sctlr:  diagImg.sctlr = th.readVal; break;
+                default: break;
+                }
+                recordCbImage(out, &diagImg, th.toleratedMask);
+                if (th.failStage == dagu_qcom::QcomSmmuFailStage::TlbSync) {
+                    out->ctxFailReg = DAGU_WIFI_CB_REG_NONE;
+                    out->ctxDrainStuck = true;
+                } else {
+                    out->ctxFailReg = mapQcomCbRegToWifi(th.failReg);
+                    out->ctxFailWrote = th.wroteVal;
+                    out->ctxFailRead = th.readVal;
+                }
+                return ctx.fail(DAGU_WIFI_B_STAGE_CTX, DAGU_WIFI_B_ERR_CTX);
+            }
             return ctx.fail(DAGU_WIFI_B_STAGE_ROUTE, DAGU_WIFI_B_ERR_ROUTE);
         }
-        out->s2cr = regRead(hal, smmu, s2crOffset);
-        out->smr = regRead(hal, smmu, smrOffset);
+
+        ctx.smmuTranslateActive = true;
+        ctx.smmuHandle = th;
+        out->smrSlot = th.slot;
+        out->bank = th.bank;
+        out->smr = th.smr;
+        out->s2cr = th.s2cr;
+        out->cbfrsynra = th.cbfrsynra;
+        out->cbActlr = th.actlrReadback;
+
+        DaguWifiCbImage got;
+        readCbImageFromSmmu(out->cbBaseOff, th.bank, &got);
+        recordCbImage(out, &got, th.toleratedMask);
+        out->ctxFailReg = DAGU_WIFI_CB_REG_NONE;
+        out->stage = DAGU_WIFI_B_STAGE_ROUTE;
     }
 
     // ---- 7. BAR0: sizing, assignment, MEM_SPACE only ---------------------------------------
@@ -1581,7 +1702,7 @@ INT32 daguWifiPhaseBRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
     // Re-read sGFSR: the pass criterion includes "no global fault at exit". The page tables, the
     // arena and the sink stay allocated on purpose -- the CB points at the root table, so Phase C
     // must find them where Phase B left them.
-    out->gfsr = regRead(hal, smmu, DAGU_WIFI_SMMU_GFSR);
+    (VOID)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegGfsr, &out->gfsr);
     unmapAll(hal, &w);
     out->stage = DAGU_WIFI_B_STAGE_DONE;
     out->error = DAGU_WIFI_B_ERR_NONE;

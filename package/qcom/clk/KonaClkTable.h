@@ -3,13 +3,13 @@
  * GCC register offset, vote bit and GDSC the tree is allowed to touch.
  *
  * Why this file exists. Through Wave 0 four modules carried their own copy of the same three
- * facts: package/common/qcom/Sm8250Qcom.h (QUP wrap vote bits, a 0x60000-byte window that does
- * not even reach pcie_tbu_clk at 0x9000C), package/Wifi/DaguWifiBoard.h (a second copy of the
- * same 0x52008 bits plus a 0x1F0000 window), package/Bluetooth/DaguBtCore.h and
+ * facts: the legacy QUP wrap vote header (a 0x60000-byte window that did not even reach
+ * pcie_tbu_clk at 0x9000C), package/Wifi/DaguWifiBoard.h (a second copy of the same 0x52008
+ * bits plus a 0x1F0000 window), package/Bluetooth/DaguBtCore.h and
  * package/Media/Audio/amp/DaguAudioAmpProbe.cpp. Numbers that are copied are numbers that
  * drift, and the drift is silent: a vote written to the wrong bit reads back as "0 -> 0" and
- * the branch simply never runs. So the offsets live here, once, and the modules that used to
- * spell them out alias these macros (see the transition shim Sm8250Qcom.h).
+ * the branch simply never runs. So the offsets live here, once, and every consumer includes
+ * this header directly.
  *
  * Provenance of every number below, in the order they were taken:
  *

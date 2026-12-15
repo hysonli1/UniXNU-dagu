@@ -75,6 +75,7 @@ $CXX -std=c++17 -Wall -Wextra -Werror \
     diag/A650Diag.cpp services/bo/A650BoArena.cpp services/bo/A650BoCache.cpp \
     ../common/DebugUtil/DebugUtil.cpp ../common/DebugUtil/DebugConsole.cpp \
     ../common/DebugUtil/DebugTrace.cpp \
+    ../qcom/smmu/IoSmmuPgtable.cpp \
     -DDEBUGUTIL_HOSTED -include cstdlib \
     "$OUT/A650GmuPower.o" -o "$OUT/gpu-host-tests"
 "$OUT/gpu-host-tests"

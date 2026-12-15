@@ -4181,13 +4181,13 @@ static VOID PhaseBPassthrough(VOID)
     CheckU32(r.mode, DAGU_WIFI_PHASEB_MODE_PASSTHROUGH, "mode is B-1");
     Check(!r.identityMap, "no identity table in B-1");
     CheckU32((UINT32)r.rootPa, 0u, "TTBR0 has no root table");
-    CheckU32(r.cbSctlr, DAGU_WIFI_SMMU_CB_SCTLR_PASSTHROUGH, "SCTLR.M=0");
+    CheckU32(r.cbSctlr, 0u, "SCTLR.M=0 on QcomAppsSmmu shared bypass bank");
     CheckU32(r.cbTtbr0Lo, 0u, "TTBR0 low half is empty without a root table");
-    CheckU32(r.cbTtbr0Hi, 0x00020000u, "TTBR0 = ASID 2 in [63:48]");
+    CheckU32(r.cbTtbr0Hi, 0u, "shared bypass bank leaves TTBR0 high half clear");
     CheckU32(fx.dev.dmaAllocCount, 1u, "only the MSI sink is allocated in B-1");
     /* One clean: the sink page, before the capability is armed. No tables exist to clean in B-1. */
     CheckU32(fx.dev.flushCount, 1u, "only the sink page is cleaned in B-1");
-    CheckU32(r.bank, 72u, "the same private bank");
+    CheckU32(r.bank, 73u, "QcomAppsSmmu AttachBypass routes B-1 onto the shared bypass bank");
     CheckU32(r.epCommand & DAGU_WIFI_DBI_COMMAND_BUS_MASTER, 0u, "still no BUS_MASTER");
     CheckPhaseBNoForbiddenWrites(fx.dev, "b1");
 }
@@ -4197,8 +4197,9 @@ static VOID CheckPhaseBCbDisabled(const PhaseBFixture &fx, const char *what)
     const UINT32 cb = fx.result.cbBaseOff + fx.result.bank * DAGU_WIFI_PT_PAGE_BYTES;
     char label[160];
 
-    std::snprintf(label, sizeof(label), "%s: the context bank is disabled again", what);
-    CheckU32(fakeSmmuWord(fx.dev, cb + DAGU_WIFI_SMMU_CB_SCTLR), 0u, label);
+    std::snprintf(label, sizeof(label), "%s: the context bank is disabled again (SCTLR.M=0)", what);
+    CheckU32(fakeSmmuWord(fx.dev, cb + DAGU_WIFI_SMMU_CB_SCTLR) & DAGU_WIFI_SMMU_CB_SCTLR_M, 0u,
+             label);
     std::snprintf(label, sizeof(label), "%s: and its TTBR0 no longer points at freed tables", what);
     CheckU32(fakeSmmuWord(fx.dev, cb + DAGU_WIFI_SMMU_CB_TTBR0), 0u, label);
 }

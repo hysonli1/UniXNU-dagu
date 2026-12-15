@@ -133,6 +133,9 @@ def main():
                     # package/common carries types.h and DebugUtil/DebugUtil.h; the driver gates
                     # its IOLog calls through DebugUtil::ShouldLog<TAG_UFS>.
                     "-I", str(device / "package/common"),
+                    # package/ carries qcom/smmu/QcomAppsSmmu.h & IoSmmuPgtable.h (implemented in
+                    # libDaguQcom.a, force-loaded once into the kernel).
+                    "-I", str(device / "package"),
                     "-mgeneral-regs-only"]
         return command + extra
 

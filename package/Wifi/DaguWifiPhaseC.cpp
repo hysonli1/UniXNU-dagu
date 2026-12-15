@@ -12,8 +12,9 @@
 //               does not fit fails before a single register is written.
 //   3. map      BAR0 (the decoded 1 MiB, at the *masked* base -- the config dword Phase B records
 //               carries the 64-bit flag, and mapping from it shifts every access four bytes high),
-//               config space, the apps-SMMU, PARF and DBI -- only the five windows this phase reads or
-//               writes. DBI exists because step 5 has to repair what step 4 clobbers.
+//               config space, PARF and DBI -- only the four windows this phase maps directly
+//               (apps-SMMU queries and fault clears go through package/qcom/smmu/QcomAppsSmmu).
+//               DBI exists because step 5 has to repair what step 4 clobbers.
 //   4. C1-0     the chip-internal window + the 9-step qca6390ChipPowerUp. This is the chip's *own*
 //               PBL reset; skipping it leaves BHI_STATUS at 3(ERROR) with an ERRCODE that reads like
 //               an SMMU problem and is not one.
@@ -63,6 +64,8 @@
 // short last segment cannot leak a previous run's data into the SBL's view.
 #include "DaguWifiPhaseC.h"
 
+#include "qcom/smmu/QcomAppsSmmu.h"
+
 #if !defined(DAGU_WIFI_HOSTED)
 
 #include "DebugUtil/DebugUtil.h"
@@ -96,6 +99,92 @@ inline VOID regWrite(const DaguWifiHal *hal, volatile UINT32 *base, UINT32 offse
 {
     if (base != nullptr) {
         hal->write32(hal->ctx, base, offset, value);
+    }
+}
+
+#if defined(DAGU_WIFI_HOSTED)
+// Host-test bridge: bind QcomAppsSmmu's injectable MMIO backend to the test's fake DaguWifiHal
+// SMMU window for the duration of one daguWifiPhaseCRun() call, and reset it on every exit.
+struct PhaseCHostSmmuIoCtx {
+    const DaguWifiHal *hal;
+    volatile UINT32   *base;
+};
+
+UINT32 phaseCHostSmmuRd32(VOID *ctx, UINT32 offset)
+{
+    const PhaseCHostSmmuIoCtx *io = static_cast<const PhaseCHostSmmuIoCtx *>(ctx);
+    return regRead(io->hal, io->base, offset);
+}
+
+VOID phaseCHostSmmuWr32(VOID *ctx, UINT32 offset, UINT32 value)
+{
+    const PhaseCHostSmmuIoCtx *io = static_cast<const PhaseCHostSmmuIoCtx *>(ctx);
+    regWrite(io->hal, io->base, offset, value);
+}
+
+struct PhaseCHostSmmuIoGuard {
+    PhaseCHostSmmuIoCtx ioCtx;
+    BOOL                bound;
+
+    PhaseCHostSmmuIoGuard() : bound(false)
+    {
+        ioCtx.hal = nullptr;
+        ioCtx.base = nullptr;
+    }
+
+    BOOL bind(const DaguWifiHal *hal, volatile UINT32 *base)
+    {
+        dagu_qcom::QcomAppsSmmu::ResetForTest();
+        ioCtx.hal = hal;
+        ioCtx.base = base;
+        dagu_qcom::QcomAppsSmmuIo io{};
+        io.ctx = &ioCtx;
+        io.rd32 = phaseCHostSmmuRd32;
+        io.wr32 = phaseCHostSmmuWr32;
+        if (dagu_qcom::QcomAppsSmmu::BindHostIo(&io) != dagu_qcom::QcomSmmuStatus::Ok) {
+            return false;
+        }
+        bound = true;
+        return true;
+    }
+
+    VOID release()
+    {
+        if (bound) {
+            dagu_qcom::QcomAppsSmmu::ResetForTest();
+            bound = false;
+        }
+    }
+
+    ~PhaseCHostSmmuIoGuard() { release(); }
+};
+#endif /* DAGU_WIFI_HOSTED */
+
+// Build a QcomSmmuTranslateHandle for diagnostic queries / fault clearing on Phase B's private bank.
+dagu_qcom::QcomSmmuTranslateHandle makePhaseCSmmuHandle(const DaguWifiPhaseBResult *b,
+                                                        dagu_qcom::QcomSmmuOwner owner)
+{
+    dagu_qcom::QcomSmmuTranslateHandle h{};
+    h.active = TRUE;
+    h.owner = owner;
+    h.slot = b->smrSlot;
+    h.bank = b->bank;
+    h.asid = (UINT16)DAGU_WIFI_SMMU_ASID;
+    return h;
+}
+
+VOID samplePhaseCSmmuFaults(const DaguWifiPhaseBResult *b, DaguWifiPhaseCResult *out)
+{
+    if ((b == nullptr) || (out == nullptr)) {
+        return;
+    }
+    const dagu_qcom::QcomSmmuTranslateHandle h =
+        makePhaseCSmmuHandle(b, dagu_qcom::QcomSmmuOwner::Wifi);
+    dagu_qcom::QcomSmmuFaultDiag diag{};
+    if (dagu_qcom::QcomAppsSmmu::ReadFaultDiag(h, &diag) == dagu_qcom::QcomSmmuStatus::Ok) {
+        out->gfsr = diag.gr0Gfsr;
+        out->cbFsr = diag.cbFsr;
+        out->cbFar = (UINT32)diag.cbFar;
     }
 }
 
@@ -293,10 +382,10 @@ struct CCtx {
     // EE was already AMSS/WFW when C1-3 handed over: the firmware is running, so there is no SBL to
     // hand an image to and C1-4 must not write its doorbell (see the (f) branch in runContexts).
     BOOL   missionEarly;
+    BOOL   smmuReady;
 
     volatile UINT32 *bar(VOID) const { return w.va[DAGU_WIFI_WIN_BAR0]; }
     volatile UINT32 *cfg(VOID) const { return w.va[DAGU_WIFI_WIN_CFG]; }
-    volatile UINT32 *smmu(VOID) const { return w.va[DAGU_WIFI_WIN_SMMU]; }
     volatile UINT32 *parf(VOID) const { return w.va[DAGU_WIFI_WIN_PARF]; }
     // The root complex's own config space (DBI), as opposed to `cfg()` which is the *endpoint's* behind
     // the iATU. The two look alike and are not: DBI+0x04 is the register C1-0's global reset clears.
@@ -349,12 +438,8 @@ struct CCtx {
             // pre-arm sample as if it described the failure, and the fault the endpoint actually hit
             // showed up nowhere. GFSR is read-only and CB FSR is a read-only view of a W1C latch, so
             // this sweep changes nothing the rollback below depends on -- it only widens the window.
-            if ((b != nullptr) && (smmu() != nullptr)) {
-                const UINT32 cb = b->cbBaseOff + (b->bank * DAGU_WIFI_PT_PAGE_BYTES);
-
-                out->gfsr = regRead(hal, smmu(), DAGU_WIFI_SMMU_GFSR);
-                out->cbFsr = regRead(hal, smmu(), cb + DAGU_WIFI_SMMU_CB_FSR);
-                out->cbFar = regRead(hal, smmu(), cb + DAGU_WIFI_SMMU_CB_FAR);
+            if ((b != nullptr) && smmuReady) {
+                samplePhaseCSmmuFaults(b, out);
             }
             // `v77`: the BHIe doorbell and the MSI sink, sampled at the instant of the failure. TXVECDB
             // is only readable once a sequence exists, so the guard is `bhieSeq != 0` -- the same
@@ -760,12 +845,17 @@ INT32 enableBusMaster(CCtx &c)
 {
     // The route *this run* is about to rely on: Phase B's record says which slot and what values,
     // the hardware is asked what it holds right now, and those are the numbers this decision uses.
-    const UINT32 smrOffset = DAGU_WIFI_SMMU_SMR_BASE + (4u * c.b->smrSlot);
-    const UINT32 s2crOffset = DAGU_WIFI_SMMU_S2CR_BASE + (4u * c.b->smrSlot);
     const UINT32 parfOffset = DAGU_WIFI_PARF_BDF_TO_SID_TABLE + (4u * c.b->bdfHash);
 
-    c.out->smrRead = regRead(c.hal, c.smmu(), smrOffset);
-    c.out->s2crRead = regRead(c.hal, c.smmu(), s2crOffset);
+    dagu_qcom::QcomSmmuSmrInfo smrInfo{};
+    if (dagu_qcom::QcomAppsSmmu::ReadSmrInfo(c.b->smrSlot, &smrInfo) ==
+        dagu_qcom::QcomSmmuStatus::Ok) {
+        c.out->smrRead = smrInfo.smr;
+        c.out->s2crRead = smrInfo.s2cr;
+    } else {
+        c.out->smrRead = 0u;
+        c.out->s2crRead = 0u;
+    }
     c.out->parfEntry = regRead(c.hal, c.parf(), parfOffset);
     c.out->routeIntact = daguWifiRouteIntact(c.out->smrRead, c.out->s2crRead, c.out->parfEntry,
                                              c.b->smr, c.b->s2cr, c.b->bdfEntry);
@@ -773,15 +863,18 @@ INT32 enableBusMaster(CCtx &c)
         return c.fail(DAGU_WIFI_C_STAGE_MASTER, DAGU_WIFI_C_ERR_MASTER);
     }
 
-    const UINT32 cb = c.b->cbBaseOff + (c.b->bank * DAGU_WIFI_PT_PAGE_BYTES);
-
     // The latch this step is judged on has to belong to this run. FSR is W1C and keeps whatever
     // the pre-OS world left in it: `v71` read 0x400 -- PTWF, a walk-fault *qualifier*, with every
     // fault bit clear, sGFSR=0 and BUS_MASTER still clear -- a record that predates this phase's
     // ownership of the bank, not a translation fault. Record the residue, clear exactly the fault
     // mask (the value the kernel clears with, arm-smmu.c:4876), and only then arm the endpoint.
-    c.out->cbFsrStale = regRead(c.hal, c.smmu(), cb + DAGU_WIFI_SMMU_CB_FSR);
-    regWrite(c.hal, c.smmu(), cb + DAGU_WIFI_SMMU_CB_FSR, DAGU_WIFI_SMMU_CB_FSR_FAULT);
+    dagu_qcom::QcomSmmuCbInfo cbInfo{};
+    dagu_qcom::QcomSmmuOwner cbOwner = dagu_qcom::QcomSmmuOwner::Wifi;
+    if (dagu_qcom::QcomAppsSmmu::ReadCbInfo(c.b->bank, &cbInfo) == dagu_qcom::QcomSmmuStatus::Ok) {
+        cbOwner = cbInfo.owner;
+    }
+    const dagu_qcom::QcomSmmuTranslateHandle smmuH = makePhaseCSmmuHandle(c.b, cbOwner);
+    (VOID)dagu_qcom::QcomAppsSmmu::ClearFault(smmuH, &c.out->cbFsrStale);
 
     // Only the low 16 bits are the command register: [16:31] is the status half (capabilities list,
     // interrupt status, ...), which the endpoint sets on its own. Comparing the whole dword would
@@ -805,9 +898,7 @@ INT32 enableBusMaster(CCtx &c)
     // (DaguWifiBoard.h, DAGU_WIFI_SMMU_CB_FSR_FAULT). CB_FAR is read only as evidence: it is a
     // read-only latch that keeps its last value, so a FAR left over from an earlier boot is not
     // this run's fault -- and a FAR with no fault bit in FSR means nothing at all.
-    c.out->gfsr = regRead(c.hal, c.smmu(), DAGU_WIFI_SMMU_GFSR);
-    c.out->cbFsr = regRead(c.hal, c.smmu(), cb + DAGU_WIFI_SMMU_CB_FSR);
-    c.out->cbFar = regRead(c.hal, c.smmu(), cb + DAGU_WIFI_SMMU_CB_FAR);
+    samplePhaseCSmmuFaults(c.b, c.out);
     if (c.out->gfsr != 0u) {
         c.out->cFail |= DAGU_WIFI_C_FAIL_GFSR;
         return c.fail(DAGU_WIFI_C_STAGE_MASTER, DAGU_WIFI_C_ERR_MASTER);
@@ -1670,6 +1761,10 @@ INT32 daguWifiPhaseCRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
     gCtx.busMaster = false;
     gCtx.erRp = 0u;
     gCtx.missionEarly = false;
+    gCtx.smmuReady = false;
+#if defined(DAGU_WIFI_HOSTED)
+    PhaseCHostSmmuIoGuard smmuGuard;
+#endif
 
     // ---- 2. Layout -------------------------------------------------------------------------
     out->stage = DAGU_WIFI_C_STAGE_LAYOUT;
@@ -1710,8 +1805,6 @@ INT32 daguWifiPhaseCRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
                    phaseB->bar0Size, true) ||
         !mapWindow(hal, &gCtx.w, DAGU_WIFI_WIN_CFG, DAGU_WIFI_CFG_BASE, DAGU_WIFI_CFG_SIZE,
                    false) ||
-        !mapWindow(hal, &gCtx.w, DAGU_WIFI_WIN_SMMU, DAGU_WIFI_SMMU_BASE, DAGU_WIFI_SMMU_SIZE,
-                   false) ||
         !mapWindow(hal, &gCtx.w, DAGU_WIFI_WIN_PARF, DAGU_WIFI_PARF_BASE, DAGU_WIFI_PARF_SIZE,
                    false) ||
         // DBI, so C1-1 can put the root port's command register (and bus numbers, and forwarding
@@ -1722,6 +1815,19 @@ INT32 daguWifiPhaseCRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
         unmapAll(hal, &gCtx.w);
         return out->error = DAGU_WIFI_C_ERR_MAP;
     }
+#if defined(DAGU_WIFI_HOSTED)
+    if (!mapWindow(hal, &gCtx.w, DAGU_WIFI_WIN_SMMU, dagu_qcom::kAppsSmmuBase, DAGU_WIFI_SMMU_SIZE,
+                   false) ||
+        !smmuGuard.bind(hal, gCtx.w.va[DAGU_WIFI_WIN_SMMU])) {
+        unmapAll(hal, &gCtx.w);
+        return out->error = DAGU_WIFI_C_ERR_MAP;
+    }
+#endif
+    if (dagu_qcom::QcomAppsSmmu::Adopt() != dagu_qcom::QcomSmmuStatus::Ok) {
+        unmapAll(hal, &gCtx.w);
+        return out->error = DAGU_WIFI_C_ERR_MAP;
+    }
+    gCtx.smmuReady = true;
 
     // ---- 4. C1-0: the chip's own reset ------------------------------------------------------
     out->stage = DAGU_WIFI_C_STAGE_ROM;
@@ -1845,13 +1951,7 @@ INT32 daguWifiPhaseCRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
 
     // ---- 10. Exit state ---------------------------------------------------------------------
     out->mhiStatus = regRead(hal, gCtx.bar(), DAGU_WIFI_MHI_STATUS);
-    out->gfsr = regRead(hal, gCtx.smmu(), DAGU_WIFI_SMMU_GFSR);
-    out->cbFsr = regRead(hal, gCtx.smmu(),
-                         phaseB->cbBaseOff + (phaseB->bank * DAGU_WIFI_PT_PAGE_BYTES) +
-                             DAGU_WIFI_SMMU_CB_FSR);
-    out->cbFar = regRead(hal, gCtx.smmu(),
-                         phaseB->cbBaseOff + (phaseB->bank * DAGU_WIFI_PT_PAGE_BYTES) +
-                             DAGU_WIFI_SMMU_CB_FAR);
+    samplePhaseCSmmuFaults(phaseB, out);
     // `v77`: what the endpoint's message write landed on, sampled on the way out of a *successful* run
     // too. A firmware in mission mode with a sink that is still all zero is the quiet shape of "MSI is
     // armed at an address nothing writes", which every later phase would inherit.

@@ -591,8 +591,8 @@ def print_config(device, video, firmware):
     files, shape = firmware
     print(f"DaguVideo sources ({len(SOURCES)}): " + ", ".join(SOURCES))
     print(f"DaguVideo headers ({len(HEADERS)}): " + ", ".join(HEADERS))
-    print(f"include paths: {device / 'package'}, {device / 'package/common'}, {video}, "
-          f"{video / 'include'}, {video / 'services'}")
+    print(f"include paths: {device / 'package'}, {device / 'package/common'}, "
+          f"{device / 'package/qcom/smmu'}, {video}, {video / 'include'}, {video / 'services'}")
     print(f"firmware dir: {video / FIRMWARE_DIR} ({FIRMWARE_SHAPES[shape]})")
     if files:
         for index, path in enumerate(files):
@@ -667,13 +667,15 @@ def main():
     # (services/AppleD5500Core.cpp, services/DaguVideoSurface.cpp): AppleD5500Core.h reaches
     # "DaguVideoSurface.h" as a sibling, which needs that directory on the search path; the .cpp
     # files themselves sit right next to their own headers.
-    # `package/qcom/scm` and `package/common/mmio` are on the path because core/Iris2Pas.cpp boots
-    # through the shared PAS base (QcomMdt/QcomPas/QcomScm) and its policy table. The base's
-    # sources are deliberately NOT in SOURCES: Batch B builds package/qcom/scm into libDaguQcom.a,
-    # which the kernel force-loads once, so this archive only imports _qcomPas*/_qcom_mdt_*.
+    # `package/qcom/scm`, `package/qcom/smmu`, and `package/common/mmio` are on the path because
+    # core/Iris2Pas.cpp boots through the shared PAS base (QcomMdt/QcomPas/QcomScm) and
+    # core/Iris2Smmu.cpp delegates Apps SMMU / 4K LPAE page tables to QcomAppsSmmu + IoSmmuPgtable.
+    # Their sources are deliberately NOT in SOURCES: dagu-qcom.py builds package/qcom/{scm,smmu}
+    # into libDaguQcom.a and dagu-common.py builds DaguMmio into libDaguCommon.a (force-loaded once).
     includes = []
     for path in (device / "package", device / "package/common", device / "package/qcom",
                  device / "package/common/mmio", device / "package/qcom/scm",
+                 device / "package/qcom/smmu",
                  video, video / "include", video / "hfi", video / "codec", video / "codec/H264", video / "codec/HEVC", video / "core", video / "services"):
         includes += ["-I", str(path)]
 

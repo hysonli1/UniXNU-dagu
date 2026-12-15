@@ -30,7 +30,7 @@
 #include "DebugUtil/DebugUtil.h"
 // package/qcom/spmi: the one shared SPMI v5 arbiter bus (window geometry, mapping, transaction lock,
 // command encoding, poll loop, multi-byte and stable reads).
-#include "qcom/DaguSpmiV5.h"
+#include "qcom/spmi/DaguSpmiV5.h"
 
 #include "DaguRtcCore.h"
 #include "DaguRtc.h"

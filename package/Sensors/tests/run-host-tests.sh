@@ -41,6 +41,7 @@ fi
 # 1. Pure hardware core tests (Hall debounce, dual BQ27Z561 1S2P, SMB5 decode).
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
+    -I"$REPO/package" \
     -I"$REPO/package/common" \
     -I"$SENSORS/hub" \
     -I"$SENSORS/dagu" \

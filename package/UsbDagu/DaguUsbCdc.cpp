@@ -34,16 +34,20 @@
 #include "monitor/core/KlogRing.h"
 #include "monitor/hud/DaguHud.h"
 #include "DaguUsbHw.h"
-// The shared RPMh layer (package/common/qcom): the AOP cmd-db parser, the leased Active TCS
+// The shared RPMh layer (package/qcom/rpmh): the AOP cmd-db parser, the leased Active TCS
 // slots of APPS RSC DRV-2 and the per-client ARC aggregation. UsbDagu, Media/Audio and
 // Media/Video are one voter set through this header -- scripts/dagu/dagu-usb.py puts
-// package/common on -I, so it resolves as "qcom/DaguRpmh.h".
-#include "qcom/DaguRpmh.h"
-// The shared SPMI arbiter (package/qcom/spmi, reached through package/common/qcom/DaguSpmiV5.h,
-// which is a thin forwarder): one permanent mapping of the four windows, one transaction lock, one
-// PPID->APID search. That is what the reboot-reason path needs now instead of mapping a 4 KiB page of
-// the arbiter per transfer, and it is the same bus the buttons poll and the smb5 mirror read through.
-#include "qcom/DaguSpmiV5.h"
+// package/ on -I, so it resolves as "qcom/rpmh/DaguRpmh.h".
+#include "qcom/rpmh/DaguRpmh.h"
+// The shared SPMI arbiter (package/qcom/spmi/DaguSpmiV5.h): one permanent mapping of the four
+// windows, one transaction lock, one PPID->APID search. That is what the reboot-reason path
+// needs now instead of mapping a 4 KiB page of the arbiter per transfer, and it is the same
+// bus the buttons poll and the smb5 mirror read through.
+#include "qcom/spmi/DaguSpmiV5.h"
+// The single-authority Apps SMMU controller (package/qcom/smmu/QcomAppsSmmu.{h,cpp}): one
+// permanent uncached mapping, one lock, R2 immutable bootloader protection, SCTLR.M guard on
+// the shared bypass bank (D1-2), and refcounted DetachBypass() for teardown handover.
+#include "qcom/smmu/QcomAppsSmmu.h"
 // The usbmux wire core. Its version-frame codec (parse + build) and its device-side TCP state
 // machine are both pinned byte for byte by package/UsbDagu/tests, which is why this file only
 // decides *when* to feed them and *what* to do with the action they report.
@@ -476,27 +480,16 @@ static VOID daguUsbBootFlush(VOID)
 // ---------------------------------------------------------------------------------------------
 // Controller + DMA state.
 
-// One apps_smmu register this console rewrote, with the value it found there. See
-// DaguUsbHw::smmuUndo below for why the restore is a journal replay and not a hard-coded list.
-struct DaguSmmuUndo {
-    UINT32 off;
-    UINT32 val;
-};
-// A bring-up touches at most 8 addresses (3 for the shared bypass bank, 3 for a context bank,
-// 2 for the stream slot); 16 leaves room for a bring-up that has to fix both banks.
-#define DAGU_SMMU_UNDO_MAX 16u
 
 struct DaguUsbHw {
     IOMemoryMap *coreMap = nullptr;
     IOMemoryMap *gccMap = nullptr;
     IOMemoryMap *phyMap = nullptr;
-    IOMemoryMap *smmuMap = nullptr;
     IOBufferMemoryDescriptor *dmaDesc = nullptr;
 
     volatile UINT32 *core = nullptr;
     volatile UINT32 *gcc = nullptr;
     volatile UINT32 *phy = nullptr;
-    volatile UINT32 *smmu = nullptr;
 
     UINT8 *dmaVirt = nullptr;
     UINT64 dmaPhys = 0;
@@ -535,14 +528,10 @@ struct DaguUsbHw {
     UINT32 smmuOrigS2cr = 0;
     UINT32 phyInitMode = 0;
 
-    // Undo journal for apps_smmu. Every SMR/S2CR/CBAR/CBA2R/SCTLR write the bring-up makes is
-    // recorded here *once* per address, with the value that was there before it. Restoring means
-    // replaying the journal backwards, so the only addresses that can ever be put back are the
-    // ones this driver itself changed: a UFS, SDC, QUP or display stream cannot appear here
-    // because daguUsbConfigureSmmuBypass already refuses to write those (its whitelist runs
-    // first). That is what makes `usb.teardown` safe to hand to a native stack later.
-    DaguSmmuUndo smmuUndo[DAGU_SMMU_UNDO_MAX];
-    UINT32 smmuUndoCount = 0;
+    // Active apps_smmu bypass handle owned by package/qcom/smmu/QcomAppsSmmu. DetachBypass()
+    // restores USB0's SMR/S2CR cleanly during `usb.teardown` while leaving the shared bypass bank
+    // intact if UFS or Audio still hold references.
+    dagu_qcom::QcomSmmuBypassHandle smmuBypassHandle = {};
     bool smmuRestored = false;
 
     // Controller released. Set by daguTearDownController(): while it is set nothing in this file
@@ -563,6 +552,7 @@ struct DaguUsbHw {
         lineCoding[4] = 0x00;
         lineCoding[5] = 0x00;
         lineCoding[6] = 0x08;
+        smmuBypassHandle = dagu_qcom::QcomSmmuBypassHandle{};
     }
 
     UINT32 rd(UINT32 off) const
@@ -650,7 +640,7 @@ static UINT32 daguKlogRead(UINT64 *cursor, CHAR8 *dst, UINT32 maxLen, UINT64 *ou
 namespace {
 
 // ---------------------------------------------------------------------------------------------
-// RPMh: every request goes through package/common/qcom/DaguRpmh (dagu_qcom).
+// RPMh: every request goes through package/qcom/rpmh/DaguRpmh (dagu_qcom).
 //
 // This file used to carry its own copy of three things -- the AOP cmd-db parser, the DRV-2 TCS
 // register sequence, and a hard-coded Active TCS 0 -- and Media/Audio carried a second copy
@@ -777,100 +767,33 @@ static VOID daguUsbVoteRailsOnce()
 }
 
 // ---------------------------------------------------------------------------------------------
-// SMMU: put USB0's stream 0 into pass-through through the apps-SMMU.
+// SMMU: put USB0's stream 0 into pass-through via package/qcom/smmu/QcomAppsSmmu.
 //
-// USB0's DMA must reach physical addresses, because the TRBs and buffers below are physical
-// and there is no IOMMU mapping step in this driver. The approach is the one this board's UFS
-// driver already uses (package/NativeUfs-dagu/SmmuTakeover.h) and Linux's qcom bypass quirk
-// describes: a context bank left with SCTLR=0 and CBAR.TYPE=S1_TRANS_S2_BYPASS passes its
-// stream through, and the stream selects it with S2CR.
-//
-// Hard rules, and they are not stylistic:
-//   * Never touch a stream-match slot that belongs to another device. The protected set below
-//     is this board's: UFS, SDC, the QUP/touch group and the display group. A stray write into
-//     one of those takes the boot device or the panel away.
-//   * Never enable a context bank that is currently translating for someone else.
-//   * If the firmware already mapped USB0's stream, leave it exactly as it is.
-static UINT32 daguSmmuIoRd(VOID *ctx, UINT32 off)
-{
-    return static_cast<volatile UINT32 *>(ctx)[off / 4u];
-}
+// USB0's DMA must reach physical addresses because the TRBs and buffers below are physical and
+// this polled console has no IOMMU mapping layer. All apps_smmu register access, slot/bank
+// arbitration, R2 immutable bootloader protection, and the D1-2 SCTLR.M guard on the shared
+// bypass bank are enforced centrally by QcomAppsSmmu::Adopt()/AttachBypass()/DetachBypass().
 
-static VOID daguSmmuIoWr(VOID *ctx, UINT32 off, UINT32 val)
-{
-    static_cast<volatile UINT32 *>(ctx)[off / 4u] = val;
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
-struct daguSmmuIo {
-    VOID *ctx;
-    UINT32 (*rd)(VOID *ctx, UINT32 off);
-    VOID (*wr)(VOID *ctx, UINT32 off, UINT32 val);
-};
-
-// Stream-match slots this console must never write. The UFS group first: losing it loses the
-// boot device. Then SDC, the QUP/touch group and the display/MDP group. A stream matching one of
-// these under its own SMR mask is skipped by every writer in this file *and* is never journaled,
-// which is what keeps the teardown restore from putting a UFS or panel stream back to some
-// intermediate value it never had at boot.
-static const UINT16 kDaguSmmuProtectedSids[] = {
-    0x0060u, 0x00E0u, 0x04E0u,                          // UFS
-    0x00C0u, 0x04A0u,                                   // SDC1
-    0x0043u, 0x0056u, 0x0076u, 0x05A3u, 0x05B6u,        // QUP group
-    0x0800u, 0x0820u, 0x0821u, 0x0822u, 0x0C20u, 0x0C21u, 0x0C22u,  // MDP / display
-};
-#define DAGU_SMMU_PROTECTED_COUNT (sizeof(kDaguSmmuProtectedSids) / sizeof(kDaguSmmuProtectedSids[0]))
-
-// Does this SMR, with its own mask applied, address one of the protected SIDs?
-static bool daguSmmuIsProtected(UINT32 smr)
-{
-    const UINT32 mask = (smr >> 16) & DAGU_SMMU_SMR_MASK_MASK;
-    for (UINT32 p = 0; p < DAGU_SMMU_PROTECTED_COUNT; ++p) {
-        if (((smr ^ kDaguSmmuProtectedSids[p]) & DAGU_SMMU_SID_MASK & ~mask) == 0u) return true;
-    }
-    return false;
-}
-
-// Record one address's pre-write value (once) and then write it. Every apps_smmu write in this
-// file goes through here, or daguUsbRestoreSmmu would not be able to undo it.
-static VOID daguSmmuWrJournaled(DaguUsbHw &hw, daguSmmuIo &io, UINT32 off, UINT32 val)
-{
-    bool seen = false;
-    for (UINT32 i = 0; i < hw.smmuUndoCount; ++i) {
-        if (hw.smmuUndo[i].off == off) {
-            seen = true;
-            break;
-        }
-    }
-    if (!seen && hw.smmuUndoCount < DAGU_SMMU_UNDO_MAX) {
-        hw.smmuUndo[hw.smmuUndoCount].off = off;
-        hw.smmuUndo[hw.smmuUndoCount].val = io.rd(io.ctx, off);
-        ++hw.smmuUndoCount;
-    }
-    io.wr(io.ctx, off, val);
-}
-
-// Undo every apps_smmu write this console made, newest first, and empty the journal.
-//
-// This is the M3 handover's SMMU half: once it returns, apps_smmu holds the values the firmware
-// left there, so a native driver — or the console's own re-bring-up — starts from the state the
-// driver found at boot instead of the state it manufactured. Only journalled addresses are put
-// back, so the whitelist protection above is inherited rather than re-implemented: a UFS or
-// display stream was never written and therefore cannot appear in the journal.
-// Returns the number of registers restored, or -1 when the SMMU window was never mapped.
+// Hand USB0's stream back through QcomAppsSmmu::DetachBypass().
+// Restores USB0's SMR/S2CR when this console created the slot, while preserving the shared
+// bypass bank whenever UFS or Audio still hold references on it.
+// Returns >= 0 on success (1 if hardware state was detached, 0 if already restored or kept/reused),
+// or a negative status code when no handle was active or DetachBypass() failed.
 static INT32 daguUsbRestoreSmmu(DaguUsbHw &hw)
 {
     if (hw.smmuRestored) return 0;
     hw.smmuRestored = true;
-    if (!hw.smmu) return -1;
-    daguSmmuIo io = {const_cast<UINT32 *>(hw.smmu), daguSmmuIoRd, daguSmmuIoWr};
-    INT32 restored = 0;
-    while (hw.smmuUndoCount) {
-        --hw.smmuUndoCount;
-        io.wr(io.ctx, hw.smmuUndo[hw.smmuUndoCount].off, hw.smmuUndo[hw.smmuUndoCount].val);
-        ++restored;
+    if (!hw.smmuBypassHandle.active) return -1;
+
+    const bool hadWrites = hw.smmuBypassHandle.createdSmr || hw.smmuBypassHandle.wroteBank;
+    const dagu_qcom::QcomSmmuStatus st =
+        dagu_qcom::QcomAppsSmmu::DetachBypass(&hw.smmuBypassHandle);
+    if (st != dagu_qcom::QcomSmmuStatus::Ok) {
+        LOG_WARN(TAG_USB, USB_CORE, "apps_smmu DetachBypass failed: %s (%d)\n",
+                 dagu_qcom::QcomSmmuStatusName(st), static_cast<INT32>(st));
+        return -static_cast<INT32>(st);
     }
-    return restored;
+    return hadWrites ? 1 : 0;
 }
 
 static bool daguUsbConfigureSmmuBypass(DaguUsbHw &hw)
@@ -878,96 +801,76 @@ static bool daguUsbConfigureSmmuBypass(DaguUsbHw &hw)
     // A bring-up after a teardown owes the SMMU its bypass mapping again; clearing the flag here
     // (not at the call site) keeps every caller correct, including the 4 s PHY fallback.
     hw.smmuRestored = false;
-    if (!hw.smmu) {
-        hw.smmu = reinterpret_cast<volatile UINT32 *>(
-            mapRangeUncached(DAGU_APPS_SMMU_BASE, DAGU_APPS_SMMU_SIZE, hw.smmuMap));
-    }
-    daguSmmuIo io = {const_cast<UINT32 *>(hw.smmu), daguSmmuIoRd, daguSmmuIoWr};
-    if (!hw.smmu) {
-        // No SMMU window: either the firmware left it bypassed or the DMA will fault later.
-        // Report it and let the controller attempt the transfer rather than refusing to start.
-        hw.smmuOrigSmr = 0xDEAD0001u;
-        hw.smmuOrigS2cr = 0u;
+    if (hw.smmuBypassHandle.active) return true;
+
+    const dagu_qcom::QcomSmmuStatus adoptSt = dagu_qcom::QcomAppsSmmu::Adopt();
+    if (adoptSt != dagu_qcom::QcomSmmuStatus::Ok) {
+        hw.smmuBypassHandle = dagu_qcom::QcomSmmuBypassHandle{};
+        hw.smmuBypassHandle.status = adoptSt;
+        hw.smmuBank = 0u;
+        hw.smmuOrigSmr =
+            (adoptSt == dagu_qcom::QcomSmmuStatus::NoWindow) ? 0xDEAD0001u : 0xDEAD0003u;
+        hw.smmuOrigS2cr = static_cast<UINT32>(adoptSt);
+        LOG_WARN(TAG_USB, USB_CORE, "apps_smmu Adopt failed: %s (%d)\n",
+                 dagu_qcom::QcomSmmuStatusName(adoptSt), static_cast<INT32>(adoptSt));
         return true;
     }
 
-    const UINT32 idr0 = io.rd(io.ctx, DAGU_SMMU_IDR0);
-    const UINT32 idr1 = io.rd(io.ctx, DAGU_SMMU_IDR1);
-    UINT32 count = idr0 & 0xFFu;
-    if (count > 128u) count = 128u;
-    const UINT32 pages = 1u << (((idr1 >> 28) & 7u) + 1u);
-    const UINT32 banks = idr1 & 0xFFu;
-    const UINT32 bypassBank = (banks >= 2u) ? (banks - 1u) : 73u;
-    hw.smmuBank = bypassBank;
+    dagu_qcom::QcomSmmuBypassReq req{};
+    req.owner = dagu_qcom::QcomSmmuOwner::Usb;
+    req.streamId = DAGU_USB0_SMMU_SID;
+    req.streamMask = 0u;
+    req.keepIfTranslating = TRUE;
+    req.allowReleaseFirmwareExact = FALSE;
 
-    // Leave the shared bypass bank in bypass state (SCTLR=0, CBA2R.VA64=1, CBAR.S1_TRANS_
-    // S2_BYPASS). This is the bank every bypass stream shares, so writing it is only safe
-    // because it is the bank the firmware reserves for exactly this.
-    const UINT32 cbOff = DAGU_SMMU_CB_PAGE(pages, bypassBank);
-    if (io.rd(io.ctx, cbOff) != 0u || io.rd(io.ctx, DAGU_SMMU_CBA2R(bypassBank)) != 1u ||
-        io.rd(io.ctx, DAGU_SMMU_CBAR(bypassBank)) != 0x10000u) {
-        daguSmmuWrJournaled(hw, io, cbOff, 0u);
-        daguSmmuWrJournaled(hw, io, DAGU_SMMU_CBA2R(bypassBank), 1u);
-        daguSmmuWrJournaled(hw, io, DAGU_SMMU_CBAR(bypassBank), 0x10000u);
-    }
-
-    bool foundUsb0Smr = false;
-    for (UINT32 i = 0; i < count; ++i) {
-        // UFS (2, 3) and display (4) are skipped by slot as well as by SID, because their SMRs
-        // carry masks that make the SID comparison below unreliable in a partial boot.
-        if (i == 2u || i == 3u || i == 4u) continue;
-        const UINT32 smr = io.rd(io.ctx, DAGU_SMMU_SMR(i));
-        if (!(smr & DAGU_SMMU_SMR_VALID)) continue;
-        const UINT32 s2cr = io.rd(io.ctx, DAGU_SMMU_S2CR(i));
-        const UINT32 mask = (smr >> 16) & 0x7FFFu;
-
-        if (daguSmmuIsProtected(smr)) continue;
-
-        if (((smr ^ DAGU_USB0_SMMU_SID) & 0x7FFFu & ~mask) == 0u) {
-            foundUsb0Smr = true;
-            hw.smmuOrigSmr = smr;
-            hw.smmuOrigS2cr = s2cr;
-            // Already translating into a real context bank: the firmware owns this mapping, so
-            // leave it alone. Only a stream pointed at a non-bypass bank is rewritten.
-            if ((s2cr & 0x00030000u) == 0u) {
-                const UINT32 cb = s2cr & 0xFFu;
-                if (cb < banks) {
-                    const UINT32 usbCbOff = DAGU_SMMU_CB_PAGE(pages, cb);
-                    const UINT32 sctlr = io.rd(io.ctx, usbCbOff);
-                    if ((sctlr & 1u) != 0u) {
-                        daguSmmuWrJournaled(hw, io, usbCbOff, 0u);
-                        daguSmmuWrJournaled(hw, io, DAGU_SMMU_CBA2R(cb), 1u);
-                        daguSmmuWrJournaled(hw, io, DAGU_SMMU_CBAR(cb), 0x10000u);
-                    }
-                }
-            }
-        }
-    }
-
-    if (!foundUsb0Smr) {
-        // No slot maps stream 0 yet. Claim the first free (disabled) slot, skipping the same
-        // three reserved slot numbers, and point it at the shared bypass bank.
-        UINT32 slot = 0xFFFFFFFFu;
-        for (UINT32 i = 0; i < count; ++i) {
-            if (i == 2u || i == 3u || i == 4u) continue;
-            if (!(io.rd(io.ctx, DAGU_SMMU_SMR(i)) & DAGU_SMMU_SMR_VALID)) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot != 0xFFFFFFFFu) {
-            hw.smmuOrigSmr = io.rd(io.ctx, DAGU_SMMU_SMR(slot));
-            hw.smmuOrigS2cr = io.rd(io.ctx, DAGU_SMMU_S2CR(slot));
-            // S2CR first, then SMR: writing SMR with the old S2CR would briefly point a live
-            // stream at whatever context bank the slot used to reference.
-            daguSmmuWrJournaled(hw, io, DAGU_SMMU_S2CR(slot), bypassBank);
-            daguSmmuWrJournaled(hw, io, DAGU_SMMU_SMR(slot),
-                                DAGU_SMMU_SMR_VALID | DAGU_USB0_SMMU_SID);
+    const dagu_qcom::QcomSmmuStatus st =
+        dagu_qcom::QcomAppsSmmu::AttachBypass(req, &hw.smmuBypassHandle);
+    if (st == dagu_qcom::QcomSmmuStatus::Ok) {
+        hw.smmuBank = hw.smmuBypassHandle.bank;
+        if (hw.smmuBypassHandle.createdSmr) {
+            hw.smmuOrigSmr = hw.smmuBypassHandle.savedSmr;
+            hw.smmuOrigS2cr = hw.smmuBypassHandle.savedS2cr;
         } else {
-            hw.smmuOrigSmr = 0xDEAD0002u;
-            hw.smmuOrigS2cr = 0u;
+            hw.smmuOrigSmr = hw.smmuBypassHandle.smr;
+            hw.smmuOrigS2cr = hw.smmuBypassHandle.s2cr;
         }
+        LOG_DEBUG(TAG_USB, USB_CORE,
+                  "apps_smmu usb0 slot=%u bank=%u smr=0x%08x s2cr=0x%08x "
+                  "reused=%u kept_fw=%u wrote_bank=%u\n",
+                  hw.smmuBypassHandle.slot, hw.smmuBypassHandle.bank, hw.smmuBypassHandle.smr,
+                  hw.smmuBypassHandle.s2cr, hw.smmuBypassHandle.reused ? 1u : 0u,
+                  hw.smmuBypassHandle.keptFirmware ? 1u : 0u,
+                  hw.smmuBypassHandle.wroteBank ? 1u : 0u);
+        return true;
     }
+
+    dagu_qcom::QcomSmmuGeometry geom{};
+    if (dagu_qcom::QcomAppsSmmu::GetGeometry(&geom) == dagu_qcom::QcomSmmuStatus::Ok &&
+        geom.bypassBank != dagu_qcom::kSmmuInvalidBank) {
+        hw.smmuBank = geom.bypassBank;
+    } else {
+        hw.smmuBank = 0u;
+    }
+    if (st == dagu_qcom::QcomSmmuStatus::NoWindow) {
+        hw.smmuOrigSmr = 0xDEAD0001u;
+        hw.smmuOrigS2cr = 0u;
+    } else if (st == dagu_qcom::QcomSmmuStatus::NoFreeSmr) {
+        hw.smmuOrigSmr = 0xDEAD0002u;
+        hw.smmuOrigS2cr = 0u;
+    } else if (hw.smmuBypassHandle.conflictSlot != dagu_qcom::kSmmuInvalidSlot) {
+        hw.smmuOrigSmr = hw.smmuBypassHandle.conflictSmr;
+        hw.smmuOrigS2cr = hw.smmuBypassHandle.conflictS2cr;
+    } else {
+        hw.smmuOrigSmr = 0xDEAD0000u | static_cast<UINT32>(st);
+        hw.smmuOrigS2cr = hw.smmuBypassHandle.readVal;
+    }
+    LOG_WARN(TAG_USB, USB_CORE,
+             "apps_smmu usb0 AttachBypass failed: %s (%d) stage=%u reg=%u "
+             "wrote=0x%08x read=0x%08x conflict_slot=%u\n",
+             dagu_qcom::QcomSmmuStatusName(st), static_cast<INT32>(st),
+             static_cast<UINT32>(hw.smmuBypassHandle.failStage),
+             static_cast<UINT32>(hw.smmuBypassHandle.failReg), hw.smmuBypassHandle.wroteVal,
+             hw.smmuBypassHandle.readVal, hw.smmuBypassHandle.conflictSlot);
     return true;
 }
 
@@ -3198,107 +3101,113 @@ static VOID daguUsbSmmuStatus(DaguSession &s);
 static VOID daguTearDownController(DaguSession &s, bool scheduleRecovery, UINT32 recoveryDelayMs);
 static bool daguReinitController(DaguSession &s, bool emit);
 
-// `usb.smmu`: what apps_smmu holds *now*, what the bring-up backed up, what a restore would put
-// back, and the state of every protected SID. Read-only — nothing here writes hardware, which is
-// what makes it the safe first command to run against a live console.
+// Known board device SIDs reported by `usb.smmu` (read-only diagnostic summary).
+static const UINT16 kDaguSmmuProtectedSids[] = {
+    0x0060u, 0x00E0u, 0x04E0u,                                             // UFS
+    0x00C0u, 0x04A0u,                                                      // SDC1
+    0x0043u, 0x0056u, 0x0076u, 0x05A3u, 0x05B6u,                           // QUP group
+    0x0800u, 0x0820u, 0x0821u, 0x0822u, 0x0C20u, 0x0C21u, 0x0C22u,         // MDP / display
+};
+#define DAGU_SMMU_PROTECTED_COUNT (sizeof(kDaguSmmuProtectedSids) / sizeof(kDaguSmmuProtectedSids[0]))
+
+// `usb.smmu`: what apps_smmu holds *now*, what the bring-up backed up, and the state of every
+// protected SID, read exclusively through package/qcom/smmu/QcomAppsSmmu. Read-only — nothing
+// here writes hardware, which is what makes it the safe first command on a live console.
 static VOID daguUsbSmmuStatus(DaguSession &s)
 {
     CHAR8 buf[256];
     DaguUsbHw &hw = s.hw;
-    if (!hw.smmu) {
-        s.reply.writeStr("[usb] SMMU: window not mapped (firmware bypass or map failure)\r\n");
+
+    dagu_qcom::QcomSmmuGeometry geom{};
+    const dagu_qcom::QcomSmmuStatus geomSt = dagu_qcom::QcomAppsSmmu::GetGeometry(&geom);
+    if (geomSt != dagu_qcom::QcomSmmuStatus::Ok) {
+        snprintf(buf, sizeof(buf),
+                 "[usb] SMMU: unavailable (%s/%d; firmware bypass or map failure)\r\n",
+                 dagu_qcom::QcomSmmuStatusName(geomSt), static_cast<INT32>(geomSt));
+        s.reply.writeStr(buf);
         return;
     }
-    daguSmmuIo io = {const_cast<UINT32 *>(hw.smmu), daguSmmuIoRd, daguSmmuIoWr};
-    const UINT32 idr0 = io.rd(io.ctx, DAGU_SMMU_IDR0);
-    const UINT32 idr1 = io.rd(io.ctx, DAGU_SMMU_IDR1);
-    UINT32 count = idr0 & 0xFFu;
-    if (count > 128u) count = 128u;
-    const UINT32 pages = 1u << (((idr1 >> 28) & 7u) + 1u);
-    const UINT32 banks = idr1 & 0xFFu;
 
     snprintf(buf, sizeof(buf),
              "[usb] SMMU: idr0=0x%08x idr1=0x%08x slots=%u banks=%u pages=%u bypass_bank=%u "
-             "restored=%u journal=%u\r\n",
-             idr0, idr1, count, banks, pages, hw.smmuBank, hw.smmuRestored ? 1u : 0u,
-             hw.smmuUndoCount);
+             "bypass_refs=%u restored=%u active=%u\r\n",
+             geom.idr0, geom.idr1, geom.numSmr, geom.numCb, geom.pages, geom.bypassBank,
+             geom.bypassRefCount, hw.smmuRestored ? 1u : 0u,
+             hw.smmuBypassHandle.active ? 1u : 0u);
     s.reply.writeStr(buf);
 
-    // Where stream 0 is mapped right now, scanned fresh instead of trusting what the bring-up
-    // remembers, so a native stack's own edits show up here too.
-    INT32 usbSlot = -1;
-    UINT32 usbSmr = 0;
-    UINT32 usbS2cr = 0;
-    for (UINT32 i = 0; i < count; ++i) {
-        // Same three slots the configure pass refuses to reason about (UFS 2/3, display 4):
-        // their SMR masks make the SID comparison unreliable, so they must not be reported as
-        // "the USB0 slot" either.
-        if (i == 2u || i == 3u || i == 4u) continue;
-        const UINT32 smr = io.rd(io.ctx, DAGU_SMMU_SMR(i));
-        if (!(smr & DAGU_SMMU_SMR_VALID)) continue;
-        if (daguSmmuIsProtected(smr)) continue;
-        const UINT32 mask = (smr >> 16) & DAGU_SMMU_SMR_MASK_MASK;
-        if (((smr ^ DAGU_USB0_SMMU_SID) & DAGU_SMMU_SID_MASK & ~mask) == 0u) {
-            usbSlot = static_cast<INT32>(i);
-            usbSmr = smr;
-            usbS2cr = io.rd(io.ctx, DAGU_SMMU_S2CR(i));
-            break;
+    // Live slot summary via ReadSmrInfo() (avoids placing a 9 KiB snapshot on the kernel stack).
+    UINT32 validSmrCount = 0u;
+    UINT32 immutableSmrCount = 0u;
+    for (UINT32 i = 0u; i < geom.numSmr; ++i) {
+        dagu_qcom::QcomSmmuSmrInfo smrInfo{};
+        if (dagu_qcom::QcomAppsSmmu::ReadSmrInfo(i, &smrInfo) == dagu_qcom::QcomSmmuStatus::Ok) {
+            if (smrInfo.valid) ++validSmrCount;
+            if (smrInfo.immutable) ++immutableSmrCount;
         }
     }
-    if (usbSlot >= 0) {
-        const UINT32 cb = usbS2cr & DAGU_SMMU_S2CR_CBNDX_MASK;
+    UINT32 gfsr = 0u;
+    (void)dagu_qcom::QcomAppsSmmu::ReadReg32(dagu_qcom::kSmmuRegGfsr, &gfsr);
+    snprintf(buf, sizeof(buf),
+             "[usb] SMMU: live valid_smr=%u immutable_smr=%u gfsr=0x%08x\r\n",
+             validSmrCount, immutableSmrCount, gfsr);
+    s.reply.writeStr(buf);
+
+    // Where stream 0 is mapped right now, queried live through FindStream() + ReadCbInfo().
+    dagu_qcom::QcomSmmuSmrInfo usbSmr{};
+    dagu_qcom::QcomSmmuCbInfo usbCb{};
+    if (dagu_qcom::QcomAppsSmmu::FindStream(DAGU_USB0_SMMU_SID, &usbSmr, &usbCb) ==
+        dagu_qcom::QcomSmmuStatus::Ok) {
+        const UINT32 type =
+            (usbSmr.s2cr >> dagu_qcom::kSmmuS2crTypeShift) & dagu_qcom::kSmmuS2crTypeMask;
         snprintf(buf, sizeof(buf),
-                 "[usb] SMMU: usb0 sid=0x%04x slot=%d smr=0x%08x s2cr=0x%08x cb=%u type=%u\r\n",
-                 DAGU_USB0_SMMU_SID, usbSlot, usbSmr, usbS2cr, cb,
-                 (usbS2cr >> 16) & DAGU_SMMU_S2CR_TYPE_MASK);
+                 "[usb] SMMU: usb0 sid=0x%04x slot=%u smr=0x%08x s2cr=0x%08x cb=%u type=%u "
+                 "owner=%s imm=%u refs=%u\r\n",
+                 DAGU_USB0_SMMU_SID, usbSmr.slot, usbSmr.smr, usbSmr.s2cr,
+                 static_cast<UINT32>(usbSmr.cb), type,
+                 dagu_qcom::QcomSmmuOwnerName(usbSmr.owner), usbSmr.immutable ? 1u : 0u,
+                 static_cast<UINT32>(usbSmr.attachCount));
         s.reply.writeStr(buf);
-        if ((usbS2cr & DAGU_SMMU_S2CR_TYPE_MASK) == 0u && cb < banks) {
-            const UINT32 cbOff = DAGU_SMMU_CB_PAGE(pages, cb);
-            snprintf(buf, sizeof(buf),
-                     "[usb] SMMU: usb0 cb%u sctlr=0x%08x cbar=0x%08x cba2r=0x%08x\r\n", cb,
-                     io.rd(io.ctx, cbOff), io.rd(io.ctx, DAGU_SMMU_CBAR(cb)),
-                     io.rd(io.ctx, DAGU_SMMU_CBA2R(cb)));
-            s.reply.writeStr(buf);
+        if (type == dagu_qcom::kSmmuS2crTypeTranslate && usbSmr.cb < geom.numCb) {
+            dagu_qcom::QcomSmmuCbInfo cbInfo{};
+            if (dagu_qcom::QcomAppsSmmu::ReadCbInfo(usbSmr.cb, &cbInfo) ==
+                dagu_qcom::QcomSmmuStatus::Ok) {
+                snprintf(buf, sizeof(buf),
+                         "[usb] SMMU: usb0 cb%u sctlr=0x%08x cbar=0x%08x cba2r=0x%08x "
+                         "owner=%s imm=%u refs=%u\r\n",
+                         cbInfo.bank, cbInfo.sctlr, cbInfo.cbar, cbInfo.cba2r,
+                         dagu_qcom::QcomSmmuOwnerName(cbInfo.owner),
+                         cbInfo.immutable ? 1u : 0u, static_cast<UINT32>(cbInfo.refCount));
+                s.reply.writeStr(buf);
+            }
         }
     } else {
         s.reply.writeStr("[usb] SMMU: usb0 sid=0x0000 not mapped by any live slot\r\n");
     }
 
     snprintf(buf, sizeof(buf),
-             "[usb] SMMU: backup smr=0x%08x s2cr=0x%08x (as found at first bring-up)\r\n",
-             hw.smmuOrigSmr, hw.smmuOrigS2cr);
+             "[usb] SMMU: backup smr=0x%08x s2cr=0x%08x handle(slot=%u bank=%u active=%u "
+             "reused=%u kept_fw=%u created=%u wrote_bank=%u)\r\n",
+             hw.smmuOrigSmr, hw.smmuOrigS2cr, hw.smmuBypassHandle.slot, hw.smmuBypassHandle.bank,
+             hw.smmuBypassHandle.active ? 1u : 0u, hw.smmuBypassHandle.reused ? 1u : 0u,
+             hw.smmuBypassHandle.keptFirmware ? 1u : 0u,
+             hw.smmuBypassHandle.createdSmr ? 1u : 0u, hw.smmuBypassHandle.wroteBank ? 1u : 0u);
     s.reply.writeStr(buf);
 
-    // The journal is exactly the set of registers daguUsbRestoreSmmu would write back.
-    for (UINT32 i = 0; i < hw.smmuUndoCount && i < 12u; ++i) {
-        snprintf(buf, sizeof(buf), "[usb] SMMU: undo[%u] off=0x%05x -> 0x%08x\r\n", i,
-                 hw.smmuUndo[i].off, hw.smmuUndo[i].val);
-        s.reply.writeStr(buf);
-    }
-
-    UINT32 protectedMapped = 0;
-    for (UINT32 p = 0; p < DAGU_SMMU_PROTECTED_COUNT; ++p) {
-        UINT32 hitSmr = 0;
-        UINT32 hitS2cr = 0;
-        INT32 hitSlot = -1;
-        for (UINT32 i = 0; i < count; ++i) {
-            if (i == 2u || i == 3u || i == 4u) continue;
-            const UINT32 smr = io.rd(io.ctx, DAGU_SMMU_SMR(i));
-            if (!(smr & DAGU_SMMU_SMR_VALID)) continue;
-            const UINT32 mask = (smr >> 16) & DAGU_SMMU_SMR_MASK_MASK;
-            if (((smr ^ kDaguSmmuProtectedSids[p]) & DAGU_SMMU_SID_MASK & ~mask) == 0u) {
-                hitSlot = static_cast<INT32>(i);
-                hitSmr = smr;
-                hitS2cr = io.rd(io.ctx, DAGU_SMMU_S2CR(i));
-                break;
-            }
+    UINT32 protectedMapped = 0u;
+    for (UINT32 p = 0u; p < DAGU_SMMU_PROTECTED_COUNT; ++p) {
+        dagu_qcom::QcomSmmuSmrInfo protSmr{};
+        if (dagu_qcom::QcomAppsSmmu::FindStream(kDaguSmmuProtectedSids[p], &protSmr) !=
+            dagu_qcom::QcomSmmuStatus::Ok) {
+            continue;
         }
-        if (hitSlot < 0) continue;
         ++protectedMapped;
         if (protectedMapped <= 6u) {
             snprintf(buf, sizeof(buf),
-                     "[usb] SMMU: protect sid=0x%04x slot=%d smr=0x%08x s2cr=0x%08x (untouched)\r\n",
-                     kDaguSmmuProtectedSids[p], hitSlot, hitSmr, hitS2cr);
+                     "[usb] SMMU: protect sid=0x%04x slot=%u smr=0x%08x s2cr=0x%08x "
+                     "owner=%s imm=%u\r\n",
+                     kDaguSmmuProtectedSids[p], protSmr.slot, protSmr.smr, protSmr.s2cr,
+                     dagu_qcom::QcomSmmuOwnerName(protSmr.owner), protSmr.immutable ? 1u : 0u);
             s.reply.writeStr(buf);
         }
     }
@@ -5284,7 +5193,7 @@ static VOID daguUsbCatCommand(DaguSession &s, const CHAR8 *args)
             s.reply.write(gCatBuf + start, lineLen);
             s.reply.writeStr("\r\n");
         }
-        start = (end < outLen) ? (end + 1u) : outLen;
+        start = (end < outLen) ? (end + 1u) : static_cast<UINT32>(outLen);
     }
 }
 
@@ -6323,7 +6232,7 @@ static bool daguBringUpController(DaguSession &s)
     // then clocks and PHY, then the controller's own registers.
     // A teardown restores apps_smmu to its boot state, so a re-bring-up has to put the bypass
     // back: smmuRestored is the flag that says the window is no longer ours.
-    if (!hw.smmu || hw.smmuRestored) {
+    if (!hw.smmuBypassHandle.active || hw.smmuRestored) {
         (void)daguUsbConfigureSmmuBypass(hw);
     }
     if (!daguUsbGccAndPhyInit(hw)) {
@@ -6511,9 +6420,9 @@ static VOID daguTearDownController(DaguSession &s, bool scheduleRecovery, UINT32
              "usb.teardown: starting, the CDC console drops now (recovery=%u delay=%ums)\n",
              scheduleRecovery ? 1u : 0u, scheduleRecovery ? recoveryDelayMs : 0u);
     snprintf(buf, sizeof(buf),
-             "[usb] TEARDOWN: begin recovery=%u delay=%ums cached_events=%u smmu_journal=%u",
+             "[usb] TEARDOWN: begin recovery=%u delay=%ums cached_events=%u smmu_active=%u",
              scheduleRecovery ? 1u : 0u, scheduleRecovery ? recoveryDelayMs : 0u, hw.usbEvents,
-             hw.smmuUndoCount);
+             hw.smmuBypassHandle.active ? 1u : 0u);
     daguUsbEmitLine(s, buf);
     daguUsbBootFlush();
 
@@ -6599,8 +6508,8 @@ static VOID daguTearDownController(DaguSession &s, bool scheduleRecovery, UINT32
     // 6. Hand apps_smmu back in its boot state.
     const INT32 smmuRestored = daguUsbRestoreSmmu(hw);
     if (smmuRestored >= 0) okMask |= 1u << 5;
-    snprintf(buf, sizeof(buf), "[usb] TEARDOWN: 6 smmu_restore rc=%d journal_left=%u", smmuRestored,
-             hw.smmuUndoCount);
+    snprintf(buf, sizeof(buf), "[usb] TEARDOWN: 6 smmu_restore rc=%d active=%u", smmuRestored,
+             hw.smmuBypassHandle.active ? 1u : 0u);
     daguUsbEmitLine(s, buf);
 
     // 7. Software view: from here nothing in this file may touch the controller. The bounded DSTS

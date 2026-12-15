@@ -26,7 +26,7 @@ CXXFLAGS="-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror"
 # `-I package` (two levels up) is what resolves the shared base's public headers as
 # "qcom/scm/QcomPas.h": core/Iris2Pas.cpp boots through package/qcom/scm, and the kernel build
 # gets the same include root from dagu-media-video.py.
-INCS="-I$VIDEO/include -I$VIDEO/codec -I$VIDEO/codec/H264 -I$VIDEO/codec/HEVC -I$VIDEO/hfi -I$VIDEO/core -I$VIDEO/services -I$VIDEO/../../common -I$VIDEO/../../common/qcom -I$VIDEO/../../qcom -I$VIDEO/../../common/mmio -I$VIDEO/../.."
+INCS="-I$VIDEO/include -I$VIDEO/codec -I$VIDEO/codec/H264 -I$VIDEO/codec/HEVC -I$VIDEO/hfi -I$VIDEO/core -I$VIDEO/services -I$VIDEO/../../common -I$VIDEO/../../qcom -I$VIDEO/../../qcom/smmu -I$VIDEO/../../common/mmio -I$VIDEO/../.."
 
 # 链接期开关：host 上刚链接出来的 Mach-O 若一个代码签名都没有，exec 会**挂住**（不是返回
 # 错误，而是永远停在 exec 里：m2-iris2-session-runner 首次踩到，用两行 int main(){} 复现）。
@@ -262,6 +262,29 @@ KERNEL_OBJS="$KERNEL_OBJS $OUT/kernel-QcomMdt.o"
 note "v153 qcom/scm gate: QcomScm.o/QcomPas.o/QcomMdt.o compiled, 0 static ctors, linked into every test"
 
 # ---------------------------------------------------------------------------
+# Wave 3 W3-2: package/qcom/smmu + package/common/mmio -- core/Iris2Smmu.cpp
+# ---------------------------------------------------------------------------
+# Iris2Smmu delegates all Apps SMMU register ownership / localized TLBI to QcomAppsSmmu and all
+# 4K 3-level LPAE page-table logic to IoSmmuPgtable (backed by DaguMmio). In the kernel they live
+# in libDaguQcom.a / libDaguCommon.a; on host we compile them with -DDAGU_MMIO_HOST=1, enforce the
+# zero-static-constructor gate, and link them into the Video host tests.
+SMMUDIR="$VIDEO/../../qcom/smmu"
+MMIODIR="$VIDEO/../../common/mmio"
+for SRC in "$MMIODIR/DaguMmio.cpp" "$SMMUDIR/IoSmmuPgtable.cpp" "$SMMUDIR/QcomAppsSmmu.cpp"; do
+    [ -f "$SRC" ] || fail "$SRC missing (core/Iris2Smmu.cpp delegates through it)"
+    OBJ="$OUT/kernel-$(basename "$SRC" .cpp).o"
+    $CXX $CXXFLAGS -DDAGU_MMIO_HOST=1 $INCS -c "$SRC" -o "$OBJ" ||
+        fail "$SRC is not host-buildable"
+    ctors=$(nm -pa "$OBJ" 2>/dev/null | grep -E '__GLOBAL__sub_I_|__mod_init_func' || true)
+    if [ -n "$ctors" ]; then
+        printf '%s\n' "$ctors" >&2
+        fail "$SRC emits static constructors"
+    fi
+    KERNEL_OBJS="$KERNEL_OBJS $OBJ"
+done
+note "W3-2 qcom/smmu gate: DaguMmio.o/IoSmmuPgtable.o/QcomAppsSmmu.o compiled (-DDAGU_MMIO_HOST=1), 0 static ctors, linked into every test"
+
+# ---------------------------------------------------------------------------
 # 1b. IOKit 服务侧的 host 桩：core/DaguVideoEntry.cpp 以 weak_import 引用
 #     services/AppleD5500.cpp 的 publish/published/stats。内核里由
 #     libDaguVideoService.a 的 -force_load 解析，host 上那份 TU 引 <IOKit/...> 编不了，
@@ -353,7 +376,7 @@ for src in tests/test_*.cpp; do
     base=$(basename "$src" .cpp)
 
     # 没有 main 的辅助 TU 直接跳过（允许 tests/ 放公共头之外的共享实现）。
-    if ! $CXX $CXXFLAGS $INCS -c "$src" -o "$OUT/$base.o"; then
+    if ! $CXX $CXXFLAGS -DDAGU_MMIO_HOST=1 $INCS -c "$src" -o "$OUT/$base.o"; then
         TESTS_FAILED=$((TESTS_FAILED + 1))
         printf 'run-host-tests: FAIL compile %s\n' "$src" >&2
         continue

@@ -30,11 +30,13 @@
 #define DAGU_WIFI_BOARD_H
 
 #include "types.h"
-// The GCC and TLMM facts themselves live in package/qcom now; everything below is this board's
-// own choice OF those facts (which pins, which branches, in which order), never a second copy of
-// an offset. KonaClkTable.h also carries the authority table the host suite cross-checks.
+// The GCC, TLMM, and Stage-1 SMMU LPAE format facts themselves live in package/qcom now;
+// everything below is this board's own choice OF those facts (which pins, which branches, in which
+// order, which stream), never a second copy of an offset or descriptor layout. KonaClkTable.h also
+// carries the authority table the host suite cross-checks.
 #include "../qcom/clk/KonaClkTable.h"
 #include "../qcom/pinctrl/QcomTlmm.h"
+#include "../qcom/smmu/IoSmmuPgtable.h"
 
 // ---------------------------------------------------------------------------------------------
 // PCIe0 MMIO windows (dagu fdt.dts pcie0 reg/reg-names, in the same order as the DT).
@@ -417,17 +419,17 @@ static const DaguWifiPhyStep kDaguWifiPcie0PhySequence[DAGU_WIFI_PHY_SEQ_LEN] = 
 //   * BAR0 does not exist until software assigns it, and the endpoint must not see the command
 //     register's BUS_MASTER bit before Phase C has firmware + a channel to feed.
 //
-// Sources: dagu fdt.dts (iommu@15000000, pcie0, pcie0_msi); driver/iommu/arm-smmu-regs.h (every
-// SMMU offset and bit below); driver/bus/mhi/core/mhi_internal.h (MHI/BHI offsets);
-// package/Adreno650/smmu/A650Smmu.cpp:392-445 + A650SmmuPageTable.h:30-80 (the CB image and the
-// stage-1 leaf that already work on this board); refs/other/...j716f (BAR0 sizing, MSI cap walk,
-// BHI read sequence).
+// Sources: dagu fdt.dts (apps-SMMU owned by package/qcom/smmu/QcomAppsSmmu.{h,cpp}, pcie0,
+// pcie0_msi); driver/iommu/arm-smmu-regs.h (every SMMU offset and bit below);
+// driver/bus/mhi/core/mhi_internal.h (MHI/BHI offsets); package/qcom/smmu/IoSmmuPgtable.h
+// (canonical SM8250 Stage-1 CB image and LPAE leaf encoding); refs/other/...j716f (BAR0 sizing,
+// MSI cap walk, BHI read sequence).
 // ---------------------------------------------------------------------------------------------
 
-// apps-SMMU. fdt.dts:11848-11850: reg <0x15000000 0x100000>, TCU at +0x182000. GR1 = base +
-// 0x1000; the context-bank array starts at base + numpages*4096 (128 pages => +0x80000) and
-// ends at +0x80000 + 74*0x1000 = 0xCA000, so one 1 MiB window holds all of it.
-#define DAGU_WIFI_SMMU_BASE           0x15000000ULL
+// apps-SMMU: MMIO base, mapping, locking, and SMR/CB ownership live exclusively in the
+// single-authority controller package/qcom/smmu/QcomAppsSmmu.{h,cpp} (never mapped directly by
+// package/Wifi). GR1 = +0x1000; the context-bank array starts at +numpages*4096 (128 pages =>
+// +0x80000) and ends at +0x80000 + 74*0x1000 = 0xCA000, fitting well inside the 1 MiB span.
 #define DAGU_WIFI_SMMU_SIZE           ((UINT32)0x00100000u)
 #define DAGU_WIFI_SMMU_GR1_OFFSET     ((UINT32)0x00001000u)
 
@@ -526,7 +528,7 @@ static const DaguWifiPhyStep kDaguWifiPcie0PhySequence[DAGU_WIFI_PHY_SEQ_LEN] = 
 //           daguWifiSmmuCbTtbcr()
 //   MAIR0   0xFF44: Attr0=0x44 Normal-NC, Attr1=0xFF Normal-WB-RW-Alloc
 //   SCTLR   M|TRE|AFE|CFRE|CFIE|HUPCF|ASIDPNE, CFCFG=0 (fault instead of stall)
-#define DAGU_WIFI_SMMU_CBAR_VALUE     ((UINT32)0x0001F300u)
+#define DAGU_WIFI_SMMU_CBAR_VALUE     dagu_qcom::IoSmmuCbFormat::kCbarStage1Bypass
 #define DAGU_WIFI_SMMU_CBAR_TYPE_S1_TRANS_S2_BYPASS ((UINT32)0x1u)
 // CBAR field decode (arm-smmu-regs.h:140-156). The ownership test needs exactly two of these:
 // VMID (a stage-2 owner picked the bank) and TYPE (2/3 encode a stage-2 intent that a reset or an
@@ -537,15 +539,15 @@ static const DaguWifiPhyStep kDaguWifiPcie0PhySequence[DAGU_WIFI_PHY_SEQ_LEN] = 
 #define DAGU_WIFI_SMMU_CBAR_TYPE_MASK ((UINT32)0x3u)
 #define DAGU_WIFI_SMMU_CBAR_TYPE_S1_TRANS_S2_FAULT ((UINT32)0x2u)
 #define DAGU_WIFI_SMMU_CBAR_TYPE_S1_TRANS_S2_TRANS ((UINT32)0x3u)
-#define DAGU_WIFI_SMMU_CBA2R_RW64     ((UINT32)0x00000001u)
-#define DAGU_WIFI_SMMU_CB_TTBCR2_VALUE ((UINT32)0x00038011u)
-#define DAGU_WIFI_SMMU_CB_TTBCR_VALUE ((UINT32)0x80802020u)
-#define DAGU_WIFI_SMMU_CB_TTBCR_T0SZ_MASK ((UINT32)0x0000003Fu)  // T0SZ lives in TTBCR[5:0]
-#define DAGU_WIFI_SMMU_CB_MAIR0_VALUE ((UINT32)0x0000FF44u)
-#define DAGU_WIFI_SMMU_CB_SCTLR_VALUE ((UINT32)0x00001167u)
+#define DAGU_WIFI_SMMU_CBA2R_RW64     dagu_qcom::IoSmmuCbFormat::kCba2rVa64
+#define DAGU_WIFI_SMMU_CB_TTBCR2_VALUE dagu_qcom::IoSmmuCbFormat::kTtbcr2Asid16Ps36
+#define DAGU_WIFI_SMMU_CB_TTBCR_VALUE dagu_qcom::IoSmmuCbFormat::kTtbcrVa32
+#define DAGU_WIFI_SMMU_CB_TTBCR_T0SZ_MASK dagu_qcom::IoSmmuCbFormat::kTtbcrT0szMask  // T0SZ lives in TTBCR[5:0]
+#define DAGU_WIFI_SMMU_CB_MAIR0_VALUE dagu_qcom::IoSmmuCbFormat::kMair0Default
+#define DAGU_WIFI_SMMU_CB_SCTLR_VALUE dagu_qcom::IoSmmuCbFormat::kSctlrStage1Enable
 // B-1 (pass-through): the same image with SCTLR.M cleared. Still a translating CB, never BYPASS.
-#define DAGU_WIFI_SMMU_CB_SCTLR_PASSTHROUGH ((UINT32)0x00001166u)
-#define DAGU_WIFI_SMMU_CB_SCTLR_M     BIT(0)
+#define DAGU_WIFI_SMMU_CB_SCTLR_PASSTHROUGH dagu_qcom::IoSmmuCbFormat::kSctlrStage1Passthrough
+#define DAGU_WIFI_SMMU_CB_SCTLR_M     dagu_qcom::IoSmmuCbFormat::kSctlrM
 // CBn.FSR: which bits *are* a fault, and which only describe one. The layout is the architecture's
 // (arm-smmu-regs.h:244-258; SMMUv2 IHI 0062 §15.5.9 SMMU_CBn_FSR):
 //   [31] MULTI   more than one fault occurred while this record was live
@@ -574,7 +576,7 @@ static const DaguWifiPhyStep kDaguWifiPcie0PhySequence[DAGU_WIFI_PHY_SEQ_LEN] = 
 #define DAGU_WIFI_SMMU_CB_FSR_AFR     BIT(11)
 #define DAGU_WIFI_SMMU_CB_FSR_SS      BIT(30)
 #define DAGU_WIFI_SMMU_CB_FSR_MULTI   BIT(31)
-#define DAGU_WIFI_SMMU_CB_FSR_FAULT   ((UINT32)0xC00001FEu)
+#define DAGU_WIFI_SMMU_CB_FSR_FAULT   dagu_qcom::IoSmmuCbFormat::kFsrFaultMask
 // What the readback check owns, and what this IP is allowed to answer instead. Both tolerances are
 // measured facts about the MMU-500 in this phone family (SM8250), not preferences, and the missing
 // one is what `bstg=5 berr=-28` was: the image was written correctly, the IP simply may drop or add
@@ -591,9 +593,9 @@ static const DaguWifiPhyStep kDaguWifiPcie0PhySequence[DAGU_WIFI_PHY_SEQ_LEN] = 
 // Everything outside those masks is reserved or implementation-defined and is never compared: the
 // handoff image on this board really does read back reserved SCTLR bits (v66 read CB72
 // SCTLR=0x1e79471a with M clear), so the check has to be about fields, not about a word.
-#define DAGU_WIFI_SMMU_CB_SCTLR_CHECK_MASK  ((UINT32)0x00000167u)  // M|TRE|AFE|CFRE|CFIE|HUPCF
-#define DAGU_WIFI_SMMU_CB_SCTLR_ASIDPNE     ((UINT32)0x00001000u)  // written 1, may read 0 (int-009)
-#define DAGU_WIFI_SMMU_CB_TTBCR2_TBI_MASK   ((UINT32)0x00000060u)  // written 0, may read 1 (int-008)
+#define DAGU_WIFI_SMMU_CB_SCTLR_CHECK_MASK  dagu_qcom::IoSmmuCbFormat::kSctlrCheckMask  // M|TRE|AFE|CFRE|CFIE|HUPCF
+#define DAGU_WIFI_SMMU_CB_SCTLR_ASIDPNE     dagu_qcom::IoSmmuCbFormat::kSctlrAsidPne    // written 1, may read 0 (int-009)
+#define DAGU_WIFI_SMMU_CB_TTBCR2_TBI_MASK   dagu_qcom::IoSmmuCbFormat::kTtbcr2TbiMask   // written 0, may read 1 (int-008)
 // CBAR.Type (bits [17:16]) is the only field that changes what the bank *does*: 1 makes it a
 // stage-1 translator with stage-2 bypass, which is the only shape this IP can run (ID1.NUMS2CB=0).
 // BPSHCFG and S1_MEMATTR ride along because ARM's own driver writes them (arm-smmu.c:2326-2331);
@@ -607,9 +609,9 @@ static const DaguWifiPhyStep kDaguWifiPcie0PhySequence[DAGU_WIFI_PHY_SEQ_LEN] = 
 // CBA2R bit 0 (RW64/VA64) is the whole point of writing the register: it selects 64-bit CB
 // registers, which TTBR0's ASID above bit 47 depends on. The VMID field is meaningless here --
 // this IP has no stage-2 banks at all -- so it is recorded and not required.
-#define DAGU_WIFI_SMMU_CBA2R_CHECK_MASK     ((UINT32)0x00000001u)
+#define DAGU_WIFI_SMMU_CBA2R_CHECK_MASK     dagu_qcom::IoSmmuCbFormat::kCba2rVa64
 #define DAGU_WIFI_SMMU_CB_TTBCR_CHECK_MASK  DAGU_WIFI_SMMU_CB_TTBCR_T0SZ_MASK  // field, not whole word
-#define DAGU_WIFI_SMMU_CB_ACTLR_CPRE  BIT(1)  // MMU-500 errata 841119/826419: clear after SCTLR.M
+#define DAGU_WIFI_SMMU_CB_ACTLR_CPRE  dagu_qcom::IoSmmuCbFormat::kActlrCpre  // MMU-500 errata 841119/826419: clear after SCTLR.M
 #define DAGU_WIFI_SMMU_ASID          ((UINT64)2u)  // 1 belongs to the GPU context on its own SMMU
 
 // Stage-1 page tables: AArch64 VMSA, 4 KiB granule. Two T0SZ values are supported because an
@@ -630,21 +632,21 @@ static const DaguWifiPhyStep kDaguWifiPcie0PhySequence[DAGU_WIFI_PHY_SEQ_LEN] = 
 // the leaf is made unprivileged the way Linux makes it: io-pgtable-arm.c:558-566 writes
 // ARM_LPAE_PTE_AP_UNPRIV (BIT(6)) into every non-kernel stage-1 leaf, and this repo's GPU table
 // already ships both encodings side by side (A650SmmuPageTable.h kLeafPriv/kLeafUnpriv).
-#define DAGU_WIFI_PT_PAGE_SHIFT       12u
-#define DAGU_WIFI_PT_PAGE_BYTES       ((UINT32)0x00001000u)
-#define DAGU_WIFI_PT_L1_SHIFT         30u
-#define DAGU_WIFI_PT_L2_SHIFT         21u
-#define DAGU_WIFI_PT_L3_SHIFT         12u
+#define DAGU_WIFI_PT_PAGE_SHIFT       dagu_qcom::kPageShift
+#define DAGU_WIFI_PT_PAGE_BYTES       ((UINT32)dagu_qcom::kPageBytes)
+#define DAGU_WIFI_PT_L1_SHIFT         dagu_qcom::kL1Shift
+#define DAGU_WIFI_PT_L2_SHIFT         dagu_qcom::kBlockShift
+#define DAGU_WIFI_PT_L3_SHIFT         dagu_qcom::kPageShift
 #define DAGU_WIFI_PT_T0SZ_32          ((UINT32)32u)    // 64 - 32 = 32-bit VA (4 GiB)
 #define DAGU_WIFI_PT_T0SZ_28          ((UINT32)28u)    // 64 - 28 = 36-bit VA (64 GiB)
 #define DAGU_WIFI_PT_L1_ENTRIES_4G    4u               // T0SZ=32: VA[31:30]
 #define DAGU_WIFI_PT_L1_ENTRIES_36B   64u              // T0SZ=28: VA[35:30]
 #define DAGU_WIFI_PT_L1_INDEX_MASK    ((UINT32)0x3Fu) // the wider geometry's index field
-#define DAGU_WIFI_PT_L2_ENTRIES       512u
-#define DAGU_WIFI_PT_L3_ENTRIES       512u
-#define DAGU_WIFI_PT_INDEX_MASK       ((UINT32)0x1FFu)
-#define DAGU_WIFI_PT_TABLE_DESC_BITS  ((UINT64)0x3u)
-#define DAGU_WIFI_PT_LEAF_BITS        ((UINT64)0xE43u)
+#define DAGU_WIFI_PT_L2_ENTRIES       dagu_qcom::kEntriesPerTable
+#define DAGU_WIFI_PT_L3_ENTRIES       dagu_qcom::kEntriesPerTable
+#define DAGU_WIFI_PT_INDEX_MASK       dagu_qcom::kIndexMask
+#define DAGU_WIFI_PT_TABLE_DESC_BITS  dagu_qcom::kDescTypeTable
+#define DAGU_WIFI_PT_LEAF_BITS        dagu_qcom::kLeafGpuUnpriv
 #define DAGU_WIFI_PT_MAX_PA           (1ULL << 36)  // IAS/OAS are 36-bit on this IP
 // TTBCR.T0SZ=32 (the value this board's GPU context runs) means stage-1 VA is 4 GiB; T0SZ=28 means
 // 36-bit VA. An identity map has to live inside whichever limit the arena's own physical address

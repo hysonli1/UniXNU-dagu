@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build the board's SoC-wide Qcom layer as a first-class bottom library.
 
-Fifteen translation units, one archive, one copy of every shared register authority and
-every shared firmware/IPC service:
+Seventeen translation units, one archive, one copy of every shared register authority and
+every shared firmware/IPC/SMMU service:
 
     build/dagu-qcom/DaguRpmh.o          package/qcom/rpmh/DaguRpmh.cpp      RPMh / cmd-db / Active TCS
     build/dagu-qcom/DaguSpmiV5.o        package/qcom/spmi/DaguSpmiV5.cpp    the shared SPMI v5 arbiter bus
@@ -19,7 +19,9 @@ every shared firmware/IPC service:
     build/dagu-qcom/QcomSmp2p.o         package/qcom/ipc/QcomSmp2p.c        the SMP2P mailbox pair
     build/dagu-qcom/QcomGlink.o         package/qcom/ipc/QcomGlink.c        the GLINK FIFO/channel layer
     build/dagu-qcom/QcomQmp.o           package/qcom/ipc/QcomQmp.c          the QMP mailbox/queue
-    build/dagu-qcom/libDaguQcom.a       (ar rcs over all fifteen)
+    build/dagu-qcom/IoSmmuPgtable.o     package/qcom/smmu/IoSmmuPgtable.cpp ARMv8 4K LPAE stage-1 page-table engine & auditor
+    build/dagu-qcom/QcomAppsSmmu.o      package/qcom/smmu/QcomAppsSmmu.cpp  single-authority SM8250 Apps SMMU (0x15000000) controller
+    build/dagu-qcom/libDaguQcom.a       (ar rcs over all seventeen)
 
 The last seven arrived with Wave 2 and belong here for the same reason the register owners
 do.  QcomScm serialises every SIP/PAS caller in the kernel behind one lock and one
@@ -35,7 +37,7 @@ Why a separate archive instead of more members in libDaguCommon.a
 ----------------------------------------------------------------
 `libDaguCommon.a` is *Layer 0*: the logger (DebugUtil/DebugTrace/DebugConsole), the MMIO window
 authority (DaguMmio) and the monitor family.  It has no hardware engine in it, and every
-module in the tree links it.  The fifteen TUs here are *Layer 1*: each one owns a register block
+module in the tree links it.  The seventeen TUs here are *Layer 1*: each one owns a register block
 or an engine -- the RPMh cmd-db and the leased Active TCS slots, the SPMI arbiter, the GCC vote
 register, the TLMM pad table, and the three GENI blocks.  They are exactly the files that must
 exist once per kernel, because each holds a lock or a software bitmap over shared hardware.
@@ -72,7 +74,7 @@ The gate at the end
 -------------------
 Every object is checked through package/common/gate/macho_gate.py, not through a fourth private
 copy of the nm/otool parsing: **0** `__mod_init_func` slots and **no** `__GLOBAL__sub_I_*`
-(local symbol, hence `nm -a`).  These fifteen TUs are called from probe threads that run before
+(local symbol, hence `nm -a`).  These seventeen TUs are called from probe threads that run before
 IOKit exists, so a load-time initializer is a boot-order bug, not a style issue.  The archive is
 then checked for the entry points the rest of the tree links by name, so an upstream rename
 fails here instead of at the kernel link.
@@ -101,6 +103,8 @@ CXX_SOURCES = (
     "geni/QcomGeniI2cBus.cpp",
     "scm/QcomScm.cpp",
     "scm/QcomPas.cpp",
+    "smmu/IoSmmuPgtable.cpp",
+    "smmu/QcomAppsSmmu.cpp",
 )
 
 # Layer 1, C half: the GENI serial-engine core and the two protocol cores, the MDT header reader
@@ -157,6 +161,26 @@ REQUIRED = (
 # The RPMh module lives in namespace dagu_qcom, so the namespace itself is part of the promise:
 # "one RPMh in the kernel" means exactly one definition of these names in that namespace.
 RPMH_REQUIRED = ("dagu_qcom", "ParseCmdDbEntry", "SendActive", "VoteArcLevel")
+
+# Wave 3 W3-1 + W3-2: ARMv8 4K LPAE stage-1 page-table engine/auditor + single-authority Apps SMMU.
+SMMU_REQUIRED = (
+    "IoSmmuPgtable",
+    "IoSmmuAudit",
+    "IoSmmuStatusName",
+    "QcomAppsSmmu",
+    "AttachBypass",
+    "DetachBypass",
+    "CreateTranslateDomain",
+    "DestroyTranslateDomain",
+    "InvalidateDomainTlb",
+    "InvalidateDomainIova",
+    "ReadFaultDiag",
+    "ClearFault",
+    "GetGeometry",
+    "ReadSnapshot",
+    "ReadReg32",
+    "QcomSmmuStatusName",
+)
 
 
 def command_for(record, source, destination, extra):
@@ -239,6 +263,7 @@ def main():
         "-iquote", str(device / "package/qcom"),
         "-iquote", str(device / "package/qcom/scm"),
         "-iquote", str(device / "package/qcom/ipc"),
+        "-iquote", str(device / "package/qcom/smmu"),
         "-iquote", str(device / "package"),
     ]
 
@@ -295,7 +320,7 @@ def main():
                              + ", ".join(ctors[:8]))
 
     symbols = listing("nm", "-g", str(archive))
-    missing = [name for name in REQUIRED + RPMH_REQUIRED if name not in symbols]
+    missing = [name for name in REQUIRED + RPMH_REQUIRED + SMMU_REQUIRED if name not in symbols]
     if missing:
         raise SystemExit(f"DaguQcom: {archive} is missing " + ", ".join(missing))
 

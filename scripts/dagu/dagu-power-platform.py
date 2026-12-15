@@ -100,6 +100,7 @@ def main():
                     "-Wno-deprecated-declarations",
                     "-fno-sanitize=signed-integer-overflow",
                     "-I", str(tree / ".cache/xnu-work/osfmk"),
+                    "-I", str(device / "package"),
                     "-I", str(device / "package/common"),
                     "-I", str(device / "package/Power"),
                     "-mgeneral-regs-only"]

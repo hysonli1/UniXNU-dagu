@@ -12,7 +12,7 @@ M5 is the safe-current-raise + software JEITA driver for the PM8150B (SMB5) char
                          PPIDs to APIDs, proves EE0 ownership, runs one SPMI observer pass per cycle
                          and hands the plan to that same executor.
 
-Both the SPMI constants and the byte transfer path now come from package/common/qcom/DaguSpmiV5.h --
+Both the SPMI constants and the byte transfer path now come from package/qcom/spmi/DaguSpmiV5.h --
 the one shared v5 arbiter in this tree -- so this archive owns no arbiter arithmetic. That header also
 enforces the write gate (`ownerEe == 0` before a byte reaches the FIFO), which is the second half of
 the red line the module's own transport checks.
@@ -153,8 +153,8 @@ def main():
     for name in SOURCES:
         if not (charging / name).is_file():
             raise SystemExit(f"charging source missing: {charging / name}")
-    if not (device / "package/common/qcom/DaguSpmiV5.h").is_file():
-        raise SystemExit("package/common/qcom/DaguSpmiV5.h missing; the SPMI byte path is shared")
+    if not (device / "package/qcom/spmi/DaguSpmiV5.h").is_file():
+        raise SystemExit("package/qcom/spmi/DaguSpmiV5.h missing; the SPMI byte path is shared")
 
     record_path = tree / CXX_RECORD
     if not record_path.is_file():
@@ -164,12 +164,11 @@ def main():
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
     # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h", and the
-    # shared arbiter as "qcom/DaguSpmiV5.h" -- which is why package/common itself has to be on the
-    # search path, not only package/common/qcom. The module's own two headers come from its directory.
+    # shared arbiter as "qcom/spmi/DaguSpmiV5.h" from package/. The module's own two headers come from
+    # its directory.
     includes = []
     for path in (device / "package",
                  device / "package/common",
-                 device / "package/common/qcom",
                  device / "package/Power/charging"):
         includes += ["-I", str(path)]
 

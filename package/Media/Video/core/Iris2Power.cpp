@@ -12,10 +12,10 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
 /* The one authority for the two ARC rails this driver votes (mmcx.lvl + mx.lvl). It rides
- * in libDaguCommon.a, which the kernel force-loads, so this is a link-time dependency and
- * not a second copy of the RPMh sequence. Include path: package/common (on the video
+ * in libDaguQcom.a, which the kernel force-loads, so this is a link-time dependency and
+ * not a second copy of the RPMh sequence. Include path: package/ (on the video
  * builder's include list). */
-#include "qcom/DaguRpmh.h"
+#include "qcom/rpmh/DaguRpmh.h"
 #endif
 
 namespace dagu_video {

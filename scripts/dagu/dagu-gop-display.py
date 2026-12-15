@@ -805,7 +805,6 @@ def main():
         sources.append(component / 'NativeGOPPresenter.cpp')
     common_dir = (device / 'package/common' if device else
                   Path(__file__).resolve().parents[2] / 'package/common')
-    qcom_dir = common_dir / 'qcom'
     # The backlight and touch drivers no longer carry their own GENI/GCC/TLMM sources or register
     # tables: they include package/qcom/{geni,clk,pinctrl} by name ("qcom/geni/QcomGeniSe.h"),
     # and QcomTlmm.h in turn includes DaguMmio.h as "mmio/DaguMmio.h". Those three roots are what
@@ -844,7 +843,7 @@ def main():
 
     bl_dir = (device / 'package/Backlight' if device else
               Path(__file__).resolve().parents[2] / 'package/Backlight')
-    # common_dir / qcom_dir are defined next to `extra` above: the board glue and the KeyStore
+    # common_dir / pkg_dir / qcom_pkg are defined next to `extra` above: the board glue and the KeyStore
     # probe already carry -I package/common, the backlight/touch objects take their own copy.
     #
     # There is no Backlight/GeniI2c.c here any more, and deliberately so: the GENI I2C controller is

@@ -45,7 +45,7 @@
 // package/qcom/spmi: the one shared SPMI v5 arbiter bus (window layout, mapping, transaction lock,
 // command encoding, ownership decode, poll loop, and the write gate that refuses a byte unless EE0
 // owns the peripheral).
-#include "qcom/DaguSpmiV5.h"
+#include "qcom/spmi/DaguSpmiV5.h"
 
 // No IOMemoryDescriptor here any more: the mappings are the shared bus's. IOLockAlloc is still this
 // module's own -- it serialises the console cycles, not the bus.

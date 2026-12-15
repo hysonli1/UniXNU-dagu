@@ -3,9 +3,9 @@
  * callback-backed byte read/write path. Header-only and kernel-free so the same copy
  * is compiled into the kernel drivers and into the host unit test.
  *
- * This is the canonical copy (package/qcom/spmi). package/common/qcom/DaguSpmiV5.h is a
- * thin forwarder to it, so a caller that has not moved its include yet still gets this
- * file. DaguSpmiV5.cpp beside it owns the one *shared* bus every PMIC consumer in this tree
+ * This is the canonical copy (package/qcom/spmi): every PMIC consumer includes
+ * `"qcom/spmi/DaguSpmiV5.h"` directly via `-I package`. DaguSpmiV5.cpp beside it owns the
+ * one *shared* bus every PMIC consumer in this tree
  * now runs through: one permanent mapping of the four windows, one TAS lock, one copy of
  * the arbiter state. That is what removed the per-module window mappings and the
  * PPID->APID searches that used to race each other on this board's shared observer
