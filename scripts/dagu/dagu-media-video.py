@@ -155,12 +155,23 @@ SOURCES = [
     "core/Iris2SessionRunner.cpp",
     "services/DaguVideoSurface.cpp",
     "services/AppleD5500Core.cpp",
+    # M5.1 Wave 1/2: the M5.1 `,ver=3` paravirtualized-encoder protocol. VtParavirtWire.cpp is the
+    # pure wire layer (vtpv header, atoms, bplist, AVCC framing); VtParavirtCore.cpp is the session
+    # state machine the VtParavirt user client drives. Both are freestanding C++ with zero IOKit and
+    # zero static constructors, so they belong to THIS archive (the zero `__mod_init_func` gate);
+    # the IOKit classes themselves live in services/VtParavirtService.cpp, which is built by
+    # scripts/dagu/dagu-media-video-service.py and listed in CHECKED_SERVICES below.
+    # Codec-level, so they sit before DaguVideoEntry.cpp and after the hardware core they feed.
+    "services/VtParavirtWire.cpp",
+    "services/VtParavirtCore.cpp",
     "core/DaguVideoEntry.cpp",
 ]
 
-# A TU whose metaclass registration lives in the IOKit service archive. Listed here so the exclusion
+# TUs whose metaclass registration lives in the IOKit service archive. Listed here so the exclusion
 # is asserted instead of remembered: gate 2 below is only meaningful while this archive has none.
-CHECKED_SERVICES = ["services/AppleD5500.cpp"]
+# Both service TUs carry one __mod_init_func slot each (they are the 2 objects / 16 bytes of
+# build/dagu-video-service/libDaguVideoService.a), so neither may ever appear in SOURCES.
+CHECKED_SERVICES = ["services/AppleD5500.cpp", "services/VtParavirtService.cpp"]
 
 # Headers are part of the contract even though the compile does not emit them: a stale header next
 # to a fresh .cpp is the one failure mode an object-only gate cannot see.
@@ -182,6 +193,12 @@ HEADERS = [
     "core/Iris2SessionRunner.h",
     "services/DaguVideoSurface.h",
     "services/AppleD5500Core.h",
+    # M5.1: the wire/state-machine contract headers the two VtParavirt TUs above implement, plus the
+    # service's own C entry points (included here so a stale header next to a fresh .cpp -- the one
+    # failure mode an object-only gate cannot see -- fails this archive's check too).
+    "services/VtParavirtWire.h",
+    "services/VtParavirtCore.h",
+    "services/VtParavirtService.h",
 ]
 
 # What the board glue and the console refer to by name. Missing any of these means the archive is

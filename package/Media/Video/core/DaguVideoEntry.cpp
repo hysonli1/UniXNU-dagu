@@ -62,6 +62,18 @@ extern "C" void dagu_video_service_stats(UINT32* published, UINT32* opens, UINT3
 extern "C" void dagu_video_service_perf(struct VideoServicePerf* out)
     __attribute__((weak_import));
 
+// v155 (M5.1 Wave 3): the VideoToolbox paravirtualization encoder service
+// (services/VtParavirtService.cpp, its own TU of libDaguVideoService.a next to AppleD5500.cpp).
+// Same weak trio pattern for the same reasons: the module publishes it only after a successful
+// opt-in bring-up, a build without that archive still answers every `video.*` command, and the
+// console never has to know an IOService exists.
+extern "C" void dagu_video_enc_service_config(BOOL enable_hevc, UINT32 max_sessions)
+    __attribute__((weak_import));
+extern "C" void dagu_video_enc_service_publish(void) __attribute__((weak_import));
+extern "C" void dagu_video_enc_service_stats(UINT32* published, UINT32* opens, UINT32* active,
+                                             UINT32* frames, UINT32* errors)
+    __attribute__((weak_import));
+
 // M2 Wave 3's counters, in one place. The kernel build reaches them through the weak import above;
 // a host build has no service archive at all -- and this host toolchain's ld64 rejects a
 // weak_import reference that no object defines, while tests/ stubs the publish symbol per test --
@@ -110,6 +122,37 @@ VideoServiceStats ReadVideoServiceStats(void) {
   if (&dagu_video_service_stats) {
     dagu_video_service_stats(&stats.published, &stats.opens, &stats.active, &stats.frames,
                              &stats.errors);
+    stats.linked = true;
+  }
+#endif
+  return stats;
+}
+
+// v155: services/VtParavirtService.h's five counters, mirrored for the same reason as the ones
+// above (this TU is compiled into the kernel archive and into the host tests, and neither may take
+// a dependency on an IOKit-adjacent header to print a number). `linked` is local, not part of the
+// service struct: ReadEncServiceStats() only hands the five fields across.
+struct VideoEncServiceStats {
+  UINT32 published;
+  UINT32 opens;
+  UINT32 active;
+  UINT32 frames;
+  UINT32 errors;
+  BOOL linked;
+};
+
+VideoEncServiceStats ReadEncServiceStats(void) {
+  VideoEncServiceStats stats;
+  stats.published = 0u;
+  stats.opens = 0u;
+  stats.active = 0u;
+  stats.frames = 0u;
+  stats.errors = 0u;
+  stats.linked = false;
+#if !defined(DAGU_VIDEO_HOST_TEST)
+  if (&dagu_video_enc_service_stats) {
+    dagu_video_enc_service_stats(&stats.published, &stats.opens, &stats.active, &stats.frames,
+                                 &stats.errors);
     stats.linked = true;
   }
 #endif
@@ -177,6 +220,15 @@ UINT32 g_zc_mapped = 0u;
 UINT32 g_zc_invclean_gate = 1u;
 UINT32 g_zc_invclean_skips = 0u;
 UINT32 g_zc_invclean_runs = 0u;
+
+// --- v155 (M5.1) VideoToolbox paravirtualized encoder service: three boot args, all .bss ------
+// `dagu-video-enc` defaults to 1 only when `dagu-video` brings the module up (publishing happens
+// after a successful BringUp(), so a `dagu-video=0` boot never reaches it). `-0` is the one-argument
+// rollback to VideoToolbox's built-in codecs; `-hevc=0` makes `encs` advertise 'avc1' only; `-max`
+// is the concurrent encode session limit, clamped 1..4 (VtParavirtCore::kMaxEncSessions).
+UINT32 g_enc_enabled = 1u;
+UINT32 g_enc_hevc = 1u;
+UINT32 g_enc_max = 2u;
 
 // --- v151 automatic OPP state: two flags, all .bss -------------------------
 // `auto` is the default. Only an explicit `dagu-video-opp=<0..3>` (or `video.opp <n>`) sets the
@@ -508,6 +560,10 @@ VOID AutoOppOnSessionClose(UINT32 remaining_active_sessions) {
 
 BOOL OppManualLock() { return g_opp_manual_lock; }
 
+// v155 (M5.1): `dagu-video-enc`. Read by `video.status` so a boot that opted out says so instead of
+// looking like a failed publish.
+BOOL EncServiceEnabled() { return (g_enc_enabled != 0u) ? TRUE : FALSE; }
+
 }  // namespace dagu_video
 
 // ---------------------------------------------------------------------------
@@ -541,6 +597,9 @@ extern "C" void dagu_video_module_init(void) {
   UINT32 opp = g_opp;
   UINT32 zc = g_zc_enabled;
   UINT32 invclean_gate = g_zc_invclean_gate;
+  UINT32 enc_enabled = g_enc_enabled;
+  UINT32 enc_hevc = g_enc_hevc;
+  UINT32 enc_max = g_enc_max;
   // v151: only an explicit, in-range `dagu-video-opp=` pins a corner. No bootarg means automatic:
   // the corner follows the workload (4K -> NOM, idle -> LOW_SVS).
   BOOL opp_explicit = false;
@@ -571,6 +630,25 @@ extern "C" void dagu_video_module_init(void) {
     if (PE_parse_boot_argn("dagu-video-invclean-gate", &value, sizeof(value))) {
       invclean_gate = (value != 0u) ? 1u : 0u;
     }
+    // v155 (M5.1): the VideoToolbox paravirtualized encoder service. Every one of the three has a
+    // usable default (on / HEVC on / 2 sessions), so an absent argument changes nothing; the seeds
+    // above are those defaults, which is also what the host tests see.
+    value = 0u;
+    if (PE_parse_boot_argn("dagu-video-enc", &value, sizeof(value))) {
+      enc_enabled = (value != 0u) ? 1u : 0u;
+    }
+    value = 0u;
+    if (PE_parse_boot_argn("dagu-video-enc-hevc", &value, sizeof(value))) {
+      enc_hevc = (value != 0u) ? 1u : 0u;
+    }
+    value = 0u;
+    if (PE_parse_boot_argn("dagu-video-enc-max", &value, sizeof(value))) {
+      // Clamped here rather than in the service: an out-of-range boot arg is a typo, and the safe
+      // reading of a typo is "one session", never "the 6-slot pool".
+      enc_max = value;
+      if (enc_max < 1u) enc_max = 1u;
+      if (enc_max > 4u) enc_max = 4u;
+    }
   }
 #endif
   g_mask = mask;
@@ -578,6 +656,9 @@ extern "C" void dagu_video_module_init(void) {
   g_opp = opp;
   g_zc_enabled = zc;
   g_zc_invclean_gate = invclean_gate;
+  g_enc_enabled = enc_enabled;
+  g_enc_hevc = enc_hevc;
+  g_enc_max = enc_max;
   g_opp_manual_lock = opp_explicit;
 
   Iris2Device* device = Device();
@@ -610,6 +691,23 @@ extern "C" void dagu_video_module_init(void) {
   // working through the `video.*` console family alone.  The service owns every IOKit detail;
   // this call only hands it the "bring-up succeeded" moment.
   if (&dagu_video_service_publish) dagu_video_service_publish();
+  // v155 (M5.1): the VideoToolbox paravirtualized encoder service. Same weak contract and same
+  // place -- after a *successful* bring-up, so the service can never advertise an encoder over a
+  // device that did not boot. The guest gates the whole paravirt encoder path on one dispatch_once
+  // per process, so publishing here (boot thread, before videocodecd starts) is what makes
+  // `_vtLoadParavirtualizedVideoEncoders` find us at all.
+  if (&dagu_video_enc_service_publish) {
+    if (g_enc_enabled != 0u) {
+      if (&dagu_video_enc_service_config) {
+        dagu_video_enc_service_config((g_enc_hevc != 0u) ? TRUE : FALSE, g_enc_max);
+      }
+      dagu_video_enc_service_publish();
+      device->Log("module_init: VtParavirt enc service published (hevc=%u max=%u)",
+                  (unsigned)g_enc_hevc, (unsigned)g_enc_max);
+    } else {
+      device->Log("module_init: VtParavirt enc service disabled (dagu-video-enc=0)");
+    }
+  }
   device->Log("module_init: done");
 }
 
@@ -717,6 +815,24 @@ void PrintStatus(void (*out)(VOID*, const char*), VOID* ctx) {
            (unsigned)svc.frames, (unsigned)svc.errors);
     } else {
       Emit(out, ctx, "[vid] service=AppleD5500 linked=0 (service archive not linked)\r\n");
+    }
+  }
+  // v155 (M5.1): the VideoToolbox paravirtualization encoder service, in the same shape as the
+  // AppleD5500 line above. `published` is 1 only after the driver registered, `opens` counts user
+  // clients that got past initWithTask(), `active` the ones still open, and frames/err are the
+  // `efrm` outcomes -- the four numbers that tell "videocodecd never opened it" apart from "it
+  // opened and every frame failed". A boot with `dagu-video-enc=0` says disabled instead.
+  {
+    const VideoEncServiceStats enc = ReadEncServiceStats();
+    if (enc.linked) {
+      Emit(out, ctx,
+           "[vid] service=VtParavirt published=%u opens=%u active=%u frames=%u err=%u\r\n",
+           (unsigned)enc.published, (unsigned)enc.opens, (unsigned)enc.active,
+           (unsigned)enc.frames, (unsigned)enc.errors);
+    } else if (EncServiceEnabled() == FALSE) {
+      Emit(out, ctx, "[vid] service=VtParavirt disabled (dagu-video-enc=0)\r\n");
+    } else {
+      Emit(out, ctx, "[vid] service=VtParavirt linked=0 (service archive not linked)\r\n");
     }
   }
   // v152: zero-copy telemetry. Printed once the feature is enabled (the default) or once a counter
@@ -1126,6 +1242,10 @@ void PrintHelp(void (*out)(VOID*, const char*), VOID* ctx) {
                  "video.publish | video.perf | video.shutdown | video.help\r\n");
   Emit(out, ctx, "[vid] bootargs: dagu-video=<mask> dagu-video-smmu-bypass=<0|1> "
                  "dagu-video-opp=<0..3> (absent = opp auto)\r\n");
+  // v155 (M5.1): the VideoToolbox paravirtualized encoder service. Its own line, so every
+  // pre-existing `video.help` assertion keeps matching the lines it was written against.
+  Emit(out, ctx, "[vid] video.encpublish | bootargs: dagu-video-enc=<0|1> "
+                 "dagu-video-enc-hevc=<0|1> dagu-video-enc-max=<1..4>\r\n");
 }
 
 // Token compare that also accepts the command ending right after the token.
@@ -1229,6 +1349,29 @@ extern "C" BOOL dagu_video_handle_command(const char* cmd, void (*out)(VOID*, co
            (unsigned)svc.frames, (unsigned)svc.errors);
     } else {
       Emit(out, ctx, "[vid] publish: service archive not linked\r\n");
+    }
+    return true;
+  }
+  if (Is(sub, "encpublish")) {
+    // v155 (M5.1): publish the VideoToolbox paravirtualization service on demand, with the boot
+    // arguments this boot parsed (or their defaults). Same weak trio as `video.publish`: without
+    // the archive the command still answers, it just says so.
+    if (&dagu_video_enc_service_publish) {
+      if (&dagu_video_enc_service_config) {
+        // An explicit `video.encpublish` overrides `dagu-video-enc=0`: the operator asked for the
+        // service by name, exactly like `video.publish` overrides nothing (it has no switch).
+        dagu_video_enc_service_config((g_enc_hevc != 0u) ? TRUE : FALSE, g_enc_max);
+      }
+      dagu_video_enc_service_publish();
+      const VideoEncServiceStats enc = ReadEncServiceStats();
+      Emit(out, ctx,
+           "[vid] encpublish service=VtParavirt published=%u opens=%u active=%u frames=%u "
+           "err=%u (enc=%u hevc=%u max=%u)\r\n",
+           (unsigned)enc.published, (unsigned)enc.opens, (unsigned)enc.active,
+           (unsigned)enc.frames, (unsigned)enc.errors, (unsigned)g_enc_enabled,
+           (unsigned)g_enc_hevc, (unsigned)g_enc_max);
+    } else {
+      Emit(out, ctx, "[vid] encpublish: VideoToolbox paravirt service archive not linked\r\n");
     }
     return true;
   }

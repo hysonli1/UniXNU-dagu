@@ -357,6 +357,9 @@ struct EncodeConfig {
   UINT32 rate_control;    // iris2::ratecontrol::*; default kCbrCfr (0x01000005)
   UINT32 idr_period;      // default 1  (msm_venc.c:2287 always sends 1)
   UINT32 pframes;         // default 29 (GOP_SIZE for 30 fps)
+  // H.264 profile (iris2::h264profile::kBaseline / kMain / kHigh). 0 = the default (kMain).
+  // VtParavirtService fills this from the guest's `eset ProfileLevel`; ignored for HEVC.
+  UINT32 h264_profile;
   UINT32 bframes;         // default 0
   UINT32 prepend_sps_pps; // default 1  -> VENC_SYNC_FRAME_SEQUENCE_HEADER
   // 0 = the kona arm64 default geometry (512/512/512/256 -> in_size 393216 @128x128,
@@ -820,7 +823,14 @@ struct Iris2Device {
   VOID CacheMaintainRange(const DmaBuffer* buf, UINT32 bytes);
 
   // One line, "DAGU-VIDEO: " prefixed.  Safe with no sink installed.
+  //
+  // Log() is INFO: the boot/self-test/milestone lines PLAN.md §2.2 quotes verbatim, so it prints
+  // unconditionally.  LogDebug() is DEBUG: detail that only exists for someone debugging a run
+  // (per property, per frame, per protocol message), so it is compiled in but printed only when
+  // `dagu-video=<mask>` sets bit 2 -- the gate Iris2Device::verbose already gives the HFI packet
+  // trace.  Neither needs a VERBOSE tier; the packet-level trace is what's hot.
   VOID Log(const char* fmt, ...);
+  VOID LogDebug(const char* fmt, ...);
 };
 
 // ---------------------------------------------------------------------------

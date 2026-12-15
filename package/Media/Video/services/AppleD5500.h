@@ -71,6 +71,24 @@ BOOL dagu_video_service_published(VOID);
 VOID dagu_video_service_stats(UINT32 *out_published, UINT32 *out_opens, UINT32 *out_active,
                               UINT32 *out_frames, UINT32 *out_errors);
 
+/* v155 (M5.1): the module's ONE Iris2 hardware serialisation lock, exported so the VideoToolbox
+ * paravirtualization user client (services/VtParavirtService.cpp, its own archive) serialises its
+ * encode sessions against this service's decode sessions.
+ *
+ * Iris2Device owns a single HFI queue pair, one SMMU bank and one OPP domain, so every hardware
+ * transition -- decode or encode -- has to hold this lock. Order is ALWAYS
+ * `<user client's own IOLock> -> dagu_video_hw_lock()`, never the other way round; both services
+ * take it from inside their per-client lock and neither re-enters the other's.
+ *
+ * The lock is allocated lazily on the first lock/publish call, so a boot that opens a VtParavirt
+ * client before the AppleD5500 service is published still gets the one global lock (and a boot
+ * that never publishes either service still allocates nothing). Both functions are safe to call
+ * when allocation failed: they become no-ops rather than crashes, exactly like the internal
+ * helpers this service has always used.
+ * NOT recursive: a caller must not hold it while calling back into a path that takes it. */
+VOID dagu_video_hw_lock(VOID);
+VOID dagu_video_hw_unlock(VOID);
+
 /* v143: the same frame path, decomposed into microseconds (AppleD5500Core.h's
  * D5500PerfSnapshot, accumulated across every session). `frames` is the divisor, so it is 0
  * until a frame has actually been measured and every *_avg_us is then 0 too. Additive next to

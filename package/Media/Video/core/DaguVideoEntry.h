@@ -123,6 +123,14 @@ VOID AutoOppOnSessionClose(UINT32 remaining_active_sessions);
 // TRUE while a corner has been pinned (`video.opp <0..3>` or an explicit `dagu-video-opp=`).
 BOOL OppManualLock();
 
+// v155 (M5.1 Wave 3): `dagu-video-enc=<0|1>` — whether this boot asked for the VideoToolbox
+// paravirtualization encoder service (`AppleVideoToolboxParavirtualizationDriver`, published by
+// services/VtParavirtService.cpp's own archive). Default 1 whenever `dagu-video` brings the module
+// up, so the service appears by default and `dagu-video-enc=0` is the one-argument rollback to
+// VideoToolbox's built-in codecs. Reported by `video.status`; the publish decision itself is made
+// in dagu_video_module_init() so a failed bring-up can never publish a service over a dead device.
+BOOL EncServiceEnabled();
+
 // Programmatic override, for the host test only: the kernel build reads the real boot
 // arguments in dagu_video_module_init() and never consults these.
 VOID SetBootMask(UINT32 mask, UINT32 smmu_bypass);

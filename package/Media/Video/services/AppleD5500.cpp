@@ -104,6 +104,15 @@ extern "C" VOID dagu_video_service_stats(UINT32 *out_published, UINT32 *out_open
     if (out_errors != nullptr) *out_errors = 0u;
 }
 
+/* Host syntax check only: the lock is an IOKit object, so the two entry points are inert. */
+extern "C" VOID dagu_video_hw_lock(VOID)
+{
+}
+
+extern "C" VOID dagu_video_hw_unlock(VOID)
+{
+}
+
 extern "C" VOID dagu_video_service_perf(DaguVideoPerfStats *out)
 {
     if (out == nullptr) {
@@ -256,8 +265,32 @@ UINT64 g_perf_map_sum = 0ull;
 UINT32 g_perf_map_max = 0u;
 
 /* Serialises Iris2Device across every user client (multi-session HFI queue pair & SMMU).
- * Allocated by dagu_video_service_publish(), i.e. before any client can exist. */
+ * Allocated by dagu_video_service_publish(), i.e. before any client can exist -- and lazily by
+ * dagu_video_hw_lock() as well, because since M5.1 the VideoToolbox paravirtualization user
+ * client (services/VtParavirtService.cpp) takes it too and may be the first to need it on a boot
+ * where `video.encpublish` ran before `video.publish`. */
 IOLock *g_hw_lock = nullptr;
+
+/* Publish `g_hw_lock` once. Called on the boot thread, on the console thread and on whatever
+ * thread opens a user client, so the publication is an atomic CAS: a loser of the race frees the
+ * lock it allocated instead of leaking it or double-publishing. Failure (no memory) leaves the
+ * pointer NULL, which every user below tolerates by running unlocked. */
+VOID EnsureHwLock(VOID)
+{
+    if (__atomic_load_n(&g_hw_lock, __ATOMIC_ACQUIRE) != nullptr) {
+        return;
+    }
+    IOLock *const fresh = IOLockAlloc();
+    if (fresh == nullptr) {
+        return;
+    }
+    IOLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_hw_lock, &expected, fresh, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE)) {
+        /* Another thread published first: the winner's lock is the one everybody uses. */
+        IOLockFree(fresh);
+    }
+}
 
 VOID ZeroBytes(VOID *address, UINTN bytes)
 {
@@ -336,6 +369,7 @@ VOID KernelSurfaceLog(const CHAR8 *line)
  * unlocked rather than crashing, and the session itself is not usable in that state anyway. */
 VOID HwLockAcquire(VOID)
 {
+    EnsureHwLock();
     if (g_hw_lock != nullptr) {
         IOLockLock(g_hw_lock);
     }
@@ -1726,8 +1760,8 @@ extern "C" VOID dagu_video_service_publish(VOID)
 
     /* Allocated here, i.e. before any user client can exist, so the backend thunks never have to
      * allocate on a decode path. */
-    g_hw_lock = IOLockAlloc();
-    if (g_hw_lock == nullptr) {
+    EnsureHwLock();
+    if (__atomic_load_n(&g_hw_lock, __ATOMIC_ACQUIRE) == nullptr) {
         g_publish_state = kStateFailed;
         dagu_video::Device()->Log("[vid] AppleD5500 publish failed: IOLockAlloc returned NULL");
         return;
@@ -1786,6 +1820,19 @@ extern "C" VOID dagu_video_service_publish(VOID)
 extern "C" BOOL dagu_video_service_published(VOID)
 {
     return (__atomic_load_n(&g_published, __ATOMIC_ACQUIRE) != 0u) ? TRUE : FALSE;
+}
+
+/* v155 (M5.1): the shared hardware lock, for services/VtParavirtService.cpp's encode sessions.
+ * Both are no-ops when IOLockAlloc() failed (the same "run unlocked rather than crash" contract
+ * the internal helpers above have always had). Order is always the caller's own IOLock first. */
+extern "C" VOID dagu_video_hw_lock(VOID)
+{
+    HwLockAcquire();
+}
+
+extern "C" VOID dagu_video_hw_unlock(VOID)
+{
+    HwLockRelease();
 }
 
 extern "C" VOID dagu_video_service_stats(UINT32 *out_published, UINT32 *out_opens,

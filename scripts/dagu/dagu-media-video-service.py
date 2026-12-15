@@ -9,15 +9,17 @@ The video module ships as two archives because only one of them is allowed to re
     build/dagu-video/libDaguVideo.a           scripts/dagu/dagu-media-video.py: twelve TUs,
                                              gated on **zero** __DATA,__mod_init_func entries
     build/dagu-video-service/libDaguVideoService.a
-                                             this script: one TU, exactly one entry
+                                             this script: two TUs, exactly two entries
+                                             (AppleD5500.cpp + VtParavirtService.cpp)
 
 AppleD5500 / AppleD5500UserClient are OSMetaClass subclasses whose parents (IOService /
 IOUserClient) are built into __kernel__, so OSMetaClass has to record them during XNU's
 single-threaded early boot -- the same path DaguAudioService.cpp (scripts/dagu/
 dagu-media-audio-hal.py) and DaguGpuBringUpService.cpp already take:
 
-    __DATA,__mod_init_func holds exactly one 8-byte function pointer,
-    that pointer is __GLOBAL__sub_I_AppleD5500.cpp, and the archive is force-loaded.
+    __DATA,__mod_init_func holds exactly one 8-byte function pointer per TU --
+    __GLOBAL__sub_I_AppleD5500.cpp and __GLOBAL__sub_I_VtParavirtService.cpp -- and the
+    archive is force-loaded, so the two registration batches are exactly 16 bytes.
 
 Nothing is stripped and nothing registers from a runtime thread: the v11 sensors deadlock is the
 reason -- OSMetaClass::preModLoad() from a runtime thread is an AB-BA deadlock against
@@ -46,15 +48,15 @@ no device access.
 Gates (each one fails the build rather than the boot)
 ----------------------------------------------------
 1. no object references preModLoad/postModLoad (the v11 deadlock);
-2. AppleD5500.o has exactly one 8-byte __DATA,__mod_init_func entry and defines
-   __GLOBAL__sub_I_AppleD5500.cpp, the initializer that entry points at;
-3. the archive's members add up to exactly one registration batch (8 bytes);
-4. AppleD5500.o is absent from build/dagu-video/libDaguVideo.a (when that archive already exists),
-   so the zero-entry gate of libDaguVideo.a keeps its meaning;
-5. the archive defines dagu_video_service_publish / dagu_video_service_published /
-   dagu_video_service_stats as text, and carries metaclass symbols for AppleD5500 **and**
-   AppleD5500UserClient -- a missing one is a silent weak import (DaguVideoEntry.cpp declares
-   dagu_video_service_publish __attribute__((weak_import))) and the link would never notice.
+2. each TU has exactly one 8-byte __DATA,__mod_init_func entry and defines the initializer that
+   entry points at (__GLOBAL__sub_I_<file>.cpp);
+3. the archive's members add up to exactly len(SOURCES) registration batches (2 x 8 = 16 bytes);
+4. AppleD5500.o and VtParavirtService.o are absent from build/dagu-video/libDaguVideo.a (when that
+   archive already exists), so the zero-entry gate of libDaguVideo.a keeps its meaning;
+5. the archive defines the service entry points as text (dagu_video_service_* and, since M5.1,
+   dagu_video_enc_service_*, plus the shared dagu_video_hw_lock/unlock), and carries metaclass
+   symbols for all four classes -- a missing one is a silent weak import (DaguVideoEntry.cpp
+   declares them __attribute__((weak_import))) and the link would never notice.
 
 Usage
 -----
@@ -81,43 +83,71 @@ ARCHIVE_NAME = "libDaguVideoService.a"
 OUTPUT_DIR = "build/dagu-video-service"
 PACKAGE = "package/Media/Video"
 
-# (package/Media/Video subdirectory, file) -- the one TU that owns the two metaclasses and the three
-# entry points. Any further TU must be appended here explicitly: a second object with its own
-# __mod_init_func slot would register a second class batch at early boot, which is exactly what
-# gate 3 exists to prevent.
-SOURCES = [("services", "AppleD5500.cpp")]
+# (package/Media/Video subdirectory, file) -- the two TUs that own the four OSMetaClasses and the
+# seven entry points. The list is explicit and exhaustive: every further object would bring its own
+# __mod_init_func slot (a third class-registration batch at early boot), which is exactly what
+# gates 2/3 exist to prevent. M5.1 Wave 3 added the second TU (spec §10.3 option B); it is a
+# separate TU from AppleD5500.cpp because folding it in would put a second set of classes in the
+# decoder's object and make the "one slot per TU, N slots total" statement untestable.
+SOURCES = [("services", "AppleD5500.cpp"), ("services", "VtParavirtService.cpp")]
 
-# Headers the TU compiles against. They are checked (not emitted) because a stale header next to a
+# Headers the TUs compile against. They are checked (not emitted) because a stale header next to a
 # fresh .cpp is the one failure mode an object-only gate cannot see.
-HEADERS = ["services/AppleD5500.h", "include/AppleD5500Abi.h"]
+HEADERS = ["services/AppleD5500.h",
+           "include/AppleD5500Abi.h",
+           # M5.1: the paravirtualization service's C entry points plus the wire/state-machine
+           # headers its user client drives (both are compiled into this object's TU).
+           "services/VtParavirtService.h",
+           "services/VtParavirtWire.h",
+           "services/VtParavirtCore.h"]
 
-# The service object must define this initializer: it is what the single __mod_init_func slot points
-# at (the metaclass registration early boot runs). clang names it after the source file.
-INITIALIZER = "__GLOBAL__sub_I_AppleD5500.cpp"
+# Each TU must define this initializer: it is what that TU's single __mod_init_func slot points at
+# (the metaclass registration early boot runs). clang names it after the source file.
+INITIALIZERS = {
+    "AppleD5500.cpp": "__GLOBAL__sub_I_AppleD5500.cpp",
+    "VtParavirtService.cpp": "__GLOBAL__sub_I_VtParavirtService.cpp",
+}
+# Kept as the default of check_object_gates(), which --self-test runs against host fixtures.
+INITIALIZER = INITIALIZERS["AppleD5500.cpp"]
 
-# One function pointer, 8 bytes on arm64: exactly one entry = exactly one registration batch.
+# One function pointer, 8 bytes on arm64: exactly one entry per TU, so the archive totals
+# len(SOURCES) * 8 bytes of registration batch (16 today: two TUs, two batches).
 MOD_INIT_SECTION = "__mod_init_func"
 MOD_INIT_ENTRY = 8
+MOD_INIT_ENTRIES = MOD_INIT_ENTRY * len(SOURCES)
 
 # The staging API that deadlocked v11; no object may reference it (docstring, gate 1).
 STAGING = ("preModLoad", "postModLoad")
 
-# What the module links against by name. dagu_video_service_publish is a weak import from
+# What the module links against by name. Every one of these is a weak import from
 # core/DaguVideoEntry.cpp, so a missing definition links cleanly and the service is simply never
 # published -- the failure gate 5 makes visible.
 REQUIRED = ["_dagu_video_service_publish",
             "_dagu_video_service_published",
-            "_dagu_video_service_stats"]
+            "_dagu_video_service_stats",
+            # M5.1 Wave 3: the VideoToolbox paravirtualization service, and the module's one shared
+            # Iris2 hardware lock that AppleD5500.cpp exports for it (VtParavirtService.cpp's
+            # encode sessions take it, so both archives must agree on the spelling).
+            "_dagu_video_enc_service_config",
+            "_dagu_video_enc_service_publish",
+            "_dagu_video_enc_service_published",
+            "_dagu_video_enc_service_stats",
+            "_dagu_video_hw_lock",
+            "_dagu_video_hw_unlock"]
 
 # Metaclass evidence: OSDeclareDefaultStructors()/OSDefineMetaClassAndStructors() always emit the
 # static `gMetaClass` member, so "the class name and MetaClass both appear in one symbol" is the
 # mangling-independent statement that the class really registered.
-METACLASSES = ["AppleD5500", "AppleD5500UserClient"]
+METACLASSES = ["AppleD5500",
+               "AppleD5500UserClient",
+               # M5.1 Wave 3: the VideoToolbox paravirtualization pair (VtParavirtService.cpp).
+               "AppleVideoToolboxParavirtualizationDriver",
+               "AppleVideoToolboxParavirtualizationUserClient"]
 METACLASS_MARKER = "MetaClass"
 
 # The archive this one must never be folded into (scripts/dagu/dagu-media-video.py: zero entries).
 VIDEO_ARCHIVE = "build/dagu-video/libDaguVideo.a"
-VIDEO_ARCHIVE_MEMBER = "AppleD5500.o"
+VIDEO_ARCHIVE_MEMBERS = ["AppleD5500.o", "VtParavirtService.o"]
 
 # The defconfig link hook and the board row this script needs; --check-config reports both, and the
 # build ends by saying so instead of silently producing an archive nothing links.
@@ -234,13 +264,14 @@ def check_object_gates(obj, initializer=INITIALIZER):
                          f"__DATA,{MOD_INIT_SECTION} entry, so the classes would never register")
 
 
-def check_archive_gates(objects):
-    """Gate 3: the members' slots add up to exactly one registration batch."""
+def check_archive_gates(objects, expected=MOD_INIT_ENTRIES):
+    """Gate 3: the members' slots add up to exactly len(SOURCES) registration batches."""
     total = sum(section_sizes(obj).get(MOD_INIT_SECTION, 0) for obj in objects)
-    if total != MOD_INIT_ENTRY:
+    if total != expected:
+        batches = expected // MOD_INIT_ENTRY
         raise SystemExit(f"{ARCHIVE_NAME}: {total} bytes across all members' "
-                         f"__DATA,{MOD_INIT_SECTION}; exactly {MOD_INIT_ENTRY} (one registration "
-                         "batch) is the contract")
+                         f"__DATA,{MOD_INIT_SECTION}; exactly {expected} "
+                         f"({batches} registration batch(es) of {MOD_INIT_ENTRY}) is the contract")
 
 
 def check_metaclasses(listing):
@@ -270,8 +301,9 @@ def check_video_archive(tree):
         return "not built yet"
     listing = subprocess.run(["xcrun", "ar", "t", str(archive)],
                              capture_output=True, text=True).stdout.split()
-    if VIDEO_ARCHIVE_MEMBER in listing:
-        raise SystemExit(f"{VIDEO_ARCHIVE} contains {VIDEO_ARCHIVE_MEMBER}; the service belongs to "
+    leaked = [name for name in VIDEO_ARCHIVE_MEMBERS if name in listing]
+    if leaked:
+        raise SystemExit(f"{VIDEO_ARCHIVE} contains {', '.join(leaked)}; the service belongs to "
                          "its own archive -- remove it from dagu-media-video.py's SOURCES so "
                          "libDaguVideo.a keeps its zero __mod_init_func gate")
     return "clean"
@@ -327,10 +359,12 @@ def print_config(device):
         print(f"  header: {name} [{state}]")
     print(f"  includes: {device / 'package'}, {device / 'package/common'}, {video}/"
           "{include, codec, codec/H264, codec/HEVC, hfi, core, services}")
-    print(f"  gate 2: exactly one {MOD_INIT_ENTRY}-byte __DATA,{MOD_INIT_SECTION} entry "
-          f"({INITIALIZER})")
-    print(f"  gate 3: one registration batch across all members ({len(SOURCES)} object)")
-    print(f"  gate 4: {VIDEO_ARCHIVE_MEMBER} absent from {VIDEO_ARCHIVE}")
+    for name in INITIALIZERS:
+        print(f"  gate 2: {name}: exactly one {MOD_INIT_ENTRY}-byte __DATA,{MOD_INIT_SECTION} "
+              f"entry ({INITIALIZERS[name]})")
+    print(f"  gate 3: {len(SOURCES)} registration batches across all members "
+          f"({len(SOURCES)} objects, {MOD_INIT_ENTRIES} bytes)")
+    print(f"  gate 4: {' + '.join(VIDEO_ARCHIVE_MEMBERS)} absent from {VIDEO_ARCHIVE}")
     print(f"  gate 5: {', '.join(REQUIRED)} + metaclasses {', '.join(METACLASSES)}")
     state = check_video_archive(device) if (device / VIDEO_ARCHIVE).is_file() else "not built yet"
     print(f"  libDaguVideo.a check: {state}")
@@ -426,8 +460,8 @@ def main():
         objects.append(obj)
 
     # ---- gates -----------------------------------------------------------------------------------
-    for obj in objects:
-        check_object_gates(obj)
+    for obj, (_, name) in zip(objects, SOURCES):
+        check_object_gates(obj, INITIALIZERS[name])
     check_archive_gates(objects)
     check_video_archive(tree)          # gate 4, before producing anything
 
@@ -441,8 +475,9 @@ def main():
         raise SystemExit(f"{ARCHIVE_NAME} missing: " + ", ".join(missing))
     found = check_metaclasses(listing)
 
-    print(f"DaguVideoService: {archive} ({len(objects)} object, one 8-byte __mod_init_func entry, "
-          "force-load it: dagu_video_service_publish is only called from the video entry point)")
+    print(f"DaguVideoService: {archive} ({len(objects)} objects, {MOD_INIT_ENTRIES} bytes / "
+          f"{len(SOURCES)} __mod_init_func entries, force-load it: the service entry points are only "
+          "called from the video entry point)")
     for name, hits in found.items():
         print(f"DaguVideoService: {name} metaclass symbols: {len(hits)} "
               f"(e.g. {hits[0].split()[-1]})")
@@ -505,10 +540,17 @@ def self_test():
         # The good shape: one dynamic initializer, named after the file like the real TU.
         good = _compile_fixture(work, "AppleD5500.cpp", CtorFixture)
         check_object_gates(good)
-        check_archive_gates([good])
+        check_archive_gates([good], MOD_INIT_ENTRY)
         if not defines_symbol(symbols(good, global_only=False), INITIALIZER):
             raise SystemExit(f"self-test: {INITIALIZER} not found in the host fixture")
         print(f"self-test: gate 2 accepts one 8-byte entry naming {INITIALIZER}")
+
+        # The real archive shape since M5.1: two TUs, one slot each, 16 bytes total.
+        second = _compile_fixture(work, "Second.cpp", CtorFixture)
+        check_object_gates(second, "__GLOBAL__sub_I_Second.cpp")
+        check_archive_gates([good, second], MOD_INIT_ENTRIES)
+        print(f"self-test: gate 3 accepts the {len(SOURCES)}-TU archive shape "
+              f"({MOD_INIT_ENTRIES} bytes / {len(SOURCES)} slots)")
 
         # Gate 2 must reject a missing slot and a wrong initializer.
         plain = _compile_fixture(work, "Plain.cpp", PlainFixture)
@@ -517,10 +559,10 @@ def self_test():
         _expect_failure("gate 2 (wrong name)", check_object_gates, good, "Plain.cpp",
                         mention="is not defined")
 
-        # Gate 3 must reject a second member with its own slot.
-        second = _compile_fixture(work, "Second.cpp", CtorFixture)
-        _expect_failure("gate 3 (two members)", check_archive_gates, [good, second],
-                        mention="one registration batch")
+        # Gate 3 must reject an archive with one member too many for its declared TU count.
+        third = _compile_fixture(work, "Third.cpp", CtorFixture)
+        _expect_failure("gate 3 (three members against a two-TU contract)", check_archive_gates,
+                        [good, second, third], MOD_INIT_ENTRIES, mention="2 registration batch")
 
         # Gate 1 must reject a reference to the v11 staging API (the fixture names it by hand, so the
         # check is on the symbol text and does not need IOKit).
@@ -532,8 +574,12 @@ def self_test():
         fake = "0000000000000100 T __Z4fakdv\n0000 T _dagu_video_service_publish\n"
         _expect_failure("gate 5b (no metaclass symbols)", check_metaclasses, fake,
                         mention="defines no symbol mentioning AppleD5500")
-        good_listing = fake + "0000 S __ZN10AppleD550010gMetaClassE\n" \
-                              "0000 S __ZN20AppleD5500UserClient10gMetaClassE\n"
+        good_listing = (fake
+                        + "0000 S __ZN10AppleD550010gMetaClassE\n"
+                        + "0000 S __ZN20AppleD5500UserClient10gMetaClassE\n"
+                        + "0000 S __ZN41AppleVideoToolboxParavirtualizationDriver10gMetaClassE\n"
+                        + "0000 S __ZN45AppleVideoToolboxParavirtualizationUserClient"
+                          "10gMetaClassE\n")
         found = check_metaclasses(good_listing)
         print(f"self-test: gate 5b accepts gMetaClass evidence for {', '.join(found)}")
 

@@ -944,28 +944,47 @@ VOID Iris2Device::SetLogSink(LogFn sink, VOID* sink_ctx) {
 
 VOID Iris2Device::SetVerbose(BOOL on) { verbose = on ? 1u : 0u; }
 
-VOID Iris2Device::Log(const char* format, ...) {
-#if defined(DAGU_VIDEO_HOST_TEST)
-  if (log_sink == nullptr) return;
-#else
-  // The kernel always prints: M1 has no debug-mask plumbing yet and the boot lines are
-  // the deliverable's judgeable output (PLAN.md §2.2 lists them verbatim).
-#endif
+// The one formatter behind Log() and LogDebug(): identical "DAGU-VIDEO: " prefix and sink, so a
+// line's level never changes how it reads, only whether it is printed.
+static VOID EmitDeviceLine(Iris2Device* device, const char* format, va_list args) {
   char line[224];
   int used = snprintf(line, sizeof(line), "DAGU-VIDEO: ");
   if (used < 0) return;
   if (static_cast<UINT32>(used) >= sizeof(line)) used = static_cast<int>(sizeof(line)) - 1;
-  va_list args;
-  va_start(args, format);
   vsnprintf(line + used, sizeof(line) - static_cast<UINTN>(used), format, args);
-  va_end(args);
-  if (log_sink != nullptr) {
-    log_sink(log_ctx, line);
+  if (device->log_sink != nullptr) {
+    device->log_sink(device->log_ctx, line);
   } else {
 #if !defined(DAGU_VIDEO_HOST_TEST)
     IOLog("%s\n", line);
 #endif
   }
+}
+
+VOID Iris2Device::Log(const char* format, ...) {
+#if defined(DAGU_VIDEO_HOST_TEST)
+  if (log_sink == nullptr) return;
+#else
+  // The kernel always prints: the boot lines are the deliverable's judgeable output
+  // (PLAN.md §2.2 lists them verbatim).
+#endif
+  va_list args;
+  va_start(args, format);
+  EmitDeviceLine(this, format, args);
+  va_end(args);
+}
+
+VOID Iris2Device::LogDebug(const char* format, ...) {
+  // DEBUG tier: printed only when `dagu-video=<mask>` asked for bit 2.  The host tests leave it
+  // off, which is exactly the real default, so no test sees a line it did not see before.
+  if (verbose == 0u) return;
+#if defined(DAGU_VIDEO_HOST_TEST)
+  if (log_sink == nullptr) return;
+#endif
+  va_list args;
+  va_start(args, format);
+  EmitDeviceLine(this, format, args);
+  va_end(args);
 }
 
 // ---------------------------------------------------------------------------
@@ -1774,6 +1793,7 @@ VOID ComputeEncodeSessionPlan(const EncodeConfig& cfg_in, EncodeSessionPlan* out
   if (cfg_in.rate_control != 0u) cfg.rate_control = cfg_in.rate_control;
   if (cfg_in.idr_period != 0u) cfg.idr_period = cfg_in.idr_period;
   if (cfg_in.pframes != 0u) cfg.pframes = cfg_in.pframes;
+  cfg.h264_profile = cfg_in.h264_profile;
   cfg.bframes = cfg_in.bframes;
   cfg.prepend_sps_pps = cfg_in.prepend_sps_pps;
   cfg.use_stride_128 = cfg_in.use_stride_128;
@@ -1962,12 +1982,16 @@ INT32 Iris2Device::ConfigureEncodeOn(UINT32 slot_index, const EncodeConfig& cfg_
   if (rc != kDevOk) return rc;
   rc = send(EncodeSetWorkRoute(packet, sizeof(packet), s->sid, 4u));
   if (rc != kDevOk) return rc;
-  // 8. Profile/level.  Main @ L4.0 covers every MVP size; bigger frames step up.
+  // 8. Profile/level.  Main @ L4.0 covers every MVP size; bigger frames step up.  The guest
+  //    (VtParavirt `eset ProfileLevel`) may ask for Baseline/High; anything else stays kMain.
   if (s->codec == codec::kH264) {
     const UINT32 level =
         (cfg.width <= 1920u && cfg.height <= 1088u) ? h264level::k4 : h264level::k51;
-    rc = send(
-        EncodeSetProfileLevel(packet, sizeof(packet), s->sid, h264profile::kMain, level));
+    const UINT32 profile =
+        (cfg.h264_profile == h264profile::kBaseline || cfg.h264_profile == h264profile::kHigh)
+            ? cfg.h264_profile
+            : h264profile::kMain;
+    rc = send(EncodeSetProfileLevel(packet, sizeof(packet), s->sid, profile, level));
   } else {
     const UINT32 level =
         (cfg.width <= 1920u && cfg.height <= 1088u) ? hevclevel::k4 : hevclevel::k51;
