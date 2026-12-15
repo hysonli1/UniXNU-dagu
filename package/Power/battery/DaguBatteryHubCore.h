@@ -4,7 +4,7 @@
  *
  * DaguBatteryHub.cpp owns the thread, the two collectors and the IOPMPowerSource push; this header is
  * the part that has no IOKit in it, so package/Power/battery/tests can register the real slots in the
- * real registry (package/common/hwmonitor/core/HwMonRegistry.cpp) and check every publication and every
+ * real registry (package/Common/hwmonitor/core/HwMonRegistry.cpp) and check every publication and every
  * failure case without a device.
  *
  * The eight slots, and who reads them:

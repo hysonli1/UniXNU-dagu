@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Himax HX83121A touch controller: its SPI framing and the 68-byte touch event packet, as measured on this board's
 // controller (Xiaomi Pad 6, dagu). The controller speaks plain 4-wire SPI mode 3 behind the QUPv3 engine driven by
-// the shared GENI SPI master (package/qcom/geni/QcomGeniSpi.h); every exchange is one full-duplex transfer whose
+// the shared GENI SPI master (package/_Qcom/geni/QcomGeniSpi.h); every exchange is one full-duplex transfer whose
 // first three bytes are the address phase.
 //
 // Frame format (empirical):
@@ -20,7 +20,7 @@
 #ifndef HX83121_H
 #define HX83121_H
 #include "types.h"
-#include "qcom/geni/QcomGeniSpi.h"
+#include "_Qcom/geni/QcomGeniSpi.h"
 #ifdef __cplusplus
 extern "C" {
 #endif

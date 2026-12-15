@@ -20,7 +20,7 @@
  * D-019: only the "types.h" spellings (the fixed-width UINT/INT families, UINTN, BOOL, CHAR8,
  * VOID, BYTES); the only IOKit/XNU declarations that cannot avoid a foreign type are the
  * memory-descriptor mapping and the UFS partition reader, both marked below. The PAS_IS_SUPPORTED
- * probe is a plain call into package/qcom/scm/QcomScm.cpp (Wave 2): this file issues no SMC
+ * probe is a plain call into package/_Qcom/scm/QcomScm.cpp (Wave 2): this file issues no SMC
  * of its own and masks no interrupts. All logging goes through DebugUtil v2 with TAG_AUDIO
  * and the AUDIO_ADSP / AUDIO_AMP sub-tags. There is no static constructor: gSurvey is
  * zero-initialised BSS, the MDT image/buffer are plain BSS arrays, everything else is
@@ -33,12 +33,12 @@
 #include "types.h"
 #include "DaguAudioProbe.h"
 #include "../board/DaguAudioBoard.h"
-#include "qcom/scm/QcomScm.h"     /* package/qcom/scm: the SMC transport and the PAS wrappers */
-#include "qcom/scm/QcomMdt.h"      /* package/qcom/scm: the ELF32/ELF64 MDT parser */
-#include "qcom/ipc/QcomSmem.h"     /* package/qcom/ipc: SMEM TOC/partition/item reader */
-#include "qcom/ipc/QcomSmp2p.h"    /* package/qcom/ipc: the SMP2P item layout */
-#include "qcom/ipc/QcomQmp.h"      /* package/qcom/ipc: the AOSS QMP mailbox */
-#include "common/fs/DaguFatFs.h"   /* package/common/fs: the FAT32/FAT16 reader */
+#include "_Qcom/scm/QcomScm.h"     /* package/_Qcom/scm: the SMC transport and the PAS wrappers */
+#include "_Qcom/scm/QcomMdt.h"      /* package/_Qcom/scm: the ELF32/ELF64 MDT parser */
+#include "_Qcom/ipc/QcomSmem.h"     /* package/_Qcom/ipc: SMEM TOC/partition/item reader */
+#include "_Qcom/ipc/QcomSmp2p.h"    /* package/_Qcom/ipc: the SMP2P item layout */
+#include "_Qcom/ipc/QcomQmp.h"      /* package/_Qcom/ipc: the AOSS QMP mailbox */
+#include "Common/fs/DaguFatFs.h"   /* package/Common/fs: the FAT32/FAT16 reader */
 #include "../dsp/DaguAudioLink.h"
 #include "DebugUtil/DebugUtil.h"
 
@@ -316,7 +316,7 @@ VOID probePas(DaguAudioSurvey *survey)
     /* One value argument (the PAS id): QCOM_SCM_ARGS(1). qcomScmPasIsSupported() answers through
      * x1, so a non-zero supported value is a normal reply; only x0 != 0 (or a transport failure,
      * rc != 0) is worth a warning. The transport itself - the lock, the INTERRUPTED resume and the
-     * V2_EBUSY backoff - is package/qcom/scm/QcomScm.cpp, the tree's only SMC instruction. */
+     * V2_EBUSY backoff - is package/_Qcom/scm/QcomScm.cpp, the tree's only SMC instruction. */
     QcomScmResult result = {};
     UINT64 supported = 0u;
     const INT32 rc = qcomScmPasIsSupported(DAGU_ADSP_PAS_ID, &supported, &result);

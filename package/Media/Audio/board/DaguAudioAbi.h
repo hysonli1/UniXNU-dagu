@@ -17,7 +17,7 @@
  * mixes into the output ring and the kernel zeroes each period as it drains it to the audio
  * DSP, so overlapping CoreAudio IO contexts mix cleanly.
  *
- * D-019: this header includes "types.h" (package/common) so both the kernel C++ service and
+ * D-019: this header includes "types.h" (package/Common) so both the kernel C++ service and
  * the userland HAL use the UINT32/INT32/BOOL spellings and never a bare uint32_t. The layout is
  * asserted below so the two sides cannot drift apart silently. */
 #ifndef DAGU_AUDIO_ABI_H

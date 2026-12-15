@@ -1,6 +1,6 @@
 # package/Adreno650 — GPU 设备集成层（A650）
 
-> 公共规范件在 `package/common/`（DebugUtil、README）与 `package/types.h`，与本目录无关。
+> 公共规范件在 `package/Common/`（DebugUtil、README）与 `package/types.h`，与本目录无关。
 
 状态：**A6 达成**——`fl55` 出全彩 iPadOS 17.7.11 桌面（`backboardd`/`SpringBoard`/`WidgetRenderer_Default` 并发，0 崩溃 0 fault）。
 架构与判据见 [`ARCHITECTURE.md`](ARCHITECTURE.md)；计划、验收阶梯、镜像谱系见 [`PLAN.md`](PLAN.md)。
@@ -25,6 +25,6 @@ GAP-22 Phase 2 每进程 SMMU + `CP_SMMU_TABLE_UPDATE(0x53)` 环内切表 + 方�
 
 ## 类型约定（强制）
 
-所有 `.h/.cpp` 统一用 `package/common/types.h` 别名：定宽整数 `UINT8..UINT64`/`INT8..INT64`、布尔与无返回
+所有 `.h/.cpp` 统一用 `package/Common/types.h` 别名：定宽整数 `UINT8..UINT64`/`INT8..INT64`、布尔与无返回
 `BOOL`/`VOID`、字符 `CHAR8`、长度/地址 `BYTES`/`ADDRESS`/`UINTPTR`（仅指针↔整数）、时间 `NANOS/MICROS/MILLIS`。
 例外（如与 kit/IOKit 函数指针签名冲突）必须在该处注释说明；不允许无说明地使用 `int/unsigned/void/bool/char/size_t`。

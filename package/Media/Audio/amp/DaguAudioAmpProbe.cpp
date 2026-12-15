@@ -5,21 +5,21 @@
  *   bus 1  qupv3_se3_i2c @ 0x0098C000  SDA/SCL TLMM 119/120 (NORTH, func 1) TL @ 0x41, TR @ 0x43
  *
  * Both engines live in QUPv3 wrap0 and are clocked through GCC 0x52008 (wrap0 fabric + SE1/SE3
- * in package/qcom/clk/KonaClkTable.h). The Android kernel owns these two busses, so the boot
+ * in package/_Qcom/clk/KonaClkTable.h). The Android kernel owns these two busses, so the boot
  * loader already loaded the GENI I2C firmware; this file only re-votes the branches, muxes the
  * pins where they still read as GPIO, and prepares FIFO mode. The same 400 kHz fallback as
  * package/Sensors/dagu/DaguFuelGauge.cpp is kept for the case the engine came up unclocked.
  *
  * Every transfer is a 4-byte big-endian register address write with the stop condition held
- * (GENI's write phase) followed by a 4-byte read. Who issues it, after Wave 1: package/qcom/geni.
+ * (GENI's write phase) followed by a 4-byte read. Who issues it, after Wave 1: package/_Qcom/geni.
  * QcomGeniI2cBus accepts any command length and any read length the firmware can pack, so 4+4 is
  * one call, and the slave address is part of the transaction -- this file used to write
  * geni->address from the outside, which is precisely the race two amplifiers on one engine would
  * lose. The bus also owns the bounded poll, the cancel->abort recovery and the 400 kHz fallback;
  * the hand-written pumpTransfer/quiesce copies are gone.
  *
- * package/qcom/clk owns GCC 0x52008 (qcomGccVoteSet is set-only, so a neighbour's engine cannot be
- * gated off from here) and package/qcom/pinctrl owns every pad (qcomTlmmConfig writes ctl[9:0] only,
+ * package/_Qcom/clk owns GCC 0x52008 (qcomGccVoteSet is set-only, so a neighbour's engine cannot be
+ * gated off from here) and package/_Qcom/pinctrl owns every pad (qcomTlmmConfig writes ctl[9:0] only,
  * so the egpio/reserved state above bit 9 survives both the I2C mux and a reset pulse).
  *
  * A bus whose FW revision does not report the I2C protocol (ABL did not preload it) or whose
@@ -34,11 +34,11 @@
 #include "DaguCs35l41Core.h"
 #include "DebugUtil/DebugUtil.h"
 
-/* package/qcom on the include path (the build that stages these sources passes
- * -I <device>/package/qcom -I <device>/package/common/mmio). */
-#include "qcom/clk/QcomClk.h"
-#include "qcom/geni/QcomGeniI2cBus.h"
-#include "qcom/pinctrl/QcomTlmm.h"
+/* package/_Qcom on the include path (the build that stages these sources passes
+ * -I <device>/package/_Qcom -I <device>/package/Common/mmio). */
+#include "_Qcom/clk/QcomClk.h"
+#include "_Qcom/geni/QcomGeniI2cBus.h"
+#include "_Qcom/pinctrl/QcomTlmm.h"
 
 #include <IOKit/IOLib.h>
 

@@ -13,12 +13,12 @@
 //     including every guard (all-zero packet, checksum, release frame, out-of-range coordinate,
 //     count nibble wider than the point slots).
 //
-// Hx83121.c drives the real shared engine directly: its handle is QcomGeniSpi (package/qcom/geni),
+// Hx83121.c drives the real shared engine directly: its handle is QcomGeniSpi (package/_Qcom/geni),
 // the same struct the kernel runtime fills with the mapped SE window. There is no shim left between
 // the protocol layer and the engine, so what this suite clocks on the wire is what a boot clocks.
 #include "../Hx83121.h"
 #include "../DaguTouchBoard.h"
-#include "../../qcom/geni/QcomGeniSpi.h"
+#include "../../_Qcom/geni/QcomGeniSpi.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

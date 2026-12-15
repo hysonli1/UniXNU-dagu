@@ -1,0 +1,55 @@
+# 单元 4：Bluetooth（QcaBTType0.dylib + BlueTool + patched bluetoothd）。
+#
+# 两条挂载必须分开：dylib 去 /usr/lib，可执行去 /usr/sbin。probe 严格是
+# /usr/sbin/BlueTool（不是 /usr/bin，也不是 /usr/libexec）——21H461 的 BlueTool 就在 /usr/sbin，
+# 写错会让 probe 永远不可见、整条 hook 被判失败。
+[unit]
+id = "bluetooth"
+priority = 40
+
+[[files]]
+dst = "bt-lib/QcaBTType0.dylib"
+src = "build/dagu-bt-userland/bt-lib/QcaBTType0.dylib"
+mode = 0o755
+
+[[files]]
+dst = "bt-bin/BlueTool"
+src = "build/dagu-bt-userland/bt-bin/BlueTool"
+mode = 0o755
+
+[[files]]
+dst = "bt-bin/bluetoothd"
+src = "build/dagu-bt-userland/bt-bin/bluetoothd"
+mode = 0o755
+
+[[mounts]]
+name = "bt.lib"
+boot_arg = "bt-addon"
+src = "bt-lib"
+target = "/usr/lib"
+keeper = "/usr/lib/dyld"
+probe = "/usr/lib/QcaBTType0.dylib"
+
+[[mounts]]
+name = "bt.bin"
+boot_arg = "bt-addon"
+src = "bt-bin"
+target = "/usr/sbin"
+keeper = "/usr/sbin/notifyd"
+probe = "/usr/sbin/BlueTool"
+
+# 一条 dylib 走 cat=0（owner 注入的库），两个替换 sealed 二进制的走 cat=7。
+[[trust_entries]]
+name = "QcaBTType0.dylib"
+entry = "bt-lib/QcaBTType0.dylib"
+category = 0
+
+[[trust_entries]]
+name = "BlueTool"
+entry = "bt-bin/BlueTool"
+category = 7
+
+[[trust_entries]]
+name = "bluetoothd"
+entry = "bt-bin/bluetoothd"
+category = 7

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Iris2Smmu.h - IRIS2 (venus_ns) stage-1 SMMU adapter over package/qcom/smmu.
+ * Iris2Smmu.h - IRIS2 (venus_ns) stage-1 SMMU adapter over package/_Qcom/smmu.
  *
  * Why this exists: Venus speaks 32-bit addresses in HFI 4xx packets while XNU RAM on this board
  * lives above 4 GiB. Every video DMA buffer is therefore translated from a 32-bit IOVA window
@@ -11,10 +11,10 @@
  *     allocation, context-bank programming (SID 0x2100 / mask 0x0400, CB_ACTLR = 0x103), shared
  *     bypass fallback, fault diagnostics, teardown restore, and strictly per-bank localized TLB
  *     invalidation (CB_S1_TLBIASID + CB_S1_TLBIALL + CB_TLBSYNC; never global GR0_TLBIALLNSNH)
- *     are delegated to dagu_qcom::QcomAppsSmmu (package/qcom/smmu/QcomAppsSmmu.h).
+ *     are delegated to dagu_qcom::QcomAppsSmmu (package/_Qcom/smmu/QcomAppsSmmu.h).
  *   - ARMv8 4 KiB 3-level LPAE Stage-1 page-table management (descriptor encoding, Map/MapScatter,
  *     Unmap, deferred post-TLBI empty-L3 reclamation) is delegated to dagu_qcom::IoSmmuPgtable
- *     (package/qcom/smmu/IoSmmuPgtable.h).
+ *     (package/_Qcom/smmu/IoSmmuPgtable.h).
  *   - This class retains the IRIS2-specific 32-bit first-fit IOVA allocator, live mapping table,
  *     and public API contract shared with Iris2Device / host tests.
  *
@@ -24,8 +24,8 @@
 #define UNIXNU_VIDEO_IRIS2SMMU_H
 
 #include "types.h"
-#include "qcom/smmu/QcomAppsSmmu.h"
-#include "qcom/smmu/IoSmmuPgtable.h"
+#include "_Qcom/smmu/QcomAppsSmmu.h"
+#include "_Qcom/smmu/IoSmmuPgtable.h"
 
 namespace dagu_video {
 

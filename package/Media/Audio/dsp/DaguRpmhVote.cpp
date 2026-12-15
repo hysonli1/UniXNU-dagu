@@ -18,16 +18,16 @@
 #include "DaguRpmhVote.h"
 /* The shared RPMh layer: the AOP database parser, the leased Active TCS slots of APPS RSC DRV-2
  * and the per-client ARC level aggregation. UsbDagu, Media/Audio and Media/Video all vote
- * through this one module; the include resolves as "qcom/rpmh/DaguRpmh.h" in both builds because
+ * through this one module; the include resolves as "_Qcom/rpmh/DaguRpmh.h" in both builds because
  * scripts/dagu/dagu-media-audio.py and tests/run-host-tests.sh both put package/ on -I. */
-#include "qcom/rpmh/DaguRpmh.h"
+#include "_Qcom/rpmh/DaguRpmh.h"
 #include "../board/DaguAudioBoard.h"
 
 #include <string.h>
 
 #if defined(DAGU_AUDIO_KERNEL)
 #include "DebugUtil/DebugUtil.h"
-#include "qcom/smmu/QcomAppsSmmu.h"
+#include "_Qcom/smmu/QcomAppsSmmu.h"
 #endif
 
 /* ============================================================================================
@@ -67,7 +67,7 @@ static BOOL daguIdEquals(const UINT8 *id, const CHAR8 *name)
 
 /* One entry into *res. The database geometry, the entry field offsets, the zero-padded level
  * table and the "an address of 0 is not a resource" rule now live in the shared parser
- * (dagu_qcom::ParseCmdDbEntry, package/qcom/rpmh/DaguRpmh.cpp), so Audio, UsbDagu and Video
+ * (dagu_qcom::ParseCmdDbEntry, package/_Qcom/rpmh/DaguRpmh.cpp), so Audio, UsbDagu and Video
  * cannot drift apart on what the AOP published.
  *
  * What stays local is the survey bookkeeping this contract has always reported -- the slave that
@@ -241,7 +241,7 @@ INT32 dagu_audio_cmddb_survey(DaguAudioCmdDbInfo *out)
 {
     if (!out) return DaguAudioCmdDbArgument;
 
-    /* The database is not this driver's window any more. package/qcom/rpmh maps
+    /* The database is not this driver's window any more. package/_Qcom/rpmh maps
      * reserved-memory@80860000 once (best effort, on the first caller) and hands the bytes out, so
      * this survey -- and the rail vote that follows it -- read the same image, and a console command
      * run twice does not map, parse and unmap a private copy each time. What stays local is the

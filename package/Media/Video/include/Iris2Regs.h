@@ -21,7 +21,7 @@
  * AON MVP NOC low-power handshake at +0x000E0000 (hfi_iris2.c:146-147).  Those are
  * what this header exposes; nothing was invented to match the brief's template names.
  *
- * Header is freestanding C++17: types.h (package/common) only, no static constructors.
+ * Header is freestanding C++17: types.h (package/Common) only, no static constructors.
  */
 #ifndef UNIXNU_VIDEO_IRIS2REGS_H
 #define UNIXNU_VIDEO_IRIS2REGS_H

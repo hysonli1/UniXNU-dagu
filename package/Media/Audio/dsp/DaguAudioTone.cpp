@@ -35,7 +35,7 @@
 #if defined(DAGU_AUDIO_KERNEL)
 
 #include "DebugUtil/DebugUtil.h"
-#include "qcom/pinctrl/QcomTlmm.h"
+#include "_Qcom/pinctrl/QcomTlmm.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>

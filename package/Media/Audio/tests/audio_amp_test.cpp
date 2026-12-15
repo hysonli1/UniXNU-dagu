@@ -5,7 +5,7 @@
  *   1. DaguCs35l41Core: the 32-bit big-endian codec, the DEVID mask, the 4000 mA boost
  *      field, the ASP direct-to-DAC route and the power-up/down patch order. A wrong value
  *      here is a speaker that pops, a boost that trips, or an amplifier that never enables.
- *   2. the real GENI I2C stack, linked in as C/C++ (package/qcom/geni: QcomGeniSe.c,
+ *   2. the real GENI I2C stack, linked in as C/C++ (package/_Qcom/geni: QcomGeniSe.c,
  *      QcomGeniI2c.c and QcomGeniI2cBus.cpp) against a fake serial engine: this pins the exact
  *      frame the probe issues -- a 4-byte big-endian register address write holding the stop
  *      condition, then a 4-byte read, and the 4+4 byte write form -- including the
@@ -16,15 +16,15 @@
  *
  * Build/run: scripts/dagu/dagu-media-audio.py compiles the same objects with the XNU record's
  * flags, and tests/run-host-tests.sh runs this suite; the minimum is
- *   clang -std=c11 -Wall -Wextra -Werror -I package/common -I package/common/mmio -I package/qcom/geni
- *       -c package/qcom/geni/QcomGeniSe.c package/qcom/geni/QcomGeniI2c.c
+ *   clang -std=c11 -Wall -Wextra -Werror -I package/Common -I package/Common/mmio -I package/_Qcom/geni
+ *       -c package/_Qcom/geni/QcomGeniSe.c package/_Qcom/geni/QcomGeniI2c.c
  *   clang++ ... QcomGeniI2cBus.cpp DaguCs35l41Core.c audio_amp_test.cpp ...
  */
 #include <cstdio>
 
 #include "types.h"
 #include "DaguCs35l41Core.h"
-/* The shared GENI stack, exactly the units libDaguQcom.a builds (package/qcom/geni). */
+/* The shared GENI stack, exactly the units libDaguQcom.a builds (package/_Qcom/geni). */
 #include "QcomGeniSe.h"
 #include "QcomGeniI2c.h"
 #include "QcomGeniI2cBus.h"

@@ -7,7 +7,8 @@
  *   DaguAudio::publish    dagu_audio_stream_init() (shared 4 KiB control page + the stereo S16LE
  *                         output ring, ticks_per_frame_q32 from the real timebase), then a plain
  *                         IOService: init -> setName(DAGU_AUDIO_CLASS) ->
- *                         NativeSandboxGrantProcess "audiomxd,mediaserverd" ->
+ *                         NativeSandboxGrantProcess = dagu_syshook_sandbox_clients(SYSHOOK_ROLE_AUDIO)
+ *                         (iPadOS 17 profile: "audiomxd,mediaserverd") ->
  *                         IOUserClientClass "DaguAudioUserClient" -> attach(getPlatform()) ->
  *                         start -> registerService(). The plug-in does
  *                         IOServiceMatching("DaguAudio") + IOServiceOpen(0), and the sandbox grant is
@@ -60,6 +61,9 @@
 #include "../board/DaguAudioAbi.h"
 #include "../dsp/DaguAudioStream.h"
 #include "DebugUtil/DebugUtil.h"
+/* OS-coupled sandbox policy (package/_SysHook): the HAL owner list is a profile of the OS, not a
+ * constant of this service. force-loaded into the kernel, so a strong reference always resolves. */
+#include "_SysHook/SysHook.h"
 
 /* The include set of the sibling audio service on this XNU (refs/.../J716fAudioService.cpp): these
  * six are what declare IOService/IOUserClient/IOExternalMethodArguments, copyin(),
@@ -487,7 +491,10 @@ extern "C" VOID dagu_audio_service_publish(VOID)
     /* The properties must be in place before registerService(): the plug-in reads IOUserClientClass
      * when it calls IOServiceOpen, and the sandbox grant is checked by the user-client machinery. */
     service->setName(DAGU_AUDIO_CLASS);
-    service->setProperty("NativeSandboxGrantProcess", "audiomxd,mediaserverd");
+    const CHAR8 *sandboxClients = dagu_syshook_sandbox_clients(SYSHOOK_ROLE_AUDIO);
+    if (sandboxClients != nullptr) {
+        service->setProperty("NativeSandboxGrantProcess", sandboxClients);
+    }
     service->setProperty("IOUserClientClass", "DaguAudioUserClient");
 
     if (!service->attach(platform)) {

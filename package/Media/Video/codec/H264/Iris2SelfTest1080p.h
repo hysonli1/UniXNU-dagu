@@ -84,7 +84,7 @@
  * ODR definition in a COMDAT section and, being a constant initialiser, produces ZERO
  * dynamic initialisers - the static-ctor gate in tests/run-host-tests.sh stays clean.
  *
- * Freestanding C++17: "types.h" (package/common) only, no STL, no static constructors.
+ * Freestanding C++17: "types.h" (package/Common) only, no STL, no static constructors.
  */
 #ifndef DAGU_VIDEO_IRIS2SELFTEST_1080P_H
 #define DAGU_VIDEO_IRIS2SELFTEST_1080P_H

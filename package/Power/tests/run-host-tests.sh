@@ -58,7 +58,7 @@ M0_CHECKS=$(m0_check_count)
 # including <IOKit/IOPlatformExpert.h>, which is what lets this compile on the host.
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 -DDAGU_POWER_HOSTED \
-    -I"$REPO/package/common" \
+    -I"$REPO/package/Common" \
     -I"$POWER/platform" \
     "$POWER/tests/power_host_test.cpp" \
     -o "$OUT/power-host-test"

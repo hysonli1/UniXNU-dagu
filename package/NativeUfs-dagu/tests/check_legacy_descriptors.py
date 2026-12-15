@@ -78,7 +78,7 @@ int main() {
 }
 '''.replace('// PREFIXES','\n'.join(prefixes))
     (out/'compare.cpp').write_text(fixture)
-    # compare.cpp includes the production headers, which include package/common/types.h.
+    # compare.cpp includes the production headers, which include package/Common/types.h.
     subprocess.run([args.compiler,'-std=c++17','-O2','-fsanitize=address,undefined',
                     '-fno-omit-frame-pointer','-I',str(source),'-I',str(source.parents[1]/'common'),
                     str(out/'compare.cpp'),'-o',str(out/'compare')],check=True)

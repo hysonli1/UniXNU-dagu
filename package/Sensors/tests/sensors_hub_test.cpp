@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Host unit test for the Sensors hub: builds the same DaguSensorHub.cpp the kernel links, via
  * -DDAGU_SENSORS_HOSTED -DDEBUGUTIL_HOSTED, and links the real HWMonitor registry
- * (package/common/hwmonitor/core/HwMonRegistry.cpp, -DHW_MONITOR_HOST_TEST) so the four value
+ * (package/Common/hwmonitor/core/HwMonRegistry.cpp, -DHW_MONITOR_HOST_TEST) so the four value
  * slots are exercised end to end: registration, the BASIC/DETAIL split, zero-delay hall
  * publication and the `sensor.status` text.
  *

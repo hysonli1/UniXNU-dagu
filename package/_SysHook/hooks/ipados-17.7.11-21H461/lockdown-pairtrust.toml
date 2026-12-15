@@ -1,0 +1,32 @@
+# 单元 3：lockdown / pair-trust（21H461 的 lockdownd VA 补丁产物）。
+#
+# 隔离源目录 lockdown -> /usr/libexec：keeper 是 amfid（系统自带），probe 是 lockdownd。
+# category = 7：lockdownd 是替换 sealed 系统二进制的“平台二进制”，走 Category 7 的
+# launch-constraint 模板（cat=0 会被 AMFI 当作未分配 owner 二进制，配对流程起不来）。
+[unit]
+id = "lockdown-pairtrust"
+priority = 30
+
+[[files]]
+dst = "lockdown/lockdownd"
+src = "build/dagu-lockdown-pairtrust/lockdown/lockdownd"
+mode = 0o755
+
+# 该 plist 落在 daemons/ 下，由上游固定挂载 addons/daemons 覆盖到 /System/Library/LaunchDaemons。
+[[files]]
+dst = "daemons/com.apple.mobile.lockdown.plist"
+src = "build/dagu-lockdown-pairtrust/daemons/com.apple.mobile.lockdown.plist"
+mode = 0o644
+
+[[mounts]]
+name = "lockdown"
+boot_arg = "-"
+src = "lockdown"
+target = "/usr/libexec"
+keeper = "/usr/libexec/amfid"
+probe = "/usr/libexec/lockdownd"
+
+[[trust_entries]]
+name = "lockdownd"
+entry = "lockdown/lockdownd"
+category = 7

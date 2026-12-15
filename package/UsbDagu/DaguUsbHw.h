@@ -10,7 +10,7 @@
 //   hsphy@88e3000          "qcom,usb-hsphy-snps-femto", vdd/vdda18/vdda33 = pm8150_l5/l12/l2
 //   ssphy@88e8000          vdd = pm8150_l18, core-supply = pm8150_l9
 //   qcom,msm-eud@ff0000    reg 0x88e0000 0x2000 | 0x88e2000 0x1000, "qcom,secure-eud-en"
-//   apps-smmu              owned by package/qcom/smmu/QcomAppsSmmu.{h,cpp}
+//   apps-smmu              owned by package/_Qcom/smmu/QcomAppsSmmu.{h,cpp}
 //   rsc@18200000           drv-0/1/2 0x18200000/0x18210000/0x18220000, tcs-offset 0xd00
 //   reserved-memory@80860000  "qcom,cmd-db", 0x20000 bytes
 //   qcom,msm-imem@146bf000  restart_reason@65c (0x77665500 = bootloader)
@@ -45,7 +45,7 @@
 #define DAGU_USB0_SMMU_SID 0x0000u
 
 // Apps SMMU MMIO window and register map are owned exclusively by the single-authority
-// controller in package/qcom/smmu/QcomAppsSmmu.{h,cpp}; USB0 only names its DT SID above.
+// controller in package/_Qcom/smmu/QcomAppsSmmu.{h,cpp}; USB0 only names its DT SID above.
 
 // hsphy@88e3000 -> reg[0] "hsusb_phy_base" 0x110 bytes. Map one page.
 // NEVER map or read 0x088e2000..0x088e2fff: that is "eud_mode_mgr2" inside the
@@ -64,7 +64,7 @@
 
 // reserved-memory@80860000, compatible "qcom,cmd-db" (the AOP's resource database). Kept here as
 // the board's DT fact; the window is mapped, validated and parsed by the shared RPMh module
-// (package/qcom/rpmh/DaguRpmh.h, dagu_qcom::kCmdDbPhys), never by this driver.
+// (package/_Qcom/rpmh/DaguRpmh.h, dagu_qcom::kCmdDbPhys), never by this driver.
 #define DAGU_CMD_DB_BASE 0x80860000ULL
 #define DAGU_CMD_DB_SIZE 0x00020000ULL
 // rsc@18200000 -> reg[2] "drv-2". qcom,drv-id = 2, so this is the DRV the AP drives.
@@ -78,7 +78,7 @@
 // There is deliberately NO "the console's Active TCS" constant here any more. v150 pinned USB
 // to TCS 0 while Media/Audio pinned its ADSP vote to TCS 1: two slots, two hard-coded owners,
 // and a third client (Media/Video's IRIS2 corners) with nowhere to go. Both Active slots are
-// now leased per transaction by package/qcom/rpmh/DaguRpmh.cpp, which also owns the register
+// now leased per transaction by package/_Qcom/rpmh/DaguRpmh.cpp, which also owns the register
 // sequence -- so this driver has no TCS number at all.
 //
 // DRV_PRNT_CHLD_CONFIG (rpmh-rsc.c) is read back into the command level index, so a
@@ -153,7 +153,7 @@
 #define DAGU_IMEM_REASON_NORMAL 0x77665501u
 
 // SPMI PMIC arbiter v5 (spmi@c440000, qcom,ee = 0). The window bases, sizes, channel geometry,
-// command encoding and STATUS bits are NOT here: they live once in package/qcom/spmi/DaguSpmiV5.h,
+// command encoding and STATUS bits are NOT here: they live once in package/_Qcom/spmi/DaguSpmiV5.h,
 // and DaguUsbCdc.cpp reaches the PMIC through that header's shared bus (daguSpmiV5SharedBus()) instead
 // of mapping a 4 KiB page per transfer. Two readers disagreeing about the "cnfg" size -- 0x1000 in one
 // module, the device tree's 0x26000 in another -- is exactly the drift that move removed.

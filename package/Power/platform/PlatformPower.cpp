@@ -11,7 +11,7 @@
 // register methods it dispatches through it (vtable slots 321 and 324), are not modelled yet.
 //
 /* A kernel TU: <IOKit/IOService.h> first (it defines IOService, APPLE_KEXT_OVERRIDE and its own
- * BOOL), then package/common/types.h for the width types. */
+ * BOOL), then package/Common/types.h for the width types. */
 #include <IOKit/IOService.h>
 
 #include "types.h"

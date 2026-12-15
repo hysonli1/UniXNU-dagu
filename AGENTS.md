@@ -38,7 +38,7 @@
 | XNU 板级补丁 | `patches/xnu/*.patch` + `patches/xnu/series` 登记 |
 | 显示补丁 / Metal 前端 / 转换器补丁 | `patches/dagu-display-*.patch`（`scripts/dagu/dagu-gop-display.py` 打组件副本）、`patches/dagu-gpu-metal-*.patch`（`scripts/dagu/dagu-gpu-metal-{plugin,bridge}-variant.py` 打 staging 副本） |
 | UFS 驱动（vendored，可直接改） | `package/NativeUfs-dagu/`（来源 `UniXNU/ShengUfs@dc3a1d6`） |
-| 公共底座与板级真源（Layer 0–2） | `package/common/`（`libDaguCommon.a`：`types.h`、`mmio/`、`DebugUtil/`+`DaguCmdRegistry`、`monitor/`、`bootlog/`、`fs/`、`init/DaguInitTable`、`gate/`）、`package/qcom/`（`libDaguQcom.a`：`rpmh/`、`spmi/`、`clk/`、`pinctrl/`、`geni/`、`scm/`、`ipc/`、`smmu/`）、`package/board/dagu/`（5 张硬件真源表 + `DaguBoardInit` + `DaguBoardCmds`）；详见 `_work/knowledge/soc-architecture-refactor.md` |
+| 公共底座与板级真源（Layer 0–2） | `package/Common/`（`libDaguCommon.a`：`types.h`、`mmio/`、`DebugUtil/`+`DaguCmdRegistry`、`monitor/`、`bootlog/`、`fs/`、`init/DaguInitTable`、`gate/`）、`package/_Qcom/`（`libDaguQcom.a`：`rpmh/`、`spmi/`、`clk/`、`pinctrl/`、`geni/`、`scm/`、`ipc/`、`smmu/`）、`package/Board/dagu/`（5 张硬件真源表 + `DaguBoardInit` + `DaguBoardCmds`）；详见 `_work/knowledge/soc-architecture-refactor.md` |
 | 功能与外设驱动（Layer 3） | `package/Adreno650/`、`Display/`、`Touch/`、`Backlight/`、`Buttons/`、`Sensors/`、`Media/{Audio,Video}/`、`Bluetooth/`、`Wifi/`、`UsbDagu/`、`KeyStore/`、`Power/`（板级 UEFI `DaguLogDxe` 在 `../uefi-dagu/Platforms/Xiaomi/daguPkg/`） |
 | 构建与门禁脚本 | `scripts/`（含一键离线门禁 `scripts/check-device.sh`）与 `scripts/dagu/`（含 `check-modules.py` 及 `dagu-*.py`，随代码提交） |
 | 构建封装 / 取证 / 双系统 / 监控工具 | `_work/tools/{build,forensics,dual_sys,monitor}/`（见 `_work/tools/README.md`） |
@@ -46,9 +46,9 @@
 
 ### 3.1 编码与日志硬规（新模块强制，2026-12-07 起）
 
-- **类型**：一律 `#include "types.h"`（`package/common/`），用 `UINT*/INT*/UINTN/BOOL/VOID/CHAR8/ADDRESS` 等标准类型，**不手写裸 `uint*_t`/`int*_t`/`size_t`**（仅 IOKit 虚函数覆盖与 `extern "C"` XNU 签名可例外，须就近注释）。
-- **日志**：新模块必须链接 `package/common/DebugUtil`（v2）——先到 `DebugTags.def` 注册 `MODULE_TAG`/`MODULE_SUB`（去 `SUB_` 前缀），入口 `SetMasks` + `ApplyBootArgs`，打印只用 `LOG_VERBOSE/DEBUG/INFO/WARN/ERROR/ALWAYS(TAG, SUB, …)`，**禁止裸 `kprintf` 与旧版 `LOG_S_*`**，并遵守 `INFO` 极简/`DEBUG` 细节/`VERBOSE` 高频的瘦身分级。细则：`_work/knowledge/bringup-playbook.md` §3、阶段门禁 `_work/knowledge/dagu-roadmap.md` §5、决策 `_work/decisions.md` D-019。
-- **SoC 单主权与分层红线（Wave 0–4 架构）**：共享硬件必须走 `package/qcom/` 单一权威实现（RPMh 2 槽 Active TCS、SPMI 共享锁、GCC `0x52008` 唯一写者 `QcomClk`、TLMM RMW `QcomTlmm`、GENI `QcomGeni*`、SCM/MDT/PAS `QcomScm`/`QcomPas`、IPC `QcomSmem/Smp2p/Glink/Qmp`、Apps SMMU `0x15000000` 唯一写者 `QcomAppsSmmu`），禁止外设自建私有映射；底层静态库严格 0 静态构造器（`package/common/gate/macho_gate.py`）；提交前跑 `bash scripts/check-device.sh` 全绿。
+- **类型**：一律 `#include "types.h"`（`package/Common/`），用 `UINT*/INT*/UINTN/BOOL/VOID/CHAR8/ADDRESS` 等标准类型，**不手写裸 `uint*_t`/`int*_t`/`size_t`**（仅 IOKit 虚函数覆盖与 `extern "C"` XNU 签名可例外，须就近注释）。
+- **日志**：新模块必须链接 `package/Common/DebugUtil`（v2）——先到 `DebugTags.def` 注册 `MODULE_TAG`/`MODULE_SUB`（去 `SUB_` 前缀），入口 `SetMasks` + `ApplyBootArgs`，打印只用 `LOG_VERBOSE/DEBUG/INFO/WARN/ERROR/ALWAYS(TAG, SUB, …)`，**禁止裸 `kprintf` 与旧版 `LOG_S_*`**，并遵守 `INFO` 极简/`DEBUG` 细节/`VERBOSE` 高频的瘦身分级。细则：`_work/knowledge/bringup-playbook.md` §3、阶段门禁 `_work/knowledge/dagu-roadmap.md` §5、决策 `_work/decisions.md` D-019。
+- **SoC 单主权与分层红线（Wave 0–4 架构）**：共享硬件必须走 `package/_Qcom/` 单一权威实现（RPMh 2 槽 Active TCS、SPMI 共享锁、GCC `0x52008` 唯一写者 `QcomClk`、TLMM RMW `QcomTlmm`、GENI `QcomGeni*`、SCM/MDT/PAS `QcomScm`/`QcomPas`、IPC `QcomSmem/Smp2p/Glink/Qmp`、Apps SMMU `0x15000000` 唯一写者 `QcomAppsSmmu`），禁止外设自建私有映射；底层静态库严格 0 静态构造器（`package/Common/gate/macho_gate.py`）；提交前跑 `bash scripts/check-device.sh` 全绿。
 
 ## 4. 提交规范
 

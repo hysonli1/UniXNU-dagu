@@ -12,8 +12,8 @@ parser.add_argument('--root-image',type=Path,help='Optional existing image: read
 parser.add_argument('--verified-root',type=Path,help='UniXNU kits/VerifiedRoot checkout for the table cache check')
 args=parser.parse_args()
 source=Path(__file__).resolve().parent
-# The production headers include package/common/types.h (UINT*/UINTN/CHAR8/...), so the
-# host builds need the same include path scripts/dagu/dagu-ufs-native.py passes (-I package/common).
+# The production headers include package/Common/types.h (UINT*/UINTN/CHAR8/...), so the
+# host builds need the same include path scripts/dagu/dagu-ufs-native.py passes (-I package/Common).
 common=source.parents[1]/'common'
 out=args.output.resolve();out.mkdir(parents=True,exist_ok=True)
 openssl=args.openssl_prefix or Path(subprocess.check_output(['brew','--prefix','openssl@3'],text=True).strip())

@@ -105,7 +105,7 @@ def main():
     # package/ carries types.h as "types.h" and the logger as "DebugUtil/DebugUtil.h"; package/Buttons carries
     # DaguButtonsCore.h. Same pair the backlight and touch compiles use.
     includes = ["-I", str(device / "package"),
-                "-I", str(device / "package/common"),
+                "-I", str(device / "package/Common"),
                 "-I", str(source_dir)]
 
     objects = []

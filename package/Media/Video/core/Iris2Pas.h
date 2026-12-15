@@ -3,7 +3,7 @@
  * Iris2Pas.h - Qualcomm SCM "PAS" (Peripheral Authentication Service) boot for the SM8250-AC
  * video core: PAS id 9 ("venus"), 5 MiB pil_video_region at 0x86e00000.
  *
- * The boot itself now lives in package/qcom/scm (QcomScm + QcomMdt + QcomPas); this class is the
+ * The boot itself now lives in package/_Qcom/scm (QcomScm + QcomMdt + QcomPas); this class is the
  * video consumer: it owns the firmware table, the injected SCM/memory hooks and the IRIS2 policy
  * (kQcomPasVenusPolicy - 64 KiB metadata reserve at the carveout tail, the pre-linked-or-
  * relocatable placement rule, PAS_MEM_SETUP only for a relative image, write-combined flush).

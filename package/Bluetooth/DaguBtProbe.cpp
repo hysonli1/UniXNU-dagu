@@ -3,9 +3,9 @@
  *
  * This file is the half that has hardware in it: two mappings of its own (GCC and SE6), the QUPv3
  * wrap0 vote, SE6's reset generator, the GENI UART programming and the HCI exchange. The pads are
- * not a mapping of its own any more either: package/qcom/pinctrl owns them. The one hardware half
+ * not a mapping of its own any more either: package/_Qcom/pinctrl owns them. The one hardware half
  * it does NOT own is RPMh: the
- * five module rails go through package/qcom/rpmh (dagu_qcom::QueryResource + SendActive), which is
+ * five module rails go through package/_Qcom/rpmh (dagu_qcom::QueryResource + SendActive), which is
  * the tree's single authority for the AOP command database and for DRV-2's two leased Active TCS.
  * Every decision -- which clock row, which divider, which bytes, whether an answer is the right
  * answer -- lives in DaguBtCore.h, which has no IOKit in it and is covered by
@@ -50,9 +50,9 @@
  * boot.
  *
  * Safety posture: no vote register is ever written whole. The QUP branches go through
- * qcomGccVoteSet() (package/qcom/clk), which read-modify-writes the shared enable register and so
+ * qcomGccVoteSet() (package/_Qcom/clk), which read-modify-writes the shared enable register and so
  * preserves the bits the audio/touch/backlight votes already own -- and has no clear path at all;
- * the pads go through qcomTlmmConfig() (package/qcom/pinctrl), an in-lock RMW of ctl[9:0]; the
+ * the pads go through qcomTlmmConfig() (package/_Qcom/pinctrl), an in-lock RMW of ctl[9:0]; the
  * RPMh rail votes are one leased Active TCS
  * transaction each, so they preserve whatever UsbDagu, the ADSP proxy vote or IRIS2 has in flight),
  * no clock is ever gated off, no rail is ever *disabled* -- the five
@@ -77,8 +77,8 @@
 
 #include "DaguBtCore.h"
 #include "DaguBtHciTrace.h"
-#include "qcom/clk/QcomClk.h"     /* qcomGccVoteSet: the one owner of the shared vote register */
-#include "qcom/pinctrl/QcomTlmm.h" /* qcomTlmmConfig/SetOut/ReadIn: the one owner of a pad */
+#include "_Qcom/clk/QcomClk.h"     /* qcomGccVoteSet: the one owner of the shared vote register */
+#include "_Qcom/pinctrl/QcomTlmm.h" /* qcomTlmmConfig/SetOut/ReadIn: the one owner of a pad */
 #include "DebugUtil/DebugUtil.h"
 
 #include "DaguBtPhaseB.h"
@@ -114,7 +114,7 @@ struct BtWindow {
 /* The six pads this bring-up touches, each with the block address DaguBtCore.h pins for it. There
  * is no index-by-role table any more: the pin controller takes (tile, gpio) and a role, so a role
  * cannot point at another pad's window. These two arrays exist for one reason -- to prove the pin
- * map still agrees with package/qcom/pinctrl before the first write -- and the host suite checks
+ * map still agrees with package/_Qcom/pinctrl before the first write -- and the host suite checks
  * the same numbers independently. */
 constexpr UINT32 kPadCount = 6u;
 constexpr UINT32 kPadGpio[kPadCount] = {DAGU_BT_GPIO_UART_TX, DAGU_BT_GPIO_UART_RX,
@@ -127,11 +127,11 @@ constexpr UINT64 kPadPhys[kPadCount] = {
 
 BtWindow gGcc;
 BtWindow gSe6;
-/* No per-pad window and no pad mapping: package/qcom/pinctrl owns the 4 KiB page of every pad it
+/* No per-pad window and no pad mapping: package/_Qcom/pinctrl owns the 4 KiB page of every pad it
  * programs (one mapping per page, kept for the life of the kext), which is also what makes the
  * ctl read-modify-write single-owner. The block addresses below are still pinned here so a wrong
  * pin row is caught before the first write. */
-/* Deliberately no RPMh windows here: the rail vote goes through package/qcom/rpmh, which owns the
+/* Deliberately no RPMh windows here: the rail vote goes through package/_Qcom/rpmh, which owns the
  * one map of DRV-2 (0x18220000) and of the AOP database (0x80860000). */
 
 /* The whole module state. POD on purpose; `bt.status` reads it, nothing else does. */
@@ -522,7 +522,7 @@ BOOL verifyPadMap(VOID)
     return true;
 }
 
-/* Program one pad through package/qcom/pinctrl (an in-lock read-modify-write of ctl[9:0], so the
+/* Program one pad through package/_Qcom/pinctrl (an in-lock read-modify-write of ctl[9:0], so the
  * egpio/reserved bits above bit 9 survive) and count a readback that does not agree with the word
  * DaguBtCore.h's pin table asks for. A muxed pad that reads back another function is the clearest
  * possible sign that the pin is owned by something else. `expected` is that encoded word; only the
@@ -665,7 +665,7 @@ VOID pulseReset(VOID)
  * ------------------------------------------------------------------------------------------- */
 
 /* There is no private RSC window and no private database mirror here any more. The shared module
- * (package/qcom/rpmh/DaguRpmh.h) owns the one map of DRV-2 (0x18220000) and of the AOP database
+ * (package/_Qcom/rpmh/DaguRpmh.h) owns the one map of DRV-2 (0x18220000) and of the AOP database
  * (0x80860000), leases one of the two Active TCS per transaction under its own lock, and writes
  * max(all clients) per ARC rail. This probe asks it two questions per rail: "what is smpa6's RPMh
  * address?" (dagu_qcom::QueryResource) and "put these three words on the wire"
@@ -817,7 +817,7 @@ BOOL programSe6Clock(VOID)
      * RCG is never poked while the wrapper it belongs to has no fabric clock.
      *
      * One vote for the four fabric bits, a second one for SE6's branch so the branch is enabled
-     * only after the RCG holds its new rate. Both go through qcomGccVoteSet() (package/qcom/clk):
+     * only after the RCG holds its new rate. Both go through qcomGccVoteSet() (package/_Qcom/clk):
      * one owner of the read-modify-write, a post-write readback that is part of the sequence, and
      * no clear path at all -- the register is shared with the audio, touch and Wi-Fi votes. */
     gState.voteBefore = rd(gGcc, DAGU_BT_GCC_SE6_CLK_EN_REG);

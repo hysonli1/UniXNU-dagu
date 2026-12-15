@@ -36,7 +36,7 @@
  *   HEVC 传**已乘** SubWidthC/SubHeightC 的像素数。这是本文件最容易写反的一处，
  *   所以 `ParsedSps` 里统一存**原始** offset，乘不乘只在 Fill... 里做一次。
  *
- * 编码约束：纯 freestanding C++17，只依赖 package/common/types.h 与同目录
+ * 编码约束：纯 freestanding C++17，只依赖 package/Common/types.h 与同目录
  * AppleD5500Abi.h；无 STL / 无异常 / 无 RTTI / **无静态构造器** / 无堆分配。
  * 解析全程只用调用方栈上的定长状态（没有任何 sub-layer 数组），恶意/截断输入
  * 一律返回 false 而不是越界。

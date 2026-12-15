@@ -58,7 +58,7 @@ KERNEL_FLAGS="$PRINTFLIKE -Wno-unused-parameter -Wno-c99-designator -Wno-reorder
 # The real archive compile passes the kernel build's own epoch; here a fixed one keeps the test
 # deterministic (and the file has to compile with and without the define, which it does).
 BUILD_EPOCH=1796947000
-INCLUDES="-I$REPO/package -I$REPO/package/common -I$RTC -I$RTC/tests/stubs"
+INCLUDES="-I$REPO/package -I$REPO/package/Common -I$RTC -I$RTC/tests/stubs"
 
 echo "== rtc: PM8150 core (epoch clamp, torn read, offset/floor resolution, offset word)"
 # ASan + UBSan: a signed overflow or an out-of-bounds index here is the same mistake that would
@@ -66,7 +66,7 @@ echo "== rtc: PM8150 core (epoch clamp, torn read, offset/floor resolution, offs
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 -g -fsanitize=address,undefined \
     -fno-omit-frame-pointer \
-    -I"$REPO/package/common" -I"$RTC" \
+    -I"$REPO/package/Common" -I"$RTC" \
     "$RTC/tests/rtc_host_tests.cpp" \
     -o "$OUT/rtc-core-test"
 

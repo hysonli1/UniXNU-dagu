@@ -5,7 +5,7 @@
  * It is not an implementation: nothing links against it and no call in it does anything. Its whole
  * job is to keep the *surface* the two translation units use honest -- the exact constructor
  * signature (physical address, byte count, direction), the one-argument map() form, the constants
- * and the two types XNU spells differently from package/common/types.h -- so a wrong argument count,
+ * and the two types XNU spells differently from package/Common/types.h -- so a wrong argument count,
  * a wrong type or a typo fails here instead of in the kernel build. If IOKit changes that surface,
  * this file must change with it; the real declarations are IOKit/IOMemoryDescriptor.h,
  * IOKit/IOTypes.h and IOKit/IOBufferMemoryDescriptor.h.

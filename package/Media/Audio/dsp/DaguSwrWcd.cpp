@@ -248,7 +248,7 @@ constexpr UINT32 kLpiSlewPhys = 0x0355A000u;
 constexpr UINT32 kLpiSlewBytes = 0x1000u;
 constexpr UINT32 kTxMacroSwrControl = 0x0008u;
 constexpr UINT32 kTxMacroSwrTopCtl = 0x0088u;
-/* TLMM South per-GPIO words (package/qcom/pinctrl/QcomTlmm.h). CTL: pull 1:0, func 5:2,
+/* TLMM South per-GPIO words (package/_Qcom/pinctrl/QcomTlmm.h). CTL: pull 1:0, func 5:2,
  * drive 8:6 (code mA/2-1), OE 9. IO: bit 0 in, bit 1 out. */
 constexpr UINT32 kTlmmCtl = 0x0000u;
 constexpr UINT32 kTlmmIo = 0x0004u;

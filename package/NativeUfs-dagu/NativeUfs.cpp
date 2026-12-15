@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Native sheng SM8550 UFS bring-up. Default-off: no MMIO is touched unless
 // native-ufs-probe=1 is present. This is a register probe, not a storage driver.
-// Types: package/common/types.h (UINT*/INT*/UINTN/BOOL/VOID/CHAR8). IOKit virtual
+// Types: package/Common/types.h (UINT*/INT*/UINTN/BOOL/VOID/CHAR8). IOKit virtual
 // overrides keep Apple's exact signature, hence plain `bool`/`void` on those lines only.
 #include "types.h"
 #include <IOKit/IOService.h>
@@ -50,8 +50,8 @@ extern "C" {
 #include "TransferPoll.h"
 #include "CompletionWait.h"
 #include "SmmuTakeover.h"
-#include "qcom/smmu/QcomAppsSmmu.h"
-#include "qcom/smmu/IoSmmuPgtable.h"
+#include "_Qcom/smmu/QcomAppsSmmu.h"
+#include "_Qcom/smmu/IoSmmuPgtable.h"
 
 // DebugUtil v2 (门控专用)：本 TU **保留 IOLog(...) 调用本体**（存储/中断路径约束），
 // 只在每个 IOLog 外面包一层 DebugUtil::ShouldLog<TAG_UFS>()；模块掩码默认全 0，

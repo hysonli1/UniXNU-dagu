@@ -3,7 +3,7 @@
 
 Three things come out of this script, all under build/:
 
-  build/dagu-diag/dagu-diagd              package/common/hwmonitor/diagd/{diagd_core.c,dagu_diagd.mm}
+  build/dagu-diag/dagu-diagd              package/Common/hwmonitor/diagd/{diagd_core.c,dagu_diagd.mm}
                                           compiled for arm64-apple-ios17.0 and signed ad-hoc with
                                           4 KiB pages, identifier org.unixnu.dagu-diagd and
                                           dagu-diagd-entitlements.plist (the single no-container
@@ -63,7 +63,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]                 # UniXNU-dagu
 UNIXNU = REPO.parent / 'UniXNU'                            # official checkout (read-only for us)
-DIAGD_DIR = REPO / 'package/common/hwmonitor/diagd'
+DIAGD_DIR = REPO / 'package/Common/hwmonitor/diagd'
 BUILD = REPO / 'build/dagu-diag'
 PLUGIN = REPO / 'build/dagu-plugin'
 DIAGD = BUILD / 'dagu-diagd'

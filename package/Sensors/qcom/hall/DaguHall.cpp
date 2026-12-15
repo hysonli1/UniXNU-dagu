@@ -14,7 +14,7 @@
 //   debounce 3 identical samples before a change is believed. The magnet is
 //          mechanical and the line rings while the folio moves.
 //
-// Who owns the register accesses: package/qcom/pinctrl (QcomTlmm). This file used to open its own
+// Who owns the register accesses: package/_Qcom/pinctrl (QcomTlmm). This file used to open its own
 // IOMemoryMap per pad and write a whole ctl word; both are gone. QcomTlmm maps the 4 KiB page per
 // pad, and its read-modify-write preserves every ctl bit above bit 9 -- which on a kona pad with
 // egpio is the egpio present/enable pair, and on the rest is state that reads back non-zero. That
@@ -26,7 +26,7 @@
 #include <IOKit/IOLib.h>
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
-#include "qcom/pinctrl/QcomTlmm.h"
+#include "_Qcom/pinctrl/QcomTlmm.h"
 #include "../../hub/DaguSensorTypes.h"
 #include "DaguHallCore.h"
 #include "DaguHall.h"

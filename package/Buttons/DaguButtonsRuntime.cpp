@@ -8,7 +8,7 @@
 // own key handling (reset, bark, the boot loader's pull configuration) is untouched, and the poll loop cannot
 // disturb the power block that would otherwise reset the tablet mid-boot.
 //
-// The arbiter itself is package/qcom/spmi/DaguSpmiV5.h/.cpp: ONE shared bus (one mapping of core/cnfg/obsrvr/chnls,
+// The arbiter itself is package/_Qcom/spmi/DaguSpmiV5.h/.cpp: ONE shared bus (one mapping of core/cnfg/obsrvr/chnls,
 // one transaction lock, one PPID->APID search) that this reader, Sensors/qcom/DaguPmicPower, Power/charging and
 // Power/rtc all run through. That is what removed this board's `perr=4`: the keys and the smb5 mirror used to map
 // their own copies of the observer window and arm commands on the same channel with no mutual exclusion, so one
@@ -34,8 +34,8 @@
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
 #include "DaguButtonsCore.h"
-// package/qcom/spmi: the one shared SPMI v5 arbiter bus (mapping, transaction lock, PPID->APID search, byte read).
-#include "qcom/spmi/DaguSpmiV5.h"
+// package/_Qcom/spmi: the one shared SPMI v5 arbiter bus (mapping, transaction lock, PPID->APID search, byte read).
+#include "_Qcom/spmi/DaguSpmiV5.h"
 
 /* Defined by DaguHidInput.cpp. Weak: with no digitizer linked in, the keys still poll and log, and the archive
  * still links (the same pattern A650Publish.cpp uses for the accelerator entry points). */
@@ -97,7 +97,7 @@ VOID publish(UINT32 mask)
 VOID run(VOID *, wait_result_t)
 {
     /* The four windows, the v5 check, the APID count and the transaction lock are the shared bus's
-     * (package/qcom/spmi/DaguSpmiV5.cpp). It is mapped once for the boot, so there is nothing here to
+     * (package/_Qcom/spmi/DaguSpmiV5.cpp). It is mapped once for the boot, so there is nothing here to
      * map and nothing to unmap; NULL means this board's arbiter is absent, is not the v5 this layout
      * belongs to, or reports an APID count that cannot be walked. */
     DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();

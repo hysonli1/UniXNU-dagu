@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Iris2Pas.cpp - PAS 9 (venus) boot for the video core, on top of package/qcom/scm.
+ * Iris2Pas.cpp - PAS 9 (venus) boot for the video core, on top of package/_Qcom/scm.
  *
  * This file is the IRIS2 consumer of the shared base:
  *   QcomMdt   parses venus.mdt / venus.mbn (ELF32 or ELF64) into program headers,
@@ -21,8 +21,8 @@
  */
 #include "Iris2Pas.h"
 
-#include "qcom/scm/QcomPas.h"
-#include "qcom/scm/QcomScm.h"
+#include "_Qcom/scm/QcomPas.h"
+#include "_Qcom/scm/QcomScm.h"
 
 
 #ifndef DAGU_VIDEO_HOST_TEST

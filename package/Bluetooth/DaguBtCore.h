@@ -60,28 +60,28 @@
 
 /* The three shared authorities this header used to restate, and now only aliases:
  *
- *   package/qcom/geni/QcomGeniSe.h     the GENI serial-engine window: every generic SE register
+ *   package/_Qcom/geni/QcomGeniSe.h     the GENI serial-engine window: every generic SE register
  *                                      offset and QUP field below is *that* macro, so the BT UART,
  *                                      the SPI touch controller and the I2C engines cannot drift
  *                                      apart. Only what the UART firmware alone defines (S_CMD0
  *                                      at 0x630, the SER_S divider, IOS, M_GP_LENGTH, the H4
  *                                      framing) stays declared here.
- *   package/qcom/clk/KonaClkTable.h    GCC: the controller base, the QUP branch-enable vote
+ *   package/_Qcom/clk/KonaClkTable.h    GCC: the controller base, the QUP branch-enable vote
  *                                      register, wrap0's fabric bits, SE6's own bit, GPLL0 status.
- *   package/qcom/pinctrl/QcomTlmm.h    TLMM: tile offsets, the ctl-word encoder and the pull
+ *   package/_Qcom/pinctrl/QcomTlmm.h    TLMM: tile offsets, the ctl-word encoder and the pull
  *                                      encoding (0 none / 1 down / 2 keeper / 3 up).
  *
  * The DAGU_BT_* names are kept so the probe, the console output and the host test keep reading the
  * same vocabulary; every one of them is an alias, never a second value. */
-#include "qcom/clk/KonaClkTable.h"
-#include "qcom/geni/QcomGeniSe.h"
-#include "qcom/pinctrl/QcomTlmm.h"
+#include "_Qcom/clk/KonaClkTable.h"
+#include "_Qcom/geni/QcomGeniSe.h"
+#include "_Qcom/pinctrl/QcomTlmm.h"
 
-/* The shared RPMh module (package/qcom/rpmh/DaguRpmh.h): the AOP cmd-db parser, the leased Active
+/* The shared RPMh module (package/_Qcom/rpmh/DaguRpmh.h): the AOP cmd-db parser, the leased Active
  * TCS pool of APPS RSC DRV-2 and the max-of-clients ARC aggregation. This probe votes its five
  * rails through it (dagu_qcom::QueryResource + SendActive) instead of mapping 0x18220000 and
  * 0x80860000 and claiming TCS 1 for itself. */
-#include "qcom/rpmh/DaguRpmh.h"
+#include "_Qcom/rpmh/DaguRpmh.h"
 
 /* ---------------------------------------------------------------------------------------------
  * 1. Windows.
@@ -298,7 +298,7 @@ static inline BOOL daguBtLoopbackMatches(const UINT8 *got, UINTN length)
  * QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE is the single vote register every QUP branch of this SoC
  * routes through (gcc-kona.c: each gcc_qupv3_wrapN_sM_clk has that register as .enable_reg with
  * its own bit). The offset, wrap0's fabric bits and SE6's own bit all come from
- * package/qcom/clk/KonaClkTable.h, which is the one authority the touch and Wi-Fi votes read too.
+ * package/_Qcom/clk/KonaClkTable.h, which is the one authority the touch and Wi-Fi votes read too.
  *
  * SE6's branch is bit 16 of that same register (gcc-kona.c:2815-2832: gcc_qupv3_wrap0_s6_clk has
  * .enable_mask = BIT(16), .halt_reg = 0x1772c); bit 31 of the halt register reads 1 while the
@@ -432,7 +432,7 @@ static inline BOOL daguBtLoopbackMatches(const UINT8 *got, UINTN length)
  * block is 0x0F000000 + 0x00900000 + 0x1000 * gpio. The explicit constants below are what the
  * probe hands to qcomTlmmConfig() and what the host test asserts against qcomTlmmEncodeCtl().
  * Nothing here writes a pad: the ctl word below is the *encoder's* answer, and the probe reaches
- * the hardware through package/qcom/pinctrl so the write is an in-lock read-modify-write of bits
+ * the hardware through package/_Qcom/pinctrl so the write is an in-lock read-modify-write of bits
  * 9:0 (the egpio/reserved bits above them survive, which a whole-word write would clear).
  *
  * Function numbers come out of the PINGROUP() macro's funcs[] initialiser, which starts with
@@ -554,7 +554,7 @@ static inline const CHAR8 *daguBtUartRoleName(UINT32 role)
 #define DAGU_BT_SW_CTRL_PIN_CFG  qcomTlmmEncodeCtl(DAGU_BT_PIN_FUNC_GPIO, QCOM_TLMM_PULL_NONE, 0u, 0)
 
 /* The ctl word each role asks for. These are *arguments* for qcomTlmmConfig() now, not words the
- * probe writes itself: the encoder is package/qcom/pinctrl's, so the field shifts and the pull
+ * probe writes itself: the encoder is package/_Qcom/pinctrl's, so the field shifts and the pull
  * order cannot disagree with the unit that programs the pad. */
 static inline UINT32 daguBtPinCfgUartTx(VOID)
 {
@@ -605,7 +605,7 @@ static inline UINT64 daguBtGpioPhys(UINT32 gpio)
 }
 
 /* The names the board rows above and the host suite spell (DAGU_BT_* rows, tests/bt_host_tests.cpp).
- * Aliases, never values: they all point at package/qcom/pinctrl or package/qcom/clk, so a changed
+ * Aliases, never values: they all point at package/_Qcom/pinctrl or package/_Qcom/clk, so a changed
  * field mask moves every user at once. */
 #define DAGU_TLMM_NORTH QCOM_TLMM_NORTH
 #define DAGU_TLMM_IO_IN QCOM_TLMM_IO_IN
@@ -730,7 +730,7 @@ static inline UINT32 daguBtRailMillivolts(UINT32 rail)
  * byte-for-byte copy of the cmd-db parser, a private 8 KiB mirror of 0x80860000 and a private
  * DRV-2 map of 0x18220000 with TCS 1 hard-wired as "its" slot. All three are gone: the database
  * geometry, the parse, the Active-TCS claim and the register sequence live in
- * package/qcom/rpmh/DaguRpmh.cpp, which UsbDagu, Media/Audio, Media/Video and this probe share --
+ * package/_Qcom/rpmh/DaguRpmh.cpp, which UsbDagu, Media/Audio, Media/Video and this probe share --
  * one parser, one leased slot pool, one completion-latch sequence, so an offset cannot be right in
  * one driver and wrong in another. What stays here is what is genuinely Bluetooth's:
  *
@@ -787,7 +787,7 @@ static inline UINT32 daguBtCmdDbStatusForRpmh(INT32 rc)
 }
 
 /* Look up one resource name and return its RPMh register address in *address. The parse itself is
- * dagu_qcom::ParseCmdDbEntry (package/qcom/rpmh/DaguRpmh.cpp) -- the same geometry UsbDagu and the
+ * dagu_qcom::ParseCmdDbEntry (package/_Qcom/rpmh/DaguRpmh.cpp) -- the same geometry UsbDagu and the
  * audio survey use -- behind the console's status codes. The host test still feeds it a synthetic
  * image, so the fixture that pins "smpa6 -> 0x00123400" still runs; it now runs against the one
  * parser the whole tree uses. */

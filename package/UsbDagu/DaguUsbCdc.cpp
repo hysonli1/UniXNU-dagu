@@ -34,20 +34,20 @@
 #include "hwmonitor/core/KlogRing.h"
 #include "hwmonitor/hud/DaguHud.h"
 #include "DaguUsbHw.h"
-// The shared RPMh layer (package/qcom/rpmh): the AOP cmd-db parser, the leased Active TCS
+// The shared RPMh layer (package/_Qcom/rpmh): the AOP cmd-db parser, the leased Active TCS
 // slots of APPS RSC DRV-2 and the per-client ARC aggregation. UsbDagu, Media/Audio and
 // Media/Video are one voter set through this header -- scripts/dagu/dagu-usb.py puts
-// package/ on -I, so it resolves as "qcom/rpmh/DaguRpmh.h".
-#include "qcom/rpmh/DaguRpmh.h"
-// The shared SPMI arbiter (package/qcom/spmi/DaguSpmiV5.h): one permanent mapping of the four
+// package/ on -I, so it resolves as "_Qcom/rpmh/DaguRpmh.h".
+#include "_Qcom/rpmh/DaguRpmh.h"
+// The shared SPMI arbiter (package/_Qcom/spmi/DaguSpmiV5.h): one permanent mapping of the four
 // windows, one transaction lock, one PPID->APID search. That is what the reboot-reason path
 // needs now instead of mapping a 4 KiB page of the arbiter per transfer, and it is the same
 // bus the buttons poll and the smb5 mirror read through.
-#include "qcom/spmi/DaguSpmiV5.h"
-// The single-authority Apps SMMU controller (package/qcom/smmu/QcomAppsSmmu.{h,cpp}): one
+#include "_Qcom/spmi/DaguSpmiV5.h"
+// The single-authority Apps SMMU controller (package/_Qcom/smmu/QcomAppsSmmu.{h,cpp}): one
 // permanent uncached mapping, one lock, R2 immutable bootloader protection, SCTLR.M guard on
 // the shared bypass bank (D1-2), and refcounted DetachBypass() for teardown handover.
-#include "qcom/smmu/QcomAppsSmmu.h"
+#include "_Qcom/smmu/QcomAppsSmmu.h"
 // The usbmux wire core. Its version-frame codec (parse + build) and its device-side TCP state
 // machine are both pinned byte for byte by package/UsbDagu/tests, which is why this file only
 // decides *when* to feed them and *what* to do with the action they report.
@@ -64,7 +64,7 @@
 #include "DebugUtil/DebugTrace.h"
 // Layer 0 decoupled console command registry + Layer 2 dagu board command manifest (Wave 4 W4-3).
 #include "DebugUtil/DaguCmdRegistry.h"
-#include "board/dagu/DaguBoardCmds.h"
+#include "Board/dagu/DaguBoardCmds.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -76,7 +76,7 @@
 #include <string.h>
 
 // Do not pull <IOKit/IOLib.h>: libkern.h's ffs/fls/ffsll lack extern "C" and collide with
-// misc_protos.h's C-linkage declarations when compiled as C++. package/common/bootlog/
+// misc_protos.h's C-linkage declarations when compiled as C++. package/Common/bootlog/
 // BootLog.cpp:34-46 takes exactly this route on this same board, and its list is reused here
 // with the three additions this file needs (IODelay, and the two device-memory allocators).
 extern "C" {
@@ -397,7 +397,7 @@ static UINTPTR mapRangeUncached(UINT64 phys, UINT64 len, IOMemoryMap *&keep)
 }
 
 // ---------------------------------------------------------------------------------------------
-// BootLog durable record (package/common/bootlog/BootLog.cpp).
+// BootLog durable record (package/Common/bootlog/BootLog.cpp).
 //
 // A teardown takes the only console with it, so both the intent and the outcome have to be on
 // media *before* the port goes away. BootLog keeps two independent records and this file uses
@@ -537,7 +537,7 @@ struct DaguUsbHw {
     UINT32 smmuOrigS2cr = 0;
     UINT32 phyInitMode = 0;
 
-    // Active apps_smmu bypass handle owned by package/qcom/smmu/QcomAppsSmmu. DetachBypass()
+    // Active apps_smmu bypass handle owned by package/_Qcom/smmu/QcomAppsSmmu. DetachBypass()
     // restores USB0's SMR/S2CR cleanly during `usb.teardown` while leaving the shared bypass bank
     // intact if UFS or Audio still hold references.
     dagu_qcom::QcomSmmuBypassHandle smmuBypassHandle = {};
@@ -607,21 +607,21 @@ struct DaguUsbHw {
 // The reference board created a second 256 KiB ring with its own PE_* writer and hooked the
 // kernel to fill it. That stores every line twice and adds a second place for the composition
 // order to disagree with kprintf. This board already has one ring that the whole kernel writes
-// through kprintf, and package/common/bootlog/BootLog.cpp:57-58,177-190 reads exactly those
+// through kprintf, and package/Common/bootlog/BootLog.cpp:57-58,177-190 reads exactly those
 // five fields, so the console reads the same ring:
 //
 //   * The cursor is a monotonic *total bytes written* count reconstructed from msg_bufx, which
 //     is what lets a read span a wrap instead of stopping at the end of the ring.
 //   * Its one blind spot is a reader that falls behind by a whole number of wraps between two
 //     reads: msg_bufx returns to the same value and the delta is 0, so those bytes are never
-//     reported. This board's own BootLog.cpp ring_append (package/common/bootlog) has exactly
+//     reported. This board's own BootLog.cpp ring_append (package/Common/bootlog) has exactly
 //     the same limit and documents it the same way. The contract here is therefore "at most one
 //     ring of new bytes per read, never a duplicate and never a stale byte", and the console
 //     reads far more often than the ring turns over (1 MiB at 115200-baud rates of output), so
 //     the case does not arise in practice.
 //   * Reading is lock-free and read-only. A racing kprintf can only make one line's tail show
 //     up in the next read; it can never corrupt either party, because nothing here writes.
-// 读者状态搬到 package/common/hwmonitor/core/KlogRing（值类型 reader，可多实例）：控制台与
+// 读者状态搬到 package/Common/hwmonitor/core/KlogRing（值类型 reader，可多实例）：控制台与
 // `kern.hw_mon_log` 各持一份，谁先读都不会改变另一个人看到的字节。这里只留控制台这一份。
 static HwMonKlogReader gKlogReader;
 static UINT64 gKlogLostBytes;
@@ -649,7 +649,7 @@ static UINT32 daguKlogRead(UINT64 *cursor, CHAR8 *dst, UINT32 maxLen, UINT64 *ou
 namespace {
 
 // ---------------------------------------------------------------------------------------------
-// RPMh: every request goes through package/qcom/rpmh/DaguRpmh (dagu_qcom).
+// RPMh: every request goes through package/_Qcom/rpmh/DaguRpmh (dagu_qcom).
 //
 // This file used to carry its own copy of three things -- the AOP cmd-db parser, the DRV-2 TCS
 // register sequence, and a hard-coded Active TCS 0 -- and Media/Audio carried a second copy
@@ -776,7 +776,7 @@ static VOID daguUsbVoteRailsOnce()
 }
 
 // ---------------------------------------------------------------------------------------------
-// SMMU: put USB0's stream 0 into pass-through via package/qcom/smmu/QcomAppsSmmu.
+// SMMU: put USB0's stream 0 into pass-through via package/_Qcom/smmu/QcomAppsSmmu.
 //
 // USB0's DMA must reach physical addresses because the TRBs and buffers below are physical and
 // this polled console has no IOMMU mapping layer. All apps_smmu register access, slot/bank
@@ -3121,7 +3121,7 @@ static const UINT16 kDaguSmmuProtectedSids[] = {
 #define DAGU_SMMU_PROTECTED_COUNT (sizeof(kDaguSmmuProtectedSids) / sizeof(kDaguSmmuProtectedSids[0]))
 
 // `usb.smmu`: what apps_smmu holds *now*, what the bring-up backed up, and the state of every
-// protected SID, read exclusively through package/qcom/smmu/QcomAppsSmmu. Read-only — nothing
+// protected SID, read exclusively through package/_Qcom/smmu/QcomAppsSmmu. Read-only — nothing
 // here writes hardware, which is what makes it the safe first command on a live console.
 static VOID daguUsbSmmuStatus(DaguSession &s)
 {
@@ -3387,7 +3387,7 @@ static UINT64 daguPsciCall(UINT64 fid, UINT64 a1)
 }
 
 // One SPMI byte out of the PM8150 through the board's ONE shared arbiter bus
-// (package/qcom/spmi/DaguSpmiV5.h + DaguSpmiV5.cpp). This file used to map a fresh 4 KiB page of
+// (package/_Qcom/spmi/DaguSpmiV5.h + DaguSpmiV5.cpp). This file used to map a fresh 4 KiB page of
 // "core", of "cnfg" and of the observer channel for every transfer, encode fmt_cmd_v2 itself and poll
 // STATUS itself -- a third private copy of the arbiter, on the same observer channel the buttons poll
 // and the smb5 mirror use, with no mutual exclusion. The shared bus owns all of that: one mapping for
@@ -5268,7 +5268,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
         return;
     }
     // External command families (debug/hud/mon/sensor/audio/cpu/chg/bt/wifi/video/rtc)
-    // live in the Layer 0 DaguCmdRegistry populated by package/board/dagu/DaguBoardCmds.
+    // live in the Layer 0 DaguCmdRegistry populated by package/Board/dagu/DaguBoardCmds.
     if (__atomic_load_n(&gBoardCmdsRegistered, __ATOMIC_ACQUIRE) == 0u) {
         dagu_board_cmds_register_all();
         __atomic_store_n(&gBoardCmdsRegistered, 1u, __ATOMIC_RELEASE);

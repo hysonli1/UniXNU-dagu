@@ -23,7 +23,7 @@
 2. **不自己建 IOKit 上报面**。样本结构加在 `hub/DaguSensorTypes.h`（只允许尾部追加），
    由采集器填 `Dagu<Chip>Sample` 后推给 `DaguSensorHub`；上报（`sensor.*` 命令、
    HWMonitor 值槽）由 hub 统一完成。
-3. **共享硬件走 `package/qcom/` 单一权威实现**：I2C 走 `qcom/geni`、引脚走 `qcom/pinctrl`、
+3. **共享硬件走 `package/_Qcom/` 单一权威实现**：I2C 走 `qcom/geni`、引脚走 `qcom/pinctrl`、
    SPMI 走 `qcom/spmi`，本目录只写器件协议与解码，不新开寄存器映射（见
    `_work/knowledge/soc-architecture-refactor.md`）。
 4. **构建登记**：新 `.cpp` 加进 `scripts/dagu/dagu-sensors.py` 的 `PLAIN_SOURCES`
@@ -33,4 +33,4 @@
    会对每个 plain object 直接拒收。host 单测放 `package/Sensors/tests/`，并在
    `tests/run-host-tests.sh` 里登记。
 6. **日志**：只用 `DebugUtil` v2（`LOG_*(TAG_SENSOR, SENSOR_*, ...)`），禁止裸 `kprintf`；
-   新子位先在 `package/common/DebugUtil/DebugTags.def` 注册。
+   新子位先在 `package/Common/DebugUtil/DebugTags.def` 注册。

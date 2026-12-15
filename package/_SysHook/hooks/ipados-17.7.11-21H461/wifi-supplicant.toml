@@ -1,0 +1,77 @@
+# 单元 5：Wi-Fi supplicant + launchd 缓存 delta（priority 50）。
+#
+# 本单元同时拥有 xpc/launchd.plist 的**全部** Wi-Fi 侧 delta（BlueTool 提权 / fairplayd.A2 裁剪 /
+# supplicant 新 job）。xpc/ 目录本身由 composer 独占生成与签名，单元只声明 delta，不碰 plist 字节。
+[unit]
+id = "wifi-supplicant"
+priority = 50
+
+[[files]]
+dst = "wifi-bin/unixnu-wpa_supplicant"
+src = "build/dagu-wifi/unixnu-wpa_supplicant"
+mode = 0o755
+
+# 内联小配置文件：手工脚本当年把 WPA_CONF = b'ap_scan=1\n' 直接写进 addon，这里保持同一份字节。
+[[inline_files]]
+dst = "etc/wifi/wpa_supplicant.conf"
+inline = "ap_scan=1\n"
+mode = 0o644
+
+[[mounts]]
+name = "wifi.bin"
+boot_arg = "wifi-addon"
+src = "wifi-bin"
+target = "/usr/libexec"
+keeper = "/usr/libexec/launchd_cache_loader"
+probe = "/usr/libexec/unixnu-wpa_supplicant"
+
+[[mounts]]
+name = "wifi.xpc"
+boot_arg = "wifi-addon"
+src = "xpc"
+target = "/System/Library/xpc"
+keeper = "/System/Library/xpc/extensions.plist"
+probe = "/System/Library/xpc/launchd.plist"
+
+# stock 的 com.apple.BlueTool 以 mobile 身份 + 压力退出运行；BlueTool 要写 C-1 注册的 BT sysctl，
+# 必须是 root，且 launchd 不能在拉起控制器期间把它 pressure-exit 掉。
+[[launchd.set_fields]]
+job_key = "/System/Library/LaunchDaemons/com.apple.BlueTool.plist"
+[launchd.set_fields.values]
+UserName = "root"
+EnablePressuredExit = false
+ThrottleInterval = 3
+
+# v105 回归教训：删掉整个 fairplayd.A2 job 会连 HostSpecialPort 17 的 com.apple.unfreed 一起丢，
+# 设备起来是灰壁纸。只摘掉三个 com.apple.fairplayd* Mach 名，job 本身逐键保留；剩下的 Mach 名
+# 必须是**精确全集** {com.apple.unfreed}，新 OS 多一个名字就在这里中止而不是砖机。
+[[launchd.strip_mach_services]]
+job_key = "/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist"
+remove = ["com.apple.fairplayd", "com.apple.fairplayd.versioned", "com.apple.fairplayd.xpc"]
+assert_remaining = ["com.apple.unfreed"]
+
+# 新 job：字段与 scripts/dagu/dagu-wifi-userland.py:128-146 的 SUPPLICANT_JOB 逐键一致
+# （键序也一致：plistlib 按插入顺序序列化，顺序变了 CDHash 就变）。
+[[launchd.add_jobs]]
+key = "/System/Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist"
+[launchd.add_jobs.body]
+Label = "org.unixnu.wifi.supplicant"
+ProgramArguments = [
+  "/usr/libexec/unixnu-wpa_supplicant",
+  "-Dsheng",
+  "-ien0",
+  "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf",
+  "-q",
+  "-s",
+]
+RunAtLoad = true
+KeepAlive = true
+ThrottleInterval = 3
+UserName = "root"
+Umask = 0o77
+ProcessType = "Interactive"
+
+[[trust_entries]]
+name = "unixnu-wpa_supplicant"
+entry = "wifi-bin/unixnu-wpa_supplicant"
+category = 7

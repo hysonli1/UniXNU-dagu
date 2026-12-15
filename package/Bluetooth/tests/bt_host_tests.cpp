@@ -1163,7 +1163,7 @@ static VOID TestCmdDb(VOID)
     UINT8 db[192];
     std::memset(db, 0, sizeof(db));
     PutLe32(db + 0, 1u);
-    /* The one magic in the tree: package/qcom/rpmh/DaguRpmh.h. */
+    /* The one magic in the tree: package/_Qcom/rpmh/DaguRpmh.h. */
     PutLe32(db + 4, dagu_qcom::kCmdDbMagic);
     /* slave 0: id 1, header offset 0, data offset 48, two entries */
     PutLe16(db + 8 + 0, 1u);

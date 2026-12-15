@@ -45,10 +45,10 @@
 #define DAGU_Q6_APR_H
 
 #include "types.h"
-/* The generic GLINK protocol engine moved to package/qcom/ipc/QcomGlink.{h,c} (Wave 2,
+/* The generic GLINK protocol engine moved to package/_Qcom/ipc/QcomGlink.{h,c} (Wave 2,
  * libDaguQcom.a). The APR half of it - the channel name and its intent pool - is a client
  * protocol detail and lives at the bottom of this header instead. */
-#include "qcom/ipc/QcomGlink.h"
+#include "_Qcom/ipc/QcomGlink.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -428,7 +428,7 @@ VOID dagu_audio_gen_tone_s16le(INT16 *dst_stereo, UINT32 frames, UINT32 sample_r
 
 /* ---------------- APR over GLINK: the "apr_audio_svc" transport channel ----------------
  *
- * qcom_glink_channel() (package/qcom/ipc/QcomGlink.h) only moves bytes: a channel's NAME, its
+ * qcom_glink_channel() (package/_Qcom/ipc/QcomGlink.h) only moves bytes: a channel's NAME, its
  * receive-intent size and its intent count belong to the client protocol on top. For audio that
  * protocol is QDSP6 APR v2, and the ADSP expects the literal name "apr_audio_svc" with a 512-byte
  * x 8 receive-intent pool on it, so both live here rather than in the shared engine (which used

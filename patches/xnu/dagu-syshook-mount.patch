@@ -1,0 +1,134 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 353993c..ddab1cc 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7642,6 +7642,105 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ 	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
+ 	native_ls_store_status = removed;
+ }
++/* The SysHook kernel ABI (package/_SysHook/SysHook.h: SysHookKernelOps) as this file exports it: a
++ * small pointer table through which libDaguSysHook.a drives the union mounts that used to be four
++ * separate patches here (audio HAL, lockdown pair-trust, Bluetooth userland, Wi-Fi supplicant). The
++ * field order and types must match the header byte for byte. Every entry wraps an XNU-private
++ * mechanism (native_gpu_addon_mount, vnode_open/vn_rdwr, PE_parse_boot_argn, printf) so the device
++ * library needs no kernel headers at all. */
++typedef struct dagu_syshook_kernel_ops {
++	void (*union_mount)(void *proc_ctx, uint64_t scratch,
++	    const char *source, size_t source_size,
++	    const char *point, size_t point_size,
++	    const char *keeper, const char *probe,
++	    int *out_stage, int *out_status);
++	int (*read_file)(void *proc_ctx, const char *path,
++	    char *buf, size_t cap, size_t *out_len);
++	bool (*boot_arg_u32)(const char *name, uint32_t *out_val);
++	bool (*boot_arg_str)(const char *name, char *buf, size_t cap);
++	void (*log_line)(const char *line);
++} dagu_syshook_kernel_ops_t;
++
++/* One union mount, exactly as native_gpu_addon_prepare itself performed it: the same 0x600 staging
++ * offset (the cryptex view starts at 0xA00, so 0x600 + 0x100 + 0x100 = 0x800 stays inside the free
++ * window), the same native_bindfs_boot_mount bracket around mount() and therefore the same
++ * BINDM_FORCE_ROOT semantics. stage/status are native_gpu_addon_mount's own: 1 source missing,
++ * 2 source ready, 3 mounted, 4 keeper visible, 5 overlay visible. NULL or oversized arguments are
++ * rejected before the pid 1 scratch page is touched. */
++static void
++syshook_kern_union_mount(void *proc_ctx, uint64_t scratch, const char *source, size_t source_size,
++	const char *point, size_t point_size, const char *keeper, const char *probe, int *out_stage, int *out_status)
++{
++	*out_stage = 0;
++	*out_status = EINVAL;
++	if (!proc_ctx || !source || !point || !keeper || !probe || source_size < 2 || source_size > 0x100 ||
++	    point_size < 2 || point_size > 0xE0) {
++		return;
++	}
++	volatile int st = 0, rc = 0;
++	native_gpu_addon_mount((proc_t)proc_ctx, (user_addr_t)scratch, 0x600, source, source_size, point, point_size,
++	    keeper, probe, &st, &rc);
++	*out_stage = (int)st;
++	*out_status = (int)rc;
++}
++
++/* Read-only slurp for the hook manifest (the same vnode_open/vn_rdwr/UIO_SYSSPACE idiom as
++ * dagu-filecat-export's dagu_cat, deliberately not reusing it so SysHook does not depend on the
++ * console patch). At most cap - 1 bytes, NUL terminated, one I/O; negative errno on failure. */
++static int
++syshook_kern_read_file(void *proc_ctx, const char *path, char *buf, size_t cap, size_t *out_len)
++{
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	size_t to_read = (cap > 1) ? (cap - 1) : 0;
++	int resid = 0;
++	int error;
++
++	if (out_len) {
++		*out_len = 0;
++	}
++	if (!path || !buf || !to_read) {
++		return -EINVAL;
++	}
++	if (to_read > 8192) {
++		to_read = 8192;
++	}
++	error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (error) {
++		return -error;
++	}
++	error = vn_rdwr(UIO_READ, vp, buf, (int)to_read, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
++	    (proc_t)proc_ctx);
++	vnode_close(vp, FREAD, ctx);
++	if (error) {
++		return -error;
++	}
++	size_t got = to_read - (size_t)resid;
++	buf[got] = '\0';
++	if (out_len) {
++		*out_len = got;
++	}
++	return 0;
++}
++
++static bool
++syshook_kern_boot_arg_u32(const char *name, uint32_t *out_val)
++{
++	return PE_parse_boot_argn(name, out_val, sizeof(*out_val));
++}
++
++static bool
++syshook_kern_boot_arg_str(const char *name, char *buf, size_t cap)
++{
++	return PE_parse_boot_argn(name, buf, (int)cap);
++}
++
++static void
++syshook_kern_log_line(const char *line)
++{
++	printf("%s\n", line ? line : "");
++}
++
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -7669,6 +7768,23 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/assets/J120.HEIC",
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/J120.png", &native_gpu_addon3_stage, &native_gpu_addon3_status);
++	/* SysHook: the only device-side XNU hook left in this file. The audio HAL, lockdown pair-trust,
++	 * Bluetooth userland and Wi-Fi supplicant/cache overlays are now data driven by libDaguSysHook.a
++	 * from /private/var/ngpu/hooks.manifest, so adding a userland service hook no longer needs a kernel
++	 * rebuild. weak_import keeps a build without the archive working: the test then folds to false and
++	 * the image behaves exactly like the stock GPU addon. All mounts inside run synchronously, in this
++	 * single pid 1 thread, before native_cryptex_os_view claims 0xA00. */
++	extern int dagu_syshook_mount_all(void *, uint64_t, const void *) __attribute__((weak_import));
++	if (&dagu_syshook_mount_all) {
++		const dagu_syshook_kernel_ops_t syshook_ops = {
++			.union_mount = syshook_kern_union_mount,
++			.read_file = syshook_kern_read_file,
++			.boot_arg_u32 = syshook_kern_boot_arg_u32,
++			.boot_arg_str = syshook_kern_boot_arg_str,
++			.log_line = syshook_kern_log_line,
++		};
++		(void)dagu_syshook_mount_all(p, (uint64_t)scratch, &syshook_ops);
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

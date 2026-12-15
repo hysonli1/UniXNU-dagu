@@ -16,22 +16,22 @@
  * FIFOs, as the SM8550 reference board's backlight does.
  *
  * Who owns which register access, after Wave 1, because that is where the risk went:
- *   - package/qcom/clk owns GCC 0x52008. qcomGccVoteSet() is set-only, so this file cannot gate
+ *   - package/_Qcom/clk owns GCC 0x52008. qcomGccVoteSet() is set-only, so this file cannot gate
  *     off a neighbouring serial engine by writing a value it assembled itself, and the vote's
  *     readback is checked instead of assumed.
- *   - package/qcom/pinctrl owns the HWEN pad. qcomTlmmConfig() writes ctl[9:0] only, so the
+ *   - package/_Qcom/pinctrl owns the HWEN pad. qcomTlmmConfig() writes ctl[9:0] only, so the
  *     egpio/reserved state above bit 9 survives (the old whole-word write cleared it).
- *   - package/qcom/geni owns the transfer. QcomGeniI2cBus is the one poll/quiesce layer, so the
+ *   - package/_Qcom/geni owns the transfer. QcomGeniI2cBus is the one poll/quiesce layer, so the
  *     hand-written waitTransfer/quiesce/400 kHz-fallback copies this file used to carry -- and
  *     package/Backlight's own GENI state machine (GeniI2c.{c,h}, deleted in Wave 1) -- are gone:
  *     one transfer is one bounded call. */
 #include "DualKtz8866.h"
 #include "DebugUtil/DebugUtil.h"
-/* The three shared authorities this file delegates to (package/qcom on the include path; the
- * build that stages these sources passes -I <device>/package/qcom -I <device>/package/common/mmio). */
-#include "qcom/clk/QcomClk.h"
-#include "qcom/geni/QcomGeniI2cBus.h"
-#include "qcom/pinctrl/QcomTlmm.h"
+/* The three shared authorities this file delegates to (package/_Qcom on the include path; the
+ * build that stages these sources passes -I <device>/package/_Qcom -I <device>/package/Common/mmio). */
+#include "_Qcom/clk/QcomClk.h"
+#include "_Qcom/geni/QcomGeniI2cBus.h"
+#include "_Qcom/pinctrl/QcomTlmm.h"
 
 #include <IOKit/IOLib.h>
 

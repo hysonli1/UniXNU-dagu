@@ -9,7 +9,7 @@
  * amplifier can never hold the boot.
  *
  * DaguAudioAmpProbe.cpp owns the engine windows (DaguMmio) and the only logging; the GCC vote, the
- * pads and the I2C transactions are package/qcom/clk, package/qcom/pinctrl and package/qcom/geni
+ * pads and the I2C transactions are package/_Qcom/clk, package/_Qcom/pinctrl and package/_Qcom/geni
  * (QcomGeniI2cBus), so no transfer layer is compiled into this archive. */
 #ifndef DAGU_AUDIO_AMP_PROBE_H
 #define DAGU_AUDIO_AMP_PROBE_H

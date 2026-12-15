@@ -7,7 +7,7 @@
  *
  * This header is the whole contract: DualKtz8866.cpp owns the engine windows, the
  * LOG_*(TAG_DISPLAY, DISP_BL, ...) lines and nothing else -- the GCC vote, the HWEN pad and the
- * I2C transfers are package/qcom/clk, package/qcom/pinctrl and package/qcom/geni. Transfers are
+ * I2C transfers are package/_Qcom/clk, package/_Qcom/pinctrl and package/_Qcom/geni. Transfers are
  * polled by QcomGeniI2cBus (no work loop, no interrupts), so a call makes the caller wait for at
  * most a few milliseconds and may be made from any kernel context. */
 #pragma once

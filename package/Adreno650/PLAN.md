@@ -165,7 +165,7 @@ GPU_ADDON=<addon.bin> GPU_EXTRA_CDHASH=<hash> CLANG_BIN=/opt/local/libexec/llvm-
 
 ### 5.3 日志（真机）
 
-- 持久窗口：`package/common/bootlog/BootLog.cpp`，`first_lba=30641920`、`window_blocks=8192`；
+- 持久窗口：`package/Common/bootlog/BootLog.cpp`，`first_lba=30641920`、`window_blocks=8192`；
 - 导出解码（**必须用新解码器**，它会解出块尾残留的"上一次启动"日志）：
   ```bash
   python3 _work/tools/forensics/bootlog-tools/decode-window.py --decode <log.bin> --out /tmp/salvage

@@ -171,7 +171,7 @@ BOOL dagu_audio_stream_ring_distance(UINT64 ring_frames, UINT64 from, UINT64 to,
 #include "../board/DaguAudioBoard.h"
 #include "../ipc/DaguQ6Apr.h"
 #include "DebugUtil/DebugUtil.h"
-#include "qcom/pinctrl/QcomTlmm.h"
+#include "_Qcom/pinctrl/QcomTlmm.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>

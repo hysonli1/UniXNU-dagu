@@ -5,9 +5,10 @@
 #      pins the captured macOS usbmuxd version & SYN frames, header/TCP codecs, checksum,
 #      device-side TCP state machine, session table, and 64 KiB bulk-stream reassembler.
 #   2. tests/board_cmds_test.cpp linked against the real Layer 2 board command manifest
-#      (package/board/dagu/DaguBoardCmds.cpp), Layer 0 registry (DaguCmdRegistry.cpp),
+#      (package/Board/dagu/DaguBoardCmds.cpp), Layer 0 registry (DaguCmdRegistry.cpp),
 #      and hosted DebugUtil (DebugUtil/DebugTrace/DebugConsole):
-#      verifies all 12 external command families, USB fallthrough for log/replay/log.on/log.off,
+#      verifies all 13 external command families (including the buffer-shaped syshook.* family
+#      through DaguBoardCmds' adapter), USB fallthrough for log/replay/log.on/log.off,
 #      rtc.* parsing/refusal/help, unknown command rejection, and help/features emission.
 #   3. C11 header probe + macho_gate.py zero-ctor / export gate on DaguBoardCmds.o.
 #   4. Weak-absent link probe verifying absent optional archives are skipped cleanly and
@@ -19,8 +20,8 @@ set -eu
 
 USBDAGU=$(cd "$(dirname "$0")/.." && pwd -P)
 REPO=$(cd "$USBDAGU/../.." && pwd -P)
-COMMON="$REPO/package/common"
-BOARD="$REPO/package/board/dagu"
+COMMON="$REPO/package/Common"
+BOARD="$REPO/package/Board/dagu"
 CXX=${CXX:-clang++}
 CC=${CC:-clang}
 OUT=${TMPDIR:-/tmp}/dagu-usb-host-tests.$$
@@ -65,7 +66,7 @@ if [ -z "$MUX_CHECKS" ]; then
     exit 1
 fi
 
-echo "== usb: DaguBoardCmds + DaguCmdRegistry dispatch across all 12 external families"
+echo "== usb: DaguBoardCmds + DaguCmdRegistry dispatch across all 13 external families"
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $COMMON_FLAGS $CODESIGN_FLAG -std=gnu++2b \
     -DDEBUGUTIL_HOSTED \
@@ -104,7 +105,7 @@ $CXX $SYSROOT_FLAG -Wall -Wextra -Werror -fno-exceptions -fno-rtti -O1 -std=c++2
     -c "$BOARD/DaguBoardCmds.cpp" -o "$OUT/DaguBoardCmds.o"
 
 cat > "$OUT/board_cmds_c11_probe.c" <<'PROBE'
-#include "board/dagu/DaguBoardCmds.h"
+#include "Board/dagu/DaguBoardCmds.h"
 
 int main(void)
 {
@@ -139,7 +140,7 @@ WEAK_CHECKS=0
 if [ -n "$WEAK_LOOKUP_FLAG" ]; then
     echo "== usb: weak-absent optional archives probe (only debug + rtc registered)"
     cat > "$OUT/weak_absent_test.cpp" <<'WEAKTEST'
-#include "board/dagu/DaguBoardCmds.h"
+#include "Board/dagu/DaguBoardCmds.h"
 #include "DebugUtil/DaguCmdRegistry.h"
 
 #include <cstdio>
@@ -167,7 +168,9 @@ int main(void)
 {
     dagu_cmd_reset_for_test();
     dagu_board_cmds_register_all();
-    /* Only always-present debug + rtc register; all 9 absent weak families skip cleanly. */
+    /* Only always-present debug + rtc register; all 10 absent weak families skip cleanly.
+     * syshook is the case worth pinning: its adapter is a strong local function, so the
+     * registration must still be skipped when the archive behind the weak import is absent. */
     CHECK(dagu_cmd_count() == 2u);
 
     Sink s = {{}, 0u};
@@ -175,6 +178,7 @@ int main(void)
     CHECK(dagu_cmd_dispatch("bt.probe", sinkEmit, &s) == FALSE);
     CHECK(dagu_cmd_dispatch("wifi.probe", sinkEmit, &s) == FALSE);
     CHECK(dagu_cmd_dispatch("video.probe", sinkEmit, &s) == FALSE);
+    CHECK(dagu_cmd_dispatch("syshook.status", sinkEmit, &s) == FALSE);
     CHECK(dagu_cmd_dispatch("log.status", sinkEmit, &s) == TRUE);
 
     s.buf[0] = '\0'; s.len = 0u;

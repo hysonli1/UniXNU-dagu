@@ -78,7 +78,7 @@ Gates (each one fails the build rather than the boot)
    force-loaded, so a static constructor would run in memory nothing has set up yet;
 3. no TU *imports* `_kprintf` (AGENTS.md 3.1: never a bare console call). An `_IOLog` import is
    reported rather than failed -- kernel/Iris2Device.cpp owns one tagged "DAGU-VIDEO: " sink, and
-   replacing it needs a TAG_VIDEO row in package/common/DebugUtil/DebugTags.def, which this package
+   replacing it needs a TAG_VIDEO row in package/Common/DebugUtil/DebugTags.def, which this package
    does not own;
 4. the generated blob object defines the table symbols *and* the per-segment data/name symbols;
 5. the archive defines dagu_video_module_init / dagu_video_handle_command as `T`; a missing one is a
@@ -212,11 +212,11 @@ COUNT_SYMBOL = "_g_dagu_video_fw_segment_count"
 # Section the .incbin data and the table must land in: read-only after link, never __text, never a
 # writable or init section (an initializer there would run before memory exists).
 BLOB_SECTION = "__DATA_CONST,__const"
-# AGENTS.md 3.1: a module logs through package/common/DebugUtil, never a bare console call. A bare
+# AGENTS.md 3.1: a module logs through package/Common/DebugUtil, never a bare console call. A bare
 # `_kprintf` import is therefore a hard error. `_IOLog` is *not* fatal here on purpose: kernel/
 # Iris2Device.cpp owns one documented sink ("DAGU-VIDEO: " prefix on every line, masks applied before
 # the call), which is a tagged console line rather than an untagged kprintf, and routing it through
-# DebugUtil needs a TAG_VIDEO row in package/common/DebugUtil/DebugTags.def -- a different owner's
+# DebugUtil needs a TAG_VIDEO row in package/Common/DebugUtil/DebugTags.def -- a different owner's
 # file. The import is reported so the deviation stays visible; flip it into FORBIDDEN_IMPORTS the day
 # that row exists.
 FORBIDDEN_IMPORTS = ["_kprintf"]
@@ -591,8 +591,8 @@ def print_config(device, video, firmware):
     files, shape = firmware
     print(f"DaguVideo sources ({len(SOURCES)}): " + ", ".join(SOURCES))
     print(f"DaguVideo headers ({len(HEADERS)}): " + ", ".join(HEADERS))
-    print(f"include paths: {device / 'package'}, {device / 'package/common'}, "
-          f"{device / 'package/qcom/smmu'}, {video}, {video / 'include'}, {video / 'services'}")
+    print(f"include paths: {device / 'package'}, {device / 'package/Common'}, "
+          f"{device / 'package/_Qcom/smmu'}, {video}, {video / 'include'}, {video / 'services'}")
     print(f"firmware dir: {video / FIRMWARE_DIR} ({FIRMWARE_SHAPES[shape]})")
     if files:
         for index, path in enumerate(files):
@@ -660,22 +660,22 @@ def main():
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    # `types.h` resolves as "types.h" from package/common and the logger as "DebugUtil/DebugUtil.h";
+    # `types.h` resolves as "types.h" from package/Common and the logger as "DebugUtil/DebugUtil.h";
     # the module's own headers come from package/Media/Video/include. package/ itself is on the path
     # because the board glue includes "Video/..." -- and because the TUs include siblings by package
     # path rather than by "..". `services` is here for the two services-layer TUs
     # (services/AppleD5500Core.cpp, services/DaguVideoSurface.cpp): AppleD5500Core.h reaches
     # "DaguVideoSurface.h" as a sibling, which needs that directory on the search path; the .cpp
     # files themselves sit right next to their own headers.
-    # `package/qcom/scm`, `package/qcom/smmu`, and `package/common/mmio` are on the path because
+    # `package/_Qcom/scm`, `package/_Qcom/smmu`, and `package/Common/mmio` are on the path because
     # core/Iris2Pas.cpp boots through the shared PAS base (QcomMdt/QcomPas/QcomScm) and
     # core/Iris2Smmu.cpp delegates Apps SMMU / 4K LPAE page tables to QcomAppsSmmu + IoSmmuPgtable.
-    # Their sources are deliberately NOT in SOURCES: dagu-qcom.py builds package/qcom/{scm,smmu}
+    # Their sources are deliberately NOT in SOURCES: dagu-qcom.py builds package/_Qcom/{scm,smmu}
     # into libDaguQcom.a and dagu-common.py builds DaguMmio into libDaguCommon.a (force-loaded once).
     includes = []
-    for path in (device / "package", device / "package/common", device / "package/qcom",
-                 device / "package/common/mmio", device / "package/qcom/scm",
-                 device / "package/qcom/smmu",
+    for path in (device / "package", device / "package/Common", device / "package/_Qcom",
+                 device / "package/Common/mmio", device / "package/_Qcom/scm",
+                 device / "package/_Qcom/smmu",
                  video, video / "include", video / "hfi", video / "codec", video / "codec/H264", video / "codec/HEVC", video / "core", video / "services"):
         includes += ["-I", str(path)]
 
@@ -719,7 +719,7 @@ def main():
                 g_reported_imports.add(reported)
                 print(f"DaguVideo: note: {obj.stem} imports {reported} (package/Media/Video's own tagged "
                       "'DAGU-VIDEO: ' console sink; AGENTS.md 3.1 would prefer DebugUtil once a "
-                      "TAG_VIDEO row exists in package/common/DebugUtil/DebugTags.def)")
+                      "TAG_VIDEO row exists in package/Common/DebugUtil/DebugTags.def)")
 
     archive = out / ARCHIVE_NAME
     archive.unlink(missing_ok=True)
@@ -875,9 +875,9 @@ def _round_trip(work, files, label, header, generated, root):
     binary = work / f"{label}-probe"
     build = subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                             "-I", str(header.parent),
-                            # types.h lives under package/common, not next to the blob header, so the
+                            # types.h lives under package/Common, not next to the blob header, so the
                             # driver needs that include root or it fails for the wrong reason.
-                            "-I", str(root / "package/common"),
+                            "-I", str(root / "package/Common"),
                             # An unsigned host Mach-O never execs on this host (host_link_flags()).
                             *host_link_flags(),
                             str(driver), str(host_obj), "-o", str(binary)],

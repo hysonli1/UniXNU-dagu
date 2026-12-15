@@ -9,9 +9,9 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 UFS=$(cd "$HERE/.." && pwd -P)
 PACKAGE=$(cd "$UFS/.." && pwd -P)
-COMMON="$PACKAGE/common"
+COMMON="$PACKAGE/Common"
 MMIO="$COMMON/mmio"
-SMMU="$PACKAGE/qcom/smmu"
+SMMU="$PACKAGE/_Qcom/smmu"
 CXX=${CXX:-clang++}
 OUT=${TMPDIR:-/tmp}/dagu-native-ufs-host-tests.$$
 rm -rf "$OUT"

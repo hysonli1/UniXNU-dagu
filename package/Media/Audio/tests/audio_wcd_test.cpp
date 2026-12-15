@@ -23,7 +23,7 @@
  *
  * Build (macOS):
  *   clang++ -std=gnu++2b -Wall -Wextra -Werror -fsanitize=address,undefined \
- *       -I package/common -I package/Audio/dsp \
+ *       -I package/Common -I package/Audio/dsp \
  *       package/Audio/tests/audio_wcd_test.cpp package/Audio/dsp/DaguSwrWcd.cpp
  */
 #include "DaguSwrWcd.h"

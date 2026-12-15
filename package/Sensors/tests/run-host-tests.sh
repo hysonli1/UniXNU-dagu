@@ -16,13 +16,13 @@
 #   3. sensors_motion_test.cpp  pure motion core + `sensor.orient` / `sensor.motion` dispatch,
 #                               linking DaguSensorHub.cpp a second time with the motion hooks
 #                               strongly defined.
-# Suites 2 and 3 link the **real** HWMonitor registry (package/common/hwmonitor/core), so the
+# Suites 2 and 3 link the **real** HWMonitor registry (package/Common/hwmonitor/core), so the
 # node registration/publish path is exercised against the same code the kernel runs.
 set -eu
 
 SENSORS=$(cd "$(dirname "$0")/.." && pwd -P)
 REPO=$(cd "$SENSORS/../.." && pwd -P)
-HWMON="$REPO/package/common/hwmonitor"
+HWMON="$REPO/package/Common/hwmonitor"
 CXX=${CXX:-clang++}
 OUT=${TMPDIR:-/tmp}/dagu-sensors-host-tests.$$
 rm -rf "$OUT"
@@ -79,7 +79,7 @@ printf 'run-host-tests: building HWMonitor registry once\n'
 $CXX $SYSROOT_FLAG -std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Werror \
     -Wdeprecated-enum-compare-conditional \
     -DHW_MONITOR_HOST_TEST \
-    -I"$REPO/package/common" \
+    -I"$REPO/package/Common" \
     -c "$HWMON/core/HwMonRegistry.cpp" -o "$OUT/HwMonRegistry.o" \
     || fail "compile failed: $HWMON/core/HwMonRegistry.cpp"
 
@@ -87,7 +87,7 @@ $CXX $SYSROOT_FLAG -std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Werror \
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
     -I"$REPO/package" \
-    -I"$REPO/package/common" \
+    -I"$REPO/package/Common" \
     -I"$SENSORS/qcom/hall" \
     "$SENSORS/tests/sensors_hw_test.cpp" \
     -o "$OUT/sensors-hw-test" \
@@ -99,15 +99,15 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $CODESIGN_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
     -DDAGU_SENSORS_HOSTED -DDEBUGUTIL_HOSTED -include cstdlib \
-    -I"$REPO/package/common" \
-    -I"$REPO/package/common/DebugUtil" \
+    -I"$REPO/package/Common" \
+    -I"$REPO/package/Common/DebugUtil" \
     -I"$SENSORS/hub" \
     -I"$SENSORS/simulated/motion" \
     "$SENSORS/tests/sensors_hub_test.cpp" \
     "$SENSORS/hub/DaguSensorHub.cpp" \
-    "$REPO/package/common/DebugUtil/DebugUtil.cpp" \
-    "$REPO/package/common/DebugUtil/DebugConsole.cpp" \
-    "$REPO/package/common/DebugUtil/DebugTrace.cpp" \
+    "$REPO/package/Common/DebugUtil/DebugUtil.cpp" \
+    "$REPO/package/Common/DebugUtil/DebugConsole.cpp" \
+    "$REPO/package/Common/DebugUtil/DebugTrace.cpp" \
     "$OUT/HwMonRegistry.o" \
     -o "$OUT/sensors-hub-test" \
     || fail "compile failed: sensors_hub_test.cpp"
@@ -120,15 +120,15 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
 # shellcheck disable=SC2086
 $CXX $SYSROOT_FLAG $CODESIGN_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
     -DDAGU_SENSORS_HOSTED -DDEBUGUTIL_HOSTED -include cstdlib \
-    -I"$REPO/package/common" \
-    -I"$REPO/package/common/DebugUtil" \
+    -I"$REPO/package/Common" \
+    -I"$REPO/package/Common/DebugUtil" \
     -I"$SENSORS/hub" \
     -I"$SENSORS/simulated/motion" \
     "$SENSORS/tests/sensors_motion_test.cpp" \
     "$SENSORS/hub/DaguSensorHub.cpp" \
-    "$REPO/package/common/DebugUtil/DebugUtil.cpp" \
-    "$REPO/package/common/DebugUtil/DebugConsole.cpp" \
-    "$REPO/package/common/DebugUtil/DebugTrace.cpp" \
+    "$REPO/package/Common/DebugUtil/DebugUtil.cpp" \
+    "$REPO/package/Common/DebugUtil/DebugConsole.cpp" \
+    "$REPO/package/Common/DebugUtil/DebugTrace.cpp" \
     "$OUT/HwMonRegistry.o" \
     -o "$OUT/sensors-motion-test" \
     || fail "compile failed: sensors_motion_test.cpp"

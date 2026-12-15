@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build the device-common module: the Layer 0 shared services every other module links.
 
-Layer 0 means "owns no hardware engine": the logger (package/common/DebugUtil), the MMIO
-window authority (package/common/mmio) and the HWMonitor family (package/common/hwmonitor).  The
+Layer 0 means "owns no hardware engine": the logger (package/Common/DebugUtil), the MMIO
+window authority (package/Common/mmio) and the HWMonitor family (package/Common/hwmonitor).  The
 SoC-wide register authorities are *Layer 1* and live in their own archive,
 build/dagu-qcom/libDaguQcom.a (scripts/dagu/dagu-qcom.py): RPMh, the SPMI v5 bus, GCC, TLMM,
 the three GENI blocks, and Wave 2's SCM/PAS/MDT plus the SMEM/SMP2P/GLINK/QMP IPC quartet.
@@ -17,17 +17,17 @@ them go into one archive:
     build/dagu-common/DebugUtil.o
     build/dagu-common/DebugTrace.o
     build/dagu-common/DebugConsole.o
-    build/dagu-common/DaguCmdRegistry.o          (package/common/DebugUtil)
-    build/dagu-common/DaguMmio.o                 (package/common/mmio)
-    build/dagu-common/DaguInitTable.o            (package/common/init)
-    build/dagu-common/HwMonRegistry.o           (package/common/hwmonitor/core)
-    build/dagu-common/KlogRing.o                (package/common/hwmonitor/core)
-    build/dagu-common/HwMonLogHub.o             (package/common/hwmonitor/core)
-    build/dagu-common/HwMonSysctl.o             (package/common/hwmonitor/export)
-    build/dagu-common/HwMonConsole.o            (package/common/hwmonitor/export)
-    build/dagu-common/HwMonSysProviders.o       (package/common/hwmonitor/providers)
-    build/dagu-common/DaguHud.o                 (package/common/hwmonitor/hud)
-    build/dagu-common/DaguFatFs.o               (package/common/fs, plain C)
+    build/dagu-common/DaguCmdRegistry.o          (package/Common/DebugUtil)
+    build/dagu-common/DaguMmio.o                 (package/Common/mmio)
+    build/dagu-common/DaguInitTable.o            (package/Common/init)
+    build/dagu-common/HwMonRegistry.o           (package/Common/hwmonitor/core)
+    build/dagu-common/KlogRing.o                (package/Common/hwmonitor/core)
+    build/dagu-common/HwMonLogHub.o             (package/Common/hwmonitor/core)
+    build/dagu-common/HwMonSysctl.o             (package/Common/hwmonitor/export)
+    build/dagu-common/HwMonConsole.o            (package/Common/hwmonitor/export)
+    build/dagu-common/HwMonSysProviders.o       (package/Common/hwmonitor/providers)
+    build/dagu-common/DaguHud.o                 (package/Common/hwmonitor/hud)
+    build/dagu-common/DaguFatFs.o               (package/Common/fs, plain C)
     build/dagu-common/libDaguCommon.a   (ar rcs over all fourteen)
 
 DaguFatFs is the read-only FAT16/FAT32 reader the ADSP and GPU loaders use to find their
@@ -47,11 +47,11 @@ libDaguQcom.a, so the kernel gets exactly one copy of the logger, one copy of th
 and one copy of each register authority.  It used to be expanded member-by-member into
 libDaguA650Gmu.a, which made every new TU here ride inside the GPU archive;
 scripts/dagu/dagu-gpu-a650-gmu.py no longer merges it, and a new Layer 0 file under
-package/common/ only needs this script.  Other modules can opt in later -- by force-loading,
+package/Common/ only needs this script.  Other modules can opt in later -- by force-loading,
 never by absorbing members.
 
 DaguRpmh, QcomClk and QcomTlmm used to ride here.  Wave 1 split them out into
-package/qcom/{rpmh,clk,pinctrl} and build/dagu-qcom/libDaguQcom.a, and they are gone from this
+package/_Qcom/{rpmh,clk,pinctrl} and build/dagu-qcom/libDaguQcom.a, and they are gone from this
 list on purpose: compiling any of them here as well would put a second owner of the RPMh TCS
 bitmap, the GCC vote register or the TLMM pad table in the same kernel.  Two guards keep that
 from creeping back -- dagu-qcom.py refuses to build when a strong symbol it defines is also
@@ -61,7 +61,7 @@ check-modules.py checks the whole force-load set for duplicate strong definition
 The kernel compile records are the same ones every component uses, so flags, defines and
 include paths stay identical to the kernel build.
 
-HWMonitor v3 (package/common/hwmonitor) rides here too: the registry, the klog
+HWMonitor v3 (package/Common/hwmonitor) rides here too: the registry, the klog
 reader, the log hub, the `hwmon.*` console family, the three runtime sysctls, the
 built-in sys/cpu/mem providers and the GOP HUD. Drivers register their own nodes
 by calling `hw_mon_register*()`; no script change is needed to add one, which
@@ -70,7 +70,7 @@ warning set (they write MMIO through volatile pointers and the kernel record
 defines `volatile=__volatile`), and every one of them is gated for "0 static
 constructors" below.
 
-The gate at the end is package/common/gate/macho_gate.py, the same module every other dagu
+The gate at the end is package/Common/gate/macho_gate.py, the same module every other dagu
 script and check-modules.py use: 0 __mod_init_func slots and no __GLOBAL__sub_I_* on every
 object, checked before `ar` hides the members.  A load-time initializer here would run before
 the window it needs is mapped, and the archive is force-loaded, so the whole log path would
@@ -92,7 +92,7 @@ FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
          "-fno-exceptions", "-fno-rtti"]
 C_FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"]
 
-# The FAT reader's public surface (package/common/fs/DaguFatFs.h). The ADSP and GPU loaders
+# The FAT reader's public surface (package/Common/fs/DaguFatFs.h). The ADSP and GPU loaders
 # reference it through extern "C" declarations only; without this check a rename upstream
 # would still link, because libDaguCommon.a is force-loaded and nothing here is called by
 # name at link time.
@@ -112,7 +112,7 @@ CMD_REQUIRED = (
     "dagu_cmd_emit_features",
 )
 
-# HWMonitor v3's public surface (package/common/hwmonitor): drivers hold handles and the console,
+# HWMonitor v3's public surface (package/Common/hwmonitor): drivers hold handles and the console,
 # the five sysctl OIDs, the HUD and diagd all resolve through these symbols. The archive is
 # force-loaded, so an upstream rename would still link and then silently no-op at runtime.
 HW_MON_REQUIRED = (
@@ -199,7 +199,7 @@ def main():
     tree = Path.cwd()
     device_env = os.environ.get("UNIXNU_DEVICE")
     if not device_env:
-        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/common")
+        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/Common")
     device = Path(device_env).resolve()
 
     records = {}
@@ -209,15 +209,15 @@ def main():
             raise SystemExit(f"compile record missing: {record_path} (build the kernel once)")
         records[label] = json.loads(record_path.read_text().strip().rstrip(","))
 
-    hwmonitor = device / "package/common/hwmonitor"
-    sources = [device / "package/common/DebugUtil" / name
+    hwmonitor = device / "package/Common/hwmonitor"
+    sources = [device / "package/Common/DebugUtil" / name
                for name in ("DebugUtil.cpp", "DebugTrace.cpp", "DebugConsole.cpp",
                             "DaguCmdRegistry.cpp")]
-    sources.append(device / "package/common/mmio" / "DaguMmio.cpp")
-    sources.append(device / "package/common/init" / "DaguInitTable.cpp")
-    # Layer 1 is NOT here: DaguRpmh (package/qcom/rpmh), QcomClk (package/qcom/clk),
-    # QcomTlmm (package/qcom/pinctrl), DaguSpmiV5 (package/qcom/spmi) and the GENI trio
-    # (package/qcom/geni) are built into build/dagu-qcom/libDaguQcom.a by
+    sources.append(device / "package/Common/mmio" / "DaguMmio.cpp")
+    sources.append(device / "package/Common/init" / "DaguInitTable.cpp")
+    # Layer 1 is NOT here: DaguRpmh (package/_Qcom/rpmh), QcomClk (package/_Qcom/clk),
+    # QcomTlmm (package/_Qcom/pinctrl), DaguSpmiV5 (package/_Qcom/spmi) and the GENI trio
+    # (package/_Qcom/geni) are built into build/dagu-qcom/libDaguQcom.a by
     # scripts/dagu/dagu-qcom.py. They own register blocks, locks and software bitmaps over
     # shared hardware, so exactly one copy of each may exist; keeping them out of this archive
     # is what makes that a boundary instead of a convention. Do not add them back: a second
@@ -236,7 +236,7 @@ def main():
     # The one C unit: a pure FAT16/FAT32 reader with no IOKit, no MMIO and no file-scope
     # state. It is in Layer 0 because it owns nothing -- the caller hands it a block-read
     # callback -- and every loader that needs firmware off the boot volume uses the same copy.
-    fat = device / "package/common/fs" / "DaguFatFs.c"
+    fat = device / "package/Common/fs" / "DaguFatFs.c"
     sources.append(fat)
     for source in sources:
         if not source.is_file():
@@ -246,17 +246,17 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     includes = [
         "-I", str(device / "package"),
-        "-I", str(device / "package/common"),
-        "-I", str(device / "package/common/mmio"),
-        "-I", str(device / "package/common/init"),
+        "-I", str(device / "package/Common"),
+        "-I", str(device / "package/Common/mmio"),
+        "-I", str(device / "package/Common/init"),
     ]
     # Only the FAT unit needs these: the osfmk C record puts libsa on `-I`, and libsa has its
     # own types.h. `-iquote` roots are searched before every `-I` root for a quoted include,
     # so naming the four device roots here keeps `"types.h"` ours wherever the record looks.
     quote_includes = [
-        "-iquote", str(device / "package/common"),
-        "-iquote", str(device / "package/common/mmio"),
-        "-iquote", str(device / "package/common/fs"),
+        "-iquote", str(device / "package/Common"),
+        "-iquote", str(device / "package/Common/mmio"),
+        "-iquote", str(device / "package/Common/fs"),
         "-iquote", str(device / "package"),
     ]
     check_types_h = types_h_probe()
@@ -290,11 +290,11 @@ def main():
     # exist, and before the window it needs is mapped. Checked on the objects, before `ar` hides
     # them inside the archive.
     #
-    # The gate itself is package/common/gate/macho_gate.py, the one module every dagu script and
+    # The gate itself is package/Common/gate/macho_gate.py, the one module every dagu script and
     # check-modules.py share: a section-size read of __mod_init_func (`nm` prints no section
     # names, so a symbol-only check cannot see the slot) plus the two spellings of a static
     # constructor, with `nm -a` because a static initializer is a *local* symbol.
-    sys.path.insert(0, str(device / "package/common/gate"))
+    sys.path.insert(0, str(device / "package/Common/gate"))
     import macho_gate
 
     for obj in objects:

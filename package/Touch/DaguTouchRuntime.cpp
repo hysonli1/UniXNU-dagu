@@ -17,12 +17,12 @@
 // interrupt storm through a pin whose function nobody has claimed.
 //
 // Every hardware fact now comes from a shared authority, none of it from this file:
-//   clocks   qcomGccVoteSet() (package/qcom/clk) -- the one place in the tree that read-modify-writes the
+//   clocks   qcomGccVoteSet() (package/_Qcom/clk) -- the one place in the tree that read-modify-writes the
 //            shared QUP vote register, so this driver cannot clear a neighbour's branch (it has no clear path);
-//   pins     qcomTlmmConfig()/qcomTlmmSetOut()/qcomTlmmReadIn() (package/qcom/pinctrl) -- the ctl word is an
+//   pins     qcomTlmmConfig()/qcomTlmmSetOut()/qcomTlmmReadIn() (package/_Qcom/pinctrl) -- the ctl word is an
 //            in-lock RMW of bits 9:0, so the egpio bits above them survive and DAGU_TOUCH_PULL_UP is the real
 //            pull-up (3), not the keeper this board used to write (bug D6-2);
-//   engine   qcom_geni_spi_*() (package/qcom/geni) -- the shared SE core plus the SPI master, i.e. the same
+//   engine   qcom_geni_spi_*() (package/_Qcom/geni) -- the shared SE core plus the SPI master, i.e. the same
 //            implementation the I2C and Bluetooth drivers run.
 // The board rows (window addresses, GPIO numbers, the vote mask, the panel size) are in DaguTouchBoard.h; the
 // wire protocol in Hx83121.h. Nothing here hardcodes a pin, a vote bit or a controller command.
@@ -32,9 +32,9 @@
 #include <pexpert/pexpert.h>
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
-#include "qcom/clk/QcomClk.h"
-#include "qcom/geni/QcomGeniSpi.h"
-#include "qcom/pinctrl/QcomTlmm.h"
+#include "_Qcom/clk/QcomClk.h"
+#include "_Qcom/geni/QcomGeniSpi.h"
+#include "_Qcom/pinctrl/QcomTlmm.h"
 #include "DaguTouchBoard.h"
 #include "Hx83121.h"
 #include "DaguHidInput.h"

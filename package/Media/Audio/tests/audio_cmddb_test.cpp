@@ -10,7 +10,7 @@
  * index and not the level.
  *
  * Build (macOS), together with the unit under test and no IOKit at all:
- *   clang++ -std=c++17 -Wall -Wextra -Werror -Ipackage/common -Ipackage/Audio/board \
+ *   clang++ -std=c++17 -Wall -Wextra -Werror -Ipackage/Common -Ipackage/Audio/board \
  *           -Ipackage/Audio/dsp package/Audio/tests/audio_cmddb_test.cpp \
  *           package/Audio/dsp/DaguRpmhVote.cpp -o /tmp/audio-cmddb-test
  *

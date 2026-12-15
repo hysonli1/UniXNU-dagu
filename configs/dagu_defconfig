@@ -79,7 +79,7 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-
 # `wifi.probe` runs the one-shot PCIe0/PHY/L0 probe on demand.
 # M5 battery (package/Power/battery, built by scripts/dagu/dagu-battery.py): the self-contained
 # fuel-gauge / PM8150B smb5 / IOPMPowerSource stack. dagu_battery_probe is the L4 prio-65 board
-# hook (package/board/dagu/DaguBoardInit.cpp) and dagu_battery_handle_command the weak-imported
+# hook (package/Board/dagu/DaguBoardInit.cpp) and dagu_battery_handle_command the weak-imported
 # `battery.*` console family, so the archive has to be force-loaded like sensors/charging.
 # Performance EPSS (package/Performance/epss, built by scripts/dagu/dagu-epss.py): dagu_epss_init
 # is a weak import from Power/platform/DaguPlatformReset.cpp and dagu_epss_handle_command a weak
@@ -89,10 +89,10 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-
 # first-class static libraries instead of passengers inside the GPU archive --
 # scripts/dagu/dagu-gpu-a650-gmu.py no longer expands any members.
 #
-#   libDaguCommon.a  Layer 0 (package/common, scripts/dagu/dagu-common.py): DebugUtil, the
+#   libDaguCommon.a  Layer 0 (package/Common, scripts/dagu/dagu-common.py): DebugUtil, the
 #                    HWMonitor family (registry / klog / log hub / hwmon.* console / sysctls /
 #                    providers / HUD) and the DaguMmio window authority.
-#   libDaguQcom.a    Layer 1 (package/qcom, scripts/dagu/dagu-qcom.py): RPMh + cmd-db + the
+#   libDaguQcom.a    Layer 1 (package/_Qcom, scripts/dagu/dagu-qcom.py): RPMh + cmd-db + the
 #                    leased Active TCS slots, the SPMI v5 arbiter bus, GCC, TLMM and the three
 #                    GENI blocks. It follows common immediately because dagu-qcom.py fails the
 #                    build when the two archives define the same strong symbol.
@@ -101,7 +101,7 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-
 # again, the link fails on duplicate symbols. Wave 1 moved DaguRpmh/QcomClk/QcomTlmm out of
 # libDaguCommon.a into libDaguQcom.a for exactly this reason -- each of them owns a register
 # block or a bitmap over shared hardware, so exactly one object of each may exist.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-common/libDaguCommon.a -Wl,-force_load,{tree}/build/dagu-qcom/libDaguQcom.a -Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a -Wl,-force_load,{tree}/build/dagu-sensors/libDaguSensors.a -Wl,-force_load,{tree}/build/dagu-battery/libDaguBattery.a -Wl,-force_load,{tree}/build/dagu-charging/libDaguCharging.a -Wl,-force_load,{tree}/build/dagu-bluetooth/libDaguBluetooth.a -Wl,-force_load,{tree}/build/dagu-wifi/libDaguWifi.a -Wl,-force_load,{tree}/build/dagu-epss/libDaguEpss.a -Wl,-force_load,{tree}/build/sheng-platform-power/libDaguPowerReset.a -Wl,-force_load,{tree}/build/dagu-audio/libDaguAudio.a -Wl,-force_load,{tree}/build/dagu-audio-hal/libDaguAudioHal.a -Wl,-force_load,{tree}/build/dagu-video/libDaguVideo.a -Wl,-force_load,{tree}/build/dagu-video-service/libDaguVideoService.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-common/libDaguCommon.a -Wl,-force_load,{tree}/build/dagu-syshook/libDaguSysHook.a -Wl,-force_load,{tree}/build/dagu-qcom/libDaguQcom.a -Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a -Wl,-force_load,{tree}/build/dagu-sensors/libDaguSensors.a -Wl,-force_load,{tree}/build/dagu-battery/libDaguBattery.a -Wl,-force_load,{tree}/build/dagu-charging/libDaguCharging.a -Wl,-force_load,{tree}/build/dagu-bluetooth/libDaguBluetooth.a -Wl,-force_load,{tree}/build/dagu-wifi/libDaguWifi.a -Wl,-force_load,{tree}/build/dagu-epss/libDaguEpss.a -Wl,-force_load,{tree}/build/sheng-platform-power/libDaguPowerReset.a -Wl,-force_load,{tree}/build/dagu-audio/libDaguAudio.a -Wl,-force_load,{tree}/build/dagu-audio-hal/libDaguAudioHal.a -Wl,-force_load,{tree}/build/dagu-video/libDaguVideo.a -Wl,-force_load,{tree}/build/dagu-video-service/libDaguVideoService.a"
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
 # Bisect 2026-11-18: off again until the owner-cache round is understood; the
 # PMGR shim (ApplePMGRNub) had never actually been compiled into this board.

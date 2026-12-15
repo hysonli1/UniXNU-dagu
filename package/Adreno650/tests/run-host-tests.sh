@@ -57,13 +57,13 @@ $CC -std=c11 -Wall -Wextra -Werror -I"$KIT" \
 # --- Core host tests: 5 TU (test_main + one TU per domain: SMMU, CP, BO,
 # publish/platform). The domains are linked into one binary so the historical
 # "gpu M0 host tests: ok" contract and the -Werror gate stay unchanged.
-# -include cstdlib: package/common/DebugUtil/DebugUtil.cpp calls abort() in its
+# -include cstdlib: package/Common/DebugUtil/DebugUtil.cpp calls abort() in its
 # DEBUGUTIL_HOSTED branch without including <cstdlib>; that is product code
 # (out of scope here), so the host build supplies the declaration.
 $CXX -std=c++17 -Wall -Wextra -Werror \
     -Iinclude -Ikernel -Ikernel/board -Ikernel/smmu -Ikernel/memory -Ikernel/gmu \
     -Ikernel/cp -Ikernel/irq -Ikernel/zap -Idiag -Itests -Iservices -Iservices/bo \
-    -I"$KIT" -I"$FW" -I"$GPU/.." -I"$GPU/../common" \
+    -I"$KIT" -I"$FW" -I"$GPU/.." -I"$GPU/../Common" \
     tests/test_main.cpp tests/test_smmu.cpp tests/test_cp.cpp tests/test_bo.cpp \
     tests/test_publish.cpp \
     kernel/GpuPlatformData.cpp kernel/GpuDevice.cpp \
@@ -73,9 +73,9 @@ $CXX -std=c++17 -Wall -Wextra -Werror \
     diag/DaguTrace.cpp kernel/irq/A650Irq.cpp kernel/cp/A650Cp.cpp kernel/cp/A650Ring.cpp \
     kernel/cp/A650Submit.cpp services/A650Publish.cpp services/A650UserClient.cpp \
     diag/A650Diag.cpp services/bo/A650BoArena.cpp services/bo/A650BoCache.cpp \
-    ../common/DebugUtil/DebugUtil.cpp ../common/DebugUtil/DebugConsole.cpp \
-    ../common/DebugUtil/DebugTrace.cpp \
-    ../qcom/smmu/IoSmmuPgtable.cpp \
+    ../Common/DebugUtil/DebugUtil.cpp ../Common/DebugUtil/DebugConsole.cpp \
+    ../Common/DebugUtil/DebugTrace.cpp \
+    ../_Qcom/smmu/IoSmmuPgtable.cpp \
     -DDEBUGUTIL_HOSTED -include cstdlib \
     "$OUT/A650GmuPower.o" -o "$OUT/gpu-host-tests"
 "$OUT/gpu-host-tests"

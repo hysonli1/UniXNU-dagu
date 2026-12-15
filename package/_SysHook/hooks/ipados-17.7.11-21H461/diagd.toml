@@ -1,0 +1,30 @@
+# 单元 7：诊断守护进程 dagu-diagd + 它的 launchd job（priority 70）。
+#
+# 二进制刻意复用 wifi.bin 挂载（wifi-bin -> /usr/libexec），因为 xpcproxy 的 System Policy 拒绝
+# exec /private/var/ 下的路径；复用同一挂载让 addon 路径与现黄金基线 100% 一致，也避免多一条
+# union 把 Data 侧的残留文件叠到 /usr/libexec 上（阴影风险）。
+[unit]
+id = "diagd"
+priority = 70
+
+[[files]]
+dst = "wifi-bin/dagu-diagd"
+src = "build/dagu-diag/dagu-diagd"
+mode = 0o755
+
+# 字段与 scripts/dagu/dagu-diag-userland.py:93-105 的 DAEMON_JOB 逐键一致（键序即 CDHash 序）。
+# RunAtLoad = false + KeepAlive.PathState：只有 /var/mobile/Media/diag/enable 存在时才起。
+[[launchd.add_jobs]]
+key = "/System/Library/LaunchDaemons/org.unixnu.dagu-diagd.plist"
+[launchd.add_jobs.body]
+Label = "org.unixnu.dagu-diagd"
+UserName = "root"
+ProgramArguments = ["/usr/libexec/dagu-diagd"]
+RunAtLoad = false
+KeepAlive = { PathState = { "/var/mobile/Media/diag/enable" = true } }
+ProcessType = "Interactive"
+
+[[trust_entries]]
+name = "dagu-diagd"
+entry = "wifi-bin/dagu-diagd"
+category = 7

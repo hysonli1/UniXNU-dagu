@@ -174,12 +174,12 @@ def main():
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h".
+    # types.h resolves as "types.h" from package/Common, the logger as "DebugUtil/DebugUtil.h".
     # The Audio subdirectories are added even when the service includes its neighbours relatively,
     # so the archive survives a future staging of these sources elsewhere.
     includes = []
     for path in (device / "package",
-                 device / "package/common",
+                 device / "package/Common",
                  audio / "board",
                  audio / "hal",
                  audio / "dsp",

@@ -5,7 +5,7 @@
 // the RTC at PPID 0x060 / RTC_CTRL 0x46 / counter 0x48. DaguRtcCore.h holds every register offset,
 // the torn-read rule, the epoch clamp and the "counter, offset or build epoch" decision, so all of
 // it is host-tested; this file only does what a host cannot: reach the arbiter through
-// package/qcom/spmi/DaguSpmiV5.h's one shared bus, resolve one PPID to an APID, and talk to
+// package/_Qcom/spmi/DaguSpmiV5.h's one shared bus, resolve one PPID to an APID, and talk to
 // ArmDTPlatform and kern/clock.
 //
 // The read shapes are the shared header's, chosen per transfer width because the two hazards differ:
@@ -28,9 +28,9 @@
 #include "types.h"
 
 #include "DebugUtil/DebugUtil.h"
-// package/qcom/spmi: the one shared SPMI v5 arbiter bus (window geometry, mapping, transaction lock,
+// package/_Qcom/spmi: the one shared SPMI v5 arbiter bus (window geometry, mapping, transaction lock,
 // command encoding, poll loop, multi-byte and stable reads).
-#include "qcom/spmi/DaguSpmiV5.h"
+#include "_Qcom/spmi/DaguSpmiV5.h"
 
 #include "DaguRtcCore.h"
 #include "DaguRtc.h"
@@ -40,7 +40,7 @@ INT32 snprintf(CHAR8 *, UINTN, const CHAR8 *, ...) __printflike(3, 4);
 
 /* ArmDTPlatform's board-clock hook (UniXNU/drivers/ArmDTPlatform/ArmDTPlatform.cpp:58-68). Its real
  * signature is `void armdt_platform_clock_register (int (*read)(uint64_t *), void (*set)(uint64_t))`;
- * int/uint64_t/void are spelled INT32/UINT64/VOID from package/common/types.h, which D-019 allows
+ * int/uint64_t/void are spelled INT32/UINT64/VOID from package/Common/types.h, which D-019 allows
  * for an extern "C" XNU signature. Weak so a kernel without that platform expert still links. */
 VOID armdt_platform_clock_register(INT32 (*read)(UINT64 *seconds), VOID (*set)(UINT64 seconds))
     __attribute__((weak_import));
@@ -382,7 +382,7 @@ extern "C" VOID dagu_rtc_init(VOID)
     gRegistered = TRUE;
 
     // The four windows, the v5 check, the APID count and the transaction lock are the shared bus's
-    // (package/qcom/spmi/DaguSpmiV5.cpp): mapped once for the boot, so nothing here maps or releases
+    // (package/_Qcom/spmi/DaguSpmiV5.cpp): mapped once for the boot, so nothing here maps or releases
     // anything. This module still never writes a PMIC register -- it simply never calls the write
     // path, and the shared bus's own write gate would refuse it anyway.
     DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();

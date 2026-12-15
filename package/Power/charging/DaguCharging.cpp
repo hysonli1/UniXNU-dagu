@@ -22,7 +22,7 @@
 //
 // The four windows ("core", "cnfg", "obsrvr", "chnls"), the channel registers, the fmt_cmd_v2 command
 // word and the STATUS bits are documented, with the device-tree and driver cross-check that makes each
-// number load-bearing, in package/qcom/spmi/DaguSpmiV5.h -- the one copy this tree shares. They are
+// number load-bearing, in package/_Qcom/spmi/DaguSpmiV5.h -- the one copy this tree shares. They are
 // deliberately NOT restated here: a second copy of an arbiter address is exactly the drift that made
 // this module's "cnfg" size disagree with the device tree, so this file only references them through
 // the bus. DaguSpmiV5.cpp owns the mapping of those windows and the transaction lock.
@@ -42,10 +42,10 @@
 
 #include "DaguChargingCore.h"
 #include "DebugUtil/DebugUtil.h"
-// package/qcom/spmi: the one shared SPMI v5 arbiter bus (window layout, mapping, transaction lock,
+// package/_Qcom/spmi: the one shared SPMI v5 arbiter bus (window layout, mapping, transaction lock,
 // command encoding, ownership decode, poll loop, and the write gate that refuses a byte unless EE0
 // owns the peripheral).
-#include "qcom/spmi/DaguSpmiV5.h"
+#include "_Qcom/spmi/DaguSpmiV5.h"
 
 // No IOMemoryDescriptor here any more: the mappings are the shared bus's. IOLockAlloc is still this
 // module's own -- it serialises the console cycles, not the bus. kern/thread.h + IOLib are the module's
@@ -70,7 +70,7 @@ namespace {
 
 // ---------------------------------------------------------------------------------------------
 // SPMI PMIC arbiter v5. Every constant, the command encoding, the ownership decode, the poll loop, the
-// window mapping and the transaction lock live in package/qcom/spmi/DaguSpmiV5.h/.cpp -- one shared bus
+// window mapping and the transaction lock live in package/_Qcom/spmi/DaguSpmiV5.h/.cpp -- one shared bus
 // for every PMIC consumer in this tree. What is left here is the board half and the policy gates: the
 // PPID table of the four smb5 peripherals, the ownership check that decides whether the write window
 // may be used at all, and the whitelist hand-off to DaguChargingCore.h.
@@ -94,7 +94,7 @@ struct Periph {
 // ---------------------------------------------------------------------------------------------
 // Board state. POD only, zero-initialised by the loader (no static constructor in the archive).
 //
-// There is no bus and no window here any more: both are package/qcom/spmi/DaguSpmiV5.cpp's, reached
+// There is no bus and no window here any more: both are package/_Qcom/spmi/DaguSpmiV5.cpp's, reached
 // through daguSpmiV5SharedBus(), so the charger writer shares one mapping and one transaction lock with
 // the buttons poll and the smb5 mirror instead of racing them on the same observer channel.
 
@@ -660,7 +660,7 @@ extern "C" VOID dagu_charging_init(VOID)
     gConfig.tempDeciC = 0;
 
     /* The three monitor slots (`power.charging.*`), before the first decision so even the boot cycle's
-     * values land. HWMonitor is package/common's, not this module's: an absent registry (no monitor in the
+     * values land. HWMonitor is package/Common's, not this module's: an absent registry (no monitor in the
      * build) only means the handles stay invalid and the publishes are no-ops. */
     registerSlots();
 
@@ -671,7 +671,7 @@ extern "C" VOID dagu_charging_init(VOID)
     }
 
     // The four windows, the v5 check, the APID count and the transaction lock are the shared bus's
-    // (package/qcom/spmi/DaguSpmiV5.cpp): mapped once for the boot, so nothing here maps or releases
+    // (package/_Qcom/spmi/DaguSpmiV5.cpp): mapped once for the boot, so nothing here maps or releases
     // anything. NULL means absent / not v5 / an APID count that cannot be walked.
     DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
     if (bus == NULL) {

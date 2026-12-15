@@ -1,24 +1,25 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Host unit tests for Layer 2 board command manifest (package/board/dagu/DaguBoardCmds.{h,cpp})
- * wired onto Layer 0 DaguCmdRegistry (package/common/DebugUtil/DaguCmdRegistry.{h,cpp}).
+/* Host unit tests for Layer 2 board command manifest (package/Board/dagu/DaguBoardCmds.{h,cpp})
+ * wired onto Layer 0 DaguCmdRegistry (package/Common/DebugUtil/DaguCmdRegistry.{h,cpp}).
  *
  * Linked against the real DaguBoardCmds.cpp, DaguCmdRegistry.cpp, and hosted DebugUtil
  * (DebugUtil.cpp + DebugTrace.cpp + DebugConsole.cpp with -DDEBUGUTIL_HOSTED), plus
- * deterministic stubs for the 10 optional weak-imported command families and 2 RTC exports.
+ * deterministic stubs for the 11 optional weak-imported command families and 2 RTC exports.
  *
  * Verifies:
- *   1. Idempotent registration of all 12 external command families.
+ *   1. Idempotent registration of all 13 external command families.
  *   2. Exact DebugUtil (`log.*`, `trace.*`) dispatch AND clean fallthrough (`FALSE`) for
  *      USB-owned `log`, `replay`, `log.on`, and `log.off`.
- *   3. Exact dispatch routing & verbatim raw-command forwarding across all 10 weak-imported
+ *   3. Exact dispatch routing & verbatim raw-command forwarding across all 10 emit-shaped
+ *      weak-imported
  *      families (`hud.`, `hwmon.`, `battery.`, `sensor.`, `audio.`, `cpu.`, `chg.`, `bt.`, `wifi.`,
- *      `video.`).
+ *      `video.`), plus the buffer-shaped `syshook.*` family through DaguBoardCmds' adapter.
  *   4. Full `rtc.*` surface (`rtc.status`, bare `rtc`, `rtc.set <unix_secs>` 64-bit parsing /
  *      overflow / refusal / usage, `rtc.help`, unknown `rtc.*` rejection).
  *   5. Unclaimed USB-owned and unknown commands return FALSE with zero output.
- *   6. `dagu_cmd_emit_features` and `dagu_cmd_emit_help` emit all 12 families cleanly in order.
+ *   6. `dagu_cmd_emit_features` and `dagu_cmd_emit_help` emit all 13 families cleanly in order.
  */
-#include "board/dagu/DaguBoardCmds.h"
+#include "Board/dagu/DaguBoardCmds.h"
 #include "DebugUtil/DaguCmdRegistry.h"
 
 #include <cstdio>
@@ -102,6 +103,7 @@ enum FamilyId : UINT32 {
     FAM_BT,
     FAM_WIFI,
     FAM_VIDEO,
+    FAM_SYSHOOK,
     FAM_COUNT
 };
 
@@ -148,6 +150,32 @@ DEFINE_STUB_HANDLER(dagu_chg_handle_command,     FAM_CHG,    "chg")
 DEFINE_STUB_HANDLER(dagu_bt_handle_command,      FAM_BT,     "bt")
 DEFINE_STUB_HANDLER(dagu_wifi_handle_command,    FAM_WIFI,   "wifi")
 DEFINE_STUB_HANDLER(dagu_video_handle_command,   FAM_VIDEO,  "video")
+
+/* SysHook console family: the one buffer-shaped handler (`out`/`cap`, no emit), because SysHook
+ * has to answer the same commands from its own host test without a registry. The adapter in
+ * DaguBoardCmds.cpp turns that buffer into the emit call, so routing, the verbatim raw command and
+ * the buffer->emit hop are all observable here. */
+static UINT32      g_syshookHits;
+static const CHAR8 *g_syshookLastCmd;
+static BOOL        g_syshookDecline;   /* emulate the archive answering FALSE for a recognised name */
+
+extern "C" BOOL dagu_syshook_handle_command(const CHAR8 *cmd, CHAR8 *out, UINTN cap)
+{
+    ++g_syshookHits;
+    g_syshookLastCmd = cmd;
+    if (cmd == nullptr || out == nullptr || cap == 0u) {
+        return FALSE;
+    }
+    if (std::strncmp(cmd, "syshook.", 8u) != 0) {
+        return FALSE;
+    }
+    if (g_syshookDecline != FALSE) {
+        return FALSE;
+    }
+    std::snprintf(out, cap, "[syshook] %s\r\n", cmd);
+    ++g_hits[FAM_SYSHOOK];
+    return TRUE;
+}
 
 /* RTC test hooks */
 static UINT32      g_rtcSnapCalls;
@@ -197,23 +225,23 @@ extern "C" INT32 dagu_rtc_set_wall(UINT64 unix_secs)
 
 static VOID testRegistrationIdempotency(VOID)
 {
-    SECTION("registration and idempotency of all 12 board command families");
+    SECTION("registration and idempotency of all 13 board command families");
     dagu_cmd_reset_for_test();
     CHECK_U32(dagu_cmd_count(), 0u);
 
     dagu_board_cmds_register_all();
-    CHECK_U32(dagu_cmd_count(), 12u);
+    CHECK_U32(dagu_cmd_count(), 13u);
 
     /* Calling repeatedly must be a clean no-op with zero duplicate entries. */
     dagu_board_cmds_register_all();
     dagu_board_cmds_register_all();
-    CHECK_U32(dagu_cmd_count(), 12u);
+    CHECK_U32(dagu_cmd_count(), 13u);
 
-    /* Resetting for test and re-registering must restore all 12 families. */
+    /* Resetting for test and re-registering must restore all 13 families. */
     dagu_cmd_reset_for_test();
     CHECK_U32(dagu_cmd_count(), 0u);
     dagu_board_cmds_register_all();
-    CHECK_U32(dagu_cmd_count(), 12u);
+    CHECK_U32(dagu_cmd_count(), 13u);
 }
 
 /* ========================================================================================= */
@@ -283,7 +311,7 @@ static VOID testDebugFamilyAndUsbFallthrough(VOID)
 
 static VOID testTenWeakImportedFamilies(VOID)
 {
-    SECTION("all 10 weak-imported external command families");
+    SECTION("all 10 emit-shaped weak-imported external command families");
     Sink sink;
 
     struct Case {
@@ -325,6 +353,66 @@ static VOID testTenWeakImportedFamilies(VOID)
         CHECK(g_lastCmd[kCases[i].fam] == kCases[i].cmd);
         CHECK(std::strcmp(sink.buf, kCases[i].wantTag) == 0);
     }
+}
+
+/* ========================================================================================= */
+/* Test 3b: `syshook.*` through the buffer adapter in DaguBoardCmds.cpp                      */
+/* ========================================================================================= */
+
+static VOID testSysHookFamily(VOID)
+{
+    SECTION("syshook family (syshook.status/sandbox/help) through the buffer->emit adapter");
+    Sink sink;
+
+    struct Case {
+        const CHAR8 *cmd;
+        const CHAR8 *want;
+    };
+
+    static const Case kCases[] = {
+        { "syshook.status",   "[syshook] syshook.status\r\n" },
+        { "syshook.sandbox",  "[syshook] syshook.sandbox\r\n" },
+        { "syshook.help",     "[syshook] syshook.help\r\n" },
+        { "syshook.bogus",    "[syshook] syshook.bogus\r\n" },
+    };
+
+    for (UINTN i = 0u; i < sizeof(kCases) / sizeof(kCases[0]); ++i) {
+        resetFamilyStats();
+        g_syshookHits    = 0u;
+        g_syshookLastCmd = nullptr;
+        g_syshookDecline = FALSE;
+        sinkReset(&sink);
+        CHECK(dagu_cmd_dispatch(kCases[i].cmd, sinkEmit, &sink) == TRUE);
+        CHECK_U32(g_syshookHits, 1u);
+        CHECK_U32(g_hits[FAM_SYSHOOK], 1u);
+        CHECK(g_syshookLastCmd == kCases[i].cmd);
+        /* Exactly one emit call: the adapter emits SysHook's buffer verbatim, it does not chop it. */
+        CHECK_U32(sink.calls, 1u);
+        CHECK(std::strcmp(sink.buf, kCases[i].want) == 0);
+    }
+
+    /* A recognised `syshook.` command that SysHook itself declines must fall through cleanly
+     * (adapter returns FALSE, no emit) instead of being swallowed as answered. */
+    resetFamilyStats();
+    g_syshookHits    = 0u;
+    g_syshookDecline = TRUE;
+    sinkReset(&sink);
+    CHECK(dagu_cmd_dispatch("syshook.status", sinkEmit, &sink) == FALSE);
+    CHECK_U32(g_syshookHits, 1u);
+    CHECK_U32(totalFamilyHits(), 0u);
+    CHECK_U32(sink.calls, 0u);
+    g_syshookDecline = FALSE;
+
+    /* SysHook recognises only an exact `syshook.` prefix (it does not skip leading whitespace
+     * itself; the USB console hands it a trimmed line). The registry may prefix-match the padded
+     * form, but the handler's honest FALSE must make the command unclaimed rather than half-answered. */
+    resetFamilyStats();
+    g_syshookHits = 0u;
+    sinkReset(&sink);
+    CHECK(dagu_cmd_dispatch("  syshook.status", sinkEmit, &sink) == FALSE);
+    CHECK_U32(g_syshookHits, 1u);
+    CHECK_U32(totalFamilyHits(), 0u);
+    CHECK_U32(sink.calls, 0u);
 }
 
 /* ========================================================================================= */
@@ -486,7 +574,7 @@ static VOID testUnknownAndUsbCommandsReturnFalse(VOID)
 
 static VOID testFeaturesAndHelpEmission(VOID)
 {
-    SECTION("features and help emission cover all 12 families cleanly");
+    SECTION("features and help emission cover all 13 families cleanly");
     Sink sink;
 
     sinkReset(&sink);
@@ -509,6 +597,7 @@ static VOID testFeaturesAndHelpEmission(VOID)
         "wifi.probe",
         "video.probe",
         "rtc.status", "rtc.set", "rtc.help",
+        "syshook.status", "syshook.sandbox", "syshook.help",
     };
     for (UINTN i = 0u; i < sizeof(kFeatTokens) / sizeof(kFeatTokens[0]); ++i) {
         CHECK(sinkContains(sink, kFeatTokens[i]) == TRUE);
@@ -516,12 +605,12 @@ static VOID testFeaturesAndHelpEmission(VOID)
 
     sinkReset(&sink);
     dagu_cmd_emit_help(sinkEmit, &sink);
-    CHECK_U32(sink.calls, 12u);
+    CHECK_U32(sink.calls, 13u);
     CHECK(sink.len > 0u && sink.buf[sink.len - 1u] == '\n');
 
     static const CHAR8 *const kHelpTags[] = {
         "debug:", "hud:", "hwmon:", "battery:", "sensor:", "audio:",
-        "cpu:", "chg:", "bt:", "wifi:", "video:", "rtc:",
+        "cpu:", "chg:", "bt:", "wifi:", "video:", "rtc:", "syshook:",
     };
     for (UINTN i = 0u; i < sizeof(kHelpTags) / sizeof(kHelpTags[0]); ++i) {
         CHECK(sinkContains(sink, kHelpTags[i]) == TRUE);
@@ -533,6 +622,7 @@ int main(void)
     testRegistrationIdempotency();
     testDebugFamilyAndUsbFallthrough();
     testTenWeakImportedFamilies();
+    testSysHookFamily();
     testRtcFamily();
     testUnknownAndUsbCommandsReturnFalse();
     testFeaturesAndHelpEmission();

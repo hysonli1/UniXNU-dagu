@@ -13,7 +13,7 @@
 //   3. map      BAR0 (the decoded 1 MiB, at the *masked* base -- the config dword Phase B records
 //               carries the 64-bit flag, and mapping from it shifts every access four bytes high),
 //               config space, PARF and DBI -- only the four windows this phase maps directly
-//               (apps-SMMU queries and fault clears go through package/qcom/smmu/QcomAppsSmmu).
+//               (apps-SMMU queries and fault clears go through package/_Qcom/smmu/QcomAppsSmmu).
 //               DBI exists because step 5 has to repair what step 4 clobbers.
 //   4. C1-0     the chip-internal window + the 9-step qca6390ChipPowerUp. This is the chip's *own*
 //               PBL reset; skipping it leaves BHI_STATUS at 3(ERROR) with an ERRCODE that reads like
@@ -64,7 +64,7 @@
 // short last segment cannot leak a previous run's data into the SBL's view.
 #include "DaguWifiPhaseC.h"
 
-#include "qcom/smmu/QcomAppsSmmu.h"
+#include "_Qcom/smmu/QcomAppsSmmu.h"
 
 #if !defined(DAGU_WIFI_HOSTED)
 
@@ -2126,7 +2126,7 @@ VOID kernelFlush(VOID *, UINT64 pa, UINT32 bytes)
 }
 
 // Open this module's own I/W/E bits without disturbing a sibling TAG_WIFI sub-module, then let
-// dagu-log-wifi-{v,d,i,w,e} override per level -- the package/common DebugUtil v2 contract.
+// dagu-log-wifi-{v,d,i,w,e} override per level -- the package/Common DebugUtil v2 contract.
 VOID openLogBits(VOID)
 {
     constexpr UINT64 kOwn = DEBUGUTIL_SUB_BIT(WIFI_CORE);

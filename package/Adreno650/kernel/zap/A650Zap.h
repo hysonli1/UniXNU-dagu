@@ -4,7 +4,7 @@
  * Matches SM8250_UniXNU-tb371fc/package/Tb371fcGpu/GpuProbe.cpp (lines 851-1004):
  *   1. Parse embedded a650_zap.elf (QcomMdt, ELF32).
  *   2. Allocate physically contiguous metadata buffer (< 2^40), clean to PoC (QcomPas).
- *   3. SCM PAS 13 through package/qcom/scm: PAS_INIT_IMAGE (0x42000201),
+ *   3. SCM PAS 13 through package/_Qcom/scm: PAS_INIT_IMAGE (0x42000201),
  *      PAS_MEM_SETUP (0x42000202), copy loadable segments into pil_gpu_region@0x8681a000
  *      (+0x2000) through one write-combine mapping, unmap, PAS_AUTH_AND_RESET (0x42000205).
  *   4. Submit PM4 TYPE7 CP_SET_SECURE_MODE(0x66, payload=0) via GpuCp::SubmitDirect.

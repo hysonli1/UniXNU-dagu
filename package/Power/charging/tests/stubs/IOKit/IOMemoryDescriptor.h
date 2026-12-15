@@ -9,7 +9,7 @@
  * ever changes that surface, this file must change with it; the real declaration is
  * IOKit/IOMemoryDescriptor.h + IOKit/IOTypes.h.
  *
- * Which is also why the types are spelled with package/common/types.h: IOPhysicalAddress is an arm64
+ * Which is also why the types are spelled with package/Common/types.h: IOPhysicalAddress is an arm64
  * 64-bit address and IOByteCount a 64-bit length, so UINT64 is the same ABI the kernel build sees.
  */
 #ifndef DAGU_CHG_TEST_STUB_IOMEMORYDESCRIPTOR_H

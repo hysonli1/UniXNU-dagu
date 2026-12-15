@@ -16,8 +16,8 @@
 #ifndef DAGU_TOUCH_BOARD_H
 #define DAGU_TOUCH_BOARD_H
 #include "types.h"
-#include "../qcom/clk/KonaClkTable.h"
-#include "../qcom/pinctrl/QcomTlmm.h"
+#include "../_Qcom/clk/KonaClkTable.h"
+#include "../_Qcom/pinctrl/QcomTlmm.h"
 
 /* ---- QUPv3 wrap 0, serial engine 4 (spi@990000) ---- */
 #define DAGU_TOUCH_SE_BASE 0x00990000ULL

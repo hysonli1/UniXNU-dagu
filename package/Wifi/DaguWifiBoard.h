@@ -30,13 +30,13 @@
 #define DAGU_WIFI_BOARD_H
 
 #include "types.h"
-// The GCC, TLMM, and Stage-1 SMMU LPAE format facts themselves live in package/qcom now;
+// The GCC, TLMM, and Stage-1 SMMU LPAE format facts themselves live in package/_Qcom now;
 // everything below is this board's own choice OF those facts (which pins, which branches, in which
 // order, which stream), never a second copy of an offset or descriptor layout. KonaClkTable.h also
 // carries the authority table the host suite cross-checks.
-#include "../qcom/clk/KonaClkTable.h"
-#include "../qcom/pinctrl/QcomTlmm.h"
-#include "../qcom/smmu/IoSmmuPgtable.h"
+#include "../_Qcom/clk/KonaClkTable.h"
+#include "../_Qcom/pinctrl/QcomTlmm.h"
+#include "../_Qcom/smmu/IoSmmuPgtable.h"
 
 // ---------------------------------------------------------------------------------------------
 // PCIe0 MMIO windows (dagu fdt.dts pcie0 reg/reg-names, in the same order as the DT).
@@ -123,7 +123,7 @@
 // The ten branches Phase A waits for, in the order the probe reports them as a bit mask. The rows
 // are KonaClkTable.h's kQcomClkPcie0Branches -- one table, aliased here, not a transcription:
 // every offset, the register that gates each branch and the two hardware-gated flags are
-// gcc-kona.c's halt_reg/enable_reg/hwcg_bit rows, checked by package/qcom/clk's own suite.
+// gcc-kona.c's halt_reg/enable_reg/hwcg_bit rows, checked by package/_Qcom/clk's own suite.
 #define DAGU_WIFI_CBCR_COUNT          QCOM_CLK_BRANCH_COUNT
 #define DAGU_WIFI_CBCR_OFF           QCOM_CBCR_CLK_OFF   // CLK_OFF: branch is not clocked
 #define DAGU_WIFI_CBCR_HWCG          QCOM_CBCR_HWCG_ACK  // hw gate ack (slv_axi, cfg_ahb)
@@ -419,15 +419,15 @@ static const DaguWifiPhyStep kDaguWifiPcie0PhySequence[DAGU_WIFI_PHY_SEQ_LEN] = 
 //   * BAR0 does not exist until software assigns it, and the endpoint must not see the command
 //     register's BUS_MASTER bit before Phase C has firmware + a channel to feed.
 //
-// Sources: dagu fdt.dts (apps-SMMU owned by package/qcom/smmu/QcomAppsSmmu.{h,cpp}, pcie0,
+// Sources: dagu fdt.dts (apps-SMMU owned by package/_Qcom/smmu/QcomAppsSmmu.{h,cpp}, pcie0,
 // pcie0_msi); driver/iommu/arm-smmu-regs.h (every SMMU offset and bit below);
-// driver/bus/mhi/core/mhi_internal.h (MHI/BHI offsets); package/qcom/smmu/IoSmmuPgtable.h
+// driver/bus/mhi/core/mhi_internal.h (MHI/BHI offsets); package/_Qcom/smmu/IoSmmuPgtable.h
 // (canonical SM8250 Stage-1 CB image and LPAE leaf encoding); refs/other/...j716f (BAR0 sizing,
 // MSI cap walk, BHI read sequence).
 // ---------------------------------------------------------------------------------------------
 
 // apps-SMMU: MMIO base, mapping, locking, and SMR/CB ownership live exclusively in the
-// single-authority controller package/qcom/smmu/QcomAppsSmmu.{h,cpp} (never mapped directly by
+// single-authority controller package/_Qcom/smmu/QcomAppsSmmu.{h,cpp} (never mapped directly by
 // package/Wifi). GR1 = +0x1000; the context-bank array starts at +numpages*4096 (128 pages =>
 // +0x80000) and ends at +0x80000 + 74*0x1000 = 0xCA000, fitting well inside the 1 MiB span.
 #define DAGU_WIFI_SMMU_SIZE           ((UINT32)0x00100000u)

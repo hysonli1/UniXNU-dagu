@@ -170,7 +170,7 @@ VOID ResetModuleInitForHostTest(void);
 //
 // The return type is `BOOL` because that is exactly what the caller declares:
 // package/UsbDagu/DaguUsbCdc.cpp weak-imports this symbol as
-// `extern "C" BOOL dagu_wifi_handle_command(...)` and `package/common/types.h:41`
+// `extern "C" BOOL dagu_wifi_handle_command(...)` and `package/Common/types.h:41`
 // defines BOOL as `BOOL`.  Under extern "C" the spelling has to match or the value the
 // console tests is not the value this function returns.
 BOOL dagu_video_handle_command(const char* cmd, void (*out)(VOID* ctx, const char* str),

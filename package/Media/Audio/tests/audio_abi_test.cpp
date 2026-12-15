@@ -6,7 +6,7 @@
  *
  * Build/run:
  *   clang++ -std=c++17 -Wall -Wextra -Werror \
- *       -Ipackage/common -Ipackage/Audio/board \
+ *       -Ipackage/Common -Ipackage/Audio/board \
  *       package/Audio/tests/audio_abi_test.cpp -o /tmp/audio_abi_test && /tmp/audio_abi_test */
 #include <cstddef>
 #include <cstdio>

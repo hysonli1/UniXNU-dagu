@@ -2,7 +2,7 @@
 /* Host test for DaguBatteryHubCore.h — the eight HWMonitor value slots of package/Power/battery and the
  * rule that decides what a failed poll does to them.
  *
- * This is not a mock: the registry under test is the real package/common/hwmonitor/core/HwMonRegistry.cpp
+ * This is not a mock: the registry under test is the real package/Common/hwmonitor/core/HwMonRegistry.cpp
  * (linked into this binary), so the handles, the per-slot SeqLock, the group masks, hw_mon_registry_reset()
  * and the injectable test clock are the ones the kernel runs. What is checked here:
  *

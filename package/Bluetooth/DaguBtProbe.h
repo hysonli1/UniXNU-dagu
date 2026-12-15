@@ -43,7 +43,7 @@
  * added.
  *
  * This header includes nothing but "types.h" so including it can never drag IOKit into a caller
- * that does not want it. DaguBtProbe.cpp needs package/common/DebugUtil (v2) at link time for
+ * that does not want it. DaguBtProbe.cpp needs package/Common/DebugUtil (v2) at link time for
  * LOG_*(TAG_BLUETOOTH, BT_CORE, ...).
  */
 #ifndef DAGU_BT_PROBE_H

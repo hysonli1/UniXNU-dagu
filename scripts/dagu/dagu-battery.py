@@ -200,9 +200,9 @@ def main():
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    # "types.h" from package/common, "DebugUtil/DebugUtil.h" likewise, "hwmonitor/HWMonitor.h" from
-    # package/common as well, the shared SoC layer (qcom/clk, qcom/geni, qcom/pinctrl, qcom/spmi) through
-    # package/qcom, "mmio/DaguMmio.h" out of package/common/mmio, and this module's own headers from
+    # "types.h" from package/Common, "DebugUtil/DebugUtil.h" likewise, "hwmonitor/HWMonitor.h" from
+    # package/Common as well, the shared SoC layer (qcom/clk, qcom/geni, qcom/pinctrl, qcom/spmi) through
+    # package/_Qcom, "mmio/DaguMmio.h" out of package/Common/mmio, and this module's own headers from
     # battery/ plus its three subdirectories.
     includes = []
     for path in (battery,
@@ -210,9 +210,9 @@ def main():
                  battery / "pmic",
                  battery / "source",
                  device / "package",
-                 device / "package/common",
-                 device / "package/common/mmio",
-                 device / "package/qcom"):
+                 device / "package/Common",
+                 device / "package/Common/mmio",
+                 device / "package/_Qcom"):
         includes += ["-I", str(path)]
 
     objects = []

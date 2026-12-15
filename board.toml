@@ -48,6 +48,12 @@ archives         = [
   "component:VirtioMmioBlock",
   "dagu/dagu-ufs-native.py",
   "dagu/dagu-common.py",
+  # Layer 0.5 system-service hook (package/_SysHook -> build/dagu-syshook/libDaguSysHook.a): the
+  # manifest-driven replacement for the four dagu-*-mount XNU patches, plus the OS policy tables
+  # (NativeSandboxGrantProcess / MetalPluginName) the drivers read by hardware role. It sits
+  # immediately after dagu-common.py because it publishes through libDaguCommon.a's HWMonitor and
+  # imports nothing else; the archive is force-loaded (see configs/dagu_defconfig).
+  "dagu/dagu-syshook.py",
   # Layer 1 bottom library (Wave 1): RPMh, the SPMI v5 arbiter, GCC, TLMM and the three GENI
   # blocks -> build/dagu-qcom/libDaguQcom.a. It sits immediately after dagu-common.py because
   # dagu-qcom.py refuses to build when a strong symbol it defines is also defined by
@@ -266,6 +272,23 @@ patch_series = [
   "arch:patches/xnu/series",
   "soc:patches/xnu/series",
   "device:patches/xnu/series",
+]
+
+# SysHook userland units for this OS profile (package/_SysHook/hooks/<os-profile>/, one directory
+# per OS). Phase 1 only registers the declaration: compose-hooks.py consumes profile_dir/enabled
+# in Phase 2 to build the per-unit staging trees and the hooks.manifest rows. Lives under
+# os_overrides so one board can carry several OS profiles with different hook sets and the
+# official profile loader (profiles.py) merges it with zero upstream changes.
+[os_overrides."ipados-17.7.11-21H461".hooks]
+profile_dir = "package/_SysHook/hooks/ipados-17.7.11-21H461"
+enabled = [
+  "gpu-metal",
+  "audio-hal",
+  "lockdown-pairtrust",
+  "bluetooth",
+  "wifi-supplicant",
+  "wallpaper",
+  "diagd",
 ]
 
 [userdata]

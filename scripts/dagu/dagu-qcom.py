@@ -4,23 +4,23 @@
 Seventeen translation units, one archive, one copy of every shared register authority and
 every shared firmware/IPC/SMMU service:
 
-    build/dagu-qcom/DaguRpmh.o          package/qcom/rpmh/DaguRpmh.cpp      RPMh / cmd-db / Active TCS
-    build/dagu-qcom/DaguSpmiV5.o        package/qcom/spmi/DaguSpmiV5.cpp    the shared SPMI v5 arbiter bus
-    build/dagu-qcom/QcomClk.o           package/qcom/clk/QcomClk.cpp        the GCC vote/window owner
-    build/dagu-qcom/QcomTlmm.o          package/qcom/pinctrl/QcomTlmm.cpp   the TLMM pad owner
-    build/dagu-qcom/QcomGeniI2cBus.o    package/qcom/geni/QcomGeniI2cBus.cpp the I2C transaction layer
-    build/dagu-qcom/QcomGeniSe.o        package/qcom/geni/QcomGeniSe.c      the GENI serial-engine core
-    build/dagu-qcom/QcomGeniI2c.o       package/qcom/geni/QcomGeniI2c.c     the GENI I2C protocol core
-    build/dagu-qcom/QcomGeniSpi.o       package/qcom/geni/QcomGeniSpi.c     the GENI SPI master
-    build/dagu-qcom/QcomScm.o           package/qcom/scm/QcomScm.cpp        the one serialised `smc #0` window + PAS calls
-    build/dagu-qcom/QcomPas.o           package/qcom/scm/QcomPas.cpp        the parameterised PAS/PIL loader
-    build/dagu-qcom/QcomMdt.o           package/qcom/scm/QcomMdt.c          the ELF phdr/metadata reader
-    build/dagu-qcom/QcomSmem.o          package/qcom/ipc/QcomSmem.c         the shared-memory partition walk
-    build/dagu-qcom/QcomSmp2p.o         package/qcom/ipc/QcomSmp2p.c        the SMP2P mailbox pair
-    build/dagu-qcom/QcomGlink.o         package/qcom/ipc/QcomGlink.c        the GLINK FIFO/channel layer
-    build/dagu-qcom/QcomQmp.o           package/qcom/ipc/QcomQmp.c          the QMP mailbox/queue
-    build/dagu-qcom/IoSmmuPgtable.o     package/qcom/smmu/IoSmmuPgtable.cpp ARMv8 4K LPAE stage-1 page-table engine & auditor
-    build/dagu-qcom/QcomAppsSmmu.o      package/qcom/smmu/QcomAppsSmmu.cpp  single-authority SM8250 Apps SMMU (0x15000000) controller
+    build/dagu-qcom/DaguRpmh.o          package/_Qcom/rpmh/DaguRpmh.cpp      RPMh / cmd-db / Active TCS
+    build/dagu-qcom/DaguSpmiV5.o        package/_Qcom/spmi/DaguSpmiV5.cpp    the shared SPMI v5 arbiter bus
+    build/dagu-qcom/QcomClk.o           package/_Qcom/clk/QcomClk.cpp        the GCC vote/window owner
+    build/dagu-qcom/QcomTlmm.o          package/_Qcom/pinctrl/QcomTlmm.cpp   the TLMM pad owner
+    build/dagu-qcom/QcomGeniI2cBus.o    package/_Qcom/geni/QcomGeniI2cBus.cpp the I2C transaction layer
+    build/dagu-qcom/QcomGeniSe.o        package/_Qcom/geni/QcomGeniSe.c      the GENI serial-engine core
+    build/dagu-qcom/QcomGeniI2c.o       package/_Qcom/geni/QcomGeniI2c.c     the GENI I2C protocol core
+    build/dagu-qcom/QcomGeniSpi.o       package/_Qcom/geni/QcomGeniSpi.c     the GENI SPI master
+    build/dagu-qcom/QcomScm.o           package/_Qcom/scm/QcomScm.cpp        the one serialised `smc #0` window + PAS calls
+    build/dagu-qcom/QcomPas.o           package/_Qcom/scm/QcomPas.cpp        the parameterised PAS/PIL loader
+    build/dagu-qcom/QcomMdt.o           package/_Qcom/scm/QcomMdt.c          the ELF phdr/metadata reader
+    build/dagu-qcom/QcomSmem.o          package/_Qcom/ipc/QcomSmem.c         the shared-memory partition walk
+    build/dagu-qcom/QcomSmp2p.o         package/_Qcom/ipc/QcomSmp2p.c        the SMP2P mailbox pair
+    build/dagu-qcom/QcomGlink.o         package/_Qcom/ipc/QcomGlink.c        the GLINK FIFO/channel layer
+    build/dagu-qcom/QcomQmp.o           package/_Qcom/ipc/QcomQmp.c          the QMP mailbox/queue
+    build/dagu-qcom/IoSmmuPgtable.o     package/_Qcom/smmu/IoSmmuPgtable.cpp ARMv8 4K LPAE stage-1 page-table engine & auditor
+    build/dagu-qcom/QcomAppsSmmu.o      package/_Qcom/smmu/QcomAppsSmmu.cpp  single-authority SM8250 Apps SMMU (0x15000000) controller
     build/dagu-qcom/libDaguQcom.a       (ar rcs over all seventeen)
 
 The last seven arrived with Wave 2 and belong here for the same reason the register owners
@@ -63,7 +63,7 @@ only thing this script adds is the device include roots below.
 The records put the XNU header roots on `-I` (`.`, `EXPORT_HDRS/{iokit,osfmk,bsd,...}`), and the
 osfmk C record additionally puts `.cache/xnu-work/osfmk/libsa` on `-I` -- a directory that
 carries its own `types.h`.  Every Layer 1 header includes `"types.h"` and means *ours*
-(`package/common/types.h`), not `bsd/sys/types.h` and not libsa's: a quoted include searches
+(`package/Common/types.h`), not `bsd/sys/types.h` and not libsa's: a quoted include searches
 `-iquote` roots before `-I` roots, so naming the device roots that way makes `"types.h"` resolve to
 the right file no matter where the record puts its own.  This is not theoretical -- with plain
 `-I` the GENI C units get libsa's types -- so `assert_types_h_is_ours()` runs the record's real
@@ -72,7 +72,7 @@ is ours.
 
 The gate at the end
 -------------------
-Every object is checked through package/common/gate/macho_gate.py, not through a fourth private
+Every object is checked through package/Common/gate/macho_gate.py, not through a fourth private
 copy of the nm/otool parsing: **0** `__mod_init_func` slots and **no** `__GLOBAL__sub_I_*`
 (local symbol, hence `nm -a`).  These seventeen TUs are called from probe threads that run before
 IOKit exists, so a load-time initializer is a boot-order bug, not a style issue.  The archive is
@@ -141,7 +141,7 @@ REQUIRED = (
     "qcom_geni_spi_init",
     "qcom_i2c_bus_xfer",
     "qcom_i2c_bus_init",
-    # Wave 2: SCM/PAS/MDT (package/qcom/scm) and the IPC quartet (package/qcom/ipc).
+    # Wave 2: SCM/PAS/MDT (package/_Qcom/scm) and the IPC quartet (package/_Qcom/ipc).
     # The exact spellings are the C ABI in those headers -- e.g. there is no
     # qcom_smp2p_init() and no qcom_qmp_open(), the entry points are qcom_smp2p_init_out()
     # and qcom_qmp_init() -- so a rename now fails here instead of at the kernel link.
@@ -205,7 +205,7 @@ def command_for(record, source, destination, extra):
 
 
 def assert_types_h_is_ours(record, extra, label, work):
-    """Prove `#include "types.h"` resolves to package/common/types.h, not an XNU one.
+    """Prove `#include "types.h"` resolves to package/Common/types.h, not an XNU one.
 
     Run, not reasoned about: the record's real command line (`-I` roots, defines, arch) over a
     one-line probe, with `-M`, and the dependency list is the answer.  A shadowed types.h is not
@@ -249,7 +249,7 @@ def main():
     tree = Path.cwd()
     device_env = os.environ.get("UNIXNU_DEVICE")
     if not device_env:
-        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/qcom")
+        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/_Qcom")
     device = Path(device_env).resolve()
 
     out = (args.directory or tree / "build/dagu-qcom").resolve()
@@ -257,13 +257,13 @@ def main():
 
     # -iquote, so this list is consulted before the record's -I roots: see the module docstring.
     includes = [
-        "-iquote", str(device / "package/common"),
-        "-iquote", str(device / "package/common/mmio"),
-        "-iquote", str(device / "package/common/fs"),
-        "-iquote", str(device / "package/qcom"),
-        "-iquote", str(device / "package/qcom/scm"),
-        "-iquote", str(device / "package/qcom/ipc"),
-        "-iquote", str(device / "package/qcom/smmu"),
+        "-iquote", str(device / "package/Common"),
+        "-iquote", str(device / "package/Common/mmio"),
+        "-iquote", str(device / "package/Common/fs"),
+        "-iquote", str(device / "package/_Qcom"),
+        "-iquote", str(device / "package/_Qcom/scm"),
+        "-iquote", str(device / "package/_Qcom/ipc"),
+        "-iquote", str(device / "package/_Qcom/smmu"),
         "-iquote", str(device / "package"),
     ]
 
@@ -277,7 +277,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="dagu-qcom-probe-") as work:
             assert_types_h_is_ours(records[label], flags + includes, label, Path(work))
 
-    qcom = device / "package/qcom"
+    qcom = device / "package/_Qcom"
     plan = [(CXX_SOURCES, qcom, records["C++"], CXX_FLAGS),
             (C_SOURCES, qcom, records["C"], C_FLAGS)]
     for sources, root, _record, _flags in plan:
@@ -303,10 +303,10 @@ def main():
     subprocess.run(["xcrun", "ar", "rcs", str(archive), *[str(obj) for obj in objects]],
                    check=True)
 
-    # One gate module for every module in the tree: package/common/gate/macho_gate.py. Imported
+    # One gate module for every module in the tree: package/Common/gate/macho_gate.py. Imported
     # from the device checkout being built, after --directory is resolved, so the gate that runs
     # belongs to this tree and not to whichever checkout happens to be first on sys.path.
-    sys.path.insert(0, str(device / "package/common/gate"))
+    sys.path.insert(0, str(device / "package/Common/gate"))
     import macho_gate
 
     for obj in objects:

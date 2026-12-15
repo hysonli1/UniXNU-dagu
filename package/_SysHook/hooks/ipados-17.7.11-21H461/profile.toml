@@ -1,0 +1,53 @@
+# SysHook 构建期 profile：iPadOS 17.7.11 (21H461)，设备 dagu（Xiaomi Pad 5 Pro 12.4）。
+#
+# 这是 compose-hooks.py 的**唯一 OS 身份真源**：目录名、board.toml [board].os_profile 与这里的
+# os_name 三者必须逐字一致，否则编排器在写任何字节前就报错中止（跨 OS 复用同一个脚本，不允许
+# 用错 profile 把另一个 OS 的 launchd 缓存签出来）。
+schema_version = 1
+os_name = "ipados-17.7.11-21H461"
+
+# 内核侧页大小：detached CodeDirectory 的 page_shift=12，与 build_detached_codesig 一致。
+page_size = 4096
+page_shift = 12
+
+# 官方仓库只读引用（设备专属文件禁止进 UniXNU/）。单元声明里的 `{unixnu}/...` 用它解析。
+unixnu_dir = "../UniXNU"
+
+# payload 自带的 Apple 信任库；owner 模块由 scripts/dagu/build-dagu-owner-trust.py --manifest
+# build/hooks/hooks-trust.json 重新生成为 build/hooks/owner-trust.bundle（绝不覆写 ../UniXNU/build）。
+base_trust_bundle = ".cache/firmware/ipsw-21H461-trust.bundle"
+
+# 第 29 条：运行时 hook 清单，落盘 /private/var/ngpu/hooks.manifest（未挂载的 ngpu 根）。
+addon_manifest_entry = "hooks.manifest"
+addon_manifest_mode = 0o644
+
+# NGPUADD2 addon 体积红线（压缩后）。28 MiB 是 160 MiB payload FAT 的可分配余量约束：
+# addon 超过 28 MiB 时 mcopy 会先把 FAT 写爆，所以这里在打包前就用字节账单拦下来。
+addon_budget_mib = 28
+payload_fat_mib = 160
+
+# ---------------------------------------------------------------------------------------------
+# launchd 缓存（/System/Library/xpc/launchd.plist）——composer 独占所有权。
+# stock 的 sha256/CDHash/ident/version/flags/runtime 逐字取自 scripts/dagu/dagu-wifi-userland.py:
+# 116-126；写入前会用本脚本内置的 build_detached_codesig(page_shift=12) 重算 CDHash 自证。
+[launchd_cache]
+stock_plist = "build/dagu-wifi/stock-launchd.plist"
+stock_sha256 = "f1b99c4e3e738cb1c2622ad82f5e78cd2fbd1f88c8ced13c423aabf91b2b22eb"
+stock_cdhash = "1dceadc254af12d78ea5ac8e8c6458dfdae5470e"
+stock_ident = "launchd-b870d2bfc5324009c3e904a4506f78e102d89b2b"
+stock_version = 0x20500
+stock_flags = 0x10002
+stock_runtime = 0x000B0000
+
+# 合并后的缓存是一个普通 ad-hoc CodeDirectory：标识符沿用 Wi-Fi 阶段的名字，这样设备侧 trust 日志
+# 里 CDHash 变化只反映 plist 字节变化（一次只动一个变量）。
+merged_ident = "org.unixnu.wifi.launchd-cache"
+merged_version = 0x20400
+merged_flags = 0x2
+merged_runtime = 0
+
+# 最终 CDHash 进 owner trust bundle 时的 constraintCategory（黄金 bundle 里这一条是 0）。
+category = 0
+
+dst_plist = "xpc/launchd.plist"
+dst_sig = "xpc/launchd.plist.sig"

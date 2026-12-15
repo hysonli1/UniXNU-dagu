@@ -6,7 +6,7 @@ are exactly the three things that break a boot most quietly:
 
   1. **`CONFIG_XNU_EXTRA_LD_ARCHIVES`.** kernel.py's archive preflight only inspects keys that
      end in `_ARCHIVE` (singular) whose value ends in `.a` (kernel.py:191-193). The board's
-     force-load list is `_ARCHIVES` (plural) holding 17 `-Wl,-force_load,<path>` words inside
+     force-load list is `_ARCHIVES` (plural) holding 18 `-Wl,-force_load,<path>` words inside
      one quoted string, so every path in it is unvalidated: a stale row means `ld` fails late
      (or, worse for a weak-imported module, the feature silently never appears). This script
      checks every path exists, and that no two force-loaded archives define the same strong
@@ -74,19 +74,19 @@ def fail(message: str) -> None:
 
 
 def load_gate(device: Path):
-    """Import package/common/gate/macho_gate.py from the device checkout being checked.
+    """Import package/Common/gate/macho_gate.py from the device checkout being checked.
 
     The import happens after `--device` is resolved (not at module import), so the gate that
     runs is the one belonging to the tree under test rather than to whichever checkout this
     script was copied from.
     """
-    gate_dir = device / "package" / "common" / "gate"
+    gate_dir = device / "package" / "Common" / "gate"
     if not (gate_dir / "macho_gate.py").is_file():
         raise Failure(f"{gate_dir}/macho_gate.py is missing; the device checkout is incomplete")
     if str(gate_dir) not in sys.path:
         sys.path.insert(0, str(gate_dir))
     # A device gate must not leave build droppings in the device repo: importing the module
-    # would otherwise drop package/common/gate/__pycache__/ next to the source.
+    # would otherwise drop package/Common/gate/__pycache__/ next to the source.
     sys.dont_write_bytecode = True
     import macho_gate  # noqa: PLC0415 - deliberate late import, see docstring
 

@@ -1,0 +1,80 @@
+# 单元 1：GPU / Metal 基座（原 agx-gpuaddon-fl43.bin 的 10 条，逐字节保持）。
+#
+# upstream_mounted = true：上游 zzy-native-gpu-addon-mount.patch 已经在 bsd_init 里固定挂
+#   /private/var/ngpu/addons  -> /System/Library/Extensions
+#   /private/var/ngpu/daemons -> /System/Library/LaunchDaemons
+# 所以**不写进 hooks.manifest**（写了就是重复挂载同一对目录）；但 10 条文件仍然要进 addon。
+#
+# 来源是 ../UniXNU/build/adreno-metal-plugin/ 的真实产物，不是旧的 .bin（Phase 3 会删旧脚本和
+# 旧 .bin，声明必须指向 source of truth）。顺序与 mode 逐条对齐黄金基线前 10 条。
+[unit]
+id = "gpu-metal"
+priority = 10
+upstream_mounted = true
+
+[[files]]
+dst = "addons/NativeAdrenoMetal.bundle/Info.plist"
+src = "{unixnu}/build/adreno-metal-plugin/NativeAdrenoMetal.bundle/Info.plist"
+mode = 0o644
+
+[[files]]
+dst = "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
+src = "{unixnu}/build/adreno-metal-plugin/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
+mode = 0o755
+
+[[files]]
+dst = "addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources"
+src = "{unixnu}/build/adreno-metal-plugin/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources"
+mode = 0o644
+
+[[files]]
+dst = "addons/NativeAdrenoMetal.bundle/gpu-build.json"
+src = "{unixnu}/build/adreno-metal-plugin/NativeAdrenoMetal.bundle/gpu-build.json"
+mode = 0o644
+
+[[files]]
+dst = "addons/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib"
+src = "{unixnu}/build/adreno-metal-plugin/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib"
+mode = 0o755
+
+# 探针 daemon 的“已发布”标记：内容固定为 "1\n"（2 B），由 make-gpu-addon 当年内联写入。
+[[files]]
+dst = "addons/NativeAdrenoMetal.publish"
+inline = "1\n"
+mode = 0o644
+
+[[files]]
+dst = "bin/adrenoprobed"
+src = "{unixnu}/build/adreno-metal-plugin/adrenoprobed"
+mode = 0o755
+
+[[files]]
+dst = "daemons/com.apple.bluetoothd.plist"
+src = "{unixnu}/build/adreno-metal-plugin/com.apple.bluetoothd.plist"
+mode = 0o644
+
+[[files]]
+dst = "daemons/com.apple.iomfb_fdr_loader.plist"
+src = "{unixnu}/build/adreno-metal-plugin/com.apple.iomfb_fdr_loader.plist"
+mode = 0o644
+
+[[files]]
+dst = "daemons/org.blu-sharky.adrenoprobed.plist"
+src = "{unixnu}/build/adreno-metal-plugin/org.blu-sharky.adrenoprobed.plist"
+mode = 0o644
+
+# 三条 cat=0：从 owner Data 起的 owner 二进制，AMFI 只认 CDHash + 未分配 category 模板。
+[[trust_entries]]
+name = "NativeAdrenoMetal"
+entry = "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
+category = 0
+
+[[trust_entries]]
+name = "adrenoprobed"
+entry = "bin/adrenoprobed"
+category = 0
+
+[[trust_entries]]
+name = "libvulkan_freedreno.dylib"
+entry = "addons/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib"
+category = 0

@@ -30,7 +30,7 @@
 //
 // Logging: this module logs through TAG_CORE::CORE_POWER, the board-power sub-tag
 // package/Power/platform/DaguPlatformReset.cpp and package/Power/battery/DaguBatteryHub.cpp already open.
-// There is no battery/charging TAG_* in package/common/DebugUtil/DebugTags.def, and adding one means
+// There is no battery/charging TAG_* in package/Common/DebugUtil/DebugTags.def, and adding one means
 // editing a file outside this module's directory -- so the closest existing sub-tag is used rather than a
 // tag that does not exist, and `dagu-log-core-{i,w,e}` still controls it.
 #ifndef DAGU_CHARGING_H

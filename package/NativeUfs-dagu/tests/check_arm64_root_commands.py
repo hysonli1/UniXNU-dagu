@@ -60,7 +60,7 @@ SECTIONS {
     common=[compiler,'--target=aarch64-none-elf','-O2','-ffreestanding','-fno-builtin','-nostdinc++',
             '-fno-exceptions','-fno-rtti','-fno-stack-protector','-mgeneral-regs-only',
             '-fno-strict-aliasing','-Wall','-Wextra','-Werror','-Wno-unused-function',
-            # package/common/types.h: the production headers use UINT*/UINTN/CHAR8.
+            # package/Common/types.h: the production headers use UINT*/UINTN/CHAR8.
             '-I',str(out),'-I',str(source.parents[1]/'common')]
     subprocess.run([compiler,'--target=aarch64-none-elf','-c',str(source/'RootCommandsArm64.S'),
                     '-o',str(out/'entry.o')],check=True)

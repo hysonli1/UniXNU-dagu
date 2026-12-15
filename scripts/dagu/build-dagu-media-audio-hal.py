@@ -48,7 +48,7 @@ if not (ROOT / "package/Media/Audio/board/DaguAudioAbi.h").is_file():
 
 HAL = ROOT / "hal/DaguAudioPlugIn.c"
 PLIST = ROOT / "hal/Info.plist"
-INCLUDES = [ROOT / "package/common", ROOT / "package/Media/Audio/board"]
+INCLUDES = [ROOT / "package/Common", ROOT / "package/Media/Audio/board"]
 
 
 def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:

@@ -10,7 +10,7 @@
 // Step 1 adds the control mirror (ICL/FCC/CC/override bytes) to that same pass: observing the
 // programming must not change it.
 //
-// The arbiter is package/qcom/spmi/DaguSpmiV5.h/.cpp: ONE shared bus (one mapping, one transaction
+// The arbiter is package/_Qcom/spmi/DaguSpmiV5.h/.cpp: ONE shared bus (one mapping, one transaction
 // lock, one PPID->APID search) that this reader, Buttons, Power/charging and Power/rtc all run
 // through. It used to map its own copy of core/cnfg/obsrvr and walk the PPID->APID table itself, which
 // is how it ended up disagreeing with Buttons about the "cnfg" size and racing Buttons' key poll on the
@@ -32,8 +32,8 @@
 #include "DebugUtil/DebugUtil.h"
 #include "DaguPmicPower.h"
 #include "DaguPmicPowerCore.h"
-// package/qcom/spmi: the one shared SPMI v5 arbiter bus (mapping, transaction lock, PPID->APID search).
-#include "qcom/spmi/DaguSpmiV5.h"
+// package/_Qcom/spmi: the one shared SPMI v5 arbiter bus (mapping, transaction lock, PPID->APID search).
+#include "_Qcom/spmi/DaguSpmiV5.h"
 
 namespace {
 
@@ -74,7 +74,7 @@ VOID resolvePeripheral(UINT32 ppid, INT32 *apid, UINT8 *owner)
 }
 
 /* 0 = not initialised, 1 = shared bus up and APIDs resolved, <0 = this arbiter cannot serve us. The
- * shared bus's mappings live for the boot (package/qcom/spmi/DaguSpmiV5.cpp never releases them). */
+ * shared bus's mappings live for the boot (package/_Qcom/spmi/DaguSpmiV5.cpp never releases them). */
 volatile INT32 gStage = 0;
 INT32 gChgrApid = -1;
 INT32 gDcdcApid = -1;
@@ -127,7 +127,7 @@ extern "C" BOOL dagu_pmic_power_init(VOID)
     openLogMasks();
 
     /* The four windows, the v5 check, the APID count and the transaction lock are the shared bus's
-     * (package/qcom/spmi/DaguSpmiV5.cpp): mapped once for the boot, so there is nothing here to map or
+     * (package/_Qcom/spmi/DaguSpmiV5.cpp): mapped once for the boot, so there is nothing here to map or
      * release. NULL means absent / not v5 / an APID count that cannot be walked. */
     DaguSpmiV5Bus *bus = daguSpmiV5SharedBus();
     if (bus == NULL) {

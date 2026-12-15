@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* qpnp-smb5 (PM8150B) charger state for dagu (Xiaomi Pad 5 Pro 12.4, SM8250-AC "kona", iPadOS
  * 17.7.11-21H461): the register map and the pure decode. No IOKit, no MMIO here -- DaguPmicPower.cpp
- * reads through package/qcom/spmi/DaguSpmiV5.h's one shared arbiter bus, and a host test can drive
+ * reads through package/_Qcom/spmi/DaguSpmiV5.h's one shared arbiter bus, and a host test can drive
  * dagu_smb5_decode() and dagu_smb5_decode_ctrl() without a device.
  *
  * Where the charger state lives (all read-only, SPMI observer channels):
@@ -31,7 +31,7 @@
  * That stopped being true when Power/charging and Power/rtc grew their own copies: four modules then
  * disagreed about the "cnfg" window size (0x1000 here and in Buttons, 0x26000 in the device tree) and
  * two of them searched the PPID->APID table independently while both reading the same observer
- * channel -- the board's `perr=4`. They all go through package/qcom/spmi/DaguSpmiV5.h now, which owns
+ * channel -- the board's `perr=4`. They all go through package/_Qcom/spmi/DaguSpmiV5.h now, which owns
  * the window layout, the command encoding and the transaction lock, so this header keeps only the
  * smb5 register map and the decode. */
 #ifndef DAGU_PMIC_POWER_CORE_H
@@ -40,15 +40,15 @@
 #include "types.h"
 #include "DaguBatteryTypes.h"
 
-/* ---- the arbiter itself lives in package/qcom/spmi/DaguSpmiV5.h ----------------------
+/* ---- the arbiter itself lives in package/_Qcom/spmi/DaguSpmiV5.h ----------------------
  * Window bases and sizes, the channel geometry, the command encoding, the STATUS bits and the
  * PPID->APID table all have exactly one definition there (asserted against the device tree and the
- * kernel driver by package/qcom/spmi/tests). What this header needs from that side is one number: the
+ * kernel driver by package/_Qcom/spmi/tests). What this header needs from that side is one number: the
  * encoding of a PPID, which daguSpmiV5Ppid(sid, peripheralAddress) computes.
  *
  * DaguPmicPower.cpp does not map a window and does not search the arbiter's table any more either: it
  * asks daguSpmiV5SharedBus() / daguSpmiV5SharedFindApid() for both. */
-#include "qcom/spmi/DaguSpmiV5.h"
+#include "_Qcom/spmi/DaguSpmiV5.h"
 
 
 

@@ -6,7 +6,7 @@
 #include <vector>
 #include <utility>
 #include "../SmmuTakeover.h"
-#include "qcom/smmu/QcomAppsSmmu.h"
+#include "_Qcom/smmu/QcomAppsSmmu.h"
 
 namespace {
 

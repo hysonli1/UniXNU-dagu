@@ -17,10 +17,10 @@
  * SE_I2C_SCL_COUNTERS (0x278) reads back as unset -- the fallback DualKtz8866.cpp proved on this
  * board, now in the one shared place instead of three.
  *
- * Who owns each register access, after Wave 1: package/qcom/clk votes 0x52008 (set-only, so this
- * file cannot gate off a neighbouring serial engine), package/qcom/pinctrl muxes the four pins
+ * Who owns each register access, after Wave 1: package/_Qcom/clk votes 0x52008 (set-only, so this
+ * file cannot gate off a neighbouring serial engine), package/_Qcom/pinctrl muxes the four pins
  * (writing ctl[9:0] only, so the egpio/reserved state above bit 9 survives), and
- * package/qcom/geni moves the bytes. The hand-written waitTransfer/quiesce copies and the
+ * package/_Qcom/geni moves the bytes. The hand-written waitTransfer/quiesce copies and the
  * __has_include fallback onto package/Backlight's GENI header are gone: one transaction is one
  * bounded call.
  *
@@ -34,18 +34,18 @@
  *   - GCC enable bits, drivers/clk/qcom/gcc-kona.c (all through enable_reg 0x52008):
  *     gcc_qupv3_wrap1_s5_clk BIT(27), gcc_qupv3_wrap0_s0_clk BIT(10),
  *     wrap1 core_2x/core BIT(18)/BIT(19), wrap0 core_2x/core BIT(9)/BIT(8), plus the
- *     wrapper AHB votes documented in package/qcom/clk/KonaClkTable.h.
+ *     wrapper AHB votes documented in package/_Qcom/clk/KonaClkTable.h.
  *   - Register map, drivers/power/supply/qcom/bq27z561_fg_dagu.c:110-131.
  */
 #include "DaguFuelGauge.h"
 #include "DaguFuelGaugeCore.h"
 #include "DebugUtil/DebugUtil.h"
 
-/* The three shared authorities this file delegates to (package/qcom on the include path; a build
- * that stages these sources passes -I <device>/package/qcom -I <device>/package/common/mmio). */
-#include "qcom/clk/QcomClk.h"
-#include "qcom/geni/QcomGeniI2cBus.h"
-#include "qcom/pinctrl/QcomTlmm.h"
+/* The three shared authorities this file delegates to (package/_Qcom on the include path; a build
+ * that stages these sources passes -I <device>/package/_Qcom -I <device>/package/Common/mmio). */
+#include "_Qcom/clk/QcomClk.h"
+#include "_Qcom/geni/QcomGeniI2cBus.h"
+#include "_Qcom/pinctrl/QcomTlmm.h"
 
 #include <IOKit/IOLib.h>
 
@@ -54,7 +54,7 @@ namespace {
 constexpr UINT32 kGccVote = QCOM_GCC_APCS_CLOCK_BRANCH_ENA_VOTE;
 /* Every branch both engines need, and nothing else: wrap1's four fabric branches plus SE13
  * (qup13, s5) and wrap0's four fabric branches plus SE0 (qup0, s0), all out of
- * package/qcom/clk/KonaClkTable.h (gcc-kona.c enable_reg 0x52008). Bit for bit the pre-Wave-1
+ * package/_Qcom/clk/KonaClkTable.h (gcc-kona.c enable_reg 0x52008). Bit for bit the pre-Wave-1
  * DAGU_VOTE_WRAP1_FG | DAGU_VOTE_WRAP0_FG; the static_assert keeps a rename in the table from
  * dropping one of the eight. */
 constexpr UINT32 kFuelGaugeVote = QCOM_GCC_VOTE_WRAP1_FABRIC | QCOM_GCC_VOTE_WRAP1_S5 |

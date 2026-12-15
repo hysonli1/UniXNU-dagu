@@ -19,7 +19,7 @@
  *
  * Build (macOS):
  *   clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
- *       -I package/common -I package/Audio/board -I package/Audio/dsp \
+ *       -I package/Common -I package/Audio/board -I package/Audio/dsp \
  *       package/Audio/tests/audio_stream_test.cpp package/Audio/dsp/DaguAudioStream.cpp */
 #include "DaguAudioStream.h"
 #include "DaguAudioAbi.h"

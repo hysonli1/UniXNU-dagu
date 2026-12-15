@@ -5,7 +5,7 @@
  * (scmCall, cleanToPoc, zapLoad, leaveSecure) and matched to dagu's stock DT
  * pil_gpu_region@0x8681a000 (+0x2000, no-map).
  *
- * The PAS sequence itself now lives in package/qcom/scm - QcomMdt parses the embedded ELF32,
+ * The PAS sequence itself now lives in package/_Qcom/scm - QcomMdt parses the embedded ELF32,
  * QcomPas runs it with kQcomPasZapPolicy, QcomScm issues the single SMC instruction - so this file
  * only the GPU half:
  *   3. SCM PAS 13: PAS_INIT_IMAGE, PAS_MEM_SETUP (relocatable image only), the pieces copied into
@@ -22,11 +22,11 @@
 #include "DebugUtil/DebugUtil.h"
 
 /* The shared PAS base. This TU is built by scripts/dagu/dagu-gpu-kernel.py, whose include set is
- * package/common + the Adreno650 directories; the base is reached relatively so adding it does not
+ * package/Common + the Adreno650 directories; the base is reached relatively so adding it does not
  * change that script (and so the archive stays free of qcom/scm objects: Batch B builds them into
  * libDaguQcom.a, which the kernel force-loads once). */
-#include "../../../qcom/scm/QcomMdt.h"
-#include "../../../qcom/scm/QcomPas.h"
+#include "../../../_Qcom/scm/QcomMdt.h"
+#include "../../../_Qcom/scm/QcomPas.h"
 
 #ifdef DAGU_GPU_KERNEL
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"

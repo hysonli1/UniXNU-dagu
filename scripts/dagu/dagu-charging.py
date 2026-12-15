@@ -12,7 +12,7 @@ M5 is the safe-current-raise + software JEITA driver for the PM8150B (SMB5) char
                          PPIDs to APIDs, proves EE0 ownership, runs one SPMI observer pass per cycle
                          and hands the plan to that same executor.
 
-Both the SPMI constants and the byte transfer path now come from package/qcom/spmi/DaguSpmiV5.h --
+Both the SPMI constants and the byte transfer path now come from package/_Qcom/spmi/DaguSpmiV5.h --
 the one shared v5 arbiter in this tree -- so this archive owns no arbiter arithmetic. That header also
 enforces the write gate (`ownerEe == 0` before a byte reaches the FIFO), which is the second half of
 the red line the module's own transport checks.
@@ -30,7 +30,7 @@ Three entry points, all plain C so the archive links without C++ mangling:
 The pack temperature is no longer a cross-package weak import. It is the HWMonitor value slot
 `power.battery.temp_deci_c` that package/Power/battery publishes, read through
 hw_mon_read_i64_fresh() with a 10 s window (DaguChargingCore.h). So this archive now *imports*
-_hw_mon_read_i64_fresh from the HWMonitor core in package/common and the old
+_hw_mon_read_i64_fresh from the HWMonitor core in package/Common and the old
 _dagu_sensor_get_battery_temp_dc hook is gone: a build without the battery stack answers ENOENT and the
 core falls back to its conservative 1500 mA temp-na row instead of guessing.
 
@@ -74,7 +74,7 @@ SOURCES = ["DaguCharging.cpp"]
 REQUIRED = ["_dagu_charging_init", "_dagu_charging_tick", "_dagu_chg_handle_command"]
 
 # The temperature path, in both directions. This archive must *import* the HWMonitor freshness read (the
-# monitor core lives in package/common and is force-loaded before it) and must not mention the old
+# monitor core lives in package/Common and is force-loaded before it) and must not mention the old
 # cross-package weak hook at all -- a stale copy of that declaration is exactly the coupling the
 # package/Power/battery split removed.
 TEMP_IMPORT = "_hw_mon_read_i64_fresh"
@@ -166,8 +166,8 @@ def main():
     for name in SOURCES:
         if not (charging / name).is_file():
             raise SystemExit(f"charging source missing: {charging / name}")
-    if not (device / "package/qcom/spmi/DaguSpmiV5.h").is_file():
-        raise SystemExit("package/qcom/spmi/DaguSpmiV5.h missing; the SPMI byte path is shared")
+    if not (device / "package/_Qcom/spmi/DaguSpmiV5.h").is_file():
+        raise SystemExit("package/_Qcom/spmi/DaguSpmiV5.h missing; the SPMI byte path is shared")
 
     record_path = tree / CXX_RECORD
     if not record_path.is_file():
@@ -176,12 +176,12 @@ def main():
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h", and the
-    # shared arbiter as "qcom/spmi/DaguSpmiV5.h" from package/. The module's own two headers come from
+    # types.h resolves as "types.h" from package/Common, the logger as "DebugUtil/DebugUtil.h", and the
+    # shared arbiter as "_Qcom/spmi/DaguSpmiV5.h" from package/. The module's own two headers come from
     # its directory.
     includes = []
     for path in (device / "package",
-                 device / "package/common",
+                 device / "package/Common",
                  device / "package/Power/charging"):
         includes += ["-I", str(path)]
 
@@ -219,7 +219,7 @@ def main():
     # The temperature read must be an import from the HWMonitor core: a defined copy here would compile,
     # link -- and read a registry nobody ever publishes into.
     if symbol_type(listing, TEMP_IMPORT) not in ("U", "w"):
-        raise SystemExit(f"{ARCHIVE_NAME} must import {TEMP_IMPORT} (package/common owns the monitor "
+        raise SystemExit(f"{ARCHIVE_NAME} must import {TEMP_IMPORT} (package/Common owns the monitor "
                          f"core); nm says type '{symbol_type(listing, TEMP_IMPORT) or 'absent'}'")
     # ...and the old package/Sensors hook must be gone in both directions: not imported (a leftover weak
     # import would silently read the hub's snapshot again) and not defined (a copy here would be a second

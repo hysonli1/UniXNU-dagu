@@ -12,7 +12,7 @@
  *   - services/DaguVideoSurface.h           —— IOSurface 映射/标脏/NV12 逐行拷贝
  *   - codec/AnnexBConverter.h               —— avcC/hvcC 解析与帧转换
  *
- * 编码约束（AGENTS.md §3.1）：只依赖 package/common/types.h 的宽度类型；
+ * 编码约束（AGENTS.md §3.1）：只依赖 package/Common/types.h 的宽度类型；
  * 无 STL、无异常、无 RTTI、无静态构造器（全类 POD + 平凡默认构造）。
  *
  * ── ring 几何（本文件实现的唯一公式，逐字来自 spec §1.2）───────────────

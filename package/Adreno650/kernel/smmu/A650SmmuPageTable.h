@@ -3,7 +3,7 @@
  *
  * Wave 3 W3-1：底层 4K 3-level LPAE 描述符编码/解码、索引运算、共享 L1 子树保护、
  * 2 MiB Block 拆分、空 L3 延迟回收、失败毒化（poisoned_）与带读预算的物理图审计
- * （IoSmmuAudit）统一委托给共享层 package/qcom/smmu/IoSmmuPgtable.{h,cpp}（libDaguQcom.a）。
+ * （IoSmmuAudit）统一委托给共享层 package/_Qcom/smmu/IoSmmuPgtable.{h,cpp}（libDaguQcom.a）。
  *
  * 本类保留 GPU 专属集成：
  *   - A650PtPool（256 KiB 非缓存 chunk 池）+ 自持 owned_pool_ 兼容旧构造用法；
@@ -15,7 +15,7 @@
 #define DAGU_GPU_A650_SMMU_PAGE_TABLE_H
 #include "A650PtPool.h"
 #include "GpuTypes.h"
-#include "../../../qcom/smmu/IoSmmuPgtable.h"
+#include "../../../_Qcom/smmu/IoSmmuPgtable.h"
 
 namespace dagu_gpu {
 

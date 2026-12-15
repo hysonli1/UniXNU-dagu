@@ -33,7 +33,7 @@
 #include <cstdio>
 
 /* The real registry: the temperature the charger reads is a HWMonitor value slot now, so the freshness
- * cases below run against package/common/hwmonitor/core/HwMonRegistry.cpp (linked into this binary) and its
+ * cases below run against package/Common/hwmonitor/core/HwMonRegistry.cpp (linked into this binary) and its
  * injectable clock -- not against a mock and not against a sleep. */
 #include "hwmonitor/core/HwMonRegistry.h"
 

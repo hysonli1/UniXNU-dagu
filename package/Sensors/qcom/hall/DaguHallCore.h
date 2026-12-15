@@ -10,7 +10,7 @@
  *
  * The switches are ACTIVE_LOW with a bias-pull-up: a closed lid / engaged stand pulls its pin
  * to 0. Both live in the TLMM north bank (pinctrl@f000000 + 0x900000, see
- * package/qcom/pinctrl/QcomTlmm.h): GPIO 110 = lid, GPIO 121 = tablet mode.
+ * package/_Qcom/pinctrl/QcomTlmm.h): GPIO 110 = lid, GPIO 121 = tablet mode.
  *
  * Like package/Power/DaguPowerDispatch.h this is a C++ header (the inline helpers use
  * nullptr/true/false); every consumer is a .cpp collector or a host test, never a .c file.

@@ -9,7 +9,7 @@
 #                                    sample structs DaguPowerSource was proven against.
 #
 #   2. tests/battery_hub_test.cpp    DaguBatteryHubCore.h against the **real** HwMonRegistry
-#                                    (package/common/hwmonitor/core/HwMonRegistry.cpp is linked into the
+#                                    (package/Common/hwmonitor/core/HwMonRegistry.cpp is linked into the
 #                                    binary, not mocked): the eight value slots, the group/level table,
 #                                    the BASIC-vs-DETAIL mask contract, the freshness window charging
 #                                    reads (`power.battery.temp_deci_c` fresh at 9 s, ESTALE at 11 s
@@ -29,7 +29,7 @@ set -eu
 
 BATTERY=$(cd "$(dirname "$0")/.." && pwd -P)
 REPO=$(cd "$BATTERY/../../.." && pwd -P)  # package/Power/battery -> repo root
-MON="$REPO/package/common/hwmonitor"
+MON="$REPO/package/Common/hwmonitor"
 CXX=${CXX:-clang++}
 OUT=${TMPDIR:-/tmp}/dagu-battery-host-tests.$$
 rm -rf "$OUT"
@@ -47,9 +47,9 @@ fi
 
 COMMON_FLAGS="-Wall -Wextra -Werror"
 SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
-# package: "qcom/spmi/DaguSpmiV5.h" as the PMIC core includes it; common: "types.h" and
+# package: "_Qcom/spmi/DaguSpmiV5.h" as the PMIC core includes it; common: "types.h" and
 # "hwmonitor/HWMonitor.h"; battery: this module's own headers ("DaguBatteryTypes.h", "fuel/...", ...).
-INCLUDES="-I$REPO/package -I$REPO/package/common -I$BATTERY"
+INCLUDES="-I$REPO/package -I$REPO/package/Common -I$BATTERY"
 
 CHECKS=0
 

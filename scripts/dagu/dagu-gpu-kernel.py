@@ -72,7 +72,7 @@ def main():
     tree = Path.cwd()
     device_env = os.environ.get("UNIXNU_DEVICE")
     if not device_env:
-        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/common")
+        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/Common")
     device = Path(device_env).resolve()
 
     record_path = tree / CXX_RECORD
@@ -133,7 +133,8 @@ def main():
                 "-I", str(gpu / "kernel/irq"), "-I", str(gpu / "kernel/zap"),
                 "-I", str(gpu / "services"), "-I", str(gpu / "services/bo"),
                 "-I", str(gpu / "diag"),
-                "-I", str(device / "package/common"),
+                "-I", str(device / "package"),
+                "-I", str(device / "package/Common"),
                 "-I", str(kit), "-I", str(adreno_kit)]
     flags = ["-DDAGU_GPU_KERNEL=1"] + includes
     objects = []

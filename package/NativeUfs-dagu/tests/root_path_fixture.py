@@ -17,7 +17,7 @@ import zlib
 
 
 def build_library(source, out, verified_root, openssl):
-    # RootPathBridge.cpp pulls in the production headers, which include package/common/types.h.
+    # RootPathBridge.cpp pulls in the production headers, which include package/Common/types.h.
     common = source.parents[1] / 'common'
     objects = []
     for name in ('src/verified_root.c', 'tests/openssl_provider.c'):

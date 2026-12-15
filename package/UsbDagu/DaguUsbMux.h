@@ -51,7 +51,7 @@
  *     measured), but dagu_tcp_checksum()/dagu_tcp_checksum_pseudo() implement the real
  *     one's-complement sum for the day the host starts checking.
  *
- * Naming/type rules: D-019 only (package/common/types.h), no globals, no constructors.
+ * Naming/type rules: D-019 only (package/Common/types.h), no globals, no constructors.
  */
 #ifndef DAGU_USB_MUX_H
 #define DAGU_USB_MUX_H

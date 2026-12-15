@@ -10,7 +10,7 @@
  *   - services/VtParavirtWire.h                                —— vtpv 头 / para / bplist / AVCC / 分片
  *   - refs/.../QcomIris/kernel/VtHost.cpp                       —— 实际路由顺序与错误码（,ver=6，差异以 spec 为准）
  *
- * 编码约束（AGENTS.md §3.1）：只依赖 package/common/types.h 的宽度类型；无 STL、无异常、无 RTTI、
+ * 编码约束（AGENTS.md §3.1）：只依赖 package/Common/types.h 的宽度类型；无 STL、无异常、无 RTTI、
  * 无堆分配、无静态构造器（全类 POD 成员 + Init() 显式初始化）。缓冲一律由调用方提供
  * （VtParavirtScratch），因此 sizeof(VtParavirtCore) ≈ 25 KiB；对象由 IOMalloc() 承载
  * （VtParavirtService.cpp），不占 XNU 的 16 KiB 类体/内核栈预算。

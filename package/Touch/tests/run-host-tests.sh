@@ -6,7 +6,7 @@
 # Three gates:
 #
 #   1. tests/touch_test.cpp linked against the real Hx83121.c and the real QcomGeniSpi.c +
-#      QcomGeniSe.c (package/qcom/geni), over a register-level model of the QPUV3 serial engine in
+#      QcomGeniSe.c (package/_Qcom/geni), over a register-level model of the QPUV3 serial engine in
 #      FIFO mode with an HX83121A register bank behind it, built with
 #      -fsanitize=address,undefined. The suite pins the frame layout on the wire (F3 read phases,
 #      F2 write phases, the 4-byte little-endian address latch, the read-control write, the 71-byte
@@ -29,10 +29,10 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 TOUCH=$(cd "$HERE/.." && pwd -P)
 PKG=$(cd "$TOUCH/.." && pwd -P)            # package
-COMMON="$PKG/common"
+COMMON="$PKG/Common"
 MMIO="$COMMON/mmio"
-GENI="$PKG/qcom/geni"
-QCOMCOMMON="$COMMON/qcom"
+GENI="$PKG/_Qcom/geni"
+QCOMCOMMON="$PKG/_Qcom"
 CXX=${CXX:-clang++}
 CC=${CC:-clang}
 OUT=${TMPDIR:-/tmp}/dagu-touch-host-tests.$$
@@ -54,8 +54,8 @@ fi
 COMMON_FLAGS="-Wall -Wextra -Werror -O1"
 CXX_FLAGS="$COMMON_FLAGS -fno-exceptions -fno-rtti -std=c++20"
 CC_FLAGS="$COMMON_FLAGS -std=c11"
-# -I$PKG is what makes Hx83121.h's "qcom/geni/QcomGeniSpi.h" resolve exactly as it does in the
-# kernel build; -I$MMIO mirrors package/qcom/pinctrl's "mmio/DaguMmio.h" search the same way.
+# -I$PKG is what makes Hx83121.h's "_Qcom/geni/QcomGeniSpi.h" resolve exactly as it does in the
+# kernel build; -I$MMIO mirrors package/_Qcom/pinctrl's "mmio/DaguMmio.h" search the same way.
 INCLUDES="-I$PKG -I$COMMON -I$MMIO -I$GENI -I$QCOMCOMMON -I$TOUCH"
 SOURCES="$TOUCH/Hx83121.c $GENI/QcomGeniSe.c $GENI/QcomGeniSpi.c"
 

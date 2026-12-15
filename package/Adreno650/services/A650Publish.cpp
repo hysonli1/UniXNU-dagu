@@ -31,9 +31,12 @@
 #include <kern/task.h>                          /* task_pid()                    —— kern/task.h:1261 */
 #include <mach/mach_time.h>                     /* mach_absolute_time()          —— mach_time.h:55 */
 #include <kern/clock.h>                         /* absolutetime_to_nanoseconds() —— clock.h:242 */
-/* HWMonitor v3（package/common/hwmonitor）：`gpu.*` 只读节点的注册门面。注册而不是新增
+/* HWMonitor v3（package/Common/hwmonitor）：`gpu.*` 只读节点的注册门面。注册而不是新增
  * sysctl OID —— HWMonitor 核心不认识 GPU，本服务也不认识 HWMonitor 的消费者。 */
 #include "hwmonitor/HWMonitor.h"
+/* OS-coupled Metal plugin names and sandbox whitelist (package/_SysHook profiles)：同一个
+ * IORegistry 实例在 AGXAccelerator.cpp 与这里两处发布，属性值只有这一份真源。 */
+#include "_SysHook/SysHook.h"
 /* v116：退休线程与等待者的阻塞原语（assert_wait_timeout / thread_block /
  * kernel_thread_start / IOLockSleep）。风格照 cp/A650Submit.cpp 的 FenceSleepOnce。 */
 #include <kern/sched_prim.h>                    /* assert_wait_timeout / thread_block */
@@ -1534,15 +1537,10 @@ Result PublishAccelerator(GpuDevice *device)
              * "not registry member at registerService()"（该实例当时还不是注册表成员）。 */
             if (agx && agx->init() && agx->attach(IOService::getPlatform())) {
                 agx->setName("AGXAccelerator");
-                agx->setProperty("MetalPluginName", "NativeAdrenoMetal");
-                agx->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+                agx->setProperty("MetalPluginName", dagu_syshook_gpu_metal_plugin_name());
+                agx->setProperty("MetalPluginClassName", dagu_syshook_gpu_metal_plugin_class());
                 agx->setProperty("NativeSandboxGrantProcess",
-                                 "backboardd,SpringBoard,MobileSafari,com.apple.WebKit,InputUI,MobileSlideShow,"
-                                 "Preferences,iconservicesagen,PosterBoard,PridePosterExten,CollectionsPoste,"
-                                 "AegirPoster,KaleidoscopePost,PhotosPosterProv,UnityPosterExten,GradientPosterEx,"
-                                 "EmojiPosterExten,WidgetRenderer_D,MTLCompilerServi,chronod,"
-                                 "PhotosUIService,Spotlight,MobileNotes,MobileTimer,MobileCal,Weather,Files,Maps,"
-                                 "Books,Music,Tips,Reminders,Contacts,Shortcuts");
+                                 dagu_syshook_sandbox_clients(SYSHOOK_ROLE_GPU));
                 agx->setProperty("AGXAccelerator", kOSBooleanTrue);
                 agx->registerService();
                 gAgxService = agx;

@@ -32,7 +32,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-# The same record package/common, NativeUfs-dagu and every kit compile reuses.
+# The same record package/Common, NativeUfs-dagu and every kit compile reuses.
 CXX_RECORD = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
 
 # Warnings-as-errors, minus the four the pinned XNU headers themselves trip (the kernel build
@@ -69,7 +69,7 @@ HEADERS = [
     # guard and no kernel half, so the same file the host tests build is the one linked here.
     "DaguUsbMux.h",
 ]
-# The HWMonitor family (v3, package/common/hwmonitor) lives in libDaguCommon.a now: it is
+# The HWMonitor family (v3, package/Common/hwmonitor) lives in libDaguCommon.a now: it is
 # compiled and gated by scripts/dagu/dagu-common.py and reaches the kernel through the
 # force-loaded A650 carrier. Compiling it here as well would define every `hw_mon_*` /
 # `dagu_hud_*` symbol twice, so this archive only carries the console.
@@ -167,8 +167,8 @@ def main():
     if device is None:
         raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/UsbDagu")
     usb_dir = device / "package/UsbDagu"
-    board_dir = device / "package/board/dagu"
-    common_dir = device / "package/common"
+    board_dir = device / "package/Board/dagu"
+    common_dir = device / "package/Common"
 
     missing = [name for name in SOURCES + EARLY_CLASS_SOURCES + HEADERS
                if not (usb_dir / name).is_file()]
@@ -177,7 +177,7 @@ def main():
     board_missing = [name for name in BOARD_SOURCES + BOARD_HEADERS
                      if not (board_dir / name).is_file()]
     if board_missing:
-        raise SystemExit(f"package/board/dagu missing: {', '.join(board_missing)}")
+        raise SystemExit(f"package/Board/dagu missing: {', '.join(board_missing)}")
     if not (common_dir / "DebugUtil/DebugUtil.h").is_file():
         raise SystemExit(f"{common_dir / 'DebugUtil/DebugUtil.h'} missing: the console logs"
                          " through DebugUtil")
@@ -204,9 +204,9 @@ def main():
     if not objcopy:
         raise SystemExit("llvm-objcopy not found (brew install llvm / MacPorts llvm-20)")
 
-    # -I the driver's own directory, package/ for "qcom/..." and "board/dagu/...",
-    # package/board/dagu for "DaguBoardCmds.h", package/common for "DebugUtil/..." and "hwmonitor/...",
-    # and package/common/DebugUtil for "DaguCmdRegistry.h".
+    # -I the driver's own directory, package/ for "_Qcom/..." and "Board/dagu/...",
+    # package/Board/dagu for "DaguBoardCmds.h", package/Common for "DebugUtil/..." and "hwmonitor/...",
+    # and package/Common/DebugUtil for "DaguCmdRegistry.h".
     includes = [
         "-I", str(usb_dir),
         "-I", str(device / "package"),
@@ -238,7 +238,7 @@ def main():
                              + (result.stdout or "")[-4000:] + (result.stderr or "")[-4000:])
         objects.append(obj)
 
-    # Gate every object through package/common/gate/macho_gate.py: DaguUsbCdc.o, DaguUsbMux.o,
+    # Gate every object through package/Common/gate/macho_gate.py: DaguUsbCdc.o, DaguUsbMux.o,
     # and DaguBoardCmds.o must carry 0 __mod_init_func slots and 0 static constructors.
     # The one exception is DaguUsbHostMarker.o, which registers its IOService subclass metaclass
     # from exactly 1 __mod_init_func slot.

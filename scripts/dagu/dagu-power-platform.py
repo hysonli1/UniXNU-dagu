@@ -105,7 +105,7 @@ def main():
                     # package/Power/platform holds DaguPowerDispatch.h; package/Power/rtc holds the
                     # clock's own two headers, and both TUs also see the package roots they include.
                     "-I", str(device / "package"),
-                    "-I", str(device / "package/common"),
+                    "-I", str(device / "package/Common"),
                     "-I", str(device / "package/Power"),
                     "-I", str(device / "package/Power/platform"),
                     "-I", str(device / "package/Power/rtc"),

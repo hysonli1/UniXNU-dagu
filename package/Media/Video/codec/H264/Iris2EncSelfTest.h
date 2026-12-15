@@ -31,7 +31,7 @@
  * is allocated on the stack beyond a few descriptors, because the kernel caller may be
  * running on a 16 KiB kernel stack.
  *
- * Freestanding C++17: "types.h" (package/common) only, no STL, no static constructors.
+ * Freestanding C++17: "types.h" (package/Common) only, no STL, no static constructors.
  */
 #ifndef DAGU_VIDEO_IRIS2ENCSELFTEST_H
 #define DAGU_VIDEO_IRIS2ENCSELFTEST_H

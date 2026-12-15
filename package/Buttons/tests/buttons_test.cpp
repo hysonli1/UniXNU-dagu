@@ -3,7 +3,7 @@
  *
  * No IOKit, no kernel, no device. Exercises every constant, bitmask, decoder, GPIO pad inspector,
  * and 3-sample debounce state machine in package/Buttons/DaguButtonsCore.h, plus end-to-end fake
- * SPMI v5 arbiter sequences linked directly against the real package/qcom/spmi/DaguSpmiV5.cpp
+ * SPMI v5 arbiter sequences linked directly against the real package/_Qcom/spmi/DaguSpmiV5.cpp
  * shared bus (the exact observer path DaguButtonsRuntime.cpp runs over on the device):
  *
  *   1. constants: PPIDs (0x008 PON, 0x0C5 GPIO6) cross-checked with daguSpmiV5Ppid(), peripheral
@@ -34,7 +34,7 @@
  * -Werror -fno-exceptions -fno-rtti -fsanitize=address,undefined). */
 #include "types.h"
 #include "DaguButtonsCore.h"
-#include "qcom/spmi/DaguSpmiV5.h"
+#include "_Qcom/spmi/DaguSpmiV5.h"
 
 #include <cstdio>
 #include <cstring>

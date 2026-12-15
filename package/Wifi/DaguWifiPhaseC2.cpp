@@ -1569,7 +1569,7 @@ VOID kernelFlush(VOID *, UINT64 pa, UINT32 bytes)
 }
 
 // Open this module's own I/W/E bits without disturbing a sibling TAG_WIFI sub-module, then let
-// dagu-log-wifi-{v,d,i,w,e} override per level -- the package/common DebugUtil v2 contract.
+// dagu-log-wifi-{v,d,i,w,e} override per level -- the package/Common DebugUtil v2 contract.
 VOID openLogBits(VOID)
 {
     constexpr UINT64 kOwn = DEBUGUTIL_SUB_BIT(WIFI_CORE);

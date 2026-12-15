@@ -54,7 +54,7 @@
 #ifndef DAGU_WIFI_PHASE_C2_H
 #define DAGU_WIFI_PHASE_C2_H
 
-// The package's own include convention (AGENTS.md §3.1): `types.h` is package/common's, found through
+// The package's own include convention (AGENTS.md §3.1): `types.h` is package/Common's, found through
 // the include path every TU of this package already carries.
 #include "types.h"
 

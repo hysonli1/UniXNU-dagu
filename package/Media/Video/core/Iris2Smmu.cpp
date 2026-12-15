@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Iris2Smmu.cpp - IRIS2 (venus_ns) Apps SMMU domain & 32-bit IOVA window over package/qcom/smmu.
+ * Iris2Smmu.cpp - IRIS2 (venus_ns) Apps SMMU domain & 32-bit IOVA window over package/_Qcom/smmu.
  *
  * All Apps SMMU MMIO, locking, SMR/CB ownership, CB programming, fault diagnostics, teardown
  * restore, and strictly per-bank localized TLBI (D1-1, D1-3, D1-5) are delegated to

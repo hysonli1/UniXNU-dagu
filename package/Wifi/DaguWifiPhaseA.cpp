@@ -38,12 +38,12 @@
 
 #include "DaguWifiPhaseA.h"
 
-// The GCC vote / branch / GDSC sequences themselves live in package/qcom/clk now. Included by
-// relative path because this TU's include set is package/common + package/Wifi in the host suite
-// and package/ + package/common + package/Wifi in the kernel archive; a path relative to this
+// The GCC vote / branch / GDSC sequences themselves live in package/_Qcom/clk now. Included by
+// relative path because this TU's include set is package/Common + package/Wifi in the host suite
+// and package/ + package/Common + package/Wifi in the kernel archive; a path relative to this
 // file resolves identically in both, and it keeps the "one authority" rule visible at the point
 // where the vote is actually cast.
-#include "../qcom/clk/QcomClk.h"
+#include "../_Qcom/clk/QcomClk.h"
 
 // The console's `wifi.phasec` forwarding target and the record `wifi.status` prints. Included here
 // (not in the header) because only this TU's kernel half calls into it.
@@ -803,7 +803,7 @@ VOID kernelSleepMs(VOID *, UINT32 ms)
 }
 
 // Open this module's own I/W/E bits without disturbing a sibling TAG_WIFI sub-module, then let
-// dagu-log-wifi-{v,d,i,w,e} override per level -- the package/common DebugUtil v2 contract.
+// dagu-log-wifi-{v,d,i,w,e} override per level -- the package/Common DebugUtil v2 contract.
 VOID openLogBits(VOID)
 {
     constexpr UINT64 kOwn = DEBUGUTIL_SUB_BIT(WIFI_CORE);

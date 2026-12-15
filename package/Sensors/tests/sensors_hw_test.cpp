@@ -4,7 +4,7 @@
  * (BQ27Z561 1S2P combine, qpnp-smb5 decode) moved to package/Power/battery/tests with the
  * collectors they belong to.
  *
- * -I package/common -I package/Sensors/qcom/hall */
+ * -I package/Common -I package/Sensors/qcom/hall */
 #include <cstdio>
 
 #include "DaguHallCore.h"

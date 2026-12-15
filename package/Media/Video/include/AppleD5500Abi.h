@@ -26,7 +26,7 @@
  * 独立的运行期校验（防止有人只改头文件不改断言）。
  *
  * ============================ 编码约束 ======================================
- * 纯 freestanding C++17：只依赖 package/common/types.h（无 STL、无异常、无 RTTI）。
+ * 纯 freestanding C++17：只依赖 package/Common/types.h（无 STL、无异常、无 RTTI）。
  * 宽度类型一律走 types.h（AGENTS.md §3.1）：UINT32/UINT8/UINT64 与反汇编里的
  * 原始宽度一一对应，结构体布局由下面的 static_assert 锁死。
  * 全文件零静态构造器：只有 enum / POD / 内联函数 / const POD 表。

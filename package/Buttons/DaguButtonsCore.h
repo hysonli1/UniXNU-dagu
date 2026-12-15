@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* The dagu's three physical keys and the pure logic around them (Xiaomi Pad 5 Pro 12.4, SM8250-AC "kona",
  * iPadOS 17.7.11-21H461). No IOKit, no registers touched here: DaguButtonsRuntime.cpp reads the PM8150
- * through package/qcom/spmi/DaguSpmiV5.h (the one shared arbiter bus, mapping and lock included), and a
+ * through package/_Qcom/spmi/DaguSpmiV5.h (the one shared arbiter bus, mapping and lock included), and a
  * host test can drive decode/debounce without a device.
  *
  * Where the keys are, and which register says so (all read-only, SPMI observer channels):
@@ -37,7 +37,7 @@
 
 /* ---- the arbiter itself is NOT described here any more -------------------------------
  * The window bases, sizes, channel geometry, command encoding and STATUS bits moved to
- * package/qcom/spmi/DaguSpmiV5.h, which is the one copy this tree shares -- and since the shared bus
+ * package/_Qcom/spmi/DaguSpmiV5.h, which is the one copy this tree shares -- and since the shared bus
  * (DaguSpmiV5.cpp) now owns the mapping and the transaction lock, this module no longer maps a window,
  * searches the PPID->APID table or arms a command itself. What is left here is the board's own facts:
  * which power-on block and which PMIC GPIO the three keys hang off, and how their bits decode.
@@ -48,7 +48,7 @@
 
 
 /* ---- the two peripherals, as PPIDs (sid << 8 | periph_id >> 8, v5 encoding; daguSpmiV5Ppid() in
- * package/qcom/spmi/DaguSpmiV5.h computes the same number from (sid, peripheral address)) ---- */
+ * package/_Qcom/spmi/DaguSpmiV5.h computes the same number from (sid, peripheral address)) ---- */
 #define DAGU_PMIC_PON_PPID          0x008U   /* PM8150 PON at 0x800: power and volume- */
 #define DAGU_PMIC_GPIO6_PPID        0x0C5U   /* PM8150 GPIO6 at 0xC00 + 6, 1-based pad: volume+ */
 

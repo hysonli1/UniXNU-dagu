@@ -503,12 +503,11 @@ BOOL runTone(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor
 
 /* ---- Phase D: `audio.hal` --------------------------------------------------------- */
 
-/* patches/xnu/dagu-audio-addon-mount.patch exports these two as plain C `int` in kernel .data:
- * they are the stage/status the audio addon union-mount recorded at boot. Weak, so a kernel
- * built without the patch still links (they then read as 0/0). D-019 exception: the ABI *is*
- * the kernel C symbol, so each declaration keeps the patch's exact `int` spelling. */
-extern "C" int dagu_audio_hal_stage __attribute__((weak_import));
-extern "C" int dagu_audio_hal_status __attribute__((weak_import));
+/* SysHook (package/_SysHook, force-loaded) owns the mount-status table that used to be the two
+ * plain C `int dagu_audio_hal_{stage,status}` globals the audio addon patch exported. One query
+ * is byte-for-byte equivalent: not found (or the archive absent) leaves 0/0. */
+extern "C" BOOL dagu_syshook_get_mount_status(const CHAR8 *name, INT32 *out_stage,
+                                              INT32 *out_status) __attribute__((weak_import));
 
 /* libDaguAudioHal.a (force-loaded by CONFIG_XNU_EXTRA_LD_ARCHIVES): the DaguAudio IOService the
  * AudioServerPlugIn opens. Weak for the same reason -- the console links either way. */
@@ -520,8 +519,11 @@ extern "C" UINT32 dagu_audio_service_client_opens(VOID) __attribute__((weak_impo
  * a cached read -- it never touches hardware, so it is safe to run at any time. */
 VOID emitHal(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx)
 {
-    const INT32 stage = (&dagu_audio_hal_stage) ? (INT32)dagu_audio_hal_stage : 0;
-    const INT32 status = (&dagu_audio_hal_status) ? (INT32)dagu_audio_hal_status : 0;
+    INT32 stage = 0;
+    INT32 status = 0;
+    if (dagu_syshook_get_mount_status != nullptr) {
+        (VOID)dagu_syshook_get_mount_status("audio.hal", &stage, &status);
+    }
     emitLine(emit, ctx, "[audio] hal mount: stage=%d status=%d\r\n", (int)stage, (int)status);
 
     const BOOL published = dagu_audio_service_published ? dagu_audio_service_published() : false;

@@ -40,7 +40,7 @@
 #include <cstdio>
 #else
 /* No header the driver may include declares this entry point, so declare the one
- * function the status lines need (same convention as package/common/hwmonitor/hud/DaguHud.cpp). */
+ * function the status lines need (same convention as package/Common/hwmonitor/hud/DaguHud.cpp). */
 extern "C" int snprintf(char *, UINTN, const char *, ...);
 #endif
 

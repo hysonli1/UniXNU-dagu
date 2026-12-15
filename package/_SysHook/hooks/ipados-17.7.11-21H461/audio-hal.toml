@@ -1,0 +1,36 @@
+# 单元 2：Audio HAL（收编原先手工 `scripts/addon-add-dir.py audio ...` 的缺口）。
+#
+# 目录 src = "audio" 相对 /private/var/ngpu/，挂到 /System/Library/Audio/Plug-Ins/HAL。
+# keeper 是系统自带、挂载后必须仍然可见的 BTAudioHALPlugin.driver（证明下层没被 union 吃掉），
+# probe 是本单元自己叠上去的 DaguAudio.driver/Info.plist（证明上层真的挂了）。
+[unit]
+id = "audio-hal"
+priority = 20
+
+[[files]]
+dst = "audio/DaguAudio.driver/DaguAudio"
+src = "build/dagu-audio-hal/DaguAudio.driver/DaguAudio"
+mode = 0o755
+
+[[files]]
+dst = "audio/DaguAudio.driver/Info.plist"
+src = "build/dagu-audio-hal/DaguAudio.driver/Info.plist"
+mode = 0o644
+
+[[files]]
+dst = "audio/DaguAudio.driver/_CodeSignature/CodeResources"
+src = "build/dagu-audio-hal/DaguAudio.driver/_CodeSignature/CodeResources"
+mode = 0o644
+
+[[mounts]]
+name = "audio.hal"
+boot_arg = "audio-addon"
+src = "audio"
+target = "/System/Library/Audio/Plug-Ins/HAL"
+keeper = "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver"
+probe = "/System/Library/Audio/Plug-Ins/HAL/DaguAudio.driver/Info.plist"
+
+[[trust_entries]]
+name = "DaguAudio"
+entry = "audio/DaguAudio.driver/DaguAudio"
+category = 0

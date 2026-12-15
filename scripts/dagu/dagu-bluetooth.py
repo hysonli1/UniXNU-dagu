@@ -85,7 +85,7 @@ hook configs/dagu_defconfig expresses as CONFIG_XNU_EXTRA_LD_ARCHIVES:
 
     CONFIG_XNU_EXTRA_LD_ARCHIVES += -Wl,-force_load,<tree>/build/dagu-bluetooth/libDaguBluetooth.a
 
-The logger is package/common/DebugUtil (v2): TAG_BLUETOOTH / BT_CORE are registered in
+The logger is package/Common/DebugUtil (v2): TAG_BLUETOOTH / BT_CORE are registered in
 DebugTags.def, and the symbols live in the always force-loaded libDaguCommon.a, so this archive only
 imports them and never carries a second copy.
 
@@ -144,7 +144,7 @@ FIRMWARE_SYMBOLS = ["_dagu_bt_tlv_firmware", "_dagu_bt_tlv_firmware_bytes",
 # force-loaded and still dead, which the link would not report (the imports are weak).
 REQUIRED = ["_dagu_bt_probe_init", "_dagu_bt_handle_command"]
 
-# The one-way dependency on package/common/DebugUtil (v2). The logger must stay an *import*: if this
+# The one-way dependency on package/Common/DebugUtil (v2). The logger must stay an *import*: if this
 # archive ever defined it, the kernel would be carrying a second copy of the log ring and the boot
 # ledger instead of writing to the one libDaguCommon.a publishes.
 LOG_HOOK = "__ZN9DebugUtil8LogPrintEPKcz"
@@ -342,7 +342,7 @@ def main():
         result = subprocess.run(
             ["xcrun", "clang++", "-std=c++11", "-O2", "-Wall", "-Wextra", "-Werror",
              "-fno-exceptions", "-fno-rtti",
-             "-I", str(device / "package"), "-I", str(device / "package/common"),
+             "-I", str(device / "package"), "-I", str(device / "package/Common"),
              "-I", str(bluetooth), "-c", str(generated), "-o", str(obj)],
             capture_output=True, text=True)
         if result.returncode:
@@ -370,11 +370,11 @@ def main():
     for name in HEADERS:
         if not (bluetooth / name).is_file():
             raise SystemExit(f"bluetooth header missing: {bluetooth / name}")
-    # The shared register authorities belong to package/qcom; DaguBtCore.h aliases them and keeps
+    # The shared register authorities belong to package/_Qcom; DaguBtCore.h aliases them and keeps
     # no private copy, so a missing one is a missing include, not a link error much later.
-    for shared in ("package/qcom/geni/QcomGeniSe.h",     # the GENI serial-engine window and fields
-                   "package/qcom/clk/KonaClkTable.h",    # GCC base, the QUP vote, SE6's bit, GPLL0
-                   "package/qcom/pinctrl/QcomTlmm.h"):   # TLMM tiles, the ctl encoder, the pulls
+    for shared in ("package/_Qcom/geni/QcomGeniSe.h",     # the GENI serial-engine window and fields
+                   "package/_Qcom/clk/KonaClkTable.h",    # GCC base, the QUP vote, SE6's bit, GPLL0
+                   "package/_Qcom/pinctrl/QcomTlmm.h"):   # TLMM tiles, the ctl encoder, the pulls
         if not (device / shared).is_file():
             raise SystemExit(f"{shared} missing; the SoC map is shared")
     record_path = tree / CXX_RECORD
@@ -384,16 +384,16 @@ def main():
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h" and
-    # the shared authorities as "qcom/geni/QcomGeniSe.h" / "qcom/clk/KonaClkTable.h" /
-    # "qcom/pinctrl/QcomTlmm.h" from package/qcom, which is why both roots are on the search path
-    # (package/common/mmio is there for DaguMmio.h, which QcomTlmm.h includes as "mmio/DaguMmio.h").
+    # types.h resolves as "types.h" from package/Common, the logger as "DebugUtil/DebugUtil.h" and
+    # the shared authorities as "_Qcom/geni/QcomGeniSe.h" / "_Qcom/clk/KonaClkTable.h" /
+    # "_Qcom/pinctrl/QcomTlmm.h" from package/_Qcom, which is why both roots are on the search path
+    # (package/Common/mmio is there for DaguMmio.h, which QcomTlmm.h includes as "mmio/DaguMmio.h").
     # The module's own headers come from its directory.
     includes = []
     for path in (device / "package",
-                 device / "package/common",
-                 device / "package/common/mmio",
-                 device / "package/qcom",
+                 device / "package/Common",
+                 device / "package/Common/mmio",
+                 device / "package/_Qcom",
                  bluetooth):
         includes += ["-I", str(path)]
 
@@ -441,11 +441,11 @@ def main():
     missing = [name for name in FIRMWARE_SYMBOLS if name not in listing]
     if missing:
         raise SystemExit(f"{ARCHIVE_NAME} missing firmware symbols: " + ", ".join(missing))
-    # The logger must stay an import (package/common/DebugUtil owns it). A defined copy here would
+    # The logger must stay an import (package/Common/DebugUtil owns it). A defined copy here would
     # compile, link -- and write into a second log ring nobody reads.
     hook = symbol_type(listing, LOG_HOOK)
     if hook not in LOG_HOOK_TYPES:
-        raise SystemExit(f"{ARCHIVE_NAME} must only import {LOG_HOOK} (package/common/DebugUtil "
+        raise SystemExit(f"{ARCHIVE_NAME} must only import {LOG_HOOK} (package/Common/DebugUtil "
                          f"owns it); nm says type '{hook or 'absent'}'")
 
     firmware_state = "embedded" if firmware_present else "none (stub)"

@@ -59,14 +59,14 @@ echo "== bt: Phase A core (H4 frames, parsers, clock arithmetic, TLMM map, HCI t
 # ASan + UBSan: a warning here is a warning in the kernel build, and an out-of-bounds index here
 # is the same mistake that would take a boot down once the header is linked in.
 #
-# package/qcom/rpmh/DaguRpmh.cpp *is* the implementation, linked in directly: the command-database
+# package/_Qcom/rpmh/DaguRpmh.cpp *is* the implementation, linked in directly: the command-database
 # lookup this suite pins is the shared parser dagu_qcom::ParseCmdDbEntry -- one geometry for
 # Bluetooth, UsbDagu, Media/Audio and Media/Video, so a fixture that resolves "smpa6" here is
 # asking the same code the rail vote asks on a boot.
 #
 # The include roots are the ones the kernel build uses for the same headers: package/ for
-# "qcom/{rpmh,geni,clk,pinctrl}/...", package/common for types.h, package/qcom for intra-qcom
-# headers, and package/common/mmio for DaguMmio.h (which QcomTlmm.h includes as "mmio/DaguMmio.h"). The register authorities themselves are not linked here: this half only reads
+# "_Qcom/{rpmh,geni,clk,pinctrl}/...", package/Common for types.h, package/_Qcom for intra-qcom
+# headers, and package/Common/mmio for DaguMmio.h (which QcomTlmm.h includes as "mmio/DaguMmio.h"). The register authorities themselves are not linked here: this half only reads
 # their headers, and the probe TU below is type-checked (-fsyntax-only), not linked.
 if [ "$(uname -s)" = "Darwin" ]; then
     CODESIGN_FLAG="-Wl,-adhoc_codesign"
@@ -77,12 +77,12 @@ fi
 $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -O1 -g -fsanitize=address,undefined \
     -fno-omit-frame-pointer $CODESIGN_FLAG \
     -I"$REPO/package" \
-    -I"$REPO/package/common" \
-    -I"$REPO/package/common/mmio" \
-    -I"$REPO/package/qcom" \
+    -I"$REPO/package/Common" \
+    -I"$REPO/package/Common/mmio" \
+    -I"$REPO/package/_Qcom" \
     -I"$BT" \
     "$BT/tests/bt_host_tests.cpp" \
-    "$REPO/package/qcom/rpmh/DaguRpmh.cpp" \
+    "$REPO/package/_Qcom/rpmh/DaguRpmh.cpp" \
     -o "$OUT/bt-host-test"
 
 if ! "$OUT/bt-host-test" > "$OUT/suite.log" 2>&1; then
@@ -107,9 +107,9 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -fsyntax-only \
     "$PRINTFLIKE" \
     -I"$BT/tests/stubs" \
     -I"$REPO/package" \
-    -I"$REPO/package/common" \
-    -I"$REPO/package/common/mmio" \
-    -I"$REPO/package/qcom" \
+    -I"$REPO/package/Common" \
+    -I"$REPO/package/Common/mmio" \
+    -I"$REPO/package/_Qcom" \
     -I"$BT" \
     "$BT/DaguBtProbe.cpp"
 echo "bt: DaguBtProbe.cpp type-checks (stubs: IOKit/IOMemoryDescriptor.h, IOKit/IOService.h,"
@@ -124,9 +124,9 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -fsyntax-only \
     "$PRINTFLIKE" \
     -I"$BT/tests/stubs" \
     -I"$REPO/package" \
-    -I"$REPO/package/common" \
-    -I"$REPO/package/common/mmio" \
-    -I"$REPO/package/qcom" \
+    -I"$REPO/package/Common" \
+    -I"$REPO/package/Common/mmio" \
+    -I"$REPO/package/_Qcom" \
     -I"$BT" \
     "$BT/DaguBtIrqTransport.cpp"
 echo "bt: DaguBtIrqTransport.cpp type-checks (stubs: IOKit/IOReturn.h, kern/sched_prim.h, kern/thread.h)"
@@ -140,9 +140,9 @@ $CXX $SYSROOT_FLAG $COMMON_FLAGS -std=c++17 -fsyntax-only \
     "$PRINTFLIKE" \
     -I"$BT/tests/stubs" \
     -I"$REPO/package" \
-    -I"$REPO/package/common" \
-    -I"$REPO/package/common/mmio" \
-    -I"$REPO/package/qcom" \
+    -I"$REPO/package/Common" \
+    -I"$REPO/package/Common/mmio" \
+    -I"$REPO/package/_Qcom" \
     -I"$BT" \
     "$BT/DaguBtSkywalk.cpp"
 echo "bt: DaguBtSkywalk.cpp type-checks (stubs: skywalk/os_skywalk.h, sys/kern_control.h, sys/sysctl.h)"
@@ -161,9 +161,9 @@ if [ "$(uname -s)" = "Darwin" ]; then
             "$PRINTFLIKE" \
             -I"$BT/tests/stubs" \
             -I"$REPO/package" \
-    -I"$REPO/package/common" \
-            -I"$REPO/package/common/mmio" \
-            -I"$REPO/package/qcom" \
+    -I"$REPO/package/Common" \
+            -I"$REPO/package/Common/mmio" \
+            -I"$REPO/package/_Qcom" \
             -I"$BT" \
             "$BT/$TU.cpp"
         if grep -q '__GLOBAL__sub_I' "$OUT/$TU.s"; then

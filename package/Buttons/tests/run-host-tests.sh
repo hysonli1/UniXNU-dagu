@@ -7,7 +7,7 @@
 #      (-std=c++20 -Wall -Wextra -Werror -fno-exceptions -fno-rtti) and plain C11
 #      (-std=c11 -Wall -Wextra -Werror).
 #
-#   2. tests/buttons_test.cpp linked against the REAL package/qcom/spmi/DaguSpmiV5.cpp (host
+#   2. tests/buttons_test.cpp linked against the REAL package/_Qcom/spmi/DaguSpmiV5.cpp (host
 #      mode, no -DKERNEL), built with -std=c++20 -Wall -Wextra -Werror -fno-exceptions -fno-rtti
 #      -fsanitize=address,undefined and -Wl,-adhoc_codesign on Darwin. Pins every register offset,
 #      PPID, bitmask, HID Consumer Report ID 2 mapping, GPIO6 direction/pull decoder, debounce
@@ -21,7 +21,7 @@
 #      XNU kernel headers when an XNU compile record is present under out/ (falling back to
 #      ephemeral compile-only stubs in $OUT/stubs on a clean checkout with no out/ tree).
 #
-#   4. Mach-O zero-ctor and symbol-export gate via package/common/gate/macho_gate.py: proves both
+#   4. Mach-O zero-ctor and symbol-export gate via package/Common/gate/macho_gate.py: proves both
 #      objects (and libDaguButtons.a) carry 0 __mod_init_func slots and 0 __GLOBAL__sub_I_* static
 #      constructors, export _dagu_buttons_probe and _dagu_buttons_runtime_start, and import neither
 #      _kprintf nor _IOLog (DebugUtil v2 discipline).
@@ -31,8 +31,8 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 BUTTONS=$(cd "$HERE/.." && pwd -P)
 PKG=$(cd "$BUTTONS/.." && pwd -P)          # package/
 REPO=$(cd "$PKG/.." && pwd -P)             # UniXNU-dagu/
-COMMON="$PKG/common"
-SPMI="$PKG/qcom/spmi"
+COMMON="$PKG/Common"
+SPMI="$PKG/_Qcom/spmi"
 GATE="$COMMON/gate"
 CXX=${CXX:-clang++}
 CC=${CC:-clang}
@@ -137,7 +137,7 @@ buttons = pathlib.Path(buttons_str)
 out = pathlib.Path(out_str)
 
 flags = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-fno-exceptions", "-fno-rtti"]
-includes = ["-I", str(repo / "package"), "-I", str(repo / "package/common"), "-I", str(buttons)]
+includes = ["-I", str(repo / "package"), "-I", str(repo / "package/Common"), "-I", str(buttons)]
 
 def command_for(record, source, destination, extra):
     values = record["arguments"]

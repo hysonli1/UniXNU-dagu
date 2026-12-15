@@ -22,7 +22,7 @@
  *   5  AOSS QMP handshake, then {class: image, res: load_state, name: adsp, val: on}.
  *   6  command-database survey and the lcx.lvl / lmx.lvl TURBO (384) proxy vote on TCS 1.
  *   7  the whole PAS sequence, in one qcomPasLoad() call with kQcomPasAdspPolicy
- *      (package/qcom/scm/QcomPas.h): metadata in a physically contiguous buffer cleaned to the
+ *      (package/_Qcom/scm/QcomPas.h): metadata in a physically contiguous buffer cleaned to the
  *      point of coherency, PAS_INIT_IMAGE(1, meta_pa), PAS_MEM_SETUP(1, 0x8bb00000, 0x2500000),
  *      one write-combined mapping of the carveout through which every PT_LOAD piece is zeroed to
  *      p_memsz and filled with p_filesz bytes of image/adsp.bNN, a clean to PoC, **unmap before

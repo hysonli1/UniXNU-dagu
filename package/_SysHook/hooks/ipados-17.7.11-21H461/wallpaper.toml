@@ -1,0 +1,34 @@
+# 单元 6：壁纸 overlay（5 个文件，可独立开关——关掉它就给 160 MiB FAT 直接腾 11.4 MB）。
+#
+# upstream_mounted = true：上游 zzy-native-gpu-addon-mount.patch 已把
+# /private/var/ngpu/wallpaper 固定挂到 7570.iPadOS_17_Flat...wilpaper 集合目录，不重复进 manifest。
+# 0 条 trust：这些是 PNG/CAML/XML 资产，不参与代码签名。
+[unit]
+id = "wallpaper"
+priority = 60
+upstream_mounted = true
+
+[[files]]
+dst = "wallpaper/J120.png"
+src = "build/dagu-wallpaper/overlay/J120.png"
+mode = 0o644
+
+[[files]]
+dst = "wallpaper/J120-Dark.png"
+src = "build/dagu-wallpaper/overlay/J120-Dark.png"
+mode = 0o644
+
+[[files]]
+dst = "wallpaper/main.caml"
+src = "build/dagu-wallpaper/overlay/main.caml"
+mode = 0o644
+
+[[files]]
+dst = "wallpaper/index.xml"
+src = "build/dagu-wallpaper/overlay/index.xml"
+mode = 0o644
+
+[[files]]
+dst = "wallpaper/assetManifest.caml"
+src = "build/dagu-wallpaper/overlay/assetManifest.caml"
+mode = 0o644

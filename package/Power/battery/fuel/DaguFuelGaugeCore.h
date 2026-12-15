@@ -25,7 +25,7 @@
  * DaguFuelGauge.cpp owns the serial engines and fills DaguRawGauge; this file only turns
  * those words into the frozen DaguFuelSample the hub publishes.
  *
- * Include paths: "types.h" from package/common, "DaguBatteryTypes.h" from
+ * Include paths: "types.h" from package/Common, "DaguBatteryTypes.h" from
  * package/Power/battery/source. */
 #ifndef DAGU_FUEL_GAUGE_CORE_H
 #define DAGU_FUEL_GAUGE_CORE_H

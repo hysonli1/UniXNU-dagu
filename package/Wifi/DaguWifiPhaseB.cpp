@@ -8,7 +8,7 @@
 //   1. gate       Phase A's *record* must say "stage DONE, no error, link up, ep 0x110117CB".
 //                 Nothing is mapped or written before that check passes.
 //   2. map        TLMM (rollback only), PARF, DBI, iATU, config space (apps-SMMU is mapped and
-//                 owned exclusively by package/qcom/smmu/QcomAppsSmmu).
+//                 owned exclusively by package/_Qcom/smmu/QcomAppsSmmu).
 //   3. SMMU read  QcomAppsSmmu::Adopt() + read-only geometry/SMR/CB scan for bank-scan diagnostics.
 //                 CLIENTPD must be clear (the SMMU is serving UFS); CACHE_LOCK is cleared atomically
 //                 by QcomAppsSmmu when installing the domain.
@@ -52,7 +52,7 @@
 // requester IDs of this RC -- and the RC's own entry would encode to 0x00000000, i.e. nothing.
 #include "DaguWifiPhaseB.h"
 
-#include "qcom/smmu/QcomAppsSmmu.h"
+#include "_Qcom/smmu/QcomAppsSmmu.h"
 
 #if !defined(DAGU_WIFI_HOSTED)
 
@@ -927,7 +927,7 @@ INT32 daguWifiPhaseBRun(const DaguWifiHal *hal, const DaguWifiPhaseAResult *phas
     }
 
     // ---- 1. Windows -------------------------------------------------------------------------
-    // In kernel builds, Apps SMMU is mapped and owned exclusively by package/qcom/smmu/QcomAppsSmmu;
+    // In kernel builds, Apps SMMU is mapped and owned exclusively by package/_Qcom/smmu/QcomAppsSmmu;
     // package/Wifi never maps its MMIO window directly. Host tests bind QcomAppsSmmu::BindHostIo()
     // to the fake HAL's DAGU_WIFI_WIN_SMMU backing store so the real QcomAppsSmmu code runs end-to-end.
     if (!mapWindow(hal, &w, DAGU_WIFI_WIN_TLMM,
@@ -2002,7 +2002,7 @@ VOID kernelFreeDma(VOID *ctx, volatile UINT32 *va, UINT32 bytes)
 }
 
 // Open this module's own I/W/E bits without disturbing a sibling TAG_WIFI sub-module, then let
-// dagu-log-wifi-{v,d,i,w,e} override per level -- the package/common DebugUtil v2 contract.
+// dagu-log-wifi-{v,d,i,w,e} override per level -- the package/Common DebugUtil v2 contract.
 VOID openLogBits(VOID)
 {
     constexpr UINT64 kOwn = DEBUGUTIL_SUB_BIT(WIFI_CORE);

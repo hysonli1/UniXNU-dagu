@@ -15,7 +15,7 @@
  * in libDaguQcom.a, which the kernel force-loads, so this is a link-time dependency and
  * not a second copy of the RPMh sequence. Include path: package/ (on the video
  * builder's include list). */
-#include "qcom/rpmh/DaguRpmh.h"
+#include "_Qcom/rpmh/DaguRpmh.h"
 #endif
 
 namespace dagu_video {

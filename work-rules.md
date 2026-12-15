@@ -50,7 +50,7 @@
 2. **跑不了写清原因**（沙箱 / 权限 / 缺设备 / 缺输入）。
 3. **工作区干净**：各仓 `git status` 只剩本次要提交的；`_work` 也提交。
 4. **`_work/` 临时产出已清**：阶段完成时相关 `tmp/` 清空（见 §7）。
-5. **新/改驱动代码双硬门禁通过**：满足 `AGENTS.md §3.1`（`package/common/types.h` 类型规范 + `package/common/DebugUtil` v2 日志规范与瘦身分级，零裸 `kprintf`/旧 `LOG_S_*`）。
+5. **新/改驱动代码双硬门禁通过**：满足 `AGENTS.md §3.1`（`package/Common/types.h` 类型规范 + `package/Common/DebugUtil` v2 日志规范与瘦身分级，零裸 `kprintf`/旧 `LOG_S_*`）。
 
 > **没跑过 = 没验证。** 例外（纯文档 / 改一个常量）在汇报里说明理由即可。
 

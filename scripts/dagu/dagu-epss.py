@@ -17,7 +17,7 @@ windows is also the one owner of the per-core telemetry derived from them:
                          cpu.<0..7>.domain     group "cpu", unit "",    U64, DETAIL
 
 Consumers (HUD / USB console / sysctl) read those slots by path, so moving the MMIO here retires
-the second mapping that used to live in package/common/hwmonitor/providers/HwMonSysProviders.cpp;
+the second mapping that used to live in package/Common/hwmonitor/providers/HwMonSysProviders.cpp;
 that provider keeps only sys.* / cpu.model / cpu.count / mem.*.
 
 Two entry points, both plain C so the archive links without C++ mangling:
@@ -94,16 +94,16 @@ def command_for(record, source, destination, extra):
 
 
 def load_gate(device):
-    """Import package/common/gate/macho_gate.py from the checkout being built.
+    """Import package/Common/gate/macho_gate.py from the checkout being built.
 
     The late import (after --checkout/UNIXNU_DEVICE is resolved) keeps the gate that runs tied to
     the tree under test instead of to whichever copy this script sits next to.
     """
-    gate_path = device / "package" / "common" / "gate" / "macho_gate.py"
+    gate_path = device / "package" / "Common" / "gate" / "macho_gate.py"
     if not gate_path.is_file():
         raise SystemExit(f"{gate_path} is missing; the device checkout is incomplete")
     # A device gate must not leave build droppings in the device repo; importing the module would
-    # otherwise drop package/common/gate/__pycache__/ next to the source (as check-modules.py notes).
+    # otherwise drop package/Common/gate/__pycache__/ next to the source (as check-modules.py notes).
     sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location("dagu_epss_macho_gate", gate_path)
     module = importlib.util.module_from_spec(spec)
@@ -140,8 +140,8 @@ def main():
             raise SystemExit(f"EPSS header missing: {epss / header}")
     # The module publishes through this header and nothing else; a checkout where it moved is a
     # checkout where the archive would register nothing and every reader would go blind.
-    if not (device / "package/common/hwmonitor/HWMonitor.h").is_file():
-        raise SystemExit("package/common/hwmonitor/HWMonitor.h missing; the monitor contract is shared")
+    if not (device / "package/Common/hwmonitor/HWMonitor.h").is_file():
+        raise SystemExit("package/Common/hwmonitor/HWMonitor.h missing; the monitor contract is shared")
 
     record_path = tree / CXX_RECORD
     if not record_path.is_file():
@@ -150,9 +150,9 @@ def main():
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    # `types.h` and `hwmonitor/HWMonitor.h` resolve from package/common, the module's own headers
+    # `types.h` and `hwmonitor/HWMonitor.h` resolve from package/Common, the module's own headers
     # from its directory. Those two are the whole include surface; nothing here reaches package/.
-    includes = ["-I", str(device / "package/common"), "-I", str(epss)]
+    includes = ["-I", str(device / "package/Common"), "-I", str(epss)]
 
     objects = []
     for name in SOURCES:

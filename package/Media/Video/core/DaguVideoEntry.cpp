@@ -24,15 +24,15 @@
 #include <stdarg.h>
 #include <string.h>
 
-// The shared RPMh layer (package/qcom/rpmh). Its ARC-level aggregation is what the four
+// The shared RPMh layer (package/_Qcom/rpmh). Its ARC-level aggregation is what the four
 // OPP corners vote through (Iris2Power's kernel backend calls VoteArcBatch(kVideo, ...)),
 // and `video.opp` prints the command database and the tracked rails verbatim -- on the
 // device that is the first look at what the AOP actually published, on the host it turns
 // into "not mapped" lines. Include path: package/ (on both the kernel builder's and this
 // package's host-test include list).
-#include "qcom/rpmh/DaguRpmh.h"
+#include "_Qcom/rpmh/DaguRpmh.h"
 
-// HWMonitor v3（package/common/hwmonitor）：本模块把 `vpu.*` 只读视图直接注册进注册中心，
+// HWMonitor v3（package/Common/hwmonitor）：本模块把 `vpu.*` 只读视图直接注册进注册中心，
 // 消费者（kern.hw_mon_read / hwmon.* / HUD）因此不需要任何 video 专属 sysctl OID。仅在
 // 内核构建可见（host 单测直接 #include 本文件，链接器不接受无定义的 weak 引用）。
 #if defined(KERNEL)

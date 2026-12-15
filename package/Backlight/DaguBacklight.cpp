@@ -24,6 +24,10 @@
 #include "DualKtz8866.h"
 #include "DebugUtil/DebugUtil.h"
 #include "hwmonitor/HWMonitor.h"
+/* OS-coupled sandbox policy (package/_SysHook): which processes may open this service is a
+ * property of the OS profile, not of the panel. force-loaded into the kernel, so a strong
+ * reference is always resolved. */
+#include "_SysHook/SysHook.h"
 
 extern "C" volatile INT32 dagu_backlight_stats[8];
 
@@ -324,7 +328,10 @@ public:
         bool impersonated = false;
         if (control == 1 && impersonate()) {
             impersonated = true;
-            setProperty("NativeSandboxGrantProcess", "backboardd");
+            const CHAR8 *sandboxClients = dagu_syshook_sandbox_clients(SYSHOOK_ROLE_BACKLIGHT);
+            if (sandboxClients != nullptr) {
+                setProperty("NativeSandboxGrantProcess", sandboxClients);
+            }
             setProperty("backlight-control", true);
         }
         publish(currentLevel);

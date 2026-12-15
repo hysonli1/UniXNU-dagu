@@ -26,6 +26,10 @@
  * 放在 IOKit 头之后，与 A650Publish.cpp / A650UserClient.cpp 的包含顺序一致
  * （内核 IOKit 头不 typedef BOOL，types.h 的 BOOL 不冲突，无需 SYS_NO_BOOL）。 */
 #include "DebugUtil/DebugUtil.h"
+/* OS-coupled Metal plugin names and sandbox whitelist (package/_SysHook profiles): which bundle
+ * name the OS looks for, and which processes may open the accelerator. force-loaded into the
+ * kernel, so a strong reference always resolves. */
+#include "_SysHook/SysHook.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
@@ -79,15 +83,10 @@ bool AGXAccelerator::start(IOService *provider)
 		return false;
 	}
 	setName("AGXAccelerator");
-	setProperty("MetalPluginName", "NativeAdrenoMetal");
-	setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+	setProperty("MetalPluginName", dagu_syshook_gpu_metal_plugin_name());
+	setProperty("MetalPluginClassName", dagu_syshook_gpu_metal_plugin_class());
 	setProperty("NativeSandboxGrantProcess",
-	    "backboardd,SpringBoard,MobileSafari,com.apple.WebKit,InputUI,MobileSlideShow,"
-	    "Preferences,iconservicesagen,PosterBoard,PridePosterExten,CollectionsPoste,"
-	    "AegirPoster,KaleidoscopePost,PhotosPosterProv,UnityPosterExten,GradientPosterEx,"
-	    "EmojiPosterExten,WidgetRenderer_D,MTLCompilerServi,chronod,"
-	    "PhotosUIService,Spotlight,MobileNotes,MobileTimer,MobileCal,Weather,Files,Maps,"
-	    "Books,Music,Tips,Reminders,Contacts,Shortcuts");
+	    dagu_syshook_sandbox_clients(SYSHOOK_ROLE_GPU));
 	setProperty("AGXAccelerator", kOSBooleanTrue);
 	LOG_INFO(TAG_GPU, GPU_PROBE, "AGXAccelerator::start(provider=%s)\n",
 	    provider && provider->getName() ? provider->getName() : "-");

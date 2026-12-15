@@ -71,7 +71,7 @@
  * The base is 1 MiB aligned on purpose: CTRL_STATUS[7:1] == 0x4 ("invalid setting for
  * UC_REGION") is produced by an unaligned or undersized region, not by queue content.
  *
- * Freestanding C++17: package/common/types.h only (UINT8..UINT64, INT32, BOOL, VOID,
+ * Freestanding C++17: package/Common/types.h only (UINT8..UINT64, INT32, BOOL, VOID,
  * CHAR8), no STL, no exceptions, no RTTI, no
  * user-declared constructors - so a file-scope instance contributes no
  * _GLOBAL__sub_I_ / __mod_init_func entry to the kext.

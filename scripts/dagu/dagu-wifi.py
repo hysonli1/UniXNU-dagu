@@ -66,7 +66,7 @@ __GLOBAL__sub_I_* symbol. The archive is force-loaded into the kernel, and a C++
 there would run before anything has set up the memory it touches (its file-scope state is plain
 .bss PODs by construction). The gates at the bottom fail the build rather than the boot.
 
-The archive is also required to keep its logging routed through package/common/DebugUtil (v2) and
+The archive is also required to keep its logging routed through package/Common/DebugUtil (v2) and
 not to fall back to a bare console call: `_kprintf` / `_IOLog` must never appear as *imports* of
 these objects. That is the machine-checkable half of the AGENTS.md coding rule, and it is the
 cheapest guard against a DebugUtil refactor silently reintroducing kprintf.
@@ -163,11 +163,11 @@ BLOB_FILE = "DaguWifiFirmwareBlob.S"
 BLOB_SYMBOLS = [f"_dagu_wifi_fw_{name}" for name, _, _, _, _ in FIRMWARE]
 BLOB_SYMBOLS += [f"_dagu_wifi_fw_{name}_size" for name, _, _, _, _ in FIRMWARE]
 BLOB_SYMBOLS += ["_dagu_wifi_fw_present"]
-# AGENTS.md 3.1: new modules log through package/common/DebugUtil only. These two must stay
+# AGENTS.md 3.1: new modules log through package/Common/DebugUtil only. These two must stay
 # *imports of another archive* -- i.e. absent from this object's undefined list entirely.
 FORBIDDEN_IMPORTS = ["_kprintf", "_IOLog"]
 
-# The tag/sub the TU logs under (package/common/DebugUtil/DebugTags.def). Checked as text so a
+# The tag/sub the TU logs under (package/Common/DebugUtil/DebugTags.def). Checked as text so a
 # missing registration fails here, with the file name, instead of as a 200-line template error.
 DEBUG_TAGS = "DebugUtil/DebugTags.def"
 REQUIRED_TAG = "MODULE_TAG(TAG_WIFI,"
@@ -460,7 +460,7 @@ def main():
     if device is None:
         raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/Wifi")
     wifi = device / "package/Wifi"
-    common = device / "package/common"
+    common = device / "package/Common"
 
     if args.check_config:
         # Deliberately before anything that needs a kernel tree: the wiring this reports -- the source
@@ -474,7 +474,7 @@ def main():
             if not (wifi / name).is_file():
                 raise SystemExit(f"wifi source missing: {wifi / name}")
         if not (common / "types.h").is_file():
-            raise SystemExit(f"{common / 'types.h'} missing: package/common owns the project types")
+            raise SystemExit(f"{common / 'types.h'} missing: package/Common owns the project types")
         print_config(wifi, out, include_dir, library)
         return
 
@@ -495,13 +495,13 @@ def main():
         if not (wifi / name).is_file():
             raise SystemExit(f"wifi source missing: {wifi / name}")
     # types.h is the project's shared header and DebugUtil is the only logger this TU may use; both
-    # are checked by path so a moved package/common fails loudly instead of "file not found".
+    # are checked by path so a moved package/Common fails loudly instead of "file not found".
     if not (common / "types.h").is_file():
-        raise SystemExit(f"{common / 'types.h'} missing: package/common owns the project types")
-    for shared in ("package/qcom/smmu/QcomAppsSmmu.h",
-                   "package/qcom/smmu/IoSmmuPgtable.h"):
+        raise SystemExit(f"{common / 'types.h'} missing: package/Common owns the project types")
+    for shared in ("package/_Qcom/smmu/QcomAppsSmmu.h",
+                   "package/_Qcom/smmu/IoSmmuPgtable.h"):
         if not (device / shared).is_file():
-            raise SystemExit(f"{shared} missing: Apps SMMU and LPAE helpers live in package/qcom/smmu")
+            raise SystemExit(f"{shared} missing: Apps SMMU and LPAE helpers live in package/_Qcom/smmu")
     tags = common / DEBUG_TAGS
     if not tags.is_file():
         raise SystemExit(f"{tags} missing: the archive logs through DebugUtil v2")
@@ -519,9 +519,9 @@ def main():
     include_dir, library, abi_problems = resolve_abi(out, device / "build/dagu-wifi")
     if abi_problems:
         raise SystemExit("; ".join(abi_problems))
-    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h"; the
+    # types.h resolves as "types.h" from package/Common, the logger as "DebugUtil/DebugUtil.h"; the
     # module's own headers come from package/Wifi. package/ itself is on the path so Wi-Fi includes
-    # the shared Apps SMMU controller ("qcom/smmu/QcomAppsSmmu.h", linked once in libDaguQcom.a)
+    # the shared Apps SMMU controller ("_Qcom/smmu/QcomAppsSmmu.h", linked once in libDaguQcom.a)
     # and the board glue includes "Wifi/DaguWifiPhaseA.h" (DaguDisplayGlue.cpp / DaguUsbCdc.cpp).
     includes = []
     if include_dir is not None:
@@ -574,7 +574,7 @@ def main():
         for forbidden in FORBIDDEN_IMPORTS:
             if forbidden in imports:
                 raise SystemExit(f"{obj.name} imports {forbidden}; Wi-Fi logging must go through "
-                                 "package/common/DebugUtil (AGENTS.md 3.1), never a bare console call")
+                                 "package/Common/DebugUtil (AGENTS.md 3.1), never a bare console call")
 
     archive = out / ARCHIVE_NAME
     archive.unlink(missing_ok=True)

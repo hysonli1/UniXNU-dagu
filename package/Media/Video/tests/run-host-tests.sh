@@ -24,9 +24,9 @@ trap 'rm -rf "$OUT"' EXIT INT TERM
 
 CXXFLAGS="-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror"
 # `-I package` (two levels up) is what resolves the shared base's public headers as
-# "qcom/scm/QcomPas.h": core/Iris2Pas.cpp boots through package/qcom/scm, and the kernel build
+# "_Qcom/scm/QcomPas.h": core/Iris2Pas.cpp boots through package/_Qcom/scm, and the kernel build
 # gets the same include root from dagu-media-video.py.
-INCS="-I$VIDEO/include -I$VIDEO/codec -I$VIDEO/codec/H264 -I$VIDEO/codec/HEVC -I$VIDEO/hfi -I$VIDEO/core -I$VIDEO/services -I$VIDEO/../../common -I$VIDEO/../../qcom -I$VIDEO/../../qcom/smmu -I$VIDEO/../../common/mmio -I$VIDEO/../.."
+INCS="-I$VIDEO/include -I$VIDEO/codec -I$VIDEO/codec/H264 -I$VIDEO/codec/HEVC -I$VIDEO/hfi -I$VIDEO/core -I$VIDEO/services -I$VIDEO/../../Common -I$VIDEO/../../_Qcom -I$VIDEO/../../_Qcom/smmu -I$VIDEO/../../Common/mmio -I$VIDEO/../.."
 
 # 链接期开关：host 上刚链接出来的 Mach-O 若一个代码签名都没有，exec 会**挂住**（不是返回
 # 错误，而是永远停在 exec 里：m2-iris2-session-runner 首次踩到，用两行 int main(){} 复现）。
@@ -78,7 +78,7 @@ for f in $KERNEL_FILES; do
 done
 
 for f in $KERNEL_FILES; do
-    # 允许的 include：C 标准头三个 + types.h（package/common）+ 同目录头
+    # 允许的 include：C 标准头三个 + types.h（package/Common）+ 同目录头
     bad=$(strip_cxx_comments "$f" \
           | grep -E '^[[:space:]]*#[[:space:]]*include' \
           | grep -vE '<(stdint|stddef|string)\.h>|"types\.h"|"AnnexBConverter\.h"|"AppleD5500Abi\.h"' \
@@ -209,7 +209,7 @@ fi
 note "v144 SPS gate: codec/SpsParser.cpp compiled, 0 static ctors"
 
 # ---------------------------------------------------------------------------
-# v150: package/qcom/rpmh/DaguRpmh.cpp —— Video 的 OPP 电压投票走它
+# v150: package/_Qcom/rpmh/DaguRpmh.cpp —— Video 的 OPP 电压投票走它
 # ---------------------------------------------------------------------------
 # core/Iris2Power.cpp 的内核后端用 VoteArcBatch(RpmhClient::kVideo)/ClearClientVotes
 # 投 mmcx.lvl + mx.lvl，core/DaguVideoEntry.cpp 的 `video.opp` 用 QueryResource/GetStats
@@ -217,8 +217,8 @@ note "v144 SPS gate: codec/SpsParser.cpp compiled, 0 static ctors"
 # 这个脚本要自己编一份，否则 test_iris2_session.cpp（它 #include DaguVideoEntry.cpp 与
 # Iris2Device.cpp）链接时缺符号。与其余 TU 同一道零静态构造器门禁。
 COMMON="$VIDEO/../.."
-$CXX $CXXFLAGS $INCS -c "$COMMON/qcom/rpmh/DaguRpmh.cpp" -o "$OUT/kernel-DaguRpmh.o" ||
-    fail "package/qcom/rpmh/DaguRpmh.cpp is not host-buildable"
+$CXX $CXXFLAGS $INCS -c "$COMMON/_Qcom/rpmh/DaguRpmh.cpp" -o "$OUT/kernel-DaguRpmh.o" ||
+    fail "package/_Qcom/rpmh/DaguRpmh.cpp is not host-buildable"
 ctors=$(nm -pa "$OUT/kernel-DaguRpmh.o" 2>/dev/null \
         | grep -E '__GLOBAL__sub_I_|__mod_init_func' || true)
 if [ -n "$ctors" ]; then
@@ -229,17 +229,17 @@ KERNEL_OBJS="$KERNEL_OBJS $OUT/kernel-DaguRpmh.o"
 note "v150 RPMh gate: DaguRpmh.o compiled, 0 static ctors, linked into every test"
 
 # ---------------------------------------------------------------------------
-# v153: package/qcom/scm -- the shared PAS base core/Iris2Pas.cpp boots through
+# v153: package/_Qcom/scm -- the shared PAS base core/Iris2Pas.cpp boots through
 # ---------------------------------------------------------------------------
 # QcomScm.cpp is the tree's only SMC issuer; QcomMdt.c and QcomPas.cpp are the parser and the
 # loader it calls. They are built here (not linked in from an archive) because the host tests
 # #include core/Iris2Pas.cpp, and Iris2Pas's PAS sequence needs these symbols at link time. Same
 # zero-static-constructor gate as every other kernel TU, and they are NOT folded into
 # libDaguVideo.a: dagu-media-video.py's SOURCES list must stay free of them (Batch B builds
-# package/qcom/scm into libDaguQcom.a, which the kernel force-loads once).
-SCMDIR="$VIDEO/../../qcom/scm"
+# package/_Qcom/scm into libDaguQcom.a, which the kernel force-loads once).
+SCMDIR="$VIDEO/../../_Qcom/scm"
 for SRC in "$SCMDIR/QcomScm.cpp" "$SCMDIR/QcomPas.cpp"; do
-    [ -f "$SRC" ] || fail "package/qcom/scm/$SRC missing (core/Iris2Pas.cpp boots through it)"
+    [ -f "$SRC" ] || fail "package/_Qcom/scm/$SRC missing (core/Iris2Pas.cpp boots through it)"
     OBJ="$OUT/kernel-$(basename "$SRC" .cpp).o"
     $CXX $CXXFLAGS $INCS -c "$SRC" -o "$OBJ" ||
         fail "$SRC is not host-buildable"
@@ -250,26 +250,26 @@ for SRC in "$SCMDIR/QcomScm.cpp" "$SCMDIR/QcomPas.cpp"; do
     fi
     KERNEL_OBJS="$KERNEL_OBJS $OBJ"
 done
-[ -f "$SCMDIR/QcomMdt.c" ] || fail "package/qcom/scm/QcomMdt.c missing"
+[ -f "$SCMDIR/QcomMdt.c" ] || fail "package/_Qcom/scm/QcomMdt.c missing"
 $CC $CXXFLAGS -std=c11 $INCS -c "$SCMDIR/QcomMdt.c" -o "$OUT/kernel-QcomMdt.o" ||
-    fail "package/qcom/scm/QcomMdt.c is not host-buildable"
+    fail "package/_Qcom/scm/QcomMdt.c is not host-buildable"
 ctors=$(nm -pa "$OUT/kernel-QcomMdt.o" 2>/dev/null | grep -E '__GLOBAL__sub_I_|__mod_init_func' || true)
 if [ -n "$ctors" ]; then
     printf '%s\n' "$ctors" >&2
-    fail "package/qcom/scm/QcomMdt.c emits static constructors"
+    fail "package/_Qcom/scm/QcomMdt.c emits static constructors"
 fi
 KERNEL_OBJS="$KERNEL_OBJS $OUT/kernel-QcomMdt.o"
 note "v153 qcom/scm gate: QcomScm.o/QcomPas.o/QcomMdt.o compiled, 0 static ctors, linked into every test"
 
 # ---------------------------------------------------------------------------
-# Wave 3 W3-2: package/qcom/smmu + package/common/mmio -- core/Iris2Smmu.cpp
+# Wave 3 W3-2: package/_Qcom/smmu + package/Common/mmio -- core/Iris2Smmu.cpp
 # ---------------------------------------------------------------------------
 # Iris2Smmu delegates all Apps SMMU register ownership / localized TLBI to QcomAppsSmmu and all
 # 4K 3-level LPAE page-table logic to IoSmmuPgtable (backed by DaguMmio). In the kernel they live
 # in libDaguQcom.a / libDaguCommon.a; on host we compile them with -DDAGU_MMIO_HOST=1, enforce the
 # zero-static-constructor gate, and link them into the Video host tests.
-SMMUDIR="$VIDEO/../../qcom/smmu"
-MMIODIR="$VIDEO/../../common/mmio"
+SMMUDIR="$VIDEO/../../_Qcom/smmu"
+MMIODIR="$VIDEO/../../Common/mmio"
 for SRC in "$MMIODIR/DaguMmio.cpp" "$SMMUDIR/IoSmmuPgtable.cpp" "$SMMUDIR/QcomAppsSmmu.cpp"; do
     [ -f "$SRC" ] || fail "$SRC missing (core/Iris2Smmu.cpp delegates through it)"
     OBJ="$OUT/kernel-$(basename "$SRC" .cpp).o"

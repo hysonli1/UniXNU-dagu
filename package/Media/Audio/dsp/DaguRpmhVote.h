@@ -29,10 +29,10 @@
  *
  *   kernel  dagu_audio_cmddb_survey() maps the reserved cmd-db window read-only and runs the
  *           parser; dagu_audio_rpmh_vote_adsp() casts the two votes through the shared RPMh
- *           module (package/qcom/rpmh/DaguRpmh.{h,cpp}), which owns DRV-2's two Active TCS,
+ *           module (package/_Qcom/rpmh/DaguRpmh.{h,cpp}), which owns DRV-2's two Active TCS,
  *           leases one of them per transaction and aggregates every client's request per rail;
  *           dagu_audio_smmu_bypass_adsp() delegates stream 0x1801 (exact mask 0) to the shared
- *           Apps SMMU authority (package/qcom/smmu/QcomAppsSmmu.{h,cpp}).
+ *           Apps SMMU authority (package/_Qcom/smmu/QcomAppsSmmu.{h,cpp}).
  *           Gated on DAGU_AUDIO_KERNEL (derived from KERNEL below) so the pure half compiles
  *           on the host.
  *
@@ -146,7 +146,7 @@ INT32 dagu_audio_cmddb_level_index(const DaguAudioCmdDbResource *resource, UINT3
 
 /* ---- apps-SMMU bypass (the stream the ADSP's DMA uses) ----
  *
- * Delegated to the single-authority Apps SMMU controller (package/qcom/smmu/QcomAppsSmmu.{h,cpp}).
+ * Delegated to the single-authority Apps SMMU controller (package/_Qcom/smmu/QcomAppsSmmu.{h,cpp}).
  * The controller owns the sole uncached apps_smmu mapping, freezes active bootloader translations
  * as immutable (R2), checks SCTLR.M == 0 before configuring the shared bypass bank (D1-2), writes
  * S2CR before SMR, and verifies readback.
@@ -186,7 +186,7 @@ enum {
 
 #if defined(DAGU_AUDIO_KERNEL) || defined(__DOXYGEN__)
 
-/* Parses the shared cmd-db image and reports it. package/qcom/rpmh maps DAGU_CMD_DB_PHYS once
+/* Parses the shared cmd-db image and reports it. package/_Qcom/rpmh maps DAGU_CMD_DB_PHYS once
  * (dagu_qcom::CmdDbImage(): one mapping, kept for the kernel's lifetime, no per-call map/unmap) and
  * hands the bytes over; this survey only reads them, and writes nothing to the region. */
 INT32 dagu_audio_cmddb_survey(DaguAudioCmdDbInfo *out);
@@ -207,7 +207,7 @@ INT32 dagu_audio_cmddb_survey(DaguAudioCmdDbInfo *out);
 INT32 dagu_audio_rpmh_vote_adsp(const DaguAudioCmdDbInfo *db, BOOL enable);
 
 /* Puts the ADSP's stream (SID 0x1801, exact mask 0) into the shared bypass bank via
- * package/qcom/smmu/QcomAppsSmmu, reusing an existing bypass mapping when already present.
+ * package/_Qcom/smmu/QcomAppsSmmu, reusing an existing bypass mapping when already present.
  * `out` may be null. */
 INT32 dagu_audio_smmu_bypass_adsp(DaguAudioSmmuInfo *out);
 

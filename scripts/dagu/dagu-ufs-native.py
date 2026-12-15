@@ -130,9 +130,9 @@ def main():
                     "-I", str(tree / "build/storage-abi/include"),
                     "-I", str(tree / "drivers/VirtioMmioBlock"),
                     "-I", str(next((b for b in (tree, *tree.parents) if (b / "kits/VerifiedRoot/include").is_dir()), tree) / "kits/VerifiedRoot/include"),
-                    # package/common carries types.h and DebugUtil/DebugUtil.h; the driver gates
+                    # package/Common carries types.h and DebugUtil/DebugUtil.h; the driver gates
                     # its IOLog calls through DebugUtil::ShouldLog<TAG_UFS>.
-                    "-I", str(device / "package/common"),
+                    "-I", str(device / "package/Common"),
                     # package/ carries qcom/smmu/QcomAppsSmmu.h & IoSmmuPgtable.h (implemented in
                     # libDaguQcom.a, force-loaded once into the kernel).
                     "-I", str(device / "package"),
@@ -176,10 +176,10 @@ def main():
 
     parent_obj = out / "native_source_storage_parent.o"
     parent_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/NativeUfs-dagu/native_source_storage_parent.cpp"
-    # package/common/bootlog/BootLog.cpp: the window writer rides in this archive so the
+    # package/Common/bootlog/BootLog.cpp: the window writer rides in this archive so the
     # UFS driver and the log window open from the same kext.
     bootlog_obj = out / "BootLog.o"
-    bootlog_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/common/bootlog/BootLog.cpp"
+    bootlog_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/Common/bootlog/BootLog.cpp"
     if not parent_src.is_file():
         raise SystemExit(f"missing {parent_src}")
     result = subprocess.run(command_for(parent_src, parent_obj, []),

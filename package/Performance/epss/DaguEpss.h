@@ -49,7 +49,7 @@ extern "C" BOOL dagu_epss_handle_command(const CHAR8 *cmd,
 // ---------------------------------------------------------------------------------------------
 // HWMonitor publication.
 //
-// HWMonitor (package/common/hwmonitor) is the one place consumers read telemetry from -- HUD, the
+// HWMonitor (package/Common/hwmonitor) is the one place consumers read telemetry from -- HUD, the
 // USB console and the runtime sysctls all go through it -- so this driver exposes no getter of its
 // own. It registers sixteen value slots once and then publishes into them:
 //

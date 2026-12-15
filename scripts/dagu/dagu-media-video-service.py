@@ -357,7 +357,7 @@ def print_config(device):
         if state != "staged":
             absent.append(name)
         print(f"  header: {name} [{state}]")
-    print(f"  includes: {device / 'package'}, {device / 'package/common'}, {video}/"
+    print(f"  includes: {device / 'package'}, {device / 'package/Common'}, {video}/"
           "{include, codec, codec/H264, codec/HEVC, hfi, core, services}")
     for name in INITIALIZERS:
         print(f"  gate 2: {name}: exactly one {MOD_INIT_ENTRY}-byte __DATA,{MOD_INIT_SECTION} "
@@ -432,13 +432,13 @@ def main():
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    # `types.h` resolves as "types.h" from package/common and the logger as "DebugUtil/DebugUtil.h";
+    # `types.h` resolves as "types.h" from package/Common and the logger as "DebugUtil/DebugUtil.h";
     # the module's own headers come from include, and services/ is where the TU's neighbours live
     # (AppleD5500.h, DaguVideoSurface.h, AppleD5500Core.h, Iris2SessionRunner.h are included by bare
     # name, exactly as the sibling archive's TUs include them).
     includes = []
     for path in (device / "package",
-                 device / "package/common",
+                 device / "package/Common",
                  video / "include",
                  video / "codec",
                  video / "codec/H264",

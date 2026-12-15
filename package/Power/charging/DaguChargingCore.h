@@ -70,7 +70,7 @@
 #define DAGU_CHARGING_CORE_H
 
 #include "types.h"
-/* package/common/hwmonitor: the battery temperature this core reads (see the temperature node below).
+/* package/Common/hwmonitor: the battery temperature this core reads (see the temperature node below).
  * A pure C ABI header -- types.h only, no IOKit -- so this core stays host-testable. */
 #include "hwmonitor/HWMonitor.h"
 

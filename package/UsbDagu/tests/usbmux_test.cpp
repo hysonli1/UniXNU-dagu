@@ -13,7 +13,7 @@
  *
  * Build (macOS):
  *   clang++ -std=gnu++2b -Wall -Wextra -Werror -fsanitize=address,undefined \
- *       -I package/common -I package/UsbDagu \
+ *       -I package/Common -I package/UsbDagu \
  *       package/UsbDagu/tests/usbmux_test.cpp package/UsbDagu/DaguUsbMux.cpp
  */
 #include "DaguUsbMux.h"

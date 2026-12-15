@@ -17,7 +17,7 @@
  *
  * Build/run (from the device repository root):
  *   clang++ -std=c++17 -Wall -Wextra -Werror -DDAGU_POWER_HOSTED \
- *       -I package/common -I package/Power \
+ *       -I package/Common -I package/Power \
  *       package/Power/tests/power_host_test.cpp -o /tmp/power_host_test && /tmp/power_host_test
  */
 #include "DaguPowerDispatch.h"

@@ -7,7 +7,7 @@
  *   region when it authenticates and a live CPU mapping over it is a fault waiting to happen.
  *
  * This unit is kernel-only (IOKit, XNU threads). The SMC transport, the MDT parser and the whole
- * PAS sequence are package/qcom/scm (Wave 2): this file issues no SMC of its own, masks no
+ * PAS sequence are package/_Qcom/scm (Wave 2): this file issues no SMC of its own, masks no
  * interrupts and owns no PAS step. Its globals are all zero-initialised POD - the windows, the
  * SMEM view, the FAT volume, the MDT image, the two bounce buffers and the metadata descriptor
  * pointer - so the object has no __GLOBAL__sub_I_* and no __DATA,__mod_init_func entry, which
@@ -15,13 +15,13 @@
 #include "types.h"
 #include "DaguAdspLoad.h"
 #include "../board/DaguAudioBoard.h"
-#include "qcom/scm/QcomScm.h"      /* package/qcom/scm: SMC ids, IPCC doorbells */
-#include "qcom/scm/QcomMdt.h"      /* package/qcom/scm: the MDT/PIL image parser */
-#include "qcom/scm/QcomPas.h"      /* package/qcom/scm: the parameterised PAS loader */
-#include "qcom/ipc/QcomSmem.h"     /* package/qcom/ipc: SMEM TOC/partition/item reader */
-#include "qcom/ipc/QcomSmp2p.h"    /* package/qcom/ipc: the SMP2P item layout */
-#include "qcom/ipc/QcomQmp.h"      /* package/qcom/ipc: the AOSS QMP mailbox */
-#include "common/fs/DaguFatFs.h"   /* package/common/fs: the FAT32/FAT16 reader */
+#include "_Qcom/scm/QcomScm.h"      /* package/_Qcom/scm: SMC ids, IPCC doorbells */
+#include "_Qcom/scm/QcomMdt.h"      /* package/_Qcom/scm: the MDT/PIL image parser */
+#include "_Qcom/scm/QcomPas.h"      /* package/_Qcom/scm: the parameterised PAS loader */
+#include "_Qcom/ipc/QcomSmem.h"     /* package/_Qcom/ipc: SMEM TOC/partition/item reader */
+#include "_Qcom/ipc/QcomSmp2p.h"    /* package/_Qcom/ipc: the SMP2P item layout */
+#include "_Qcom/ipc/QcomQmp.h"      /* package/_Qcom/ipc: the AOSS QMP mailbox */
+#include "Common/fs/DaguFatFs.h"   /* package/Common/fs: the FAT32/FAT16 reader */
 #include "DaguRpmhVote.h"
 #include "DebugUtil/DebugUtil.h"
 
@@ -486,7 +486,7 @@ INT32 qmpLoadState(DaguAdspBootState *out)
 /* ---------------------------------------------------------------------------------------------
  * Steps 7-10: metadata, PAS_INIT_IMAGE, PAS_MEM_SETUP, the carveout, PAS_AUTH_AND_RESET.
  *
- * All four are one call into package/qcom/scm/QcomPas.cpp with kQcomPasAdspPolicy, the measured
+ * All four are one call into package/_Qcom/scm/QcomPas.cpp with kQcomPasAdspPolicy, the measured
  * ADSP configuration (QcomPas.h lists the four axes and which consumer each value came from).
  * This file now supplies only the things that need IOKit and this board's storage:
  *
@@ -1048,7 +1048,7 @@ const DaguAdspBootState *dagu_audio_adsp_last_boot(VOID)
 /* PAS_SHUTDOWN for the ADSP: the step D4-3 recorded as missing. It is the counterpart of
  * PAS_AUTH_AND_RESET and the only safe way to clear a wedged/partially-loaded ADSP before a retry
  * (an AUTH_AND_RESET over a remote that still owns its region is what the secure world refuses
- * with -EBUSY). The call itself is qcomPasShutdown() in package/qcom/scm/QcomPas.cpp; this wrapper
+ * with -EBUSY). The call itself is qcomPasShutdown() in package/_Qcom/scm/QcomPas.cpp; this wrapper
  * owns the two pieces of state that go with a boot: the retained metadata descriptor and the
  * "booted" latch, so a later dagu_audio_adsp_boot() really re-runs the sequence instead of
  * answering from a record that no longer describes the hardware. */

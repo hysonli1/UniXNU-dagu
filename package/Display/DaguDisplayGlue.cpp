@@ -49,16 +49,16 @@
 #include <libkern/c++/OSString.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
-/* package/common contracts: types.h carries the width types this file uses (UINT32/UINT64/
+/* package/Common contracts: types.h carries the width types this file uses (UINT32/UINT64/
  * UINTPTR/CHAR8/VOID); DebugUtil.h is logging v2 and pulls types.h in by itself. The TU's
- * compile line must carry -I <device>/package/common (see scripts/dagu/dagu-gop-display.py). */
+ * compile line must carry -I <device>/package/Common (see scripts/dagu/dagu-gop-display.py). */
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
 #include "DebugUtil/DebugTrace.h"
-/* HWMonitor v3：`disp.*` 只读节点走 package/common/hwmonitor 的注册中心。 */
+/* HWMonitor v3：`disp.*` 只读节点走 package/Common/hwmonitor 的注册中心。 */
 #include "hwmonitor/HWMonitor.h"
 /* Layer-2 board boot manifest (Wave 4 W4-2 / D8-4): owns L0..L6 peripheral and late-GPU hooks. */
-#include "board/dagu/DaguBoardInit.h"
+#include "Board/dagu/DaguBoardInit.h"
 
 /* dagu-display-video-physical: the scanout switch that stops the kernel console drawing into
  * the frame buffer once the compositor owns the panel. Serial and msgbuf are unaffected.
@@ -1029,7 +1029,7 @@ static VOID daguDisplayLateProbeBody(void)
 		DebugUtil::ApplyBootArgs(TAG_DISPLAY, MASK_ALL);
 	}
 
-	// Delegate L0..L4 board bring-up to the Layer-2 manifest (package/board/dagu/DaguBoardInit.cpp,
+	// Delegate L0..L4 board bring-up to the Layer-2 manifest (package/Board/dagu/DaguBoardInit.cpp,
 	// Wave 4 W4-2 / D8-4): L0/L1 are idempotent no-ops if dagu_board_init_run_early() already ran,
 	// and L4 runs the proven cold-boot peripheral sequence before display preModLoad/postModLoad.
 	dagu_board_init_run_peripherals();

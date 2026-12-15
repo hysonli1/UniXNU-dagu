@@ -18,15 +18,12 @@ dagu-log-kprintf-panic.patch
 dagu-ufs-storage-runtime.patch
 dagu-gpu-bringup-register.patch
 dagu-video-register.patch
-dagu-audio-addon-mount.patch
-dagu-lockdown-pairtrust-mount.patch
+dagu-syshook-mount.patch
 dagu-lockdown-trace.patch
 dagu-death-report.patch
 dagu-procdiag-export.patch
 dagu-filecat-export.patch
 dagu-data-mount-wait.patch
-dagu-bt-addon-mount.patch
-dagu-wifi-addon-mount.patch
 dagu-premodload-lock-order.patch
 
 # ---- 生效条目说明 ----
@@ -61,37 +58,27 @@ dagu-premodload-lock-order.patch
 # dagu-ufs-storage-runtime.patch (14 行)
 #     vfsinit 之后调用 native_source_storage_start()，让手工注册的存储类在 root wait
 #     需要它们之前就位。
-# dagu-audio-addon-mount.patch (37 行, 只动 kern_exec.c)
-#     M2 Audio Phase D：在 native_gpu_addon_prepare() 里（native_cryptex_os_view() 之前）按
-#     `audio-addon=1` 把 owner Data 的 /private/var/ngpu/audio 联合挂到
-#     /System/Library/Audio/Plug-Ins/HAL，保留 stock BTAudioHALPlugin.driver 可见（蓝牙音频
-#     不受影响），owner 侧校验 DaguAudio.driver/Info.plist。挂载用 0x600 暂存（与 j716f 参考板同
-#     一个 offset；native_cryptex_os_view 从 0xa00 起，不冲突）。
-#     两个全局 int dagu_audio_hal_stage/status（非 static）供 package/Audio/usb/
-#     DaguAudioCommands.cpp 的 audio.hal 诊断命令读取，经内核符号表导出；构建自检：
-#     xcrun nm -g bsd/kern/kern_exec.o 应为 S _dagu_audio_hal_stage。
-#     ⚠ 门控耦合：该块在 native_gpu_addon_prepare() 的 gpu-addon 早退之后，所以内核参数必须
-#     同时带 gpu-addon=1 与 audio-addon=1（本板 kernel_args 已有 gpu-addon=1）。
-#     ⚠ DaguAudio.driver 从 owner Data 执行，bundle 的 CDHash 必须进 owner trust module：
-#     scripts/dagu/build-dagu-owner-trust.py --extra-cdhash <cdhash>（build-boot.sh 透传
-#     GPU_EXTRA_CDHASH）。
-# dagu-lockdown-pairtrust-mount.patch (30 行, 只动 kern_exec.c)
-#     M3 配对（v48）：把 owner Data 的 /private/var/ngpu/lockdown 联合挂到 /usr/libexec，
-#     让 lockdownd 的**原路径**解析到补丁件（ask_user_to_trust=0x100016278 改成 mov x0,#0;ret，
-#     即「弹窗不可显示时视为用户同意」）。该目录只有 lockdownd 一个文件，其余 292 个条目继续由
-#     下层可见；owner 侧校验 /usr/libexec/amfid（sealed 下层仍可见）与 /usr/libexec/lockdownd
-#     （上层可见）→ stage 5。
-#     自门控：源目录只在 boot addon 真的带了 lockdown/lockdownd 时才存在，缺失即 stage 1/ENOENT
-#     直接返回，GPU/audio-only addon 与既有镜像零影响；不新增 boot arg。
-#     时机（关键）：native_gpu_addon_prepare() 由 native_owner_data_prepare() 在 Data 挂载后调用，
-#     而 load_init_program_at_path() 之后才 exec /sbin/launchd；lockdownd 由 launchd 在更晚的
-#     阶段 spawn，所以首次 exec 前路径已是补丁件（之后每次 respawn 也一样）。
-#     ⚠ v47 的 daemons/com.apple.mobile.lockdown.plist 替换（ProgramArguments 指向 owner Data）
-#     实测无效：launchd 开机就缓存了作业定义，之后改 plist 不影响已缓存的定义（usb.kill 后新
-#     pid 仍跑原二进制）。该 plist 仍留在 addon 里（无害，将来 launchd 时机变化时可能生效），
-#     但验收以 /usr/libexec/lockdownd 的字节为准。
-#     ⚠ 补丁件从 owner Data 执行，CDHash 必须进 owner trust module：
-#     scripts/dagu/dagu-lockdown-pairtrust.py 打印 GPU_EXTRA_CDHASH=…，build-boot.sh 透传。
+# dagu-syshook-mount.patch (134 行, 只动 kern_exec.c)
+#     SysHook Phase 1：把原来的 4 条 dagu-*-mount.patch（audio HAL / lockdown pair-trust / Bluetooth
+#     userland / Wi-Fi supplicant+launchd cache，连同 10 个裸全局 dagu_*_{stage,status}）收口成唯一一条
+#     固定薄钩子。落点不变：native_gpu_addon_prepare() 内、上游 wallpaper 叠挂之后、native_cryptex_os_view()
+#     之前；完全不碰上游 zzy-native-gpu-addon-mount.patch 的 GPU/daemons/wallpaper 代码。补丁体只做纯胶水：
+#       1) dagu_syshook_kernel_ops_t 与 package/_SysHook/SysHook.h 的 SysHookKernelOps 逐字节同布局
+#          （union_mount / read_file / boot_arg_u32 / boot_arg_str / log_line，字段顺序与签名固定）；
+#       2) syshook_kern_union_mount 直接转调本文件既有的 native_gpu_addon_mount(p, scratch, 0x600,
+#          ...)，同步复用 0x600 暂存与 native_bindfs_boot_mount / BINDM_FORCE_ROOT 语义（零复制）；
+#          边界防御 source∈[2,0x100]、point∈[2,0xE0]，非法立即 stage=0/status=EINVAL；
+#       3) syshook_kern_read_file 用 vnode_open / vn_rdwr(UIO_READ,UIO_SYSSPACE) / vnode_close 读
+#          /private/var/ngpu/hooks.manifest（≤8192-1 字节、NUL 结尾、单次 I/O，失败返回 -errno）；
+#       4) boot_arg_u32/boot_arg_str 包装 PE_parse_boot_argn，log_line 映射 printf("%s\n")；
+#       5) 弱调用 dagu_syshook_mount_all(p, (uint64_t)scratch, &ops)：未链接 libDaguSysHook.a 时
+#          &func 判空把整块折叠掉，镜像行为与 stock GPU addon 一致（弱符号，不影响既有构建）。
+#     具体 hook 的源目录/挂载点/keeper/probe 与开关全部由 package/_SysHook/ 在用户态按 hooks.manifest
+#     编排；Phase 2 起新增用户态服务 Hook 不再改 XNU、不再重编内核。
+#     构建自检：nm -u bsd/kern/kern_exec.o 应含 _dagu_syshook_mount_all，且不得再出现
+#     _dagu_audio_hal_stage / _dagu_lockdown_pairtrust_* / _dagu_bt_* / _dagu_wifi_* 等旧全局。
+#     ⚠ 该块仍在 gpu-addon=1 早退之后，内核参数仍必须带 gpu-addon=1；单条 hook 的开关改由 manifest
+#     的 boot_arg 列 / syshook-skip=<name> 控制（不再需要 audio-addon/bt-addon/wifi-addon）。
 
 # dagu-lockdown-trace.patch (117 行, 只动 kern/uipc_syscalls.c)
 #     v32 测量：bind(2)/listen(2)/accept(2) 入口各一行 kprintf，回答「62078 与
@@ -159,25 +146,6 @@ dagu-premodload-lock-order.patch
 #     buflen 上限 DAGU_CAT_MAX=8192（内核与驱动两侧都 clamp）；每次调用只做一次 vn_rdwr，
 #     大文件由控制台按 offset 分段读，不在持 vnode 锁时循环。
 #     返回 0 时 *outlen=实读字节、*filesize=整文件长度；失败返回 vnode 调用的 errno，并把两者清 0。
-
-# dagu-bt-addon-mount.patch (45 行, 只动 kern_exec.c)
-#     Bluetooth Phase C-2：在 native_gpu_addon_prepare() 里（紧随 lockdown 挂载块、native_cryptex_os_view()
-#     之前）按 `bt-addon=1` 把 boot addon 带的两块用户态 overlay 联合挂到系统目录：
-#       M1 /private/var/ngpu/bt-lib → /usr/lib     keeper /usr/lib/dyld（sealed 下层仍可见），
-#                                                 上层校验 /usr/lib/QcaBTType0.dylib
-#       M2 /private/var/ngpu/bt-bin → /usr/sbin    keeper /usr/sbin/bluetoothd（stock 仍可见，即 C-2 没有换
-#                                                 bluetoothd），上层校验 /usr/sbin/BlueTool
-#     两个挂载共用 0x600 暂存（与 audio 同 offset；native_cryptex_os_view 从 0xa00 起，不冲突）。
-#     stage 语义沿用 native_gpu_addon_mount：1=源目录缺失直接返回（自门控，GPU/audio-only addon 零影响）、
-#     3=挂载完成、4=keeper 可见、5=上层件可见（M1/M2 期望都是 5/0）。
-#     四个全局 int dagu_bt_lib_stage / dagu_bt_lib_status / dagu_bt_bin_stage / dagu_bt_bin_status（非 static）
-#     供 USB 控制台诊断读取，经内核符号表导出；构建自检：xcrun nm -g bsd/kern/kern_exec.o 应为
-#     S _dagu_bt_lib_stage（同 audio 的 S _dagu_audio_hal_stage）。
-#     内核日志一行：`[dagu bt] mount lib=%d/%d bin=%d/%d`（grep "\[dagu bt\]"）。
-#     ⚠ 门控耦合：该块在 native_gpu_addon_prepare() 的 gpu-addon 早退之后，内核参数必须同时带 gpu-addon=1
-#     与 bt-addon=1；bt-addon 默认 0 = 整块完全跳过，镜像行为与 C-1 一致（回退只需去掉该 boot arg）。
-#     ⚠ QcaBTType0.dylib 与 BlueTool 从 owner Data 执行，CDHash 必须进 owner trust module：
-#     scripts/dagu/build-dagu-owner-trust.py --extra-cdhash <cdhash>（build-boot.sh 透传 GPU_EXTRA_CDHASH）。
 
 # dagu-premodload-lock-order.patch (158 行, 动 libkern/c++/{OSKext,OSMetaClass,OSRuntime}.cpp, +58/-1)
 #     移植自 UniXNU/patches/xnu-12377/native-modload-lock-order.patch（上游为同一死锁写的官方补丁，注释原文即

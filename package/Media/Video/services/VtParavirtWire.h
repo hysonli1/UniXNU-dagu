@@ -15,7 +15,7 @@
  *
  * 编码约束：freestanding C++17 —— 零 STL、零异常、零 RTTI、零静态构造器
  * （没有函数内 static 对象、没有全局对象、没有带动态初值的变量）、零堆分配
- * （所有输出写进调用方给的固定缓冲区）。类型一律取自 package/common/types.h。
+ * （所有输出写进调用方给的固定缓冲区）。类型一律取自 package/Common/types.h。
  *
  * 字节序：消息/原子头与 `para` 值全大端；`sbuf` 内部叶子（opts/stia/vdim/codc/
  *         nsmp/ssiz）按 CoreMedia 的内存表示——小端。两套 helper 都提供。

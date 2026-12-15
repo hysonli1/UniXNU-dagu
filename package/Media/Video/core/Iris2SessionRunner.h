@@ -76,7 +76,7 @@
  * back in the queue - a pre-queued internal OPB would be the buffer the firmware fills
  * next, silently swallowing the following zero-copy frame.
  *
- * Freestanding C++17: package/common/types.h only (UINT8..UINT64, INT32, BOOL, VOID,
+ * Freestanding C++17: package/Common/types.h only (UINT8..UINT64, INT32, BOOL, VOID,
  * CHAR8), no STL, no exceptions, no RTTI, no user-declared constructors and no default
  * member initialisers - so a file-scope instance is entirely .bss and adds no
  * _GLOBAL__sub_I_ / __mod_init_func entry to the kext.  Init() establishes every field,

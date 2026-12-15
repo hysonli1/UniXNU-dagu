@@ -40,9 +40,9 @@ DaguDisplayGlue.cpp) must be force-loaded or its members are never pulled in:
     KERNEL_EXTRA_ARCHIVES += -Wl,-force_load,<tree>/build/dagu-sensors/libDaguSensors.a
 which this board expresses as CONFIG_XNU_EXTRA_LD_ARCHIVES, like the buttons and accelerator archives.
 
-The hub publishes into package/common/hwmonitor (hw_mon_register_value / hw_mon_publish_u64), so
+The hub publishes into package/Common/hwmonitor (hw_mon_register_value / hw_mon_publish_u64), so
 the component that builds the HWMonitor core must be linked into the same kernel; that wiring is
-package/common/hwmonitor's, not this script's.
+package/Common/hwmonitor's, not this script's.
 
 Archive scripts run with the build tree as cwd, which has no package/ directory, so the checkout is
 found through UNIXNU_DEVICE -- the variable the build exports for exactly this -- as dagu-buttons.py
@@ -69,8 +69,8 @@ OUTPUT_DIR = "build/dagu-sensors"
 PLAIN_SOURCES = [
     ("hub", "DaguSensorHub.cpp"),
     ("hub", "DaguSensorHubProbe.cpp"),
-    ("qcom/hall", "DaguHall.cpp"),
-    ("qcom/hall", "DaguLidClamshell.cpp"),
+    ("_Qcom/hall", "DaguHall.cpp"),
+    ("_Qcom/hall", "DaguLidClamshell.cpp"),
 ]
 
 # One function pointer, 8 bytes on arm64: exactly one entry per metaclass registration.
@@ -233,10 +233,10 @@ def main():
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    # types.h resolves as "types.h" from package/common, the logger as "DebugUtil/DebugUtil.h", the
+    # types.h resolves as "types.h" from package/Common, the logger as "DebugUtil/DebugUtil.h", the
     # HWMonitor value slots as "hwmonitor/HWMonitor.h" (same directory), and the collectors reach the
-    # shared SoC layer through package/qcom (qcom/pinctrl, qcom/geni, qcom/spmi), whose headers include
-    # "mmio/DaguMmio.h"/"DaguMmio.h" out of package/common and package/common/mmio. Each Sensors
+    # shared SoC layer through package/_Qcom (qcom/pinctrl, qcom/geni, qcom/spmi), whose headers include
+    # "mmio/DaguMmio.h"/"DaguMmio.h" out of package/Common and package/Common/mmio. Each Sensors
     # subdirectory is appended as well, so a source may either include its neighbour directly or rely
     # on the flat -I (the host tests use the same set).
     # DaguSensorHid.cpp includes <IOKit/hid/IOHIDDevice.h>, which no XNU export header provides: it is
@@ -250,11 +250,11 @@ def main():
                          "first")
     includes = []
     for path in (device / "package",
-                 device / "package/common",
-                 device / "package/common/mmio",
-                 device / "package/qcom",
+                 device / "package/Common",
+                 device / "package/Common/mmio",
+                 device / "package/_Qcom",
                  sensors / "hub",
-                 sensors / "qcom/hall",
+                 sensors / "_Qcom/hall",
                  sensors / "simulated/motion",
                  hid_include):
         includes += ["-I", str(path)]

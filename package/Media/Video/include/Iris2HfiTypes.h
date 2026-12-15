@@ -26,7 +26,7 @@
  *
  * TYPE POLICY (AGENTS.md §3.1)
  * ----------------------------
- * Follows `package/common/types.h` (pure freestanding <stddef.h>/<stdint.h>, zero
+ * Follows `package/Common/types.h` (pure freestanding <stddef.h>/<stdint.h>, zero
  * EDK2 dependency).  Every type is a plain aggregate: no user-declared constructors,
  * so no __GLOBAL__sub_I_* and no __mod_init_func is emitted for any translation unit
  * that includes this header.

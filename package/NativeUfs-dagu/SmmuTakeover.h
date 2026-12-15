@@ -5,7 +5,7 @@
 #define DAGU_NATIVE_UFS_SMMU_TAKEOVER_H
 
 #include "types.h"
-#include "qcom/smmu/IoSmmuPgtable.h"
+#include "_Qcom/smmu/IoSmmuPgtable.h"
 
 namespace dagu_ufs_dpu {
 
