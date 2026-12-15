@@ -222,6 +222,8 @@ typedef struct {
  * QCOM_PAS_META_ALLOC_DMA32 and ignored otherwise. cleanDcache gets both the alias and the
  * physical address so the backend can pick whichever its mapping supports. */
 typedef struct {
+    /* Must return the mapped virtual address (e.g. IOMemoryMap::getVirtualAddress()), NEVER an
+     * opaque object handle such as IOMemoryMap *; keep any map handle inside `context`. */
     void *(*mapCarveout)(void *context, UINT64 pa, UINT64 size);
     void (*unmapCarveout)(void *context, void *va);
     INT32 (*allocMeta)(void *context, UINT64 bytes, UINT64 *paOut, void **vaOut);

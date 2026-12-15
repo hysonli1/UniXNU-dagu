@@ -93,6 +93,9 @@ bool FwEquals(const char *a, const char *b)
  * ------------------------------------------------------------------------------------------- */
 struct RangeCtx {
     const Iris2Pas::ScmOps *ops;
+#ifndef DAGU_VIDEO_HOST_TEST
+    IOMemoryMap *carveout_map;
+#endif
 };
 
 void IrisWriteRange(void *context, UINT64 pa, const UINT8 *src, UINT64 len)
@@ -157,10 +160,15 @@ void PasCleanVaToPoc(const void *va, UINT32 len)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-void *IrisMapCarveout(void *, UINT64 pa, UINT64 size)
+void *IrisMapCarveout(void *context, UINT64 pa, UINT64 size)
 {
-    if (pa == 0u || size == 0u) {
+    auto *range = static_cast<RangeCtx *>(context);
+    if (!range || pa == 0u || size == 0u) {
         return nullptr;
+    }
+    if (range->carveout_map) {
+        range->carveout_map->release();
+        range->carveout_map = nullptr;
     }
     IODeviceMemory *memory = IODeviceMemory::withRange(pa, size);
     if (!memory) {
@@ -168,13 +176,24 @@ void *IrisMapCarveout(void *, UINT64 pa, UINT64 size)
     }
     IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapWriteCombineCache);
     memory->release();
-    return map; /* +1 retained; IrisUnmapCarveout releases it */
+    if (!map) {
+        return nullptr;
+    }
+    void *va = reinterpret_cast<void *>(map->getVirtualAddress());
+    if (!va) {
+        map->release();
+        return nullptr;
+    }
+    range->carveout_map = map; /* +1 retained; IrisUnmapCarveout releases it */
+    return va;
 }
 
-void IrisUnmapCarveout(void *, void *va)
+void IrisUnmapCarveout(void *context, void *)
 {
-    if (va) {
-        static_cast<IOMemoryMap *>(va)->release();
+    auto *range = static_cast<RangeCtx *>(context);
+    if (range && range->carveout_map) {
+        range->carveout_map->release();
+        range->carveout_map = nullptr;
     }
 }
 
@@ -601,7 +620,8 @@ int Iris2Pas::LoadAndBoot(UINT64 carveout_pa, UINT32 carveout_size, UINT32 *out_
         source.imageSize = hdr->size;
     }
 
-    RangeCtx range = {ops_};
+    RangeCtx range = {};
+    range.ops = ops_;
     QcomPasMemOps mem_ops = {};
     mem_ops.writeRange = &IrisWriteRange;
     mem_ops.zeroRange = &IrisZeroRange;

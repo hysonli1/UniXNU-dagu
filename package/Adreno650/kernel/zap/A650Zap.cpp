@@ -77,28 +77,53 @@ uint32_t MsSince(uint64_t start)
 }
 
 /* The QcomPas backend for the GPU region: one write-combine mapping of pil_gpu_region and a
- * metadata descriptor in the low-DMA window. `context` points at A650Zap's meta_desc_ slot. */
-void *ZapMapCarveout(void *, UINT64 pa, UINT64 size)
+ * metadata descriptor in the low-DMA window. */
+struct ZapCtx {
+    void **metaSlot;
+    IOMemoryMap *carveoutMap;
+};
+
+void *ZapMapCarveout(void *context, UINT64 pa, UINT64 size)
 {
+    auto *ctx = static_cast<ZapCtx *>(context);
+    if (!ctx || pa == 0u || size == 0u) {
+        return nullptr;
+    }
+    if (ctx->carveoutMap) {
+        ctx->carveoutMap->release();
+        ctx->carveoutMap = nullptr;
+    }
     IODeviceMemory *memory = IODeviceMemory::withRange(pa, size);
     if (!memory) {
         return nullptr;
     }
     IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapWriteCombineCache);
     memory->release();
-    return map; /* +1 retained; ZapUnmapCarveout releases it */
+    if (!map) {
+        return nullptr;
+    }
+    void *va = reinterpret_cast<void *>(map->getVirtualAddress());
+    if (!va) {
+        map->release();
+        return nullptr;
+    }
+    ctx->carveoutMap = map; /* +1 retained; ZapUnmapCarveout releases it */
+    return va;
 }
 
-void ZapUnmapCarveout(void *, void *va)
+void ZapUnmapCarveout(void *context, void *)
 {
-    if (va) {
-        static_cast<IOMemoryMap *>(va)->release();
+    auto *ctx = static_cast<ZapCtx *>(context);
+    if (ctx && ctx->carveoutMap) {
+        ctx->carveoutMap->release();
+        ctx->carveoutMap = nullptr;
     }
 }
 
 INT32 ZapAllocMeta(void *context, UINT64 bytes, UINT64 *paOut, void **vaOut)
 {
-    auto *slot = static_cast<void **>(context);
+    auto *ctx = static_cast<ZapCtx *>(context);
+    void **slot = ctx ? ctx->metaSlot : nullptr;
     IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task,
         static_cast<IOOptionBits>(kIODirectionInOut) |
@@ -218,7 +243,8 @@ bool ZapLoadPil(void **meta_desc_out)
     ops.freeMeta = &ZapFreeMeta;
     ops.cleanDcache = &ZapClean;
     ops.barrier = &ZapBarrier;
-    ops.context = meta_desc_out; /* the A650Zap meta_desc_ slot */
+    ZapCtx zapCtx = {meta_desc_out, nullptr};
+    ops.context = &zapCtx;
 
     QcomPasRequest request = {};
     request.image = &image;

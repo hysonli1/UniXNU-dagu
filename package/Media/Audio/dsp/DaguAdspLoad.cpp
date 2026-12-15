@@ -513,21 +513,7 @@ VOID releaseMetadata(VOID)
     gMetadata = nullptr;
 }
 
-/* Clean and invalidate a physical range when the backend has no alias (QcomPas asks for the
- * carveout's VA, which always exists here, but the PA form keeps the hook honest). */
-VOID cleanToPocPa(UINT64 pa, UINTN bytes)
-{
-    if (pa == 0u || bytes == 0u) return;
-    UINT64 ctr = 0u;
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    const UINTN line = (UINTN)(4u) << ((UINT32)(ctr >> 16) & 15u);
-    const UINT64 start = pa & ~(UINT64)(line - 1u);
-    const UINT64 end = pa + (UINT64)bytes;
-    for (UINT64 at = start; at < end; at += (UINT64)line) {
-        __asm__ volatile("dc civac, %0" ::"r"(at) : "memory");
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-}
+
 
 VOID *pasMapCarveout(VOID *context, UINT64 pa, UINT64 size)
 {
@@ -585,10 +571,12 @@ VOID pasFreeMeta(VOID *context, VOID *va, UINT64 pa, UINT64 bytes)
 VOID pasCleanDcache(VOID *context, const VOID *va, UINT64 pa, UINT64 bytes)
 {
     (VOID)context;
+    (VOID)pa;
     if (va) {
         cleanToPoc(va, (UINTN)bytes);
     } else {
-        cleanToPocPa(pa, (UINTN)bytes);
+        /* dc civac requires a virtual address; never pass a physical address to it. */
+        __asm__ volatile("dsb sy" ::: "memory");
     }
 }
 

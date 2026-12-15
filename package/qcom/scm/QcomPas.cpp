@@ -439,6 +439,18 @@ extern "C" INT32 qcomPasLoad(const QcomPasRequest *request, const QcomPasMemOps 
     if (ops->mapCarveout) {
         void *va = ops->mapCarveout(ops->context, request->carveoutPa, request->carveoutSize);
         if (va) {
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+            /* A kernel mapping of a page-aligned carveout is always page-aligned. Rejecting a
+             * misaligned pointer prevents writing into an IOMemoryMap* heap object by mistake. */
+            if (((request->carveoutPa & (QCOM_MDT_PAGE - 1u)) == 0u) &&
+                ((reinterpret_cast<UINTPTR>(va) & (QCOM_MDT_PAGE - 1u)) != 0u)) {
+                if (ops->unmapCarveout) {
+                    ops->unmapCarveout(ops->context, va);
+                }
+                out->status = QcomPasNoMemory;
+                return QcomPasNoMemory;
+            }
+#endif
             mapped = true;
             carveout.va = (UINT8 *)va;
             out->maps = 1u;
