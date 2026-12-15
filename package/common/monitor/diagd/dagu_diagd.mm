@@ -1310,6 +1310,17 @@ int main(int argc, char **argv)
     }
 
     g_started = time(nullptr);
+    /* iPadOS launchd 默认给未知 daemon 仅 ~6 MiB Jetsam 上限，LoggingSupport 打开统一日志时
+     * 会立刻触碰 per-process-limit 被 SIGKILL；本守护进程以 root 运行，用 XNU
+     * MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT (6) 将自身上限提到 128 MiB。 */
+    {
+        using MemStatusFn = int (*)(uint32_t, int32_t, uint32_t, void *, size_t);
+        auto fn = reinterpret_cast<MemStatusFn>(dlsym(RTLD_DEFAULT, "memorystatus_control"));
+        if (fn != nullptr) {
+            const int rc = fn(6u, (int32_t)getpid(), 128u, nullptr, 0u);
+            note("jetsam limit -> 128 MiB (rc=%d, errno=%d)", rc, rc == 0 ? 0 : errno);
+        }
+    }
     g_listen = listen_on(port);
     if (g_listen < 0) return 1;
     note("listening on 127.0.0.1:%d (pid %d, version %s, enable flag %s)", port, (int)getpid(),
