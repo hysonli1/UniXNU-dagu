@@ -21,6 +21,7 @@
 
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -395,9 +396,18 @@ void handle_logs_userspace(int fd, const diagd_request *req, const char *req_bod
     @try {
         @autoreleasepool {
             Class store_class = NSClassFromString(@"OSLogStore");
+            const char *dl_err = nullptr;
             if (store_class == nil) {
-                failure = @"OSLogStore is not available (com.apple.private.logging.* "
-                          @"entitlements missing?)";
+                if (dlopen("/System/Library/Frameworks/OSLog.framework/OSLog", RTLD_LAZY) == nullptr) {
+                    dl_err = dlerror();
+                }
+                store_class = NSClassFromString(@"OSLogStore");
+            }
+            if (store_class == nil) {
+                failure = dl_err != nullptr
+                    ? [NSString stringWithFormat:@"OSLogStore unavailable (dlopen: %s)", dl_err]
+                    : @"OSLogStore is not available (com.apple.private.logging.* "
+                      @"entitlements missing?)";
             } else {
                 NSError *error = nil;
                 id store = ((id (*)(Class, SEL, NSInteger, NSError **))objc_msgSend)(

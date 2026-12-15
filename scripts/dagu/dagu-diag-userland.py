@@ -254,7 +254,8 @@ def build_daemon():
     command = [clang, '-target', TARGET_TRIPLE, '-isysroot', sdk_path, '-O2', '-g0',
                '-Wno-incompatible-sysroot', '-Wall', '-Wextra', '-Werror', '-fobjc-arc',
                '-o', str(DIAGD), str(CORE_C), str(DAEMON_MM),
-               '-framework', 'Foundation', '-framework', 'CoreFoundation']
+               '-framework', 'Foundation', '-framework', 'CoreFoundation',
+               '-Wl,-needed_framework,OSLog']
     run(command)
     return sdk_path
 
