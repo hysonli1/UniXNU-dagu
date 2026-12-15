@@ -10,6 +10,13 @@ what it calls - and all of them go into one archive:
     build/dagu-common/DebugTrace.o
     build/dagu-common/DebugConsole.o
     build/dagu-common/DaguRpmh.o        (package/common/qcom/DaguRpmh.cpp)
+    build/dagu-common/DaguNodeRegistry.o        (package/common/monitor/core)
+    build/dagu-common/KlogRing.o                (package/common/monitor/core)
+    build/dagu-common/DaguLogHub.o              (package/common/monitor/core)
+    build/dagu-common/DaguMonConsole.o          (package/common/monitor/export)
+    build/dagu-common/DaguDiagSysctl.o          (package/common/monitor/export)
+    build/dagu-common/DaguSysProviders.o        (package/common/monitor/providers)
+    build/dagu-common/DaguHud.o                 (package/common/monitor/hud)
     build/dagu-common/libDaguCommon.a   (ar rcs over all of them)
 
 The A650 component expands every member of that archive into its own carrier
@@ -29,6 +36,15 @@ __GLOBAL__sub_I_*.
 
 The kernel compile records are the same ones every component uses, so flags,
 defines and include paths stay identical to the kernel build.
+
+DaguMonitor v2 (package/common/monitor) rides here too: the registry, the klog
+reader, the log hub, the `mon.*` console family, the three runtime sysctls, the
+built-in sys/cpu/mem providers and the GOP HUD. Drivers register their own nodes
+by calling `dagu_mon_register*()`; no script change is needed to add one, which
+is the whole point of the registry. The monitor TUs keep the console's relaxed
+warning set (they write MMIO through volatile pointers and the kernel record
+defines `volatile=__volatile`), and every one of them is gated for "0 static
+constructors" below.
 """
 import argparse
 import json
@@ -39,6 +55,19 @@ from pathlib import Path
 CXX_RECORD = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
 FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
          "-fno-exceptions", "-fno-rtti"]
+
+# The monitor TUs were compiled with this relaxed set inside dagu-usb.py before the move:
+# MMIO reads through volatile pointers, C99 designators in the fixed tables, and the
+# kernel record's `-D volatile=__volatile` make the C++20 deprecation warnings noisy.
+MONITOR_FLAGS = [
+    "-Wno-c99-designator",
+    "-Wno-reorder-init-list",
+    "-Wno-deprecated-declarations",
+    "-Wno-deprecated-volatile",
+    "-Wno-unused-function",
+    "-fno-sanitize=signed-integer-overflow",
+    "-mgeneral-regs-only",
+]
 
 
 def command_for(record, source, destination, extra):
@@ -83,9 +112,20 @@ def main():
         raise SystemExit(f"compile record missing: {record_path} (build the kernel once)")
     record = json.loads(record_path.read_text().strip().rstrip(","))
 
+    monitor = device / "package/common/monitor"
     sources = [device / "package/common/DebugUtil" / name
                for name in ("DebugUtil.cpp", "DebugTrace.cpp", "DebugConsole.cpp")]
     sources.append(device / "package/common/qcom" / "DaguRpmh.cpp")
+    monitor_sources = [
+        monitor / "core" / "DaguNodeRegistry.cpp",
+        monitor / "core" / "KlogRing.cpp",
+        monitor / "core" / "DaguLogHub.cpp",
+        monitor / "export" / "DaguMonConsole.cpp",
+        monitor / "export" / "DaguDiagSysctl.cpp",
+        monitor / "providers" / "DaguSysProviders.cpp",
+        monitor / "hud" / "DaguHud.cpp",
+    ]
+    sources.extend(monitor_sources)
     for source in sources:
         if not source.is_file():
             raise SystemExit(f"common source missing: {source}")
@@ -97,7 +137,8 @@ def main():
     objects = []
     for source in sources:
         obj = out / (source.stem + ".o")
-        result = run(command_for(record, source, obj, FLAGS + includes),
+        extra = FLAGS + includes + (MONITOR_FLAGS if source in monitor_sources else [])
+        result = run(command_for(record, source, obj, extra),
                      cwd=record["directory"],
                      log_path=out / (source.stem + "-compile.log"))
         if result.returncode:
@@ -112,15 +153,18 @@ def main():
 
     # DaguRpmh is the shared hardware layer every driver votes through; it holds a spinlock
     # and a fixed table in .bss and must not acquire a static constructor (or the kernel
-    # would run it at a boot stage where the window it needs is not mapped yet). Checked on
-    # the object, before the archive hides it.
-    rpmh_obj = out / "DaguRpmh.o"
-    symbols = subprocess.run(["xcrun", "nm", "-a", str(rpmh_obj)], capture_output=True,
-                             text=True, check=True).stdout
-    bad = [line for line in symbols.splitlines()
-           if "__mod_init_func" in line or "__GLOBAL__sub_I" in line or "_GLOBAL__I_" in line]
-    if bad:
-        raise SystemExit("DaguRpmh.o has a static constructor:\n" + "\n".join(bad))
+    # would run it at a boot stage where the window it needs is not mapped yet). The monitor
+    # TUs have the same promise: the archive is expanded into a force-loaded carrier, so a
+    # load-time initializer would run before the registry's first user can exist. Checked on
+    # the objects, before the archive hides them.
+    gated = [out / "DaguRpmh.o"] + [out / (s.stem + ".o") for s in monitor_sources]
+    for obj in gated:
+        symbols = subprocess.run(["xcrun", "nm", "-a", str(obj)], capture_output=True,
+                                 text=True, check=True).stdout
+        bad = [line for line in symbols.splitlines()
+               if "__mod_init_func" in line or "__GLOBAL__sub_I" in line or "_GLOBAL__I_" in line]
+        if bad:
+            raise SystemExit(f"{obj.name} has a static constructor:\n" + "\n".join(bad))
 
     print(f"DaguCommon: {archive} ({', '.join(obj.name for obj in objects)})")
 

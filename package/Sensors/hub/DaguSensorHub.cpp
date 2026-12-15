@@ -28,7 +28,7 @@
 #include <cstdio>
 #else
 /* No header the driver may include declares this entry point, so declare the one
- * function the status lines need (same convention as package/Monitor/DaguHud.cpp). */
+ * function the status lines need (same convention as package/common/monitor/hud/DaguHud.cpp). */
 extern "C" int snprintf(char *, UINTN, const char *, ...);
 #endif
 

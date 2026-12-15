@@ -32,6 +32,13 @@
 // builder's and this package's host-test include list).
 #include "qcom/DaguRpmh.h"
 
+// DaguMonitor v2（package/common/monitor）：本模块把 `vpu.*` 只读视图直接注册进注册中心，
+// 消费者（kern.dagu_mon_read / mon.* / HUD）因此不需要任何 video 专属 sysctl OID。仅在
+// 内核构建可见（host 单测直接 #include 本文件，链接器不接受无定义的 weak 引用）。
+#if defined(KERNEL)
+#include "monitor/DaguMonitor.h"
+#endif
+
 #if defined(DAGU_VIDEO_HOST_TEST)
 #include <stdio.h>
 #else
@@ -585,12 +592,25 @@ BOOL EncServiceEnabled() { return (g_enc_enabled != 0u) ? TRUE : FALSE; }
 // module owns no lock that would need one, and a thread spawned from bsd_init would only add
 // a second boot ordering to reason about.  `video.bringup` still runs it on demand from the
 // USB console.
+#if defined(KERNEL)
+static VOID RegisterVideoMonitorNodes(VOID);
+#endif
+
 extern "C" void dagu_video_module_init(void) {
   using namespace dagu_video;
   // Idempotent, lock-free once-guard: bsd_init calls this once, and a second entry (a future
   // call site, a re-entrant boot path) must be a no-op rather than a second hardware bring-up.
   if (__atomic_exchange_n(&g_module_init_started, 1u, __ATOMIC_ACQ_REL) != 0u) return;
   g_module_init_runs++;
+
+#if defined(KERNEL)
+  // DaguMonitor v2: this is the board's only unconditional boot-time entry (bsd_init calls it
+  // through patches/xnu/dagu-video-register.patch), so the monitor's built-in providers, the
+  // "klog" log source and the three runtime sysctl OIDs are registered here -- even when
+  // `dagu-video` is absent and the hardware half below returns without touching the IP.
+  dagu_mon_init();
+  RegisterVideoMonitorNodes();
+#endif
 
   UINT32 mask = g_mask;
   UINT32 bypass = g_bypass;
@@ -1420,3 +1440,153 @@ extern "C" BOOL dagu_video_handle_command(const char* cmd, void (*out)(VOID*, co
        "enctest[ hevc|1080p|128s|noloop]|publish|perf|shutdown|help\r\n");
   return true;
 }
+
+#if defined(KERNEL)
+// ---------------------------------------------------------------------------------------------
+// DaguMonitor v2: `vpu.*` 只读节点。
+//
+// 全部复用本文件已有的只读状态：videocc 快照（ReadClockSnapshot）、OPP 表、以及
+// AppleD5500 / VtParavirt 服务计数器（weak，缺档案时自然是 0）。没有第二份真相，也没有
+// 新的 MMIO 访问路径 —— 与 `video.status` / `video.opp` 打印的是同一批数。
+//
+// 注册而不是新增 OID：驱动只调 dagu_mon_register()，`kern.dagu_mon_read` / `mon.read` /
+// `mon.list` / HUD 立刻就看得见，Monitor 核心一行都不用改。
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+using namespace dagu_video;
+
+// 当前生效的 VPU 角：videocc 快照是真相；读不到时退回本模块跟踪的目标角。
+UINT32 VideoLiveOpp()
+{
+  Iris2Power::Iris2ClockSnapshot snap;
+  if (Device()->ReadClockSnapshot(&snap)) return snap.opp;
+  return TargetOpp();
+}
+
+UINT32 VideoLiveVpuMhz()
+{
+  const UINT32 opp = VideoLiveOpp();
+  return (opp < kIris2OppCount) ? kIris2OppTable[opp].vpu_mhz : 0u;
+}
+
+BOOL VideoNodeActive(VOID*, UINT64* out)
+{
+  *out = Device()->booted() ? 1u : 0u;
+  return true;
+}
+
+BOOL VideoNodeOpp(VOID*, UINT64* out)
+{
+  *out = VideoLiveOpp();
+  return true;
+}
+
+BOOL VideoNodeMhz(VOID*, UINT64* out)
+{
+  *out = VideoLiveVpuMhz();
+  return true;
+}
+
+BOOL VideoNodeDecFrames(VOID*, UINT64* out)
+{
+  *out = ReadVideoServiceStats().frames;
+  return true;
+}
+
+BOOL VideoNodeEncFrames(VOID*, UINT64* out)
+{
+  *out = ReadEncServiceStats().frames;
+  return true;
+}
+
+BOOL VideoNodeErrors(VOID*, UINT64* out)
+{
+  *out = static_cast<UINT64>(ReadVideoServiceStats().errors) +
+         static_cast<UINT64>(ReadEncServiceStats().errors);
+  return true;
+}
+
+UINTN VideoNodeOppName(VOID*, CHAR8* buf, UINTN cap)
+{
+  if (buf == nullptr || cap == 0u) return 0u;
+  const char* name = OppName(VideoLiveOpp());
+  UINTN n = 0;
+  while (name[n] != '\0' && n + 1u < cap) {
+    buf[n] = name[n];
+    ++n;
+  }
+  return n;
+}
+
+// 一行状态：与 `video.status` / `video.opp` 同源，但不逐行展开（节点值有上限）。
+UINTN VideoNodeStatus(VOID*, CHAR8* buf, UINTN cap)
+{
+  if (buf == nullptr || cap == 0u) return 0u;
+  Iris2Device* d = Device();
+  const UINT32 opp = VideoLiveOpp();
+  const UINT32 state_now = d->running() ? state::kRunning : d->PrimarySession()->session_state;
+  const UINT64 errs = static_cast<UINT64>(ReadVideoServiceStats().errors) +
+                      static_cast<UINT64>(ReadEncServiceStats().errors);
+  const INT32 n = snprintf(
+      buf, cap, "state=%s booted=%u opp=%u(%s) target=%u mode=%s active=%u dec=%u enc=%u err=%u",
+      DeviceStateName(state_now), (unsigned)(d->booted() ? 1u : 0u), (unsigned)opp,
+      OppName(opp), (unsigned)TargetOpp(), (g_opp_manual_lock != false) ? "manual" : "auto",
+      (unsigned)ActiveSessions(), (unsigned)ReadVideoServiceStats().frames,
+      (unsigned)ReadEncServiceStats().frames, (unsigned)errs);
+  if (n <= 0) return 0u;
+  return (static_cast<UINTN>(n) < cap) ? static_cast<UINTN>(n) : (cap - 1u);
+}
+
+void RegisterNodes()
+{
+    /* 型号/活跃/频率/错误数：前端总览的 BASIC 面。
+     * OPP 与编解码帧数是 DETAIL；多行诊断行是 DEBUG（只有显式打开才会触发格式化）。 */
+    (void)dagu_mon_register_str("vpu.model", "vpu", "", DAGU_MON_LVL_BASIC,
+                                "IRIS2 (AppleD5500 / VtParavirt)");
+
+    struct Entry {
+        const char* path;
+        const char* unit;
+        UINT32 level;
+        DaguMonReadU64Fn fn;
+    };
+    const Entry numeric[] = {
+        {"vpu.active", "", DAGU_MON_LVL_BASIC, &VideoNodeActive},
+        {"vpu.freq_mhz", "MHz", DAGU_MON_LVL_BASIC, &VideoNodeMhz},
+        {"vpu.errors", "", DAGU_MON_LVL_BASIC, &VideoNodeErrors},
+        {"vpu.opp", "", DAGU_MON_LVL_DETAIL, &VideoNodeOpp},
+        {"vpu.dec_frames", "", DAGU_MON_LVL_DETAIL, &VideoNodeDecFrames},
+        {"vpu.enc_frames", "", DAGU_MON_LVL_DETAIL, &VideoNodeEncFrames},
+    };
+    for (UINTN i = 0; i < sizeof(numeric) / sizeof(numeric[0]); ++i) {
+        DaguMonNodeDesc desc{};
+        desc.path = numeric[i].path;
+        desc.group = "vpu";
+        desc.unit = numeric[i].unit;
+        desc.kind = DAGU_MON_PULL;
+        desc.level = numeric[i].level;
+        desc.read_u64_fn = numeric[i].fn;
+        (void)dagu_mon_register(&desc);
+    }
+
+    DaguMonNodeDesc desc{};
+    desc.group = "vpu";
+    desc.unit = "";
+    desc.kind = DAGU_MON_PULL;
+    desc.path = "vpu.opp_name";
+    desc.level = DAGU_MON_LVL_DETAIL;
+    desc.read_fn = &VideoNodeOppName;
+    (void)dagu_mon_register(&desc);
+
+    /* 多行诊断：只有 DEBUG 打开时才可能被读（掩码关闭时回调根本不会被调用）。 */
+    desc.path = "vpu.diag.status";
+    desc.level = DAGU_MON_LVL_DEBUG;
+    desc.read_fn = &VideoNodeStatus;
+    (void)dagu_mon_register(&desc);
+}
+
+}  // namespace
+
+static VOID RegisterVideoMonitorNodes(VOID) { RegisterNodes(); }
+#endif  // KERNEL

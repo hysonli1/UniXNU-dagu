@@ -287,16 +287,16 @@ struct DaguUsbStatsState {
     }
 };
 
+// `stats` / `stats.on`: one line built by the monitor registry from every node a driver
+// registered (sys.*, cpu.*, mem.*, gpu.*, disp.*, bl.*, vpu.*). A new driver shows up here by
+// registering a node -- no change to this file, which is the whole point of DaguMonitor v2.
+// `withSummary` used to add a second human line; the KV line now carries the same fields, so both
+// commands emit identical content and `stats.on` stays a stable stream.
 static VOID daguUsbQueueStats(DaguUsbReplyRing &reply, bool withSummary)
 {
-    DaguMonitorSnapshot snap;
-    dagu_monitor_sample(&snap);
-    CHAR8 line[512];
-    if (withSummary) {
-        const UINTN n = dagu_monitor_format_summary(&snap, line, sizeof(line));
-        if (n > 0u) (void)reply.write(line, static_cast<UINT32>(n));
-    }
-    const UINTN kv = dagu_monitor_format_kv(&snap, line, sizeof(line));
+    (VOID)withSummary;
+    CHAR8 line[1024];
+    const UINTN kv = dagu_mon_format_kv(line, sizeof(line));
     if (kv > 0u) (void)reply.write(line, static_cast<UINT32>(kv));
 }
 

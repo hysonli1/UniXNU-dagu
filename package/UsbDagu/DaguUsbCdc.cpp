@@ -30,8 +30,9 @@
 
 #include "DaguUsbCdc.h"
 
-#include "DaguHud.h"
-#include "DaguMonitor.h"
+#include "monitor/DaguMonitor.h"
+#include "monitor/core/KlogRing.h"
+#include "monitor/hud/DaguHud.h"
 #include "DaguUsbHw.h"
 // The shared RPMh layer (package/common/qcom): the AOP cmd-db parser, the leased Active TCS
 // slots of APPS RSC DRV-2 and the per-client ARC aggregation. UsbDagu, Media/Audio and
@@ -616,91 +617,27 @@ struct DaguUsbHw {
 //     the case does not arise in practice.
 //   * Reading is lock-free and read-only. A racing kprintf can only make one line's tail show
 //     up in the next read; it can never corrupt either party, because nothing here writes.
-struct DaguKlogState {
-    INT32 lastBufx;        // msg_bufx at the previous read, -1 before the first
-    INT32 lastSize;        // msg_size at the previous read, so a resize resynchronizes
-    UINT64 lastHead;   // ring write total at the previous read
-    UINT64 lostBytes;  // bytes this reader had to skip because it fell behind
-    bool firstReadDone;  // the zero-hole skip below only ever applies to the very first read
-};
+// 读者状态搬到 package/common/monitor/core/KlogRing（值类型 reader，可多实例）：控制台与
+// `kern.dagu_mon_log` 各持一份，谁先读都不会改变另一个人看到的字节。这里只留控制台这一份。
+static DaguKlogReader gKlogReader;
+static UINT64 gKlogLostBytes;
 
-static DaguKlogState gKlog = {-1, 0, 0, 0, false};
-
-// Read whatever the ring has appended since `cursor`, oldest first, at most maxLen bytes.
-// Returns the count copied; *outNext is the cursor the caller should use next time.
-//
-// The first call (cursor 0) hands back the whole resident transcript, which is what a `replay`
-// wants. A short destination does not lose the remainder: only the copied bytes are consumed.
+// 控制台的"读最新增量"包装：*cursor 不被本函数修改，下个游标由 reader 给出 —— 与旧的
+// daguKlogRead 契约一致（调用方决定什么时候推进 s.klogCursor）。
 static UINT32 daguKlogRead(UINT64 *cursor, CHAR8 *dst, UINT32 maxLen, UINT64 *outNext)
 {
     if (!cursor || !dst || !maxLen || !outNext) return 0;
-    *outNext = *cursor;
-    struct daguKlogMsgbuf *m = msgbufp;
-    // Validate the magic before trusting any of the other fields: it is what proves this really
-    // is XNU's msgbuf and not whatever a stale or hostile pointer happens to address.
-    if (!m || m->msg_magic != DAGU_KLOG_MSG_MAGIC || !m->msg_bufc || m->msg_size <= 0) return 0;
-
-    const UINT32 size = static_cast<UINT32>(m->msg_size);
-    const INT32 bufx = m->msg_bufx;
-    // A ring that has never been written, or one whose pointer is out of range (a resize in
-    // flight), has nothing trustworthy to hand out.
-    if (bufx < 0 || static_cast<UINT32>(bufx) > size) return 0;
-
-    // Total bytes ever written, reconstructed from the write pointer: the ring only knows
-    // bufx, and a reader that remembers (bufx, size, head) can count forward across wraps. On
-    // the first call, or after a resize, what is currently in the ring is all there is, so
-    // bufx is the total for the resident part.
-    UINT64 head;
-    if (gKlog.lastBufx < 0 || gKlog.lastSize != static_cast<INT32>(size)) {
-        head = static_cast<UINT64>(bufx);
-    } else {
-        const INT32 delta = bufx - gKlog.lastBufx;
-        head = gKlog.lastHead +
-               static_cast<UINT64>(delta >= 0 ? delta : delta + static_cast<INT32>(size));
-    }
-    gKlog.lastBufx = bufx;
-    gKlog.lastSize = static_cast<INT32>(size);
-    gKlog.lastHead = head;
-
-    // `want` is what the caller has not seen. It cannot exceed the ring: everything older than
-    // `size` bytes has been overwritten, and that excess is this reader's loss.
-    UINT64 from = *cursor;
-    if (from > head) from = head;   // caller reset its cursor
-    UINT64 want = head - from;
-    if (want > size) {
-        gKlog.lostBytes += want - size;
-        from = head - size;
-        want = size;
-    }
-    if (!want) {
-        *outNext = head;
+    UINT64 next = *cursor;
+    UINT64 lost = 0;
+    UINTN len = 0;
+    const INT32 rc = dagu_klog_read(&gKlogReader, *cursor, dst, maxLen, &next, &lost, &len);
+    if (rc != DAGU_MON_OK) {
+        *outNext = *cursor;
         return 0;
     }
-
-    UINT32 n = want > maxLen ? maxLen : static_cast<UINT32>(want);
-    // The newest `want` bytes end at bufx, so they begin here.
-    UINT32 pos = static_cast<UINT32>((static_cast<UINT64>(bufx) + size - want) % size);
-    // The first read of a boot can start inside the zero hole log_setsize() creates when it
-    // grows the ring: it rotates the old empty tail to the front, leaving a run of NUL bytes
-    // that is not log text (BootLog.cpp:363-380 measured 126,861 of them on this board).
-    // Skipping it here keeps `replay` from opening with a screen of blanks. Only the very first
-    // read does this: afterwards a NUL run is either genuine padding or a resize, and trimming
-    // it would silently drop bytes.
-    if (!gKlog.firstReadDone) {
-        gKlog.firstReadDone = true;
-        UINT32 skip = 0;
-        while (skip < n && m->msg_bufc[(pos + skip) % size] == 0) ++skip;
-        if (skip && skip < n) {
-            pos = static_cast<UINT32>((pos + skip) % size);
-            n -= skip;
-        }
-    }
-    for (UINT32 i = 0; i < n; ++i) {
-        dst[i] = m->msg_bufc[pos];
-        pos = (pos + 1u == size) ? 0u : (pos + 1u);
-    }
-    *outNext = from + n;
-    return n;
+    gKlogLostBytes += lost;
+    *outNext = next;
+    return static_cast<UINT32>(len);
 }
 
 }  // namespace
@@ -5392,8 +5329,9 @@ static VOID daguUsbCatCommand(DaguSession &s, const CHAR8 *args)
 //              context bank, 0xdead000n = the step that refused it (package/NativeUfs-dagu);
 //   disp_dir   native_legacy_formats[5]: the frames the display's own pipes fetched, the count that
 //              proves dpu-scanout=2 is on screen rather than the boot framebuffer.
-// Kept out of dagu_monitor_format_kv() on purpose: DaguMonitorSnapshot is a fixed 160-byte ABI and
-// stats.on streams that same line, which must keep its exact shape. No symbol, no line.
+// Kept out of dagu_mon_format_kv() on purpose: that line is assembled from the monitor registry's
+// nodes (sys.*/cpu.*/mem.*/gpu.*/disp.*/bl.*/vpu.*) and stats.on streams the same line, which must
+// keep its shape. These two board-specific counters get their own line instead of becoming nodes.
 static VOID daguUsbQueueDirectScanoutLine(DaguUsbReplyRing &reply)
 {
     if (!&native_ufs_dpu_state) return;
@@ -5600,6 +5538,11 @@ static VOID daguHandleCommand(CHAR8 *raw)
     if (dagu_hud_handle_command(raw, usbLogCmdOut, &s.reply)) {
         return;
     }
+    // DaguMonitor v2: mon.list / mon.read / mon.logs / mon.log. The handler only claims the
+    // `mon.` family, so every command above and below is untouched.
+    if (dagu_mon_handle_command(raw, usbLogCmdOut, &s.reply)) {
+        return;
+    }
     // Sensors: sensor.status / sensor.lid / sensor.help. The hub only claims that family, so every
     // command this console already owns falls through to the dispatcher below unchanged.
     if (dagu_sensors_handle_command && dagu_sensors_handle_command(raw, usbLogCmdOut, &s.reply)) {
@@ -5725,7 +5668,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
                  static_cast<unsigned long long>(ms / 1000ULL),
                  static_cast<unsigned long long>(ms % 1000ULL), s.hw.usbEvents, s.hw.usbResets,
                  s.hw.configured, s.hw.bulkMps, s.hw.lineState & 1u,
-                 static_cast<unsigned long long>(gKlog.lostBytes));
+                 static_cast<unsigned long long>(gKlogLostBytes));
         s.reply.writeStr(buf);
         const bool klogOk = msgbufp && msgbufp->msg_magic == DAGU_KLOG_MSG_MAGIC &&
                             msgbufp->msg_bufc && msgbufp->msg_size > 0;
@@ -5734,7 +5677,7 @@ static VOID daguHandleCommand(CHAR8 *raw)
                  klogOk ? 1u : 0u, klogOk ? msgbufp->msg_size : 0,
                  klogOk ? msgbufp->msg_bufx : -1,
                  static_cast<unsigned long long>(s.klogCursor),
-                 static_cast<unsigned long long>(gKlog.lostBytes), s.logStreamEnabled ? 1u : 0u);
+                 static_cast<unsigned long long>(gKlogLostBytes), s.logStreamEnabled ? 1u : 0u);
         s.reply.writeStr(buf);
     } else if (daguStrEq(raw, "usb") || daguStrEq(raw, "usb.status")) {
         // Never read a controller this console has handed back: after `usb.teardown` (and during
@@ -6908,6 +6851,12 @@ static VOID daguUsbThread(VOID *arg, wait_result_t waitResult)
     s->screen.init(static_cast<UINT8 *>(s->rgbMem->getBytesNoCopy()), kRgbBytes);
 
     dagu_hud_init();
+    // DaguMonitor v2: register the built-in providers (sys.*/cpu.*/mem.*), the "klog" log source
+    // and the three runtime sysctl OIDs before the console answers anything (`stats` reads the
+    // registry). Idempotent: Video's module init usually got there first during bsd_init, and a
+    // console that never comes up still leaves the sysctls registered through that path.
+    dagu_klog_reader_init(&gKlogReader);
+    dagu_mon_init();
     if (!daguBringUpController(*s)) return;
 
     UINT8 *txScratch = static_cast<UINT8 *>(IOMalloc(DAGU_USB_TX_CHUNK));

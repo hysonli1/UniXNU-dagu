@@ -31,6 +31,9 @@
 #include <kern/task.h>                          /* task_pid()                    —— kern/task.h:1261 */
 #include <mach/mach_time.h>                     /* mach_absolute_time()          —— mach_time.h:55 */
 #include <kern/clock.h>                         /* absolutetime_to_nanoseconds() —— clock.h:242 */
+/* DaguMonitor v2（package/common/monitor）：`gpu.*` 只读节点的注册门面。注册而不是新增
+ * sysctl OID —— Monitor 核心不认识 GPU，本服务也不认识 Monitor 的消费者。 */
+#include "monitor/DaguMonitor.h"
 /* v116：退休线程与等待者的阻塞原语（assert_wait_timeout / thread_block /
  * kernel_thread_start / IOLockSleep）。风格照 cp/A650Submit.cpp 的 FenceSleepOnce。 */
 #include <kern/sched_prim.h>                    /* assert_wait_timeout / thread_block */
@@ -46,6 +49,10 @@
 #include "A650ServiceState.h"
 #include "A650Diag.h"
 #include "AGXDeviceUserClient.h"
+#endif
+
+#ifdef DAGU_GPU_KERNEL
+extern "C" void dagu_gpu_monitor_register_nodes(void);
 #endif
 
 namespace dagu_gpu {
@@ -1754,6 +1761,12 @@ Result PublishAccelerator(GpuDevice *device)
     service->registerService();
     gService = service;
 
+#ifdef DAGU_GPU_KERNEL
+    /* DaguMonitor v2: only now are the GMU/engine counters safe to read (see the note on
+     * dagu_gpu_get_monitor_stats below). Registration is idempotent. */
+    dagu_gpu_monitor_register_nodes();
+#endif
+
     /* v116：退休线程。放在 registerService 之后 —— 服务已经可以被打开，但从这一刻起
      * 每一次 CP_CACHE_FLUSH_TS 中断都会把它唤醒，把 scoped cache 维护和状态页
      * 更新在几十微秒内做完（WaitFence 因此几乎总是走 0 µs 快路径）。 */
@@ -2099,3 +2112,102 @@ extern "C" BOOL dagu_gpu_get_v116_stats(UINT64 *cp_sw, UINT64 *cache_flushes,
 #endif
     return ok;
 }
+
+#ifdef DAGU_GPU_KERNEL
+/* ---------------------------------------------------------------------------------------------
+ * DaguMonitor v2: `gpu.*` 节点。
+ *
+ * 数据源就是本文件已经导出的两个只读出口（dagu_gpu_get_monitor_stats 的 service/device 守卫、
+ * dagu_gpu_get_irq_stats 的 ISR 记账），因此这里没有第二份真相、没有新的 MMIO 路径：注册完成
+ * 之后 `kern.dagu_mon_read`、`mon.read`、HUD 立刻看得到，而 Monitor 核心一行都不用改。
+ * ------------------------------------------------------------------------------------------- */
+namespace {
+
+BOOL GpuNodeActive(VOID *, UINT64 *out)
+{
+    uint32_t active = 0;
+    dagu_gpu_get_monitor_stats(&active, nullptr, nullptr, nullptr);
+    *out = active;
+    return true;
+}
+
+BOOL GpuNodeMhz(VOID *, UINT64 *out)
+{
+    uint32_t mhz = 0;
+    dagu_gpu_get_monitor_stats(nullptr, &mhz, nullptr, nullptr);
+    *out = mhz;
+    return true;
+}
+
+BOOL GpuNodeFences(VOID *, UINT64 *out)
+{
+    uint32_t fences = 0;
+    dagu_gpu_get_monitor_stats(nullptr, nullptr, nullptr, &fences);
+    *out = fences;
+    return true;
+}
+
+BOOL GpuNodeBusyTicks(VOID *, UINT64 *out)
+{
+    uint64_t ticks = 0;
+    dagu_gpu_get_monitor_stats(nullptr, nullptr, &ticks, nullptr);
+    *out = ticks;
+    return true;
+}
+
+BOOL GpuNodeIrqCount(VOID *, UINT64 *out)
+{
+    uint32_t count = 0;
+    dagu_gpu_get_irq_stats(nullptr, nullptr, &count, nullptr, nullptr, nullptr, nullptr, nullptr);
+    *out = count;
+    return true;
+}
+
+BOOL GpuNodeErrs(VOID *, UINT64 *out)
+{
+    uint32_t errs = 0;
+    dagu_gpu_get_irq_stats(nullptr, nullptr, nullptr, nullptr, nullptr, &errs, nullptr, nullptr);
+    *out = errs;
+    return true;
+}
+
+void RegisterGpuNodes()
+{
+    struct Entry {
+        const char *path;
+        const char *unit;
+        UINT32 level;
+        DaguMonReadU64Fn fn;
+    };
+    /* 型号是常量（BASIC）；active/freq_mhz/errors 是前端总览要的（BASIC）；
+     * 中断/围栏计数是 DETAIL；忙计数要读 MMIO 计数器、代价最高，放 DEBUG。 */
+    const Entry nodes[] = {
+        {"gpu.active", "", DAGU_MON_LVL_BASIC, &GpuNodeActive},
+        {"gpu.freq_mhz", "MHz", DAGU_MON_LVL_BASIC, &GpuNodeMhz},
+        {"gpu.errors", "", DAGU_MON_LVL_BASIC, &GpuNodeErrs},
+        {"gpu.fences", "", DAGU_MON_LVL_DETAIL, &GpuNodeFences},
+        {"gpu.irq_count", "", DAGU_MON_LVL_DETAIL, &GpuNodeIrqCount},
+        {"gpu.busy_ticks", "tick", DAGU_MON_LVL_DEBUG, &GpuNodeBusyTicks},
+    };
+    (void)dagu_mon_register_str("gpu.model", "gpu", "", DAGU_MON_LVL_BASIC, "Adreno 650");
+    for (UINTN i = 0; i < sizeof(nodes) / sizeof(nodes[0]); ++i) {
+        DaguMonNodeDesc desc{};
+        desc.path = nodes[i].path;
+        desc.group = "gpu";
+        desc.unit = nodes[i].unit;
+        desc.kind = DAGU_MON_PULL;
+        desc.level = nodes[i].level;
+        desc.read_u64_fn = nodes[i].fn;
+        desc.read_fn = nullptr;
+        desc.ctx = nullptr;
+        (void)dagu_mon_register(&desc);
+    }
+}
+
+}  // namespace
+
+extern "C" void dagu_gpu_monitor_register_nodes()
+{
+    RegisterGpuNodes();
+}
+#endif /* DAGU_GPU_KERNEL */

@@ -55,6 +55,8 @@
 #include "types.h"
 #include "DebugUtil/DebugUtil.h"
 #include "DebugUtil/DebugTrace.h"
+/* DaguMonitor v2：`disp.*` 只读节点走 package/common/monitor 的注册中心。 */
+#include "monitor/DaguMonitor.h"
 
 /* dagu-display-video-physical: the scanout switch that stops the kernel console drawing into
  * the frame buffer once the compositor owns the panel. Serial and msgbuf are unaffected.
@@ -526,6 +528,95 @@ VOID dagu_display_get_monitor_stats(UINT64 *copy_calls,
 	if (copy_us_total) *copy_us_total = __atomic_load_n(&gCopyUsTotal, __ATOMIC_RELAXED);
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * DaguMonitor v2：`disp.*`（全部 Pull，数据源就是上面那个只读出口）。
+ *
+ * 语义对齐 Android/Linux sysfs：`disp.hz` 是标称刷新率，`disp.vsync` 是已投递的 vsync 计数，
+ * `disp.copy_calls` / `disp.copy_us_last` / `disp.copy_us_total` 是 CPU 拷贝路径的次数与耗时。
+ * 注册之后 `kern.dagu_mon_read`、`mon.*`、HUD 都能读，不需要新增 sysctl OID。
+ * ------------------------------------------------------------------------------------------- */
+namespace {
+
+BOOL DispNodeHz(VOID *, UINT64 *out)
+{
+	UINT32 hz = 0;
+	dagu_display_get_monitor_stats(nullptr, nullptr, nullptr, nullptr, &hz, nullptr, nullptr);
+	*out = hz;
+	return true;
+}
+
+BOOL DispNodeVsync(VOID *, UINT64 *out)
+{
+	UINT64 vsync = 0;
+	dagu_display_get_monitor_stats(nullptr, nullptr, nullptr, &vsync, nullptr, nullptr, nullptr);
+	*out = vsync;
+	return true;
+}
+
+BOOL DispNodeCopyCalls(VOID *, UINT64 *out)
+{
+	UINT64 calls = 0;
+	dagu_display_get_monitor_stats(&calls, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+	*out = calls;
+	return true;
+}
+
+BOOL DispNodeCopyUsLast(VOID *, UINT64 *out)
+{
+	UINT64 us = 0;
+	dagu_display_get_monitor_stats(nullptr, nullptr, nullptr, nullptr, nullptr, &us, nullptr);
+	*out = us;
+	return true;
+}
+
+BOOL DispNodeCopyUsTotal(VOID *, UINT64 *out)
+{
+	UINT64 us = 0;
+	dagu_display_get_monitor_stats(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &us);
+	*out = us;
+	return true;
+}
+
+bool gDispMonNodesRegistered;
+
+void RegisterDisplayNodes()
+{
+	if (gDispMonNodesRegistered) return;
+	gDispMonNodesRegistered = true;
+
+	/* 背光并入 disp 组（disp.bl.*，由 package/Backlight 注册）。这里是 DPU 面板侧：
+	 * 型号/标称刷新率是 BASIC，vsync 计数是 DETAIL，拷贝耗时是 DEBUG。 */
+	(void)dagu_mon_register_str("disp.model", "disp", "", DAGU_MON_LVL_BASIC, "DPU · KTZ8866");
+
+	struct Entry {
+		const CHAR8 *path;
+		const CHAR8 *unit;
+		UINT32 level;
+		DaguMonReadU64Fn fn;
+	};
+	const Entry nodes[] = {
+	    {"disp.panel.hz", "Hz", DAGU_MON_LVL_BASIC, &DispNodeHz},
+	    {"disp.panel.vsync", "", DAGU_MON_LVL_DETAIL, &DispNodeVsync},
+	    {"disp.panel.copy_calls", "", DAGU_MON_LVL_DEBUG, &DispNodeCopyCalls},
+	    {"disp.panel.copy_us_last", "us", DAGU_MON_LVL_DEBUG, &DispNodeCopyUsLast},
+	    {"disp.panel.copy_us_total", "us", DAGU_MON_LVL_DEBUG, &DispNodeCopyUsTotal},
+	};
+	for (UINTN i = 0; i < sizeof(nodes) / sizeof(nodes[0]); ++i) {
+		DaguMonNodeDesc desc{};
+		desc.path = nodes[i].path;
+		desc.group = "disp";
+		desc.unit = nodes[i].unit;
+		desc.kind = DAGU_MON_PULL;
+		desc.level = nodes[i].level;
+		desc.read_u64_fn = nodes[i].fn;
+		desc.read_fn = nullptr;
+		desc.ctx = nullptr;
+		(void)dagu_mon_register(&desc);
+	}
+}
+
+}  // namespace
+
 #pragma mark surfaces
 
 /* DAGU-SURFACE: the legacy contract describes the surface a swap names. This board has
@@ -804,6 +895,7 @@ bool native_legacy_gop_mapping_observed(IOService *provider, IOMemoryMap *mappin
 	gBootPhysical = mapping ? mapping->getPhysicalAddress() : 0;
 	gBootLength = mapping ? mapping->getLength() : 0;
 	gBootVirtual = mapping ? (VOID *)(UINTPTR)mapping->getVirtualAddress() : nullptr;
+	RegisterDisplayNodes();
 	if (gObsGop <= 3) {
 		LOG_DEBUG(TAG_DISPLAY, DISP_GOP, "gop_mapping_observed(provider=%p map=%p) "
 		          "phys=0x%llx len=0x%llx %ux%u call=%u\n",

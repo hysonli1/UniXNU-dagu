@@ -23,8 +23,96 @@
 #include <pexpert/pexpert.h>
 #include "DualKtz8866.h"
 #include "DebugUtil/DebugUtil.h"
+#include "monitor/DaguMonitor.h"
 
 extern "C" volatile INT32 dagu_backlight_stats[8];
+
+/* ---------------------------------------------------------------------------------------------
+ * DaguMonitor v2：`bl.*` 只读节点。
+ *
+ * 数据源是 `dagu_backlight_stats[8]`（本文件与 DaguBacklightProbe.cpp 共同写入的记账数组）：
+ *   [0] 驱动阶段（4 = impersonated 跑通、2 = 服务已发布、负数 = 失败步骤）
+ *   [2] 当前亮度等级
+ * max 是面板驱动的固定上限（kMaxLevel）。注册之后 HUD / `mon.read` / `kern.dagu_mon_read`
+ * 都读同一批值，不需要新的 sysctl OID。
+ * ------------------------------------------------------------------------------------------- */
+namespace {
+
+BOOL BlNodeLevel(VOID *, UINT64 *out)
+{
+    const INT32 level = __atomic_load_n(&dagu_backlight_stats[2], __ATOMIC_RELAXED);
+    *out = (level > 0) ? static_cast<UINT64>(level) : 0u;
+    return true;
+}
+
+BOOL BlNodeMax(VOID *, UINT64 *out)
+{
+    *out = 2047u; /* 面板固定的最大等级（kMaxLevel，见本文件下方 constexpr） */
+    return true;
+}
+
+BOOL BlNodeStage(VOID *, UINT64 *out)
+{
+    const INT32 stage = __atomic_load_n(&dagu_backlight_stats[0], __ATOMIC_RELAXED);
+    *out = static_cast<UINT64>(stage);
+    return true;
+}
+
+}  // namespace
+
+BOOL gBlMonNodesRegistered;
+
+/* `disp.bl.level` 的写路径（v2.1 的第二个 RW 样板）：
+ *   十进制 0..2047 -> dagu_bl_set_brightness()；超范围 -ERANGE，非法串 -EINVAL。
+ * 锁外被调用（注册中心的纪律），所以这里可以直接走 I2C 写面板。 */
+INT32 BlWriteLevel(VOID *, const CHAR8 *val, UINTN len)
+{
+    if (val == nullptr || len == 0u || len > 4u) return DAGU_MON_EINVAL;
+    UINT32 level = 0u;
+    for (UINTN i = 0; i < len; ++i) {
+        if (val[i] < '0' || val[i] > '9') return DAGU_MON_EINVAL;
+        level = level * 10u + static_cast<UINT32>(val[i] - '0');
+    }
+    if (level > 2047u) return DAGU_MON_ERANGE;
+    if (!dagu_bl_set_brightness(level)) return DAGU_MON_EIO;
+    __atomic_store_n(&dagu_backlight_stats[2], static_cast<INT32>(level), __ATOMIC_RELAXED);
+    return DAGU_MON_OK;
+}
+
+static VOID RegisterBacklightMonitorNodes()
+{
+    if (gBlMonNodesRegistered) return;
+    gBlMonNodesRegistered = true;
+
+    struct Entry {
+        const CHAR8 *path;
+        const CHAR8 *unit;
+        UINT32 level;
+        DaguMonReadU64Fn fn;
+        DaguMonWriteFn write;
+        UINT8 perms;
+    };
+    /* 背光正式并入 disp 组：level 是唯一可写节点（RW/BASIC），max 是 DETAIL，stage 是 DEBUG。 */
+    const Entry nodes[] = {
+        {"disp.bl.level", "", DAGU_MON_LVL_BASIC, &BlNodeLevel, &BlWriteLevel, DAGU_MON_PERM_RW},
+        {"disp.bl.max", "", DAGU_MON_LVL_DETAIL, &BlNodeMax, nullptr, DAGU_MON_PERM_R},
+        {"disp.bl.stage", "", DAGU_MON_LVL_DEBUG, &BlNodeStage, nullptr, DAGU_MON_PERM_R},
+    };
+    for (UINTN i = 0; i < sizeof(nodes) / sizeof(nodes[0]); ++i) {
+        DaguMonNodeDesc desc{};
+        desc.path = nodes[i].path;
+        desc.group = "disp";
+        desc.unit = nodes[i].unit;
+        desc.kind = DAGU_MON_PULL;
+        desc.level = nodes[i].level;
+        desc.perms = nodes[i].perms;
+        desc.read_u64_fn = nodes[i].fn;
+        desc.write_fn = nodes[i].write;
+        desc.read_fn = nullptr;
+        desc.ctx = nullptr;
+        (void)dagu_mon_register(&desc);
+    }
+}
 
 namespace {
 constexpr UINT32 kMaxLevel = 2047;
@@ -336,6 +424,7 @@ extern "C" void dagu_backlight_start(void) {
         return;
     }
     dagu_backlight_stats[0] = 2;
+    RegisterBacklightMonitorNodes();
     DaguBacklight *backlight = OSTypeAlloc(DaguBacklight);
     if (!backlight || !backlight->init() || !backlight->attach(IOService::getPlatform()) || !backlight->startBacklight()) {
         if (backlight) backlight->release();

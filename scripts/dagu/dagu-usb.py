@@ -66,8 +66,10 @@ HEADERS = [
     # guard and no kernel half, so the same file the host tests build is the one linked here.
     "DaguUsbMux.h",
 ]
-MONITOR_SOURCES = ["DaguMonitor.cpp", "DaguHud.cpp"]
-MONITOR_HEADERS = ["DaguMonitor.h", "DaguHud.h"]
+# The monitor (DaguMonitor v2, package/common/monitor) lives in libDaguCommon.a now: it is
+# compiled and gated by scripts/dagu/dagu-common.py and reaches the kernel through the
+# force-loaded A650 carrier. Compiling it here as well would define every `dagu_mon_*` /
+# `dagu_hud_*` symbol twice, so this archive only carries the console.
 
 
 def sha256(path):
@@ -162,7 +164,6 @@ def main():
     if device is None:
         raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/UsbDagu")
     usb_dir = device / "package/UsbDagu"
-    monitor_dir = device / "package/Monitor"
     common_dir = device / "package/common"
 
     missing = [name for name in SOURCES + EARLY_CLASS_SOURCES + HEADERS
@@ -172,10 +173,9 @@ def main():
     if not (common_dir / "DebugUtil/DebugUtil.h").is_file():
         raise SystemExit(f"{common_dir / 'DebugUtil/DebugUtil.h'} missing: the console logs"
                          " through DebugUtil")
-    missing_mon = [name for name in MONITOR_SOURCES + MONITOR_HEADERS
-                   if not (monitor_dir / name).is_file()]
-    if missing_mon:
-        raise SystemExit(f"package/Monitor missing: {', '.join(missing_mon)}")
+    if not (common_dir / "monitor/DaguMonitor.h").is_file():
+        raise SystemExit(f"{common_dir / 'monitor/DaguMonitor.h'} missing: the console reads"
+                         " its stats and HUD through the monitor registry")
 
     record_path = tree / CXX_RECORD
     if not record_path.is_file():
@@ -193,18 +193,16 @@ def main():
     if not objcopy:
         raise SystemExit("llvm-objcopy not found (brew install llvm / MacPorts llvm-20)")
 
-    # -I the driver's own directory, package/Monitor for DaguMonitor.h, and package/common
-    # for "DebugUtil/DebugUtil.h" (the logger lives at package/common/DebugUtil/DebugUtil.h).
-    includes = ["-I", str(usb_dir), "-I", str(monitor_dir), "-I", str(common_dir)]
-    compile_sources = [usb_dir / name for name in SOURCES + EARLY_CLASS_SOURCES] + [
-        monitor_dir / name for name in MONITOR_SOURCES
-    ]
+    # -I the driver's own directory, and package/common for "DebugUtil/DebugUtil.h" and
+    # "monitor/DaguMonitor.h" (the logger and the monitor facade both live under it).
+    includes = ["-I", str(usb_dir), "-I", str(common_dir)]
+    compile_sources = [usb_dir / name for name in SOURCES + EARLY_CLASS_SOURCES]
     all_tracked = (
         [usb_dir / name for name in SOURCES + EARLY_CLASS_SOURCES + HEADERS]
-        + [monitor_dir / name for name in MONITOR_SOURCES + MONITOR_HEADERS]
         # DebugUtil.h includes DebugTags.def; both are the console's log contract, so a change
         # to either must show up in the report's source hashes.
-        + [common_dir / "DebugUtil/DebugUtil.h", common_dir / "DebugUtil/DebugTags.def"]
+        + [common_dir / "DebugUtil/DebugUtil.h", common_dir / "DebugUtil/DebugTags.def",
+           common_dir / "monitor/DaguMonitor.h", common_dir / "monitor/hud/DaguHud.h"]
     )
 
     objects = []
