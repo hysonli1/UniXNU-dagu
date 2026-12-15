@@ -1600,14 +1600,20 @@ INT32 AppleD5500Session::HandleDestroyDecodeDevice(const d5500::DestroyDecodeDev
     (VOID)in;
     (VOID)in_size;
 
-    UINT32 n = 0u;
-    for (UINT32 slot = 0; slot < d5500::kMaxPoolSlots && n < 32u; ++slot) {
-        if (pool_[slot].valid) {
-            out->primarySlots[n] = static_cast<UINT16>(slot);
-            ++n;
-        }
-    }
-    out->primaryBufferCount = static_cast<UINT16>(n);
+    /* 契约（v156 实机 videocodecd / mediaplaybackd 两次 SIGSEGV 实锤）：
+     * sel1 的 out->primarySlots[] 只能是**宿主 BufferPool 里被 sel2 出帧消费掉、尚未
+     * 归还**的索引（真 kext 从 ctx+0x15c[] 抄到 out+0x04）。我们的 sel2 从不在
+     * out+0x04/+0x06 上报主缓冲，欠账集合恒为空，所以这里必须显式报 0。
+     *
+     * 绝不能遍历 pool_[].valid 填充：那会把 sel0 / `AppleD5500InitializeDecoder`
+     * 用 sel3 注册的**码流环槽 0x80**（见 d5500::kBitstreamSlot）也当成主缓冲。
+     * 宿主收到 primaryBufferCount >= 1 后立刻 BufferPool::releaseBuffer(pool, slot)：
+     *   - 0 帧解码时 H264H8.videodecoder 的池（decoder+0x830）尚未惰性创建 == NULL，
+     *     `ldrb w8,[x0,#0x70]` 直接 EXC_BAD_ACCESS at 0x70；
+     *   - 即使池已建，slot 128 > pool count 也会刷
+     *     "BufferPool::releaseBuffer error index 128"。
+     * 欠账信息的唯一来源是 sel2 的 out+0x04/+0x06；这里保持空集合。 */
+    out->primaryBufferCount = 0u;
     out->secondaryBufferCount = 0u;
 
     UnmapAllPoolSlots();

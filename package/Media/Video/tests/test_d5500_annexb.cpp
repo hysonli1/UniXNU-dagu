@@ -1031,6 +1031,11 @@ static void TestM2Constants()
 
     /* --- 池槽号合法域：< 0x81，即 0..0x80（原文档写成 ≥0x81，方向是反的）--- */
     CHECK_EQ_U(kMaxPoolSlots, 0x81u);
+    /* v157：码流环槽是合法池槽 0x80，但它只是解码器内部映射，永远不进 sel1 的主缓冲
+     * 欠账列表（否则宿主 BufferPool::releaseBuffer(NULL, 0x80) 崩在 0x70）。 */
+    CHECK_EQ_U(kBitstreamSlot, 0x80u);
+    CHECK(AbiSlotIsValid(kBitstreamSlot));
+    CHECK_EQ_U(kMaxPoolSlots, kBitstreamSlot + 1u);
     CHECK(AbiSlotIsValid(0));
     CHECK(AbiSlotIsValid(1));
     CHECK(AbiSlotIsValid(0x7F));

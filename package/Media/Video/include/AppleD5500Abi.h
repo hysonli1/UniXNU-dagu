@@ -119,6 +119,12 @@ enum class D5500ClientState : UINT32 {
  * ❗方向：合法值 **< 0x81**。M0 的 ARCHITECTURE.md §1.2 曾写成 "≥ 0x81"，是反的。 */
 static const UINT32 kMaxPoolSlots = 0x81u;
 
+/* 码流环槽：`AppleD5500InitializeDecoder` 阶段用 sel3 映射 bitstream ring surface 的槽号。
+ * 它属于解码器内部映射，**从不经 sel2 出帧消耗**，因此永远不会出现在
+ * sel1 DestroyDecodeDevice 的宿主 BufferPool 主缓冲欠账列表里。
+ * ❗0x80 恰好等于 kMaxPoolSlots - 1，扫描 pool_[] 时极易被误当成“主缓冲”。 */
+static const UINT32 kBitstreamSlot = 0x80u;
+
 /* 码流 ring 尾部完成记录区：record[n] = ringBase + ringSize + kRingRecordStride*n，
  * n = frameIndex % kRingRecordCount（**不是** 2 的幂，绝不能用 & (count-1)）。
  * v151 实证（21H461 `H264H8.videodecoder` @0x20187fc48）：

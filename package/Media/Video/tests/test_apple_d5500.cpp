@@ -3115,10 +3115,51 @@ void TestZeroCopyReleaseOrder()
     CheckI32("zc-order destroy",
              g_sess.HandleDestroyDecodeDevice(&din, sizeof(din), &ddout, sizeof(ddout)),
              kD5500Ok);
-    CheckU32("zc-order destroy lists one slot", static_cast<UINT32>(ddout.primaryBufferCount), 1u);
-    CheckU32("zc-order destroy listed slot", static_cast<UINT32>(ddout.primarySlots[0]), slot);
+    /* v157：销毁时**不得**把映射过的池槽当主缓冲欠账上报。旧断言把 v156 实机崩溃
+     * 的那个 bug（slot 128 → BufferPool::releaseBuffer(NULL, 0x80)）锁成了期望值。 */
+    CheckU32("zc-order destroy primary count", static_cast<UINT32>(ddout.primaryBufferCount), 0u);
+    CheckU32("zc-order destroy secondary count",
+             static_cast<UINT32>(ddout.secondaryBufferCount), 0u);
+    CheckU32("zc-order destroy never lists mapped slot",
+             static_cast<UINT32>(ddout.primarySlots[0]), 0u);
     CheckReleaseOrder("zc-order destroy");
     CheckU32("zc-order destroy iova unmap count", static_cast<UINT32>(g_fb.unmap_calls), 3u);
+    g_sess.Teardown();
+}
+
+/* v157 回归（v156 实机 videocodecd / mediaplaybackd 两次 EXC_BAD_ACCESS at 0x70）：
+ * 建会话 → 只注册码流环槽 0x80（sel0 的 AppleD5500InitializeDecoder 干的事）→
+ * **一帧都不解** → 销毁。真 AppleD5500.kext 的 sel1 primarySlots[] 只列 sel2 出帧
+ * 消费掉却欠归还的宿主 BufferPool 索引，欠账集合为空；若把 pool_[] 里所有 valid 槽
+ * （含 0x80）都上报，宿主的 H264H8.videodecoder 池（decoder+0x830）此时还是 NULL，
+ * BufferPool::releaseBuffer(NULL, 0x80) 会在 `ldrb w8,[x0,#0x70]` 处当场段错误。
+ * 本用例把“0 帧 + 0x80 已映射 ⇒ 主/副缓冲数仍为 0，且 0x80 确实被解映射”钉死。 */
+void TestDestroyZeroFramesWithBitstreamSlot0x80()
+{
+    const UINT32 avcc = BuildAvcC(g_ring, Spec(320u, 240u), nullptr);
+    CheckI32("v157 sel0",
+             BootAndCreate(0x110000u, 320u, 240u, 2u, 4u, avcc, 4u, nullptr, 0u), kD5500Ok);
+
+    CheckI32("v157 map bitstream slot 0x80",
+             MapSlot(abi::kBitstreamSlot, kSurfRingId), kD5500Ok);
+    Check("v157 bitstream slot mapped", g_sess.pool_slot_mapped(abi::kBitstreamSlot));
+    CheckU32("v157 active pool count", g_sess.active_pool_count(), 1u);
+    CheckU32("v157 frames decoded", static_cast<UINT32>(g_sess.frames_decoded()), 0u);
+
+    abi::DestroyDecodeDeviceIn din;
+    abi::DestroyDecodeDeviceOut dout;
+    Zero(din);
+    Zero(dout);
+    CheckI32("v157 destroy zero frames",
+             g_sess.HandleDestroyDecodeDevice(&din, sizeof(din), &dout, sizeof(dout)), kD5500Ok);
+    CheckU32("v157 destroy primary count", dout.primaryBufferCount, 0u);
+    CheckU32("v157 destroy secondary count", dout.secondaryBufferCount, 0u);
+    for (UINT32 i = 0u; i < 32u; ++i) {
+        Check("v157 primarySlots never lists bitstream slot",
+              dout.primarySlots[i] != static_cast<UINT16>(abi::kBitstreamSlot));
+    }
+    Check("v157 bitstream slot unmapped", !g_sess.pool_slot_mapped(abi::kBitstreamSlot));
+    CheckU32("v157 active pool count after destroy", g_sess.active_pool_count(), 0u);
     g_sess.Teardown();
 }
 
@@ -3148,6 +3189,8 @@ int main()
     TestZeroCopyIncompatibleFallback();
     TestZeroCopySizeMismatchFallback();
     TestZeroCopyReleaseOrder();
+    /* v157: 0 帧 + 码流环槽 0x80 的销毁契约（v156 实机段错误）。 */
+    TestDestroyZeroFramesWithBitstreamSlot0x80();
 
     if (g_fails != 0) {
         std::printf("test_apple_d5500: %d checks, %d FAILED\n", g_checks, g_fails);
