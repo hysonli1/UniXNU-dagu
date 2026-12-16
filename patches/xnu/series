@@ -25,6 +25,7 @@ dagu-procdiag-export.patch
 dagu-filecat-export.patch
 dagu-data-mount-wait.patch
 dagu-premodload-lock-order.patch
+dagu-single-apfs-mount.patch
 
 # ---- 生效条目说明 ----
 #
@@ -168,3 +169,41 @@ dagu-premodload-lock-order.patch
 #        原本会走 mismatch 分支去放一把没持有的 sStalledClassesLock 并 kfree 别人的 sStalled。
 #     判读：native_modload_kext_waits 非 0 且日志出现 `OSKext: class registration waited for a kext load (<n>)` =
 #     补丁生效且当时确有 load 在飞（这正是修好旧死锁的那次等待）；若挂死而无此行，则卡点在 preModLoad 之上。
+
+# dagu-single-apfs-mount.patch (172 行新增, 动 bsd/kern/bsd_init.c + bsd/kern/kern_exec.c + iokit/bsddev/IOKitBSDInit.cpp)
+#     单 47 GiB APFS 动态容器（package/UfsDisk）所需的全部内核侧接线，全程由
+#     -DXNU_DAGU_SINGLE_APFS=1 门控（configs/dagu_defconfig: CONFIG_XNU_DAGU_SINGLE_APFS=y 经
+#     CONFIG_XNU_EXTRA_CFLAGS 变成全局 -D）；关掉该宏 = 逐字节回到旧三盘行为，本补丁的每条 hunk 都落在 #if/#else 里。
+#     1) bsd_init.c（require_rootauth）：单容器没有 owner 签名的镜像集可校验，改用
+#        native_ufs_single_disk_root_authorized(dev_t)（package/UfsDisk/iokit/UfsVolumeLookup.cpp：
+#        "这个 dev_t 的 provider 链是否落在我们发布的 UfsWholeDiskDevice 上"），读到只读根卷即
+#        owner_authorized = 1；随后立刻 native_ufs_publish_single_boot_manifest()，失败直接
+#        panic("single-apfs boot-manifest publish failed")——launchd 没有 /chosen/boot-manifest-hash 就起不来，
+#        与其把同一个失败推迟到 pid 1，不如在这里停住。
+#     2) IOKitBSDInit.cpp：native_ufs_publish_single_boot_manifest() 用固定域
+#        "UfsDisk.SingleApfsBootSet.v1" + 根卷 UUID 04769D26-2CA0-4825-B443-E2E5F88300F2 算 48 字节 SHA-384，
+#        在 /chosen 尚无 boot-manifest-hash 时写入 owner-boot-manifest-domain + boot-manifest-hash，
+#        并用 IOGetBootManifestHash 回读校验（不一致则整组回滚），成功后填 native_owner_boot_manifest_hash /
+#        native_owner_boot_manifest_status = 0。/chosen 已有固件/苹果写的 hash 时一律保留，只回读记录。
+#     3) kern_exec.c native_owner_cache_prepare()：SystemOS 已离线合入根卷、Cryptexes/OS/{System,usr} 就是
+#        同卷软链，所以整段 MNT_UNION + bindfs 都不再编译（#else 里保留旧实现），置
+#        dyld_flags |= 8 并调 commpage_update_dyld_flags 关闭 Cryptex1 libignition 等待后，以
+#        *envp = USER_ADDR_NULL / stage = 6 / status = 0 返回。zzyb 的 native_gestalt_cache_drop 不在本函数
+#        里，照常执行。注意：这条使能路径同时去掉了本函数对 native_verified_block_root_authorized /
+#        native_verified_block_volume_device 的引用，这正是 CONFIG_XNU_VERIFIED_ROOT_PROBE=n（不链接
+#        libVerifiedRootProbe.a）能成立的前提。
+#     4) kern_exec.c native_cryptex_os_view()：跳过 3 次 native_cryptex_os_bind（bindfs 会把真实的
+#        /System、/usr 用一个空目录盖住），直接 vnode_lookup
+#        /System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/Info.plist，
+#        命中即 stage = 5，status 记录 errno。
+#     5) kern_exec.c native_owner_data_prepare()：不再调 native_ram_block_volume_seed，改调
+#        native_ufs_volume_device(XNU_OWNER_DATA_VOLUME_UUID, ...) 拿到同容器 disk0s1s2 的 device_path /
+#        dev_t / Size（校验 device != NODEV 且 size >= 1 MiB），随后完全复用 0x150 字节 mount("apfs",
+#        "/private/var", 0, ...) payload、挂载后 actual == device && !readonly 校验与
+#        native_gpu_addon_prepare(p, scratch)，所以 GPU addon / _SysHook / 暂存 App 拷贝 100% 照常。
+#        XNU_OWNER_DATA_VOLUME_UUID 为 "AUTO"（镜像在编译之后生成，Data 卷 UUID 不是编译期常量）时，
+#        UfsVolumeLookup.cpp 按「名为 Data、是 leaf、UUID ≠ 根卷、BSD 身份完整、且全 registry 唯一」选卷；
+#        引导参数 ufsdisk-data-uuid=<UUID> 可覆盖为精确 UUID 而不必重编内核。
+#     构建自检：nm kernel.macho 必须有 _native_ufs_single_disk_root_authorized /
+#     _native_ufs_publish_single_boot_manifest / _UfsWholeDiskDevice 相关符号；关掉 XNU_DAGU_SINGLE_APFS
+#     时三个 .o 与打补丁前逐字节等价（可用 git apply --reverse --check 验证）。

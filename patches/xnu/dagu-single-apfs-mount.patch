@@ -1,0 +1,276 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1094,7 +1094,17 @@
+ 			int owner_authorized = 0;
+ #if defined(XNU_OWNER_ROOT_AUDIT) && XNU_OWNER_ROOT_AUDIT
+ 			{
++#if defined(XNU_DAGU_SINGLE_APFS) && XNU_DAGU_SINGLE_APFS
++				/* One APFS container on one whole disk is the identity of these images: there is no
++				 * owner-signed image set to authenticate the root volume against, and the block
++				 * device's own structural answer (package/UfsDisk: "is this volume's provider chain
++				 * the UfsWholeDiskDevice we published?") is what a verified block store would
++				 * otherwise supply. */
++				extern int native_ufs_single_disk_root_authorized(dev_t);
++				extern int native_ufs_publish_single_boot_manifest(void);
++#else
+ 				extern int native_verified_block_root_authorized(dev_t);
++#endif
+ 				extern volatile int native_owner_root_apple_autherr, native_owner_root_decision, native_owner_root_readonly;
+ 				extern volatile dev_t native_owner_root_mount_device, native_owner_root_selected_device;
+ 				extern void native_owner_root_checkpoint(int, int, dev_t);
+@@ -1102,7 +1112,11 @@
+ 				vnode_t device_vnode = vfs_devvp(root_mount);
+ 				dev_t device = device_vnode ? vnode_specrdev(device_vnode) : NODEV;
+ 				int readonly = (vfs_flags(root_mount) & MNT_RDONLY) != 0;
++#if defined(XNU_DAGU_SINGLE_APFS) && XNU_DAGU_SINGLE_APFS
++				int owner = readonly && device_vnode && native_ufs_single_disk_root_authorized(device);
++#else
+ 				int owner = readonly && device_vnode && native_verified_block_root_authorized(device);
++#endif
+ 				if (device_vnode) vnode_put(device_vnode);
+ 				native_owner_root_mount_device = device;
+ 				native_owner_root_selected_device = rootdev;
+@@ -1113,6 +1127,15 @@
+ 				owner_authorized = owner;
+ #endif
+ 				native_owner_root_checkpoint(autherr, owner, device);
++#if defined(XNU_DAGU_SINGLE_APFS) && XNU_DAGU_SINGLE_APFS
++				/* launchd does not start unless /chosen carries a boot manifest hash, and this board
++				 * has no owner image set to derive it from: publish the single container's own
++				 * manifest now, while the root volume is known to be the authorized one. Failing to
++				 * publish is a hard stop - booting on would only move the same failure to pid 1. */
++				if (owner && !native_ufs_publish_single_boot_manifest()) {
++					panic("single-apfs boot-manifest publish failed");
++				}
++#endif
+ 			}
+ #endif
+ 			if (autherr && !owner_authorized) {
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7052,6 +7052,32 @@
+ static int
+ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ {
++#if defined(XNU_DAGU_SINGLE_APFS) && XNU_DAGU_SINGLE_APFS
++	/* Single-container board: SystemOS was merged into the root volume offline and
++	 * /private/preboot/Cryptexes/OS/{System,usr} are plain symlinks inside that same volume, so
++	 * there is no second volume to mount, no MNT_UNION over "/", and no owner cache to
++	 * authenticate. An empty environment and a successful stage is the whole contract: the root
++	 * mount is already the identity, and native_gestalt_cache_drop() (outside this function) still
++	 * runs for the display gamut change. */
++	(void)p;
++	(void)scratch;
++	*envp = USER_ADDR_NULL;
++#if defined(XNU_OWNER_CACHE_STARTUP) && XNU_OWNER_CACHE_STARTUP
++	/* Original dyld bit 3 (0x8) selects no Cryptex1 ignition: SystemOS is already merged
++	 * into the read-only root volume, so dyld maps /System/Library/Caches/com.apple.dyld
++	 * straight from "/" instead of stalling in libignition waiting for a preboot ticket. */
++	dyld_flags |= UINT64_C(8);
++	commpage_update_dyld_flags(dyld_flags);
++	native_owner_cache_dyld_flags = dyld_flags;
++#endif
++	native_owner_cache_stage = 6;
++	native_owner_cache_status = 0;
++	native_owner_cache_readonly = 1;
++	native_owner_cache_root_recheck = 1;
++	native_owner_cache_authorized = 1;
++	native_owner_cache_checkpoint(0, 1);
++	return 0;
++#else
+ #ifndef XNU_OWNER_CACHE_VOLUME_UUID
+ #define XNU_OWNER_CACHE_VOLUME_UUID "8846FE78-2910-4297-AF97-D59BB6F8FC16"
+ #endif
+@@ -7176,16 +7202,22 @@
+ 	native_owner_cache_status = error;
+ 	native_owner_cache_checkpoint(error, cache_authorized);
+ 	return error;
++#endif /* XNU_DAGU_SINGLE_APFS */
+ }
+ #endif
+ 
+-#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+-#if !defined(XNU_OWNER_BOOT_MANIFEST) || !XNU_OWNER_BOOT_MANIFEST
++/* The single-container board mounts /private/var without an owner Data seed, so this block is
++ * compiled for either switch: XNU_OWNER_DATA_MOUNT (legacy three-container image) or
++ * XNU_DAGU_SINGLE_APFS (one APFS container, no RAM seed in the payload). */
++#if (defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT) || (defined(XNU_DAGU_SINGLE_APFS) && XNU_DAGU_SINGLE_APFS)
++#if (!defined(XNU_OWNER_BOOT_MANIFEST) || !XNU_OWNER_BOOT_MANIFEST) && !(defined(XNU_DAGU_SINGLE_APFS) && XNU_DAGU_SINGLE_APFS)
+ #error Scratch Data mounting requires the authenticated original OS startup path
+ #endif
+ #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++#if !defined(XNU_DAGU_SINGLE_APFS) || !XNU_DAGU_SINGLE_APFS
+ #ifndef XNU_OWNER_DATA_VOLUME_UUID
+ #error Supply the observed scratch volume UUID for the IOKit backend
++#endif
+ #endif
+ extern int native_ram_block_volume_seed(const char *, dev_t *, char *, size_t, uint64_t *, uint64_t *, uint8_t *);
+ #endif
+@@ -7516,6 +7548,25 @@
+ static void
+ native_cryptex_os_view(proc_t p, user_addr_t scratch)
+ {
++#if defined(XNU_DAGU_SINGLE_APFS) && XNU_DAGU_SINGLE_APFS
++	/* Single-container board: the root volume carries the merged SystemOS content itself, and
++	 * /private/preboot/Cryptexes/OS/{System,usr} are relative symlinks into that same volume
++	 * (../../../../System and ../../../../usr). The three bind mounts below exist only to build
++	 * that view out of a separate SystemOS volume; here they would cover the real tree with an
++	 * empty directory, so they are skipped and the WebKit extension is probed straight through
++	 * the cryptex path instead. Stage 5 still means "an extension of WebKit is visible". */
++	vnode_t probe = NULLVP;
++	int error = vnode_lookup("/System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/"
++	    "WebContentExtension.appex/Info.plist", 0, &probe, vfs_context_current());
++	if (!error) {
++		vnode_put(probe);
++		native_cryptex_os_stage = 5;
++	}
++	native_cryptex_os_status = error;
++	(void)p;
++	(void)scratch;
++	return;
++#else
+ 	static const char *const points[] = {"/private/var/ngpu/preboot/Cryptexes/OS/System/", "/private/var/ngpu/preboot/Cryptexes/OS/usr/"};
+ 	vnode_t probe = NULLVP;
+ 	int error = 0;
+@@ -7549,6 +7600,7 @@
+ 		native_cryptex_os_stage = 5;
+ 	}
+ 	native_cryptex_os_status = error;
++#endif /* XNU_DAGU_SINGLE_APFS */
+ }
+ /* The device answers MobileGestalt cached while the display gamut was P3: removed so they are worked out again from the device tree
+  * (now sRGB). 0 removed, ENOENT none there (already regenerated or never made). */
+@@ -8105,7 +8157,28 @@
+ 	int error = EINVAL;
+ 	vnode_t data_root = NULLVP;
+ 	char device_path[64] = "/dev/md0";
+-#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++#if defined(XNU_DAGU_SINGLE_APFS) && XNU_DAGU_SINGLE_APFS
++	/* The writable volume is the second volume of the same 47 GiB APFS container that carries "/".
++	 * The selector is "AUTO" and not XNU_OWNER_DATA_VOLUME_UUID on purpose: the Data volume is
++	 * created by the offline image builder (scripts/dagu/build-single-apfs-image.py) after this
++	 * kernel is compiled, so its UUID cannot be a compile-time constant; package/UfsDisk then
++	 * picks the one leaf IOMedia named "Data" whose UUID is not the root volume's, and requires
++	 * that match to be unique across the whole registry. `ufsdisk-data-uuid=<UUID>` on the boot
++	 * command line overrides the selector with an exact UUID. No RAM seed takes part - the
++	 * container itself holds the free space - and everything below this block (the exact
++	 * 0x150-byte APFS mount payload, the device and read-write verification,
++	 * native_gpu_addon_prepare and the staged-apps copy) is shared with the legacy path on purpose. */
++	{
++		extern int native_ufs_volume_device(const char *, char *, size_t, dev_t *, uint64_t *);
++		if (!native_ufs_volume_device("AUTO", device_path, sizeof(device_path), &device, &size)) {
++			error = ENOENT;
++			goto done;
++		}
++		if (device == NODEV || size < (UINT64_C(1) << 20)) goto done;
++	}
++	/* The Data volume shares the 47 GiB container, so it is well under 1 TiB and 4 KiB sized. */
++	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
++#elif defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ 	/* The typed provider supplies logical seed identity for both dense and
+ 	 * sparse media. A sparse disk has no contiguous logical-byte address. */
+ 	{
+@@ -8324,7 +8397,10 @@
+ 	boot_progress_stage("SystemOS mount returned");
+ 	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
+ #endif
+-#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++/* The single-container board mounts /private/var without an owner Data seed, so this block is
++ * compiled for either switch: XNU_OWNER_DATA_MOUNT (legacy three-container image) or
++ * XNU_DAGU_SINGLE_APFS (one APFS container, no RAM seed in the payload). */
++#if (defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT) || (defined(XNU_DAGU_SINGLE_APFS) && XNU_DAGU_SINGLE_APFS)
+ 	boot_progress_stage("Data mount enter");
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+ 	boot_progress_stage("Data mount returned");
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -629,7 +629,86 @@
+ }
+ #endif
+ 
++#if defined(XNU_DAGU_SINGLE_APFS) && XNU_DAGU_SINGLE_APFS
++#if !DEVELOPMENT && !DEBUG
++#error The single-container boot manifest is an offline development instrument
++#endif
++#if !defined(XNU_OWNER_BOOT_MANIFEST) || !XNU_OWNER_BOOT_MANIFEST
++#error The single-container boot manifest publishes the owner boot manifest globals
++#endif
+ /*
++ * `launchd` does not start unless /chosen carries `boot-manifest-hash`, and one APFS container has
++ * no owner-signed image set to derive that hash from. The container IS the identity here, so the
++ * hash is derived from the two things that identify it: a fixed domain string and the root (OS)
++ * volume UUID. Same 48-byte SHA-384 shape, same "never replace an existing firmware/Apple value"
++ * rule and same accessor (IOGetBootManifestHash) as native_owner_publish_boot_manifest above, so a
++ * hash published here is indistinguishable from one published by that path.
++ *
++ * Returns 1 when /chosen carries a usable hash afterwards (ours, or one that was already there) and
++ * 0 when it does not; bsd_init.c panics on 0 instead of booting to a launchd that cannot
++ * authenticate its own image set.
++ */
++extern "C" int
++native_ufs_publish_single_boot_manifest(void)
++{
++	static const char domain[] = "UfsDisk.SingleApfsBootSet.v1";
++	static const char rootUUID[] = "04769D26-2CA0-4825-B443-E2E5F88300F2";
++	uint8_t digest[48];
++	uint8_t actual[48];
++	size_t actualSize = sizeof(actual);
++	SHA384_CTX context;
++
++	SHA384_Init(&context);
++	SHA384_Update(&context, domain, sizeof(domain));
++	SHA384_Update(&context, rootUUID, sizeof(rootUUID));
++	SHA384_Final(digest, &context);
++
++	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	if (!chosen) {
++		native_owner_boot_manifest_status = 2;
++		return 0;
++	}
++	// A hash that is already there belongs to the firmware (or to an earlier boot of this kernel):
++	// keep it and only record it, never replace it.
++	if (chosen->getProperty("boot-manifest-hash")) {
++		bool result = IOGetBootManifestHash(reinterpret_cast<char *>(actual), &actualSize) &&
++		    actualSize > 0 && actualSize <= sizeof(actual);
++		if (result) {
++			memcpy(native_owner_boot_manifest_hash, actual, actualSize);
++			native_owner_boot_manifest_status = 0;
++		} else {
++			native_owner_boot_manifest_status = 3;
++		}
++		chosen->release();
++		return result ? 1 : 0;
++	}
++	// A domain without a hash is a half-rolled-back earlier attempt: report it, never guess.
++	if (chosen->getProperty("owner-boot-manifest-domain")) {
++		chosen->release();
++		native_owner_boot_manifest_status = 3;
++		return 0;
++	}
++	OSData *value = OSData::withBytes(digest, sizeof(digest));
++	OSData *tag = OSData::withBytes(domain, sizeof(domain));
++	bool tagged = tag && chosen->setProperty("owner-boot-manifest-domain", tag);
++	bool published = tagged && value && chosen->setProperty("boot-manifest-hash", value);
++	bool result = published && IOGetBootManifestHash(reinterpret_cast<char *>(actual), &actualSize) &&
++	    actualSize == sizeof(digest) && !memcmp(actual, digest, sizeof(digest));
++	if (!result) {
++		if (published) chosen->removeProperty("boot-manifest-hash");
++		if (tagged) chosen->removeProperty("owner-boot-manifest-domain");
++	} else {
++		memcpy(native_owner_boot_manifest_hash, actual, sizeof(actual));
++	}
++	OSSafeReleaseNULL(tag);
++	OSSafeReleaseNULL(value);
++	chosen->release();
++	native_owner_boot_manifest_status = result ? 0 : 4;
++	return result ? 1 : 0;
++}
++#endif
++
++/*
+  * Set NVRAM to boot into the right flavor of Recovery,
+  * optionally passing a UUID of a volume that failed to boot.
+  * If `reboot` is true, reboot immediately.

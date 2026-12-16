@@ -9,7 +9,12 @@ CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
 # so no device tree interrupt is involved. The controller is already initialised by
 # ABL on this board (HCE=1, request list at 0x993AF000).
 CONFIG_XNU_NATIVE_UFS=y
-CONFIG_XNU_NATIVE_UFS_ARCHIVE="{tree}/build/dagu/libNativeUfs.a"
+# Wave 2 single container: package/UfsDisk (15 objects, built by scripts/dagu/dagu-ufs-disk.py from
+# scripts/dagu/dagu.mk) replaces the legacy three-container driver. package/NativeUfs/ stays in the
+# tree byte-identical; rolling back is: restore the libNativeUfs.a line below, comment this one, and
+# flip the two includes in scripts/dagu/dagu.mk back.
+# CONFIG_XNU_NATIVE_UFS_ARCHIVE="{tree}/build/dagu/libNativeUfs.a"
+CONFIG_XNU_NATIVE_UFS_ARCHIVE="{tree}/build/dagu/libUfsDisk.a"
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 # CONFIG_XNU_NATIVE_ADRENO is not set
 CONFIG_XNU_SOURCE_MOCKFS=n
@@ -20,15 +25,42 @@ CONFIG_XNU_SOURCE_MOCKFS=n
 CONFIG_XNU_DT_PANIC_REGION=y
 
 # VerifiedRoot: authenticated block reads + owner root trust (root hash authentication bypass)
+# Single container: the root volume is authorized structurally by package/UfsDisk
+# (native_ufs_single_disk_root_authorized: its provider chain is the one UfsWholeDiskDevice we
+# publish), and dagu-single-apfs-mount.patch compiles the two native_verified_block_* call sites
+# (bsd_init.c root auth, kern_exec.c SystemOS mount) out, so this archive is no longer on the boot
+# path. It stays =y because CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y force-loads libVirtioMmioBlock.a, whose
+# NativeVirtioBlock references the _vr_* / _verified_root_* symbol set (measured: link fails with 7
+# undefined symbols when it is =n). Turning this off requires turning virtio block off first.
 CONFIG_XNU_VERIFIED_ROOT_PROBE=y
 CONFIG_XNU_OWNER_ROOT_AUDIT=y
 CONFIG_XNU_OWNER_ROOT_TRUST=y
 
+# Single 47 GiB APFS container: selects every device-layer branch of
+# patches/xnu/dagu-single-apfs-mount.patch (bsd_init.c root authorization + boot manifest,
+# kern_exec.c SystemOS/Data mount + cryptex view). Off = the old three-container behaviour, and the
+# patch's every hunk is an #if/#else so the objects come back byte-identical.
+#
+# The macro reaches the kernel through EXTRA_CFLAGS: build-xnu-4k-baseline.sh takes the whole
+# compiler flag tail from XNU_EXTRA_CFLAGS (its line 282), and kernel.py turns every CONFIG_XNU_*
+# key into that environment variable. The -Wno set is the script's own default, repeated here
+# because the variable replaces it rather than appending to it.
+CONFIG_XNU_DAGU_SINGLE_APFS=y
+CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_DAGU_SINGLE_APFS=1"
+
 # Owner cache: mount the SystemOS volume read-only as a union over / and skip ignition,
 # so dyld finds the shared cache the OS DMG does not carry on the root volume.
+# SINGLE CONTAINER: none of that happens. SystemOS is merged into the root volume offline (its
+# /System and /usr ARE the cryptex target), so there is no second volume to mount and no union to
+# build. The switch nevertheless stays =y because UniXNU's kernel script enforces the hard chain
+# CACHE_MOUNT=1 -> CACHE_STARTUP=1 -> BOOT_MANIFEST=1 -> DATA_MOUNT=1 (build-xnu-4k-baseline.sh
+# lines 393-436) and this board needs BOOT_MANIFEST (launchd) and DATA_MOUNT (/private/var).
+# dagu-single-apfs-mount.patch therefore compiles native_owner_cache_prepare() down to
+# "*envp = USER_ADDR_NULL; stage = 5; status = 0; return 0" - no union, no bindfs, no second volume,
+# behaviourally identical to =n, while the build-script invariants still hold.
 CONFIG_XNU_OWNER_CACHE_MOUNT=y
 CONFIG_XNU_OWNER_CACHE_STARTUP=y
-CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=n
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 # Owner Data: mount the packed scratch seed as /private/var through RamBlock. The
 # UUID is the APFS volume UUID inside UniXNU/.cache/firmware/data-21H461.dbr
@@ -42,9 +74,36 @@ CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 # /private/var. Change both this line AND the seed together, never one of the two.
 # Off while the GPU probes run: the payload then carries no Data seed, so a regenerated
 # seed can never panic the boot at mount time.  Turn it back on for userland work.
-CONFIG_XNU_OWNER_DATA_MOUNT=y
+# /private/var is mounted from the same 47 GiB APFS container. The switch that compiles it is NOT
+# this one: UniXNU's payload builder refuses a seed-less payload when XNU_OWNER_DATA_MOUNT is set
+# ("CONFIG_XNU_OWNER_DATA_MOUNT requires --data-ramdisk FILE ... persistent Data still needs its
+# original seed", scripts/unixnu/payload.py:67-69), and this board's payload must carry no
+# PackedRAMDisk at all. dagu-single-apfs-mount.patch therefore compiles the whole block - and its
+# call site in load_init_program, including the sheng watchdog policy next to it - for
+# XNU_DAGU_SINGLE_APFS as well, so the mount still happens, unchanged, from the APFS volume.
+# Set =y (with a seed in unixnu.local.toml) when rolling back to the three-container image.
+CONFIG_XNU_OWNER_DATA_MOUNT=n
+# Single container: /private/var is the second APFS volume of the SAME 47 GiB container that
+# carries "/", mounted read-write by native_owner_data_prepare() exactly as before (same 0x150-byte
+# apfs payload, same device/read-only verification, same native_gpu_addon_prepare()).
+#
+# NATIVE_RAM_BLOCK stays =y although no RAM seed exists any more: it is what makes
+# scripts/dagu/dagu-ufs-disk.py pack build/ram-block/NativeRamBlock.o into libUfsDisk.a
+# (gpu-addon / _SysHook plumbing, started by UfsBootstrap), and =n was measured to link-fail with
+# "_native_ram_block_gpu_addon, referenced from _native_gpu_addon_prepare". The seed itself is gone
+# from the payload (unixnu.local.toml no longer names data_ramdisk), so the kernel's RAM-seed branch
+# is not the one that runs.
 CONFIG_XNU_NATIVE_RAM_BLOCK=y
-CONFIG_XNU_OWNER_DATA_VOLUME_UUID="31F4E510-89B3-4156-9374-1001A5C7B100"
+# AUTO = "the Data volume of this container": package/UfsDisk picks the one leaf IOMedia named
+# "Data" whose UUID is not the root volume's, requires the match to be unique across the whole
+# registry, and polls 100 x 100 ms for it. That is what decouples the kernel build from the image
+# build - scripts/dagu/build-single-apfs-image.py creates the volume (and therefore its UUID) after
+# this kernel is compiled. `ufsdisk-data-uuid=<UUID>` on the boot command line pins an exact UUID
+# instead, with no kernel rebuild. A concrete 36-character UUID here also works for a frozen image.
+#
+# Rollback to the three-container image: CONFIG_XNU_OWNER_DATA_MOUNT=y and this key =
+# "31F4E510-89B3-4156-9374-1001A5C7B100" (the APFS volume inside .cache/firmware/data-21H461.dbr).
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="AUTO"
 CONFIG_XNU_SOURCE_STORAGE=y
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-bundle/libVirtioMmioBlock.a"
 # GPU（dagu）：GPU 目标文件不再并入 UFS 的静态库，改由内核独立 force_load。

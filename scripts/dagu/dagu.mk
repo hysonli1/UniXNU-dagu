@@ -104,7 +104,12 @@ include $(DEVICE)/package/Video/build.mk
 include $(DEVICE)/package/Bluetooth/build.mk
 include $(DEVICE)/package/Wifi/build.mk
 include $(DEVICE)/package/Adreno650/build.mk
-include $(DEVICE)/package/NativeUfs/build.mk
+# Single 47 GiB APFS container (Wave 2): UfsDisk replaces the legacy three-container NativeUfs
+# driver. package/NativeUfs/ stays in the tree byte-identical, so switching back is these two lines
+# in reverse (uncomment NativeUfs below, comment UfsDisk) plus the two configs in
+# configs/dagu_defconfig that name the same archive.
+# include $(DEVICE)/package/NativeUfs/build.mk
+include $(DEVICE)/package/UfsDisk/build.mk
 
 # Wire cross-module DEPS after all build.mk files are registered (order-independent)
 $(foreach m,$(ALL_MODULES),$(eval $(call _wire_deps,$(m))))

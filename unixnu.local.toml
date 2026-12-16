@@ -3,7 +3,12 @@ target = "RELEASE"
 out    = "out"
 uefi   = "../uefi-dagu"
 dtb    = "../uefi-dagu/Resources/DTBs/dagu.dtb"
-data_ramdisk      = ".cache/firmware/data-21H461.dbr"
+# data_ramdisk — OFF for the single 47 GiB APFS container (Wave 2). /private/var is a real APFS
+# volume of the disk package/UfsDisk publishes, so the payload must not carry a PackedRAMDisk:
+# a RAM disk would claim disk0 and be mounted over the container's own Data volume. Rollback to the
+# legacy three-container image: uncomment the line below (and restore the three board.toml
+# kernel_args + CONFIG_XNU_NATIVE_RAM_BLOCK=y in configs/dagu_defconfig).
+# data_ramdisk      = ".cache/firmware/data-21H461.dbr"
 owner_trust_cache = ".cache/firmware/ipsw-21H461-trust.bundle"
 
 # [build]

@@ -143,6 +143,10 @@ kernel_args     = [
   # `video.publish` still work on demand either way.
   "dagu-video=1",
   "no-lc=1",
+  # Single 47 GiB APFS container (Wave 2): the offline image builder already ships
+  # /private/var/staged_system_apps (the 29 deletable system apps) inside the Data volume at
+  # 501:501, so the kernel-side copy (UniXNU zzy-staged-system-apps.patch, `staged-apps=1`) is
+  # redundant and is gone from this list. Put the line back for a legacy three-container image.
   "gpu-addon=1",
   "-v",
   "serial=3",
@@ -153,7 +157,8 @@ kernel_args     = [
   "msgbuf=1048576",
   "dagu-watch=1",
   "kextlog=0xff",
-  "data-persist=2",
+  # `data-persist=2` (RamBlock seed write-back policy) is gone with the seed: the Data volume is a
+  # real APFS volume of the 47 GiB container, written through package/UfsDisk.
   "offline-mobile-graphics-load=1",
   # Panel supports 120 Hz (M4-A3: xbl_a.img DSIRefreshRate=0x780000, fdt.dts timing@0=120 Hz);
   # set to 60 Hz for steady pacing under conservative CPU clocks (change back to vsync=120 anytime).
@@ -176,7 +181,9 @@ kernel_args     = [
   "offline-key-events=1",
   "aks=1",
   "backlight=1",
-  "-apfs_shared_datavolume",
+  # `-apfs_shared_datavolume` is gone: apfs 2236.140.6 does not read it (the only occurrence in the
+  # kext is a dead AppleSEPKeyStore string), and the single container has one shared space pool by
+  # construction (design book section 3).
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
