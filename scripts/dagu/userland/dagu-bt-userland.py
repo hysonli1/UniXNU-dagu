@@ -2,7 +2,7 @@
 """Build, patch, sign and package the dagu Bluetooth Phase C-2 userland set.
 
 Phase C-2 ships three user-space pieces: two compiled here from the BSD-licensed sources in
-package/Bluetooth/userland, and the 21H461 bluetoothd itself, taken from the mounted Apple image and
+package/drivers/Bluetooth/userland, and the 21H461 bluetoothd itself, taken from the mounted Apple image and
 patched in place by the audited j716f reference patcher:
 
   QcaBTType0.dylib  Type0.c. A 21H461-locked Type-0 capability publisher for the stock arm64
@@ -16,7 +16,7 @@ patched in place by the audited j716f reference patcher:
                     boot|init` writes kern.qbt_power_on, `deepsleep` reads kern.qbt_boot, and the
                     reply carries kern.qbt_firmware plus manufacturer 29 (the Bluetooth SIG company
                     id of Qualcomm Technologies International). Those three oids are the ones C-1
-                    registers (package/Bluetooth/DaguBtSkywalk.cpp); this script proves that the
+                    registers (package/drivers/Bluetooth/DaguBtSkywalk.cpp); this script proves that the
                     strings in BlueTool.c and in DaguBtSkCore.h are the same, character for
                     character.
   bluetoothd        Stock 21H461 /usr/sbin/bluetoothd, patched in place by
@@ -35,7 +35,7 @@ They are staged under build/dagu-bt-userland/ (Phase 3: this script packs no arc
   build/dagu-bt-userland/bt-bin/BlueTool        -> /private/var/ngpu/bt-bin,  union-mounted over /usr/sbin
   build/dagu-bt-userland/bt-bin/bluetoothd      -> /private/var/ngpu/bt-bin,  shadows the sealed one
 
-package/_SysHook/hooks/<os-profile>/bluetooth.toml declares those three srcs, and
+package/core/SysHook/hooks/<os-profile>/bluetooth.toml declares those three srcs, and
 scripts/dagu/compose-hooks.py packs them into build/hooks/<profile>-addon.bin together with the trust
 manifest (each CDHash is read back from the packed bytes) and launchd.plist. The kernel side is
 unchanged (patches/xnu/dagu-bt-addon-mount.patch): the bt-bin union shadows the sealed
@@ -97,8 +97,8 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]            # scripts/dagu/userland/<name>.py -> UniXNU-dagu
-USERLAND = REPO / 'package/Bluetooth/userland'
-SKCORE = REPO / 'package/Bluetooth/DaguBtSkCore.h'
+USERLAND = REPO / 'package/drivers/Bluetooth/userland'
+SKCORE = REPO / 'package/drivers/Bluetooth/DaguBtSkCore.h'
 STAGE = REPO / 'build/dagu-bt-userland'
 LAYOUT = USERLAND / 'qbt_ios17_layout.h'
 
@@ -109,7 +109,7 @@ IDENT_BLUETOOL = 'org.unixnu.bluetooth.BlueTool'
 IDENT_BLUETOOTHD = 'com.apple.bluetoothd'   # unchanged: resign_adhoc rewrites page hashes only
 
 
-# The staged overlay this script feeds (package/_SysHook/hooks/<os-profile>/bluetooth.toml, kernel
+# The staged overlay this script feeds (package/core/SysHook/hooks/<os-profile>/bluetooth.toml, kernel
 # side patches/xnu/dagu-bt-addon-mount.patch): bt-lib -> /usr/lib and bt-bin -> /usr/sbin, files 0755
 # so launchd can exec bluetoothd and BlueTool from owner Data. The bt-bin union shadows the sealed
 # /usr/sbin/bluetoothd with the patched copy, which is why the kernel-side keeper probe is
@@ -118,7 +118,7 @@ PRODUCT_FILES = (('bt-lib/QcaBTType0.dylib', 'QcaBTType0.dylib', 0o755),
                  ('bt-bin/BlueTool', 'BlueTool', 0o755),
                  ('bt-bin/bluetoothd', 'bluetoothd', 0o755))
 PRODUCT_MODES = {artifact: mode for _name, artifact, mode in PRODUCT_FILES}
-HOOK_TOML = 'package/_SysHook/hooks/<os-profile>/bluetooth.toml'
+HOOK_TOML = 'package/core/SysHook/hooks/<os-profile>/bluetooth.toml'
 
 # The ABI header, pinned. Regenerating it for a different bluetoothd is a deliberate act: bump this
 # digest together with the UUID below and re-run --self-test.
@@ -783,7 +783,7 @@ def gate_bluetool(path):
 
 
 # --------------------------------------------------------------------------------------------------
-# Host test: the ported suite drives the dylib's publication logic through package/Bluetooth/
+# Host test: the ported suite drives the dylib's publication logic through package/drivers/Bluetooth/
 # userland/Type0.c on this machine, with ASan/UBSan, first against a synthetic descriptor table and
 # then -- when the 21H461 image is mounted -- against the real 265-entry one.
 # --------------------------------------------------------------------------------------------------

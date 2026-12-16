@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """compose-hooks.py —— SysHook 构建期**单趟**编排器（Phase 2）。
 
-把一个 OS profile 的全部用户态 Hook 单元（package/_SysHook/hooks/<os-profile>/*.toml）一次性
+把一个 OS profile 的全部用户态 Hook 单元（package/core/SysHook/hooks/<os-profile>/*.toml）一次性
 编排成三个交付件，彻底消灭 v108 之前那种「每个服务一个 dagu-*-userland.py，各自套娃读上一个
 addon、各自重签 launchd.plist」的串行链：
 
@@ -767,7 +767,7 @@ def compose(profile_name=None):
     if not hooks_cfg:
         die('board.toml has no [os_overrides."%s".hooks] table' % profile)
     profile_dir = REPO / hooks_cfg['profile_dir'] if hooks_cfg.get('profile_dir') \
-        else REPO / 'package/_SysHook/hooks' / profile
+        else REPO / 'package/core/SysHook/hooks' / profile
     profile_doc = load_profile(profile_dir, profile)
     if board_profile and profile != board_profile:
         print('note: --profile %s overrides board.toml [board].os_profile %r'

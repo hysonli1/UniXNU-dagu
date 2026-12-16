@@ -4,7 +4,7 @@
 The upstream `Ath12kWifi` checkout is the chip-agnostic half of the port: the Linux/FreeBSD shim
 (`shim/`), the cfg80211/mac80211/MHI/QMI/crypto preparation scripts (`tools/prepare-*.py`,
 `tools/apply-os-patches.py`) and the locked source versions in `tools/source-lock.json`. This script
-overlays the dagu ath11k adapters from `package/Wifi/ath11k/` (the same five files j716f carries in
+overlays the dagu ath11k adapters from `package/drivers/Wifi/ath11k/` (the same five files j716f carries in
 `package/wireless/ath11k/`, retargeted at QCA6390 instead of WCN7850) onto that workspace, stages the
 generated trees, compiles every object for arm64-apple-ios17.0, namespaces every internal symbol
 with the `_nwk` prefix, and emits one archive whose only global symbols are the `_nw_wifi_*`
@@ -12,7 +12,7 @@ control surface in KEEP_SYMBOLS.
 
 Why ath11k and not the workspace's ath12k: dagu's WCN6855/QCA6390 is an ath11k part. The workspace's
 own `src/nw_wifi.c` and `src/nw_debug.c` bind ath12k entry points and are therefore *not* compiled;
-`src/nw_wifi_ath11k.c` and `src/nw_debug_ath11k.c` from package/Wifi/ath11k/ take their place.
+`src/nw_wifi_ath11k.c` and `src/nw_debug_ath11k.c` from package/drivers/Wifi/ath11k/ take their place.
 
 Usage (host, macOS: needs an LLVM clang that accepts `-target arm64-apple-ios17.0 -mkernel`):
 
@@ -41,7 +41,7 @@ import subprocess
 import sys
 
 REPO = Path(__file__).resolve().parents[2]              # UniXNU-dagu
-ADAPTER_DIR = REPO / 'package/Wifi/ath11k'              # dagu ath11k adapters (this repo)
+ADAPTER_DIR = REPO / 'package/drivers/Wifi/ath11k'              # dagu ath11k adapters (this repo)
 BUILD = REPO / 'build/dagu-wifi'
 DEFAULT_WORKSPACE = BUILD / 'Ath12kWifi'
 DEFAULT_OUT = BUILD / 'libDaguAth11kWifi.a'
@@ -77,7 +77,7 @@ STUB_HEADERS = {
 }
 
 # The ath11k QCA6390 QMI firmware names the driver asks `lx_plat->fw_get` for. Recorded in the
-# report so the board side (package/Wifi/DaguWifiStack.cpp) can map its embedded blobs onto them.
+# report so the board side (package/drivers/Wifi/DaguWifiStack.cpp) can map its embedded blobs onto them.
 FW_NAMES = ('amss.bin', 'm3.bin', 'board.bin', 'wlan_mac.bin')
 
 

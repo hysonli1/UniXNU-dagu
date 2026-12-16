@@ -36,7 +36,7 @@ Three departures from the catalog component, all forced by this board:
    iPadOS 17 / 21H461 `IOHIDDevice` (207 vtable slots, abstract slot 180, instance
    0xd0). `IOHIDDevice` is not in any header this board's kernel compiles against,
    so `out/IOKit/hid/IOHIDDevice.h` is generated from the audit in this board's
-   own candidate and `package/Touch/DaguHidInput.cpp` finds it through `-I out`:
+   own candidate and `package/drivers/Touch/DaguHidInput.cpp` finds it through `-I out`:
    no macOS/iPhoneOS SDK header is involved. The header declares the original
    class as the reference board's roster does, so the compiler reproduces the
    prelinked layout; `hid_bindings()` proves that on the compiled object (its own
@@ -136,7 +136,7 @@ BOARD_PATCHES = ['dagu-display-frameinfo.patch', 'dagu-display-softguard.patch',
                  'dagu-display-vsync60.patch', 'dagu-display-scanout-kona.patch']
 
 # The upstream display driver calls the Adreno probe/display-watch hooks through
-# __attribute__((weak_import)). A GPU build links package/Adreno650's real definitions
+# __attribute__((weak_import)). A GPU build links package/drivers/Adreno650's real definitions
 # (service/A650Publish.cpp: native_adreno_fences, _fences_detail and _surface_fence, which
 # answer from gFenceSeq without blocking); these weak ones keep the static kernel link
 # complete when no Adreno component is linked, and the strong definitions win when one is.
@@ -750,7 +750,7 @@ def main():
     parser.add_argument('--component', type=Path,
                         help='GopFramebuffer checkout (default tree/drivers/GopFramebuffer)')
     parser.add_argument('--glue', type=Path,
-                        help='board glue translation unit (default <device>/package/Display/DaguDisplayGlue.cpp)')
+                        help='board glue translation unit (default <device>/package/drivers/Display/DaguDisplayGlue.cpp)')
     parser.add_argument('--with-presenter', action='store_true',
                         help='also build NativeGOPPresenter.cpp (frame hand-off, GPU paths off)')
     parser.add_argument('--audit', action='store_true', help='verify anchors and print them only')
@@ -805,24 +805,30 @@ def main():
     # has to come from the environment it sets (kernel.py:151) rather than from __file__.
     device = Path(os.environ['UNIXNU_DEVICE']).resolve() if os.environ.get('UNIXNU_DEVICE') else None
     glue = (args.glue
-            or (device / 'package/Display/DaguDisplayGlue.cpp' if device else None)
-            or Path(__file__).resolve().parents[2] / 'package/Display/DaguDisplayGlue.cpp')
+            or (device / 'package/drivers/Display/DaguDisplayGlue.cpp' if device else None)
+            or Path(__file__).resolve().parents[2] / 'package/drivers/Display/DaguDisplayGlue.cpp')
     if not glue.is_file():
         raise SystemExit(f'{glue} missing: the board glue defines the display hooks the component declares')
     sources = [component / 'NativeLegacyDisplay.cpp']
     if args.with_presenter:
         sources.append(component / 'NativeGOPPresenter.cpp')
-    common_dir = (device / 'package/Common' if device else
-                  Path(__file__).resolve().parents[2] / 'package/Common')
+    common_dir = (device / 'package/core/Common' if device else
+                  Path(__file__).resolve().parents[2] / 'package/core/Common')
     # The backlight and touch drivers no longer carry their own GENI/GCC/TLMM sources or register
-    # tables: they include package/_Qcom/{geni,clk,pinctrl} by name ("_Qcom/geni/QcomGeniSe.h"),
+    # tables: they include package/soc/Qcom/{geni,clk,pinctrl} by name ("_Qcom/geni/QcomGeniSe.h"),
     # and QcomTlmm.h in turn includes DaguMmio.h as "mmio/DaguMmio.h". Those three roots are what
     # the kernel records use for the same headers, so the archive compiles against the same
     # declarations the kernel links against.
     pkg_dir = common_dir.parent
-    board_dir = pkg_dir / 'Board/dagu'
+    # package/ is a two-level tree (core / soc / drivers): keep every layer root on the search path
+    # so "core/Common/...", "Common/...", "Qcom/..." and "Video/..." all resolve while the per-TU
+    # #include paths are still being normalised.
+    package_root = common_dir.parent.parent
+    layer_roots = [package_root] + [package_root / layer for layer in ('core', 'soc', 'drivers')]
+    layer_extra = [flag for root in layer_roots for flag in ('-I', str(root))]
+    board_dir = pkg_dir / 'Board'
     extra = ['-I', str(out), '-I', str(component), '-I', str(tree / '.cache/xnu-work/osfmk')]
-    common_extra = extra + ['-I', str(common_dir)]
+    common_extra = extra + ['-I', str(common_dir)] + layer_extra
     glue_extra = common_extra + ['-I', str(pkg_dir), '-I', str(board_dir),
                                  '-I', str(common_dir / 'init')]
     objects = []
@@ -869,8 +875,8 @@ def main():
             path.unlink(missing_ok=True)
 
     tracked = sources + [glue,
-                         common_dir / 'types.h', common_dir / 'DebugUtil/DebugUtil.h',
-                         common_dir / 'DebugUtil/DebugTags.def',
+                         common_dir / 'types.h', common_dir / 'debug/DebugUtil.h',
+                         common_dir / 'debug/DebugTags.def',
                          common_dir / 'init/DaguInitTable.h',
                          stub_source, hid_header,
                          component / 'NativeLegacyRequest.h', component / 'NativeGOPWire.h',

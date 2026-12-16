@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the M5 Wi-Fi archive for dagu (package/Wifi) into build/dagu-wifi/libDaguWifi.a.
+"""Build the M5 Wi-Fi archive for dagu (package/drivers/Wifi) into build/dagu-wifi/libDaguWifi.a.
 
 Four phases (A, B, C-1, C-2), seven headers, four translation units:
 
@@ -43,7 +43,7 @@ with the Apple80211 ioctl surface. Neither needs a new header from us beyond the
     DaguWifiAbiMirror.h  the transcription that keeps the TU compiling on a tree without the library
 
 The library itself -- `libDaguAth11kWifi.a`, built by the ath11k builder from
-`package/Wifi/ath11k/` and the upstream Ath12kWifi workspace -- is *merged* into this archive when it
+`package/drivers/Wifi/ath11k/` and the upstream Ath12kWifi workspace -- is *merged* into this archive when it
 is present (`libtool -static`), because board.toml can only name one archive and both halves have to
 be force-loaded together. Every symbol this package imports from it is a weak import: a tree that has
 not built the library still links, and `wifi.stack` then reports `abi=0` instead of the kernel failing
@@ -66,14 +66,14 @@ __GLOBAL__sub_I_* symbol. The archive is force-loaded into the kernel, and a C++
 there would run before anything has set up the memory it touches (its file-scope state is plain
 .bss PODs by construction). The gates at the bottom fail the build rather than the boot.
 
-The archive is also required to keep its logging routed through package/Common/DebugUtil (v2) and
+The archive is also required to keep its logging routed through package/core/Common/debug (v2) and
 not to fall back to a bare console call: `_kprintf` / `_IOLog` must never appear as *imports* of
 these objects. That is the machine-checkable half of the AGENTS.md coding rule, and it is the
 cheapest guard against a DebugUtil refactor silently reintroducing kprintf.
 
 Nothing in the kernel refers to the entry points except two weak imports -- dagu_wifi_phase_a_init()
-from package/Display/DaguDisplayGlue.cpp next to dagu_buttons_probe()/dagu_sensors_probe(), and
-dagu_wifi_handle_command() from package/UsbDagu/DaguUsbCdc.cpp -- so without -force_load its members
+from package/drivers/Display/DaguDisplayGlue.cpp next to dagu_buttons_probe()/dagu_sensors_probe(), and
+dagu_wifi_handle_command() from package/drivers/Usb/DaguUsbCdc.cpp -- so without -force_load its members
 are never pulled in. The Phase B entry points are reached only through the Phase A console handler,
 which lives in the other object of this same archive. That is the hook the board expresses as CONFIG_XNU_EXTRA_LD_ARCHIVES:
 
@@ -98,7 +98,7 @@ FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
 ARCHIVE_NAME = "libWifi.a"
 OUTPUT_DIR = "build/dagu/obj/Wifi"
 
-# (package/Wifi file) -- compiled in place, staged never. Four translation units: Phase A owns the
+# (package/drivers/Wifi file) -- compiled in place, staged never. Four translation units: Phase A owns the
 # link bring-up, Phase B the app-SMMU/BAR0/MHI step, Phase C the firmware handover and Phase C-2 the
 # QMI conversation the running firmware answers. None of them has an OSMetaClass, a thread or a kext,
 # so there is nothing to split further and nothing to order.
@@ -142,7 +142,7 @@ ATH11K_ARCHIVE = "libDaguAth11kWifi.a"
 ATH11K_PROBE_HEADERS = ["nw_abi.h", "nw_control.h", "nw_control_endpoint.h"]
 
 # ---- firmware blob ------------------------------------------------------------------------------
-# The four QCA6390 images, pinned by length *and* digest. They live in package/Wifi/firmware/ (which
+# The four QCA6390 images, pinned by length *and* digest. They live in package/drivers/Wifi/firmware/ (which
 # is in .gitignore) and are registered in proprietary-files.txt; the generated assembler file refers
 # to them by absolute path, so no vendor byte ever enters a tracked file.
 #
@@ -163,13 +163,13 @@ BLOB_FILE = "DaguWifiFirmwareBlob.S"
 BLOB_SYMBOLS = [f"_dagu_wifi_fw_{name}" for name, _, _, _, _ in FIRMWARE]
 BLOB_SYMBOLS += [f"_dagu_wifi_fw_{name}_size" for name, _, _, _, _ in FIRMWARE]
 BLOB_SYMBOLS += ["_dagu_wifi_fw_present"]
-# AGENTS.md 3.1: new modules log through package/Common/DebugUtil only. These two must stay
+# AGENTS.md 3.1: new modules log through package/core/Common/debug only. These two must stay
 # *imports of another archive* -- i.e. absent from this object's undefined list entirely.
 FORBIDDEN_IMPORTS = ["_kprintf", "_IOLog"]
 
-# The tag/sub the TU logs under (package/Common/DebugUtil/DebugTags.def). Checked as text so a
+# The tag/sub the TU logs under (package/core/Common/debug/DebugTags.def). Checked as text so a
 # missing registration fails here, with the file name, instead of as a 200-line template error.
-DEBUG_TAGS = "DebugUtil/DebugTags.def"
+DEBUG_TAGS = "debug/DebugTags.def"
 REQUIRED_TAG = "MODULE_TAG(TAG_WIFI,"
 
 MOD_INIT_SECTION = "__mod_init_func"
@@ -458,9 +458,9 @@ def main():
     device = args.checkout or (Path(os.environ["UNIXNU_DEVICE"]).resolve()
                                if os.environ.get("UNIXNU_DEVICE") else None)
     if device is None:
-        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/Wifi")
-    wifi = device / "package/Wifi"
-    common = device / "package/Common"
+        raise SystemExit("UNIXNU_DEVICE is not set; cannot locate package/drivers/Wifi")
+    wifi = device / "package/drivers/Wifi"
+    common = device / "package/core/Common"
 
     if args.check_config:
         # Deliberately before anything that needs a kernel tree: the wiring this reports -- the source
@@ -474,7 +474,7 @@ def main():
             if not (wifi / name).is_file():
                 raise SystemExit(f"wifi source missing: {wifi / name}")
         if not (common / "types.h").is_file():
-            raise SystemExit(f"{common / 'types.h'} missing: package/Common owns the project types")
+            raise SystemExit(f"{common / 'types.h'} missing: package/core/Common owns the project types")
         print_config(wifi, out, include_dir, library)
         return
 
@@ -495,13 +495,13 @@ def main():
         if not (wifi / name).is_file():
             raise SystemExit(f"wifi source missing: {wifi / name}")
     # types.h is the project's shared header and DebugUtil is the only logger this TU may use; both
-    # are checked by path so a moved package/Common fails loudly instead of "file not found".
+    # are checked by path so a moved package/core/Common fails loudly instead of "file not found".
     if not (common / "types.h").is_file():
-        raise SystemExit(f"{common / 'types.h'} missing: package/Common owns the project types")
-    for shared in ("package/_Qcom/smmu/QcomAppsSmmu.h",
-                   "package/_Qcom/smmu/IoSmmuPgtable.h"):
+        raise SystemExit(f"{common / 'types.h'} missing: package/core/Common owns the project types")
+    for shared in ("package/soc/Qcom/smmu/QcomAppsSmmu.h",
+                   "package/soc/Qcom/smmu/IoSmmuPgtable.h"):
         if not (device / shared).is_file():
-            raise SystemExit(f"{shared} missing: Apps SMMU and LPAE helpers live in package/_Qcom/smmu")
+            raise SystemExit(f"{shared} missing: Apps SMMU and LPAE helpers live in package/soc/Qcom/smmu")
     tags = common / DEBUG_TAGS
     if not tags.is_file():
         raise SystemExit(f"{tags} missing: the archive logs through DebugUtil v2")
@@ -521,8 +521,8 @@ def main():
     include_dir, library, abi_problems = resolve_abi(tree / "build/dagu-wifi", device / "build/dagu-wifi")
     if abi_problems:
         raise SystemExit("; ".join(abi_problems))
-    # types.h resolves as "types.h" from package/Common, the logger as "DebugUtil/DebugUtil.h"; the
-    # module's own headers come from package/Wifi. package/ itself is on the path so Wi-Fi includes
+    # types.h resolves as "types.h" from package/core/Common, the logger as "debug/DebugUtil.h"; the
+    # module's own headers come from package/drivers/Wifi. package/ itself is on the path so Wi-Fi includes
     # the shared Apps SMMU controller ("_Qcom/smmu/QcomAppsSmmu.h", linked once in libDaguQcom.a)
     # and the board glue includes "Wifi/DaguWifiPhaseA.h" (DaguDisplayGlue.cpp / DaguUsbCdc.cpp).
     includes = []
@@ -530,7 +530,10 @@ def main():
         # The library's own ABI headers, so this archive sees exactly what the library was compiled
         # against (DaguWifiAbi.h prefers them over its mirror whenever they are on the path).
         includes += ["-I", str(include_dir)]
-    for path in (device / "package", common, wifi):
+    # package/ is a two-level tree: the layer roots keep "core/Common/..." as well as the bare
+    # "Common/...", "Qcom/..." and "Wifi/..." spellings resolving.
+    for path in (device / "package", device / "package/core", device / "package/soc",
+                 device / "package/drivers", common, wifi):
         includes += ["-I", str(path)]
 
     # The firmware blob first: it is an assembler pass, it has no dependencies on the C++ objects,
@@ -559,7 +562,7 @@ def main():
     # OSDefineMetaClassAndStructors shells (IO80211Controller / IONetworkInterface / IO80211Interface /
     # IONetworkStack / IONetworkStackUserClient) each contribute a meta-class constructor, and that
     # constructor is what registers the class -- without it IOServiceMatching("IO80211Interface")
-    # finds nothing and wifid/configd never recognise en0. This mirrors package/Wifi/tests/run-host-tests.sh,
+    # finds nothing and wifid/configd never recognise en0. This mirrors package/drivers/Wifi/tests/run-host-tests.sh,
     # which exempts exactly the same object. The kernel does run these: OSRuntime.cpp:148 calls
     # OSRuntimeInitializeCPP(NULL) for the kernel image's own mod-init section (OSRuntime.cpp:132 maps
     # SECT_MODINITFUNC), so the constructors execute during kernel init, not before memory exists.
@@ -576,7 +579,7 @@ def main():
         for forbidden in FORBIDDEN_IMPORTS:
             if forbidden in imports:
                 raise SystemExit(f"{obj.name} imports {forbidden}; Wi-Fi logging must go through "
-                                 "package/Common/DebugUtil (AGENTS.md 3.1), never a bare console call")
+                                 "package/core/Common/DebugUtil (AGENTS.md 3.1), never a bare console call")
 
     archive = archive_dir / ARCHIVE_NAME
     archive.unlink(missing_ok=True)

@@ -1,4 +1,5 @@
-# scripts/dagu/module.mk — Per-module rule generator included at the bottom of package/<Mod>/build.mk.
+# scripts/dagu/module.mk — Per-module rule generator included at the bottom of
+# package/<layer>/<Mod>/build.mk (layer in core / soc / drivers).
 # Compatible with macOS stock GNU Make 3.81 (no undefine, no !=, no .ONESHELL).
 
 _CUR_MK   := $(lastword $(filter-out %/module.mk,$(MAKEFILE_LIST)))
@@ -21,12 +22,21 @@ define _resolve_src
 $(if $(filter /%,$(1)),$(1),$(_MOD_DIR)/$(1))
 endef
 
+# INCS/IQUOTES entries may be written relative to the module dir, to package/ itself
+# ("core/Common/mmio"), or to a layer ("Common/mmio", "Qcom/smmu", "Buttons"). Try each in turn so
+# a two-level package/ tree resolves the same names the one-level tree used to.
 define _resolve_inc
-$(if $(filter /%,$(1)),$(1),$(if $(wildcard $(_MOD_DIR)/$(1)),$(_MOD_DIR)/$(1),$(DEVICE)/package/$(1)))
+$(if $(filter /%,$(1)),$(1),$(if $(wildcard $(_MOD_DIR)/$(1)),$(_MOD_DIR)/$(1),\
+$(if $(wildcard $(DEVICE)/package/$(1)),$(DEVICE)/package/$(1),\
+$(firstword $(wildcard $(DEVICE)/package/core/$(1) $(DEVICE)/package/soc/$(1) $(DEVICE)/package/drivers/$(1))))))
 endef
 
-_INC_DIRS    := $(DEVICE)/package $(DEVICE)/package/Common $(_MOD_DIR) $(foreach d,$(INCS),$(call _resolve_inc,$(d)))
-_IQUOTE_DIRS := $(DEVICE)/package/Common $(foreach d,$(IQUOTES),$(call _resolve_inc,$(d)))
+# The layer roots are on the search path on purpose: a "core/..."-prefixed include resolves through
+# $(DEVICE)/package, while a bare "Common/..."/"Qcom/..."/"Video/..." include resolves through its
+# layer root. Both spellings work while the per-TU #include cleanup lands.
+_INC_DIRS    := $(DEVICE)/package $(DEVICE)/package/core $(DEVICE)/package/soc $(DEVICE)/package/drivers \
+                $(DEVICE)/package/core/Common $(_MOD_DIR) $(foreach d,$(INCS),$(call _resolve_inc,$(d)))
+_IQUOTE_DIRS := $(DEVICE)/package/core/Common $(foreach d,$(IQUOTES),$(call _resolve_inc,$(d)))
 
 _COMMON_CC_ARGS := --tree "$(TREE)" \
 	$(if $(NO_DEFAULT_FLAGS),--no-default-flags) \
@@ -39,7 +49,7 @@ _COMMON_CC_ARGS := --tree "$(TREE)" \
 _TYPES_STAMP :=
 ifneq ($(PROBE_TYPES),)
 _TYPES_STAMP := $(_OBJ_DIR)/.types-probe.ok
-_PROBE_IQ    := $(firstword $(_IQUOTE_DIRS) $(DEVICE)/package/Common)
+_PROBE_IQ    := $(firstword $(_IQUOTE_DIRS) $(DEVICE)/package/core/Common)
 $(eval $(call _gen_types_probe,$(_TYPES_STAMP),$(_PROBE_IQ),$(PROBE_TYPES)))
 endif
 

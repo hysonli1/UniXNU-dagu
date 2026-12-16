@@ -74,19 +74,19 @@ def fail(message: str) -> None:
 
 
 def load_gate(device: Path):
-    """Import package/Common/gate/macho_gate.py from the device checkout being checked.
+    """Import scripts/dagu/macho_gate.py from the device checkout being checked.
 
     The import happens after `--device` is resolved (not at module import), so the gate that
     runs is the one belonging to the tree under test rather than to whichever checkout this
     script was copied from.
     """
-    gate_dir = device / "package" / "Common" / "gate"
+    gate_dir = device / "scripts" / "dagu"
     if not (gate_dir / "macho_gate.py").is_file():
         raise Failure(f"{gate_dir}/macho_gate.py is missing; the device checkout is incomplete")
     if str(gate_dir) not in sys.path:
         sys.path.insert(0, str(gate_dir))
     # A device gate must not leave build droppings in the device repo: importing the module
-    # would otherwise drop package/Common/gate/__pycache__/ next to the source.
+    # would otherwise drop scripts/dagu/__pycache__/ next to the source.
     sys.dont_write_bytecode = True
     import macho_gate  # noqa: PLC0415 - deliberate late import, see docstring
 
@@ -333,18 +333,28 @@ def check_unixnu_clean(device: Path) -> None:
 # --------------------------------------------------------------------------------------
 
 def check_dagu_mk(device: Path, board: dict) -> None:
-    """Check dagu.mk explicit includes, package/*/build.mk coverage, and embedded_components."""
+    """Check dagu.mk explicit includes, package/<layer>/<Mod>/build.mk coverage, embedded_components.
+
+    `package/` is a two-level tree: the only directories directly under it are the three layer
+    directories (`core`, `soc`, `drivers`) plus `_NO_USE`; every directory under a layer is a
+    module and must carry a build.mk that dagu.mk includes exactly once.
+    """
+    layers = ("core", "soc", "drivers")
     mk = device / "scripts" / "dagu" / "dagu.mk"
     if not mk.is_file():
         raise Failure(f"{mk} is missing")
+    prefix = "include $(DEVICE)/package/"
     included: list[str] = []
     for raw in mk.read_text().splitlines():
         line = raw.strip()
-        if line.startswith("include $(DEVICE)/package/") and line.endswith("/build.mk"):
-            mod = line.removeprefix("include $(DEVICE)/package/").removesuffix("/build.mk")
-            included.append(mod)
+        if line.startswith(prefix) and line.endswith("/build.mk"):
+            parts = line.removeprefix(prefix).removesuffix("/build.mk").split("/")
+            if len(parts) != 2 or parts[0] not in layers:
+                raise Failure(f"{mk}: `{line}` is not package/<layer>/<Mod>/build.mk "
+                              f"(layer must be one of {', '.join(layers)})")
+            included.append(f"{parts[0]}/{parts[1]}")
     if not included:
-        raise Failure(f"{mk} has no `include $(DEVICE)/package/<Mod>/build.mk` lines")
+        raise Failure(f"{mk} has no `include $(DEVICE)/package/<layer>/<Mod>/build.mk` lines")
     dups = [m for m in included if included.count(m) > 1]
     if dups:
         raise Failure(f"{mk} includes module(s) more than once: {', '.join(sorted(set(dups)))}")
@@ -354,13 +364,25 @@ def check_dagu_mk(device: Path, board: dict) -> None:
 
     # `_NO_USE` is the archive for retired implementations (e.g. the legacy NativeUfs driver);
     # it has no build.mk and must not count as a module directory.
-    pkg_dirs = sorted(p.name for p in (device / "package").iterdir()
-                      if p.is_dir() and not p.name.startswith(".") and p.name != "_NO_USE")
+    top_dirs = sorted(p.name for p in (device / "package").iterdir()
+                      if p.is_dir() and not p.name.startswith("."))
+    stray = [d for d in top_dirs if d not in (*layers, "_NO_USE")]
+    if stray:
+        raise Failure(f"package/ has dir(s) outside {', '.join((*layers, '_NO_USE'))}: "
+                      f"{', '.join(stray)}")
+    pkg_dirs: list[str] = []
+    for layer in layers:
+        layer_dir = device / "package" / layer
+        if not layer_dir.is_dir():
+            raise Failure(f"package/{layer}/ is missing; package/ is a core/soc/drivers tree")
+        pkg_dirs += sorted(f"{layer}/{p.name}" for p in layer_dir.iterdir()
+                           if p.is_dir() and not p.name.startswith("."))
     no_mk = [d for d in pkg_dirs if not (device / "package" / d / "build.mk").is_file()]
     if no_mk:
-        raise Failure(f"top-level package/ dir(s) without build.mk: {', '.join(no_mk)}")
+        raise Failure(f"package/<layer>/<Mod>/ dir(s) without build.mk: {', '.join(no_mk)}")
     disabled = [d for d in pkg_dirs if d not in included]
-    ok(f"dagu.mk explicitly includes {len(included)}/{len(pkg_dirs)} package/*/build.mk module(s)")
+    ok(f"dagu.mk explicitly includes {len(included)}/{len(pkg_dirs)} "
+       f"package/<layer>/<Mod>/build.mk module(s)")
     if disabled:
         note(f"disabled (commented out) in dagu.mk: {', '.join(disabled)}")
 

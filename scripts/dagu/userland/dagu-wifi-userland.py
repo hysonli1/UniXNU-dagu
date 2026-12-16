@@ -18,7 +18,7 @@ Three things come out of this script, all under build/:
   build/dagu-wallpaper/overlay            the five pinned wallpaper files, regenerated from --dmg when
                                           missing (never committed: they are converted Apple media).
 
-Consumers (package/_SysHook/hooks/ipados-17.7.11-21H461/):
+Consumers (package/core/SysHook/hooks/ipados-17.7.11-21H461/):
 
   wifi-supplicant.toml  [[files]]        src = build/dagu-wifi/unixnu-wpa_supplicant
   profile.toml          [launchd_cache]  stock_plist = build/dagu-wifi/stock-launchd.plist

@@ -14,9 +14,9 @@ __pycache__/
 
 # 厂商固件（GPU / 蓝牙 / Wi-Fi）：从设备 /vendor 导出，供构建脚本按 sha256 校验后生成 blob。
 # 不得入库（AGENTS.md §6）；来源与哈希登记在 proprietary-files.txt。
-/package/Adreno650/firmware/
-/package/Bluetooth/firmware/
-/package/Wifi/firmware/
+/package/drivers/Adreno650/firmware/
+/package/drivers/Bluetooth/firmware/
+/package/drivers/Wifi/firmware/
 
 # 本地调试证据（厂商内核 dmesg 转储、抓取的启动日志等）：只作参考，不入库。
 /kgsl-boot.log

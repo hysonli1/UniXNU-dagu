@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""dagu-media-video.py -- build libDaguVideo.a (package/Media/Video) and embed the Venus firmware.
+"""dagu-media-video.py -- build libDaguVideo.a (package/drivers/Video) and embed the Venus firmware.
 
 M1 (3/3): the build half of the video decoder. It compiles every kernel translation unit of
-package/Media/Video/, generates the firmware blob, and produces exactly one archive:
+package/drivers/Video/, generates the firmware blob, and produces exactly one archive:
 
     build/dagu-video/libDaguVideo.a        thirteen .o files + the generated assembler object
 
 Entry points (Video is a standalone module: bsd/kern/bsd_init.c weak-imports the single board
 hook dagu_board_init_run_bsd() through patches/xnu/dagu-board-bsd-init.patch, whose L3 "video"
-manifest entry then calls the init function -- package/UsbDagu/DaguUsbCdc.cpp weak-imports the
-console handler, and nothing in package/Display/ references this archive):
+manifest entry then calls the init function -- package/drivers/Usb/DaguUsbCdc.cpp weak-imports the
+console handler, and nothing in package/drivers/Display/ references this archive):
 
     dagu_video_module_init(VOID)           Board DaguBoardInit L3 "video" hook (after L3 gpu_bringup)
     dagu_video_handle_command(const CHAR8 *cmd,
@@ -42,7 +42,7 @@ check_sources() therefore fails if a CHECKED_SERVICES TU ever appears in SOURCES
 
 Firmware embedding (the reason this is an assembler pass and not C++)
 --------------------------------------------------------------------
-package/Media/Video/firmware/ holds vendor binaries that must never enter git (see its .gitignore):
+package/drivers/Video/firmware/ holds vendor binaries that must never enter git (see its .gitignore):
 either the split PAS 9 image `venus.mdt` + `venus.b0N`, or the single-file `venus.mbn`. Both shapes
 collapse into one table, `struct DaguVideoFwSegment[]` (include/Iris2FirmwareBlob.h):
 
@@ -79,7 +79,7 @@ Gates (each one fails the build rather than the boot)
    force-loaded, so a static constructor would run in memory nothing has set up yet;
 3. no TU *imports* `_kprintf` (AGENTS.md 3.1: never a bare console call). An `_IOLog` import is
    reported rather than failed -- kernel/Iris2Device.cpp owns one tagged "DAGU-VIDEO: " sink, and
-   replacing it needs a TAG_VIDEO row in package/Common/DebugUtil/DebugTags.def, which this package
+   replacing it needs a TAG_VIDEO row in package/core/Common/debug/DebugTags.def, which this package
    does not own;
 4. the generated blob object defines the table symbols *and* the per-segment data/name symbols;
 5. the archive defines dagu_video_module_init / dagu_video_handle_command as `T`; a missing one is a
@@ -95,7 +95,7 @@ Usage
                                                        # build an image that must talk to Venus
 
 `--self-test` is the one mode that runs anywhere: it needs clang and nothing else. It generates the
-.S in a temporary directory (never in package/Media/Video/firmware), assembles it for the real target AND
+.S in a temporary directory (never in package/drivers/Video/firmware), assembles it for the real target AND
 for the host, links the host copy against a tiny driver that includes the real header, and compares
 the printed names/sizes/reserved words/FNV hashes with what it staged -- i.e. it checks the table,
 not just that clang accepted the text.
@@ -118,9 +118,9 @@ FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
 ARCHIVE_NAME = "libVideo.a"
 OUTPUT_DIR = "build/dagu/obj/Video"
 
-PACKAGE = "package/Video"
+PACKAGE = "package/drivers/Video"
 
-# The kernel translation units, relative to package/Media/Video. Ordered as the layers stack:
+# The kernel translation units, relative to package/drivers/Video. Ordered as the layers stack:
 # protocol (hfi) -> stream conversion & codec (codec) -> hardware (core) -> the services layer ->
 # the entry point the board glue calls. DaguVideoEntry.cpp is last because it is the only one that
 # defines the two weak-imported symbols.
@@ -208,11 +208,11 @@ COUNT_SYMBOL = "_g_dagu_video_fw_segment_count"
 # Section the .incbin data and the table must land in: read-only after link, never __text, never a
 # writable or init section (an initializer there would run before memory exists).
 BLOB_SECTION = "__DATA_CONST,__const"
-# AGENTS.md 3.1: a module logs through package/Common/DebugUtil, never a bare console call. A bare
+# AGENTS.md 3.1: a module logs through package/core/Common/debug, never a bare console call. A bare
 # `_kprintf` import is therefore a hard error. `_IOLog` is *not* fatal here on purpose: kernel/
 # Iris2Device.cpp owns one documented sink ("DAGU-VIDEO: " prefix on every line, masks applied before
 # the call), which is a tagged console line rather than an untagged kprintf, and routing it through
-# DebugUtil needs a TAG_VIDEO row in package/Common/DebugUtil/DebugTags.def -- a different owner's
+# DebugUtil needs a TAG_VIDEO row in package/core/Common/debug/DebugTags.def -- a different owner's
 # file. The import is reported so the deviation stays visible; flip it into FORBIDDEN_IMPORTS the day
 # that row exists.
 FORBIDDEN_IMPORTS = ["_kprintf"]
@@ -220,7 +220,7 @@ REPORTED_IMPORTS = ["_IOLog"]
 MOD_INIT_SECTION = "__mod_init_func"
 
 # ---- firmware staging --------------------------------------------------------------------------
-# package/Media/Video/firmware/ is gitignored except for .gitignore/README.md; see its README for how the
+# package/drivers/Video/firmware/ is gitignored except for .gitignore/README.md; see its README for how the
 # blobs are extracted from the tablet's own vendor partition. Do not take them from another model:
 # PAS images are signed per device and PAS_AUTH_AND_RESET fails closed on a mismatch.
 FIRMWARE_DIR = "firmware"
@@ -306,9 +306,9 @@ def generate_blob(files, out_dir):
     lines = [
         "/* Generated by scripts/dagu/dagu-media-video.py -- do not edit. */",
         "/* Venus (IRIS2) PAS 9 firmware as __DATA_CONST,__const blobs plus the segment table the */",
-        "/* C++ side reads (package/Media/Video/include/Iris2FirmwareBlob.h). One assembler pass, no C++  */",
+        "/* C++ side reads (package/drivers/Video/include/Iris2FirmwareBlob.h). One assembler pass, no C++  */",
         "/* parser, no __DATA,__mod_init_func, and no vendor byte in a tracked file (the .incbin    */",
-        "/* paths are absolute and package/Media/Video/firmware/ is gitignored).                          */",
+        "/* paths are absolute and package/drivers/Video/firmware/ is gitignored).                          */",
         "        .section %s" % BLOB_SECTION,
         "",
         "/* struct DaguVideoFwSegment[%d]: { name, data, size, reserved } -- 24 bytes each. */"
@@ -547,7 +547,7 @@ def resolve_device(explicit):
     value = os.environ.get("UNIXNU_DEVICE")
     if not value:
         raise SystemExit("UNIXNU_DEVICE is not set and --checkout was not given; cannot locate "
-                         "package/Media/Video")
+                         "package/drivers/Video")
     return Path(value).resolve()
 
 
@@ -580,8 +580,10 @@ def print_config(device, video, firmware):
     files, shape = firmware
     print(f"DaguVideo sources ({len(SOURCES)}): " + ", ".join(SOURCES))
     print(f"DaguVideo headers ({len(HEADERS)}): " + ", ".join(HEADERS))
-    print(f"include paths: {device / 'package'}, {device / 'package/Common'}, "
-          f"{device / 'package/_Qcom/smmu'}, {video}, {video / 'include'}, {video / 'services'}")
+    print(f"include paths: {device / 'package'}, {device / 'package/core'}, "
+          f"{device / 'package/soc'}, {device / 'package/drivers'}, "
+          f"{device / 'package/core/Common'}, {device / 'package/soc/Qcom/smmu'}, "
+          f"{video}, {video / 'include'}, {video / 'services'}")
     print(f"firmware dir: {video / FIRMWARE_DIR} ({FIRMWARE_SHAPES[shape]})")
     if files:
         for index, path in enumerate(files):
@@ -651,22 +653,26 @@ def main():
     archive_dir.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
 
-    # `types.h` resolves as "types.h" from package/Common and the logger as "DebugUtil/DebugUtil.h";
-    # the module's own headers come from package/Media/Video/include. package/ itself is on the path
+    # `types.h` resolves as "types.h" from package/core/Common and the logger as "debug/DebugUtil.h";
+    # the module's own headers come from package/drivers/Video/include. package/ itself is on the path
     # because the board glue includes "Video/..." -- and because the TUs include siblings by package
     # path rather than by "..". `services` is here for the two services-layer TUs
     # (services/AppleD5500Core.cpp, services/DaguVideoSurface.cpp): AppleD5500Core.h reaches
     # "DaguVideoSurface.h" as a sibling, which needs that directory on the search path; the .cpp
     # files themselves sit right next to their own headers.
-    # `package/_Qcom/scm`, `package/_Qcom/smmu`, and `package/Common/mmio` are on the path because
+    # `package/soc/Qcom/scm`, `package/soc/Qcom/smmu`, and `package/core/Common/mmio` are on the path because
     # core/Iris2Pas.cpp boots through the shared PAS base (QcomMdt/QcomPas/QcomScm) and
     # core/Iris2Smmu.cpp delegates Apps SMMU / 4K LPAE page tables to QcomAppsSmmu + IoSmmuPgtable.
-    # Their sources are deliberately NOT in SOURCES: dagu-qcom.py builds package/_Qcom/{scm,smmu}
+    # Their sources are deliberately NOT in SOURCES: dagu-qcom.py builds package/soc/Qcom/{scm,smmu}
     # into libDaguQcom.a and dagu-common.py builds DaguMmio into libDaguCommon.a (force-loaded once).
     includes = []
-    for path in (device / "package", device / "package/Common", device / "package/_Qcom",
-                 device / "package/Common/mmio", device / "package/_Qcom/scm",
-                 device / "package/_Qcom/smmu",
+    # package/ is a two-level tree: the layer roots keep "core/Common/..." as well as the bare
+    # "Common/...", "Qcom/..." and "Video/..." spellings resolving.
+    for path in (device / "package", device / "package/core", device / "package/soc",
+                 device / "package/drivers",
+                 device / "package/core/Common", device / "package/soc/Qcom",
+                 device / "package/core/Common/mmio", device / "package/soc/Qcom/scm",
+                 device / "package/soc/Qcom/smmu",
                  video, video / "include", video / "hfi", video / "codec", video / "codec/H264", video / "codec/HEVC", video / "core", video / "services"):
         includes += ["-I", str(path)]
 
@@ -708,9 +714,9 @@ def main():
         for reported in REPORTED_IMPORTS:
             if reported in imports and reported not in g_reported_imports:
                 g_reported_imports.add(reported)
-                print(f"DaguVideo: note: {obj.stem} imports {reported} (package/Media/Video's own tagged "
+                print(f"DaguVideo: note: {obj.stem} imports {reported} (package/drivers/Video's own tagged "
                       "'DAGU-VIDEO: ' console sink; AGENTS.md 3.1 would prefer DebugUtil once a "
-                      "TAG_VIDEO row exists in package/Common/DebugUtil/DebugTags.def)")
+                      "TAG_VIDEO row exists in package/core/Common/debug/DebugTags.def)")
 
     # Compile the two IOKit early-init service TUs (each gated for exactly 1 __mod_init_func slot).
     service_objects = []
@@ -877,7 +883,7 @@ def _round_trip(work, files, label, header, generated, root):
 
     This is the check that the *contract* holds, not just that clang accepted the text: the same
     directives are assembled for x86_64 (identical 24-byte layout), a driver that includes
-    package/Media/Video/include/Iris2FirmwareBlob.h walks the table at runtime, and the printed names,
+    package/drivers/Video/include/Iris2FirmwareBlob.h walks the table at runtime, and the printed names,
     sizes, reserved words and content hashes must match what was staged.
     """
     host_source = work / f"{label}-host.S"
@@ -894,9 +900,9 @@ def _round_trip(work, files, label, header, generated, root):
     binary = work / f"{label}-probe"
     build = subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                             "-I", str(header.parent),
-                            # types.h lives under package/Common, not next to the blob header, so the
+                            # types.h lives under package/core/Common, not next to the blob header, so the
                             # driver needs that include root or it fails for the wrong reason.
-                            "-I", str(root / "package/Common"),
+                            "-I", str(root / "package/core/Common"),
                             # An unsigned host Mach-O never execs on this host (host_link_flags()).
                             *host_link_flags(),
                             str(driver), str(host_obj), "-o", str(binary)],
@@ -945,7 +951,7 @@ def self_test():
         work = Path(tmp).resolve()
 
         # 2. Firmware discovery, including the shapes that must *not* produce a table.
-        empty = work / "empty/package/Video/firmware"
+        empty = work / "empty/package/drivers/Video/firmware"
         empty.mkdir(parents=True)
         if collect_firmware(empty) != ([], "none"):
             raise SystemExit("self-test: an empty firmware directory must yield no segments")
@@ -953,7 +959,7 @@ def self_test():
             raise SystemExit("self-test: a missing firmware directory must yield no segments")
         print("self-test: discovery -- empty dir and missing dir both yield the empty table")
 
-        split = work / "split/package/Video/firmware"
+        split = work / "split/package/drivers/Video/firmware"
         split.mkdir(parents=True)
         for name, size, seed in (("venus.mdt", 104, 0x11), ("venus.b01", 512, 0x22),
                                  ("venus.b00", 7, 0x33), ("venus.b02", 1, 0x44)):
@@ -965,7 +971,7 @@ def self_test():
             raise SystemExit(f"self-test: split-image discovery returned {shape} {got}")
         print("self-test: discovery -- split image ordered as " + ", ".join(got))
 
-        single = work / "single/package/Video/firmware"
+        single = work / "single/package/drivers/Video/firmware"
         single.mkdir(parents=True)
         (single / "venus.mbn").write_bytes(b"\xA5" * 33)
         files_single, shape_single = collect_firmware(single)
@@ -974,8 +980,8 @@ def self_test():
         print("self-test: discovery -- single image is venus.mbn")
 
         # A complete .mbn wins over split-image leftovers, and is not treated as a partial image even
-        # in strict mode: both shapes are legal per package/Media/Video/firmware/README.md.
-        mixed = work / "mixed/package/Video/firmware"
+        # in strict mode: both shapes are legal per package/drivers/Video/firmware/README.md.
+        mixed = work / "mixed/package/drivers/Video/firmware"
         mixed.mkdir(parents=True)
         (mixed / "venus.mbn").write_bytes(b"\x5A" * 9)
         (mixed / "venus.b00").write_bytes(b"\x01\x02")
@@ -986,7 +992,7 @@ def self_test():
         print("self-test: discovery -- complete venus.mbn wins over partial split leftovers")
 
         # A partial split image is a hard error (strict) and a silent empty table otherwise.
-        partial = work / "partial/package/Video/firmware"
+        partial = work / "partial/package/drivers/Video/firmware"
         partial.mkdir(parents=True)
         (partial / "venus.mdt").write_bytes(b"\x00" * 8)
         try:
@@ -1020,14 +1026,14 @@ def self_test():
             print(f"self-test: {label}: {BLOB_FILE} ({len(files)} seg, {total} bytes) -> clang "
                   f"{' '.join(command[1:])[:60]}... symbols OK, table OK, runtime read-back OK")
 
-        # 4. Path resolution: the firmware directory is always <device>/package/Media/Video/firmware, and
+        # 4. Path resolution: the firmware directory is always <device>/package/drivers/Video/firmware, and
         # an explicit --checkout wins over UNIXNU_DEVICE without any kernel tree being present.
         fake_device = work / "fake-device"
         (fake_device / PACKAGE / FIRMWARE_DIR).mkdir(parents=True)
         if resolve_device(fake_device) != fake_device.resolve():
             raise SystemExit("self-test: resolve_device() did not return the explicit checkout")
         if not (resolve_device(fake_device) / PACKAGE / FIRMWARE_DIR).is_dir():
-            raise SystemExit("self-test: package/Video/firmware not reachable from the checkout")
+            raise SystemExit("self-test: package/drivers/Video/firmware not reachable from the checkout")
         previous = os.environ.get("UNIXNU_DEVICE")
         os.environ["UNIXNU_DEVICE"] = str(fake_device)
         try:

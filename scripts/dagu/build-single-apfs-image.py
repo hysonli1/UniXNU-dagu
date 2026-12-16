@@ -83,7 +83,7 @@ import zlib
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# Frozen geometry (must match package/UfsDisk/include/UfsDiskAbi.h)
+# Frozen geometry (must match package/drivers/UfsDisk/include/UfsDiskAbi.h)
 # ---------------------------------------------------------------------------
 SECTOR = 512
 BLOCK4K = 4096

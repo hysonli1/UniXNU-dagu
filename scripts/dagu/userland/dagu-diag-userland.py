@@ -2,11 +2,11 @@
 """Compile and sign `dagu-diagd` (manual start/stop in-board diagnostic daemon).
 
 This is a **module builder**: one product, build/dagu-diag/dagu-diagd. The install path, the launchd job
-and the signed cache are declared in package/_SysHook/hooks/ipados-17.7.11-21H461/diagd.toml and
+and the signed cache are declared in package/core/SysHook/hooks/ipados-17.7.11-21H461/diagd.toml and
 produced by scripts/dagu/compose-hooks.py (Phase 3 split); this script no longer touches
 launchd.plist, signs no cache and writes no addon.
 
-  build/dagu-diag/dagu-diagd              package/Common/hwmonitor/diagd/{diagd_core.c,dagu_diagd.mm}
+  build/dagu-diag/dagu-diagd              package/core/Common/hwmonitor/diagd/{diagd_core.c,dagu_diagd.mm}
                                           compiled for arm64-apple-ios17.0 and signed ad-hoc with
                                           4 KiB pages, identifier org.unixnu.dagu-diagd and
                                           dagu-diagd-entitlements.plist (the single no-container
@@ -64,7 +64,7 @@ import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]                 # scripts/dagu/userland/<name>.py -> UniXNU-dagu
-DIAGD_DIR = REPO / 'package/Common/hwmonitor/diagd'
+DIAGD_DIR = REPO / 'package/core/Common/hwmonitor/diagd'
 BUILD = REPO / 'build/dagu-diag'
 DIAGD = BUILD / 'dagu-diagd'
 META = BUILD / 'diag-build-meta.json'
@@ -275,7 +275,7 @@ def build():
         'mode': 'manual start/stop only',
         'enable_flag': ENABLE_FLAG,
         'daemon': daemon,
-        'consumer': 'package/_SysHook/hooks/ipados-17.7.11-21H461/diagd.toml '
+        'consumer': 'package/core/SysHook/hooks/ipados-17.7.11-21H461/diagd.toml '
                     '([[files]] wifi-bin/dagu-diagd, [[launchd.add_jobs]], [[trust_entries]])',
         'next': 'python3 scripts/dagu/compose-hooks.py',
     }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build UfsDisk-dagu: the single 47 GiB APFS container driver (libUfsDisk.a).
 
-One archive holds every layer of package/UfsDisk (hal, engine, iokit, compat) plus the three
+One archive holds every layer of package/drivers/UfsDisk (hal, engine, iokit, compat) plus the three
 foreign objects it cannot work without, and nothing else:
 
   IOBlockStorageDevice.o   the pinned IOStorageFamily 67f9003c source, compiled here so our
@@ -11,7 +11,7 @@ foreign objects it cannot work without, and nothing else:
                            superclass from native_source_storage_parent(), because IOStorageFamily is
                            already in the prelinked kernel and a second metaclass named
                            IOBlockStorageDevice made OSMetaClass panic.
-  BootLog.o                the tail log writer (package/Common/bootlog), so the log window and the
+  BootLog.o                the tail log writer (package/core/Common/bootlog), so the log window and the
                            driver that opens it ship in the same kext.
   NativeRamBlock.o         still needed for the UEFI payload's gpu-addon and _SysHook plumbing even
                            though the Data seed is gone. Modified as a copy: the original object under
@@ -47,8 +47,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
-# Every layer of package/UfsDisk that must contribute objects. The four-layer split is the module's
-# architecture (see package/UfsDisk/ARCHITECTURE.md); a missing layer means the archive cannot link.
+# Every layer of package/drivers/UfsDisk that must contribute objects. The four-layer split is the module's
+# architecture (see package/drivers/UfsDisk/ARCHITECTURE.md); a missing layer means the archive cannot link.
 LAYERS = ("hal", "engine", "iokit", "compat")
 
 # C ABI symbols the kernel, Audio, Display, BootLog and USB console require from libUfsDisk.a.
@@ -154,19 +154,23 @@ def command_for(record, source, destination, extra):
                 # Before the SDK's own copy: this is what pins TARGET_OS_OSX=0.
                 "-I", str(record["_ios_tc"]),
                 "-I", str(record["_storage_abi"]),
-                # package/Common carries types.h and DebugUtil/DebugUtil.h.
-                "-I", str(record["_device"] / "package/Common"),
-                # package/ carries _Qcom/smmu/... for the HAL's SMMU side.
+                # package/core/Common carries types.h and DebugUtil/DebugUtil.h.
+                "-I", str(record["_device"] / "package/core/Common"),
+                # package/ plus every layer root: "core/Common/...", "_Qcom/..." (now package/soc/Qcom)
+                # and the bare module spellings all resolve.
                 "-I", str(record["_device"] / "package"),
-                "-I", str(record["_device"] / "package/UfsDisk/include"),
-                "-I", str(record["_device"] / "package/UfsDisk"),
+                "-I", str(record["_device"] / "package/core"),
+                "-I", str(record["_device"] / "package/soc"),
+                "-I", str(record["_device"] / "package/drivers"),
+                "-I", str(record["_device"] / "package/drivers/UfsDisk/include"),
+                "-I", str(record["_device"] / "package/drivers/UfsDisk"),
                 # Each layer is its own include root, so an upper layer may name a lower layer's
                 # header directly (compat/UfsDpuScanoutBridge.cpp -> "UfsController.h") without the
                 # layers growing relative ../ paths.
-                "-I", str(record["_device"] / "package/UfsDisk/hal"),
-                "-I", str(record["_device"] / "package/UfsDisk/engine"),
-                "-I", str(record["_device"] / "package/UfsDisk/iokit"),
-                "-I", str(record["_device"] / "package/UfsDisk/compat"),
+                "-I", str(record["_device"] / "package/drivers/UfsDisk/hal"),
+                "-I", str(record["_device"] / "package/drivers/UfsDisk/engine"),
+                "-I", str(record["_device"] / "package/drivers/UfsDisk/iokit"),
+                "-I", str(record["_device"] / "package/drivers/UfsDisk/compat"),
                 "-mgeneral-regs-only"]
     return command + extra
 
@@ -227,7 +231,7 @@ def main():
     parser.add_argument("--archive", type=Path, help="output archive (default build/dagu/libUfsDisk.a)")
     parser.add_argument("--allow-incomplete", action="store_true",
                         help="Wave-1 escape hatch: write the archive even when required C ABI "
-                             "symbols are missing (a partial package/UfsDisk tree)")
+                             "symbols are missing (a partial package/drivers/UfsDisk tree)")
     args = parser.parse_args()
 
     tree = (args.tree or Path.cwd()).resolve()
@@ -235,8 +239,8 @@ def main():
         raise SystemExit("run from the build tree (needs build/xnu)")
 
     device = Path(os.environ["UNIXNU_DEVICE"]).resolve() if os.environ.get("UNIXNU_DEVICE") else None
-    if device is None or not (device / "package/UfsDisk").is_dir():
-        raise SystemExit(f"UfsDisk: package/UfsDisk missing under UNIXNU_DEVICE={device}")
+    if device is None or not (device / "package/drivers/UfsDisk").is_dir():
+        raise SystemExit(f"UfsDisk: package/drivers/UfsDisk missing under UNIXNU_DEVICE={device}")
 
     feed = find_feed(tree, args.checkout)
     if feed is None or not (feed / "IOBlockStorageDevice.cpp").is_file():
@@ -262,7 +266,7 @@ def main():
             f"UfsDisk: {source.name}")
         return obj
 
-    module = device / "package/UfsDisk"
+    module = device / "package/drivers/UfsDisk"
     sources = []
     missing = []
     for layer in LAYERS:
@@ -280,7 +284,7 @@ def main():
     objects.append(build(base_source))
 
     # The tail log writer rides along so the UFS driver and the log window are one kext.
-    objects.append(build(device / "package/Common/bootlog/BootLog.cpp"))
+    objects.append(build(device / "package/core/Common/bootlog/BootLog.cpp"))
 
     objcopytool = objcopy()
     objdump = shutil.which("llvm-objdump") or "/opt/local/bin/llvm-objdump"

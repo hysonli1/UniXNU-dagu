@@ -50,7 +50,8 @@ archives         = [
   "build-libpthread-kernel.py",
   "component:AppleKeyStoreState",
   "dagu/dagu-gop-display.py --with-presenter",
-  # All 19 top-level package/<Module>/build.mk archives (dependency-ordered, incremental, parallel),
+  # All 19 package/<layer>/<Module>/build.mk archives (core/soc/drivers; dependency-ordered,
+  # incremental, parallel),
   # plus idempotent application of patches/scripts/*.patch to tree/scripts/.
   "dagu/dagu-make.py all",
 ]
@@ -103,7 +104,7 @@ timeout         = 30
 kernel_args     = [
   "dagu-touch=1",
   "dagu-buttons=1",
-  # dagu-usb levels (package/UsbDagu): 1 = CDC console only (this default, unchanged behaviour),
+  # dagu-usb levels (package/drivers/Usb): 1 = CDC console only (this default, unchanged behaviour),
   # 2 = handover-ready placeholder (still CDC, records the request), absent/0 = USB console off.
   # Identity is a separate key, dagu-usb-id=legacy|apple, default legacy (= this boot, unchanged);
   # "apple" would switch the descriptors to VID 0x05AC/0x8600 with the 3-interface composite form.
@@ -111,7 +112,7 @@ kernel_args     = [
   "dagu-usb-id=apple",
   "dagu-sensors=15",
   "dagu-audio=3",
-  # SM8250-AC EPSS CPU frequency (package/Performance/epss/DaguEpss.cpp, `cpu.freq` / `cpu.lut`).
+  # SM8250-AC EPSS CPU frequency (package/drivers/Performance/epss/DaguEpss.cpp, `cpu.freq` / `cpu.lut`).
   # v53 proved the hardware shape in probe mode: every normal LUT row carries the logical core_count
   # flag 4 on all three clusters (little 17/17 rows 300-1805 MHz, big 18/18 rows 710-2419 MHz, prime
   # cc=0x18 = 4 plus the cc=3 rows qcom-cpufreq-hw.c:484 skips), and a big-cluster write verified end
@@ -120,7 +121,7 @@ kernel_args     = [
   # 0 = probe only (one log line, REG_PERF_STATE never written); 1 = conservative; 2 = balanced;
   # 3 = the whole table. Explicit `cpu.freq` commands work regardless of this value.
   "dagu-epss=1",
-  # PM8150 SPMI hardware wall clock (package/Power/rtc/, `rtc.status` / `rtc.set` on this console).
+  # PM8150 SPMI hardware wall clock (package/drivers/Power/rtc/, `rtc.status` / `rtc.set` on this console).
   # 1 = observe PPID 0x060's Unix-seconds counter, register with armdt_platform_clock_register() and
   # write the resolved time into XNU's calendar before userland starts, so the system no longer boots
   # to 1969-12-31. 0 or absent = the module parses the argument and returns (the pre-driver boot), so
@@ -133,7 +134,7 @@ kernel_args     = [
   "dagu-wifi=1",
   "dagu-wifi-auto=1",
   "wifi-addon=1",
-  # Video decode (package/Media/Video): 1 = dagu_video_module_init() runs from bsd/kern/bsd_init.c
+  # Video decode (package/drivers/Video): 1 = dagu_video_module_init() runs from bsd/kern/bsd_init.c
   # (~t=30s, completely decoupled from Display: it powers IRIS2, boots the firmware, does the PAS 9 /
   # HFI handshake and publishes the AppleD5500 IOService) BEFORE launchd starts mediaserverd /
   # mediaplaybackd / videocodecd. Those daemons cache "no AppleD5500" when they start, which is
@@ -163,7 +164,7 @@ kernel_args     = [
   "dagu-watch=1",
   "kextlog=0xff",
   # `data-persist=2` (RamBlock seed write-back policy) is gone with the seed: the Data volume is a
-  # real APFS volume of the 47 GiB container, written through package/UfsDisk.
+  # real APFS volume of the 47 GiB container, written through package/drivers/UfsDisk.
   "offline-mobile-graphics-load=1",
   # Panel supports 120 Hz (M4-A3: xbl_a.img DSIRefreshRate=0x780000, fdt.dts timing@0=120 Hz);
   # set to 60 Hz for steady pacing under conservative CPU clocks (change back to vsync=120 anytime).
@@ -226,13 +227,13 @@ patch_series = [
   "device:patches/xnu/series",
 ]
 
-# SysHook userland units for this OS profile (package/_SysHook/hooks/<os-profile>/, one directory
+# SysHook userland units for this OS profile (package/core/SysHook/hooks/<os-profile>/, one directory
 # per OS). Phase 1 only registers the declaration: compose-hooks.py consumes profile_dir/enabled
 # in Phase 2 to build the per-unit staging trees and the hooks.manifest rows. Lives under
 # os_overrides so one board can carry several OS profiles with different hook sets and the
 # official profile loader (profiles.py) merges it with zero upstream changes.
 [os_overrides."ipados-17.7.11-21H461".hooks]
-profile_dir = "package/_SysHook/hooks/ipados-17.7.11-21H461"
+profile_dir = "package/core/SysHook/hooks/ipados-17.7.11-21H461"
 enabled = [
   "gpu-metal",
   "audio-hal",

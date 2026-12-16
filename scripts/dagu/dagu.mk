@@ -86,30 +86,35 @@ ALL_MODULES :=
 # ---------------------------------------------------------------------------
 # Enabled modules — explicit include (comment out any line to disable a module)
 # ---------------------------------------------------------------------------
-include $(DEVICE)/package/Common/build.mk
-include $(DEVICE)/package/_SysHook/build.mk
-include $(DEVICE)/package/_Qcom/build.mk
-include $(DEVICE)/package/Board/build.mk
-include $(DEVICE)/package/Power/build.mk
-include $(DEVICE)/package/Performance/build.mk
-include $(DEVICE)/package/Buttons/build.mk
-include $(DEVICE)/package/UsbDagu/build.mk
-include $(DEVICE)/package/Display/build.mk
-include $(DEVICE)/package/Backlight/build.mk
-include $(DEVICE)/package/KeyStore/build.mk
-include $(DEVICE)/package/Touch/build.mk
-include $(DEVICE)/package/Sensors/build.mk
-include $(DEVICE)/package/Audio/build.mk
-include $(DEVICE)/package/Video/build.mk
-include $(DEVICE)/package/Bluetooth/build.mk
-include $(DEVICE)/package/Wifi/build.mk
-include $(DEVICE)/package/Adreno650/build.mk
+# package/ is a two-level tree: <layer>/<Module>, layer in {core, soc, drivers}.
+#   core/    -> Common (L0), SysHook (L0.5), Board (L2)
+#   soc/     -> Qcom (L1 SoC base)
+#   drivers/ -> every peripheral/feature module (L3), strictly 1 directory = 1 .a
+# `_NO_USE/` archives retired implementations and is never included.
+include $(DEVICE)/package/core/Common/build.mk
+include $(DEVICE)/package/core/SysHook/build.mk
+include $(DEVICE)/package/core/Board/build.mk
+include $(DEVICE)/package/soc/Qcom/build.mk
+include $(DEVICE)/package/drivers/Power/build.mk
+include $(DEVICE)/package/drivers/Performance/build.mk
+include $(DEVICE)/package/drivers/Buttons/build.mk
+include $(DEVICE)/package/drivers/Usb/build.mk
+include $(DEVICE)/package/drivers/Display/build.mk
+include $(DEVICE)/package/drivers/Backlight/build.mk
+include $(DEVICE)/package/drivers/KeyStore/build.mk
+include $(DEVICE)/package/drivers/Touch/build.mk
+include $(DEVICE)/package/drivers/Sensors/build.mk
+include $(DEVICE)/package/drivers/Audio/build.mk
+include $(DEVICE)/package/drivers/Video/build.mk
+include $(DEVICE)/package/drivers/Bluetooth/build.mk
+include $(DEVICE)/package/drivers/Wifi/build.mk
+include $(DEVICE)/package/drivers/Adreno650/build.mk
 # Single 47 GiB APFS container (Wave 2): UfsDisk replaces the legacy three-container NativeUfs
 # driver. The old driver is archived at package/_NO_USE/NativeUfs/ (not built), so switching back is:
-# git mv it to package/NativeUfs/, uncomment the include below, comment UfsDisk, and restore the
+# git mv it to package/drivers/NativeUfs/, uncomment the include below, comment UfsDisk, and restore the
 # two archive configs in configs/dagu_defconfig that name the same archive.
-# include $(DEVICE)/package/NativeUfs/build.mk
-include $(DEVICE)/package/UfsDisk/build.mk
+# include $(DEVICE)/package/drivers/NativeUfs/build.mk
+include $(DEVICE)/package/drivers/UfsDisk/build.mk
 
 # Wire cross-module DEPS after all build.mk files are registered (order-independent)
 $(foreach m,$(ALL_MODULES),$(eval $(call _wire_deps,$(m))))

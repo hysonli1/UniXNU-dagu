@@ -5,7 +5,7 @@ Keeps GNU Make focused on module lists, dependencies, and incremental rebuilds w
   - XNU compile-record (.cpo.json / startup.o.json) command rewriting & clang invocation (+ .d deps)
   - objcopy staging (.late.o) / mod_init stripping & per-object slot/ctor gating
   - firmware C-array & ABI .set alias generation (Bluetooth, Adreno650)
-  - archive packing + 4 core gates via package/Common/gate/macho_gate.py
+  - archive packing + 4 core gates via scripts/dagu/macho_gate.py
   - idempotent application of device patches/scripts/*.patch to the assembled build tree
 """
 from __future__ import annotations
@@ -54,7 +54,9 @@ def device_root(explicit: Path | None = None) -> Path:
 
 
 def load_macho_gate(device: Path):
-    gate_path = device / "package/Common/gate/macho_gate.py"
+    # The gate lives next to this script (scripts/dagu/macho_gate.py), independent of the device
+    # checkout, so device-tree restructuring can never orphan it.
+    gate_path = Path(__file__).resolve().parent / "macho_gate.py"
     if not gate_path.is_file():
         die(f"macho_gate.py missing: {gate_path}")
     spec = importlib.util.spec_from_file_location("dagu_macho_gate", gate_path)
@@ -285,7 +287,7 @@ def format_c_array(decl: str, data: bytes, suffix: str = "") -> list[str]:
 
 def cmd_gen_bt_fw(args: argparse.Namespace) -> None:
     device = device_root(args.device)
-    fw_dir = device / "package/Bluetooth/firmware"
+    fw_dir = device / "package/drivers/Bluetooth/firmware"
     tlv_p, nvm_p = fw_dir / BT_TLV_NAME, fw_dir / BT_NVM_NAME
     found = int(tlv_p.is_file()) + int(nvm_p.is_file())
     if found == 1:
@@ -329,7 +331,7 @@ def cmd_gen_bt_fw(args: argparse.Namespace) -> None:
 
 def cmd_gen_a650_fw(args: argparse.Namespace) -> None:
     device = device_root(args.device)
-    fw_dir = device / "package/Adreno650/firmware"
+    fw_dir = device / "package/drivers/Adreno650/firmware"
     gmu_p, sqe_p, zap_p = fw_dir / A650_GMU_NAME, fw_dir / "a650_sqe.fw", fw_dir / "a650_zap.elf"
     for p in (gmu_p, sqe_p, zap_p):
         if not p.is_file():

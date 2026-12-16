@@ -43,7 +43,7 @@ Delivery (Phase 3: this script only stages its own artifacts):
     (ProgramArguments[0] = /private/var/ngpu/lockdown/lockdownd) at
     build/dagu-lockdown-pairtrust/daemons/com.apple.mobile.lockdown.plist; meta.json records every
     digest. There is no addon archive here any more: compose-hooks.py packs the two paths declared by
-    package/_SysHook/hooks/<os-profile>/lockdown-pairtrust.toml, and gives the CDHash category 7 --
+    package/core/SysHook/hooks/<os-profile>/lockdown-pairtrust.toml, and gives the CDHash category 7 --
     AMFI evaluates one launch-constraint template per category, and 0 reads as unassigned for a
     replaced sealed binary;
   * the kernel side is unchanged: the packed addon is written to /private/var/ngpu/lockdown/ before
@@ -372,7 +372,7 @@ def build(root, stage):
         'launchd': {'path': str(job_path), 'sha256': sha256(job_bytes), 'program': PROGRAM,
                     'label': job.get('Label')},
         'trust': {'cdhash': info['cdhash'], 'category': TRUST_CATEGORY,
-                  'hook': 'package/_SysHook/hooks/<os-profile>/lockdown-pairtrust.toml'},
+                  'hook': 'package/core/SysHook/hooks/<os-profile>/lockdown-pairtrust.toml'},
     }
     (stage / 'meta.json').write_text(json.dumps(meta, indent=2) + '\n')
     return meta
@@ -563,7 +563,7 @@ def main():
         print('launchd: %s -> %s' % (STAGED_PLIST, PROGRAM))
         print('staged : %s' % args.stage)
         print('next   : python3 scripts/dagu/compose-hooks.py')
-        print('         (packs package/_SysHook/hooks/<os-profile>/ units; this CDHash rides as '
+        print('         (packs package/core/SysHook/hooks/<os-profile>/ units; this CDHash rides as '
               'category %d)' % TRUST_CATEGORY)
     finally:
         if attached:

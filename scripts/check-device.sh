@@ -3,7 +3,7 @@
 #
 # 三步，全部在 mac 上本机跑通，失败信息直接指到能修的那一层：
 #
-#   ① package/Common/gate/macho_gate.py --self-test
+#   ① scripts/dagu/macho_gate.py --self-test
 #      证明 __mod_init_func 槽位 / 静态构造器 / 符号归属三道闸门本身会响：
 #      现场编译 0 槽、1 槽（C 构造器）、1 槽 + __GLOBAL__sub_I（C++ 动态初始化）三个目标文件，
 #      再让每条断言对着违规目标跑一次，普通对象与归档两侧都要过。
@@ -117,7 +117,7 @@ FAILURES=0
 stage_macho_gate() {
     banner "1/4 macho_gate self-test"
     local begin=$SECONDS log="$LOGS/macho-gate-self-test.log"
-    run_with_timeout "$TEST_TIMEOUT" "$PYTHON" package/Common/gate/macho_gate.py --self-test \
+    run_with_timeout "$TEST_TIMEOUT" "$PYTHON" scripts/dagu/macho_gate.py --self-test \
         >"$log" 2>&1
     local status=$?
     if [ "$status" -eq 0 ]; then
