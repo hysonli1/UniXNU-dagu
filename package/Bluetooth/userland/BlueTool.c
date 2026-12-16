@@ -3,7 +3,7 @@
  * HCI, pairing, keys and profiles stay in stock bluetoothd.
  * Ported unchanged to UniXNU-dagu: the three kern.qbt_* sysctls it reads by name are the ones
  * C-1 registers in DaguBtSkywalk.cpp (strings in DaguBtSkCore.h, gated by
- * scripts/dagu/dagu-bt-userland.py). */
+ * scripts/dagu/userland/dagu-bt-userland.py). */
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <os/log.h>

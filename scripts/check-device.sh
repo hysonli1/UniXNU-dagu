@@ -181,7 +181,9 @@ discover_suites() {
     SUITE_PATHS=()
     while IFS= read -r script; do
         SUITE_PATHS+=("$script")
-    done < <(find package -name run-host-tests.sh -type f | sort)
+    # package/_NO_USE holds retired implementations' suites (e.g. the legacy NativeUfs driver);
+    # pruning it keeps archived tests out of the gate.
+    done < <(find package -path package/_NO_USE -prune -o -name run-host-tests.sh -type f -print | sort)
 }
 
 # 有些套件在末尾打印自己实际跑的检查数（"PASS: 1215 checks" / "93 passed, 0 failed" /

@@ -5,15 +5,7 @@ __pycache__/
 *.pyc
 .DS_Store
 .codegraph/
-/out
 .vscode/
-
-# Firmware cache: `unixnu build` extracts the target-volume DMGs here (5.1 GB each)
-# and mounts them, so the directory collects multi-gigabyte Apple media plus the two
-# mount points. It is derived from the restore IPSW and must never be committed.
-# 044-76034-038.dmg stays tracked: it is an 85-byte placeholder symlink, not the DMG.
-/.cache/firmware/target-volumes/*
-!/.cache/firmware/target-volumes/044-76034-038.dmg
 
 # Not tracked: build-side firmware cache and the remote CI workflows. Both were carried
 # by the device repo template; the cache holds multi-gigabyte Apple media locally.

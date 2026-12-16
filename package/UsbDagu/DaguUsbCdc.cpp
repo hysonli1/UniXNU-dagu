@@ -223,7 +223,7 @@ extern "C" struct DaguTcpStatMirror tcpstat;
 // bsd/kern/proc_info.c keeps proc_pidinfo()/proc_pidfdinfo() to itself -- the protos at :148-149
 // are `static int __attribute__((noinline))` and nm shows them as local symbols -- and they
 // copyout() into user space, so neither an in-kernel caller nor this file can use them.
-// patches/xnu/dagu-procdiag-export.patch therefore adds these three wrappers *inside* that file:
+// patches/xnu/usb-console/dagu-procdiag-export.patch therefore adds these three wrappers *inside* that file:
 // they call the very fillers those two use (proc_pidbsdinfo, proc_fdlist_internal,
 // fp_get_ftype+fill_socketinfo) and write the flat structs below into kernel memory. That is why
 // this driver never has to know struct proc / struct socket / struct proc_bsdinfo layouts -- the
@@ -299,7 +299,7 @@ void psignal(struct proc *p, INT32 sig);
 
 // The other half of the v34 diagnostics: one read-only in-kernel file read, for files that describe
 // what a stuck daemon was doing (lockdownd's own log first of all). The console has no fd to read a
-// path with, so patches/xnu/dagu-filecat-export.patch adds this in bsd/vfs/vfs_syscalls.c: the open
+// path with, so patches/xnu/usb-console/dagu-filecat-export.patch adds this in bsd/vfs/vfs_syscalls.c: the open
 // is FREAD|O_NOFOLLOW, the close carries the same flag and the only I/O request it can build is
 // vn_rdwr(UIO_READ, ...). There is no write path in it to misuse. Returns 0 and fills *outlen bytes
 // + the whole file's size, or an errno with both cleared.
@@ -4637,7 +4637,7 @@ static VOID daguUsbProcsCommand(DaguSession &s, const CHAR8 *args)
 // rather than bound by lockdownd itself.
 //
 // Read-only: proc_find/proc_rele, the fd lock, the fileproc I/O reference, the vnode reference and
-// the socket lock all live in the kernel helper (patches/xnu/dagu-procdiag-export.patch); nothing
+// the socket lock all live in the kernel helper (patches/xnu/usb-console/dagu-procdiag-export.patch); nothing
 // here holds a lock across a copy or writes a kernel object. A vnode fd prints its path, any other
 // non-socket fd prints only its file type.
 #define DAGU_FD_MAX 64u /* fds listed per command; the kernel helper clamps to the same 64 */
@@ -4720,7 +4720,7 @@ static VOID daguUsbFdCommand(DaguSession &s, const CHAR8 *args)
 // that says *where* a stuck process waits: `mach_msg_trap`, `__psynch_cvwait`, `kevent` and a
 // vnode read all sit at different PCs, and the operator resolves the bare address offline against
 // the binary (lockdownd's 0x100000000 base) or the dyld shared cache. Read-only: the kernel helper
-// (patches/xnu/dagu-procdiag-export.patch, dagu_proc_thread_state) walks Mach KPIs only --
+// (patches/xnu/usb-console/dagu-procdiag-export.patch, dagu_proc_thread_state) walks Mach KPIs only --
 // get_numthreads, fill_taskthreadlist, task_findtid, thread_get_state(ARM_THREAD_STATE64) -- and
 // drops every reference it takes; no thread is stopped, poked or resumed for this.
 #define DAGU_THR_MAX 16u /* the kernel helper clamps to the same 16 */
@@ -4805,7 +4805,7 @@ static VOID daguUsbThrCommand(DaguSession &s, const CHAR8 *args)
 // v36 closed the loop on the thread state (pc == raw[32], so the saved x0 is trustworthy), which
 // makes the next question answerable: on arm64 a thread blocked in `_mach_msg2_trap` has the
 // mach_msg_header_t in x0, and that header names the MIG routine (msgh_id) whose reply never came.
-// Both commands go through the kernel's read-only reader (patches/xnu/dagu-procdiag-export.patch,
+// Both commands go through the kernel's read-only reader (patches/xnu/usb-console/dagu-procdiag-export.patch,
 // dagu_read_user): it vm_map_switch()es to the target and copyin()s into our kernel buffer, so there
 // is no write path, and an unmapped range comes back as EFAULT instead of a fault.
 #define DAGU_MEM_MAX 4096u   /* one read; also the kernel helper's DAGU_MEM_MAX */
@@ -4983,7 +4983,7 @@ static VOID daguUsbMachCommand(DaguSession &s, const CHAR8 *args)
 }
 
 // `usb.cat <path> [maxlen] [offset]`: one file, read through the kernel's own read-only reader
-// (patches/xnu/dagu-filecat-export.patch, dagu_cat()). Built for the file that matters at this
+// (patches/xnu/usb-console/dagu-filecat-export.patch, dagu_cat()). Built for the file that matters at this
 // stage: lockdownd keeps /private/var/logs/lockdownd.log open while it is stuck, and that log is
 // where a daemon says what it was doing. Strictly read-only by construction -- the kernel helper's
 // open is FREAD|O_NOFOLLOW and its only I/O request is UIO_READ, so there is no write path here to

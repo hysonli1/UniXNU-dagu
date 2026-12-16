@@ -35,73 +35,66 @@ The `dispatch_once` at 0x100011b18 still runs; only the gate below it is skipped
 Nothing else in the binary is touched: re-signing rewrites only the load-command words that size
 __LINKEDIT, plus the embedded signature (see --self-test check 2).
 
-Delivery (mirrors what this device already does for owner code):
+Delivery (Phase 3: this script only stages its own artifacts):
 
   * the patched binary is ad-hoc signed exactly like the original (--pagesize 4096 --identifier
     com.apple.lockdownd, original entitlements; the DER entitlement blob comes out byte-identical);
-  * it rides in the boot addon (NGPUADD2, UniXNU/scripts/make-gpu-addon.py) as
-    `lockdown/lockdownd`, which the kernel writes to /private/var/ngpu/lockdown/ before launchd starts;
-  * the kernel union-mounts /private/var/ngpu/lockdown over /usr/libexec
-    (patches/xnu/dagu-lockdown-pairtrust-mount.patch, one more native_gpu_addon_mount call in
-    native_gpu_addon_prepare), so **/usr/libexec/lockdownd itself resolves to the patched file** for
-    launchd and for every other caller. The overlay holds that one file; the other 292 entries stay
-    visible from the sealed volume below. The mount is self-gating (the source directory only exists
-    when the addon carried it) and adds no boot argument -- kernel_args stays at 39.
-  * `daemons/com.apple.mobile.lockdown.plist` is the OS's own launchd job with one string changed --
-    ProgramArguments[0] = /private/var/ngpu/lockdown/lockdownd. It is kept in the addon although the
-    v47 device run proved launchd uses the job definition it cached at boot and ignores a later plist
-    swap (usb.kill respawned the *original* binary); the mount above is what takes effect, and
+  * it is staged at build/dagu-lockdown-pairtrust/lockdown/lockdownd, and the OS's own launchd job
+    (ProgramArguments[0] = /private/var/ngpu/lockdown/lockdownd) at
+    build/dagu-lockdown-pairtrust/daemons/com.apple.mobile.lockdown.plist; meta.json records every
+    digest. There is no addon archive here any more: compose-hooks.py packs the two paths declared by
+    package/_SysHook/hooks/<os-profile>/lockdown-pairtrust.toml, and gives the CDHash category 7 --
+    AMFI evaluates one launch-constraint template per category, and 0 reads as unassigned for a
+    replaced sealed binary;
+  * the kernel side is unchanged: the packed addon is written to /private/var/ngpu/lockdown/ before
+    launchd starts and union-mounted over /usr/libexec (patches/xnu/dagu-lockdown-pairtrust-mount.patch,
+    one more native_gpu_addon_mount call in native_gpu_addon_prepare), so **/usr/libexec/lockdownd
+    itself resolves to the patched file** for launchd and for every other caller. The overlay holds
+    that one file; the other 292 entries stay visible from the sealed volume below. The mount is
+    self-gating (the source directory only exists when the addon carried it) and adds no boot
+    argument -- kernel_args stays at 39;
+  * `daemons/com.apple.mobile.lockdown.plist` is the OS's own launchd job with one string changed.
+    The v47 device run proved launchd uses the job definition it cached at boot and ignores a later
+    plist swap (usb.kill respawned the *original* binary); the mount above is what takes effect, and
     `usb.cat /usr/libexec/lockdownd` is the acceptance check, not this plist.
-  * the new CDHash has to join the owner trust module or AMFI refuses to exec from owner Data:
-    build-dagu-owner-trust.py --extra-cdhash <cdhash> is already wired to build-boot.sh's
-    GPU_EXTRA_CDHASH (this script prints the exact assignment). The entry's constraintCategory
-    (TrustCacheEntry2_t byte 22) is 7 for this CDHash -- AMFI evaluates one launch-constraint
-    template per category, and 0 (this script's historic value for every entry) reads as unassigned;
-    build-boot.sh passes it as GPU_TC_CATEGORY=<cdhash>:7 and --bundle prints the value it finds.
 
 Usage (host, macOS -- it needs codesign and hdiutil):
 
-    # build the binary, the launchd job and the next addon
-    scripts/dagu/dagu-lockdown-pairtrust.py --dmg .cache/firmware/target-volumes/044-76040-038.dmg
+    # build the binary and the launchd job into build/dagu-lockdown-pairtrust
+    scripts/dagu/userland/dagu-lockdown-pairtrust.py --dmg .cache/firmware/target-volumes/044-76040-038.dmg
 
-    # then package exactly as before, with the two paths this script printed
-    MAKEFLAGS='BUILD_DSYM=0' GPU_ADDON=build/dagu-plugin/dagu-gpu-audio-lockdown-addon.bin \
-        GPU_EXTRA_CDHASH=<cdhash> _work/tools/build/build-all.sh kernel-boot
+    # then pack every hook unit into build/hooks/<profile>-addon.bin (+ trust/env)
+    python3 scripts/dagu/compose-hooks.py
 
-    # re-check the produced addon (no source image needed)
-    scripts/dagu/dagu-lockdown-pairtrust.py --check
+    # re-check the staged files (no source image needed)
+    scripts/dagu/userland/dagu-lockdown-pairtrust.py --check
 
     # host test: patch/sign/verify/negative cases/repeat-run idempotency
-    scripts/dagu/dagu-lockdown-pairtrust.py --self-test --dmg <same dmg>
+    scripts/dagu/userland/dagu-lockdown-pairtrust.py --self-test --dmg <same dmg>
 
 Inputs are pinned: the original binary, its CDHash and its entry bytes, and the launchd plist all have
-to be the exact 21H461 build or the script exits before writing anything. The patch itself is
-idempotent (the addon is always rebuilt from the pristine base addon, entries are replaced by name).
+to be the exact 21H461 build or the script exits before writing anything. Re-running is safe: every
+artifact is re-derived from the pinned original.
 """
 import argparse
 import copy
 import hashlib
-import importlib.util
 import json
 import platform
 import plistlib
 import re
 import struct
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]           # UniXNU-dagu
-UNIXNU = REPO.parent / 'UniXNU'                      # official checkout (read-only for us)
+REPO = Path(__file__).resolve().parents[3]           # scripts/dagu/userland/<name>.py -> UniXNU-dagu
 
 VOLUMES = REPO / '.cache/firmware/target-volumes'
 DEFAULT_DMG = VOLUMES / '044-76040-038.dmg'          # IPSW component "OS": the root volume
 DEFAULT_ROOT = VOLUMES / 'os-mount'                  # where a manual hdiutil attach leaves it
 
 STAGE = REPO / 'build/dagu-lockdown-pairtrust'
-BASE_ADDON = REPO / 'build/dagu-plugin/dagu-gpu-audio-addon.bin'
-ADDON = REPO / 'build/dagu-plugin/dagu-gpu-audio-lockdown-addon.bin'
 
 BINARY = 'usr/libexec/lockdownd'
 PLIST = 'System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist'
@@ -135,8 +128,9 @@ PATCHES = (
 IDENTIFIER = 'com.apple.lockdownd'
 PAGE_SIZE = 4096                 # the original's CodeDirectory says 4K, and so does the kernel
 PROGRAM = '/private/var/ngpu/lockdown/lockdownd'
-ADDON_BINARY = 'lockdown/lockdownd'
-ADDON_PLIST = 'daemons/com.apple.mobile.lockdown.plist'
+TRUST_CATEGORY = 7               # TrustCacheEntry2_t byte 22; category 7 = platform binary
+STAGED_BINARY = 'lockdown/lockdownd'
+STAGED_PLIST = 'daemons/com.apple.mobile.lockdown.plist'
 
 LC_CODE_SIGNATURE = 0x1D
 CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
@@ -309,7 +303,7 @@ def patched_binary(original, destination, entitlements, control):
     signed_control = sign(control, entitlements)
     info = sign(destination, entitlements)
     if info['cdhash'] != PATCHED_CDHASH:
-        die('patched CDHash %s != pinned %s (the trust bundle would carry the wrong hash)'
+        die('patched CDHash %s != pinned %s (compose-hooks would pin the wrong hash)'
             % (info['cdhash'], PATCHED_CDHASH))
     if info['executable_limit'] != signed_control['executable_limit']:
         die('patched executable limit %d != control %d'
@@ -353,70 +347,10 @@ def patched_plist(job):
     return data
 
 
-def addon_module():
-    path = UNIXNU / 'scripts/addon-add-dir.py'
-    if not path.is_file():
-        die('missing %s (set UNIXNU or keep the official checkout next to this one)' % path)
-    spec = importlib.util.spec_from_file_location('addon_add_dir', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def verify_addon(path, binary, job):
-    """Read the archive back: our two entries must be there byte for byte, the rest untouched."""
-    module = addon_module()
-    files = module.read(path)
-    entries = {name: (mode, body) for name, mode, body in files}
-    for name, body, mode in ((ADDON_BINARY, binary, 0o755), (ADDON_PLIST, job, 0o644)):
-        if name not in entries:
-            die('%s: missing entry %s' % (path, name))
-        got_mode, got_body = entries[name]
-        if got_mode != mode or got_body != body:
-            die('%s: entry %s does not match the staged file (mode %o vs %o)'
-                % (path, name, got_mode, mode))
-        if name == ADDON_BINARY:
-            for item in PATCHES:
-                start = item['file_offset']
-                if got_body[start:start + len(item['after'])] != item['after']:
-                    die('%s: archived lockdownd does not carry the patched %s at 0x%x'
-                        % (path, item['symbol'], start))
-    # The overlay is mounted over the whole /usr/libexec directory, so anything else below
-    # lockdown/ would hide a sealed daemon: the directory must carry this one file only.
-    extra = sorted(name for name in entries if name.startswith('lockdown/') and name != ADDON_BINARY)
-    if extra:
-        die('%s: lockdown/ holds %s; the /usr/libexec overlay must carry only %s'
-            % (path, extra, ADDON_BINARY))
-    job_back = plistlib.loads(entries[ADDON_PLIST][1])
-    if job_back.get('ProgramArguments') != [PROGRAM]:
-        die('%s: archived launchd job does not point at %s' % (path, PROGRAM))
-    return entries
-
-
-def build_addon(base, output, binary, job):
-    if not base.is_file():
-        die('missing base addon %s (build the GPU/audio addon first, see package/Adreno650/PLAN.md 5.1)'
-            % base)
-    module = addon_module()
-    existing = module.read(base)
-    before = {name: (mode, body) for name, mode, body in existing}
-    wanted = [(ADDON_BINARY, 0o755, binary), (ADDON_PLIST, 0o644, job)]
-    for name, mode, body in wanted:
-        existing = [item for item in existing if item[0] != name] + [(name, mode, body)]
-    module.write(output, existing)
-    verify_addon(output, binary, job)
-    after = {name: (mode, body) for name, mode, body in module.read(output)}
-    for name, _mode, _body in wanted:
-        before.pop(name, None)
-        after.pop(name, None)
-    if after != before:
-        die('%s: rebuilding changed entries that are not ours' % output)
-
-
-def build(root, base, output, stage):
+def build(root, stage):
     original, plist_bytes, job = load_source(root)
     stage.mkdir(parents=True, exist_ok=True)
-    binary = stage / ADDON_BINARY
+    binary = stage / STAGED_BINARY
     binary.parent.mkdir(parents=True, exist_ok=True)
     (stage / 'daemons').mkdir(parents=True, exist_ok=True)
     entitlements = stage / 'entitlements.plist'
@@ -424,10 +358,9 @@ def build(root, base, output, stage):
     with tempfile.TemporaryDirectory(prefix='dagu-lockdown-') as directory:
         info = patched_binary(original, binary, entitlements, Path(directory) / 'control')
     job_bytes = patched_plist(job)
-    job_path = stage / ADDON_PLIST
+    job_path = stage / STAGED_PLIST
     job_path.write_bytes(job_bytes)
     job_path.chmod(0o644)
-    build_addon(base, output, binary.read_bytes(), job_bytes)
     meta = {
         'source': {'path': str(root / BINARY), 'sha256': ORIGINAL_SHA256, 'bytes': ORIGINAL_BYTES},
         'patch': patch_records()[0],
@@ -438,19 +371,18 @@ def build(root, base, output, stage):
                    'executable_limit': info['executable_limit']},
         'launchd': {'path': str(job_path), 'sha256': sha256(job_bytes), 'program': PROGRAM,
                     'label': job.get('Label')},
-        'addon': {'path': str(output), 'sha256': sha256(output.read_bytes()),
-                  'bytes': output.stat().st_size, 'base': str(base)},
-        'trust': {'argument': 'GPU_EXTRA_CDHASH=' + info['cdhash'], 'addon': 'GPU_ADDON=' + str(output)},
+        'trust': {'cdhash': info['cdhash'], 'category': TRUST_CATEGORY,
+                  'hook': 'package/_SysHook/hooks/<os-profile>/lockdown-pairtrust.toml'},
     }
     (stage / 'meta.json').write_text(json.dumps(meta, indent=2) + '\n')
     return meta
 
 
-def check(stage, base, output):
-    """Verify a previous run's artifacts against the pins; the OS volume is not needed."""
-    binary_path = stage / ADDON_BINARY
-    job_path = stage / ADDON_PLIST
-    for path in (binary_path, job_path, output):
+def check(stage):
+    """Verify a previous run's staged files against the pins; the OS volume is not needed."""
+    binary_path = stage / STAGED_BINARY
+    job_path = stage / STAGED_PLIST
+    for path in (binary_path, job_path):
         if not path.is_file():
             die('missing %s; run the script without --check first' % path)
     binary = binary_path.read_bytes()
@@ -468,22 +400,18 @@ def check(stage, base, output):
     if job.get('ProgramArguments') != [PROGRAM] or job.get('Label') != 'com.apple.mobile.lockdown':
         die('%s: the launchd job is not com.apple.mobile.lockdown -> %s'
             % (job_path, PROGRAM))
-    entries = verify_addon(output, binary, job_path.read_bytes())
-    base_entries = {name: (mode, body) for name, mode, body in addon_module().read(base)}
-    for name in (ADDON_BINARY, ADDON_PLIST):
-        base_entries.pop(name, None)
-        entries.pop(name, None)
-    if entries != base_entries:
-        die('%s: entries other than ours differ from %s' % (output, base))
-    print('check: %s CDHash %s (%d bytes, page size %d); %s carries %s and %s'
+    print('check: %s CDHash %s (%d bytes, page size %d); patches land at %s'
           % (binary_path.name, info['cdhash'], len(binary), info['page_size'],
-             output.name, ADDON_BINARY, ADDON_PLIST))
+             ', '.join('0x%x' % item['file_offset'] for item in PATCHES)))
     print('check: launchd job %s -> %s' % (job['Label'], job['ProgramArguments'][0]))
+    print('check: staged in %s (compose-hooks.py packs it, category %d)'
+          % (stage, TRUST_CATEGORY))
     return info
 
 
-def self_test(root, base, stage):
-    """Host test: the pins hold, the patch lands where it must, the addon round-trips, re-runs are safe."""
+def self_test(root):
+    """Host test: the pins hold, the patch lands where it must, re-runs are safe, refusals stay refused."""
+    verify = globals()['check']    # the module-level --check; the local counter below shadows the name
     checks = 0
 
     def check(condition, message):
@@ -494,16 +422,16 @@ def self_test(root, base, stage):
 
     with tempfile.TemporaryDirectory(prefix='dagu-lockdown-self-') as directory:
         work = Path(directory)
-        addon = work / 'addon.bin'
-        meta = build(root, base, addon, work / 'stage')
+        meta = build(root, work / 'stage')
         check(meta['binary']['cdhash'] == PATCHED_CDHASH, 'patched CDHash')
         check(meta['binary']['page_size'] == PAGE_SIZE, 'page size')
         check(meta['binary']['identifier'] == IDENTIFIER, 'identifier')
         check(meta['launchd']['label'] == 'com.apple.mobile.lockdown', 'launchd label')
         check(meta['launchd']['program'] == PROGRAM, 'launchd program')
+        check(meta['trust']['category'] == TRUST_CATEGORY, 'trust category')
 
         # 1. The executable changed in exactly the patched bytes (patched vs re-signed control).
-        binary = (work / 'stage' / ADDON_BINARY).read_bytes()
+        binary = (work / 'stage' / STAGED_BINARY).read_bytes()
         for item in PATCHES:
             start = item['file_offset']
             check(binary[start:start + len(item['after'])] == item['after'],
@@ -514,7 +442,7 @@ def self_test(root, base, stage):
         control.write_bytes((root / BINARY).read_bytes())
         control.chmod(0o755)
         sign(control, work / 'stage' / 'entitlements.plist')
-        signed = work / 'stage' / ADDON_BINARY
+        signed = work / 'stage' / STAGED_BINARY
         limit = code_directory(signature_blobs(signed), signed)['executable_limit']
         reference = control.read_bytes()
         changed = [index for index in range(limit) if binary[index] != reference[index]]
@@ -524,29 +452,26 @@ def self_test(root, base, stage):
 
         # 2. Entitlements survive: the DER blob AMFI reads must be byte-identical to the original's.
         original_der = signature_blobs(root / BINARY)[CS_SLOT_DER_ENTITLEMENTS]
-        check(signature_blobs(work / 'stage' / ADDON_BINARY)[CS_SLOT_DER_ENTITLEMENTS] == original_der,
+        check(signature_blobs(work / 'stage' / STAGED_BINARY)[CS_SLOT_DER_ENTITLEMENTS] == original_der,
               'DER entitlements unchanged')
 
         # 3. The launchd job is the OS's job with one string changed.
         job = plistlib.loads((root / PLIST).read_bytes())
-        job_back = plistlib.loads((work / 'stage' / ADDON_PLIST).read_bytes())
+        job_back = plistlib.loads((work / 'stage' / STAGED_PLIST).read_bytes())
         check(job_back['ProgramArguments'] == [PROGRAM], 'job program')
         for key in job:
             if key != 'ProgramArguments':
                 check(job_back[key] == job[key], 'job key %r unchanged' % key)
 
-        # 4. The addon round-trips and does not disturb the GPU/audio entries.
-        entries = verify_addon(addon, binary, (work / 'stage' / ADDON_PLIST).read_bytes())
-        base_entries = {name: (mode, body) for name, mode, body in addon_module().read(base)}
-        for name in (ADDON_BINARY, ADDON_PLIST):
-            base_entries.pop(name, None)
-            entries.pop(name, None)
-        check(entries == base_entries, 'other addon entries untouched')
+        # 4. Idempotent: a second run stages the same bytes (meta.json keeps absolute paths, so it is
+        #    compared through the two files only).
+        build(root, work / 'stage2')
+        for name in (STAGED_BINARY, STAGED_PLIST):
+            check((work / 'stage' / name).read_bytes() == (work / 'stage2' / name).read_bytes(),
+                  'second run stages the same %s' % name)
 
-        # 5. Idempotent: a second run from the same base produces the same archive, byte for byte.
-        again = work / 'addon2.bin'
-        build(root, base, again, work / 'stage2')
-        check(again.read_bytes() == addon.read_bytes(), 'second run is byte-identical')
+        # 5. --check accepts what this run staged (the same test the host run does).
+        check(verify(work / 'stage')['cdhash'] == PATCHED_CDHASH, '--check reads the staged CDHash')
 
         # 6. A source that is not the pinned build is refused (no output written).
         tampered = work / 'bad-root'
@@ -558,103 +483,29 @@ def self_test(root, base, stage):
         (tampered / PLIST).write_bytes((root / PLIST).read_bytes())
         failed = False
         try:
-            build(tampered, base, work / 'never.bin', work / 'stage3')
+            build(tampered, work / 'stage3')
         except SystemExit:
             failed = True
         check(failed, 'an unknown lockdownd is refused')
-        check(not (work / 'never.bin').exists(), 'nothing is written for a refused source')
+        check(not (work / 'stage3' / STAGED_BINARY).exists(),
+              'nothing is written for a refused source')
 
-        # 7. The owner trust module honours --entry-constraint-category for one CDHash only
-        #    (TrustCacheEntry2_t byte 22, RawTypes.h:94-101); the other entries and every Apple
-        #    module stay byte-identical.
-        base_bundle = REPO / '.cache/firmware/ipsw-21H461-trust.bundle'
-        if base_bundle.is_file():
-            tool = REPO / 'scripts/dagu/build-dagu-owner-trust.py'
-            trust = work / 'trust.json'
-            trust.write_text(json.dumps({'cdhash': '11' * 20, 'daemon_cdhash': '22' * 20,
-                                         'turnip_cdhash': '33' * 20}))
-            base_modules = trust_modules(base_bundle.read_bytes())
-            ours = bytes.fromhex(PATCHED_CDHASH)
-
-            def compose(destination, *extra_args):
-                subprocess.run([sys.executable, str(tool), '--bundle', str(base_bundle),
-                                '--trust', str(trust), '--extra-cdhash', PATCHED_CDHASH,
-                                *extra_args, str(destination)],
-                               check=True, capture_output=True, text=True)
-                data = destination.read_bytes()
-                modules = trust_modules(data)
-                for index, module in enumerate(base_modules):
-                    check(modules[index + 1] == module, 'Apple module %d unchanged' % index)
-                return trust_entries(modules[0])
-
-            entries = compose(work / 'bundle-default.bin')
-            check(entries[ours][20:] == bytes([2, 0, 0, 0]), 'default entry keeps constraintCategory 0')
-            entries = compose(work / 'bundle-category.bin',
-                              '--entry-constraint-category', PATCHED_CDHASH + ':7')
-            check(entries[ours].hex() == PATCHED_CDHASH + '02000700',
-                  'named entry is %s02000700' % PATCHED_CDHASH)
-            check(all(entry[20:] == bytes([2, 0, 0, 0]) for hash_, entry in entries.items()
-                      if hash_ != ours), 'other entries keep constraintCategory 0')
-            failed = False
-            try:
-                compose(work / 'bundle-bad.bin', '--entry-constraint-category', 'deadbeef:7')
-            except subprocess.CalledProcessError:
-                failed = True
-            check(failed, 'a CDHash prefix that matches nothing is refused')
-
-        # 8. --check rejects an archive whose payload was tampered with.
-        broken = work / 'broken.bin'
-        module = addon_module()
-        files = module.read(addon)
-        patched_files = []
-        for name, mode, body in files:
-            if name == ADDON_BINARY:
-                body = bytearray(body)
-                body[TRUST_OFFSET + 4] ^= 0xFF
-                body = bytes(body)
-            patched_files.append((name, mode, body))
-        module.write(broken, patched_files)
+        # 7. --check rejects a staged binary that lost one patched byte.
+        build(root, work / 'stage4')
+        bad = bytearray((work / 'stage4' / STAGED_BINARY).read_bytes())
+        bad[TRUST_OFFSET + 4] ^= 0xFF
+        (work / 'stage4' / STAGED_BINARY).write_bytes(bytes(bad))
         failed = False
         try:
-            verify_addon(broken, (work / 'stage' / ADDON_BINARY).read_bytes(),
-                         (work / 'stage' / ADDON_PLIST).read_bytes())
+            verify(work / 'stage4')
         except SystemExit:
             failed = True
-        check(failed, '--check rejects a tampered archive')
+        check(failed, '--check accepts a reverted patch byte')
 
-        print('self-test: %d checks passed (signed binary + addon round-trip)' % checks)
+        print('self-test: %d checks passed (signed binary, launchd job, idempotency, refusals)'
+              % checks)
     return checks
 
-
-def trust_modules(data):
-    """A trust bundle as its list of modules (u32 count, u32 offsets[], then the modules)."""
-    count = struct.unpack_from('<I', data)[0]
-    offsets = list(struct.unpack_from('<%dI' % count, data, 4))
-    return [data[offsets[index]:(offsets[index + 1] if index + 1 < count else len(data))]
-            for index in range(count)]
-
-
-def trust_entries(module):
-    """{cdhash: 24-byte TrustCacheEntry2_t} for a version-2 module (RawTypes.h:94-101)."""
-    version, _uuid, count = struct.unpack_from('<I16sI', module, 0)
-    if version != 2:
-        return None
-    return {module[24 + 24 * k: 44 + 24 * k]: module[24 + 24 * k: 48 + 24 * k] for k in range(count)}
-
-
-def verify_bundle(bundle, cdhash):
-    data = Path(bundle).read_bytes()
-    if bytes.fromhex(cdhash) not in data:
-        die('%s does not carry CDHash %s; pass GPU_EXTRA_CDHASH=%s to the build'
-            % (bundle, cdhash, cdhash))
-    for index, module in enumerate(trust_modules(data)):
-        entries = trust_entries(module)
-        entry = entries.get(bytes.fromhex(cdhash)) if entries else None
-        if entry:
-            print('bundle: %s module %d entry %s (hashType %d, flags %d, constraintCategory %d)'
-                  % (bundle.name, index, entry[:20].hex(), entry[20], entry[21], entry[22]))
-            return
-    print('bundle: %s carries CDHash %s' % (bundle.name, cdhash))
 
 def mount(dmg):
     """Attach the OS component read-only; the caller detaches by device (and removes the directory)."""
@@ -677,26 +528,18 @@ def main():
                         help='mounted OS volume (has usr/libexec/lockdownd); default %s' % DEFAULT_ROOT)
     parser.add_argument('--dmg', type=Path, default=None,
                         help='044-76040-038.dmg; mounted read-only for this run (default %s)' % DEFAULT_DMG)
-    parser.add_argument('--base-addon', type=Path, default=BASE_ADDON)
-    parser.add_argument('--addon', type=Path, default=ADDON)
-    parser.add_argument('--stage', type=Path, default=STAGE)
-    parser.add_argument('--unixnu', type=Path, default=None, help='official UniXNU checkout')
+    parser.add_argument('--stage', type=Path, default=STAGE,
+                        help='output directory (default: %s)' % STAGE)
     parser.add_argument('--check', action='store_true',
-                        help='verify the staged binary and the produced addon only')
+                        help='verify the staged files of a previous run only')
     parser.add_argument('--self-test', action='store_true', help='run the host test and exit')
-    parser.add_argument('--bundle', type=Path, help='owner trust bundle to search for the CDHash')
     args = parser.parse_args()
 
-    global UNIXNU
-    if args.unixnu:
-        UNIXNU = args.unixnu.resolve()
     if platform.system() != 'Darwin':
         die('codesign and hdiutil are macOS-only')
 
     if args.check:
-        check(args.stage, args.base_addon, args.addon)
-        if args.bundle:
-            verify_bundle(args.bundle, PATCHED_CDHASH)
+        check(args.stage)
         return
 
     attached = None
@@ -711,18 +554,17 @@ def main():
         die('no OS volume: pass --root <mounted volume> or --dmg <044-76040-038.dmg>')
     try:
         if args.self_test:
-            self_test(root, args.base_addon, args.stage)
+            self_test(root)
             return
-        meta = build(root, args.base_addon, args.addon, args.stage)
-        print('binary : %s (0o755, %d bytes)' % (args.stage / ADDON_BINARY, meta['binary']['bytes']))
+        meta = build(root, args.stage)
+        print('binary : %s (0o755, %d bytes)' % (args.stage / STAGED_BINARY, meta['binary']['bytes']))
         print('sha256 : %s' % meta['binary']['sha256'])
         print('cdhash : %s  (page size %d)' % (meta['binary']['cdhash'], PAGE_SIZE))
-        print('launchd: %s -> %s' % (ADDON_PLIST, PROGRAM))
-        print('addon  : %s (%d bytes, sha256 %s)' % (args.addon, meta['addon']['bytes'],
-                                                    meta['addon']['sha256']))
-        print('build  : %s %s' % (meta['trust']['addon'], meta['trust']['argument']))
-        if args.bundle:
-            verify_bundle(args.bundle, PATCHED_CDHASH)
+        print('launchd: %s -> %s' % (STAGED_PLIST, PROGRAM))
+        print('staged : %s' % args.stage)
+        print('next   : python3 scripts/dagu/compose-hooks.py')
+        print('         (packs package/_SysHook/hooks/<os-profile>/ units; this CDHash rides as '
+              'category %d)' % TRUST_CATEGORY)
     finally:
         if attached:
             subprocess.run(['hdiutil', 'detach', attached[1] or str(attached[0])], capture_output=True)

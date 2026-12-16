@@ -227,7 +227,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8247,6 +8455,7 @@
+@@ -8230,6 +8438,7 @@
  	if (!error) native_owner_data_stage = 4;
  	if (!error) native_gpu_addon_prepare(p, scratch);
  	if (!error) native_staged_apps_prepare(p, scratch, data_mount);

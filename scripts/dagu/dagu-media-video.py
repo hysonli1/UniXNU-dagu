@@ -6,11 +6,12 @@ package/Media/Video/, generates the firmware blob, and produces exactly one arch
 
     build/dagu-video/libDaguVideo.a        thirteen .o files + the generated assembler object
 
-Entry points (Video is a standalone module: the kernel's own bsd/kern/bsd_init.c weak-imports the
-init hook through patches/xnu/dagu-video-register.patch, and package/UsbDagu/DaguUsbCdc.cpp
-weak-imports the console handler -- nothing in package/Display/ references this archive):
+Entry points (Video is a standalone module: bsd/kern/bsd_init.c weak-imports the single board
+hook dagu_board_init_run_bsd() through patches/xnu/dagu-board-bsd-init.patch, whose L3 "video"
+manifest entry then calls the init function -- package/UsbDagu/DaguUsbCdc.cpp weak-imports the
+console handler, and nothing in package/Display/ references this archive):
 
-    dagu_video_module_init(VOID)           XNU bsd_init.c, after dagu_platform_late_init()
+    dagu_video_module_init(VOID)           Board DaguBoardInit L3 "video" hook (after L3 gpu_bringup)
     dagu_video_handle_command(const CHAR8 *cmd,
                               VOID (*emit)(VOID *ctx, const CHAR8 *str),
                               VOID *ctx)   UsbDagu: the `video.*` console family, returns BOOL

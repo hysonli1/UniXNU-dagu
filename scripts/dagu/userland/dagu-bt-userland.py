@@ -29,35 +29,34 @@ patched in place by the audited j716f reference patcher:
                     Without the patch the dylib is never loaded and the controller never leaves
                     the VMM early-out, which is why C-2 cannot leave this binary stock.
 
-They ride in the boot addon as ever:
+They are staged under build/dagu-bt-userland/ (Phase 3: this script packs no archive any more):
 
-  bt-lib/QcaBTType0.dylib  -> /private/var/ngpu/bt-lib/QcaBTType0.dylib, union-mounted over /usr/lib
-  bt-bin/BlueTool          -> /private/var/ngpu/bt-bin/BlueTool,     union-mounted over /usr/sbin
-  bt-bin/bluetoothd        -> /private/var/ngpu/bt-bin/bluetoothd,   union-mounted over /usr/sbin, shadows the sealed one
+  build/dagu-bt-userland/bt-lib/QcaBTType0.dylib -> /private/var/ngpu/bt-lib, union-mounted over /usr/lib
+  build/dagu-bt-userland/bt-bin/BlueTool        -> /private/var/ngpu/bt-bin,  union-mounted over /usr/sbin
+  build/dagu-bt-userland/bt-bin/bluetoothd      -> /private/var/ngpu/bt-bin,  shadows the sealed one
 
-(patches/xnu/dagu-bt-addon-mount.patch; the bt-bin keeper check is /usr/sbin/notifyd, because the
-union now shadows the sealed /usr/sbin/bluetoothd with the patched copy). Running from owner Data
-means AMFI needs their CDHashes in the owner trust module, so this script prints the GPU_EXTRA_CDHASH
-value build-boot.sh forwards to build-dagu-owner-trust.py: three hashes, one per bt-* entry. All
-entries keep constraintCategory 0 -- the historic value. A 7 would be a one-entry experiment
-(_work/modules/bluetooth/phase-c-design.md R1), not a default.
+package/_SysHook/hooks/<os-profile>/bluetooth.toml declares those three srcs, and
+scripts/dagu/compose-hooks.py packs them into build/hooks/<profile>-addon.bin together with the trust
+manifest (each CDHash is read back from the packed bytes) and launchd.plist. The kernel side is
+unchanged (patches/xnu/dagu-bt-addon-mount.patch): the bt-bin union shadows the sealed
+/usr/sbin/bluetoothd, which is why the kernel-side keeper probe is /usr/sbin/notifyd. The dylib entry
+keeps constraintCategory 0 (owner-injected library); BlueTool and bluetoothd get 7 (they replace
+sealed binaries). A 7 on the dylib would be the one-entry experiment of
+_work/modules/bluetooth/phase-c-design.md R1, not a default.
 
-Usage (host, macOS: needs Xcode's iphoneos SDK, codesign, and the UniXNU checkout beside this one):
+Usage (host, macOS: needs Xcode's iphoneos SDK and codesign):
 
-    # build both binaries, host-test them, sign, measure, merge into the newest addon chain
-    scripts/dagu/dagu-bt-userland.py
-
-    # print the merge command and the trust argument only; write no archive
-    scripts/dagu/dagu-bt-userland.py --no-addon
+    # build, host-test, sign and measure every product into build/dagu-bt-userland
+    scripts/dagu/userland/dagu-bt-userland.py
 
     # re-verify what a previous run left in build/dagu-bt-userland (no compiler needed)
-    scripts/dagu/dagu-bt-userland.py --check
+    scripts/dagu/userland/dagu-bt-userland.py --check
 
-    # merge again from the staged binaries (no compiler, but the archive is rebuilt)
-    scripts/dagu/dagu-bt-userland.py --addon-only
+    # host test: pins, both compiles, determinism, negative cases
+    scripts/dagu/userland/dagu-bt-userland.py --self-test
 
-    # host test: pins, both compiles, determinism, addon round-trip, negative cases
-    scripts/dagu/dagu-bt-userland.py --self-test
+    # then pack every hook unit (addon + hooks-trust.json + hooks-build.env)
+    python3 scripts/dagu/compose-hooks.py
 
 What is pinned and re-checked on every run:
 
@@ -82,11 +81,10 @@ What is pinned and re-checked on every run:
 
 The signature is ad-hoc with --pagesize 4096, the exact j716f command; BlueTool also gets
 BlueTool.entitlements.plist (com.apple.private.security.no-container) and the dylib gets none.
-Nothing here writes outside build/dagu-bt-userland and build/dagu-plugin.
+Nothing here writes outside build/dagu-bt-userland.
 """
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import plistlib
@@ -98,12 +96,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]            # UniXNU-dagu
-UNIXNU = REPO.parent / 'UniXNU'                       # official checkout (read-only for us)
+REPO = Path(__file__).resolve().parents[3]            # scripts/dagu/userland/<name>.py -> UniXNU-dagu
 USERLAND = REPO / 'package/Bluetooth/userland'
 SKCORE = REPO / 'package/Bluetooth/DaguBtSkCore.h'
 STAGE = REPO / 'build/dagu-bt-userland'
-PLUGIN = REPO / 'build/dagu-plugin'
 LAYOUT = USERLAND / 'qbt_ios17_layout.h'
 
 TARGET_MINIMUM_OS = '17.0'
@@ -112,23 +108,17 @@ IDENT_TYPE0 = 'org.unixnu.bluetooth.Type0'
 IDENT_BLUETOOL = 'org.unixnu.bluetooth.BlueTool'
 IDENT_BLUETOOTHD = 'com.apple.bluetoothd'   # unchanged: resign_adhoc rewrites page hashes only
 
-# The addon chain, newest first: the merged archive must carry GPU + audio + lockdown + bluetooth,
-# so a later phase always extends the file an earlier one produced instead of replacing it.
-BASE_PREFERENCE = ('dagu-gpu-audio-lockdown-addon.bin',
-                   'dagu-gpu-audio-addon.bin',
-                   'agx-gpuaddon-fl42.bin',
-                   'agx-gpuaddon-fl43.bin')
 
-# The overlay this script feeds (patches/xnu/dagu-bt-addon-mount.patch): bt-lib -> /usr/lib and
-# bt-bin -> /usr/sbin, files 0755 so launchd can exec bluetoothd and BlueTool from owner Data. The
-# bt-bin union shadows the sealed /usr/sbin/bluetoothd with the patched copy, which is why the
-# kernel-side keeper probe is /usr/sbin/notifyd -- a stock /usr/sbin entry the overlay never touches.
-ADDON_ENTRIES = (('bt-lib/QcaBTType0.dylib', 'QcaBTType0.dylib'),
-                 ('bt-bin/BlueTool', 'BlueTool'),
-                 ('bt-bin/bluetoothd', 'bluetoothd'))
-ADDON_MODES = {'bt-lib/QcaBTType0.dylib': 0o755, 'bt-bin/BlueTool': 0o755,
-               'bt-bin/bluetoothd': 0o755}
-PRODUCT_MODES = {artifact: ADDON_MODES[name] for name, artifact in ADDON_ENTRIES}
+# The staged overlay this script feeds (package/_SysHook/hooks/<os-profile>/bluetooth.toml, kernel
+# side patches/xnu/dagu-bt-addon-mount.patch): bt-lib -> /usr/lib and bt-bin -> /usr/sbin, files 0755
+# so launchd can exec bluetoothd and BlueTool from owner Data. The bt-bin union shadows the sealed
+# /usr/sbin/bluetoothd with the patched copy, which is why the kernel-side keeper probe is
+# /usr/sbin/notifyd -- a stock /usr/sbin entry the overlay never touches.
+PRODUCT_FILES = (('bt-lib/QcaBTType0.dylib', 'QcaBTType0.dylib', 0o755),
+                 ('bt-bin/BlueTool', 'BlueTool', 0o755),
+                 ('bt-bin/bluetoothd', 'bluetoothd', 0o755))
+PRODUCT_MODES = {artifact: mode for _name, artifact, mode in PRODUCT_FILES}
+HOOK_TOML = 'package/_SysHook/hooks/<os-profile>/bluetooth.toml'
 
 # The ABI header, pinned. Regenerating it for a different bluetoothd is a deliberate act: bump this
 # digest together with the UUID below and re-run --self-test.
@@ -532,7 +522,7 @@ def check_stock(explicit, required):
 # -- a kern.hv_vmm_present early-out (board.toml sets vmm-present=1) and no LC_LOAD_DYLIB for
 # /usr/lib/QcaBTType0.dylib -- plus the vendor-routing, volatile-root-key and H4-shutdown fixes the
 # audited j716f patcher makes around them. This script runs that patcher and then proves, from the
-# bytes, that the result is the image the addon ships.
+# bytes, that the result is the image the packed addon ships.
 # --------------------------------------------------------------------------------------------------
 def reference_patcher():
     """The j716f reference patcher: the audited implementation of every 21H461 bluetoothd fix."""
@@ -630,7 +620,7 @@ def gate_bluetoothd(path):
 
 
 def measure_bluetoothd(stock_path, path, report):
-    """Verify the patched daemon and collect every number the addon and the trust module need."""
+    """Verify the patched daemon and collect every number the packed hook and the trust manifest need."""
     _info, cd, listing = gate_bluetoothd(path)
     data = Path(path).read_bytes()
     if sha256(data) != PATCHED_BLUETOOTHD_SHA256:
@@ -702,7 +692,7 @@ def sign(binary, identifier, entitlements=None):
 
 
 def measure(path, identifier, entitlements=None):
-    """Sign, verify, and collect every number the addon and the trust module need."""
+    """Sign, verify, and collect every number the packed hook and the trust manifest need."""
     info = sign(path, identifier, entitlements)
     display = codesign_display(path)
     match = re.search(r'^CDHash=([0-9a-f]{40})$', display, re.M)
@@ -830,100 +820,6 @@ def dump_descriptor_table(stock_path, destination):
 
 
 # --------------------------------------------------------------------------------------------------
-# The addon.
-# --------------------------------------------------------------------------------------------------
-def addon_module():
-    path = UNIXNU / 'scripts/addon-add-dir.py'
-    if not path.is_file():
-        die('missing %s (set UNIXNU or keep the official checkout next to this one)' % path)
-    spec = importlib.util.spec_from_file_location('addon_add_dir', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def pick_base(explicit):
-    if explicit is not None:
-        if not Path(explicit).is_file():
-            die('base addon %s does not exist' % explicit)
-        return Path(explicit)
-    for name in BASE_PREFERENCE:
-        candidate = PLUGIN / name
-        if candidate.is_file():
-            return candidate
-    die('no base addon in %s (%s); build the GPU/audio addon first, or pass --base-addon'
-        % (rel(PLUGIN), ', '.join(BASE_PREFERENCE)))
-
-
-def default_addon_path(base):
-    stem = base.stem[:-len('-addon')] if base.stem.endswith('-addon') else base.stem
-    return base.with_name(stem + '-bt-addon' + base.suffix)
-
-
-def staged_entries(stage, products):
-    """The addon entries for the artifacts this run produced: three, two when no image is mounted."""
-    entries = []
-    for name, artifact in ADDON_ENTRIES:
-        if artifact not in products:
-            continue
-        path = Path(stage) / artifact
-        if not path.is_file():
-            die('missing staged artifact %s' % rel(path))
-        entries.append((name, ADDON_MODES[name], path.read_bytes()))
-    return entries
-
-
-def merge_addon(base, output, entries):
-    module = addon_module()
-    if not base.is_file():
-        die('base addon %s is missing' % rel(base))
-    archive = module.read(base)
-    before = {name: (mode, body) for name, mode, body in archive}
-    for name, mode, body in entries:
-        archive = [item for item in archive if item[0] != name] + [(name, mode, body)]
-    output.parent.mkdir(parents=True, exist_ok=True)
-    module.write(output, archive)
-    verify_addon(output, base, entries)
-    after = {name: (mode, body) for name, mode, body in module.read(output)}
-    for name, _mode, _body in entries:
-        before.pop(name, None)
-        after.pop(name, None)
-    if after != before:
-        die('%s: rebuilding changed entries that are not ours' % rel(output))
-    return output
-
-
-def verify_addon(path, base, entries):
-    module = addon_module()
-    if not Path(path).is_file():
-        die('missing addon %s' % rel(path))
-    files = module.read(path)
-    archive = {name: (mode, body) for name, mode, body in files}
-    wanted = {name: (mode, body) for name, mode, body in entries}
-    for name in (name for name, _mode, _body in entries):
-        if name not in archive:
-            die('%s: missing entry %s' % (rel(path), name))
-        mode, body = archive[name]
-        if mode != wanted[name][0] or body != wanted[name][1]:
-            die('%s: entry %s is not the staged file (mode %o vs %o)'
-                % (rel(path), name, mode, wanted[name][0]))
-    extra = sorted(name for name in archive if name.startswith(('bt-lib/', 'bt-bin/'))
-                   and name not in wanted)
-    if extra:
-        die('%s: the overlay carries %s; bt-lib/ and bt-bin/ hold only the shipped products'
-            % (rel(path), extra))
-    if base is not None:
-        base_archive = {name: (mode, body) for name, mode, body in module.read(base)}
-        for name in wanted:
-            base_archive.pop(name, None)
-            archive.pop(name, None)
-        if archive != base_archive:
-            die('%s: entries other than bt-lib/ and bt-bin/ differ from %s' % (rel(path), rel(base)))
-    return {name: {'bytes': len(wanted[name][1]), 'sha256': sha256(wanted[name][1]),
-                   'mode': wanted[name][0]} for name in wanted}
-
-
-# --------------------------------------------------------------------------------------------------
 # Modes.
 # --------------------------------------------------------------------------------------------------
 def build_products(stage, sdk_path, stock=None):
@@ -945,10 +841,10 @@ def build_products(stage, sdk_path, stock=None):
         bluetoothd = stage / 'bluetoothd'
         report = patch_bluetoothd(source, bluetoothd)
         products['bluetoothd'] = measure_bluetoothd(source, bluetoothd, report)
-    # Copy each product next to the addon-facing directory, and drop anything stale: bt-bin holds
-    # the patched daemon *and* BlueTool, so the sweep is per directory, not per product.
+    # Copy each product into the overlay directory compose-hooks reads, and drop anything stale:
+    # bt-bin holds the patched daemon *and* BlueTool, so the sweep is per directory, not per product.
     directories = {}
-    for name, artifact in ADDON_ENTRIES:
+    for name, artifact, _mode in PRODUCT_FILES:
         if artifact in products:
             directories.setdefault(Path(name).parent, set()).add(artifact)
     for directory_name, artifacts in directories.items():
@@ -989,32 +885,12 @@ def build(args):
     meta = {'target': 'arm64-apple-ios17.0', 'minimum_os': TARGET_MINIMUM_OS,
             'page_size': PAGE_SIZE, 'layout': check_layout(), 'stock_bluetoothd': stock,
             'sysctls': {sysctl: define for sysctl, define in SYSCTLS.items()},
-            'host_test': cases, 'artifacts': products, 'addon': None,
+            'host_test': cases, 'artifacts': products,
             'trust': {'cdhash': {name: values['cdhash'] for name, values in products.items()},
-                      'argument': trust_argument(products)}}
-    if not args.no_addon:
-        base = pick_base(args.base_addon)
-        output = args.addon or default_addon_path(base)
-        if output.resolve() == Path(base).resolve():
-            die('refusing to overwrite the base addon %s; pick another --addon' % rel(base))
-        entries = staged_entries(stage, products)
-        merge_addon(base, output, entries)
-        meta['addon'] = {'path': rel(output), 'base': rel(base),
-                         'total': len(addon_module().read(output)),
-                         'entries': verify_addon(output, base, entries)}
+                      'hook': HOOK_TOML}}
     write_meta(stage, meta)
     print_summary(meta)
     return meta
-
-
-def cdhash_list(artifacts):
-    """The CDHashes as build-boot.sh wants them: whitespace separated, one per shipped entry."""
-    return ' '.join(artifacts[artifact]['cdhash'] for _name, artifact in ADDON_ENTRIES
-                    if artifact in artifacts)
-
-
-def trust_argument(artifacts):
-    return 'GPU_EXTRA_CDHASH=%s' % cdhash_list(artifacts)
 
 
 def print_summary(meta):
@@ -1022,7 +898,7 @@ def print_summary(meta):
           % (meta['layout']['path'], meta['layout']['uuid'],
              'verified ' + meta['stock_bluetoothd']['cdhash'] if meta['stock_bluetoothd']
              else 'not mounted -- pins not re-derived'))
-    for _name, name in ADDON_ENTRIES:
+    for _name, name, _mode in PRODUCT_FILES:
         values = meta['artifacts'].get(name)
         if values is None:
             continue
@@ -1035,25 +911,16 @@ def print_summary(meta):
               % (values['patches'], values['cave'][0], values['cave'][1],
                  values['entitlements'], values['library']))
     else:
-        print('patched: skipped -- no mounted 21H461 /usr/sbin/bluetoothd, so the addon carries the '
-              'two compiled products only')
+        print('patched: skipped -- no mounted 21H461 /usr/sbin/bluetoothd, so bt-bin carries BlueTool '
+              'only')
     print('host test: %s' % ', '.join('%s %d cases' % (label, count)
                                       for label, count in sorted(meta['host_test'].items())))
-    print('trust:   %s' % meta['trust']['argument'])
-    if meta['addon']:
-        print('addon:   %s (base %s, %d entries; ours: %s)'
-              % (meta['addon']['path'], meta['addon']['base'], meta['addon']['total'],
-                 ', '.join(meta['addon']['entries'])))
-        command = ("MAKEFLAGS='BUILD_DSYM=0' GPU_ADDON=%s GPU_EXTRA_CDHASH='%s' "
-                   "_work/tools/build/build-boot.sh kernel-boot"
-                   % (meta['addon']['path'], cdhash_list(meta['artifacts'])))
-        print('next:    ' + command)
-    else:
-        print('next:    merge with\n           python3 %s %s OUT.bin bt-lib %s/bt-lib bt-bin %s/bt-bin'
-              % (rel(UNIXNU / 'scripts/addon-add-dir.py'),
-                 rel(pick_base(None)), rel(STAGE), rel(STAGE)))
-    print('note:    the bt-* entries keep constraintCategory 0 (no GPU_TC_CATEGORY); the mount side is '
-          'patches/xnu/dagu-bt-addon-mount.patch')
+    print('staged:  %s (bt-lib/, bt-bin/, meta.json)'
+          % rel(Path(meta['artifacts']['QcaBTType0.dylib']['path']).parent))
+    print('next:    python3 scripts/dagu/compose-hooks.py')
+    print('note:    compose-hooks packs the three srcs declared by %s and reads every CDHash back from '
+          'the packed bytes (category 0 for the dylib, 7 for BlueTool/bluetoothd); the mount side is '
+          'patches/xnu/dagu-bt-addon-mount.patch' % HOOK_TOML)
 
 
 def verify_stage(stage, expected=None):
@@ -1096,7 +963,7 @@ def verify_stage(stage, expected=None):
         gate_bluetoothd(stage / 'bluetoothd')
     for name, _identifier in names:
         run(['codesign', '--verify', '--strict', str(stage / name)])
-    for name, artifact in ADDON_ENTRIES:
+    for name, artifact, _mode in PRODUCT_FILES:
         staged = stage / name
         if staged.is_file():
             if staged.read_bytes() != (stage / artifact).read_bytes():
@@ -1117,14 +984,6 @@ def check(args):
         if stock is not None:
             check_signature_kept(REPO / stock['path'], stage / 'bluetoothd')
             print('check:   bluetoothd keeps the stock entitlements of %s' % stock['path'])
-    base = meta['addon']['base'] if meta.get('addon') else None
-    if meta.get('addon'):
-        output = REPO / meta['addon']['path']
-        if not output.is_file():
-            die('missing %s; re-run with --addon-only' % meta['addon']['path'])
-        entries = verify_addon(output, REPO / base if base else None, staged_entries(stage, products))
-        print('check:   %s entries match the staged binaries, base %s'
-              % (meta['addon']['path'], base))
     print('check:   %s match meta.json' % ', '.join(rel(stage / name) for name in products))
     for name in products:
         print('check:   %-16s %7d bytes  cdhash %s  sha256 %s'
@@ -1135,33 +994,9 @@ def check(args):
     return products
 
 
-def addon_only(args):
-    stage = Path(args.stage)
-    merged = verify_stage(stage)
-    check_sources()
-    base = pick_base(args.base_addon)
-    output = args.addon or default_addon_path(base)
-    entries = staged_entries(stage, merged)
-    merge_addon(base, output, entries)
-    meta_path = stage / 'meta.json'
-    if meta_path.is_file():
-        meta = json.loads(meta_path.read_text())
-    else:
-        meta = {'artifacts': merged}
-    meta['addon'] = {'path': rel(output), 'base': rel(base),
-                     'total': len(addon_module().read(output)),
-                     'entries': verify_addon(output, base, entries)}
-    meta.setdefault('trust', {})['argument'] = trust_argument(merged)
-    write_meta(stage, meta)
-    print('addon:   %s (base %s)' % (rel(output), rel(base)))
-    print('trust:   %s' % meta['trust']['argument'])
-    return meta
-
-
 def self_test(args):
-    """Host test: the pins hold, every product builds or patches and signs, the archive round-trips,
-    and the
-    gates refuse what they are supposed to refuse."""
+    """Host test: the pins hold, every product builds or patches and signs, the staged overlay matches,
+    and the gates refuse what they are supposed to refuse."""
     checks = 0
 
     def check(condition, message):
@@ -1173,7 +1008,6 @@ def self_test(args):
     check_sources()
     check_layout()
     check_sysctl()
-    base = pick_base(args.base_addon)
     sdk_path = sdk()
     stock = check_stock(args.bluetoothd, False)
     with tempfile.TemporaryDirectory(prefix='dagu-bt-self-') as directory:
@@ -1182,7 +1016,7 @@ def self_test(args):
         second, _ = build_products(work / 'two', sdk_path, stock)
 
         # 1. Deterministic: same sources, same SDK, same signature -> same bytes and CDHash.
-        for name, artifact in ADDON_ENTRIES:
+        for name, artifact, _mode in PRODUCT_FILES:
             if artifact not in first:
                 continue
             check((work / 'one' / artifact).read_bytes() == (work / 'two' / artifact).read_bytes(),
@@ -1224,26 +1058,15 @@ def self_test(args):
         check(not table or cases.get('21H461', 0) >= HOST_TEST_MINIMUM_CASES,
               '21H461 host test cases')
 
-        # 4. The addon round-trips, keeps every other entry, and is reproducible.
-        entries = staged_entries(work / 'one', first)
-        addon = work / 'addon.bin'
-        merge_addon(base, addon, entries)
-        verify_addon(addon, base, entries)
-        again = work / 'addon2.bin'
-        merge_addon(base, again, entries)
-        check(addon.read_bytes() == again.read_bytes(), 'second merge is byte-identical')
-        for name, mode, _body in entries:
-            check(mode == 0o755, '%s is not 0755' % name)
-        hashes = trust_argument(first).split('=', 1)[1].split()
-        check(len(hashes) == len(entries) and all(len(value) == 40 for value in hashes),
-              'GPU_EXTRA_CDHASH does not carry one 20-byte hash per entry')
-        module = addon_module()
-        base_entries = {name: (mode, body) for name, mode, body in module.read(base)}
-        merged = {name: (mode, body) for name, mode, body in module.read(addon)}
-        for name in ADDON_ENTRIES:
-            base_entries.pop(name[0], None)
-            merged.pop(name[0], None)
-        check(merged == base_entries, 'other addon entries untouched')
+        # 4. The staged overlay holds exactly the shipped products, at 0755, byte for byte.
+        for name, artifact, mode in PRODUCT_FILES:
+            if artifact not in first:
+                continue
+            staged = work / 'one' / name
+            check(staged.is_file(), '%s is not staged' % name)
+            check(staged.stat().st_mode & 0o777 == mode, '%s is not 0%o' % (name, mode))
+            check(staged.read_bytes() == (work / 'one' / artifact).read_bytes(),
+                  '%s differs from the top-level %s' % (name, artifact))
 
         # 5. --check refuses a tampered artifact.
         broken = work / 'broken'
@@ -1258,7 +1081,7 @@ def self_test(args):
             failed = True
         check(failed, '--check accepts a tampered dylib')
 
-        # 6. The layout pin refuses an edited header (a pinned address moved by eight bytes).
+        # 5. The layout pin refuses an edited header (a pinned address moved by eight bytes).
         edited = work / 'qbt_ios17_layout.h'
         edited.write_bytes(LAYOUT.read_bytes().replace(
             b'#define QBT_STATE 0x100947f00ULL', b'#define QBT_STATE 0x100947f08ULL'))
@@ -1269,7 +1092,7 @@ def self_test(args):
             failed = True
         check(failed, 'a moved QBT_STATE is accepted')
 
-        # 7. The sysctl gate refuses a renamed oid on either side of the contract.
+        # 6. The sysctl gate refuses a renamed oid on either side of the contract.
         bluetool_copy = work / 'BlueTool.c'
         bluetool_copy.write_text((USERLAND / 'BlueTool.c').read_text().replace(
             'kern.qbt_power_on', 'kern.qbt_poweron'))
@@ -1292,24 +1115,7 @@ def self_test(args):
             failed = True
         check(failed, 'a renamed sysctl in DaguBtSkCore.h is accepted')
 
-        # 8. The addon gate refuses an archive whose payload was tampered with.
-        files = module.read(addon)
-        tampered = []
-        for name, mode, body in files:
-            if name == 'bt-bin/BlueTool':
-                body = bytes(body[:len(body) // 2] + bytes([body[len(body) // 2] ^ 0xFF])
-                             + body[len(body) // 2 + 1:])
-            tampered.append((name, mode, body))
-        broken_addon = work / 'broken-addon.bin'
-        module.write(broken_addon, tampered)
-        failed = False
-        try:
-            verify_addon(broken_addon, base, entries)
-        except SystemExit:
-            failed = True
-        check(failed, 'a tampered archive entry is accepted')
-
-        # 9. The stock gate is not fooled by a different bluetoothd.
+        # 8. The stock gate is not fooled by a different bluetoothd.
         if stock:
             wrong = work / 'wrong-bluetoothd'
             data = bytearray((REPO / stock['path']).read_bytes())
@@ -1329,7 +1135,7 @@ def self_test(args):
                 failed = True
             check(failed, 'the unpatched stock bluetoothd passes the patch gate')
 
-        print('self-test: %d checks passed (build, sign, addon, host test, negative cases)'
+        print('self-test: %d checks passed (build, sign, host test, negative cases)'
               % checks)
     return checks
 
@@ -1340,18 +1146,9 @@ def main():
     parser.add_argument('--check', action='store_true',
                         help='verify the artifacts of a previous run (no compiler)')
     parser.add_argument('--self-test', action='store_true',
-                        help='host test: pins, builds, determinism, addon round-trip, refusals')
-    parser.add_argument('--addon-only', action='store_true',
-                        help='re-merge the staged binaries into the addon without compiling')
+                        help='host test: pins, builds, determinism, refusals')
     parser.add_argument('--stage', type=Path, default=STAGE,
                         help='output directory (default: %s)' % rel(STAGE))
-    parser.add_argument('--base-addon', type=Path,
-                        help='addon to extend (default: the newest of %s)'
-                             % ', '.join(BASE_PREFERENCE))
-    parser.add_argument('--addon', type=Path,
-                        help='merged archive path (default: <base>-bt-addon.bin beside the base)')
-    parser.add_argument('--no-addon', action='store_true',
-                        help='build and measure only; print the merge command')
     parser.add_argument('--bluetoothd', '--stock-bluetoothd', dest='bluetoothd', type=Path,
                         help='stock 21H461 /usr/sbin/bluetoothd: it re-derives the ABI pins and is '
                              'what bt-bin/bluetoothd is patched from (default: any mounted copy)')
@@ -1359,14 +1156,12 @@ def main():
                         help='fail when the stock bluetoothd cannot be checked (the patched '
                              'daemon then cannot be shipped either)')
     args = parser.parse_args()
-    if sum((args.check, args.self_test, args.addon_only)) > 1:
-        die('--check, --self-test and --addon-only are mutually exclusive')
+    if args.check and args.self_test:
+        die('--check and --self-test are mutually exclusive')
     if args.check:
         check(args)
     elif args.self_test:
         self_test(args)
-    elif args.addon_only:
-        addon_only(args)
     else:
         build(args)
 

@@ -50,7 +50,7 @@ job_key = "/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist"
 remove = ["com.apple.fairplayd", "com.apple.fairplayd.versioned", "com.apple.fairplayd.xpc"]
 assert_remaining = ["com.apple.unfreed"]
 
-# 新 job：字段与 scripts/dagu/dagu-wifi-userland.py:128-146 的 SUPPLICANT_JOB 逐键一致
+# 新 job：字段与 scripts/dagu/userland/dagu-wifi-userland.py:128-146 的 SUPPLICANT_JOB 逐键一致
 # （键序也一致：plistlib 按插入顺序序列化，顺序变了 CDHash 就变）。
 [[launchd.add_jobs]]
 key = "/System/Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist"

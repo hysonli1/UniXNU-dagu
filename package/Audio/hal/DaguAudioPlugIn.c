@@ -36,7 +36,7 @@
 
 #include "DaguAudioAbi.h"
 
-/* CFPlugInFactories key in hal/Info.plist; scripts/dagu/build-dagu-media-audio-hal.py asserts the
+/* CFPlugInFactories key in hal/Info.plist; scripts/dagu/userland/build-dagu-media-audio-hal.py asserts the
  * two stay byte-for-byte in sync. */
 #define DAGU_AUDIO_FACTORY_UUID "D8A6C3E4-5B27-4F19-9C8A-71F2B0E4D6A3"
 

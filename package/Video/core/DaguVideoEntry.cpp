@@ -576,10 +576,10 @@ BOOL EncServiceEnabled() { return (g_enc_enabled != 0u) ? TRUE : FALSE; }
 // ---------------------------------------------------------------------------
 // Kernel module entry
 // ---------------------------------------------------------------------------
-// Called exactly once from XNU's bsd/kern/bsd_init.c (via
-// patches/xnu/dagu-video-register.patch, right after dagu_platform_late_init()), on the boot
-// thread.  Video is a standalone module: this file is the only place that knows where it is
-// started, and package/Display/ carries no reference to it at all.
+// Called exactly once from the boot thread through XNU's bsd/kern/bsd_init.c:
+// patches/xnu/dagu-board-bsd-init.patch weak-calls dagu_board_init_run_bsd(), whose
+// DaguBoardInit manifest runs this as L3 "video" (prio 20), right after L3 "gpu_bringup".
+// Video is a standalone module: package/Display/ carries no reference to it at all.
 //
 // The call installs no OSMetaClass and takes neither sKextLock nor sStalledClassesLock, so it
 // cannot deadlock against kext loading the way a nested OSKextLoadKextWithIdentifier can.
@@ -605,10 +605,10 @@ extern "C" void dagu_video_module_init(void) {
   g_module_init_runs++;
 
 #if defined(KERNEL)
-  // Wave 4 W4-2 (D8-3, A1, A5): bsd_init calls this unconditionally before launchd via
-  // patches/xnu/dagu-video-register.patch. Dispatch L0_CORE (hw_mon_init) + L1_SOC
-  // (QcomAppsSmmu::Adopt) through the Layer-2 board init manifest when linked, falling back
-  // to hw_mon_init() in standalone builds without the display/board archive.
+  // Wave 4 W4-2 (D8-3, A1, A5): bsd_init runs L0..L3 before launchd through the single board
+  // hook (patches/xnu/dagu-board-bsd-init.patch -> dagu_board_init_run_bsd), so L0/L1 are
+  // already ran when Video's L3 hook executes and this dispatch is an idempotent no-op.
+  // It still matters for the standalone path (no board archive): fall back to hw_mon_init().
   if (dagu_board_init_run_early) dagu_board_init_run_early(); else hw_mon_init();
   RegisterVideoMonitorNodes();
 #endif

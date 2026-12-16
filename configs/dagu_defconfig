@@ -10,8 +10,9 @@ CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
 # ABL on this board (HCE=1, request list at 0x993AF000).
 CONFIG_XNU_NATIVE_UFS=y
 # Wave 2 single container: package/UfsDisk (15 objects, built by scripts/dagu/dagu-ufs-disk.py from
-# scripts/dagu/dagu.mk) replaces the legacy three-container driver. package/NativeUfs/ stays in the
-# tree byte-identical; rolling back is: restore the libNativeUfs.a line below, comment this one, and
+# scripts/dagu/dagu.mk) replaces the legacy three-container driver, now archived at
+# package/_NO_USE/NativeUfs/ (its build script: package/_NO_USE/scripts/dagu-ufs-native.py).
+# Rolling back is: git mv it back, restore the libNativeUfs.a line below, comment this one, and
 # flip the two includes in scripts/dagu/dagu.mk back.
 # CONFIG_XNU_NATIVE_UFS_ARCHIVE="{tree}/build/dagu/libNativeUfs.a"
 CONFIG_XNU_NATIVE_UFS_ARCHIVE="{tree}/build/dagu/libUfsDisk.a"

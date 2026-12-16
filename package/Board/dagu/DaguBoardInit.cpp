@@ -28,6 +28,9 @@ extern "C" VOID dagu_bt_probe_init(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_wifi_phase_a_init(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_power_halt_restart_init(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_gpu_late_start(VOID) __attribute__((weak_import));
+extern "C" VOID native_source_storage_start(VOID) __attribute__((weak_import));
+extern "C" VOID dagu_platform_late_init(VOID) __attribute__((weak_import));
+extern "C" VOID dagu_video_module_init(VOID) __attribute__((weak_import));
 #endif
 
 namespace {
@@ -55,6 +58,15 @@ VOID RegisterManifest(const DaguBoardInitHooks *hooks)
 
         /* DAGU_INIT_L1_SOC — A5 & R2: adopt Apps SMMU and lock firmware translating banks. */
         { "apps_smmu_adopt", DAGU_INIT_L1_SOC,         10u,  hooks->apps_smmu_adopt, DAGU_INIT_FLAG_NONE     },
+
+        /* DAGU_INIT_L2_STORAGE — publish the native UFS storage classes before the root wait
+         * needs them (formerly a direct weak call in bsd_init.c after vfsinit()). */
+        { "ufs_storage",     DAGU_INIT_L2_STORAGE,      10u,  hooks->ufs_storage,     DAGU_INIT_FLAG_OPTIONAL },
+
+        /* DAGU_INIT_L3_EARLY_SERVICES — GPU bring-up service registration, then the independent
+         * Video module (formerly two direct weak calls in bsd_init.c right after storage start). */
+        { "gpu_bringup",     DAGU_INIT_L3_EARLY_SERVICES, 10u, hooks->gpu_bringup,    DAGU_INIT_FLAG_OPTIONAL },
+        { "video",           DAGU_INIT_L3_EARLY_SERVICES, 20u, hooks->video,          DAGU_INIT_FLAG_OPTIONAL },
 
         /* DAGU_INIT_L4_PERIPHERALS — exact proven cold-boot sequence.
          * A3: sensors stages DaguSensorHid serially before its poll thread; battery probes at prio 65
@@ -88,7 +100,7 @@ extern "C" VOID dagu_board_init_set_hooks_for_test(const DaguBoardInitHooks *hoo
         const DaguBoardInitHooks empty = {
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            nullptr
+            nullptr, nullptr, nullptr, nullptr
         };
         gHostHooks = empty;
         return;
@@ -105,6 +117,9 @@ extern "C" VOID dagu_board_init_register_all(VOID)
     DaguBoardInitHooks hooks;
     hooks.monitor         = hw_mon_init;
     hooks.apps_smmu_adopt = daguAppsSmmuAdoptHook;
+    hooks.ufs_storage     = native_source_storage_start;
+    hooks.gpu_bringup     = dagu_platform_late_init;
+    hooks.video           = dagu_video_module_init;
     hooks.keystore        = native_keystore_probe;
     hooks.backlight       = dagu_backlight_probe;
     hooks.usb_debug       = dagu_usb_debug_probe;
@@ -126,6 +141,12 @@ extern "C" VOID dagu_board_init_run_early(VOID)
 {
     dagu_board_init_register_all();
     (void)dagu_init_run_range(DAGU_INIT_L0_CORE, DAGU_INIT_L1_SOC);
+}
+
+extern "C" VOID dagu_board_init_run_bsd(VOID)
+{
+    dagu_board_init_register_all();
+    (void)dagu_init_run_range(DAGU_INIT_L0_CORE, DAGU_INIT_L3_EARLY_SERVICES);
 }
 
 extern "C" VOID dagu_board_init_run_peripherals(VOID)

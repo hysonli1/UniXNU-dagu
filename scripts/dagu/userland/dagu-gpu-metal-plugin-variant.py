@@ -12,7 +12,7 @@ This wrapper runs the unmodified framework script with two changes, both in the
 `subprocess.run` hook:
 
  1. The `build-adreno-metal-bridge.py` call is skipped, because
-    `scripts/dagu/dagu-gpu-metal-bridge-variant.py` already produced that artifact (pinned
+    `scripts/dagu/userland/dagu-gpu-metal-bridge-variant.py` already produced that artifact (pinned
     plus `patches/dagu-gpu-metal2vulkan-floor-a6xx.patch`).
  2. Every `NativeBridgeMetalFrontend.mm` argument (the bundle's compile line) is replaced by
     `build/dagu-plugin/NativeBridgeMetalFrontend.mm`, a staged copy of the framework's file with
@@ -44,7 +44,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]  # scripts/dagu/<name>.py -> device repository
+ROOT = Path(__file__).resolve().parents[3]  # scripts/dagu/userland/<name>.py -> device repository
 FRAMEWORK = Path(os.environ.get('UNIXNU_ROOT', ROOT.parent / 'UniXNU')).resolve()
 PLUGIN_SCRIPT = FRAMEWORK / 'scripts/build-adreno-metal-plugin.py'
 BRIDGE_ARTIFACT = FRAMEWORK / 'build/adreno-metal-bridge/ios/libadreno_metal_bridge.a'
@@ -202,7 +202,7 @@ def main() -> int:
     if not PLUGIN_SCRIPT.is_file():
         raise SystemExit(f'framework plugin script missing: {PLUGIN_SCRIPT}')
     if not BRIDGE_ARTIFACT.is_file():
-        raise SystemExit('bridge variant missing: run scripts/dagu/dagu-gpu-metal-bridge-variant.py first\n'
+        raise SystemExit('bridge variant missing: run scripts/dagu/userland/dagu-gpu-metal-bridge-variant.py first\n'
                          f'expected: {BRIDGE_ARTIFACT}')
 
     bridge_meta = BRIDGE_ARTIFACT.with_suffix('.a.json')
@@ -210,7 +210,7 @@ def main() -> int:
     if meta.get('identity', {}).get('device_patch') != 'dagu-gpu-metal2vulkan-floor-a6xx.patch':
         raise SystemExit(
             'bridge artifact is NOT the device floor-patched variant (would fail runtime floor on A650)!\n'
-            f'run scripts/dagu/dagu-gpu-metal-bridge-variant.py first; saw {bridge_meta}: {meta.get("identity")}'
+            f'run scripts/dagu/userland/dagu-gpu-metal-bridge-variant.py first; saw {bridge_meta}: {meta.get("identity")}'
         )
     staged = stage_frontend()
     real_run = subprocess.run

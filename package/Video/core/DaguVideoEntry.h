@@ -10,11 +10,12 @@
  * console must answer every command it already owns on a build without this archive.
  *
  * VIDEO IS A STANDALONE MODULE
- *   dagu_video_module_init() is called directly from XNU's bsd/kern/bsd_init.c, right after
- *   dagu_platform_late_init(), through patches/xnu/dagu-video-register.patch.  Nothing in
- *   package/Display/ references this archive any more: the Video module owns its own entry
- *   point, takes no IOKit class, takes no sKextLock/sStalledClassesLock and does not depend
- *   on Display, Storage or the GPU having run first.  The companion optional entry point
+ *   dagu_video_module_init() is reached from XNU's bsd/kern/bsd_init.c through the single
+ *   board hook patches/xnu/dagu-board-bsd-init.patch -> dagu_board_init_run_bsd(): the
+ *   DaguBoardInit manifest runs it as L3 "video" (prio 20), right after L3 "gpu_bringup".
+ *   Nothing in package/Display/ references this archive any more: the Video module owns its
+ *   own entry point, takes no IOKit class, takes no sKextLock/sStalledClassesLock and does
+ *   not depend on Display, Storage or the GPU having run first.  The companion optional entry point
  *   dagu_video_service_publish() (weak, defined by M2 Wave 2's AppleD5500 IOService) is
  *   called by this module after a successful opt-in bring-up, so the service publishes
  *   itself without this file ever knowing about IOKit.

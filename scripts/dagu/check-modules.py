@@ -220,9 +220,14 @@ def check_board_scripts(device: Path, board: dict) -> list[str]:
 # --------------------------------------------------------------------------------------
 
 def check_script_syntax(device: Path) -> int:
-    """Check b: compile every scripts/dagu/*.py in memory (never writes __pycache__)."""
+    """Check b: compile every scripts/dagu/**/*.py in memory (never writes __pycache__).
+
+    Recursive on purpose: the hand-run userland/GPU builders live in scripts/dagu/userland/,
+    and tests/ carries the host-side suites; a rename that breaks their syntax must fail here
+    even though board.toml never names them.
+    """
     script_dir = device / "scripts" / "dagu"
-    scripts = sorted(script_dir.glob("*.py"))
+    scripts = sorted(path for path in script_dir.rglob("*.py") if "__pycache__" not in path.parts)
     if not scripts:
         raise Failure(f"no python scripts under {script_dir}")
     broken = []
@@ -347,8 +352,10 @@ def check_dagu_mk(device: Path, board: dict) -> None:
     if missing_mk:
         raise Failure(f"dagu.mk includes missing build.mk for: {', '.join(missing_mk)}")
 
+    # `_NO_USE` is the archive for retired implementations (e.g. the legacy NativeUfs driver);
+    # it has no build.mk and must not count as a module directory.
     pkg_dirs = sorted(p.name for p in (device / "package").iterdir()
-                      if p.is_dir() and not p.name.startswith("."))
+                      if p.is_dir() and not p.name.startswith(".") and p.name != "_NO_USE")
     no_mk = [d for d in pkg_dirs if not (device / "package" / d / "build.mk").is_file()]
     if no_mk:
         raise Failure(f"top-level package/ dir(s) without build.mk: {', '.join(no_mk)}")

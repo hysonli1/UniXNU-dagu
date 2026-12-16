@@ -12,7 +12,7 @@ dst = "wifi-bin/dagu-diagd"
 src = "build/dagu-diag/dagu-diagd"
 mode = 0o755
 
-# 字段与 scripts/dagu/dagu-diag-userland.py:93-105 的 DAEMON_JOB 逐键一致（键序即 CDHash 序）。
+# 字段与 scripts/dagu/userland/dagu-diag-userland.py:93-105 的 DAEMON_JOB 逐键一致（键序即 CDHash 序）。
 # RunAtLoad = false + KeepAlive.PathState：只有 /var/mobile/Media/diag/enable 存在时才起。
 [[launchd.add_jobs]]
 key = "/System/Library/LaunchDaemons/org.unixnu.dagu-diagd.plist"

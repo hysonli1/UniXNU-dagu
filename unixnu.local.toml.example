@@ -1,4 +1,0 @@
-# Local build configuration (gitignored)
-[build]
-# Route build outputs to the device repository
-out = "../UniXNU-dagu/out"

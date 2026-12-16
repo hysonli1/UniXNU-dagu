@@ -38,7 +38,7 @@ PAGE_SIZE = 4096
 DEFAULT_TARGET = "arm64-apple-ios17.0"
 
 HERE = Path(__file__).resolve()
-ROOT = HERE.parents[2]
+ROOT = HERE.parents[3]  # scripts/dagu/userland/<name>.py -> device repository
 if not (ROOT / "package/Audio/board/DaguAudioAbi.h").is_file():
     # Invoked from a build tree through a symlink: the device checkout is exported there.
     device = os.environ.get("UNIXNU_DEVICE")

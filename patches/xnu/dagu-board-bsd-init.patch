@@ -1,0 +1,35 @@
+# dagu: single board-level early boot hook in bsd_init.c (replaces three per-driver calls)
+#
+# Before this patch, three separate dagu patches each inserted one weak call right after
+# vfsinit() in bsd_init.c, in series order:
+#     dagu-ufs-storage-runtime.patch   -> native_source_storage_start()   (L2 ufs_storage)
+#     dagu-gpu-bringup-register.patch  -> dagu_platform_late_init()       (L3 gpu_bringup)
+#     dagu-video-register.patch        -> dagu_video_module_init()        (L3 video)
+# They are now unified into package/Board/dagu/DaguBoardInit.cpp, which owns the whole
+# L0..L3 early-boot manifest (package/Common/init/DaguInitTable.h) and is registered and
+# executed by dagu_board_init_run_bsd():
+#     L0_CORE           prio 10  hwmon           -> hw_mon_init
+#     L1_SOC            prio 10  apps_smmu_adopt -> QcomAppsSmmu::Adopt()
+#     L2_STORAGE        prio 10  ufs_storage     -> native_source_storage_start
+#     L3_EARLY_SERVICES prio 10  gpu_bringup     -> dagu_platform_late_init
+#     L3_EARLY_SERVICES prio 20  video           -> dagu_video_module_init
+# Adding an early driver no longer needs an XNU patch: extend DaguBoardInit's manifest.
+#
+# Weak import: the kernel still boots when libDaguBoard.a (or any optional archive it
+# calls) is absent; `&dagu_board_init_run_bsd` folds the call away to nothing.
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -791,6 +791,12 @@
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
++	/* UniXNU dagu: one board-level early boot hook. DaguBoardInit runs the storage start,
++	 * GPU bring-up registration and Video module init as L0..L3 of its own manifest
++	 * (see package/Board/dagu/DaguBoardInit.h); weak, so the kernel works without them. */
++	extern void dagu_board_init_run_bsd(void) __attribute__((weak_import));
++	if (&dagu_board_init_run_bsd)
++		dagu_board_init_run_bsd();
+ #if DEVELOPMENT || DEBUG
+ 	native_apfs_load_probe();
+ 	native_mobile_graphics_load_probe();

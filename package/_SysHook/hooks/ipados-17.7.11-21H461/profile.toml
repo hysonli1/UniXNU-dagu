@@ -28,7 +28,7 @@ payload_fat_mib = 160
 
 # ---------------------------------------------------------------------------------------------
 # launchd 缓存（/System/Library/xpc/launchd.plist）——composer 独占所有权。
-# stock 的 sha256/CDHash/ident/version/flags/runtime 逐字取自 scripts/dagu/dagu-wifi-userland.py:
+# stock 的 sha256/CDHash/ident/version/flags/runtime 逐字取自 scripts/dagu/userland/dagu-wifi-userland.py:
 # 116-126；写入前会用本脚本内置的 build_detached_codesig(page_shift=12) 重算 CDHash 自证。
 [launchd_cache]
 stock_plist = "build/dagu-wifi/stock-launchd.plist"

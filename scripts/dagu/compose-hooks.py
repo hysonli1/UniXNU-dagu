@@ -177,7 +177,7 @@ def validate_addon(blob, entries):
 
 
 # --------------------------------------------------------------------------------------------------
-# launchd 缓存的 detached CodeDirectory（规范逐字复用 dagu-wifi-userland.py:308-343）。
+# launchd 缓存的 detached CodeDirectory（规范逐字复用 scripts/dagu/userland/dagu-wifi-userland.py:308-343）。
 # --------------------------------------------------------------------------------------------------
 def build_detached_codesig(data, ident, *, version, flags, page_shift=12, runtime=0):
     req_blob = struct.pack('>III', 0xFADE0C01, 12, 0)

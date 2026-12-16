@@ -5,7 +5,7 @@
  * bluetoothd (non-PAC). Adapted from UniXNU QcaBluetooth/userland/Type0.c.
  * Ported unchanged to UniXNU-dagu: it publishes against the same iPadOS 17.7.11 (21H461)
  * stock arm64 bluetoothd this device boots, so its ABI stays pinned by qbt_ios17_layout.h
- * (scripts/dagu/dagu-bt-userland.py re-verifies that pin against /usr/sbin/bluetoothd);
+ * (scripts/dagu/userland/dagu-bt-userland.py re-verifies that pin against /usr/sbin/bluetoothd);
  * its peer BlueTool drives the kern.qbt_* transport registered by DaguBtSkywalk.cpp. */
 #include <stdbool.h>
 #include <stddef.h>

@@ -11,7 +11,8 @@
 #      PAS regions, SPMI PPIDs, RPMh rails and reserved memory.
 #   2. tests/board_init_test.cpp in strict C++20 (+ ASan/UBSan), linked with DaguBoardInit.cpp
 #      (-DDAGU_BOARD_INIT_HOST_TEST=1) + package/Common/init/DaguInitTable.cpp, proving exact
-#      L0->L1->L4->L6 execution order, idempotency, optional weak-import omission, and A1/A2/A3/A5/D8-3.
+#      L0->L1->L2->L3->L4->L6 execution order through run_bsd()/run_peripherals()/run_late_gpu(),
+#      idempotency, optional weak-import omission, and A1/A2/A3/A5/D8-3.
 #   3. Plain C11 probe (-std=c11 -Wall -Wextra -Werror) including all 5 map headers + DaguBoardInit.h
 #      to guarantee C ABI and C-unit compatibility.
 #   4. Zero static constructor gate (nm -a + otool -l __mod_init_func + macho_gate.py) on BOTH a C++20
@@ -122,8 +123,8 @@ int main(void)
     if (ARRAY_SIZE(kDaguReservedMemory) != DAGU_BOARD_RESERVED_MEM_COUNT) return 10;
     if (daguBoardPinPhys(&kDaguBoardPins[0]) != 0x0F18B000ULL) return 11;
     if (daguBoardSmmuStreamsOverlap(0x0820u, 0x0402u, 0x0821u, 0x0400u) != FALSE) return 12;
-    if (DAGU_BOARD_INIT_HOOK_COUNT != 15u) return 13;
-    if (sizeof(DaguBoardInitHooks) != 15u * sizeof(DaguInitFn)) return 14;
+    if (DAGU_BOARD_INIT_HOOK_COUNT != 18u) return 13;
+    if (sizeof(DaguBoardInitHooks) != 18u * sizeof(DaguInitFn)) return 14;
     return 0;
 }
 PROBE
@@ -186,6 +187,7 @@ macho_gate.assert_no_ctors(obj, "DaguBoardInit production TU")
 macho_gate.assert_required_symbols(obj, [
     "dagu_board_init_register_all",
     "dagu_board_init_run_early",
+    "dagu_board_init_run_bsd",
     "dagu_board_init_run_peripherals",
     "dagu_board_init_run_late_gpu",
 ])

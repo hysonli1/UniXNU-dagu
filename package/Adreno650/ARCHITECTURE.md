@@ -144,8 +144,9 @@ package/Adreno650/
 boot arg: gpu-addon=1 … dagu-gpu-start=1        (board.toml；关键项必须靠前)
         │
         ▼
-bsd_init.c 在 vfsinit() 之后 weak 调用 dagu_platform_late_init()
-（设备层补丁 patches/xnu/dagu-gpu-bringup-register.patch；存储驱动里没有任何 GPU 引用）
+bsd_init.c 在 vfsinit() 之后 weak 调用 dagu_board_init_run_bsd()，其 L3 gpu_bringup 钩子
+再调 dagu_platform_late_init()（设备层补丁 patches/xnu/dagu-board-bsd-init.patch；
+钩子清单在 package/Board/dagu/DaguBoardInit；存储驱动里没有任何 GPU 引用）
         ▼
 package/Adreno650/kernel/DaguGpuBringUpService.cpp   dagu_platform_late_init()
         │  只登记：gIOCatalogue->addDrivers({IOClass=DaguGpuBringUpService,
@@ -528,7 +529,9 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 **执行时机**：`DaguGpuBringUpService::start()`（IOKit）只初始化日志掩码即返回，bring-up 由
 `dagu_gpu_late_start()` 在 `native_legacy_display_late_probe()` 末尾同步执行（`v104`，§1.1）；中性钩子只做
 `gIOCatalogue->addDrivers`。
-**触发源**：`patches/xnu/dagu-gpu-bringup-register.patch` 让 `bsd_init.c` 在 `vfsinit()` 之后 weak 调用。
+**触发源**：`patches/xnu/dagu-board-bsd-init.patch` 让 `bsd_init.c` 在 `vfsinit()` 之后 weak 调用
+`dagu_board_init_run_bsd()`，其中 `L3 gpu_bringup` 钩子（`package/Board/dagu/DaguBoardInit.cpp`）再调
+`dagu_platform_late_init()`。
 
 验收：`ar t libShengUfs.a | grep -c "A650|DaguGpu|AGX|PlatformLate"` → `0`；`kernel.macho` 里
 `dagu_platform_late_init`/`dagu_gpu_start_run`/`A650BoArena…` 均存在（force_load 生效）。

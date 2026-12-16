@@ -10,6 +10,13 @@
  *   DAGU_INIT_L1_SOC:
  *     prio 10   "apps_smmu_adopt" -> QcomAppsSmmu::Adopt()          [A5 & R2, mandatory]
  *
+ *   DAGU_INIT_L2_STORAGE:
+ *     prio 10   "ufs_storage"      -> native_source_storage_start    [optional/weak]
+ *
+ *   DAGU_INIT_L3_EARLY_SERVICES:
+ *     prio 10   "gpu_bringup"      -> dagu_platform_late_init        [optional/weak]
+ *     prio 20   "video"            -> dagu_video_module_init         [optional/weak]
+ *
  *   DAGU_INIT_L4_PERIPHERALS (exact proven cold-boot sequence):
  *     prio 10   "keystore"        -> native_keystore_probe          [optional/weak]
  *     prio 20   "backlight"       -> dagu_backlight_probe           [optional/weak]
@@ -46,9 +53,9 @@
 extern "C" {
 #endif
 
-#define DAGU_BOARD_INIT_HOOK_COUNT ((UINT32)15u)
+#define DAGU_BOARD_INIT_HOOK_COUNT ((UINT32)18u)
 
-/* Idempotently register all 15 dagu board hooks (L0, L1, L4, L6) into DaguInitTable via
+/* Idempotently register all 18 dagu board hooks (L0, L1, L2, L3, L4, L6) into DaguInitTable via
  * dagu_init_register_table(). Safe to call multiple times or before IOWorkLoop exists (R4). */
 VOID dagu_board_init_register_all(VOID);
 
@@ -56,19 +63,30 @@ VOID dagu_board_init_register_all(VOID);
  * Idempotent: safe to invoke from bsd_init / DaguVideoEntry before launchd (A1, A5, D8-3). */
 VOID dagu_board_init_run_early(VOID);
 
+/* Register all hooks and execute L0_CORE..L3_EARLY_SERVICES in strict order (the XNU bsd_init.c
+ * dagu-board-bsd-init.patch entry point, right after vfsinit()):
+ *   L0 hwmon -> L1 apps_smmu_adopt -> L2 ufs_storage -> L3 gpu_bringup -> L3 video.
+ * This is the single early-boot hand-off point that replaced the former per-driver bsd_init.c calls.
+ * Idempotent: once run, every later run_* entry point skips L0..L3 automatically. */
+VOID dagu_board_init_run_bsd(VOID);
+
 /* Register all hooks and execute L0_CORE..L4_PERIPHERALS.
- * Because DaguInitTable is single-execution, L0/L1 are no-ops if dagu_board_init_run_early()
- * already ran, and still execute first if called standalone. */
+ * Because DaguInitTable is single-execution, L0..L3 are no-ops if dagu_board_init_run_bsd() (or
+ * run_early()) already ran, so this reduces to "only the 12 L4 peripherals"; when called standalone
+ * it still executes L0..L4 in strict order. */
 VOID dagu_board_init_run_peripherals(VOID);
 
 /* Register all hooks and execute L6_LATE_GPU (dagu_gpu_late_start).
  * Must be called strictly after all display and sensor preModLoad/postModLoad staging (A2). */
 VOID dagu_board_init_run_late_gpu(VOID);
 
-/* Full 15-hook table shape; used internally for manifest registration and exposed for host tests. */
+/* Full 18-hook table shape; used internally for manifest registration and exposed for host tests. */
 typedef struct DaguBoardInitHooks {
     DaguInitFn monitor;            /* L0 prio 10  "hwmon"           (D8-3) */
     DaguInitFn apps_smmu_adopt;    /* L1 prio 10  "apps_smmu_adopt" (A5/R2) */
+    DaguInitFn ufs_storage;        /* L2 prio 10  "ufs_storage" */
+    DaguInitFn gpu_bringup;        /* L3 prio 10  "gpu_bringup" */
+    DaguInitFn video;              /* L3 prio 20  "video" */
     DaguInitFn keystore;           /* L4 prio 10  "keystore" */
     DaguInitFn backlight;          /* L4 prio 20  "backlight" */
     DaguInitFn usb_debug;          /* L4 prio 30  "usb_debug" */

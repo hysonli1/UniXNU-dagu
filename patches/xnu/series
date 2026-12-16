@@ -15,15 +15,10 @@ arch:../../../patches/xnu/sheng-platform-power.patch
 arch:../../../patches/xnu/zzz-boot-progress.patch
 dagu-display-video-physical.patch
 dagu-log-kprintf-panic.patch
-dagu-ufs-storage-runtime.patch
-dagu-gpu-bringup-register.patch
-dagu-video-register.patch
+dagu-board-bsd-init.patch
 dagu-syshook-mount.patch
-dagu-lockdown-trace.patch
-dagu-death-report.patch
-dagu-procdiag-export.patch
-dagu-filecat-export.patch
-dagu-data-mount-wait.patch
+usb-console/dagu-procdiag-export.patch
+usb-console/dagu-filecat-export.patch
 dagu-premodload-lock-order.patch
 dagu-single-apfs-mount.patch
 dagu-staged-apps-mount.patch
@@ -57,9 +52,13 @@ dagu-staged-apps-mount.patch
 #     （非 panic 的 Debugger）、dagu_halt_flush（由 machine_routines.c 的 halt_all_cpus
 #     在 "MACH Reboot"/"CPU halted" 之后、PEHaltRestart 之前调用）。phase 递增：
 #     panic=2、SavePanicInfo=3、halt=4，后写覆盖先写。
-# dagu-ufs-storage-runtime.patch (14 行)
-#     vfsinit 之后调用 native_source_storage_start()，让手工注册的存储类在 root wait
-#     需要它们之前就位。
+# dagu-board-bsd-init.patch (6 行新增)
+#     vfsinit() 之后调用唯一的弱符号 dagu_board_init_run_bsd()，由 package/Board/dagu/DaguBoardInit
+#     的 L0..L3 注册表按序执行：L0 hwmon -> L1 apps_smmu_adopt -> L2 ufs_storage（原
+#     native_source_storage_start，让手工注册的存储类在 root wait 之前就位）-> L3 gpu_bringup
+#     （原 dagu_platform_late_init，GPU bring-up 服务注册）-> L3 video（原 dagu_video_module_init）。
+#     2026-12-17 由 dagu-ufs-storage-runtime / dagu-gpu-bringup-register / dagu-video-register
+#     三条补丁合并而来；后续新增早启驱动只改 DaguBoardInit 清单，不再改 XNU。
 # dagu-syshook-mount.patch (134 行, 只动 kern_exec.c)
 #     SysHook Phase 1：把原来的 4 条 dagu-*-mount.patch（audio HAL / lockdown pair-trust / Bluetooth
 #     userland / Wi-Fi supplicant+launchd cache，连同 10 个裸全局 dagu_*_{stage,status}）收口成唯一一条
@@ -82,27 +81,6 @@ dagu-staged-apps-mount.patch
 #     ⚠ 该块仍在 gpu-addon=1 早退之后，内核参数仍必须带 gpu-addon=1；单条 hook 的开关改由 manifest
 #     的 boot_arg 列 / syshook-skip=<name> 控制（不再需要 audio-addon/bt-addon/wifi-addon）。
 
-# dagu-lockdown-trace.patch (117 行, 只动 kern/uipc_syscalls.c)
-#     v32 测量：bind(2)/listen(2)/accept(2) 入口各一行 kprintf，回答「62078 与
-#     /var/run/lockdown.sock 的 listener 是谁的、有没有人 accept」。门控写死，只为 lockdown
-#     目标打印，普通启动日志不增长：
-#       AF_INET 且 ntohs(sin_port)==62078，或 AF_UNIX 且 sun_path 含 "lockdown"
-#     行格式（固定字段，便于 grep）：[lockdtrace] %s pid=%d fam=%d port=%d path=%s fd=%d
-#     %s ∈ bind|listen|accept。bind 失败也打印（那正是「回退 bind 撞 EADDRINUSE」的现场）。
-#     listen/accept 用 sock_getsockname()（bsd/kern/kpi_socket.c，镜像内已有 _sock_getsockname）
-#     取自身 local address，调用点在 syscall 入口、本文件取任何锁之前，故不重排它的锁序；
-#     探针自身不加锁、不改返回值/errno/socket 状态。
-#     三处位置（本树）：bind uipc_syscalls.c:477、listen :517、accept_nocancel :588；
-#     accept(2) 自身（:715）只是转调 accept_nocancel()，故只在唯一实现里打一次，不重复。
-#     依赖 dagu-log-kprintf-panic.patch 打开的 RELEASE kprintf 通道，`log` 回放 msgbuf 可见。
-#     自证：strings kernel.macho | grep lockdtrace。
-# dagu-death-report.patch (48 行, 只动 kern/kern_exit.c 与 kern/kern_sig.c；原提交 42f43dd)
-#     v32 重新纳入：lockdownd 的 main 四个失败门都是 _os_crash() + brk，进程会变僵尸但仍留在
-#     allproc、proc_name() 照样命中，所以「pid 72 存活」不能证明没崩。本补丁让内核自己说出死因：
-#       psignal(): [dagu] sig pid=%d ppid=%d sig=%d comm=%s（限 SIGABRT/SEGV/BUS/ILL/TRAP/KILL）
-#       exit_with_reason(): [dagu] exit pid=%d comm=%s status=%#x sig=%d code=%d reason=%d:%#x
-#                        （限 p_ppid==1，即 launchd 的子进程）
-#     两处各自限 200 行/启动，普通启动日志不增长。自证：strings kernel.macho | grep "\[dagu\] sig"。
 # dagu-procdiag-export.patch (393 行, 只动 kern/proc_info.c；DAGU_PROCDIAG_VERSION=5)
 #     v32 建立、v33 扩充：给 USB 控制台只读的「内核缓冲」版本 proc-info 查询。proc_pidinfo()/
 #     proc_pidfdinfo() 在本文件里是 static（:148-149 的 `static int __attribute__((noinline))`

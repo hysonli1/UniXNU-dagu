@@ -26,7 +26,7 @@ Usage (host, macOS: needs an LLVM clang that accepts `-target arm64-apple-ios17.
     scripts/dagu/build-dagu-ath11k-wifi.py --verify-only
 
 Nothing here writes outside build/dagu-wifi. The archive is a build input for
-scripts/dagu/dagu-wifi-userland.py, which packages the userland overlay.
+scripts/dagu/userland/dagu-wifi-userland.py, which packages the userland overlay.
 """
 from __future__ import annotations
 

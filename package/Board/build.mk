@@ -10,6 +10,7 @@ SRCS                 := dagu/DaguBoardInit.cpp dagu/DaguBoardCmds.cpp
 FLAGS_DaguBoardCmds  := $(BOARD_CMD_FLAGS)
 
 EXPORTS := dagu_board_init_register_all dagu_board_init_run_early \
-           dagu_board_init_run_peripherals dagu_board_init_run_late_gpu \
+           dagu_board_init_run_bsd dagu_board_init_run_peripherals \
+           dagu_board_init_run_late_gpu \
            dagu_board_cmds_register_all
 include $(BUILD_MODULE)

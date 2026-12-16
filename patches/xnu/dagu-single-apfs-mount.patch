@@ -142,7 +142,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  }
  /* The device answers MobileGestalt cached while the display gamut was P3: removed so they are worked out again from the device tree
   * (now sRGB). 0 removed, ENOENT none there (already regenerated or never made). */
-@@ -8105,7 +8157,28 @@
+@@ -8105,8 +8157,29 @@
  	int error = EINVAL;
  	vnode_t data_root = NULLVP;
  	char device_path[64] = "/dev/md0";
@@ -171,8 +171,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +#elif defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
  	/* The typed provider supplies logical seed identity for both dense and
  	 * sparse media. A sparse disk has no contiguous logical-byte address. */
- 	{
-@@ -8324,7 +8397,10 @@
+ 	if (!native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, device_path,
+ 	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; goto done; }
+@@ -8307,7 +8380,10 @@
  	boot_progress_stage("SystemOS mount returned");
  	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
  #endif

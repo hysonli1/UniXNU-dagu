@@ -44,7 +44,7 @@
 extern "C" {
 /* DaguGpuEntry.cpp：唯一生产 GPU 启动入口（按 dagu-gpu-start=1 门控）。 */
 INT32 dagu_gpu_start_run(void);
-/* 平台晚期初始化入口（由 XNU dagu-gpu-bringup-register.patch 触发）。 */
+/* 平台晚期初始化入口（由 XNU dagu-board-bsd-init.patch -> DaguBoardInit L3 gpu_bringup 触发）。 */
 void dagu_platform_late_init(void);
 }
 

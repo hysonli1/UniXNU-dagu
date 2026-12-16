@@ -30,7 +30,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]  # scripts/dagu/<name>.py -> device repository
+ROOT = Path(__file__).resolve().parents[3]  # scripts/dagu/userland/<name>.py -> device repository
 FRAMEWORK = Path(os.environ.get('UNIXNU_ROOT', ROOT.parent / 'UniXNU')).resolve()
 TRANSLATOR = FRAMEWORK / '.cache/gpu-reference/metal2vulkan'
 PATCH = ROOT / 'patches/dagu-gpu-metal2vulkan-floor-a6xx.patch'

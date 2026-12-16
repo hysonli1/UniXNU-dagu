@@ -14,7 +14,7 @@
  * 内核侧出口（kern.hw_mon_read / kern.hw_mon_log）的文本转换全部在 diagd_core.c 里，
  * 那部分可以在 macOS host 上直接跑单测；本文件只做 socket / sysctl 与崩溃日志 JSON 转义。
  *
- * 构建：见 scripts/dagu/dagu-diag-userland.py（-target arm64-apple-ios17.0 -fobjc-arc）。
+ * 构建：见 scripts/dagu/userland/dagu-diag-userland.py（-target arm64-apple-ios17.0 -fobjc-arc）。
  */
 #import <Foundation/Foundation.h>
 
