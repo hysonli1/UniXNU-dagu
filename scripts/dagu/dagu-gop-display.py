@@ -98,8 +98,16 @@ HID_ABSTRACT_SLOTS = [180]        # newReportDescriptor: ___cxa_pure_virtual, ne
 # this candidate's own symbol table (the reference EXPECTED_HID_OWNED_SLOTS minus the vtable and
 # typeinfo pair, 17: this build has no pointer authentication, so the digitizer is an ordinary
 # OSObject subclass and the pair never appears).
-HID_SUBCLASS = 'DaguHidInput'
-HID_EXPECTED_OWNED_SLOTS = [0, 1, 7, 14, 86, 87, 111, 171, 173, 180]
+HID_SUBCLASS = 'DaguHidProbe'
+HID_EXPECTED_OWNED_SLOTS = [0, 1, 7, 180]
+HID_PROBE_SOURCE = '''#include <IOKit/hid/IOHIDDevice.h>
+class DaguHidProbe : public IOHIDDevice {
+    OSDeclareDefaultStructors(DaguHidProbe);
+public:
+    IOReturn newReportDescriptor(IOMemoryDescriptor **) const override { return kIOReturnUnsupported; }
+};
+OSDefineMetaClassAndStructors(DaguHidProbe, IOHIDDevice);
+'''
 
 # This board's patches against the GopFramebuffer sources, applied to a copy of the
 # component before it is compiled (apply_board_patches). Keep them in the device
@@ -812,22 +820,11 @@ def main():
     # the kernel records use for the same headers, so the archive compiles against the same
     # declarations the kernel links against.
     pkg_dir = common_dir.parent
-    qcom_pkg = pkg_dir / 'qcom'
-    board_dir = pkg_dir / 'board/dagu'
-    board_init = board_dir / 'DaguBoardInit.cpp'
-    board_init_h = board_dir / 'DaguBoardInit.h'
-    for board_file in (board_init_h, board_init):
-        if not board_file.is_file():
-            raise SystemExit(f'{board_file} missing: Layer-2 board boot manifest (Wave 4 W4-2)')
+    board_dir = pkg_dir / 'Board/dagu'
     extra = ['-I', str(out), '-I', str(component), '-I', str(tree / '.cache/xnu-work/osfmk')]
-    # The board glue and the KeyStore probe log through DebugUtil (package/Common/DebugUtil /
-    # package/Common/types.h), exactly like the backlight and touch objects below. The shared
-    # component objects keep the plain list: they are not ours to change.
     common_extra = extra + ['-I', str(common_dir)]
     glue_extra = common_extra + ['-I', str(pkg_dir), '-I', str(board_dir),
                                  '-I', str(common_dir / 'init')]
-    board_init_extra = extra + ['-I', str(pkg_dir), '-I', str(board_dir), '-I', str(common_dir),
-                                '-I', str(common_dir / 'init'), '-I', str(qcom_pkg / 'smmu')]
     objects = []
     for source in sources:
         obj = out / (source.stem + '.o')
@@ -835,128 +832,21 @@ def main():
         objects.append(obj)
     glue_object = out / (glue.stem + '.o')
     compile_recipe(tree, glue, glue_object, glue_extra)
-    board_init_object = out / 'DaguBoardInit.o'
-    compile_recipe(tree, board_init, board_init_object, board_init_extra)
-    gate_dir = str(common_dir / 'gate')
-    if gate_dir not in sys.path:
-        sys.path.insert(0, gate_dir)
-    import macho_gate
-    try:
-        macho_gate.assert_mod_init_slots(board_init_object, 0)
-        ctors = macho_gate.global_ctor_symbols(board_init_object)
-        if ctors:
-            raise macho_gate.GateError(
-                f'{board_init_object.name}: defines static constructor(s): ' + ', '.join(ctors[:8]))
-        macho_gate.assert_required_symbols(board_init_object, [
-            'dagu_board_init_register_all',
-            'dagu_board_init_run_early',
-            'dagu_board_init_run_peripherals',
-            'dagu_board_init_run_late_gpu',
-        ])
-    except macho_gate.GateError as error:
-        raise SystemExit(f'dagu display: {error}')
 
-    keystore_source = tree / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
-    if not keystore_source.is_file():
-        raise SystemExit(f'{keystore_source} missing: select AppleKeyStoreState in [components] include')
-    keystore_probe = (device / 'package/KeyStore/DaguKeyStoreProbe.cpp' if device else
-                      Path(__file__).resolve().parents[2] / 'package/KeyStore/DaguKeyStoreProbe.cpp')
-    if not keystore_probe.is_file():
-        raise SystemExit(f'{keystore_probe} missing')
-    keystore_obj = out / 'NativeKeyStoreEvents.o'
-    keystore_late = out / 'NativeKeyStoreEvents.late.o'
-    keystore_probe_obj = out / 'DaguKeyStoreProbe.o'
-    compile_recipe(tree, keystore_source, keystore_obj, extra)
-    compile_recipe(tree, keystore_probe, keystore_probe_obj, common_extra)
-    run([objcopy, '--remove-section=__DATA,__mod_init_func',
-         '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
-         keystore_obj, keystore_late])
-
-    bl_dir = (device / 'package/Backlight' if device else
-              Path(__file__).resolve().parents[2] / 'package/Backlight')
-    # common_dir / pkg_dir / qcom_pkg are defined next to `extra` above: the board glue and the KeyStore
-    # probe already carry -I package/Common, the backlight/touch objects take their own copy.
-    #
-    # There is no Backlight/GeniI2c.c here any more, and deliberately so: the GENI I2C controller is
-    # libDaguQcom.a's (package/_Qcom/geni/QcomGeniI2c.c), force-loaded once for the fuel gauge, the
-    # audio amp and this panel alike. Compiling a second copy into this archive was how the tree
-    # ended up with two implementations of one bus controller and a FOREIGN_PROVIDER fixup at link.
-    bl_ktz = bl_dir / 'DualKtz8866.cpp'
-    bl_svc = bl_dir / 'DaguBacklight.cpp'
-    bl_probe = bl_dir / 'DaguBacklightProbe.cpp'
-    for bl_src in (bl_ktz, bl_svc, bl_probe):
-        if not bl_src.is_file():
-            raise SystemExit(f'{bl_src} missing')
-    # types.h and DebugUtil/DebugUtil.h are the project's shared headers (same -I
-    # the DaguGpuEntry TU and dagu-common.py compile with): types.h resolves as
-    # "types.h", the logger as "DebugUtil/DebugUtil.h". package/_Qcom and package/Common/mmio are
-    # the shared GENI/GCC/TLMM headers and DaguMmio.h those headers name.
-    bl_extra = extra + ['-I', str(bl_dir), '-I', str(pkg_dir), '-I', str(common_dir),
-                        '-I', str(qcom_pkg), '-I', str(pkg_dir / 'common/mmio')]
-    bl_ktz_obj = out / 'DualKtz8866.o'
-    bl_svc_obj = out / 'DaguBacklight.o'
-    bl_svc_late = out / 'DaguBacklight.late.o'
-    bl_probe_obj = out / 'DaguBacklightProbe.o'
-    compile_recipe(tree, bl_ktz, bl_ktz_obj, bl_extra)
-    compile_recipe(tree, bl_svc, bl_svc_obj, bl_extra)
-    compile_recipe(tree, bl_probe, bl_probe_obj, bl_extra)
-    run([objcopy, '--remove-section=__DATA,__mod_init_func',
-         '--globalize-symbol=__GLOBAL__sub_I_DaguBacklight.cpp',
-         bl_svc_obj, bl_svc_late])
-
-    # The touch stack (package/Touch/): the board facts, the HX83121A protocol, the owned digitizer, its runtime
-    # thread and the boot-arg probe. All objects follow DaguBacklight's staging: the service's own initializer
-    # leaves __DATA,__mod_init_func and is globalized, so the classes are registered between preModLoad and
-    # postModLoad (DaguTouchProbe.cpp) instead of by a module initializer.
-    #
-    # The GENI SPI engine is NOT here: Touch/GeniSpi.{c,h} is gone, and DaguTouchRuntime.cpp drives
-    # libDaguQcom.a's qcom_geni_spi_* (package/_Qcom/geni/QcomGeniSpi.c) -- one engine for every SPI
-    # consumer, one GCC vote owner and one pin controller, exactly as the I2C side now is.
-    touch_dir = (device / 'package/Touch' if device else
-                 Path(__file__).resolve().parents[2] / 'package/Touch')
-    # The whole directory is packaged: four sources, plus the board facts and interop headers they share (sorted
-    # for a stable archive).
-    touch_inputs = sorted(path for path in touch_dir.iterdir()
-                          if path.is_file() and path.suffix in ('.c', '.cpp', '.h'))
-    for touch_name in ('Hx83121.c', 'DaguHidInput.cpp', 'DaguTouchRuntime.cpp',
-                       'DaguTouchProbe.cpp', 'DaguTouchBoard.h'):
-        if not (touch_dir / touch_name).is_file():
-            raise SystemExit(f'{touch_dir / touch_name} missing')
-    # extra already carries -I out, so DaguHidInput.cpp's <IOKit/hid/IOHIDDevice.h> is the 21H461
-    # header write_hid_header() wrote; it is searched after the XNU export headers, in front of -I out.
-    buttons_dir = (device / 'package/Buttons' if device else
-                   Path(__file__).resolve().parents[2] / 'package/Buttons')
-    touch_extra = extra + ['-I', str(touch_dir), '-I', str(buttons_dir), '-I', str(pkg_dir),
-                           '-I', str(common_dir), '-I', str(qcom_pkg),
-                           '-I', str(pkg_dir / 'common/mmio')]
-    touch_objects = []
-    for touch_src in touch_inputs:
-        if touch_src.suffix == '.h':
-            continue
-        obj = out / (touch_src.stem + '.o')
-        compile_recipe(tree, touch_src, obj, touch_extra)
-        touch_objects.append(obj)
-    touch_hid_obj = out / 'DaguHidInput.o'
-    touch_hid_late = out / 'DaguHidInput.late.o'
-    run([objcopy, '--remove-section=__DATA,__mod_init_func',
-         '--globalize-symbol=__GLOBAL__sub_I_DaguHidInput.cpp', touch_hid_obj, touch_hid_late])
-    # The late object replaces the plain one in the archive: both define the metaclass. It is
-    # compiled by the same command line, so it must list the same IOHIDDevice imports the bindings
-    # below are derived from: anything else would resolve a slot to the wrong original method.
-    touch_link_objects = [touch_hid_late if path == touch_hid_obj else path for path in touch_objects]
-    if {name for name, kind, _ in MachO(touch_hid_late).table() if not kind & 0x0e
-        and '11IOHIDDevice' in name} != {name for name, kind, _ in MachO(touch_hid_obj).table()
-                                        if not kind & 0x0e and '11IOHIDDevice' in name}:
-        raise SystemExit('DaguHidInput.o and DaguHidInput.late.o disagree on their IOHIDDevice imports')
+    # Audit IOHIDDevice vtable layout through a tiny self-contained probe TU (never linked into the
+    # archive) so Display stays decoupled from Touch/Sensors while still emitting verified IOHIDDevice
+    # .set bindings into original-bindings.o for both Touch and Sensors to link against.
+    hid_probe_src = out / 'DaguHidProbe.cpp'
+    hid_probe_src.write_text(HID_PROBE_SOURCE)
+    hid_probe_obj = out / 'DaguHidProbe.o'
+    compile_recipe(tree, hid_probe_src, hid_probe_obj, extra)
     stub_source = out / 'gop-adreno-stubs.cpp'
     stub_source.write_text(ADRENO_STUBS_SOURCE)
     stub_object = out / 'gop-adreno-stubs.o'
     compile_recipe(tree, stub_source, stub_object, extra)
 
     bindings = build_bindings(image, abstract, slots, MachO(objects[0]))
-    # The touch digitizer's own IOHIDDevice vtable calls the original IOHIDFamily through these: the
-    # object is compiled and audited first, and only then is original-bindings.S assembled.
-    hid_bound = hid_bindings(image, hid_slots, MachO(touch_hid_obj))
+    hid_bound = hid_bindings(image, hid_slots, MachO(hid_probe_obj))
     bindings.update(hid_bound)
     assembly = out / 'original-bindings.S'
     assembly.write_text(bindings_assembly(bindings))
@@ -973,37 +863,15 @@ def main():
 
     archive = out / 'libNativeLegacyDisplay.late.a'
     archive.unlink(missing_ok=True)
-    run(['xcrun', 'ar', 'rcs', archive, out / 'original-bindings.o', *late, glue_object,
-         board_init_object,
-         keystore_late, keystore_probe_obj,
-         bl_ktz_obj, bl_svc_late, bl_probe_obj,
-         *touch_link_objects,
-         stub_object])
+    run(['xcrun', 'ar', 'rcs', archive, out / 'original-bindings.o', *late, glue_object, stub_object])
     if not args.keep_objects:
-        for path in late + [out / 'original-bindings.o', *objects, glue_object, board_init_object,
-                            keystore_obj, keystore_late, keystore_probe_obj,
-                            bl_ktz_obj, bl_svc_obj, bl_svc_late, bl_probe_obj,
-                            touch_hid_obj, touch_hid_late,
-                            *[path for path in touch_objects if path != touch_hid_obj],
-                            stub_object]:
+        for path in late + [out / 'original-bindings.o', *objects, glue_object, hid_probe_obj, stub_object]:
             path.unlink(missing_ok=True)
 
-    # The backlight objects also depend on package/Common (types.h, DebugUtil.h) and on the shared
-    # package/_Qcom headers, and the touch digitizer on the generated 21H461 IOHIDDevice header: a
-    # rewrite of any of them forces this archive to be rebuilt. The entry lives under the file's own
-    # name, so geni/QcomGeniI2c.c -- the one implementation now that Backlight/GeniI2c.c is gone --
-    # is tracked at its real path instead of a second copy compiled in here.
-    tracked = sources + [glue, board_init_h, board_init, keystore_source, keystore_probe,
-                         bl_ktz, bl_svc, bl_probe,
-                         *touch_inputs, buttons_dir / 'DaguButtonsCore.h',
+    tracked = sources + [glue,
                          common_dir / 'types.h', common_dir / 'DebugUtil/DebugUtil.h',
                          common_dir / 'DebugUtil/DebugTags.def',
                          common_dir / 'init/DaguInitTable.h',
-                         qcom_pkg / 'smmu/QcomAppsSmmu.h',
-                         qcom_pkg / 'clk/KonaClkTable.h', qcom_pkg / 'clk/QcomClk.h',
-                         qcom_pkg / 'pinctrl/QcomTlmm.h',
-                         qcom_pkg / 'geni/QcomGeniSe.h', qcom_pkg / 'geni/QcomGeniI2c.h',
-                         qcom_pkg / 'geni/QcomGeniI2cBus.h', qcom_pkg / 'geni/QcomGeniSpi.h',
                          stub_source, hid_header,
                          component / 'NativeLegacyRequest.h', component / 'NativeGOPWire.h',
                          component / 'NativeHalfCodes.h', component / 'NativeGpuTrace.h', header]

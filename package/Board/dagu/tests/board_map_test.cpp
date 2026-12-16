@@ -34,16 +34,16 @@
 #include "Touch/DaguTouchBoard.h"
 #include "Sensors/qcom/hall/DaguHallCore.h"
 #include "Wifi/DaguWifiBoard.h"
-#include "Media/Audio/board/DaguAudioBoard.h"
-#include "Media/Audio/dsp/DaguRpmhVote.h"
-#include "Media/Audio/amp/DaguAudioAmpProbe.h"
-#include "Media/Audio/dsp/DaguSwrWcd.h"
-#include "Media/Video/core/Iris2Smmu.h"
+#include "Audio/board/DaguAudioBoard.h"
+#include "Audio/dsp/DaguRpmhVote.h"
+#include "Audio/amp/DaguAudioAmpProbe.h"
+#include "Audio/dsp/DaguSwrWcd.h"
+#include "Video/core/Iris2Smmu.h"
 #ifndef DAGU_VIDEO_HOST_TEST
 #define DAGU_VIDEO_HOST_TEST 1
 #endif
-#include "Media/Video/core/Iris2Pas.h"
-#include "Media/Video/core/Iris2Power.h"
+#include "Video/core/Iris2Pas.h"
+#include "Video/core/Iris2Power.h"
 #include "Adreno650/include/A650SmmuRegs.h"
 #include "Buttons/DaguButtonsCore.h"
 #include "Power/rtc/DaguRtcCore.h"

@@ -95,8 +95,8 @@ CXX_RECORD = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPl
 FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
          "-fno-exceptions", "-fno-rtti"]
 
-ARCHIVE_NAME = "libDaguWifi.a"
-OUTPUT_DIR = "build/dagu-wifi"
+ARCHIVE_NAME = "libWifi.a"
+OUTPUT_DIR = "build/dagu/obj/Wifi"
 
 # (package/Wifi file) -- compiled in place, staged never. Four translation units: Phase A owns the
 # link bring-up, Phase B the app-SMMU/BAR0/MHI step, Phase C the firmware handover and Phase C-2 the
@@ -515,8 +515,10 @@ def main():
     record = json.loads(record_path.read_text().strip().rstrip(","))
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
+    archive_dir = args.directory.resolve() if args.directory else (tree / "build/dagu").resolve()
+    archive_dir.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
-    include_dir, library, abi_problems = resolve_abi(out, device / "build/dagu-wifi")
+    include_dir, library, abi_problems = resolve_abi(tree / "build/dagu-wifi", device / "build/dagu-wifi")
     if abi_problems:
         raise SystemExit("; ".join(abi_problems))
     # types.h resolves as "types.h" from package/Common, the logger as "DebugUtil/DebugUtil.h"; the
@@ -576,14 +578,14 @@ def main():
                 raise SystemExit(f"{obj.name} imports {forbidden}; Wi-Fi logging must go through "
                                  "package/Common/DebugUtil (AGENTS.md 3.1), never a bare console call")
 
-    archive = out / ARCHIVE_NAME
+    archive = archive_dir / ARCHIVE_NAME
     archive.unlink(missing_ok=True)
     # Build our own archive first, then fold the library in with libtool (which extracts members and
     # writes one flat archive). board.toml can only name one archive, and both halves must be
     # force-loaded together or the runtime's weak imports stay null and `wifi.stack` says `abi=0`.
     subprocess.run(["xcrun", "ar", "rcs", str(archive)] + [str(obj) for obj in objects], check=True)
     if library is not None:
-        merged = out / (ARCHIVE_NAME + ".merged")
+        merged = archive_dir / (ARCHIVE_NAME + ".merged")
         merged.unlink(missing_ok=True)
         subprocess.run(["xcrun", "libtool", "-static", "-o", str(merged), str(archive), str(library)],
                        check=True)

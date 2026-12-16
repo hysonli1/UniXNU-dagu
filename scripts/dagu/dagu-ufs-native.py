@@ -68,10 +68,12 @@ def main():
     # to be re-applied after an update, and a missing driver stops here instead of
     # silently compiling the reference tree. patches/shengufs-dagu.patch is kept as the
     # record of what was changed, but nothing applies it any more.
-    driver_dir = device / "package/NativeUfs-dagu" if device is not None else None
+    driver_dir = device / "package/NativeUfs" if device is not None else None
     if driver_dir is None or not (driver_dir / "NativeUfs.cpp").is_file():
-        raise SystemExit(f"NativeUfs-dagu: vendored driver missing: {driver_dir}")
-    out = (args.directory or tree / "build/sheng-ufs").resolve()
+        raise SystemExit(f"NativeUfs: vendored driver missing: {driver_dir}")
+    out = (args.directory or tree / "build/dagu/obj/NativeUfs").resolve()
+    archive_dir = args.directory.resolve() if args.directory else (tree / "build/dagu").resolve()
+    archive_dir.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
 
     headers = tree / "build/storage-abi/include/IOKit/storage"
@@ -175,7 +177,7 @@ def main():
         raise SystemExit("IOBlockStorageDevice compile failed:" + (result.stdout or "")[-2000:])
 
     parent_obj = out / "native_source_storage_parent.o"
-    parent_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/NativeUfs-dagu/native_source_storage_parent.cpp"
+    parent_src = Path(os.environ.get("UNIXNU_DEVICE", ".")) / "package/NativeUfs/native_source_storage_parent.cpp"
     # package/Common/bootlog/BootLog.cpp: the window writer rides in this archive so the
     # UFS driver and the log window open from the same kext.
     bootlog_obj = out / "BootLog.o"
@@ -214,27 +216,25 @@ def main():
     # NativeRamBlock rides in this archive too. Its class initializer is a local symbol,
     # so globalize it the same way and drop the module-init entry that the manual start
     # path replaces (native_source_storage_start calls it directly).
-    ram_object = out.parent / "ram-block" / "NativeRamBlock.o"
-    if os.environ.get("XNU_NATIVE_RAM_BLOCK") == "1" and ram_object.is_file():
+    ram_object = tree / "build/ram-block/NativeRamBlock.o"
+    include_ram = os.environ.get("XNU_NATIVE_RAM_BLOCK", "1") != "0" and ram_object.is_file()
+    if include_ram:
         subprocess.run([objcopy, '--remove-section=__DATA,__mod_init_func', str(ram_object)], check=True)
         subprocess.run([objcopy,
                         '--globalize-symbol=__GLOBAL__sub_I_NativeRamBlock.cpp',
                         str(ram_object)], check=True)
 
-    archive = out / "libShengUfs.a"
+    archive = archive_dir / "libNativeUfs.a"
     archive.unlink(missing_ok=True)
     members = [str(parent_obj), str(base_obj), str(driver_obj), str(bootlog_obj)]
     # A source-storage board keeps the RAM transport inside this combined archive: when
     # XNU_SOURCE_STORAGE=1 the kernel build skips the standalone libRamBlock.a branch of
-    # build-xnu-4k-baseline.sh and only links libShengUfs.a, so NativeRamBlock.o must ride
+    # build-xnu-4k-baseline.sh and only links the UFS archive, so NativeRamBlock.o must ride
     # along or native_ram_block_volume_seed/native_ram_block_gpu_addon stay undefined.
-    if os.environ.get("XNU_NATIVE_RAM_BLOCK") == "1":
-        ram_object = out.parent / "ram-block" / "NativeRamBlock.o"
-        if not ram_object.is_file():
-            raise SystemExit(f"RamBlock object missing: {ram_object}")
+    if include_ram:
         members.append(str(ram_object))
     subprocess.run(["xcrun", "ar", "rcs", archive, *members], check=True)
-    print(f"NativeUfs-dagu: {archive} (source-compiled base, no address bindings)")
+    print(f"NativeUfs: {archive} (source-compiled base, no address bindings)")
 
 
 if __name__ == "__main__":

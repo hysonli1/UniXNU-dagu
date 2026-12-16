@@ -114,15 +114,10 @@ CXX_RECORD = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPl
 FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
          "-fno-exceptions", "-fno-rtti"]
 
-ARCHIVE_NAME = "libDaguVideo.a"
-OUTPUT_DIR = "build/dagu-video"
+ARCHIVE_NAME = "libVideo.a"
+OUTPUT_DIR = "build/dagu/obj/Video"
 
-# The IOKit services archive (scripts/dagu/dagu-media-video-service.py). Named here only so the
-# exclusion check in check_sources() can point at the owner of services/AppleD5500.cpp; this script
-# never builds, gates or links it.
-SERVICE_ARCHIVE_NAME = "libDaguVideoService.a"
-
-PACKAGE = "package/Media/Video"
+PACKAGE = "package/Video"
 
 # The kernel translation units, relative to package/Media/Video. Ordered as the layers stack:
 # protocol (hfi) -> stream conversion & codec (codec) -> hardware (core) -> the services layer ->
@@ -171,7 +166,7 @@ SOURCES = [
 # is asserted instead of remembered: gate 2 below is only meaningful while this archive has none.
 # Both service TUs carry one __mod_init_func slot each (they are the 2 objects / 16 bytes of
 # build/dagu-video-service/libDaguVideoService.a), so neither may ever appear in SOURCES.
-CHECKED_SERVICES = ["services/AppleD5500.cpp", "services/VtParavirtService.cpp"]
+SERVICE_SOURCES = ["services/AppleD5500.cpp", "services/VtParavirtService.cpp"]
 
 # Headers are part of the contract even though the compile does not emit them: a stale header next
 # to a fresh .cpp is the one failure mode an object-only gate cannot see.
@@ -557,14 +552,7 @@ def resolve_device(explicit):
 
 def check_sources(video):
     """Fail on the first missing staged file, naming it: the compile error would be far less clear."""
-    for name in CHECKED_SERVICES:
-        if name in SOURCES:
-            raise SystemExit(
-                f"{name} must not be staged in {ARCHIVE_NAME}: its metaclasses register from one "
-                "__mod_init_func slot, so it belongs to build/dagu-video-service/"
-                f"{SERVICE_ARCHIVE_NAME} (scripts/dagu/dagu-media-video-service.py). This archive "
-                "is gated on zero entries.")
-    for name in SOURCES + HEADERS:
+    for name in SOURCES + SERVICE_SOURCES + HEADERS:
         if not (video / name).is_file():
             raise SystemExit(f"video source missing: {video / name}")
     if not (video / "firmware").is_dir():
@@ -582,7 +570,7 @@ def force_load_state(device):
     if not path.is_file():
         return "unknown"
     text = path.read_text(errors="replace")
-    return "present" if "build/dagu-video/" + ARCHIVE_NAME in text else "missing"
+    return "present" if "build/dagu/" + ARCHIVE_NAME in text else "missing"
 
 
 # ---- modes -------------------------------------------------------------------------------------
@@ -658,6 +646,8 @@ def main():
     record = json.loads(record_path.read_text().strip().rstrip(","))
 
     out = (args.directory or tree / OUTPUT_DIR).resolve()
+    archive_dir = args.directory.resolve() if args.directory else (tree / "build/dagu").resolve()
+    archive_dir.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
 
     # `types.h` resolves as "types.h" from package/Common and the logger as "DebugUtil/DebugUtil.h";
@@ -721,9 +711,34 @@ def main():
                       "'DAGU-VIDEO: ' console sink; AGENTS.md 3.1 would prefer DebugUtil once a "
                       "TAG_VIDEO row exists in package/Common/DebugUtil/DebugTags.def)")
 
-    archive = out / ARCHIVE_NAME
+    # Compile the two IOKit early-init service TUs (each gated for exactly 1 __mod_init_func slot).
+    service_objects = []
+    for name in SERVICE_SOURCES:
+        obj = out / (Path(name).stem + ".o")
+        result = subprocess.run(
+            [str(part) for part in command_for(record, video / name, obj, FLAGS + includes)],
+            cwd=record["directory"], capture_output=True, text=True)
+        (out / (Path(name).stem + "-compile.log")).write_text(
+            (result.stdout or "") + (result.stderr or ""))
+        if result.returncode:
+            raise SystemExit(f"{name} compile failed:\n" + (result.stdout or "")[-4000:]
+                             + (result.stderr or "")[-4000:])
+        entries = section_sizes(obj).get(MOD_INIT_SECTION, 0)
+        if entries != 8:
+            raise SystemExit(f"{obj.name}: expected 8 bytes in __DATA,{MOD_INIT_SECTION} (1 slot), got {entries}")
+        init_sym = f"__GLOBAL__sub_I_{Path(name).name}"
+        if init_sym not in symbols(obj, global_only=False):
+            raise SystemExit(f"{obj.name}: missing expected initializer {init_sym}")
+        imports = undefined_symbols(obj).split()
+        for bad_imp in ("preModLoad", "postModLoad"):
+            if any(bad_imp in imp for imp in imports):
+                raise SystemExit(f"{obj.name}: forbidden staging import matching {bad_imp}")
+        service_objects.append(obj)
+
+    all_objects = objects + service_objects
+    archive = archive_dir / ARCHIVE_NAME
     archive.unlink(missing_ok=True)
-    subprocess.run(["xcrun", "ar", "rcs", str(archive)] + [str(obj) for obj in objects], check=True)
+    subprocess.run(["xcrun", "ar", "rcs", str(archive)] + [str(obj) for obj in all_objects], check=True)
 
     listing = symbols(archive)
     missing = [name for name in REQUIRED if name not in listing]
@@ -740,7 +755,10 @@ def main():
         if name not in blob_listing:
             raise SystemExit(f"{ARCHIVE_NAME} missing firmware symbol: {name}")
 
-    print(f"DaguVideo: {archive} ({len(objects)} object(s); force-load it, both entry points are "
+    for svc_sym in ("_dagu_video_service_publish", "_dagu_video_enc_service_publish"):
+        if svc_sym not in listing:
+            raise SystemExit(f"{ARCHIVE_NAME} missing service entry: {svc_sym}")
+    print(f"DaguVideo: {archive} ({len(all_objects)} object(s); force-load it, entry points are "
           "reached through a weak import)")
     if files:
         detail = ", ".join(f"{p.name}={p.stat().st_size}" for p in files)
@@ -926,7 +944,7 @@ def self_test():
         work = Path(tmp).resolve()
 
         # 2. Firmware discovery, including the shapes that must *not* produce a table.
-        empty = work / "empty/package/Media/Video/firmware"
+        empty = work / "empty/package/Video/firmware"
         empty.mkdir(parents=True)
         if collect_firmware(empty) != ([], "none"):
             raise SystemExit("self-test: an empty firmware directory must yield no segments")
@@ -934,7 +952,7 @@ def self_test():
             raise SystemExit("self-test: a missing firmware directory must yield no segments")
         print("self-test: discovery -- empty dir and missing dir both yield the empty table")
 
-        split = work / "split/package/Media/Video/firmware"
+        split = work / "split/package/Video/firmware"
         split.mkdir(parents=True)
         for name, size, seed in (("venus.mdt", 104, 0x11), ("venus.b01", 512, 0x22),
                                  ("venus.b00", 7, 0x33), ("venus.b02", 1, 0x44)):
@@ -946,7 +964,7 @@ def self_test():
             raise SystemExit(f"self-test: split-image discovery returned {shape} {got}")
         print("self-test: discovery -- split image ordered as " + ", ".join(got))
 
-        single = work / "single/package/Media/Video/firmware"
+        single = work / "single/package/Video/firmware"
         single.mkdir(parents=True)
         (single / "venus.mbn").write_bytes(b"\xA5" * 33)
         files_single, shape_single = collect_firmware(single)
@@ -956,7 +974,7 @@ def self_test():
 
         # A complete .mbn wins over split-image leftovers, and is not treated as a partial image even
         # in strict mode: both shapes are legal per package/Media/Video/firmware/README.md.
-        mixed = work / "mixed/package/Media/Video/firmware"
+        mixed = work / "mixed/package/Video/firmware"
         mixed.mkdir(parents=True)
         (mixed / "venus.mbn").write_bytes(b"\x5A" * 9)
         (mixed / "venus.b00").write_bytes(b"\x01\x02")
@@ -967,7 +985,7 @@ def self_test():
         print("self-test: discovery -- complete venus.mbn wins over partial split leftovers")
 
         # A partial split image is a hard error (strict) and a silent empty table otherwise.
-        partial = work / "partial/package/Media/Video/firmware"
+        partial = work / "partial/package/Video/firmware"
         partial.mkdir(parents=True)
         (partial / "venus.mdt").write_bytes(b"\x00" * 8)
         try:
@@ -1008,7 +1026,7 @@ def self_test():
         if resolve_device(fake_device) != fake_device.resolve():
             raise SystemExit("self-test: resolve_device() did not return the explicit checkout")
         if not (resolve_device(fake_device) / PACKAGE / FIRMWARE_DIR).is_dir():
-            raise SystemExit("self-test: package/Media/Video/firmware not reachable from the checkout")
+            raise SystemExit("self-test: package/Video/firmware not reachable from the checkout")
         previous = os.environ.get("UNIXNU_DEVICE")
         os.environ["UNIXNU_DEVICE"] = str(fake_device)
         try:

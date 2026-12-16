@@ -115,7 +115,7 @@ FAILURES=0
 
 # ---- ① macho gate self-test ----------------------------------------------------------
 stage_macho_gate() {
-    banner "1/3 macho_gate self-test"
+    banner "1/4 macho_gate self-test"
     local begin=$SECONDS log="$LOGS/macho-gate-self-test.log"
     run_with_timeout "$TEST_TIMEOUT" "$PYTHON" package/Common/gate/macho_gate.py --self-test \
         >"$log" 2>&1
@@ -132,9 +132,28 @@ stage_macho_gate() {
     return 1
 }
 
-# ---- ② module / wiring check ---------------------------------------------------------
+# ---- ② dagu-cc helper self-test ------------------------------------------------------
+stage_dagu_cc() {
+    banner "2/4 dagu-cc helper self-test"
+    local begin=$SECONDS log="$LOGS/dagu-cc-self-test.log"
+    run_with_timeout "$TEST_TIMEOUT" "$PYTHON" scripts/dagu/dagu-cc.py --self-test \
+        >"$log" 2>&1
+    local status=$?
+    if [ "$status" -eq 0 ]; then
+        sed 's/^/   /' "$log"
+        record_stage "dagu-cc self-test" PASS $((SECONDS - begin))
+        return 0
+    fi
+    echo "   FAIL (exit $status)"
+    sed 's/^/   | /' "$log" | tail -n 40
+    record_stage "dagu-cc self-test" FAIL $((SECONDS - begin))
+    FAILURES=$((FAILURES + 1))
+    return 1
+}
+
+# ---- ③ module / wiring check ---------------------------------------------------------
 stage_check_modules() {
-    banner "2/3 check-modules (board wiring, defconfig force_load, official checkout)"
+    banner "3/4 check-modules (board wiring, dagu.mk modules, force_load, official checkout)"
     local begin=$SECONDS log="$LOGS/check-modules.log"
     run_with_timeout "$TEST_TIMEOUT" "$PYTHON" scripts/dagu/check-modules.py \
         --device . --check-unixnu-clean >"$log" 2>&1
@@ -178,7 +197,7 @@ suite_check_count() { # logfile -> "N checks" or ""
 }
 
 stage_host_tests() {
-    banner "3/3 host test suites (package/**/run-host-tests.sh)"
+    banner "4/4 host test suites (package/**/run-host-tests.sh)"
     local begin=$SECONDS
     discover_suites
     if [ "${#SUITE_PATHS[@]}" -eq 0 ]; then
@@ -277,6 +296,7 @@ echo "check-device: repo $REPO"
 echo "check-device: python $("$PYTHON" -c 'import sys; print(sys.version.split()[0])')"
 
 stage_macho_gate
+stage_dagu_cc
 stage_check_modules
 stage_host_tests
 print_summary

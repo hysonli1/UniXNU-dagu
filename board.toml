@@ -46,73 +46,13 @@ archives         = [
   "build-arm-driver.py NativeVirtioBlock --verified-root --verified-root-bundle",
   "component:RamBlock",
   "component:VirtioMmioBlock",
-  "dagu/dagu-ufs-native.py",
-  "dagu/dagu-common.py",
-  # Layer 0.5 system-service hook (package/_SysHook -> build/dagu-syshook/libDaguSysHook.a): the
-  # manifest-driven replacement for the four dagu-*-mount XNU patches, plus the OS policy tables
-  # (NativeSandboxGrantProcess / MetalPluginName) the drivers read by hardware role. It sits
-  # immediately after dagu-common.py because it publishes through libDaguCommon.a's HWMonitor and
-  # imports nothing else; the archive is force-loaded (see configs/dagu_defconfig).
-  "dagu/dagu-syshook.py",
-  # Layer 1 bottom library (Wave 1): RPMh, the SPMI v5 arbiter, GCC, TLMM and the three GENI
-  # blocks -> build/dagu-qcom/libDaguQcom.a. It sits immediately after dagu-common.py because
-  # dagu-qcom.py refuses to build when a strong symbol it defines is also defined by
-  # libDaguCommon.a -- so the Layer 0 archive has to exist first.
-  "dagu/dagu-qcom.py",
-  "dagu/dagu-gpu-kernel.py",
-  "dagu/dagu-gpu-a650-gmu.py --no-carrier",
-  "dagu/dagu-gpu-accelerator.py --no-carrier",
-  "dagu/dagu-power-platform.py",
-  # SM8250-AC EPSS CPU frequency (package/Performance/epss -> build/dagu-epss/libDaguEpss.a).
-  # dagu_epss_init is a weak import from Power/platform/DaguPlatformReset.cpp and
-  # dagu_epss_handle_command a weak import from the console manifest, so the archive is
-  # force-loaded (see configs/dagu_defconfig). It publishes through HWMonitor.
-  "dagu/dagu-epss.py",
   "build-verified-root-probe.py --component os --include-systemos",
   "build-libpthread-kernel.py",
   "component:AppleKeyStoreState",
   "dagu/dagu-gop-display.py --with-presenter",
-  "dagu/dagu-buttons.py",
-  "dagu/dagu-usb.py",
-  "dagu/dagu-sensors.py",
-  "dagu/dagu-media-audio.py",
-  # Battery stack (package/Power/battery -> build/dagu-battery/libDaguBattery.a): fuel gauge,
-  # PM8150B smb5 snapshot, IOPMPowerSource and the `battery.*` console family. dagu_battery_probe
-  # is the L4 prio-65 board hook and charging (below) reads its `power.battery.temp_deci_c` slot;
-  # the archive is force-loaded like the sensors/charging archives (all entry points are weak).
-  "dagu/dagu-battery.py",
-  # M5 charging: package/Power/charging/DaguCharging.cpp -> build/dagu-charging/libDaguCharging.a.
-  # Runs after the battery archive, whose `power.battery.temp_deci_c` HWMonitor slot the charger
-  # reads (10 s freshness window); the archives stay independent at build time.
-  "dagu/dagu-charging.py",
-  # M5 Bluetooth Phase A: package/Bluetooth/DaguBtProbe.cpp -> build/dagu-bluetooth/libDaguBluetooth.a.
-  # One TU, two plain-C entry points (dagu_bt_probe_init / dagu_bt_handle_command); it owns no other
-  # module's symbol and weak-imports nothing, so it is independent of every archive above it.
-  "dagu/dagu-bluetooth.py",
-  # M5 Wi-Fi Phase A: package/Wifi/DaguWifiPhaseA.cpp -> build/dagu-wifi/libDaguWifi.a.
-  # One TU, three plain-C entry points (dagu_wifi_phase_a_init / dagu_wifi_handle_command /
-  # dagu_wifi_phase_a_status), force-loaded, nothing weak-imported, so it is independent of every
-  # archive above it. Listed after the Bluetooth script only so the two M5 probes read in order.
-  "dagu/dagu-wifi.py",
-  "dagu/dagu-media-audio-hal.py",
-  # M1 video decoder (package/Media/Video, scripts/dagu/dagu-media-video.py): nine kernel TUs plus
-  # the generated PAS 9 firmware table -> build/dagu-video/libDaguVideo.a. Video is a standalone
-  # module: dagu_video_module_init is weak-imported by bsd/kern/bsd_init.c
-  # (patches/xnu/dagu-video-register.patch) and dagu_video_handle_command by UsbDagu/DaguUsbCdc.cpp
-  # -- package/Display/ references neither. So the script prints the -force_load fragment
-  # configs/dagu_defconfig needs and this list only orders the archive build. Through v142 the boot
-  # arg was 0 (no boot path powered Venus); v143 sets it to 1 so the module boots IRIS2 from
-  # bsd_init and publishes AppleD5500 before mediaserverd starts (see kernel_args).
-  "dagu/dagu-media-video.py",
-  # M2 video IOKit service (package/Media/Video/services/AppleD5500.cpp -> build/dagu-video-service/
-  # libDaguVideoService.a): AppleD5500 / AppleD5500UserClient register their metaclasses from exactly
-  # one __mod_init_func slot at early boot, which is why the TU is *not* in libDaguVideo.a -- that
-  # archive is gated on zero entries. A separate archive keeps both statements checkable, and the
-  # script prints the -force_load row configs/dagu_defconfig needs for it. Publishing order is what
-  # matters: with boot-arg `dagu-video=1` the service is published from dagu_video_module_init()
-  # during bsd_init, i.e. before mediaplaybackd/videocodecd start, and `video.publish` remains the
-  # on-demand fallback for a boot that does not opt in.
-  "dagu/dagu-media-video-service.py",
+  # All 19 top-level package/<Module>/build.mk archives (dependency-ordered, incremental, parallel),
+  # plus idempotent application of patches/scripts/*.patch to tree/scripts/.
+  "dagu/dagu-make.py all",
 ]
 
 [kernel.embedded_components]

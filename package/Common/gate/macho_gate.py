@@ -239,7 +239,16 @@ def strong_defined_symbols(target: Path) -> set[str]:
 def undefined_symbols(target: Path) -> set[str]:
     """Symbols `target` imports and does not define (`nm -u`, exactly)."""
     output = _listing("nm", "-u", target=_require(target))
-    return {line.split()[-1] for line in output.splitlines() if line.split()}
+    names = set()
+    for line in output.splitlines():
+        fields = line.split()
+        if not fields:
+            continue  # blank separator
+        name = fields[-1]
+        if name.endswith(":"):
+            continue  # archive member header (`libFoo.a(Foo.o):`), not a symbol
+        names.add(name)
+    return names
 
 
 def _name_forms(prefix: str) -> tuple[str, ...]:
@@ -307,6 +316,8 @@ def archive_members(archive: Path) -> list[str]:
 _PLAIN_C = """
 int gate_plain_data = 1;
 int gate_plain_fn(void) { return gate_plain_data; }
+extern int gate_import_fn(void);
+int gate_plain_call(void) { return gate_import_fn(); }
 """
 
 # C `__attribute__((constructor))`: lands directly in __mod_init_func, no __GLOBAL__sub_I.
@@ -410,7 +421,11 @@ def self_test() -> int:
                     "ctor.o defines gate_ctor_fn and the gate stayed quiet")
         expect_gate(lambda: assert_no_defined_prefix(plain, "_gate_plain_fn"),
                     "the leading-underscore spelling of a defined prefix was not caught")
-        checks += 5
+        expect("_gate_import_fn" in undefined_symbols(plain),
+               f"plain.o undefined symbols: {sorted(undefined_symbols(plain))}")
+        expect("_gate_plain_fn" not in undefined_symbols(plain),
+               "a definition was reported as an undefined import")
+        checks += 7
 
         # 6. archives: member list, summed slots, required symbols, duplicate-definition set.
         archive = temporary / "libGateSelfTest.a"
@@ -428,7 +443,12 @@ def self_test() -> int:
         expect("_gate_plain_fn" in strong_defined_symbols(archive)
                and "_gate_plain_data" in strong_defined_symbols(archive),
                f"strong definitions: {sorted(strong_defined_symbols(archive))}")
-        checks += 5
+        undefined = undefined_symbols(archive)
+        expect("_gate_import_fn" in undefined and "_gate_plain_fn" not in undefined,
+               f"archive undefined symbols: {sorted(undefined)}")
+        expect(not any(name.endswith(":") for name in undefined),
+               f"an archive member header was treated as a symbol: {sorted(undefined)}")
+        checks += 7
 
         print(f"macho_gate self-test: {checks} checks, 0 failed "
               f"(0/1/1 slots, ctor and prefix gates fired, archive gates clean)")

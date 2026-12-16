@@ -62,7 +62,7 @@
 set -eu
 
 AUDIO=$(cd "$(dirname "$0")/.." && pwd -P)
-REPO=$(cd "$AUDIO/../../.." && pwd -P)
+REPO=$(cd "$AUDIO/../.." && pwd -P)
 CC=${CC:-clang}
 CXX=${CXX:-clang++}
 OUT=${TMPDIR:-/tmp}/dagu-audio-host-tests.$$

@@ -43,8 +43,8 @@
 #include "DaguSensorTypes.h"
 #include "DaguSensorHub.h"
 #include "../simulated/motion/DaguSensorHid.h"
-#include "../_Qcom/hall/DaguHall.h"
-#include "../_Qcom/hall/DaguLidClamshell.h"
+#include "../qcom/hall/DaguHall.h"
+#include "../qcom/hall/DaguLidClamshell.h"
 #include "DebugUtil/DebugUtil.h"
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>

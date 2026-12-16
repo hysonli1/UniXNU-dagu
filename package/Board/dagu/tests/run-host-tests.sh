@@ -45,7 +45,7 @@ if command -v xcrun >/dev/null 2>&1; then
 fi
 
 COMMON_FLAGS="-Wall -Wextra -Werror -fno-exceptions -fno-rtti -O1"
-INCLUDES="-I$COMMON -I$PACKAGE -I$QCOM -I$MMIO -I$PACKAGE/Media/Video/include -I$PACKAGE/Sensors/hub -I$PACKAGE/Power/battery"
+INCLUDES="-I$COMMON -I$PACKAGE -I$QCOM -I$MMIO -I$PACKAGE/Video/include -I$PACKAGE/Sensors/hub -I$PACKAGE/Power/battery"
 
 echo "== board/dagu: exact driver cross-check & exhaustive conflict suite (C++20 + ASan/UBSan)"
 # Compile QcomMdt.c as C11 first so C++ flags do not apply to it.

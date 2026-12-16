@@ -26,7 +26,7 @@ CXXFLAGS="-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror"
 # `-I package` (two levels up) is what resolves the shared base's public headers as
 # "_Qcom/scm/QcomPas.h": core/Iris2Pas.cpp boots through package/_Qcom/scm, and the kernel build
 # gets the same include root from dagu-media-video.py.
-INCS="-I$VIDEO/include -I$VIDEO/codec -I$VIDEO/codec/H264 -I$VIDEO/codec/HEVC -I$VIDEO/hfi -I$VIDEO/core -I$VIDEO/services -I$VIDEO/../../Common -I$VIDEO/../../_Qcom -I$VIDEO/../../_Qcom/smmu -I$VIDEO/../../Common/mmio -I$VIDEO/../.."
+INCS="-I$VIDEO/include -I$VIDEO/codec -I$VIDEO/codec/H264 -I$VIDEO/codec/HEVC -I$VIDEO/hfi -I$VIDEO/core -I$VIDEO/services -I$VIDEO/../Common -I$VIDEO/../_Qcom -I$VIDEO/../_Qcom/smmu -I$VIDEO/../Common/mmio -I$VIDEO/.."
 
 # 链接期开关：host 上刚链接出来的 Mach-O 若一个代码签名都没有，exec 会**挂住**（不是返回
 # 错误，而是永远停在 exec 里：m2-iris2-session-runner 首次踩到，用两行 int main(){} 复现）。
@@ -216,7 +216,7 @@ note "v144 SPS gate: codec/SpsParser.cpp compiled, 0 static ctors"
 # 打印 cmd-db 与聚合表。内核里 DaguRpmh.o 由 libDaguCommon.a 提供（force_load）；host 上
 # 这个脚本要自己编一份，否则 test_iris2_session.cpp（它 #include DaguVideoEntry.cpp 与
 # Iris2Device.cpp）链接时缺符号。与其余 TU 同一道零静态构造器门禁。
-COMMON="$VIDEO/../.."
+COMMON="$VIDEO/.."
 $CXX $CXXFLAGS $INCS -c "$COMMON/_Qcom/rpmh/DaguRpmh.cpp" -o "$OUT/kernel-DaguRpmh.o" ||
     fail "package/_Qcom/rpmh/DaguRpmh.cpp is not host-buildable"
 ctors=$(nm -pa "$OUT/kernel-DaguRpmh.o" 2>/dev/null \
@@ -237,7 +237,7 @@ note "v150 RPMh gate: DaguRpmh.o compiled, 0 static ctors, linked into every tes
 # zero-static-constructor gate as every other kernel TU, and they are NOT folded into
 # libDaguVideo.a: dagu-media-video.py's SOURCES list must stay free of them (Batch B builds
 # package/_Qcom/scm into libDaguQcom.a, which the kernel force-loads once).
-SCMDIR="$VIDEO/../../_Qcom/scm"
+SCMDIR="$VIDEO/../_Qcom/scm"
 for SRC in "$SCMDIR/QcomScm.cpp" "$SCMDIR/QcomPas.cpp"; do
     [ -f "$SRC" ] || fail "package/_Qcom/scm/$SRC missing (core/Iris2Pas.cpp boots through it)"
     OBJ="$OUT/kernel-$(basename "$SRC" .cpp).o"
@@ -268,8 +268,8 @@ note "v153 qcom/scm gate: QcomScm.o/QcomPas.o/QcomMdt.o compiled, 0 static ctors
 # 4K 3-level LPAE page-table logic to IoSmmuPgtable (backed by DaguMmio). In the kernel they live
 # in libDaguQcom.a / libDaguCommon.a; on host we compile them with -DDAGU_MMIO_HOST=1, enforce the
 # zero-static-constructor gate, and link them into the Video host tests.
-SMMUDIR="$VIDEO/../../_Qcom/smmu"
-MMIODIR="$VIDEO/../../Common/mmio"
+SMMUDIR="$VIDEO/../_Qcom/smmu"
+MMIODIR="$VIDEO/../Common/mmio"
 for SRC in "$MMIODIR/DaguMmio.cpp" "$SMMUDIR/IoSmmuPgtable.cpp" "$SMMUDIR/QcomAppsSmmu.cpp"; do
     [ -f "$SRC" ] || fail "$SRC missing (core/Iris2Smmu.cpp delegates through it)"
     OBJ="$OUT/kernel-$(basename "$SRC" .cpp).o"

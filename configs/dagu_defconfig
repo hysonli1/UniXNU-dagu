@@ -9,6 +9,7 @@ CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
 # so no device tree interrupt is involved. The controller is already initialised by
 # ABL on this board (HCE=1, request list at 0x993AF000).
 CONFIG_XNU_NATIVE_UFS=y
+CONFIG_XNU_NATIVE_UFS_ARCHIVE="{tree}/build/dagu/libNativeUfs.a"
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 # CONFIG_XNU_NATIVE_ADRENO is not set
 CONFIG_XNU_SOURCE_MOCKFS=n
@@ -101,7 +102,10 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-
 # again, the link fails on duplicate symbols. Wave 1 moved DaguRpmh/QcomClk/QcomTlmm out of
 # libDaguCommon.a into libDaguQcom.a for exactly this reason -- each of them owns a register
 # block or a bitmap over shared hardware, so exactly one object of each may exist.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu-common/libDaguCommon.a -Wl,-force_load,{tree}/build/dagu-syshook/libDaguSysHook.a -Wl,-force_load,{tree}/build/dagu-qcom/libDaguQcom.a -Wl,-force_load,{tree}/build/dagu-a650-gmu/libDaguA650Gmu.a -Wl,-force_load,{tree}/build/dagu-accelerator/libDaguAccelerator.a -Wl,-force_load,{tree}/build/dagu-buttons/libDaguButtons.a -Wl,-force_load,{tree}/build/dagu-usb/libDaguUsb.a -Wl,-force_load,{tree}/build/dagu-sensors/libDaguSensors.a -Wl,-force_load,{tree}/build/dagu-battery/libDaguBattery.a -Wl,-force_load,{tree}/build/dagu-charging/libDaguCharging.a -Wl,-force_load,{tree}/build/dagu-bluetooth/libDaguBluetooth.a -Wl,-force_load,{tree}/build/dagu-wifi/libDaguWifi.a -Wl,-force_load,{tree}/build/dagu-epss/libDaguEpss.a -Wl,-force_load,{tree}/build/sheng-platform-power/libDaguPowerReset.a -Wl,-force_load,{tree}/build/dagu-audio/libDaguAudio.a -Wl,-force_load,{tree}/build/dagu-audio-hal/libDaguAudioHal.a -Wl,-force_load,{tree}/build/dagu-video/libDaguVideo.a -Wl,-force_load,{tree}/build/dagu-video-service/libDaguVideoService.a"
+# 17 force-loaded module archives (1:1 with package/<Module>/build.mk); Display and NativeUfs
+# are loaded directly by build-xnu-4k-baseline.sh via CONFIG_XNU_NATIVE_LEGACY_DISPLAY and
+# CONFIG_XNU_NATIVE_UFS_ARCHIVE, giving 19 modules = 19 archives with zero duplication.
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/dagu/libCommon.a -Wl,-force_load,{tree}/build/dagu/libSysHook.a -Wl,-force_load,{tree}/build/dagu/libQcom.a -Wl,-force_load,{tree}/build/dagu/libBoard.a -Wl,-force_load,{tree}/build/dagu/libPower.a -Wl,-force_load,{tree}/build/dagu/libPerformance.a -Wl,-force_load,{tree}/build/dagu/libButtons.a -Wl,-force_load,{tree}/build/dagu/libUsbDagu.a -Wl,-force_load,{tree}/build/dagu/libBacklight.a -Wl,-force_load,{tree}/build/dagu/libKeyStore.a -Wl,-force_load,{tree}/build/dagu/libTouch.a -Wl,-force_load,{tree}/build/dagu/libSensors.a -Wl,-force_load,{tree}/build/dagu/libAudio.a -Wl,-force_load,{tree}/build/dagu/libVideo.a -Wl,-force_load,{tree}/build/dagu/libBluetooth.a -Wl,-force_load,{tree}/build/dagu/libWifi.a -Wl,-force_load,{tree}/build/dagu/libAdreno650.a"
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
 # Bisect 2026-11-18: off again until the owner-cache round is understood; the
 # PMGR shim (ApplePMGRNub) had never actually been compiled into this board.

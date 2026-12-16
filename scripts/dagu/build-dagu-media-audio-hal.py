@@ -39,16 +39,16 @@ DEFAULT_TARGET = "arm64-apple-ios17.0"
 
 HERE = Path(__file__).resolve()
 ROOT = HERE.parents[2]
-if not (ROOT / "package/Media/Audio/board/DaguAudioAbi.h").is_file():
+if not (ROOT / "package/Audio/board/DaguAudioAbi.h").is_file():
     # Invoked from a build tree through a symlink: the device checkout is exported there.
     device = os.environ.get("UNIXNU_DEVICE")
     if not device:
         raise SystemExit(f"cannot locate the dagu checkout from {HERE}")
     ROOT = Path(device).resolve()
 
-HAL = ROOT / "hal/DaguAudioPlugIn.c"
-PLIST = ROOT / "hal/Info.plist"
-INCLUDES = [ROOT / "package/Common", ROOT / "package/Media/Audio/board"]
+HAL = ROOT / "package/Audio/hal/DaguAudioPlugIn.c"
+PLIST = ROOT / "package/Audio/hal/Info.plist"
+INCLUDES = [ROOT / "package/Common", ROOT / "package/Audio/board"]
 
 
 def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
@@ -161,7 +161,7 @@ def main() -> int:
         "binary_sha256": hashlib.sha256(binary).hexdigest(),
         "binary_bytes": executable.stat().st_size,
         "info_plist_sha256": hashlib.sha256((bundle / "Info.plist").read_bytes()).hexdigest(),
-        "audio_abi_sha256": hashlib.sha256((ROOT / "package/Media/Audio/board/DaguAudioAbi.h").read_bytes()).hexdigest(),
+        "audio_abi_sha256": hashlib.sha256((ROOT / "package/Audio/board/DaguAudioAbi.h").read_bytes()).hexdigest(),
         "factory_uuid": uuid,
         "factory": FACTORY_NAME,
     }

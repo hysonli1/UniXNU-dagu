@@ -327,6 +327,52 @@ def check_unixnu_clean(device: Path) -> None:
 # main
 # --------------------------------------------------------------------------------------
 
+def check_dagu_mk(device: Path, board: dict) -> None:
+    """Check dagu.mk explicit includes, package/*/build.mk coverage, and embedded_components."""
+    mk = device / "scripts" / "dagu" / "dagu.mk"
+    if not mk.is_file():
+        raise Failure(f"{mk} is missing")
+    included: list[str] = []
+    for raw in mk.read_text().splitlines():
+        line = raw.strip()
+        if line.startswith("include $(DEVICE)/package/") and line.endswith("/build.mk"):
+            mod = line.removeprefix("include $(DEVICE)/package/").removesuffix("/build.mk")
+            included.append(mod)
+    if not included:
+        raise Failure(f"{mk} has no `include $(DEVICE)/package/<Mod>/build.mk` lines")
+    dups = [m for m in included if included.count(m) > 1]
+    if dups:
+        raise Failure(f"{mk} includes module(s) more than once: {', '.join(sorted(set(dups)))}")
+    missing_mk = [m for m in included if not (device / "package" / m / "build.mk").is_file()]
+    if missing_mk:
+        raise Failure(f"dagu.mk includes missing build.mk for: {', '.join(missing_mk)}")
+
+    pkg_dirs = sorted(p.name for p in (device / "package").iterdir()
+                      if p.is_dir() and not p.name.startswith("."))
+    no_mk = [d for d in pkg_dirs if not (device / "package" / d / "build.mk").is_file()]
+    if no_mk:
+        raise Failure(f"top-level package/ dir(s) without build.mk: {', '.join(no_mk)}")
+    disabled = [d for d in pkg_dirs if d not in included]
+    ok(f"dagu.mk explicitly includes {len(included)}/{len(pkg_dirs)} package/*/build.mk module(s)")
+    if disabled:
+        note(f"disabled (commented out) in dagu.mk: {', '.join(disabled)}")
+
+    archives = board.get("kernel", {}).get("archives", [])
+    embedded = board.get("kernel", {}).get("embedded_components", {})
+    for comp, row in embedded.items():
+        hits = sum(1 for item in archives if item == row)
+        if hits != 1:
+            raise Failure(f"[kernel.embedded_components].{comp} = {row!r} matched {hits} row(s) in [kernel].archives (expected 1)")
+    ok(f"[kernel.embedded_components]: {len(embedded)} value(s), one archive row each")
+
+    ufs_arch = defconfig_value(device, "CONFIG_XNU_NATIVE_UFS_ARCHIVE")
+    if ufs_arch:
+        patch = device / "patches" / "scripts" / "dagu-ufs-archive-path.patch"
+        if not patch.is_file():
+            raise Failure(f"CONFIG_XNU_NATIVE_UFS_ARCHIVE is set, but {patch} is missing")
+        ok(f"CONFIG_XNU_NATIVE_UFS_ARCHIVE wired with {patch.relative_to(device)}")
+
+
 def run(args) -> int:
     device = args.device.resolve() if args.device else DEVICE_DEFAULT
     if not (device / "board.toml").is_file():
@@ -338,10 +384,13 @@ def run(args) -> int:
     section("a. board.toml -> scripts/dagu")
     check_board_scripts(device, board)
 
-    section("b. board script syntax")
+    section("b. dagu.mk & package/*/build.mk")
+    check_dagu_mk(device, board)
+
+    section("c. board script syntax")
     check_script_syntax(device)
 
-    section("c. force-loaded archives")
+    section("d. force-loaded archives")
     value = defconfig_value(device, ARCHIVES_KEY)
     if value is None:
         raise Failure(f"{ARCHIVES_KEY} is not set in configs/dagu_defconfig")
@@ -355,7 +404,7 @@ def run(args) -> int:
         note(f"build tree: {tree} [{how}]")
         check_force_load_archives(device, board, tree, value)
 
-    section("d. official framework checkout")
+    section("e. official framework checkout")
     if args.check_unixnu_clean:
         check_unixnu_clean(device)
     else:
