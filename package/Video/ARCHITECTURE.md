@@ -1,11 +1,11 @@
-# package/Media/Video — 视频硬件编解码子系统架构（living）
+# package/Video — 视频硬件编解码子系统架构（living）
 
 > **计划与进度看 [`PLAN.md`](PLAN.md)**。本文件只讲架构：分层、契约、硬件规范、数据通路、判据。
 > **本文是架构与硬件事实的单一事实来源**；改架构级内容（入口、协议、寄存器、模块边界、投递链）
 > 时**直接改对应章节**并在 §8 变更记录留一行，不要往文末追加"补充说明"。
 >
 > 最后更新：**2026-12-14（v154）**——M2 `AppleD5500` 服务（v138–v145）、M3 真实码流/OPP/4K（v146–v151）、M4 `NV12_128` 零拷贝（v152）、M4.5 多会话/缓存门禁/拆锁（v153/v154）全部真机验收；**下一焦点 M5 硬件编码**。
-> 本包位于统一媒体目录 **`package/Media/Video/`**；旧路径 `package/Video/` 已作废。
+> 本包已于 2026-12-16 按「1 个一级目录 = 1 个 `.a`」规范从 `package/Media/Video/` 迁回顶层 **`package/Video/`**（同层 `package/Audio/`）。
 
 ---
 
@@ -122,7 +122,7 @@ MobileSafari / mediaplaybackd / TV.app
 
 因此路线是：**DT 只描述高通硬件（`qcom,msm-vidc`/`qcom,kona-vidc`），
 由我们的原生服务自己 `registerService()` 发布 IOService 名 `"AppleD5500"`**
-（或接管发布，M2 细化）。DT 侧红线已写进 [`dts/dagu.dts:150-155`](../../../dts/dagu.dts) 的注释里。
+（或接管发布，M2 细化）。DT 侧红线已写进 [`dts/dagu.dts:150-155`](../../dts/dagu.dts) 的注释里。
 
 ### 1.4 M2 落地：发布顺序、`IOSurface` 绑定与异步完成
 
@@ -159,9 +159,9 @@ MobileSafari / mediaplaybackd / TV.app
 | Venus 固件 staging | `0x86e00000` + `0x500000`（5 MiB，`no-map`） | PAS 9 镜像落点 | `fdt:39593-39597` |
 | apps SMMU | `0x15000000` + `0x100000`（+ TCU `0x15182000`+`0x20`） | stage-1 翻译，venus_ns SID `0x2100` | `fdt:11848-11851` |
 
-板级落点：[`dts/dagu.dts:54`](../../../dts/dagu.dts)（carveout）、
-[`:131`](../../../dts/dagu.dts)（videocc）、[`:156`](../../../dts/dagu.dts)（vidc）、
-[`:182`](../../../dts/dagu.dts)（venus PAS）。四个节点**全部 `status = "disabled"`**，
+板级落点：[`dts/dagu.dts:54`](../../dts/dagu.dts)（carveout）、
+[`:131`](../../dts/dagu.dts)（videocc）、[`:156`](../../dts/dagu.dts)（vidc）、
+[`:182`](../../dts/dagu.dts)（venus PAS）。四个节点**全部 `status = "disabled"`**，
 所以 ADT/arm-io 结构、现有节点、上电行为**零变化**（`dtc` 1.8.1 编译零告警，见 PLAN §5）。
 
 > ⚠ 结构事实：`0x86e00000` 落在 stock bank 0（`0x80000000 + 0x3bb00000`），
@@ -228,7 +228,7 @@ stock DT 的属性顺序是：
 - stock DT：`interrupts = <0x00 0xae 0x04>`（`fdt:37581`）⇒ `0xae = 174` 是 **SPI 号**，
   GIC INTID = 32 + 174 = **206**，触发类型 `4` = level-high。
 - 本树 GIC 是 4-cell（`sm8250.dtsi:47` 的 `#interrupt-cells = <4>`），
-  故 dagu.dts 写 `<0 0xae 4 0>`（[`dts/dagu.dts:159`](../../../dts/dagu.dts)）。
+  故 dagu.dts 写 `<0 0xae 4 0>`（[`dts/dagu.dts:159`](../../dts/dagu.dts)）。
   **写成 stock 的 3-cell 会错位**，把第 4 个 cell 吃掉。
 - 中断源与屏蔽在 WRAPPER 窗口（`vidc/hfi_iris2.c:72-83`）：
   - `WRAPPER_INTR_STATUS` = `0x0B000C`，`A2H_BMSK=0x4`（CPU）、`A2HWD_BMSK=0x8`（看门狗）
@@ -503,7 +503,7 @@ AppleD5500Client ──MapPixelBuffer(slot, surfaceID)──▶ DaguVideoSurface
 
 ### 3.7 编码数据面（M5.0/M5.1 已实现，v155–v159）
 
-> M5.0 的 HFI/缓冲细节见源码实证规范 [`m5-iris2-encode-spec.md`](../../../_work/modules/video/m5-iris2-encode-spec.md)：
+> M5.0 的 HFI/缓冲细节见源码实证规范 [`m5-iris2-encode-spec.md`](../../_work/modules/video/m5-iris2-encode-spec.md)：
 > **编码与解码共用同一套 HFI id 空间与包布局**（单张 `HFI_PACKETIZATION_4XX` 表），差别只在 domain/codec
 > 字段与「用哪条缓冲变体」。
 
@@ -580,7 +580,7 @@ package/Media/
 
 ### 4.3 编码规范（`AGENTS.md` §3.1 强制）
 
-- **类型一律取 [`package/Common/types.h`](../../Common/types.h)**：`UINT8/UINT16/UINT32/UINT64`、
+- **类型一律取 [`package/Common/types.h`](../Common/types.h)**：`UINT8/UINT16/UINT32/UINT64`、
   `INT32`、`BOOL`、`VOID`、`CHAR8`、`ADDRESS`；**不手写裸 `uint*_t`/`int*_t`/`size_t`**。
   例外只有 IOKit 虚函数覆盖与 `extern "C"` XNU 签名，且必须就近注释。
 - **freestanding C++17**：零 STL、零异常、零 RTTI、**零静态构造器**
@@ -595,7 +595,7 @@ package/Media/
 | 脚本 | 作用 |
 |---|---|
 | **`dagu-media-video.py`**（原 `dagu-video.py`） | 视频内核包：汇编 `core/ hfi/ codec/ include/`，扫描 `firmware/*.mdt+*.bNN` 生成 `DaguVideoFirmwareBlob.S`（`g_dagu_video_fw_segments[]` / `g_dagu_video_fw_segment_count`，无固件时空表），产出 `libDaguVideo.a` |
-| **`dagu-media-video-service.py`** | 视频服务包（M2 新增，M5.1 起 **2 TU**）：只汇编 `services/` + 自带 stub，产出 `libDaguVideoService.a`。**与内核包分开归档**是硬要求：硬件层必须保持零静态构造器，服务层每个 TU 恰好 1 条（M5.1 起共 2 条 / 16 B），脚本逐 TU 断言 + 总数断言 |
+| **`package/Video/build.mk`**（已于 2026-12-16 合并旧 `dagu-media-video-service.py`） | 接入 `scripts/dagu/dagu.mk` 调 `scripts/dagu/dagu-media-video.py` 产出单一 `libDaguVideo.a`；通过 `macho_gate.py` 逐 TU 断言硬件层 0 静态构造器、服务层 2 TU（`AppleD5500.o` + `VtParavirtService.o`）恰 2 条（16 B） |
 | `dagu-media-audio.py` | 音频包主构建 |
 | `dagu-media-audio-hal.py` / `build-dagu-media-audio-hal.py` | 音频 HAL 用户态组件 |
 
@@ -689,3 +689,4 @@ package/Media/
 | 2026-12-14 | **M4 落地（v152 真机）**。① §3.2 重写为 **`COLOR_FMT_NV12_128`** 线性 OPB（`ALIGN(w,128)` / `ALIGN(h,32)` / `ALIGN((h+1)/2,16)`，依据 `msm_media_info.h:835/927/973/1255`）；② §3.3 增「外部 OPB 模式」（声明 8 / 实际分配 1）；③ §2.6.1 新增容量表（`kMaxL3=1024`、`kMaxMappings=512`、`kMaxDmaSlots=256`、`DummyPagePa` 1 页）与「`Unmap` 必须回收空 L3」；④ §3.4 重写为已实现口径（`MarkDirty()` 推进 seed、零拷贝/回拷两条路径都刷）；⑤ **10-bit 定论**：`H264H8` 10-bit 枚举字段只清零、`SetProperty` 写死 `'420v'` ⇒ `AppleD5500` 路径不可达。 |
 | 2026-12-14 | **M4.5 落地（v153/v154 真机）+ M5 立项**。① 新增 §3.6「零拷贝数据面」（`PlanZeroCopyNv12_128` 6 规则、`sessions[6]`/`next_sid`/`r.sid` 路由、`OpenSession` 两阶段拆锁、`MapSurfaceIovaThunk` 只让 `MapExternalPages` 持锁）；② 新增 §3.7「编码数据面（M5 规划，尚未实现）」：paravirt 三条硬事实（`VideoToolbox` 内置前端无门控、`videocodecd` 仅授权 paravirt UC、`,ver=3` 与 `enc=0xb002` ≤4K@60）；③ §5 判据表补 M2 发布/绑定、M3 准入/调频、M4 零拷贝、M4.5 会话/性能共 7 行（全部真机 ✅）；④ §6 补 `DaguRpmh` 交界行；⑤ §7 补 D10–D14（`NV12_128`、Dummy-Page 零拷贝、fail-closed cache、paravirt 编码、服务层 1 条静态构造器）；⑥ §0 现状表与里程碑改为 M0–M4.5 ✅、M5 为下一焦点。 |
 | 2026-12-15 | **M5.0/M5.1 落地（v155–v159 真机）**。① §0/§3.7 由「M5 规划」改为已实现口径：`VtParavirtWire`（`vtpv` 头/para/bplist/AVCC/`Eemt` 分片）、`VtParavirtCore`（纯 C++ 状态机 + `VtParavirtHostOps` POD 注入，~25 KiB 走 `IOMalloc`）、`VtParavirtService`（两个 `OSMetaClass` + 5 selector + 256 KiB `IOSharedDataQueue` + `IOSurface→NV12`），并与 `AppleD5500` 共用 `dagu_video_hw_lock()`（锁序 `client lock → hw lock`）；② §3.7 补「踩过的坑」：`epfr` 首帧握手（v159 根因）、`esup` 10 键白名单（漏列即本地 `-12900`）、`efrm` 同步回 `,err` + `Eemt` 异步出码流、日志分级；③ §4.1/§4.4 同步：服务归档由 1 TU 变 **2 TU / 2 条 `__mod_init_func`（16 B，逐 TU 断言）**，host 门禁 12 套 / 11,049 checks；④ §4.3 补 `Iris2Device::Log()`（INFO）/`LogDebug()`（DEBUG，`dagu-video` bit2）双入口口径；⑤ 真机矩阵（WebCodecs 10/10 零丢帧、长序列 90/90、`VtParavirt frames=504 err=0`）见 `PLAN.md` §2.7.1。 |
+| 2026-12-16 | **目录与构建收口（`72b02b3`）**：由 `package/Media/Video/` 迁回顶层 `package/Video/`，经 `package/Video/build.mk` + `dagu-media-video.py` 统一产出单一 `libDaguVideo.a`（原 `dagu-media-video-service.py` 已删，硬件层 0 ctor / 服务层 2 ctor 逐 TU 门禁保留）。 |

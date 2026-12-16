@@ -37,10 +37,10 @@
 | 设备树（**只放内存节点**） | `dts/dagu.dts` |
 | XNU 板级补丁 | `patches/xnu/*.patch` + `patches/xnu/series` 登记 |
 | 显示补丁 / Metal 前端 / 转换器补丁 | `patches/dagu-display-*.patch`（`scripts/dagu/dagu-gop-display.py` 打组件副本）、`patches/dagu-gpu-metal-*.patch`（`scripts/dagu/dagu-gpu-metal-{plugin,bridge}-variant.py` 打 staging 副本） |
-| UFS 驱动（vendored，可直接改） | `package/NativeUfs-dagu/`（来源 `UniXNU/ShengUfs@dc3a1d6`） |
-| 公共底座与板级真源（Layer 0–2） | `package/Common/`（`libDaguCommon.a`：`types.h`、`mmio/`、`DebugUtil/`+`DaguCmdRegistry`、`monitor/`、`bootlog/`、`fs/`、`init/DaguInitTable`、`gate/`）、`package/_Qcom/`（`libDaguQcom.a`：`rpmh/`、`spmi/`、`clk/`、`pinctrl/`、`geni/`、`scm/`、`ipc/`、`smmu/`）、`package/Board/dagu/`（5 张硬件真源表 + `DaguBoardInit` + `DaguBoardCmds`）；详见 `_work/knowledge/soc-architecture-refactor.md` |
-| 功能与外设驱动（Layer 3） | `package/Adreno650/`、`Display/`、`Touch/`、`Backlight/`、`Buttons/`、`Sensors/`、`Media/{Audio,Video}/`、`Bluetooth/`、`Wifi/`、`UsbDagu/`、`KeyStore/`、`Power/`（板级 UEFI `DaguLogDxe` 在 `../uefi-dagu/Platforms/Xiaomi/daguPkg/`） |
-| 构建与门禁脚本 | `scripts/`（含一键离线门禁 `scripts/check-device.sh`）与 `scripts/dagu/`（含 `check-modules.py` 及 `dagu-*.py`，随代码提交） |
+| UFS 驱动（vendored，可直接改） | `package/NativeUfs/`（来源 `UniXNU/ShengUfs@dc3a1d6`，经 `patches/scripts/dagu-ufs-archive-path.patch` 产出 `libNativeUfs.a`） |
+| 公共底座与板级真源（Layer 0–2） | `package/Common/`（`libDaguCommon.a`：`types.h`、`mmio/`、`DebugUtil/`+`DaguCmdRegistry`、`hwmonitor/` v3、`bootlog/`、`fs/`、`init/DaguInitTable`、`gate/`）、`package/_Qcom/`（`libDaguQcom.a`：`rpmh/`、`spmi/`、`clk/`、`pinctrl/`、`geni/`、`scm/`、`ipc/`、`smmu/`）、`package/_SysHook/`（`libDaguSysHook.a` + `hooks/<os-profile>/` 声明式挂载编排）、`package/Board/`（`libDaguBoard.a`：5 张硬件真源表 + `DaguBoardInit` + `DaguBoardCmds`）；详见 `_work/knowledge/soc-architecture-refactor.md` 与 `_work/knowledge/syshook-architecture.md` |
+| 功能与外设驱动（Layer 3，严格 1 目录 = 1 `.a`） | `package/Adreno650/`、`Audio/`（含用户态 `hal/`）、`Video/`、`Display/`、`Touch/`、`Backlight/`、`Buttons/`、`Performance/`（`epss/`）、`Power/`（`platform/`+`battery/`+`charging/`+`rtc/`）、`Sensors/`（`qcom/hall`+`dagu`+`simulated/motion`+`hub`）、`Bluetooth/`、`Wifi/`、`UsbDagu/`、`KeyStore/`（板级 UEFI `DaguLogDxe` 在 `../uefi-dagu/Platforms/Xiaomi/daguPkg/`） |
+| 构建与门禁脚本 | `scripts/`（含一键离线门禁 `scripts/check-device.sh`）与 `scripts/dagu/`（GNU Make 核心 `dagu.mk`/`module.mk`/`dagu-cc.py`/`dagu-make.py` + 19 个 `package/*/build.mk`、4 个特异内核脚本、用户态/打包脚本、`check-modules.py`），及 `patches/scripts/` |
 | 构建封装 / 取证 / 双系统 / 监控工具 | `_work/tools/{build,forensics,dual_sys,monitor}/`（见 `_work/tools/README.md`） |
 | 固件平台代码 / 知识状态决策 | `../uefi-dagu/Platforms/Xiaomi/daguPkg/`；`_work/`（独立 git：`knowledge/`、`modules/`、`decisions.md`、`tools/`） |
 
@@ -48,7 +48,7 @@
 
 - **类型**：一律 `#include "types.h"`（`package/Common/`），用 `UINT*/INT*/UINTN/BOOL/VOID/CHAR8/ADDRESS` 等标准类型，**不手写裸 `uint*_t`/`int*_t`/`size_t`**（仅 IOKit 虚函数覆盖与 `extern "C"` XNU 签名可例外，须就近注释）。
 - **日志**：新模块必须链接 `package/Common/DebugUtil`（v2）——先到 `DebugTags.def` 注册 `MODULE_TAG`/`MODULE_SUB`（去 `SUB_` 前缀），入口 `SetMasks` + `ApplyBootArgs`，打印只用 `LOG_VERBOSE/DEBUG/INFO/WARN/ERROR/ALWAYS(TAG, SUB, …)`，**禁止裸 `kprintf` 与旧版 `LOG_S_*`**，并遵守 `INFO` 极简/`DEBUG` 细节/`VERBOSE` 高频的瘦身分级。细则：`_work/knowledge/bringup-playbook.md` §3、阶段门禁 `_work/knowledge/dagu-roadmap.md` §5、决策 `_work/decisions.md` D-019。
-- **SoC 单主权与分层红线（Wave 0–4 架构）**：共享硬件必须走 `package/_Qcom/` 单一权威实现（RPMh 2 槽 Active TCS、SPMI 共享锁、GCC `0x52008` 唯一写者 `QcomClk`、TLMM RMW `QcomTlmm`、GENI `QcomGeni*`、SCM/MDT/PAS `QcomScm`/`QcomPas`、IPC `QcomSmem/Smp2p/Glink/Qmp`、Apps SMMU `0x15000000` 唯一写者 `QcomAppsSmmu`），禁止外设自建私有映射；底层静态库严格 0 静态构造器（`package/Common/gate/macho_gate.py`）；提交前跑 `bash scripts/check-device.sh` 全绿。
+- **SoC 单主权、观测、SysHook 与构建红线**：共享硬件必须走 `package/_Qcom/` 单一权威实现（RPMh 2 槽 Active TCS、SPMI 共享锁、GCC `0x52008` 唯一写者 `QcomClk`、TLMM RMW `QcomTlmm`、GENI `QcomGeni*`、SCM/MDT/PAS `QcomScm`/`QcomPas`、IPC `QcomSmem/Smp2p/Glink/Qmp`、Apps SMMU `0x15000000` 唯一写者 `QcomAppsSmmu`），禁止外设自建私有映射；状态观测与跨模块数据统一走 `package/Common/hwmonitor/`（`HWMonitor` v3 驱动自治 + 值槽 SeqLock，禁跨包 `weak_import` 偷读）；用户态覆盖与沙箱白名单统一走 `package/_SysHook/`；内核模块严格「1 个一级目录 = 1 个 `.a`」经 `package/<Mod>/build.mk` 接入 `scripts/dagu/dagu.mk`（`macho_gate.py` 门禁）；提交前跑 `bash scripts/check-device.sh` 全绿。
 
 ## 4. 提交规范
 
