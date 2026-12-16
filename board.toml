@@ -147,6 +147,11 @@ kernel_args     = [
   # /private/var/staged_system_apps (the 29 deletable system apps) inside the Data volume at
   # 501:501, so the kernel-side copy (UniXNU zzy-staged-system-apps.patch, `staged-apps=1`) is
   # redundant and is gone from this list. Put the line back for a legacy three-container image.
+  # `owner-staged-apps=1` (patches/xnu/dagu-staged-apps-mount.patch) union-mounts Data's
+  # /private/var/staged_system_apps read-only over /Applications and refreshes LaunchServices /
+  # MobileInstallation / SpringBoard caches once so all 29 Apple-signed preinstalled apps show up
+  # without running Setup Assistant / SystemAppMigrator or reflashing UFS.
+  "owner-staged-apps=1",
   "gpu-addon=1",
   "-v",
   "serial=3",

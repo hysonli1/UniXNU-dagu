@@ -26,6 +26,7 @@ dagu-filecat-export.patch
 dagu-data-mount-wait.patch
 dagu-premodload-lock-order.patch
 dagu-single-apfs-mount.patch
+dagu-staged-apps-mount.patch
 
 # ---- 生效条目说明 ----
 #
@@ -207,3 +208,17 @@ dagu-single-apfs-mount.patch
 #     构建自检：nm kernel.macho 必须有 _native_ufs_single_disk_root_authorized /
 #     _native_ufs_publish_single_boot_manifest / _UfsWholeDiskDevice 相关符号；关掉 XNU_DAGU_SINGLE_APFS
 #     时三个 .o 与打补丁前逐字节等价（可用 git apply --reverse --check 验证）。
+
+# dagu-staged-apps-mount.patch (216 行新增, 动 bsd/kern/kern_exec.c)
+#     由引导参数 `owner-staged-apps=1` 门控的预装系统应用只读联合叠挂：
+#     1) 在 native_owner_data_prepare() 完成 /private/var 挂载与 native_staged_apps_prepare() 之后，
+#        复用 native_gpu_addon_mount(MNT_RDONLY | MNT_UNION, BINDM_FORCE_ROOT) 将
+#        /private/var/staged_system_apps 叠挂到 /Applications（keeper=Preferences.app/Info.plist，
+#        probe=Files.app/Info.plist；stage=5, status=0 表示双层均可见）。因 29 个可卸载系统应用均带
+#        Apple 原厂签名、CDHash 100% 命中 Static Trust Cache，无需重刷 47 GiB UFS 镜像、无需 AppSync
+#        即可补齐跳过 Setup Assistant（com.apple.migration.plist 抑制 SystemAppMigrator）导致的桌面应用缺失。
+#     2) 首次激活（/private/var/ngpu/staged-apps-ls-rebuilt-1 不存在）且 stage == 5 时，一次性清理
+#        已初始化 Data 卷上的旧 5 应用缓存（LastBuildInfo.plist、LastLaunchServicesMap.plist、
+#        InternalDaemon 与 Data/System 任意容器 UUID 下的 com.apple.LaunchServices-*、SpringBoard
+#        IconState.plist / DesiredIconState.plist）并写入标记文件，使 installd/lsd/SpringBoard 在当次启动
+#        重扫 /Applications 并按 iPadOS 原厂默认布局排布全部预装应用与小组件；后续启动见标记直接跳过（status=-2）。
