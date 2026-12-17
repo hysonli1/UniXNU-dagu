@@ -1,26 +1,32 @@
 # dagu: boot-time read-only union overlay of /private/var/staged_system_apps onto /Applications
-#       (`owner-staged-apps=1` = overlay + self-heal, `=2` = force the cache rebuild;
-#        bsd/kern/kern_exec.c)
+#       (`owner-staged-apps=1` = overlay + refresh MiI/LS caches on every boot,
+#        `=2` = also force the Home Screen layout reset; bsd/kern/kern_exec.c)
 #
 # Why: skipping Setup Assistant pre-populates com.apple.migration.plist with LastSystemVersion,
 # so datamigrator skips SystemAppMigrator and leaves the 29 deletable system apps in
 # /private/var/staged_system_apps while SpringBoard only shows 5 /Applications icons.
 # Union-mounting /private/var/staged_system_apps read-only over /Applications exposes all 29
-# Apple-signed bundles directly (100% covered by Static Trust Cache, no UFS reflash, no AppSync),
-# and drops stale MobileInstallation / LaunchServices / SpringBoard caches once (tracked by
-# /private/var/ngpu/staged-apps-ls-rebuilt-1) so already-booted Data volumes register and lay out
-# all 34 apps on the next boot. If that marker exists but SpringBoard's IconState.plist has shrunk
-# back to the degraded 5-app view (1585-1888 B vs ~4096 B healthy) or disappeared, the drop is
-# redone on that boot (self-heal) unless `owner-staged-apps=2`.
+# Apple-signed bundles directly (100% covered by Static Trust Cache, no UFS reflash, no AppSync).
+#
+# On every boot the mount drops the MobileInstallation / LaunchServices bookkeeping
+# (LastBuildInfo.plist, LastLaunchServicesMap.plist, and com.apple.LaunchServices-* under all
+# three container roots) because bindfs over /Applications clears PERSISTENTOBJECTIDS and has no
+# persistent volume UUID, so /Applications gets a fresh vfs_getnewfsid() each boot: lsd would
+# otherwise reuse its stale .csstore (installd does not rescan while LastBuildInfo.plist exists)
+# and silently drop all 29 overlay apps. SpringBoard's IconState.plist / DesiredIconState.plist
+# are only unlinked when the marker /private/var/ngpu/staged-apps-ls-rebuilt-1 is absent,
+# `owner-staged-apps=2` is set, or the layout is degraded (< 2500 B; the healthy 33-app state is
+# about 4096 B), so a healthy Home Screen layout survives reboots.
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8149,6 +8149,231 @@
+@@ -8149,6 +8149,247 @@
  	vnode_put(vp);
  }
  
 +/* Boot-time read-only union overlay of /private/var/staged_system_apps onto /Applications
-+ * (gated by boot-arg `owner-staged-apps`: 1 = overlay + self-heal, 2 = force the cache rebuild).
++ * (gated by boot-arg `owner-staged-apps`: 1 = overlay + refresh the caches on every boot,
++ * 2 = also force a Home Screen layout reset).
 + *
 + * Why: skipping Setup Assistant pre-populates com.apple.migration.plist with
 + * LastSystemVersion = current build, so datamigrator skips SystemAppMigrator on first boot and
@@ -30,12 +36,14 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * union-mounting them read-only over /Applications exposes them directly as system apps without
 + * touching the 47 GiB UFS partition or requiring AppSync.
 + *
-+ * When the overlay mounts on an already-initialized Data volume, installd/lsd/SpringBoard have
-+ * already recorded LastBuildInfo.plist, LaunchServices *.csstore, and IconState.plist for the
-+ * 5-app view and would not rescan /Applications on the same OS build. A one-time cache drop
-+ * (tracked by /private/var/ngpu/staged-apps-ls-rebuilt-1) unlinks those stale caches once so
-+ * installd triggers MIIsBuildUpgrade, lsd rebuilds its store across any container UUID, and
-+ * SpringBoard lays out the stock iPadOS Home Screen & Dock with all 34 apps. */
++ * Every boot then drops the MobileInstallation / LaunchServices bookkeeping so installd rescans
++ * /Applications and re-registers the 29 overlay bundles in lsd. bindfs clears PERSISTENTOBJECTIDS
++ * and exposes no persistent volume UUID for /Applications (bind_vfsops.c), so the overlay gets a
++ * fresh vfs_getnewfsid() on each boot: lsd can only reuse a .csstore that no longer contains the
++ * overlay apps, which is exactly the "29 staged apps vanish, 158 stock apps remain" reboot
++ * regression. SpringBoard's Home Screen layout is independent of that and is only reset when the
++ * marker is absent, `owner-staged-apps=2` was passed, or the layout is degraded (< 2500 B, the
++ * healthy 33-app state is ~4096 B). */
 +volatile int native_owner_staged_apps_stage = 0;
 +volatile int native_owner_staged_apps_status = -1;
 +volatile int native_owner_staged_apps_cache_status = -1;
@@ -180,12 +188,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	static const char keeper[] = "/Applications/Preferences.app/Info.plist";
 +	static const char probe[] = "/Applications/Files.app/Info.plist";
 +	static const char marker[] = "/private/var/ngpu/staged-apps-ls-rebuilt-1";
-+	static const char *const fixed_caches[] = {
++	/* Dropped on every successful mount: installd rewrites both and rescans /Applications, which
++	 * re-registers the 29 overlay bundles in lsd within about a second of the Data mount. */
++	static const char *const mi_caches[] = {
 +		"/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist",
 +		"/private/var/installd/Library/MobileInstallation/LastLaunchServicesMap.plist",
-+		"/private/var/mobile/Library/SpringBoard/IconState.plist",
-+		"/private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
 +	};
++	static const char icon_state[] = "/private/var/mobile/Library/SpringBoard/IconState.plist";
++	static const char desired_icon_state[] =
++	    "/private/var/mobile/Library/SpringBoard/DesiredIconState.plist";
 +	uint32_t enabled = 0;
 +	if (!PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)) || enabled == 0) {
 +		return;
@@ -198,11 +209,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		return;
 +	}
 +	vfs_context_t ctx = vfs_context_current();
-+	/* Degradation guard. The one-time cache drop only helps while the laid-out Home Screen
-+	 * still carries the full set of staged apps: the degraded 5-app IconState.plist measures
-+	 * 1585-1888 B while the healthy ~33-app state is about 4096 B. Once the marker exists we
-+	 * therefore re-check IconState.plist on every boot and self-heal whenever it shrank or
-+	 * disappeared. `owner-staged-apps=2` forces the rebuild regardless of the marker. */
++	/* The marker only remembers that the Home Screen was laid out once; it no longer gates the
++	 * MiI/LS refresh, which must happen on every boot because /Applications gets a new fsid. */
 +	vnode_t marker_vp = NULLVP;
 +	const int marker_present = vnode_lookup(marker, VNODE_LOOKUP_NOFOLLOW, &marker_vp, ctx) == 0;
 +	if (marker_present) {
@@ -211,43 +219,56 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	vnode_t icon_vp = NULLVP;
 +	off_t icon_sz = 0;
 +	int icon_complete = 0;
-+	if (vnode_lookup(fixed_caches[2], VNODE_LOOKUP_NOFOLLOW, &icon_vp, ctx) == 0) {
++	if (vnode_lookup(icon_state, VNODE_LOOKUP_NOFOLLOW, &icon_vp, ctx) == 0) {
 +		icon_complete = vnode_size(icon_vp, &icon_sz, ctx) == 0 && icon_sz >= 2500;
 +		vnode_put(icon_vp);
 +	}
-+	if (marker_present && enabled != 2 && icon_complete) {
-+		native_owner_staged_apps_cache_status = -2;
-+		return;
-+	}
-+	printf("[dagu] owner-staged-apps self-heal: marker=%d forced=%d icon_state=%lld B\n",
-+	    marker_present, enabled == 2 ? 1 : 0, (long long)icon_sz);
-+	int removed = 0;
-+	for (size_t i = 0; i < sizeof(fixed_caches) / sizeof(fixed_caches[0]); ++i) {
-+		if (native_staged_apps_unlink_path(p, scratch, fixed_caches[i]) == 0) {
-+			removed++;
++	int ls_removed = 0;
++	for (size_t i = 0; i < sizeof(mi_caches) / sizeof(mi_caches[0]); ++i) {
++		if (native_staged_apps_unlink_path(p, scratch, mi_caches[i]) == 0) {
++			ls_removed++;
 +		}
 +	}
 +	struct native_staged_ls_scan *scan = kalloc_data(sizeof(*scan), Z_WAITOK);
 +	if (scan) {
-+		removed += native_staged_apps_drop_ls_root(p, scratch,
++		/* lsd's cache container moved between OS revisions: on the Data volume the
++		 * systemgroup.com.apple.lsd shared container now lives under Shared/SystemGroup, while
++		 * the two per-volume roots still hold the pre-migration copies. */
++		ls_removed += native_staged_apps_drop_ls_root(p, scratch,
 +		    "/private/var/mobile/Containers/Data/InternalDaemon", scan, ctx);
-+		removed += native_staged_apps_drop_ls_root(p, scratch,
++		ls_removed += native_staged_apps_drop_ls_root(p, scratch,
 +		    "/private/var/containers/Data/System", scan, ctx);
++		ls_removed += native_staged_apps_drop_ls_root(p, scratch,
++		    "/private/var/containers/Shared/SystemGroup", scan, ctx);
 +		kfree_data(scan, sizeof(*scan));
 +	}
-+	int marker_err = native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
-+	if (marker_err == ENOENT && native_gpu_addon_parents(p, scratch, marker) == 0) {
-+		marker_err = native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++	/* Keep a healthy Home Screen layout across reboots: only the marker-less first boot, an
++	 * explicit `owner-staged-apps=2`, or a degraded (< 2500 B) layout resets it. */
++	int icon_reset = 0;
++	if (!marker_present || enabled == 2 || !icon_complete) {
++		if (native_staged_apps_unlink_path(p, scratch, icon_state) == 0) {
++			icon_reset++;
++		}
++		if (native_staged_apps_unlink_path(p, scratch, desired_icon_state) == 0) {
++			icon_reset++;
++		}
 +	}
-+	native_owner_staged_apps_cache_status = (marker_err > 0) ? -marker_err : removed;
-+	printf("[dagu] owner-staged-apps mounted (/Applications union): cache_removed=%d marker_rc=%d\n",
-+	    removed, marker_err);
++	int marker_err = 0;
++	if (!marker_present || enabled == 2) {
++		marker_err = native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++		if (marker_err == ENOENT && native_gpu_addon_parents(p, scratch, marker) == 0) {
++			marker_err = native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++		}
++	}
++	native_owner_staged_apps_cache_status = (marker_err > 0) ? -marker_err : ls_removed;
++	printf("[dagu] owner-staged-apps mounted (/Applications union): ls_removed=%d icon_reset=%d icon_state=%lld B marker_rc=%d\n",
++	    ls_removed, icon_reset, (long long)icon_sz, marker_err);
 +}
 +
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8230,6 +8455,7 @@
+@@ -8230,6 +8471,7 @@
  	if (!error) native_owner_data_stage = 4;
  	if (!error) native_gpu_addon_prepare(p, scratch);
  	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
