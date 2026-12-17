@@ -21,7 +21,7 @@ usb-console/dagu-procdiag-export.patch
 usb-console/dagu-filecat-export.patch
 dagu-premodload-lock-order.patch
 dagu-single-apfs-mount.patch
-dagu-staged-apps-mount.patch
+dagu-rtclock-microtime-19m2.patch
 
 # ---- 生效条目说明 ----
 #
@@ -187,27 +187,9 @@ dagu-staged-apps-mount.patch
 #     _native_ufs_publish_single_boot_manifest / _UfsWholeDiskDevice 相关符号；关掉 XNU_DAGU_SINGLE_APFS
 #     时三个 .o 与打补丁前逐字节等价（可用 git apply --reverse --check 验证）。
 
-# dagu-staged-apps-mount.patch (242 行新增, 动 bsd/kern/kern_exec.c)
-#     由引导参数 `owner-staged-apps` 门控的预装系统应用只读联合叠挂
-#     （=1 叠挂 + 每次开机刷新 MiI/LS 缓存并保留健康桌面布局，=2 额外强制重置桌面布局）
-#     1) 在 native_owner_data_prepare() 完成 /private/var 挂载与 native_staged_apps_prepare() 之后，
-#        复用 native_gpu_addon_mount(MNT_RDONLY | MNT_UNION, BINDM_FORCE_ROOT) 将
-#        /private/var/staged_system_apps 叠挂到 /Applications（keeper=Preferences.app/Info.plist，
-#        probe=Files.app/Info.plist；stage=5, status=0 表示双层均可见）。因 29 个可卸载系统应用均带
-#        Apple 原厂签名、CDHash 100% 命中 Static Trust Cache，无需重刷 47 GiB UFS 镜像、无需 AppSync
-#        即可补齐跳过 Setup Assistant（com.apple.migration.plist 抑制 SystemAppMigrator）导致的桌面应用缺失。
-#     2) 叠挂成功（stage == 5 && status == 0）后，【每次开机】固定删除 MobileInstallation /
-#        LaunchServices 重建触发文件，让 installd 花约 1 s 把 29 个叠挂应用重新注册进 lsd：
-#        LastBuildInfo.plist、LastLaunchServicesMap.plist，以及 native_staged_apps_drop_ls_root() 在
-#        /private/var/mobile/Containers/Data/InternalDaemon、/private/var/containers/Data/System、
-#        /private/var/containers/Shared/SystemGroup 三个容器根下扫出的 com.apple.LaunchServices-*。
-#        根因：/Applications 上的 bindfs（bind_vfsops.c:226,412）清掉 PERSISTENTOBJECTIDS、无持久化卷
-#        UUID，每次开机重新 vfs_getnewfsid；LastBuildInfo.plist 仍在时 installd 不重扫，lsd 复用旧
-#        .csstore 会丢弃全部 29 个叠挂应用（只剩 158 个下层应用），即使 /Applications/Files.app 挂载正常。
-#     3) 桌面布局仅在需要时重置：每次开机用 vnode_size() 复核 IconState.plist（健康约 4096 B，
-#        5 应用退化态实测 1585-1888 B）；只有 !marker_present || enabled == 2 || !icon_complete
-#        （icon_complete = vnode_size() == 0 && icon_sz >= 2500）时才 unlink IconState.plist /
-#        DesiredIconState.plist，否则保留用户布局。marker /private/var/ngpu/staged-apps-ls-rebuilt-1
-#        缺失（或 =2）时重写。每次开机打印一行
-#        `[dagu] owner-staged-apps mounted (/Applications union): ls_removed=.. icon_reset=..
-#        icon_state=.. B marker_rc=..`（icon_reset 0 = 保留布局，1..2 = 重置布局；保留布局时 marker_rc=0）。
+# dagu-rtclock-microtime-19m2.patch (1 行修改, 动 osfmk/arm/rtclock.c)
+#     修复 XNU `absolutetime_to_microtime()` 在 SM8250 19.2 MHz 时基上的微秒除数整数截断缺陷：
+#     原 `rtclock_usec_divisor = 19200000 / 1000000 = 19` 导致每整秒末尾算出 1,010,526 us，
+#     `microuptime()` 每秒固定回退 -10,526 us，诱发 APFS `attrlistbulk_iterator` 15s 误超时
+#     (`Spent too much time (18446744073709)s`, 返回 -1 截断目录遍历) 与 `tx_flush` 异常微秒数。
+#     改为与同文件 `nanotime` 一致的有理式 `(abstime * USEC_PER_SEC) / rtclock_sec_divisor`。

@@ -2,13 +2,13 @@
 
 [UniXNU](https://github.com/UniXNU/UniXNU)（将 XNU 内核移植到非 Apple ARM64 硬件）在 **小米平板 5 Pro 12.4**（`dagu`，22081281AC，Qualcomm SM8250-AC / Adreno 650 / QCA6390，8+128，6 GiB XNU）上的设备仓库：在裸机上运行原生 **iPadOS 17.7.11（21H461，`iPad7,1`）**，并与 Android 双系统共存（`boot_a`/`boot_b`，`userdata` 缩容切出 48 GiB 作为 `unixnu` 系统分区）。
 
-> 最新状态：**2026-12-17** — 全机核心硬件外设、音视频硬件编解码、无线网络、**Wave 2 单 47 GiB 动态 APFS 整盘容器（`UfsDisk` + 33 预装系统应用叠挂自愈）**、**`package/` 四层目录重组（`core / soc / drivers / _NO_USE`）**、`HWMonitor` v3、`SysHook` Phase 1–3、`DaguBoardInit` 统一早启与 GNU Make（`dagu.mk` / 19 模块 = 19 `.a`）构建体系均已实机验收通过；官方框架仓 `../UniXNU/` 保持**零修改**。
+> 最新状态：**2026-12-17** — 全机核心硬件外设、音视频硬件编解码、无线网络、**Wave 2 单 47 GiB 动态 APFS 整盘容器（`UfsDisk` + 原生 `SystemAppMigrator` 预装应用永久安装 + SM8250 19.2 MHz `rtclock` 微秒时钟修复）**、**`package/` 四层目录重组（`core / soc / drivers / _NO_USE`）**、`HWMonitor` v3、`SysHook` Phase 1–3、`DaguBoardInit` 统一早启与 GNU Make（`dagu.mk` / 19 模块 = 19 `.a`）构建体系均已实机验收通过；官方框架仓 `../UniXNU/` 保持**零修改**。
 
 ## 硬件与功能支持现状
 
 | 类别 | 状态 | 说明 |
 |---|---|---|
-| **启动 / 存储 / 双系统** | ✅ | Mu-Silicium UEFI + DarwinBoot + 自研 `UfsDisk`（`libUfsDisk.a`）+ 单 47 GiB 动态 APFS 容器（OS+Data 共享空间，无 Data seed `boot.img`）+ `owner-staged-apps=1`（33 预装系统应用叠挂 + `IconState.plist` 自愈），与 Android 共存 |
+| **启动 / 存储 / 双系统** | ✅ | Mu-Silicium UEFI + DarwinBoot + 自研 `UfsDisk`（`libUfsDisk.a`）+ 单 47 GiB 动态 APFS 容器（OS+Data 共享空间，无 Data seed `boot.img`，原生 `SystemAppMigrator` 预装系统应用 + 19.2 MHz `rtclock` 修复），与 Android 共存 |
 | **显示 & 背光** | ✅ | DPU 零拷贝直扫（60 / 120 Hz，`dpu-scanout=2`）+ 双 KTZ8866 I2C 背光（`0..2047`） |
 | **GPU（Adreno 650）** | ✅ | 全彩 Metal 桌面、SPI 300 真中断、异步 Submit、每进程 SMMU 页表、`CP_SMMU_TABLE_UPDATE(0x53)` 硬件切表、CacheMaint 收底 |
 | **CPU 调频（EPSS）** | ✅ | SM8250-AC 8 核三簇厂家 LUT 真调频（`1517 / 1766 / 1978 MHz` 等多档可热调） |

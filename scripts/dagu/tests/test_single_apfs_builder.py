@@ -710,14 +710,16 @@ def check_data_volume(mount: Path):
     check(purplebuddy["SetupDone"] is True and purplebuddy["SetupFinishedAllSteps"] is True,
           "skip-setup: com.apple.purplebuddy SetupDone/SetupFinishedAllSteps")
     check(purplebuddy["daemonizeNeedsToRun"] is False, "skip-setup: daemonizeNeedsToRun false")
+    check(purplebuddy.get("setupMigratorVersion") == 11,
+          "skip-setup: com.apple.purplebuddy setupMigratorVersion = 11")
     backboardd = plistlib.loads((prefs / "com.apple.backboardd.plist").read_bytes())
     check(backboardd["CAEnableDeepFramebuffer"] is False,
           "--no-auto-dim: CAEnableDeepFramebuffer false in com.apple.backboardd")
     springboard = plistlib.loads((prefs / "com.apple.springboard.plist").read_bytes())
     check(springboard["SBDisableAutoDim"] is True and springboard["SBDisableIdleSleep"] is True,
           "--no-auto-dim: SBDisableAutoDim / SBDisableIdleSleep")
-    migration = plistlib.loads((prefs / "com.apple.migration.plist").read_bytes())
-    check(migration["LastSystemVersion"] == "21H461", "migration LastSystemVersion = 21H461")
+    check(not (prefs / "com.apple.migration.plist").exists(),
+          "skip-setup: com.apple.migration.plist omitted for native SystemAppMigrator")
 
 
 def stat_mode(path: Path) -> int:

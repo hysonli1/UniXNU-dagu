@@ -102,7 +102,6 @@ kernel_args = [
   "armcpu-self-ipi=1",
   "no-lc=1",
   "gpu-addon=1",
-  "owner-staged-apps=1",
   "offline-mobile-graphics-load=1",
   "offline-legacy-pm=1",
   "offline-legacy-phase=4",

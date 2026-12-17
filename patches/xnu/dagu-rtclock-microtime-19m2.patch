@@ -1,0 +1,27 @@
+# dagu: fix 19.2 MHz microtime integer-truncation rollback in absolutetime_to_microtime()
+#
+# Stock XNU computes `rtclock_usec_divisor = divisor / USEC_PER_SEC` (osfmk/arm/rtclock.c:141).
+# That is exact on Apple Silicon's 24 MHz timebase (24,000,000 / 1,000,000 = 24), but on
+# Qualcomm SM8250's 19.2 MHz timebase (19,200,000 Hz) it truncates 19.2 to 19. Near the end of
+# every second, `abstime / 19` reaches 1,010,526 us (> 999,999), so `microuptime()` jumps
+# backwards by -10,526 us at every whole-second boundary.
+#
+# APFS `attrlistbulk_iterator` computes `now_us - start_us` unsigned and hits its 15 s guard
+# (`Spent too much time (18446744073709)s`), returning -1 and truncating directory scans for
+# installd/lsd/lskdd; `tx_flush` logs negative us and 2^N EMA artifacts; 89 kernel microuptime()
+# callers are affected.
+#
+# Match the adjacent `clock_get_system_nanotime()` / `absolutetime_to_nanoseconds()` rational
+# formula: `abstime < rtclock_sec_divisor <= 2^32`, so `abstime * 1_000_000 < 4.3e15 << 2^64`.
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -468,7 +468,7 @@ absolutetime_to_microtime(uint64_t       abstime,
+ 	*secs = t64 = abstime / rtclock_sec_divisor;
+ 	abstime -= (t64 * rtclock_sec_divisor);
+ 
+-	*microsecs = (uint32_t)(abstime / rtclock_usec_divisor);
++	*microsecs = (uint32_t)((abstime * USEC_PER_SEC) / rtclock_sec_divisor);
+ }
+ 
+ void

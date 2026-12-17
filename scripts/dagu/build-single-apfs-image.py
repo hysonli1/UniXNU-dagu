@@ -139,9 +139,10 @@ DATA_SKELETON_DIRS = (
 SKIP_SETUP_PREFS = (
     # Same policy as ../UniXNU/scripts/seed-data-skip-setup.py (ios-sweet
     # tools/sweet-root-tweaks.py), plus the dagu --no-auto-dim keys.
-    ("com.apple.migration",
-     {"LastSystemVersion": "21H461",
-      "DMUserDataDisposition": {"SyntheticDidUpgrade": False, "buildVersion": "21H461"}}),
+    # Intentionally omit com.apple.migration.plist so first-boot datamigrator runs
+    # SystemAppMigrator natively and installs the 29 /private/var/staged_system_apps
+    # bundles into /private/var/containers/Bundle/Application/, while com.apple.purplebuddy
+    # still suppresses Setup Assistant and MiniBuddy.
     ("com.apple.springboard",
      {"BKNoWatchdogs": True,
       "FBLaunchWatchdogExceptions": {"com.apple.purplebuddy": 100.0},
@@ -149,7 +150,7 @@ SKIP_SETUP_PREFS = (
       "SBDisableAutoDim": True, "SBDontDimOrLockOnAC": True, "SBDisableIdleSleep": True}),
     ("com.apple.purplebuddy",
      {"SetupDone": True, "SetupFinishedAllSteps": True, "SetupVersion": 11,
-      "daemonizeNeedsToRun": False}),
+      "setupMigratorVersion": 11, "daemonizeNeedsToRun": False}),
     ("com.apple.purplebuddy.notbackedup",
      {k: False for k in ("ShouldRunDiagnosticsMiniBuddy", "ShouldRunHSA2MiniBuddy",
                          "ShouldRunKeychainSyncMiniBuddy", "ShouldRunMesaMiniBuddy",
