@@ -42,7 +42,6 @@ archives         = [
   "component:ArmCpu",
   "component:SoftwareAES",
   "build-software-aes-bindings.py",
-  "build-mockfs-fixture.py",
   "build-arm-driver.py NativeVirtioBlock --verified-root --verified-root-bundle",
   "component:RamBlock",
   "component:VirtioMmioBlock",
@@ -50,9 +49,6 @@ archives         = [
   "build-libpthread-kernel.py",
   "component:AppleKeyStoreState",
   "dagu/dagu-gop-display.py --with-presenter",
-  # All 19 package/<layer>/<Module>/build.mk archives (core/soc/drivers; dependency-ordered,
-  # incremental, parallel),
-  # plus idempotent application of patches/scripts/*.patch to tree/scripts/.
   "dagu/dagu-make.py all",
 ]
 
@@ -89,128 +85,60 @@ packages   = [
 DEVICE_MODEL      = "dagu"
 ENABLE_SECUREBOOT = "0"
 
-[bootimg]
-
 [payload]
-volume          = "DAGU"
-dram_size       = "0x1c0000000"
-size_mib        = 160
-tools           = true
-loader          = "firmware"
-title           = "UniXNU - iPadOS 17.7.11"
-skip_setup_tool = "scripts/dagu/seed-data-dagu-prefs.py"
-skip_setup_args = ["--no-auto-dim"]
-timeout         = 30
-kernel_args     = [
-  "dagu-touch=1",
-  "dagu-buttons=1",
-  # dagu-usb levels (package/drivers/Usb): 1 = CDC console only (this default, unchanged behaviour),
-  # 2 = handover-ready placeholder (still CDC, records the request), absent/0 = USB console off.
-  # Identity is a separate key, dagu-usb-id=legacy|apple, default legacy (= this boot, unchanged);
-  # "apple" would switch the descriptors to VID 0x05AC/0x8600 with the 3-interface composite form.
-  "dagu-usb=1",
-  "dagu-usb-id=apple",
-  "dagu-sensors=15",
-  "dagu-audio=3",
-  # SM8250-AC EPSS CPU frequency (package/drivers/Performance/epss/DaguEpss.cpp, `cpu.freq` / `cpu.lut`).
-  # v53 proved the hardware shape in probe mode: every normal LUT row carries the logical core_count
-  # flag 4 on all three clusters (little 17/17 rows 300-1805 MHz, big 18/18 rows 710-2419 MHz, prime
-  # cc=0x18 = 4 plus the cc=3 rows qcom-cpufreq-hw.c:484 skips), and a big-cluster write verified end
-  # to end (710 -> 1382 -> 1766 -> 1958 MHz, readback inside 500 us, 24.1 C). So the default is now 1:
-  # the conservative ceiling, which leaves prime's cc=3 skip rows unusable by construction.
-  # 0 = probe only (one log line, REG_PERF_STATE never written); 1 = conservative; 2 = balanced;
-  # 3 = the whole table. Explicit `cpu.freq` commands work regardless of this value.
-  "dagu-epss=1",
-  # PM8150 SPMI hardware wall clock (package/drivers/Power/rtc/, `rtc.status` / `rtc.set` on this console).
-  # 1 = observe PPID 0x060's Unix-seconds counter, register with armdt_platform_clock_register() and
-  # write the resolved time into XNU's calendar before userland starts, so the system no longer boots
-  # to 1969-12-31. 0 or absent = the module parses the argument and returns (the pre-driver boot), so
-  # this is the one-line A/B. It never writes the PMIC: RTC_CTRL/RTC_WRITE stay with the EE that owns
-  # them, and the offset it needs is learned from settime and kept in memory.
-  "dagu-rtc=1",
-  "audio-addon=1",
-  "dagu-bt-sk=1",
-  "bt-addon=1",
-  "dagu-wifi=1",
-  "dagu-wifi-auto=1",
-  "wifi-addon=1",
-  # Video decode (package/drivers/Video): 1 = dagu_video_module_init() runs from bsd/kern/bsd_init.c
-  # (~t=30s, completely decoupled from Display: it powers IRIS2, boots the firmware, does the PAS 9 /
-  # HFI handshake and publishes the AppleD5500 IOService) BEFORE launchd starts mediaserverd /
-  # mediaplaybackd / videocodecd. Those daemons cache "no AppleD5500" when they start, which is
-  # exactly what v142 hit: publishing on demand later (video.publish at t=1701s) left Photos on the
-  # software path (opens=0). bit1 (=2) would also run the 128x128 self-test; 1 is the production
-  # value. `dagu-video=0` (or dropping the line) restores the old idle boot, and `video.bringup` /
-  # `video.publish` still work on demand either way.
-  "dagu-video=1",
-  "no-lc=1",
-  # Single 47 GiB APFS container (Wave 2): the offline image builder already ships
-  # /private/var/staged_system_apps (the 29 deletable system apps) inside the Data volume at
-  # 501:501, so the kernel-side copy (UniXNU zzy-staged-system-apps.patch, `staged-apps=1`) is
-  # redundant and is gone from this list. Put the line back for a legacy three-container image.
-  # `owner-staged-apps=1` (patches/xnu/dagu-staged-apps-mount.patch) union-mounts Data's
-  # /private/var/staged_system_apps read-only over /Applications and refreshes LaunchServices /
-  # MobileInstallation / SpringBoard caches once so all 29 Apple-signed preinstalled apps show up
-  # without running Setup Assistant / SystemAppMigrator or reflashing UFS.
-  "owner-staged-apps=1",
-  "gpu-addon=1",
+volume      = "DAGU"
+dram_size   = "0x1c0000000"
+size_mib    = 160
+tools       = true
+loader      = "firmware"
+title       = "UniXNU - iPadOS 17.7.11"
+timeout     = 30
+kernel_args = [
   "-v",
-  "serial=3",
   "kdp_match_name=disabled",
-  "native-ufs-root=1",
-  "native-ufs-diagnostics=1",
-  "log=1",
   "msgbuf=1048576",
-  "dagu-watch=1",
-  "kextlog=0xff",
-  # `data-persist=2` (RamBlock seed write-back policy) is gone with the seed: the Data volume is a
-  # real APFS volume of the 47 GiB container, written through package/drivers/UfsDisk.
+  "smp=1",
+  "armcpu-spi-ipi=1",
+  "armcpu-self-ipi=1",
+  "no-lc=1",
+  "gpu-addon=1",
+  "owner-staged-apps=1",
   "offline-mobile-graphics-load=1",
-  # Panel supports 120 Hz (M4-A3: xbl_a.img DSIRefreshRate=0x780000, fdt.dts timing@0=120 Hz);
-  # set to 60 Hz for steady pacing under conservative CPU clocks (change back to vsync=120 anytime).
-  "vsync=60",
-  "vsync-fixed=1",
   "offline-legacy-pm=1",
   "offline-legacy-phase=4",
   "offline-legacy-register=1",
   "offline-legacy-gop=1",
-  "gop-dst-wc=1",
-  # Zero-copy display (M4-A2): the DPU fetches the compositor's IOSurface through the display
-  # bank's stage 1 window instead of copying each frame into the boot framebuffer. 2 = direct
-  # scanout on; the UFS driver builds the stage 1 window (package/NativeUfs-dagu/NativeUfs.cpp)
-  # and the display component binds the two pipes to it (patches/dagu-display-scanout-kona.patch).
-  "dpu-scanout=2",
   "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
   "offline-legacy-retire=1",
   "offline-legacy-validate=1",
-  "offline-key-events=1",
-  "aks=1",
-  "backlight=1",
-  # `-apfs_shared_datavolume` is gone: apfs 2236.140.6 does not read it (the only occurrence in the
-  # kext is a dead AppleSEPKeyStore string), and the single container has one shared space pool by
-  # construction (design book section 3).
-  "smp=1",
-  "armcpu-spi-ipi=1",
-  "armcpu-self-ipi=1",
-  "armcpu-diagnostics=1",
+  "vsync=60",
+  "vsync-fixed=1",
+  "gop-dst-wc=1",
+  "dpu-scanout=2",
+  "log=1",
   "dagu-gpu-start=1",
-  # GPU M5 async submit: SubmitIbs only enqueues the packet and returns; the client waits the
-  # fence itself (kMethodWaitFence) and the display asks A650Cp::FenceProgress() for progress.
-  # Set to "dagu-gpu-async=0" (or drop the line) to fall back to the old synchronous submit.
   "dagu-gpu-async=1",
+  "dagu-video=1",
+  "dagu-audio=3",
+  "dagu-epss=1",
+  "dagu-rtc=1",
+  "backlight=1",
+  "aks=1",
+  "offline-key-events=1",
+  "dagu-touch=1",
+  "dagu-buttons=1",
+  "dagu-sensors=15",
+  "dagu-usb=1",
+  "dagu-usb-id=apple",
+  "dagu-bt-sk=1",
+  "dagu-wifi=1",
+  "dagu-wifi-auto=1",
 ]
-
-[payload.install]
-title          = "Install and boot"
-confirm        = "Start the Data store over?"
-confirm_titles = ["Keep Data", "Start over (data-reset)"]
-confirm_args   = ["", "data-reset=1"]
 
 [payload.adt]
 chip_id                = "0x164"
 unique_chip_id         = "required"
-packed_data_ramdisk    = true
 owned_memory_size      = 0x180000000
 root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 
@@ -227,11 +155,6 @@ patch_series = [
   "device:patches/xnu/series",
 ]
 
-# SysHook userland units for this OS profile (package/core/SysHook/hooks/<os-profile>/, one directory
-# per OS). Phase 1 only registers the declaration: compose-hooks.py consumes profile_dir/enabled
-# in Phase 2 to build the per-unit staging trees and the hooks.manifest rows. Lives under
-# os_overrides so one board can carry several OS profiles with different hook sets and the
-# official profile loader (profiles.py) merges it with zero upstream changes.
 [os_overrides."ipados-17.7.11-21H461".hooks]
 profile_dir = "package/core/SysHook/hooks/ipados-17.7.11-21H461"
 enabled = [
@@ -243,11 +166,6 @@ enabled = [
   "wallpaper",
   "diagd",
 ]
-
-[userdata]
-first_lba = 0x113AF00
-last_lba  = 0x1D3AEFF
-lba_bytes = 4096
 
 [adt.chosen.u32]
 "certificate-production-status"  = 0

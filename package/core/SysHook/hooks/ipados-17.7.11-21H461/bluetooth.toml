@@ -24,7 +24,7 @@ mode = 0o755
 
 [[mounts]]
 name = "bt.lib"
-boot_arg = "bt-addon"
+boot_arg = "-"
 src = "bt-lib"
 target = "/usr/lib"
 keeper = "/usr/lib/dyld"
@@ -32,7 +32,7 @@ probe = "/usr/lib/QcaBTType0.dylib"
 
 [[mounts]]
 name = "bt.bin"
-boot_arg = "bt-addon"
+boot_arg = "-"
 src = "bt-bin"
 target = "/usr/sbin"
 keeper = "/usr/sbin/notifyd"

@@ -24,7 +24,7 @@ mode = 0o644
 
 [[mounts]]
 name = "audio.hal"
-boot_arg = "audio-addon"
+boot_arg = "-"
 src = "audio"
 target = "/System/Library/Audio/Plug-Ins/HAL"
 keeper = "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver"

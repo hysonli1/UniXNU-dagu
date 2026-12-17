@@ -19,7 +19,7 @@ mode = 0o644
 
 [[mounts]]
 name = "wifi.bin"
-boot_arg = "wifi-addon"
+boot_arg = "-"
 src = "wifi-bin"
 target = "/usr/libexec"
 keeper = "/usr/libexec/launchd_cache_loader"
@@ -27,7 +27,7 @@ probe = "/usr/libexec/unixnu-wpa_supplicant"
 
 [[mounts]]
 name = "wifi.xpc"
-boot_arg = "wifi-addon"
+boot_arg = "-"
 src = "xpc"
 target = "/System/Library/xpc"
 keeper = "/System/Library/xpc/extensions.plist"
