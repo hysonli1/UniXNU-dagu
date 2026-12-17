@@ -1,4 +1,4 @@
-# package/Video/firmware — Venus (IRIS2) firmware staging
+# package/drivers/Video/firmware — Venus (IRIS2) firmware staging
 
 This directory holds **no** binaries in git. It is the staging point for the
 Venus firmware image the driver has to hand to the secure monitor through
@@ -27,8 +27,8 @@ presents as a silent `-EINVAL` from SCM with no Venus register progress.
 Drop the extracted files here, then confirm they are ignored:
 
 ```
-git -C <repo> status --short package/Video/firmware   # must print nothing
-git -C <repo> check-ignore -v package/Video/firmware/venus.mdt
+git -C <repo> status --short package/drivers/Video/firmware   # must print nothing
+git -C <repo> check-ignore -v package/drivers/Video/firmware/venus.mdt
 ```
 
 and register them in `proprietary-files.txt` so the build knows they are

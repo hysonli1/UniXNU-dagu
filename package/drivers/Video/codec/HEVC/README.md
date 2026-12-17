@@ -1,4 +1,4 @@
-# HEVC Codec Layer (`package/Media/Video/codec/HEVC`)
+# HEVC Codec Layer (`package/drivers/Video/codec/HEVC`)
 
 Holds HEVC-specific video decode/encode components for SM8250-AC IRIS2 (Venus):
 

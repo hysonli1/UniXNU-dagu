@@ -50,7 +50,7 @@
 2. **跑不了写清原因**（沙箱 / 权限 / 缺设备 / 缺输入）。
 3. **工作区干净**：各仓 `git status` 只剩本次要提交的；`_work` 也提交。
 4. **`_work/` 临时产出已清**：阶段完成时相关 `tmp/` 清空（见 §7）。
-5. **新/改驱动代码双硬门禁通过**：满足 `AGENTS.md §3.1`（`package/Common/types.h` 类型规范 + `package/Common/DebugUtil` v2 日志规范与瘦身分级，零裸 `kprintf`/旧 `LOG_S_*`）。
+5. **新/改驱动代码双硬门禁通过**：满足 `AGENTS.md §3.1`（`package/core/Common/types.h` 类型规范 + `package/core/Common/debug` v2 日志规范与瘦身分级，零裸 `kprintf`/旧 `LOG_S_*`）。
 
 > **没跑过 = 没验证。** 例外（纯文档 / 改一个常量）在汇报里说明理由即可。
 
@@ -66,7 +66,7 @@
 
 ### 7.2 模块内三分区（`_work/modules/<模块>/`）
 
-1. **正式架构/进度文档若在代码目录已有**（如 `package/Adreno650/{ARCHITECTURE,PLAN}.md`），以代码目录为**唯一事实源**；`_work/modules/<模块>/` **禁止**再建同名 `status.md` / `plan.md` / `architecture.md`。
+1. **正式架构/进度文档若在代码目录已有**（如 `package/drivers/Adreno650/{ARCHITECTURE,PLAN}.md`、`package/drivers/Video/{ARCHITECTURE,PLAN}.md`、`package/drivers/UfsDisk/ARCHITECTURE.md`），以代码目录为**唯一事实源**；`_work/modules/<模块>/` **禁止**再建同名 `status.md` / `plan.md` / `architecture.md`。
 2. **长期参考底账**（硬件寄存器、逆向、ABI、未落地设计方案）放 `_work/modules/<模块>/`；大模块可分 `hardware/`、`evidence/`。**禁止按日期命名**（`*-2026-xx-xx.md`）或 `*-v2.md`。
 3. **模块专属可复用**测试/分析脚本放 `_work/modules/<模块>/scripts/`。
 4. **所有临时中间产出**（草稿 patch、一次性排查报告、实验脚本、临时 dump）**只能放** `_work/modules/<模块>/tmp/`。

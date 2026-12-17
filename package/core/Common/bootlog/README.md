@@ -10,7 +10,10 @@
 |---|---|
 | `BootLog.cpp` | 全部实现：窗口打开、环形流写入、双槽提交、状态块、panic 两阶段 |
 
-由 `scripts/dagu/dagu-ufs-native.py` 编译进 `libShengUfs.a`（与 `NativeUfs.cpp` 同归档）。对 UFS 的依赖是 `NativeUfs.cpp` 提供的四个 weak 符号：
+本文件**不是** `libCommon.a` 的成员：`scripts/dagu/dagu-ufs-disk.py` 把它当外部对象编成
+`BootLog.o`，与 `package/drivers/UfsDisk/` 的各层对象一起打进 `{tree}/build/dagu/libUfsDisk.a`
+（UFS 驱动与日志窗口必须在同一个 kext 里）。对 UFS 的依赖是
+`package/drivers/UfsDisk/compat/UfsLogWindowBridge.cpp` 提供的五个 weak 符号：
 
 ```c
 native_ufs_log_open(first_lba, blocks, &why)
@@ -20,7 +23,12 @@ native_ufs_log_sync()
 native_ufs_log_panic()                            // panic 路径专用（不走 host 锁）
 ```
 
-## 窗口布局（`unixnu` 分区最后 32 MiB，4 KiB 块）
+**窗口只由本文件的 `boot_log_prepare()` 打开**：它在内部调 `native_ufs_log_open()`，同时注册
+日志写栅栏；bridge 对第二次 open 回 `"already open"`。所以外部（包括 UFS 自己的启动代码）
+**不要**先显式 open 一次——那样 writer 会在 `while (!boot_log_prepare())` 里饿死一整轮启动。
+UFS 侧的顺序是 `boot_log_prepare()` → `boot_log_mark_boot()` → `boot_log_tick(0)`。
+
+## 窗口布局（`unixnu` 分区最后 32 MiB = 8192 个 4 KiB 块，4 KiB 块）
 
 ```text
 block 0        主 header        SHLOG001 / version=6 / 双槽提交的主槽
@@ -31,6 +39,9 @@ block 273      状态块           SHLOGST1，每秒写一次，独立于消息�
 block 274      备份 header      上一次提交的那份
 ```
 
+窗口本身是 `unixnu` 末尾的 `UFSDISK_BOOTLOG_BLOCKS_4K = 8192` 块（32 MiB），紧接在它下面还有
+256 MiB 的 export 窗口；两者都在 `package/drivers/UfsDisk/` 那一个写栅栏窗口内。
+
 **窗口定位**：`first_lba` 字段是**整盘绝对 4 KiB LBA**，不是分区内偏移。取数用「分区最后 32 MiB」最稳：
 
 ```bash
@@ -39,7 +50,7 @@ skip = (blockdev --getsize64 /dev/block/by-name/unixnu − 8192*4096) / 4096
 
 ## 写入逻辑
 
-- **正常路径**（每 400 ms，有新字节才写）
+- **正常路径**（每 400 ms，有新字节才写；周期可用 `dagu-log-period-ms` 覆盖）
   1. `ring_append()` 计算 `msgbuf` 新增的 `n` 字节，拷进内存影子环的 `head % cap`；
   2. `ring_commit()` 只写被覆盖到的整块；
   3. `commit_header()` 提交 header：先把当前主槽备份到 block 274 并 sync，再写新主槽、sync、**回读比对**。
@@ -54,10 +65,10 @@ skip = (blockdev --getsize64 /dev/block/by-name/unixnu − 8192*4096) / 4096
 panic()
  └─ patches/xnu/dagu-log-kprintf-panic.patch
      ├─ panic_trap_to_debugger() 首行 → boot_log_panic_flush()
-     │     ├─ 状态块 state=4 (PANIC-BEGIN)，重试 3 次   ← 最小的、最可能成功的证据
-     │     └─ 消息区线性转储 + 文本  → state=5
+     │     ├─ 状态块 state=4 (StPanicEntering, PANIC-BEGIN)，重试 3 次   ← 最小的、最可能成功的证据
+     │     └─ 消息区线性转储 + 文本  → state=5 (StPanicFlushed)
      ├─ Debugger() → boot_log_panic_flush_text(2)
-     └─ SavePanicInfo() → boot_log_panic_flush_text(3)   → state=6
+     └─ SavePanicInfo() → boot_log_panic_flush_text(3)   → state=6 (StPanicTextFlushed)
 ```
 
 panic 之后 header 的 `msg_mode` 会被置为 `0`，解码器只读 `msg_bytes` 字节（**一份**完整正文 + panic 文本 + 回溯），不会把环形与线性混读。
@@ -69,6 +80,7 @@ panic 之后 header 的 `msg_mode` 会被置为 `0`，解码器只读 `msg_bytes
 | `log=1` | **必须**；否则 writer 直接不启动 |
 | `msgbuf=1048576` | 内核消息环大小（上限 `MAX_MSG_BSIZE` 也是 1 MiB） |
 | `dagu-watch=1` | 每 5 秒打一行 `[dagu] beat t=… rounds=… head=…`，区分「内核安静」与「内核挂死」 |
+| `dagu-log-period-ms=<50..5000>` | writer 的消息区提交周期，默认 400 ms；越界值被忽略。硬复位时最多丢这一段 |
 
 ## 读取
 
@@ -87,15 +99,15 @@ python3 /Users/lihaisong/Desktop/work/unixnu/tools/read-dagu-log.py --dump-state
 
 ## `state` 取值
 
-| 值 | 含义 |
-|---|---|
-| 0 | 空白（本次没写过） |
-| 1 | 只写了启动锚点 |
-| 2 | 正常运行中（最近一轮已提交） |
-| 3 | 有写错误（看 `write_errors`） |
-| 4 | panic 开始写，但后续没成功 |
-| 5 | panic 消息区已落盘 |
-| 6 | panic 文本/回溯已落盘 |
+| 值 | 枚举名 | 含义 |
+|---|---|---|
+| 0 | `StBlank` | 空白（本次没写过） |
+| 1 | `StBootStarted` | 只写了启动锚点 |
+| 2 | `StRoundCommitted` | 正常运行中（最近一轮已提交） |
+| 3 | `StWriteError` | 有写错误（看 `write_errors`） |
+| 4 | `StPanicEntering` | panic 开始写，但后续没成功 |
+| 5 | `StPanicFlushed` | panic 消息区已落盘 |
+| 6 | `StPanicTextFlushed` | panic 文本/回溯已落盘 |
 
 ## 判读速查
 
@@ -114,6 +126,9 @@ python3 /Users/lihaisong/Desktop/work/unixnu/tools/read-dagu-log.py --dump-state
 ## 相关
 
 - XNU 侧钩子：`patches/xnu/dagu-log-kprintf-panic.patch`（`panic_trap_to_debugger` / `Debugger` / `SavePanicInfo` + 64 KiB panic 文本缓冲）
-- 启动点：`package/NativeUfs-dagu/NativeUfs.cpp`（`NativeUfs::startRoot()` 末尾 `boot_log_tick(0)` + `boot_log_mark_boot()`）
+- 启动点：`package/drivers/UfsDisk/iokit/UfsBootstrap.cpp`（UFS 驱动启动序列里 `boot_log_prepare()` →
+  `boot_log_mark_boot()` → `boot_log_tick(0)` → `startStoreTelemetry()`，与老驱动
+  `NativeUfs::startRoot()` 的顺序一致；老实现已归档到 `package/_NO_USE/NativeUfs/`）
+- 窗口与栅栏归属：`package/drivers/UfsDisk/compat/UfsLogWindowBridge.cpp`（`native_ufs_log_*` 的唯一实现）
 - **顺序要求**：任何依赖日志的子系统（如 GPU）必须在 UFS 之后启动，否则它崩在窗口打开之前就什么都留不下。
 - 生命周期与调试入口：`package/drivers/Adreno650/PLAN.md`、`package/drivers/Adreno650/ARCHITECTURE.md`

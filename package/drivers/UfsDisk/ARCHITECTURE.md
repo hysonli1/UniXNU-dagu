@@ -1,8 +1,9 @@
 # UfsDisk: single 47 GiB APFS container over UFS LUN 0 `unixnu`
 
-`libUfsDisk.a` replaces the legacy three-container `package/NativeUfs/` driver (which stays in the
-tree, unmodified, for instant rollback via two lines in `scripts/dagu/dagu.mk` /
-`configs/dagu_defconfig`). It publishes **one** writable whole disk, `disk0`, covering the first
+`libUfsDisk.a` replaces the legacy three-container driver, now archived at
+`package/_NO_USE/NativeUfs/` (outside the build path: `scripts/dagu/dagu.mk` no longer includes its
+`build.mk`, and `configs/dagu_defconfig` points `CONFIG_XNU_NATIVE_UFS_ARCHIVE` at this archive).
+It publishes **one** writable whole disk, `disk0`, covering the first
 47.00 GiB of the 48.00 GiB `unixnu` partition; the container's two APFS volumes (`/` and
 `/private/var`) share one 47 GiB dynamic space pool, so every Apple capacity contract agrees.
 
@@ -24,9 +25,9 @@ iokit/     this layer only: UfsWholeDiskDevice (IOBlockStorageDevice), UfsVolume
 compat/    historical bridges that must not pollute the pure layers: tail log/export window
            (UfsLogWindowBridge), the Display DPU scan-out SMMU bridge (UfsDpuScanoutBridge) and the
            RAM-disk persistent-store interface NativeRamBlock.o takes the address of
-           (UfsRamBlockStoreBridge; mode 0, so the RAM disk only serves gpu-addon/_SysHook and never
-           claims a byte of the partition - a kernel link is static, so those weak imports still
-           have to resolve)
+           (UfsRamBlockStoreBridge; mode 0, so the RAM disk only serves the UEFI payload's
+           `gpu-addon` and `package/core/SysHook/` plumbing and never claims a byte of the partition -
+           a kernel link is static, so those weak imports still have to resolve)
 tests/     host unit tests (clang++ on macOS, signed ad-hoc, no kernel needed)
 ```
 
@@ -65,7 +66,7 @@ whole engine can be unit-tested on the host against a RAM backend.
    owner of the window (it calls `native_ufs_log_open()` internally, which also registers the log
    write fence), and the bridge answers a second open with `"already open"` — so an explicit open
    first would starve BootLog's writer in `while (!boot_log_prepare())` for the whole boot. The
-   sequence is the legacy driver's, `NativeUfs.cpp` startRoot: `boot_log_prepare()` →
+   sequence is the legacy driver's, `package/_NO_USE/NativeUfs/NativeUfs.cpp` startRoot: `boot_log_prepare()` →
    `boot_log_mark_boot()` (state=1/rounds=0 anchor on media immediately) → `boot_log_tick(0)`
    (starts the 400 ms writer thread that keeps committing rounds) → `startStoreTelemetry()` (the
    5 s refresh of `native_ufs_store_{rd,wr}_ops`/`_errs`, which BootLog's `[dagu] beat ... store:`
@@ -76,7 +77,7 @@ whole engine can be unit-tested on the host against a RAM backend.
 5. `engineInit()` -> publish the single `UfsWholeDiskDevice` under `IOPlatformExpertDevice` ->
    load `com.apple.filesystems.apfs`.
 6. Start `NativeRamBlock` (independent of the disk, so it runs last). It still carries the UEFI
-   payload's `gpu-addon=1` and `_SysHook` plumbing.
+   payload's `gpu-addon=1` and `package/core/SysHook/` plumbing.
 
 Idempotent: an atomic compare-exchange makes a second call a no-op.
 
@@ -189,13 +190,19 @@ Verification for this layer: all four `iokit/*.cpp` compile clean with the kerne
 `__ZTV18UfsWholeDiskDevice` is byte-for-byte the same size as the proven `NativeUfsBlock` vtable
 (0x608), i.e. the same 190-slot layout with no added virtuals.
 
-Full-module gate (all four layers landed, 2026-12-16): `libUfsDisk.a` = 15 objects,
-sha256 `b4ea1344…a9fb589d`, 19/19 C ABI functions + 3 exported data symbols defined, 0 duplicate
-strong symbols, 0 `__mod_init_func` bytes in every member, `__ZTV18UfsWholeDiskDevice` span 0x608,
-host suite 67,609 checks PASS under ASan/UBSan.
+Full-module gate (all four layers landed, re-measured 2026-12-17): `libUfsDisk.a` = 16 objects
+(13 module objects + `IOBlockStorageDevice.o` + `BootLog.o` + `NativeRamBlock.o`), sha256
+`ee6e4235…ffeaf4c`, 21/21 C ABI symbols of the script's `REQUIRED_SYMBOLS` gate plus 3 exported
+data symbols (`native_ufs_dpu_{state,check,smmu}`) and the 6 store-telemetry symbols defined,
+0 duplicate strong symbols, 0 `__mod_init_func` bytes in every member,
+`__ZTV18UfsWholeDiskDevice` span 0x608, host suite 67,573 checks PASS under ASan/UBSan
+(3 suites: 347 / 53,504 / 13,722).
 
 ## 8. Rollback
 
-`package/NativeUfs/` is untouched. Switching back is two edits owned by Wave 2
-(`scripts/dagu/dagu.mk`, `configs/dagu_defconfig`); nothing in this module has to change, and the
-two archives can never be linked together (both export `native_source_storage_start`).
+`package/_NO_USE/NativeUfs/` is untouched and outside the build. Switching back is three steps:
+`git mv package/_NO_USE/NativeUfs package/drivers/NativeUfs`, restore the
+`CONFIG_XNU_NATIVE_UFS_ARCHIVE="{tree}/build/dagu/libNativeUfs.a"` line in `configs/dagu_defconfig`
+(and comment out the `libUfsDisk.a` one), and flip the include in `scripts/dagu/dagu.mk` back.
+Nothing in this module has to change, and the two archives can never be linked together (both export
+`native_source_storage_start`).

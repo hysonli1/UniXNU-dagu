@@ -1,4 +1,4 @@
-# package/Adreno650 — GPU 架构（living）
+# package/drivers/Adreno650 — GPU 架构（living）
 
 > **计划与进度看 [`PLAN.md`](PLAN.md)**（本文件只讲架构：分层、模块、调用链、判据）。
 
@@ -108,7 +108,7 @@
 ### 1.0 目录布局（5 块，`v115` 起）
 
 ```text
-package/Adreno650/
+package/drivers/Adreno650/
 ├── include/      纯接口（`Gpu*.h` 抽象 + `A650Abi.h`/`A650Layout.h`/`A650Regs.h`/`A650SmmuRegs.h` 契约）
 ├── services/     IOKit 外壳与用户可见协议
 │   ├── A650Publish.cpp / A650UserClient.cpp    发布面 + 方法 1..21
@@ -144,16 +144,18 @@ package/Adreno650/
 boot arg: gpu-addon=1 … dagu-gpu-start=1        (board.toml；关键项必须靠前)
         │
         ▼
-bsd_init.c 在 vfsinit() 之后 weak 调用 dagu_board_init_run_bsd()，其 L3 gpu_bringup 钩子
-再调 dagu_platform_late_init()（设备层补丁 patches/xnu/dagu-board-bsd-init.patch；
-钩子清单在 package/Board/dagu/DaguBoardInit；存储驱动里没有任何 GPU 引用）
+bsd_init.c 在 vfsinit() 之后 weak 调用 dagu_board_init_run_bsd()，其 L3_EARLY_SERVICES 清单里的
+gpu_bringup 钩子（prio 10）再调 dagu_platform_late_init()（设备层补丁 `patches/xnu/dagu-board-bsd-init.patch`，
+2026-12-17 由原三条早启注册补丁合并而来，历史补丁名见 §12「路径口径」；钩子清单在
+`package/core/Board/DaguBoardInit.{h,cpp}`，以后新增早启驱动只改这份清单；存储驱动里没有任何 GPU 引用）
         ▼
-package/Adreno650/kernel/DaguGpuBringUpService.cpp   dagu_platform_late_init()
+package/drivers/Adreno650/kernel/DaguGpuBringUpService.cpp   dagu_platform_late_init()
         │  只登记：gIOCatalogue->addDrivers({IOClass=DaguGpuBringUpService,
         │                                     IOProviderClass=IOResources})
         ▼   ⋮ IOKit 匹配（真机约 40 s）⋮
 DaguGpuBringUpService::start(provider=IOResources)   只做日志掩码/boot-arg 初始化即返回（不起线程）
-        ▼   native_legacy_display_late_probe() 末尾（Display/DaguDisplayGlue.cpp，弱符号）
+        ▼   native_legacy_display_late_probe() 末尾（package/drivers/Display/DaguDisplayGlue.cpp）
+            → dagu_board_init_run_late_gpu()（DaguBoardInit 的 L6_LATE_GPU prio 10 钩子，弱符号）
 dagu_gpu_late_start()   同步、串行、幂等（按 dagu-gpu-start=1 门控）
         │  → dagu_gpu_start_run()（DaguGpuEntry.cpp：唯一生产入口）
         │  （gDevice/GpuBoard/GpuTrace 堆分配，故意泄漏，与内核同生命周期）
@@ -382,7 +384,7 @@ GMU 冷启动(fw_init=0x100) → GX 上电 → CP 消费 ring(rptr==wptr)
   `trace`/`board`/`device` 全部堆分配并**故意泄漏**（与内核同生命周期）。
   曾用栈对象导致 117 秒后 `gDevice` 悬空 → `panic: Kernel data abort, far=0x1`。
 - 被引用持有的依赖要一起持久化（`GpuDevice` 持有 `GpuBoard&`/`GpuTrace&`）；
-- 固件 blob 由构建期从 `package/Adreno650/firmware/` 生成，运行期只读。
+- 固件 blob 由构建期从 `package/drivers/Adreno650/firmware/` 生成，运行期只读。
 - **用户 BO 的页归 `IOBufferMemoryDescriptor`，不归内核 kalloc**（`v111`）：用户映射映的是该 descriptor
   的 `vm_object`，所以页不可能在映射之下被回收。销毁次序是硬约束：`waitPendingWork()`（GPU 停用）→
   `dropViews()`（拆本连接全部用户 CPU 映射）→ `ReleaseAllFor()`（清租约 + 释放 descriptor）；次序颠倒
@@ -458,8 +460,8 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 | ABI 无开关可覆盖 | flags 只有 HostImport/OwnedCoherent/MemoryPressure/SubmitManifest/StatusPage |
 
 ⇒ A650 在 pinned 的 metal2vulkan runtime 上**必然**被 floor 拒绝，与我们的驱动无关。
-**实际采用 V0-b**：设备仓自建桥接/插件变体（`scripts/dagu/dagu-gpu-metal-bridge-variant.py`、
-`dagu/dagu-gpu-metal-plugin-variant.py` + `patches/dagu-gpu-metal2vulkan-floor-a6xx.patch`），把该位从
+**实际采用 V0-b**：设备仓自建桥接/插件变体（`scripts/dagu/userland/dagu-gpu-metal-bridge-variant.py`、
+`scripts/dagu/userland/dagu-gpu-metal-plugin-variant.py` + `patches/dagu-gpu-metal2vulkan-floor-a6xx.patch`），把该位从
 `REQUIRED` 移到 `OPTIONAL`（连带删 `tests/floor.rs:586-589`）。**floor 会被校验两次**（桥接预检 +
 `Device::new` 的 `device.rs:581`），只改前者会把失败串从 `runtime floor:` 变成 `device creation:`。
 
@@ -527,11 +529,14 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 **链接**：归档脚本加 `--no-carrier`，GPU 经框架既有 `XNU_EXTRA_LD_ARCHIVES` 以 `-Wl,-force_load`
 独立链接（`libDaguA650Gmu.a` + `libDaguAccelerator.a`），未改框架仓。
 **执行时机**：`DaguGpuBringUpService::start()`（IOKit）只初始化日志掩码即返回，bring-up 由
-`dagu_gpu_late_start()` 在 `native_legacy_display_late_probe()` 末尾同步执行（`v104`，§1.1）；中性钩子只做
-`gIOCatalogue->addDrivers`。
+`dagu_gpu_late_start()` 在 `native_legacy_display_late_probe()` 末尾同步执行（`v104`，§1.1），现经
+`DaguBoardInit` 的 `L6_LATE_GPU`（prio 10 `gpu_late_start`）钩子派发；中性钩子只做 `gIOCatalogue->addDrivers`。
 **触发源**：`patches/xnu/dagu-board-bsd-init.patch` 让 `bsd_init.c` 在 `vfsinit()` 之后 weak 调用
-`dagu_board_init_run_bsd()`，其中 `L3 gpu_bringup` 钩子（`package/Board/dagu/DaguBoardInit.cpp`）再调
-`dagu_platform_late_init()`。
+`dagu_board_init_run_bsd()`，其中 `L3_EARLY_SERVICES` 的 `gpu_bringup` 钩子（`package/core/Board/DaguBoardInit.cpp`，
+prio 10）再调 `dagu_platform_late_init()`。该补丁已把原三条早启注册补丁收口成「一个板级钩子 + 一份
+`DaguBoardInit` 清单（L0..L6）」：`bsd_init` 这段只跑到 `L3_EARLY_SERVICES`，L4 外设与 L6 晚期 GPU 由各自
+时机派发（`dagu_board_init_run_peripherals` / `dagu_board_init_run_late_gpu`）；早期服务以后只在
+`DaguBoardInit` 清单里加行，不再动 XNU。
 
 验收：`ar t libShengUfs.a | grep -c "A650|DaguGpu|AGX|PlatformLate"` → `0`；`kernel.macho` 里
 `dagu_platform_late_init`/`dagu_gpu_start_run`/`A650BoArena…` 均存在（force_load 生效）。
@@ -560,7 +565,7 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 ### 11.4 修复与重构历史（压缩，细节在 git 与 `PLAN.md` §7）
 
 - **SK-01..SK-05**：`cp` 曾拆为 `cp/ring/submit`，2026-12-06 目录整理时 ring/submit 并回 `kernel/cp/`（`vm` 并回 `kernel/smmu/`、原来多一层的 a650 子目录被拍平）、`A650Accelerator.cpp`(1196 行)→Publish+UserClient+Diag、
-  旧 `smmu/A650Vm` 接缝（已并入 `kernel/smmu/A650Smmu.*`）、删空壳死代码、注释订正（真机回归判据见 `_work/modules/gpu/sk-verify.md`）。
+  旧 `smmu/A650Vm` 接缝（已并入 `kernel/smmu/A650Smmu.*`）、删空壳死代码、注释订正（原 `_work/modules/gpu/sk-verify.md` 已结案清理）。
 - **fill 一/二批**：`GAP-01/02/04/07/09/10/13a/17`（BoMap 越界、WaitFence 换算、hwcg、归属回收、
   分片分配、SMMU WB-IS、清位 `0x37`、DeviceInfo）、`F1` UAF、`E1` 错误码契约、`C6'` 重叠永远拒绝、
   `G1` 4 KiB 粒度、`G2` 连接实例归属、CP `HwInit` 13 段。
@@ -571,12 +576,19 @@ runtime contract: …`，`vkCreateDevice` 不出现。两次 `GetTimestamp` 在 
 
 ## 12. 变更记录
 
+> 路径口径：2026-12-17 整仓目录重整后，模块包在 `package/drivers/<Mod>/`、公共底座在
+> `package/core/{Common,Board,SysHook}`、SoC 层在 `package/soc/Qcom/`、脚本在 `scripts/dagu/`（含
+> `macho_gate.py`）与 `scripts/dagu/userland/`（用户态与 GPU 变体脚本）。下表早期条目若仍出现重整前的
+> 旧分层写法（含 `service/`、`core/` 等模块内旧目录名），属历史记录，按 §1.0 与本节对照阅读。
+> 早启补丁：原 `dagu-ufs-storage-runtime` / `dagu-gpu-bringup-register` / `dagu-video-register` 三条于
+> 2026-12-17 合并为 `patches/xnu/dagu-board-bsd-init.patch`，旧补丁名仅供追溯。
+
 | 日期 | 变更 |
 |---|---|
 | 2026-12-12 | **`v116` 真机验收（`c05711b` + `02cfe50`）**：① `services/A650StatusPage.h` 新增 4 KiB RO 状态页写入器（方法 21 / `IOConnectMapMemory64('STAT')`，seqlock 偶 seq 快照），`services/A650Publish.cpp` 分配并宣告 `kParamsStatusPage`；② `services/A650Retire.h` 抽出退休水位判据（`RetireTargetAdvanced`/`RetireWatermarkNext`），退休线程对同一 fence 不再重复刷 cache（`v115b` 85% CPU 根因）；③ `A650UserClient.cpp` 实现方法 19/20（manifest 带 24 B `cpu_tag` → Seed-Skip；`SurfaceGen` 回 BO 代际），`Query.flags` 宣告 bit3/bit4/bit5；④ `kernel/cp/A650Cp.cpp` 新增 `CP_SMMU_TABLE_UPDATE(0x53)` 环内切表 + 硬件回读探针（失败 fail-closed 回 CPU 切表）；⑤ `DebugTrace v2` 槽 40 B + 新事件号段，`_work/tools/forensics/dagu-trace.py` 70 用例、`dagu-cdc.py` 26+1 skip 自检；⑥ host 测试按域拆成 5 个 TU（`test_common.h` + `test_main/test_smmu/test_cp/test_bo/test_publish.cpp`），`N_before == N_after == 70`，`-Wall -Wextra -Werror` 零警告 |
 | 2026-12-12 | **`v115` GAP-22 Phase 2 每进程页表（`c2aceb6`）**：`A650Smmu` 增 `CreateVm`/`DestroyVm`/`VmTtbr0`/`NoteActiveVm`，每插件连接一张页表（vm/ASID ≥ `kFirstProcVm=16`），进程表共享只读内核子树 L1[1]、各拥有用户窗；切 VM 只发 `TLBIASID`（永不 TLBIALL）；`A650SmmuPageTable` 增 2 MiB block、空 L3 回收、`A650PtPool` 预增长；同期目录整理为 5 块（`include/` `services/`（`bo/`）`kernel/`（`board/ smmu/ gmu/ cp/ irq/ zap/ memory/`）`diag/` `tests/`，入口两文件直放 `kernel/`，`power/`→`kernel/board/`、`A650Vm` 接缝→`kernel/smmu/A650Smmu.*`、`data/`→`docs/`） |
 | 2026-12-12 | **Step 1 闭环 / `v111`（提交 `2b78a7a`，13 文件 / +1698 −524；docs 同步 `docs(a650)`）**：① 用户 BO 迁 `IOBufferMemoryDescriptor(kIOMemoryPageable)` 自持页（`Backing::System`），`AGXDeviceUserClient::dropViews()` 拆本连接全部用户 CPU 映射，销毁次序钉成 `waitPendingWork → dropViews → ReleaseAllFor`，映射生命期改显式租约计数（不再猜 `getRetainCount()>1`），`IOFreeContiguous`/`IOMallocContiguous`/`withPhysicalAddress` 由 host 测试静态守卫禁止回流 ⇒ v109 的 291 s `pmap_assert_free` 根治；② 插件窗 8→**13 槽**（`512+12×128 = 2048 MiB`，铺满 `0x80000000..0x1_00000000`，`constexpr static_assert` 守完备/对齐/连续/收在 4 GiB/装得进 L3），`kMaxBo` 1024→**2048**、`kTotalQueues` 64→**104**、`kL3Slots` 768→**1056**、`kMaxOpenRecords` 12→**40**、`kMaxExtents` 2048→**65536**（= 单 BO 最坏页数，v110 的 4000 页灰屏根因）；③ 新增 `services/A650LogPolicy.h`，`IsPureWaitFencePoll()` 六项判据只命中「`kIOReturnTimeout` + `kMethodWaitFence` + 长度合规 + `timeout_ns==0`」，命中才降 `LOG_DEBUG`，`timeout_ns>0` 保留完整 WARN/ERROR；实机 488.7 s 零 panic、`iss=ret=4151 errs=0 hangs=0`、`disp_dir=3713`、零 `pmap_assert_free`/零 `kMaxExtents`/零 `all 13 slots busy`/零 `0xe00002d6`；§0/§1.1/§2/§3.2/§7/§9.3/§10/§11.2 同步改写 |
-| 2026-12-12 | **bring-up 时机改串行（`v104`，提交 `9e240ef`）**：新增 `patches/xnu/dagu-premodload-lock-order.patch`（动 `libkern/c++/{OSKext,OSMetaClass,OSRuntime}.cpp`，移植上游 `native-modload-lock-order` 并加 D1/D2 加固——`postModLoad` 只消费 `preModLoad` 交出的句柄、`OSRuntimeFinalizeCPP` 不再 `postModLoad(NULL)`），把「kext load 的 `sKextLock → sStalledClassesLock`」与「自注册类的反向顺序」统一成一个锁序；`Display/DaguDisplayGlue.cpp` 把晚期探针拆成 `daguDisplayLateProbeBody()` + 薄壳 `native_legacy_display_late_probe()`，末尾弱符号调 `dagu_gpu_late_start()`；`package/Adreno650/kernel/DaguGpuBringUpService.cpp` 删除 bring-up 线程，`start()` 只做 `SetMasks`/`ApplyBootArgs` 后返回 `true`，`dagu_gpu_late_start()` 同步/幂等/受 `dagu-gpu-start=1` 门控（实测 bring-up ~84 ms）；§0/§1.1/§11.1 同步改写 |
+| 2026-12-12 | **bring-up 时机改串行（`v104`，提交 `9e240ef`）**：新增 `patches/xnu/dagu-premodload-lock-order.patch`（动 `libkern/c++/{OSKext,OSMetaClass,OSRuntime}.cpp`，移植上游 `native-modload-lock-order` 并加 D1/D2 加固——`postModLoad` 只消费 `preModLoad` 交出的句柄、`OSRuntimeFinalizeCPP` 不再 `postModLoad(NULL)`），把「kext load 的 `sKextLock → sStalledClassesLock`」与「自注册类的反向顺序」统一成一个锁序；`package/drivers/Display/DaguDisplayGlue.cpp` 把晚期探针拆成 `daguDisplayLateProbeBody()` + 薄壳 `native_legacy_display_late_probe()`，末尾弱符号调 `dagu_gpu_late_start()`；`package/drivers/Adreno650/kernel/DaguGpuBringUpService.cpp` 删除 bring-up 线程，`start()` 只做 `SetMasks`/`ApplyBootArgs` 后返回 `true`，`dagu_gpu_late_start()` 同步/幂等/受 `dagu-gpu-start=1` 门控（实测 bring-up ~84 ms）；§0/§1.1/§11.1 同步改写 |
 | 2026-12-10 | **M5-1 异步 `Submit` ✅（`v58`，提交 `3cde262`，11 文件 / +546 −60）**：`GpuCp` 增 `FenceProgress()`/`AsyncEnabled()`；`A650Cp` 读 `dagu-gpu-async`、维护 `issued_seq_`（release），`A650Ring` 抽出只读 `RingSpaceFor()` 供 `SubmitIbs` 先判空间再签 seq（防空号死锁）；`A650Submit` 入环成功即返回（不等 fence）；`A650UserClient` 提交前刷 cache / `WaitFence` retire 后复刷 / `BoFree` 在途 `Busy` / 关连接等不到 retire 跳过回收（红线 #4）；`A650Publish` 显示 fence 走 `FenceProgress`（`surf_target[0]=issued`，进度不可信一律未完成）、新增 `dagu_gpu_get_async_stats()`，USB `stats` 打 `async/iss/ret`；实机三采样 1:1:1、`sleeps` 约降 10×、零撕裂零故障；§0/§1.1/§2/§3.2/§4/§10/§11.2 同步改写 |
 | 2026-12-10 | **GPU M6 真中断 ✅（`v56b`，提交 `fde98c4`）**：`kernel/irq/A650Irq.{h,cpp}` 接 GIC **SPI 300 / INTID 332**（level-high，`armcpu_spi_attach`），attach 保持 masked、`Start()` 清旧位后 unmask；新增 `kernel/irq/A650IrqShared.h` 存 `gFenceEvent` 令牌与 `__atomic` 计数（SPI 表无 detach ⇒ ISR 只引用内核生命周期静态对象，且 ISR 内不打日志）；`kernel/cp/A650Submit.cpp` fence 等待改 `assert_wait_timeout`/`thread_block` 零忙等，`services/A650Publish.cpp` 导出 `dagu_gpu_get_irq_stats()`、USB `stats` 末尾新增 `GPU-IRQ:` 行；实机 `gpu_fence == count == wakes` 1:1:1、`sleeps=1982`、`errs=0 hangs=0`；§0/§1.1/§2/§3.2/§10/§11.2 同步改写 |
 | 2026-12-06 | **文档收敛到 A6**：`fl55` 全彩桌面后重写本文——§1.1 入口收敛为 `DaguGpuBringUpService.cpp` + `DaguGpuEntry.cpp`；§2 ZAP/`BoImport`/`SubmitManifest`/8 槽多客户端改为已实现；§6 订正 `AHB_FENCE_RANGE_0=0x802800A0` 并补 ZAP 事实；§9 历史压缩、§11 已结清项清空；`service/` 与 `diag/` 两份 README 已并入 §1.1/§10 后删除 |
