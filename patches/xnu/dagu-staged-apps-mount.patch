@@ -1,5 +1,6 @@
 # dagu: boot-time read-only union overlay of /private/var/staged_system_apps onto /Applications
-#       (`owner-staged-apps=1`, bsd/kern/kern_exec.c)
+#       (`owner-staged-apps=1` = overlay + self-heal, `=2` = force the cache rebuild;
+#        bsd/kern/kern_exec.c)
 #
 # Why: skipping Setup Assistant pre-populates com.apple.migration.plist with LastSystemVersion,
 # so datamigrator skips SystemAppMigrator and leaves the 29 deletable system apps in
@@ -8,16 +9,18 @@
 # Apple-signed bundles directly (100% covered by Static Trust Cache, no UFS reflash, no AppSync),
 # and drops stale MobileInstallation / LaunchServices / SpringBoard caches once (tracked by
 # /private/var/ngpu/staged-apps-ls-rebuilt-1) so already-booted Data volumes register and lay out
-# all 34 apps on the next boot.
+# all 34 apps on the next boot. If that marker exists but SpringBoard's IconState.plist has shrunk
+# back to the degraded 5-app view (1585-1888 B vs ~4096 B healthy) or disappeared, the drop is
+# redone on that boot (self-heal) unless `owner-staged-apps=2`.
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8149,6 +8149,214 @@
+@@ -8149,6 +8149,231 @@
  	vnode_put(vp);
  }
  
 +/* Boot-time read-only union overlay of /private/var/staged_system_apps onto /Applications
-+ * (gated by boot-arg `owner-staged-apps=1`).
++ * (gated by boot-arg `owner-staged-apps`: 1 = overlay + self-heal, 2 = force the cache rebuild).
 + *
 + * Why: skipping Setup Assistant pre-populates com.apple.migration.plist with
 + * LastSystemVersion = current build, so datamigrator skips SystemAppMigrator on first boot and
@@ -184,7 +187,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		"/private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
 +	};
 +	uint32_t enabled = 0;
-+	if (!PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
++	if (!PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)) || enabled == 0) {
 +		return;
 +	}
 +	native_gpu_addon_mount(p, scratch, 0x600, source, sizeof(source), point, sizeof(point),
@@ -195,12 +198,29 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		return;
 +	}
 +	vfs_context_t ctx = vfs_context_current();
++	/* Degradation guard. The one-time cache drop only helps while the laid-out Home Screen
++	 * still carries the full set of staged apps: the degraded 5-app IconState.plist measures
++	 * 1585-1888 B while the healthy ~33-app state is about 4096 B. Once the marker exists we
++	 * therefore re-check IconState.plist on every boot and self-heal whenever it shrank or
++	 * disappeared. `owner-staged-apps=2` forces the rebuild regardless of the marker. */
 +	vnode_t marker_vp = NULLVP;
-+	if (vnode_lookup(marker, VNODE_LOOKUP_NOFOLLOW, &marker_vp, ctx) == 0) {
++	const int marker_present = vnode_lookup(marker, VNODE_LOOKUP_NOFOLLOW, &marker_vp, ctx) == 0;
++	if (marker_present) {
 +		vnode_put(marker_vp);
++	}
++	vnode_t icon_vp = NULLVP;
++	off_t icon_sz = 0;
++	int icon_complete = 0;
++	if (vnode_lookup(fixed_caches[2], VNODE_LOOKUP_NOFOLLOW, &icon_vp, ctx) == 0) {
++		icon_complete = vnode_size(icon_vp, &icon_sz, ctx) == 0 && icon_sz >= 2500;
++		vnode_put(icon_vp);
++	}
++	if (marker_present && enabled != 2 && icon_complete) {
 +		native_owner_staged_apps_cache_status = -2;
 +		return;
 +	}
++	printf("[dagu] owner-staged-apps self-heal: marker=%d forced=%d icon_state=%lld B\n",
++	    marker_present, enabled == 2 ? 1 : 0, (long long)icon_sz);
 +	int removed = 0;
 +	for (size_t i = 0; i < sizeof(fixed_caches) / sizeof(fixed_caches[0]); ++i) {
 +		if (native_staged_apps_unlink_path(p, scratch, fixed_caches[i]) == 0) {
@@ -227,7 +247,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8230,6 +8438,7 @@
+@@ -8230,6 +8455,7 @@
  	if (!error) native_owner_data_stage = 4;
  	if (!error) native_gpu_addon_prepare(p, scratch);
  	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
