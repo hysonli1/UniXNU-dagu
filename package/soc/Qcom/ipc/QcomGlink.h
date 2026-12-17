@@ -122,6 +122,11 @@ typedef struct {
     QcomGlinkChannel channel[QCOM_GLINK_MAX_CHANNELS];
     /* Link counters for the log. */
     UINT32 rx_messages, tx_messages, rx_data, unknown_opens, dropped;
+    /* A receive-intent request we answered "no" to (no free local intent, or the remote asked
+     * for more bytes than one intent of this channel holds). The remote then has nowhere to
+     * put a message it wanted to send us, so this is the counter that explains a silent link. */
+    UINT32 intent_req_refused;
+    UINT32 last_intent_req_size;   /* the size of the last request we refused (0 = none yet) */
     CHAR8  last_unknown[QCOM_GLINK_NAME];
     CHAR8  unknown_names[QCOM_GLINK_UNKNOWN_NAMES];
 } QcomGlink;
@@ -145,6 +150,8 @@ typedef struct {
     UINT32 link_rx_messages;
     UINT32 link_tx_messages;
     UINT32 dropped;
+    UINT32 intent_req_refused;   /* RX_INTENT_REQ answered with 0 */
+    UINT32 last_intent_req_size; /* ... and the size it asked for */
 } QcomGlinkStats;
 
 /* Binds one side of the four-word SMEM descriptor to a link. peer = 0 for our side

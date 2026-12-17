@@ -400,7 +400,11 @@ static void testConstants()
                   "the aggregate table's column count must equal kMaxClients");
     CHECK_U32(static_cast<UINT32>(RpmhClient::kCount), kMaxClients);
     CHECK_U32(static_cast<UINT32>(RpmhClient::kBluetooth), 5u);
-    CHECK(kMaxClients == 6u);
+    /* S3-1: the sensor DSP's own column, appended to the table so kAudio's vote is never shared. */
+    CHECK_U32(static_cast<UINT32>(RpmhClient::kSlpi), 6u);
+    static_assert(static_cast<UINT32>(RpmhClient::kSlpi) < kMaxClients,
+                  "the SLPI column must fit the aggregate table");
+    CHECK(kMaxClients == 7u);
 
     /* The completion latch lives inside the TCS region (DRV-2 + 0x0D04), not at DRV-2 + 0x04. */
     CHECK_U32(kTcsOffset + kDrvIrqStatus, 0x0D04u);
@@ -860,6 +864,28 @@ static void testAggregate()
     CHECK_I32(VoteArcLevel(RpmhClient::kAudio, nullptr, 128u), kRpmhArgument);
     CHECK_I32(VoteArcLevel(RpmhClient::kAudio, "", 128u), kRpmhArgument);
     CHECK_U32(g_fake.writeCount, 0u);
+
+    SECTION("S3-1 kSlpi: the SSC column votes and releases without lowering kAudio's rail");
+    setupStandard();
+    /* The ADSP proxy vote is already on the rail at 128 (what the boot holds). */
+    CHECK_I32(VoteArcLevel(RpmhClient::kAudio, "lcx.lvl", 128u, &appliedVlvl, &appliedIdx),
+              kRpmhOk);
+    CHECK_U32(appliedVlvl, 128u);
+    /* The SSC asks for TURBO on the same rail through its own column. */
+    CHECK_I32(VoteArcLevel(RpmhClient::kSlpi, "lcx.lvl", 384u, &appliedVlvl, &appliedIdx),
+              kRpmhOk);
+    CHECK_U32(appliedVlvl, 384u);
+    CHECK_U32(appliedIdx, 4u);
+    /* Dropping the SSC vote falls back to kAudio's 128 -- never to the off index 0. */
+    CHECK_I32(ClearClientVotes(RpmhClient::kSlpi), kRpmhOk);
+    GetStats(&stats);
+    arc = statsArc(stats, "lcx.lvl");
+    CHECK(arc != nullptr);
+    if (arc != nullptr) {
+        CHECK_U32(arc->applied_vlvl, 128u);
+        CHECK_U32(arc->client_vlvl[(UINT32)RpmhClient::kSlpi], 0u);
+        CHECK_U32(arc->client_vlvl[(UINT32)RpmhClient::kAudio], 128u);
+    }
 }
 
 static void testBatch()

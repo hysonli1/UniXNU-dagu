@@ -753,6 +753,20 @@ static void test_glink(void)
         CHECK(qcom_glink_send(&g_svc, svc_ch, big, sizeof(big)) == QcomGlinkAgain);
         CHECK(svc_ch->intent_asked == 1u);
         drain_link();
+        /* The refusal lands on the *receiver*: 8 x 256-byte intents cannot hold 320 bytes, so
+         * the peer answers RX_INTENT_REQ_ACK with 0. Before this counter existed that "no" was
+         * invisible, which is how a starved channel read as a silent one. */
+        qcom_glink_stats(&g_peer, peer_ch, &stats);
+        CHECK(stats.intent_req_refused >= 1u);
+        CHECK(stats.last_intent_req_size == (UINT32)sizeof(big));
+        CHECK(g_peer.intent_req_refused >= 1u);
+        CHECK(g_peer.last_intent_req_size == (UINT32)sizeof(big));
+        /* A link-only view reports it too (the counters live on the link, not the channel). */
+        qcom_glink_stats(&g_peer, 0, &stats);
+        CHECK(stats.intent_req_refused >= 1u);
+        CHECK(stats.last_intent_req_size == (UINT32)sizeof(big));
+        /* The sender was told "no", so it keeps asking on its next attempt, not once forever. */
+        CHECK(svc_ch->intent_asked == 0u);
         /* No bigger intent is coming, so it keeps being deferred, not lost. */
         CHECK(qcom_glink_send(&g_svc, svc_ch, big, sizeof(big)) == QcomGlinkAgain);
         drain_link();

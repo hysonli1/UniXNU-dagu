@@ -215,8 +215,14 @@ constexpr UINT32 kMaxArcResources = 16u;
 /* Client columns of the aggregate table. kBluetooth was added in wave 1 when the BT probe gave
  * up its private 0x18220000/0x80860000 maps and its hard-coded share of TCS 1: its five rails
  * are raw VRM votes (SendActive), but the client id is still a first-class column so a future
- * ARC vote from BT aggregates instead of overwriting somebody else's. */
-constexpr UINT32 kMaxClients = 6u;
+ * ARC vote from BT aggregates instead of overwriting somebody else's.
+ *
+ * kSlpi was added in S3-1 for the sensor DSP (PAS 12). The ADSP path votes lcx.lvl/lmx.lvl
+ * TURBO through kAudio while it boots, and the SSC needs the same two rails raised for its own
+ * load. A separate column is what keeps ClearClientVotes(kSlpi) from lowering the ADSP's vote:
+ * borrowing another client's column would be exactly the cross-client brown-out this module
+ * exists to prevent. */
+constexpr UINT32 kMaxClients = 7u;
 constexpr UINT32 kInvalidTcs = 0xFFFFFFFFu;
 
 /* ============================================================================================
@@ -276,7 +282,8 @@ enum class RpmhClient : UINT32 {
     kDisplay = 3,
     kGpu = 4,
     kBluetooth = 5,
-    kCount = 6,
+    kSlpi = 6,
+    kCount = 7,
 };
 
 /* One tracked rail as the diagnostics see it. client_vlvl is what each client asked for;

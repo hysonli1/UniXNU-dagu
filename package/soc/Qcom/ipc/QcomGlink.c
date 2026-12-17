@@ -522,6 +522,13 @@ static INT32 receive_one(QcomGlink *g)
                     granted = 1;
                     break;
                 }
+        /* A refusal is not free: the remote asked for room because it has a message for us,
+         * and "no" means that message stays on its side. Count it (and remember the size it
+         * wanted) so the owner's report can point at the intent pool instead of at silence. */
+        if (!granted) {
+            g->intent_req_refused++;
+            g->last_intent_req_size = param2;
+        }
         if (command(g, (UINT16)QCOM_GLINK_RX_INTENT_REQ_ACK, c ? c->lcid : param1,
                     granted ? 1u : 0u) != QcomGlinkOk)
             return 0;
@@ -645,6 +652,8 @@ VOID qcom_glink_stats(const QcomGlink *g, const QcomGlinkChannel *c, QcomGlinkSt
     out->link_rx_messages = g->rx_messages;
     out->link_tx_messages = g->tx_messages;
     out->dropped = g->dropped;
+    out->intent_req_refused = g->intent_req_refused;
+    out->last_intent_req_size = g->last_intent_req_size;
     if (!c) return;
     out->local_open = (c->open_sent == 1u) ? 1u : 0u;
     out->open_acked = c->open_acked ? 1u : 0u;
