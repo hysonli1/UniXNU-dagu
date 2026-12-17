@@ -12,6 +12,10 @@
  * to 0. Both live in the TLMM north bank (pinctrl@f000000 + 0x900000, see
  * package/_Qcom/pinctrl/QcomTlmm.h): GPIO 110 = lid, GPIO 121 = tablet mode.
  *
+ * The wireless charging cover pair (GPIO 136 / 138) is a separate read in the TLMM WEST bank and its
+ * polarity has never been measured, so it is not inverted anywhere and never enters the lid/tablet
+ * decision above (see the wcover section at the bottom of this header).
+ *
  * Like package/Power/DaguPowerDispatch.h this is a C++ header (the inline helpers use
  * nullptr/true/false); every consumer is a .cpp collector or a host test, never a .c file.
  */
@@ -23,6 +27,9 @@
 /* ---- hardware facts (board device tree, qcom,dagu / pinctrl-kona.c) ---- */
 #define DAGU_HALL_LID_GPIO ((UINT32)110u)
 #define DAGU_HALL_TABLET_GPIO ((UINT32)121u)
+/* Wireless charging cover: TLMM WEST, not the north bank the two above share. */
+#define DAGU_HALL_WCOVER3_GPIO ((UINT32)136u)
+#define DAGU_HALL_WCOVER4_GPIO ((UINT32)138u)
 
 /* 3 consecutive samples. The collector polls every 10 ms, so a transition has to hold for
  * ~20 ms of sampling -- just past the 15 ms `debounce-interval` the stock DT gives these
@@ -202,6 +209,65 @@ static inline DaguLidMessage dagu_lid_clamshell_step(DaguLidClamshellState *s, B
 
     s->told = now;
     return closed ? kDaguLidMsgClosed : kDaguLidMsgOpened;
+}
+
+/* ---- wireless charging cover hall (WEST bank, polarity unconfirmed) ------ */
+
+/* GPIO 136 / 138 are the wireless charging cover's hall switches, and they are NOT next to the lid
+ * pair: these two pads live in the TLMM WEST bank (0x0F188000 / 0x0F18A000), so reading them through
+ * the north tile would sample two unrelated pads. They are read-only and deliberately outside the lid
+ * decision (DaguHallSample.lidClosed never sees them). */
+
+/* The stock DT gives these two pads only `bias-pull-up` + `input-enable`; which level the cover
+ * asserts has never been measured on this board. So nothing here inverts: raw3/raw4 are the pad's
+ * `io` bit as read, and level3/level4 are the same bit after the debounce. A consumer that knows the
+ * polarity from a bench measurement is the only place that decision may live. */
+struct DaguHallWirelessCoverSample {
+    BOOL   valid;  /* a settled pair has been sampled since the last reset */
+    UINT8  level3; /* debounced raw level of GPIO 136, 0/1 */
+    UINT8  level4; /* debounced raw level of GPIO 138, 0/1 */
+    UINT32 raw3;   /* last raw TLMM `io` bit of GPIO 136, 0/1 */
+    UINT32 raw4;   /* last raw TLMM `io` bit of GPIO 138, 0/1 */
+};
+
+/* bit0 = GPIO 136 high, bit1 = GPIO 138 high. Same packing as the lid mask, without the inversion. */
+static inline UINT8 dagu_hall_wcover_mask(BOOL level3High, BOOL level4High)
+{
+    return (UINT8)((level3High ? 1u : 0u) | (level4High ? 2u : 0u));
+}
+
+static inline UINT8 dagu_hall_wcover_level3(UINT8 mask)
+{
+    return (UINT8)(mask & 1u);
+}
+
+static inline UINT8 dagu_hall_wcover_level4(UINT8 mask)
+{
+    return (UINT8)((mask >> 1) & 1u);
+}
+
+/* Feed one raw pair through a debouncer that MUST be the caller's own instance.
+ *
+ * The rule is the lid rule (three identical samples; the first sample seeds the baseline instead of
+ * counting as a change). What keeps the two channels independent is the instance, never a shared bit:
+ * 136/138 can neither move `DaguHallSample.lidClosed` nor be moved by a lid transition.
+ *
+ * Returns true only when the settled pair changed, so a caller can publish on an edge. `out` is
+ * optional and is refreshed on every call, changed or not: raw3/raw4 mirror this sample, level3/level4
+ * the settled pair. */
+static inline BOOL dagu_hall_wcover_step(DaguHallDebouncer *d, UINT32 raw3, UINT32 raw4,
+                                         DaguHallWirelessCoverSample *out)
+{
+    const BOOL changed = dagu_hall_debounce_step(d, raw3 != 0u, raw4 != 0u);
+
+    if (out != nullptr) {
+        out->raw3 = (raw3 != 0u) ? 1u : 0u;
+        out->raw4 = (raw4 != 0u) ? 1u : 0u;
+        out->level3 = (d != nullptr) ? dagu_hall_wcover_level3(d->stableMask) : (UINT8)0u;
+        out->level4 = (d != nullptr) ? dagu_hall_wcover_level4(d->stableMask) : (UINT8)0u;
+        out->valid = ((d != nullptr) && (d->inited != 0u)) ? (BOOL)1 : (BOOL)0;
+    }
+    return changed;
 }
 
 #endif /* DAGU_HALL_CORE_H */

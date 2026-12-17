@@ -1,50 +1,65 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Sensors probe: the one entry point that brings package/Sensors up, `dagu-sensors=<mask>`.
 //
-// The hub, the lid/clamshell policy and the two collectors own no boot-arg gate of their own: this
+// The hub, the lid/clamshell policy and the collectors own no boot-arg gate of their own: this
 // file parses the mask once, opens the TAG_SENSOR log sub-bits, and then hands the actual polling to
 // a single background thread. Same shape as package/Backlight/DaguBacklightProbe.cpp and
 // package/Buttons/DaguButtonsRuntime.cpp, for the same reason: the board glue
 // (Display/DaguDisplayGlue.cpp, next to dagu_buttons_probe) calls this from the display-late probe,
 // and a probe that returns quickly is what keeps that path short.
 //
-// Hardware scope: this file only ever touches the two TLMM hall pads (qcom/hall/DaguHall.cpp) and
-// the synthetic motion HID (simulated/motion/DaguSensorHid.cpp). The battery stack -- BQ27Z561 fuel
-// gauge, PM8150B/qpnp-smb5 charger mirror, IOPMPowerSource -- is package/Power/battery's, so the
-// probe runs no I2C pass, no SPMI observer pass, no charger tick, and there is no weak edge into
-// package/Power/charging any more.
+// Hardware scope: this file only ever touches the two TLMM hall pads (qcom/hall/DaguHall.cpp), the
+// HID sink (sink/DaguSensorHidSink.cpp, which publishes the motion persona plus the S1-A compass
+// and temperature devices), and -- for the S2 AP-thermal bit -- the read-only TSENS0/TSENS1 windows
+// (qcom/tsens/DaguTsens.cpp) and the shared-bus PMIC ADC5 conversions (qcom/adc/DaguAdc5.cpp). The
+// battery stack -- BQ27Z561 fuel gauge, PM8150B/qpnp-smb5 charger mirror, IOPMPowerSource -- is
+// package/Power/battery's, so the probe runs no I2C pass, no SPMI observer pass, no charger tick,
+// and there is no weak edge into package/Power/charging any more.
 //
-// One exception to "the thread does the work": the motion HID (DaguSensorHid.cpp) is staged by the
-// probe itself, before the thread exists, because its OSKextLoadKextWithIdentifier +
-// preModLoad/postModLoad pair has to stay serialized with every other staging pair of the boot --
-// running it from the poll thread is what let it overlap the display/GPU kext loads (sKextLock vs
-// sStalledClassesLock, AB-BA). The poll thread therefore contains no kext load and no metaclass
-// staging at all.
+// A second hardware door, with the opposite shape: the S3-0 SLPI/SSC cease-loss probe (mask bit
+// 0x400, qcom/slpi/DaguSlpiProbe.cpp) is a single *blocking* round of up to ~12 s that this thread
+// runs once, before its loop, because it must not sit between two hall polls and must not delay
+// this probe's own return to the display path. The loop below never calls it; `sensor.slpi run` is
+// the console's way to repeat the observation half on a boot that did not ask for the bit.
+//
+// One exception to "the thread does the work": the HID sink is staged by the probe itself, before
+// the thread exists, because its OSKextLoadKextWithIdentifier + preModLoad/postModLoad pair has to
+// stay serialized with every other staging pair of the boot -- running it from the poll thread is
+// what let it overlap the display/GPU kext loads (sKextLock vs sStalledClassesLock, AB-BA). The poll
+// thread therefore contains no kext load and no metaclass staging at all.
+//
+// Which channel comes up is decided by the sink, not here: DAGU_SENS_MOTION creates the three v12h
+// motion devices, DAGU_SENS_COMPASS and DAGU_SENS_TEMP add their own, and ALS/Proximity/Barometer
+// only produce one INFO line (no proven descriptor yet -- the sink never guesses one). The probe
+// only answers "did the mask ask for any HID channel at all".
 //
 // D-019 gates this file is written against:
 //   - "types.h" only: UINT8/UINT16/UINT32/INT32/UINTN/BOOL/CHAR8/VOID;
 //   - DebugUtil v2 only: LOG_*(TAG_SENSOR, SENSOR_*, ...), never a direct console write;
-//   - no non-trivial static constructors: the only file-scope object with storage is a
-//     zero-initialised scalar and everything else is a constexpr constant, so this object
+//   - no non-trivial static constructors: the only file-scope objects with storage are
+//     zero-initialised scalars and everything else is a constexpr constant, so this object
 //     contributes nothing to __DATA,__mod_init_func and defines no __GLOBAL__sub_I_*
-//     (scripts/dagu/dagu-sensors.py proves both);
+//     (scripts/dagu/macho_gate.py proves both);
 //   - warning-clean under -Wall -Wextra -Werror -fno-exceptions -fno-rtti.
 //
 // Threading: exactly one poll thread per boot. `gProbeStarted` is the idempotence guard
 // (compare-exchange, so a second probe call -- another entry point, a re-run of the boot arg --
 // cannot start a second poller), and the thread is the only caller of the collectors: the hall poll
-// is the hub's 10 ms heartbeat and the motion tick is 25 Hz, both driven from this one loop so the
-// two never race each other's state.
+// is the hub's 10 ms heartbeat, the HID sink tick is 25 Hz and the two S2 thermal witnesses (TSENS +
+// PMIC ADC5) run at 1 Hz, all driven from this one loop so they never race each other's state.
 //
-// Cost: one TLMM read pair every 10 ms (hall) and one already-built report push every 40 ms
-// (motion). Nothing here writes a pad ctl word; the only writes in this tree are the HID reports
-// DaguSensorHid.cpp already owns.
+// Cost: one TLMM read pair every 10 ms (hall) and one already-built report pass every 40 ms (sink).
+// Nothing here writes a pad ctl word; the only writes in this tree are the HID reports
+// DaguSensorHidSink.cpp already owns.
 #include "types.h"
 #include "DaguSensorTypes.h"
+#include "../qcom/slpi/DaguSlpiProbe.h"
 #include "DaguSensorHub.h"
-#include "../simulated/motion/DaguSensorHid.h"
+#include "../sink/DaguSensorHidSink.h"
 #include "../qcom/hall/DaguHall.h"
 #include "../qcom/hall/DaguLidClamshell.h"
+#include "../qcom/tsens/DaguTsens.h"
+#include "../qcom/adc/DaguAdc5.h"
 #include "debug/DebugUtil.h"
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
@@ -57,16 +72,21 @@ static volatile UINT32 gProbeStarted = 0;
 
 /* What dagu_sensor_hid_start() returned, decided by the probe before the poll thread is started and
  * read (never written) by it. Zero-initialised BSS like gProbeStarted: no constructor, so this object
- * adds nothing to __DATA,__mod_init_func and defines no __GLOBAL__sub_I_*. FALSE means either the
- * motion bit was not asked for or the staging failed; both are equally non-fatal to the rest of the
- * hub. */
-static volatile BOOL gMotionOk = FALSE;
+ * adds nothing to __DATA,__mod_init_func and defines no __GLOBAL__sub_I_*. FALSE means either no HID
+ * channel was asked for or the staging failed; both are equally non-fatal to the rest of the hub. */
+static volatile BOOL gSinkOk = FALSE;
 
 /* ---- poll thread ---------------------------------------------------------- */
 
 static constexpr UINT32 kTickMs = 10u;
-/* The motion HID reports at 25 Hz: four 10 ms ticks, matching the reference gts7xlwifi cadence. */
-static constexpr UINT32 kMotionTicks = 4u;
+/* The HID sink is serviced at 25 Hz: four 10 ms ticks, matching the reference gts7xlwifi cadence and
+ * v12h's motion stream. The compass/temperature heartbeats are counted inside the sink in these
+ * units, so this constant is the one place the cadence is decided. */
+static constexpr UINT32 kSinkTicks = 4u;
+/* The S2 AP-thermal witnesses (TSENS + ADC5) are sampled at 1 Hz: a hundred 10 ms ticks. Their
+ * conversions are seconds-scale on the silicon, so a faster loop only re-reads the same numbers,
+ * and `tick == 0` is included so a boot log carries one temperature before the first second. */
+static constexpr UINT32 kThermalTicks = 100u;
 
 static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
 {
@@ -81,21 +101,54 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
     if (hallOk) {
         dagu_lid_clamshell_init();
     }
-    /* The synthetic motion persona is the only IOKit class here, and it is the one piece this
-     * thread must not stage: DaguSensorHid.cpp loads IOHIDFamily + IOHIDEventDriver and calls
+    /* The HID sink is the only IOKit class here, and it is the one piece this thread must not
+     * stage: DaguSensorHidSink.cpp loads IOHIDFamily + IOHIDEventDriver and calls
      * OSMetaClass::preModLoad()/postModLoad(), i.e. exactly the lock order that must never overlap
      * an OSKextLoadKextWithIdentifier(). The probe staged it synchronously before this thread
      * existed (same serialized sequence as the KeyStore/Display/Touch probes) and the answer
-     * travelled in through gMotionOk -- read-only here, and as non-fatal as an unmapped pad when it
+     * travelled in through gSinkOk -- read-only here, and as non-fatal as an unmapped pad when it
      * is FALSE. */
-    const BOOL motionOk = __atomic_load_n(&gMotionOk, __ATOMIC_ACQUIRE);
+    const BOOL sinkOk = __atomic_load_n(&gSinkOk, __ATOMIC_ACQUIRE);
 
-    LOG_INFO(TAG_SENSOR, SENSOR_HUB, "probe started mask=0x%x hall=%u motion=%u\n",
-             (UINT32)mask, (UINT32)hallOk, (UINT32)motionOk);
+    /* The two S2 AP-thermal witnesses are independent observers: TSENS is the read-only SoC
+     * window pair, ADC5 the shared-SPMI PMIC conversions. Each gets its own bring-up answer and
+     * neither can fail, delay or disable the other, the hall pads or the HID sink. The bit is
+     * spelled in UINT32 because DAGU_SENS_AP_THERMAL lives in the S1-A enum and an enum|enum is a
+     * -Wdeprecated warning. */
+    const BOOL thermalAsked = ((mask & (UINT32)DAGU_SENS_AP_THERMAL) != 0u) ? TRUE : FALSE;
+    const BOOL tsensOk = thermalAsked && dagu_tsens_init();
+    const BOOL adcOk = thermalAsked && dagu_adc5_init();
+
+    /* S3-0: the SLPI/SSC cease-loss probe is one *blocking* round -- up to ~12 s on a cold boot
+     * (5 s SMP2P + 2 s QMP + 3 s GLINK + the QRTR reply window). It therefore runs here, once,
+     * on this thread, after the hall/thermal collectors have finished their own bring-up, and
+     * never inside the 10 ms loop below: the round must not sit between a hall poll and its
+     * heartbeat, and it touches no collector state (a UFS image read, PAS/SMC, SMP2P, GLINK and
+     * QRTR, all through package/soc/Qcom). Every failure is a recorded verdict, not an error
+     * return, so this is as non-fatal to the rest of the hub as an unmapped pad: `sensor.slpi`
+     * reports what the round saw, and `sensor.slpi run` repeats the observation half from the
+     * console without a reboot. The weak symbol is why a build that never linked the probe file
+     * still boots: the call is skipped and the log line reads slpi=0/0 (ran/rc). */
+    const BOOL slpiAsked = ((mask & (UINT32)DAGU_SENS_SLPI) != 0u) ? TRUE : FALSE;
+    const BOOL slpiLinked = (dagu_slpi_probe_run != nullptr) ? TRUE : FALSE;
+    const BOOL slpiRan = (slpiAsked && slpiLinked) ? TRUE : FALSE;
+    INT32 slpiRc = 0;
+    if (slpiRan) {
+        slpiRc = dagu_slpi_probe_run();
+    }
+
+    LOG_INFO(TAG_SENSOR, SENSOR_HUB,
+             "probe started mask=0x%x hall=%u sink=%u tsens=%u adc=%u slpi=%u/%d\n", (UINT32)mask,
+             (UINT32)hallOk, (UINT32)sinkOk, (UINT32)tsensOk, (UINT32)adcOk, (UINT32)slpiRan,
+             (INT32)slpiRc);
 
     /* Nothing came up: do not hold a kernel thread for the whole boot, and do not let
-     * `sensor.status` claim samples that will never arrive. */
-    if (!hallOk && !motionOk) {
+     * `sensor.status` claim samples that will never arrive. A boot whose only bit was 0x400 is
+     * the one exception: the round above already ran and the mask still names a collector, so
+     * the thread stays -- the loop body is then empty apart from the sleep (hall, sink, tsens
+     * and adc are all off), which is the honest shape of "the SLPI was the only thing asked
+     * for". */
+    if (!hallOk && !sinkOk && !tsensOk && !adcOk && !slpiAsked) {
         return;
     }
 
@@ -111,17 +164,30 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
             }
         }
 
-        /* Motion feeds the owned HID devices every fourth tick: the gravity vector only has to be
-         * re-stated, never changed, so 25 Hz keeps every rotation consumer happy at half the cost of
-         * the old 50 Hz stream. The driver's counters go into HWMonitor's DETAIL nodes on the same
-         * cadence; the hub itself skips the publish while DETAIL is masked off. */
-        if (motionOk && ((tick % kMotionTicks) == 0u)) {
+        /* The sink feeds its owned HID devices every fourth tick. Motion re-states the gravity
+         * vector, compass/temperature emit on a hub update or on their own (200 ms / 1000 ms)
+         * heartbeat, all counted inside the sink in these 40 ms units. The motion counters go into
+         * HWMonitor's DETAIL nodes on the same cadence; the hub itself skips the publish while
+         * DETAIL is masked off. */
+        if (sinkOk && ((tick % kSinkTicks) == 0u)) {
             dagu_sensor_hid_tick();
 
             DaguMotionStatus motion{};
             if ((dagu_sensor_motion_get_status != nullptr) &&
                 dagu_sensor_motion_get_status(&motion)) {
                 dagu_sensor_hub_update_motion(&motion);
+            }
+        }
+
+        /* The S2 thermal witnesses run at 1 Hz (tick 0 included). A collector whose init failed
+         * is simply never polled; the one that came up keeps sampling, and both remain read-only
+         * with respect to the hardware (TSENS is a witness, ADC5 owns only its own conversions). */
+        if ((tsensOk || adcOk) && ((tick % kThermalTicks) == 0u)) {
+            if (tsensOk) {
+                dagu_tsens_poll();
+            }
+            if (adcOk) {
+                dagu_adc5_poll();
             }
         }
 
@@ -133,10 +199,12 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
 
 extern "C" VOID dagu_sensors_probe(VOID)
 {
-    /* `dagu-sensors=<mask>`: 1 hall, 8 motion (DaguSensorTypes.h). Bits 2 and 4 are the retired
-     * fuel/PMIC selects and are ignored -- the committed `dagu-sensors=15` therefore still brings up
-     * every collector this tree has. Absent or zero means the sensors are not part of this boot;
-     * nothing below runs, and the archive stays inert even though the board glue force-loads it. */
+    /* `dagu-sensors=<mask>`: 1 hall, 8 motion, 0x20 compass, 0x40 temperature (DaguSensorTypes.h).
+     * Bits 1 and 2 are the retired fuel/PMIC selects and are ignored -- the committed
+     * `dagu-sensors=15` therefore still brings up every collector this tree has, and the sink still
+     * publishes exactly the three v12h motion devices for it. Absent or zero means the sensors are
+     * not part of this boot; nothing below runs, and the archive stays inert even though the board
+     * glue force-loads it. */
     UINT32 mask = 0;
     if (!PE_parse_boot_argn("dagu-sensors", &mask, sizeof(mask))) {
         return;
@@ -150,12 +218,13 @@ extern "C" VOID dagu_sensors_probe(VOID)
         return;
     }
 
-    /* Default log mask for this module: the three sub-bits the sensors print (hub/hall/motion) get
-     * I/W/E, read back and OR-ed so no earlier module's mask is dropped. `dagu-log-sensor-{v,d,i,w,e}`
-     * overrides; motion's 25 Hz stream is VERBOSE, so it stays quiet unless asked for. */
+    /* Default log mask for this module: the four sub-bits the sensors print (hub/hall/motion/temp)
+     * get I/W/E, read back and OR-ed so no earlier module's mask is dropped.
+     * `dagu-log-sensor-{v,d,i,w,e}` overrides; the 25 Hz motion stream is VERBOSE, so it stays quiet
+     * unless asked for. */
     {
         const UINT64 ownSubs = DEBUGUTIL_SUB_BIT(SENSOR_HUB) | DEBUGUTIL_SUB_BIT(SENSOR_HALL) |
-                               DEBUGUTIL_SUB_BIT(SENSOR_MOTION);
+                               DEBUGUTIL_SUB_BIT(SENSOR_MOTION) | DEBUGUTIL_SUB_BIT(SENSOR_TEMP);
         constexpr UINT32 levels = MASK_I | MASK_W | MASK_E;
         for (UINT32 lvl = LVL_V; lvl < LVL_COUNT; lvl++) {
             if ((levels & (1u << lvl)) == 0u) continue;
@@ -170,19 +239,27 @@ extern "C" VOID dagu_sensors_probe(VOID)
      * it. */
     dagu_sensor_hub_init(mask);
 
-    /* Motion HID is staged here, on this thread, and *before* the poll thread exists: it is the only
-     * collector that calls OSKextLoadKextWithIdentifier + OSMetaClass::preModLoad()/postModLoad(),
+    /* The HID sink is staged here, on this thread, and *before* the poll thread exists: it is the
+     * only code path that calls OSKextLoadKextWithIdentifier + OSMetaClass::preModLoad()/postModLoad(),
      * and doing that from a background thread is what let it race the display/GPU kext loads
      * (sKextLock vs sStalledClassesLock, AB-BA). This call site sits just below dagu_touch_probe(),
-     * which has already loaded IOHIDFamily, and inside the same display-late-probe sequence that runs
-     * every other staging pair, so those loads are strictly ordered. The answer goes to the thread
-     * through gMotionOk; the thread only reads it. */
-    if ((mask & DAGU_SENS_MOTION) != 0u) {
-        __atomic_store_n(&gMotionOk, dagu_sensor_hid_start() ? TRUE : FALSE, __ATOMIC_RELEASE);
+     * which has already loaded IOHIDFamily, and inside the same display-late-probe sequence that
+     * runs every other staging pair, so those loads are strictly ordered. The answer goes to the
+     * thread through gSinkOk; the thread only reads it.
+     *
+     * The sink decides per channel: only DAGU_SENS_MOTION / COMPASS / TEMP create a device, and the
+     * ALS/PROX/BARO bits merely produce the "channel deferred" INFO line. */
+    /* The two mask groups live in two separate enums (the legacy pair and the S1-A bits), so the
+     * combination is spelled in UINT32 on purpose: an enum|enum here is a -Wdeprecated warning. */
+    const UINT32 hidMask = mask & ((UINT32)DAGU_SENS_MOTION | (UINT32)DAGU_SENS_COMPASS |
+                                   (UINT32)DAGU_SENS_TEMP | (UINT32)DAGU_SENS_ALS |
+                                   (UINT32)DAGU_SENS_PROX | (UINT32)DAGU_SENS_BARO);
+    if (hidMask != 0u) {
+        __atomic_store_n(&gSinkOk, dagu_sensor_hid_start(mask) ? TRUE : FALSE, __ATOMIC_RELEASE);
     }
 
-    /* One background thread for both collectors: the hall pads are polled on it and the motion HID
-     * report rides the same loop, so the two never race each other's state. */
+    /* One background thread for both collectors: the hall pads are polled on it and the HID sink
+     * service rides the same loop, so the two never race each other's state. */
     thread_t worker = THREAD_NULL;
     const kern_return_t created = kernel_thread_start(daguSensorThread, (VOID *)(UINTPTR)mask,
                                                       &worker);

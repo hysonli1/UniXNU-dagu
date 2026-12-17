@@ -4,6 +4,9 @@
  * (BQ27Z561 1S2P combine, qpnp-smb5 decode) moved to package/Power/battery/tests with the
  * collectors they belong to.
  *
+ * The wireless charging cover pair (GPIO 136/138) is covered here too: same debounce rule, its own
+ * instance, and -- the point of the test -- no inversion and no shared state with the lid pair.
+ *
  * -I package/Common -I package/Sensors/qcom/hall */
 #include <cstdio>
 
@@ -66,6 +69,75 @@ static void test_hall(VOID)
     CHECK(!lid && tablet);
 }
 
+/* 1b. wireless charging cover (GPIO 136/138, TLMM WEST): raw levels only, own debouncer, so a
+ *     transition here can never move the lid decision and a lid transition can never move this. */
+static void test_hall_wcover(VOID)
+{
+    /* Packing is the raw level: high is 1, nothing is inverted the way the ACTIVE_LOW lid pair is. */
+    CHECK(dagu_hall_wcover_mask((BOOL)1, (BOOL)0) == 1u);
+    CHECK(dagu_hall_wcover_mask((BOOL)0, (BOOL)1) == 2u);
+    CHECK(dagu_hall_wcover_mask((BOOL)1, (BOOL)1) == 3u);
+    CHECK(dagu_hall_wcover_level3(3u) == 1u && dagu_hall_wcover_level4(3u) == 1u);
+    CHECK(dagu_hall_wcover_level3(2u) == 0u && dagu_hall_wcover_level4(2u) == 1u);
+
+    /* A null debouncer is a no-op that still reports "no settled pair" instead of inventing levels. */
+    DaguHallWirelessCoverSample s{};
+    CHECK(!dagu_hall_wcover_step(nullptr, 1u, 1u, &s));
+    CHECK(!s.valid && s.raw3 == 1u && s.raw4 == 1u && s.level3 == 0u && s.level4 == 0u);
+    CHECK(!dagu_hall_wcover_step(nullptr, 1u, 1u, nullptr));
+
+    DaguHallDebouncer wcover;
+    dagu_hall_debouncer_init(&wcover);
+
+    /* The first sample seeds the baseline: a high pad is level 1 at once, and no edge is reported. */
+    CHECK(!dagu_hall_wcover_step(&wcover, 1u, 0u, &s));
+    CHECK(s.valid && s.raw3 == 1u && s.raw4 == 0u && s.level3 == 1u && s.level4 == 0u);
+
+    /* rawL3, rawL4, expected change, expected settled level3, expected settled level4. Step 4 is the
+     * split that matters: raw3 has already fallen to 0 while level3 is still 1 until the third
+     * identical sample, so "what the pad reads" and "what is believed" stay separately visible. */
+    const struct {
+        UINT32 raw3, raw4;
+        BOOL changed, level3, level4;
+    } steps[] = {
+        {1u, 1u, false, true, false},  /* 1 of 3 for GPIO 138 */
+        {1u, 1u, false, true, false},  /* 2 of 3 */
+        {1u, 1u, true, true, true},    /* 3 of 3: settled */
+        {0u, 0u, false, true, true},   /* raw drops at once, the settled pair does not */
+        {0u, 0u, false, true, true},   /* 2 of 3 */
+        {1u, 1u, false, true, true},   /* back to stable: the pending move is abandoned */
+        {0u, 0u, false, true, true},   /* streak restarts */
+        {0u, 0u, false, true, true},   /* 2 of 3 */
+        {0u, 0u, true, false, false},  /* 3 of 3: settled low */
+    };
+    for (UINTN i = 0; i < sizeof steps / sizeof steps[0]; ++i) {
+        const BOOL changed = dagu_hall_wcover_step(&wcover, steps[i].raw3, steps[i].raw4, &s);
+        CHECK(changed == steps[i].changed);
+        CHECK(s.valid);
+        CHECK(s.level3 == (steps[i].level3 ? 1u : 0u));
+        CHECK(s.level4 == (steps[i].level4 ? 1u : 0u));
+        CHECK(s.raw3 == steps[i].raw3); /* the raw bits always track the latest sample */
+        CHECK(s.raw4 == steps[i].raw4);
+    }
+
+    /* Isolation, the red line: driving the cover debouncer must not move a lid/tablet debouncer, and
+     * the lid's own steps must not move the cover. Two instances, zero shared bits. */
+    DaguHallDebouncer lid;
+    BOOL lidClosed = false;
+    BOOL tabletMode = false;
+    dagu_hall_debouncer_init(&lid);
+    CHECK(!dagu_hall_debouncer_step(&lid, 1u, 1u, &lidClosed, &tabletMode)); /* seed: open, no stand */
+    CHECK(!lidClosed && !tabletMode && lid.stableMask == 0u);
+    for (UINT32 i = 0u; i < DAGU_HALL_DEBOUNCE_SAMPLES; ++i) {
+        (VOID)dagu_hall_wcover_step(&wcover, 0u, 0u, &s); /* cover stays settled low */
+    }
+    CHECK(!lidClosed && !tabletMode && lid.stableMask == 0u);
+    for (UINT32 i = 0u; i < DAGU_HALL_DEBOUNCE_SAMPLES; ++i) {
+        (VOID)dagu_hall_debouncer_step(&lid, 1u, 1u, &lidClosed, &tabletMode);
+    }
+    CHECK(wcover.stableMask == 0u); /* the cover is still settled low from the table above */
+}
+
 /* clamshell: boot-open suppressed, boot-closed reported, one message per settled transition. */
 static void test_clamshell(VOID)
 {
@@ -96,6 +168,7 @@ static void test_clamshell(VOID)
 int main(VOID)
 {
     test_hall();
+    test_hall_wcover();
     test_clamshell();
     std::printf("sensors_hw_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;

@@ -93,6 +93,31 @@ HID_DTOR = 0xfffffff004ad9518     # D2: vptr -> OSMetaClass base, tail-calls Ser
 HID_METACLASS = 0xfffffff006ae6fa0  # zero-filled in the image: filled when IOHIDFamily loads
 HID_ABSTRACT_SLOTS = [180]        # newReportDescriptor: ___cxa_pure_virtual, never bound
 
+# The exact iPadOS 17 / 21H461 IOHIDFamily ambient-light dispatcher, in the *factory kernelcache*
+# address space: IOHIDEventService::dispatchAmbientLightSensorEvent. One call does the whole job --
+# it builds the kIOHIDEventTypeAmbientLightSensor (type 12) event, dispatches it through
+# IOHIDEventService slot 198 (dispatchEvent) and releases it through OSObject slot 5 (release).
+#
+#   ALS_DISPATCH + 0x2c  bl  ALS_EVENT_CREATE       (0x5b036f4: builds the type-12 event)
+#   ALS_DISPATCH + 0x3c  ldr x8, [x8, #0x630]       (0x5b03704: slot 198 = dispatchEvent)
+#   ALS_DISPATCH + 0x54  ldr x1, [x8, #0x28]        (0x5b0371c: slot 5 = release)
+#
+# The value the archive binds is NOT this one: the built kernel links its prelinked kexts at a
+# different base than the factory cache, so verify_als() proves this function here *and* proves the
+# rebased copy in this board's own candidate before binding anything. The w2 argument is an integer
+# lux (the original stores it straight into event->_data+0x10, 0x5b006bc): never shifted, see
+# package/drivers/Sensors/sink/DaguSensorHidCore.h.
+ALS_DISPATCH = 0xfffffff005b036c8
+ALS_DISPATCH_BINDING = '_dagu_iokit_dispatch_als_event'
+ALS_EVENT_CREATE = 0xfffffff005afba78
+ALS_PROLOGUE = (0xa9be4ff4, 0xa9017bfd, 0x910043fd)
+ALS_DISPATCH_CALL = 0x2c           # bl <event constructor>
+ALS_DISPATCH_SLOT = 0x3c           # ldr x8, [x8, #0x630]
+ALS_RELEASE_SLOT = 0x54            # ldr x1, [x8, #0x28]
+ALS_DISPATCH_CALL_WORD = 0x97ffe0e1
+ALS_DISPATCH_SLOT_WORD = 0xf9431908
+ALS_RELEASE_SLOT_WORD = 0xf9401501
+
 # What the compiled subclass must produce: its own vtable entries are exactly these slots, each
 # shifted entry is bound to the audited original, and the 149 slots it inherits are checked against
 # this candidate's own symbol table (the reference EXPECTED_HID_OWNED_SLOTS minus the vtable and
@@ -490,6 +515,122 @@ def verify_hid(image):
     return vtable, slots
 
 
+def segment_va(image, name):
+    """The load address of a named segment, or None when this image has no such segment."""
+    for segment in image.segments:
+        if segment['name'] == name:
+            return segment['va']
+    return None
+
+
+def prelink_shift(candidate, factory):
+    """How far this build moved the whole prelinked-kext block away from the factory kernelcache.
+
+    The prelink is relocated as one rigid block: every prelinked segment keeps its offset inside
+    the block, so one delta has to explain all of them at once. A build that moved only some of
+    them would mean the factory anchors cannot be rebased by a single displacement, which is the
+    one assumption this audit is allowed to make; anything else stops the build.
+    """
+    names = ('__PRELINK_TEXT', '__PLK_TEXT_EXEC', '__PRELINK_DATA', '__PLK_DATA_CONST')
+    deltas = set()
+    for name in names:
+        candidate_va, factory_va = segment_va(candidate, name), segment_va(factory, name)
+        if candidate_va is None or factory_va is None:
+            raise SystemExit(f'{name}: missing from the candidate or the factory kernelcache; the '
+                             'ambient-light anchor cannot be rebased onto this build')
+        deltas.add(candidate_va - factory_va)
+    if len(deltas) != 1:
+        raise SystemExit('the prelinked kext block is not one rigid relocation: segment deltas '
+                         f'{sorted(deltas)}')
+    return deltas.pop()
+
+
+def als_fingerprint(image, at, where, expected_target):
+    """Prove the 21H461 ambient-light dispatcher at `at` in `image`, instruction by instruction.
+
+    The three calls the original makes in order: the BL that builds the
+    kIOHIDEventTypeAmbientLightSensor (12) event, the vtable load of IOHIDEventService slot 198
+    (dispatchEvent) and the vtable load of OSObject slot 5 (release). Asserting the encoding rather
+    than only the call target is what makes a recompiled or moved function a build error instead of
+    an address that merely looks plausible.
+    """
+    prologue = struct.unpack('<3I', image.read(at, 12))
+    if prologue != ALS_PROLOGUE:
+        raise SystemExit(f'{where}: {at:#x} is not the ambient-light dispatcher prologue '
+                         f'{prologue!r}, want {ALS_PROLOGUE!r}')
+    call = struct.unpack('<I', image.read(at + ALS_DISPATCH_CALL, 4))[0]
+    if call != ALS_DISPATCH_CALL_WORD:
+        raise SystemExit(f'{where}: {at + ALS_DISPATCH_CALL:#x} is not the BL that builds the '
+                         f'type-12 event (0x{call:08x}, want 0x{ALS_DISPATCH_CALL_WORD:08x})')
+    slot = struct.unpack('<I', image.read(at + ALS_DISPATCH_SLOT, 4))[0]
+    if slot != ALS_DISPATCH_SLOT_WORD:
+        raise SystemExit(f'{where}: {at + ALS_DISPATCH_SLOT:#x} is not ldr x8,[x8,#0x630] / '
+                         f'dispatchEvent slot 198 (0x{slot:08x}, '
+                         f'want 0x{ALS_DISPATCH_SLOT_WORD:08x})')
+    release = struct.unpack('<I', image.read(at + ALS_RELEASE_SLOT, 4))[0]
+    if release != ALS_RELEASE_SLOT_WORD:
+        raise SystemExit(f'{where}: {at + ALS_RELEASE_SLOT:#x} is not ldr x1,[x8,#0x28] / '
+                         f'release slot 5 (0x{release:08x}, '
+                         f'want 0x{ALS_RELEASE_SLOT_WORD:08x})')
+    target = decode_branch(image, at + ALS_DISPATCH_CALL)
+    if target != expected_target:
+        raise SystemExit(f'{where}: the event constructor call at {at + ALS_DISPATCH_CALL:#x} '
+                         f'lands on {target:#x}, want {expected_target:#x}')
+
+
+def verify_als(candidate, kernelcache):
+    """Prove the 21H461 ambient-light dispatcher; return the address this build must bind.
+
+    Two proofs, both required before a byte is bound:
+
+      * the factory kernelcache at the qualified anchor 0xfffffff005b036c8 -- this says *which*
+        function the binding means, down to the three instructions that build, dispatch and release
+        the type-12 event;
+      * this board's own candidate at that anchor rebased by prelink_shift() -- this is the address
+        the board actually boots, and the very same instructions are asserted there too.
+
+    The rebase is not cosmetic: the factory cache keeps its prelinked kexts at
+    0xfffffff005920000 while this build links the same block somewhere else, so the factory address
+    on its own would point into __PLK_DATA_CONST on the board. Binding the rebased address without
+    the candidate-side fingerprint would be the same guess with a different constant, which is
+    exactly what this function exists to refuse.
+    """
+    factory = MachO(kernelcache)
+    als_fingerprint(factory, ALS_DISPATCH, str(kernelcache), ALS_EVENT_CREATE)
+    shift = prelink_shift(candidate, factory)
+    bound = ALS_DISPATCH + shift
+    als_fingerprint(candidate, bound, str(candidate.path), ALS_EVENT_CREATE + shift)
+    print(f'  ALS dispatch: {ALS_DISPATCH:#x} (factory kernelcache) -> {bound:#x} '
+          f'(this build; prelinked kext block moved by {shift:+#x})')
+    return bound
+
+
+def find_kernelcache(candidate, explicit):
+    """The decompressed 21H461 kernelcache the prelinked kexts were extracted from.
+
+    `--kernelcache` wins; otherwise the workspace's extraction output
+    (out/ipsw/<build>/kernelcache.decompressed) is searched from the candidate upwards and from the
+    repository root. It is a hard requirement: the ALS anchor is a factory address, and neither its
+    identity nor the rebase onto this build can be proven without the factory image.
+    """
+    if explicit:
+        path = Path(explicit).resolve()
+        if not path.is_file():
+            raise SystemExit(f'--kernelcache {path}: not a file')
+        return path
+    roots = list(candidate.path.parents)[:8] + [Path.cwd(), Path(__file__).resolve().parents[2]]
+    for root in roots:
+        for pattern in ('out/ipsw/*/kernelcache.decompressed',
+                        'inputs/ipsw/*/kernelcache.decompressed'):
+            matches = sorted(root.glob(pattern))
+            if matches:
+                return matches[0].resolve()
+    raise SystemExit('decompressed kernelcache not found '
+                     '(out/ipsw/*/kernelcache.decompressed): the 21H461 ambient-light dispatcher '
+                     f'({ALS_DISPATCH:#x}) cannot be proven without it -- pass --kernelcache, or '
+                     'extract the IPSW again')
+
+
 def hid_roster_header():
     """The 21H461 IOHIDDevice header, as the reference board's own audit writes it.
 
@@ -754,6 +895,9 @@ def main():
     parser.add_argument('--with-presenter', action='store_true',
                         help='also build NativeGOPPresenter.cpp (frame hand-off, GPU paths off)')
     parser.add_argument('--audit', action='store_true', help='verify anchors and print them only')
+    parser.add_argument('--kernelcache', type=Path,
+                        help='decompressed 21H461 kernelcache the prelinked kexts came from '
+                             '(default: out/ipsw/*/kernelcache.decompressed)')
     parser.add_argument('--keep-objects', action='store_true')
     args = parser.parse_args()
 
@@ -769,6 +913,10 @@ def main():
     # The original IOHIDDevice the prelinked com.apple.iokit.IOHIDFamily implements, audited in the
     # same candidate (the touch digitizer subclasses it without any macOS/iPhoneOS SDK header).
     hid_vtable, hid_slots = verify_hid(image)
+    # The original ambient-light dispatcher dagu's CoreBrightness bridge calls: proven in the
+    # factory kernelcache and again, rebased, in this candidate (see verify_als).
+    kernelcache = find_kernelcache(image, args.kernelcache)
+    als_bound = verify_als(image, kernelcache)
     if args.audit:
         print(f'  metaclass object: {LEGACY_GLOBAL:#x} (zero-filled in the image: filled at boot)')
         for name, value in sorted(FIXED_BINDINGS.items()):
@@ -779,6 +927,8 @@ def main():
         print(f'    __ZN11IOHIDDeviceD2Ev = {HID_DTOR:#x}')
         print(f'    __ZN11IOHIDDevice10gMetaClassE = {HID_METACLASS:#x} (zero-filled, filled at load)')
         print(f'    __ZTV11IOHIDDevice = {hid_vtable:#x}')
+        print(f'    {ALS_DISPATCH_BINDING} = {als_bound:#x} '
+              f'(21H461 {ALS_DISPATCH:#x} rebased; proven in {kernelcache.name})')
         return
 
     for name in ('NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGOPWire.h',
@@ -854,6 +1004,7 @@ def main():
     bindings = build_bindings(image, abstract, slots, MachO(objects[0]))
     hid_bound = hid_bindings(image, hid_slots, MachO(hid_probe_obj))
     bindings.update(hid_bound)
+    bindings[ALS_DISPATCH_BINDING] = als_bound
     assembly = out / 'original-bindings.S'
     assembly.write_text(bindings_assembly(bindings))
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
@@ -891,6 +1042,8 @@ def main():
         'hid_abstract_slots': HID_ABSTRACT_SLOTS,
         'hid_bindings': {name: hex(value) for name, value in sorted(hid_bound.items())},
         'hid_instance_size': HID_INSTANCE_BYTES,
+        'als_dispatch': {'factory': hex(ALS_DISPATCH), 'bound': hex(als_bound),
+                         'kernelcache': str(kernelcache)},
         'fixed_bindings': {name: hex(value) for name, value in sorted(FIXED_BINDINGS.items())},
         'candidate': str(candidate),
         'candidate_sha256': sha256(candidate),

@@ -5,18 +5,50 @@
 # in package/drivers/Power/battery and must not appear here):
 #   qcom/hall/        DaguHallCore.h (pure debounce + clamshell rule), collector + lid policy
 #   simulated/motion/ DaguMotionCore.h (pure gravity/report layout), synthetic HID driver
+#   simulated/        DaguSimEnv.h (S1-A sim defaults, clamps and the AUTO/HW/SIM/OFF rule)
+#   sink/             DaguSensorHidCore.h (Compass/Temperature descriptors, packing, temp-name rule),
+#                     the staged IOHIDDevice sink (motion + compass + temperature)
 #   hub/              DaguSensorTypes.h, DaguSensorHub.{h,cpp}, DaguSensorHubProbe.cpp
-#   tests/            this script + the three host suites
+#   qcom/tsens/       DaguTsensCore.h (frozen registers, decode, three-read rule, zones)
+#   qcom/adc/         DaguAdc5Core.h (PPIDs, conversion block, gains, NTC table, summary)
+#   qcom/slpi/        DaguSlpiCore.h (frozen S0-D facts, six instruments, A/B/C rule),
+#                     DaguSlpiProbe.{h,cpp} (the one blocking round)
+#   tests/            this script + the seven host suites
 #
-# Three suites, all without a device:
+# Eight suites, all without a device:
 #   1. sensors_hw_test.cpp      pure hall debounce + clamshell machine (headers only);
 #   2. sensors_hub_test.cpp     the real DaguSensorHub.cpp, hosted, with the "driver not linked"
-#                               branch: snapshot/seqlock, `sensor.*` dispatch and the four
-#                               HWMonitor value slots (BASIC/DETAIL gating included);
+#                               branch: snapshot/seqlock, `sensor.*` dispatch, the nine HWMonitor
+#                               value slots (BASIC/DETAIL gating included) and the five S1-A
+#                               channels (DaguSimEnv seeding + AUTO/HW/SIM/OFF arbitration);
 #   3. sensors_motion_test.cpp  pure motion core + `sensor.orient` / `sensor.motion` dispatch,
 #                               linking DaguSensorHub.cpp a second time with the motion hooks
-#                               strongly defined.
-# Suites 2 and 3 link the **real** HWMonitor registry (package/core/Common/hwmonitor/core), so the
+#                               strongly defined;
+#   4. sensors_sink_test.cpp    pure sink core (Compass/Temperature descriptors byte for byte,
+#                               scale + saturation, the report-due rule, the J120AP temperature-name
+#                               red line) plus the real hub's get_effective_* / seq / source
+#                               arbitration as the sink's data source.
+#   5. sensors_tsens_test.cpp   pure S2-A SoC thermal core: the frozen platform constants, the
+#                               SROT/TRDY bits, 12-bit two's-complement decode, the three-read
+#                               median/mean rule, both plausibility windows, channel identity and
+#                               the zone aggregation (headers only);
+#   6. sensors_adc5_test.cpp    pure S2-B PMIC thermal core: the three PPIDs and the conversion
+#                               block, the config arm rule, 64-bit code->uV, the die/charger
+#                               gains, the whole 34-point NTC table (points, midpoints, clamps)
+#                               and the 9-channel summary fold (headers only);
+#   7. sensors_slpi_test.cpp    pure S3-0 SLPI/SSC cease-loss surface: the frozen S0-D platform
+#                               facts, the QRTR v1 codec (QcomQrtr.h: header + control packet,
+#                               every encoder, every defensive path) and the A/B/C verdict rule
+#                               (DaguSlpiCore.h: the service directory and every instrument
+#                               combination that must not reach A) -- headers only.
+#   8. sensors_see_test.cpp     pure S3-1 Qualcomm SEE codec (package/soc/Qcom/ipc/QcomSee.h):
+#                               the QMI 7-byte header + TLVs, the hand-written protobuf
+#                               encoder/decoder for sns_client requests, event messages, SUID
+#                               lists and sensor samples, the pure-integer IEEE-754 -> milli
+#                               conversion, every defensive path -- and the 58-byte golden
+#                               request frame, compared byte for byte against a hand-written
+#                               constant (headers only; no floating point in the test either).
+# Suites 2, 3 and 4 link the **real** HWMonitor registry (package/core/Common/hwmonitor/core), so the
 # node registration/publish path is exercised against the same code the kernel runs.
 set -eu
 
@@ -57,6 +89,9 @@ if [ "$(uname -s)" = "Darwin" ]; then
     WEAK_FLAG="$WEAK_FLAG -Wl,-U,_dagu_sensor_motion_set_orient -Wl,-U,_dagu_sensor_motion_set_raw"
     WEAK_FLAG="$WEAK_FLAG -Wl,-U,_dagu_sensor_motion_set_enabled -Wl,-U,_dagu_sensor_motion_set_ts_mode"
     WEAK_FLAG="$WEAK_FLAG -Wl,-U,_dagu_sensor_motion_get_status"
+    # S3-0: the SLPI probe hooks are weak in DaguSensorHub.h for the same reason (a build may
+    # not link qcom/slpi at all), so the suites that link the hub must allow them undefined.
+    WEAK_FLAG="$WEAK_FLAG -Wl,-U,_dagu_slpi_get_state -Wl,-U,_dagu_slpi_probe_run"
 fi
 
 # 0. Residue gate: this tree is sensor-only. The fuel gauge / PMIC mirror / IOPMPowerSource and
@@ -134,4 +169,71 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
     || fail "compile failed: sensors_motion_test.cpp"
 "$OUT/sensors-motion-test" || fail "sensors_motion_test failed"
 
-printf 'run-host-tests: all suites PASS (hw, hub+hwmonitor, motion)\n'
+# 4. Sink core (S1-A Wave 2): the Compass / Temperature descriptors, the scale+pack arithmetic, the
+#    report-due rule and the temperature-name red line -- plus the real DaguSensorHub.cpp as the
+#    data source, so the byte-level assertions run against the same values the sink would read.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
+    -DDAGU_SENSORS_HOSTED -DDEBUGUTIL_HOSTED -include cstdlib \
+    -I"$REPO/package/core/Common" \
+    -I"$REPO/package/core/Common/debug" \
+    -I"$SENSORS/hub" \
+    -I"$SENSORS/sink" \
+    -I"$SENSORS/simulated/motion" \
+    "$SENSORS/tests/sensors_sink_test.cpp" \
+    "$SENSORS/hub/DaguSensorHub.cpp" \
+    "$REPO/package/core/Common/debug/DebugUtil.cpp" \
+    "$REPO/package/core/Common/debug/DebugConsole.cpp" \
+    "$REPO/package/core/Common/debug/DebugTrace.cpp" \
+    "$OUT/HwMonRegistry.o" \
+    -o "$OUT/sensors-sink-test" \
+    || fail "compile failed: sensors_sink_test.cpp"
+"$OUT/sensors-sink-test" || fail "sensors_sink_test failed"
+
+# 5. S2-A SoC thermals (TSENS): the pure DaguTsensCore.h surface. Headers only -- no IOKit, no
+#    MMIO, no HWMonitor -- so the same decode and zone code the kernel runs is driven with
+#    synthetic sensor words.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
+    -I"$REPO/package/core/Common" \
+    -I"$SENSORS/qcom/tsens" \
+    "$SENSORS/tests/sensors_tsens_test.cpp" \
+    -o "$OUT/sensors-tsens-test" \
+    || fail "compile failed: sensors_tsens_test.cpp"
+"$OUT/sensors-tsens-test" || fail "sensors_tsens_test failed"
+
+# 6. S2-B PMIC thermals (ADC5): the pure DaguAdc5Core.h surface, again headers only.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
+    -I"$REPO/package/core/Common" \
+    -I"$SENSORS/qcom/adc" \
+    "$SENSORS/tests/sensors_adc5_test.cpp" \
+    -o "$OUT/sensors-adc5-test" \
+    || fail "compile failed: sensors_adc5_test.cpp"
+"$OUT/sensors-adc5-test" || fail "sensors_adc5_test failed"
+
+# 7. S3-0 SLPI/SSC cease-loss probe: the pure surface of qcom/slpi. Headers only -- no IOKit,
+#    no MMIO, no firmware, no UFS -- so the same codec and verdict code the kernel runs is
+#    driven with synthetic QRTR frames and hand-built instrument states.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
+    -I"$REPO/package/core/Common" \
+    -I"$REPO/package/soc/Qcom/ipc" \
+    -I"$SENSORS/qcom/slpi" \
+    "$SENSORS/tests/sensors_slpi_test.cpp" \
+    -o "$OUT/sensors-slpi-test" \
+    || fail "compile failed: sensors_slpi_test.cpp"
+"$OUT/sensors-slpi-test" || fail "sensors_slpi_test failed"
+
+# 8. S3-1 Wave 1 Qualcomm SEE codec: the pure QcomSee.h surface. Headers only -- no IOKit, no
+#    QRTR transport, no firmware -- so the exact bytes the kernel will put on the wire are
+#    pinned by a host-compiled golden frame.
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
+    -I"$REPO/package/core/Common" \
+    -I"$REPO/package/soc/Qcom/ipc" \
+    "$SENSORS/tests/sensors_see_test.cpp" \
+    -o "$OUT/sensors-see-test" \
+    || fail "compile failed: sensors_see_test.cpp"
+"$OUT/sensors-see-test" || fail "sensors_see_test failed"
+
+printf 'run-host-tests: all suites PASS (hw, hub+hwmonitor, motion, sink, tsens, adc5, slpi, see)\n'
