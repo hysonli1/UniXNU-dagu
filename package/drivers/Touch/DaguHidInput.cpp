@@ -31,6 +31,7 @@
 #include "Hx83121.h"
 #include "DaguHidInput.h"
 #include "DaguButtonsCore.h"
+#include "Display/DaguHidStage.h"
 
 namespace {
 
@@ -92,27 +93,6 @@ UINT16 normalise(UINT32 value, UINT32 maximum)
 {
     if (value >= maximum) value = maximum - 1u;
     return (UINT16)((value * kAxisMax) / (maximum - 1u));
-}
-
-/* The event driver below this device, if one has attached: the first IOHIDEventDriver found down the
- * service plane. */
-IORegistryEntry *findEventDriver(IORegistryEntry *parent, UINT32 depth)
-{
-    if (depth == 0 || parent == nullptr) return nullptr;
-    OSIterator *children = parent->getChildIterator(gIOServicePlane);
-    if (children == nullptr) return nullptr;
-    IORegistryEntry *found = nullptr;
-    while (OSObject *child = children->getNextObject()) {
-        IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, child);
-        if (entry == nullptr) continue;
-        if (entry->metaCast("IOHIDEventDriver") != nullptr) {
-            found = entry;
-            break;
-        }
-        if ((found = findEventDriver(entry, depth - 1)) != nullptr) break;
-    }
-    children->release();
-    return found;
 }
 
 /* Fingers sent as down in the previous report. A vanished identifier gets one explicit tip-up report. */
@@ -402,7 +382,7 @@ private:
     bool hasEventDriver()
     {
         if (!eventDriverSeen) {
-            if (IORegistryEntry *driver = findEventDriver(this, 4)) {
+            if (IORegistryEntry *driver = dagu_hid_find_event_driver(this, 4u)) {
                 edge::install(driver);
                 eventDriverSeen = true;
             }

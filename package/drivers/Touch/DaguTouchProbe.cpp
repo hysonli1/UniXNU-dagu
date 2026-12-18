@@ -33,17 +33,18 @@
 #include "types.h"
 #include "debug/DebugUtil.h"
 #include "DaguHidInput.h"
+#include "Display/DaguHidStage.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 /* The deferred own initializer of DaguHidInput.cpp (the late staging globalizes it). */
 extern "C" VOID dagu_hid_static_init(void) __asm__("__GLOBAL__sub_I_DaguHidInput.cpp");
-extern "C" kern_return_t OSKextLoadKextWithIdentifier(const CHAR8 *identifier);
 
 namespace {
 
-/* backboardd's digitizer filter reads these two numbers off the event service it opened. */
-constexpr UINT64 kDigitizerUsagePage = 0x0d;
-constexpr UINT64 kTouchScreenUsage = 4;
+/* backboardd's digitizer filter reads these two numbers, and both booleans, off the event service
+ * it opened. The descriptor already declares the digitizer's own usage pair, so the guard only has
+ * to fix up the identity the generic keyboard personality overwrote: no DeviceUsagePairs entry. */
+constexpr DaguHidStampSpec kDigitizerStamp = {0x0du, 4u, nullptr, 0u, TRUE, TRUE, FALSE};
 /* The pair is checked every 2 ms until 10 s after IOHIDEventDriver registers (at most 180 s).
  * Keeping the guard alive past registration closes the SMP race where usageGuard writes (0x0d, 4)
  * while IOHIDEventService::start() is still running on another core and subsequently overwrites
@@ -56,54 +57,6 @@ constexpr UINT32 kGuardLimitMs = 180000;
  *  [1] hide the digitizer, [2] guard checks, [3] usage pairs published, [4] HID load status,
  *  [5] IOHIDEventDriver load status." */
 volatile INT32 gTouchStats[8] = {0};
-
-IORegistryEntry *findEventDriver(IORegistryEntry *parent, UINT32 depth)
-{
-    if (depth == 0 || parent == nullptr) return nullptr;
-    OSIterator *children = parent->getChildIterator(gIOServicePlane);
-    if (children == nullptr) return nullptr;
-    IORegistryEntry *found = nullptr;
-    while (OSObject *child = children->getNextObject()) {
-        IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, child);
-        if (entry == nullptr) continue;
-        if (entry->metaCast("IOHIDEventDriver") != nullptr) {
-            found = entry;
-            break;
-        }
-        if ((found = findEventDriver(entry, depth - 1)) != nullptr) break;
-    }
-    children->release();
-    return found;
-}
-
-BOOL hasDigitizerPropertiesOn(IORegistryEntry *entry)
-{
-    if (entry == nullptr) return true;
-    OSObject *pageValue = entry->copyProperty("PrimaryUsagePage");
-    OSObject *usageValue = entry->copyProperty("PrimaryUsage");
-    OSObject *builtInValue = entry->copyProperty("Built-In");
-    OSObject *dispIntValue = entry->copyProperty("DisplayIntegrated");
-    OSNumber *page = OSDynamicCast(OSNumber, pageValue);
-    OSNumber *usage = OSDynamicCast(OSNumber, usageValue);
-    OSBoolean *builtIn = OSDynamicCast(OSBoolean, builtInValue);
-    OSBoolean *dispInt = OSDynamicCast(OSBoolean, dispIntValue);
-    const BOOL ok = page != nullptr && usage != nullptr &&
-                    page->unsigned32BitValue() == kDigitizerUsagePage &&
-                    usage->unsigned32BitValue() == kTouchScreenUsage &&
-                    builtIn != nullptr && builtIn->isTrue() &&
-                    dispInt != nullptr && dispInt->isTrue();
-    OSSafeReleaseNULL(dispIntValue);
-    OSSafeReleaseNULL(builtInValue);
-    OSSafeReleaseNULL(usageValue);
-    OSSafeReleaseNULL(pageValue);
-    return ok;
-}
-
-BOOL hasDigitizerProperties(IORegistryEntry *driver)
-{
-    if (!hasDigitizerPropertiesOn(driver)) return false;
-    return hasDigitizerPropertiesOn(driver->getParentEntry(gIOServicePlane));
-}
 
 VOID logDriverProperties(IORegistryEntry *driver, UINT32 elapsed)
 {
@@ -127,22 +80,6 @@ VOID logDriverProperties(IORegistryEntry *driver, UINT32 elapsed)
              elapsed, pageNum, usageNum, builtInFlag, dispIntFlag, (INT32)gTouchStats[3]);
 }
 
-VOID publishDigitizerUsage(IORegistryEntry *driver)
-{
-    driver->setProperty("Built-In", kOSBooleanTrue);
-    driver->setProperty("DisplayIntegrated", kOSBooleanTrue);
-    driver->setProperty("PrimaryUsagePage", kDigitizerUsagePage, 32);
-    driver->setProperty("PrimaryUsage", kTouchScreenUsage, 32);
-    if (IORegistryEntry *interface = driver->getParentEntry(gIOServicePlane)) {
-        interface->setProperty("Built-In", kOSBooleanTrue);
-        interface->setProperty("DisplayIntegrated", kOSBooleanTrue);
-        interface->setProperty("PrimaryUsagePage", kDigitizerUsagePage, 32);
-        interface->setProperty("PrimaryUsage", kTouchScreenUsage, 32);
-    }
-}
-
-/* Publishes Built-In/DisplayIntegrated + digitizer usage pair on the matched event driver and its
- * IOHIDInterface (backboardd's digitizer filter requires {DeviceUsagePage, DeviceUsage, Built-In}). */
 VOID usageGuard(VOID *context, wait_result_t)
 {
     IOService *device = static_cast<IOService *>(context);
@@ -151,10 +88,13 @@ VOID usageGuard(VOID *context, wait_result_t)
     IORegistryEntry *lastDriver = nullptr;
     for (; elapsed < stopAt; elapsed += kGuardMs) {
         gTouchStats[2] = gTouchStats[2] + 1;
-        if (IORegistryEntry *driver = findEventDriver(device, 4)) {
+        if (IORegistryEntry *driver = dagu_hid_find_event_driver(device, 4u)) {
             lastDriver = driver;
-            if (!hasDigitizerProperties(driver)) {
-                publishDigitizerUsage(driver);
+            /* The guard publishes Built-In/DisplayIntegrated + the digitizer usage pair on the
+             * matched event driver and its IOHIDInterface (backboardd's digitizer filter requires
+             * {DeviceUsagePage, DeviceUsage, Built-In}). */
+            if (!dagu_hid_driver_has_stamp(driver, &kDigitizerStamp)) {
+                dagu_hid_publish_stamp(driver, &kDigitizerStamp);
                 gTouchStats[3] = gTouchStats[3] + 1;
                 LOG_DEBUG(TAG_TOUCH, TOUCH_PROBE,
                           "digitizer props (Built-In + 0x0d/4) published on %s at +%u ms (publish #%d)\n",
@@ -177,27 +117,6 @@ VOID usageGuard(VOID *context, wait_result_t)
     }
 }
 
-BOOL loadFamilies()
-{
-    /* The family first: IOHIDEventDriver depends on it, and a kext that cannot resolve its imports is not
-     * unloaded again. */
-    const kern_return_t familyStatus = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
-    gTouchStats[4] = (INT32)familyStatus;
-    if (familyStatus != KERN_SUCCESS) {
-        LOG_ERROR(TAG_TOUCH, TOUCH_PROBE, "IOHIDFamily load failed rc=%d\n", (INT32)familyStatus);
-        return false;
-    }
-    const kern_return_t driverStatus = OSKext::loadKextWithIdentifier(
-        "com.apple.iokit.IOHIDEventDriver", /* startDependencies */ true, /* loadDependencies */ false,
-        kOSKextExcludeNone, kOSKextExcludeNone, /* newKexts */ nullptr);
-    gTouchStats[5] = (INT32)driverStatus;
-    if (driverStatus != KERN_SUCCESS) {
-        LOG_ERROR(TAG_TOUCH, TOUCH_PROBE, "IOHIDEventDriver load failed rc=%d\n", (INT32)driverStatus);
-        return false;
-    }
-    return true;
-}
-
 }  // namespace
 
 extern "C" VOID dagu_touch_probe(void)
@@ -214,22 +133,35 @@ extern "C" VOID dagu_touch_probe(void)
     UINT32 hide = 0;
     gTouchStats[1] = PE_parse_boot_argn("dagu-touch-hide", &hide, sizeof hide) ? (INT32)hide : 0;
 
-    if (!loadFamilies()) {
+    /* The two shared stage helpers keep this file to its own gate/bookkeeping: DaguHidStage.h owns
+     * the load order and the preModLoad/postModLoad window (see its header comment for why they are
+     * `static inline` rather than archive objects). */
+    kern_return_t familyStatus = KERN_SUCCESS;
+    kern_return_t driverStatus = KERN_SUCCESS;
+    if (!dagu_hid_load_families(&familyStatus, &driverStatus)) {
+        gTouchStats[4] = (INT32)familyStatus;
+        gTouchStats[5] = (INT32)driverStatus;
+        if (familyStatus != KERN_SUCCESS) {
+            LOG_ERROR(TAG_TOUCH, TOUCH_PROBE, "IOHIDFamily load failed rc=%d\n", (INT32)familyStatus);
+        } else {
+            LOG_ERROR(TAG_TOUCH, TOUCH_PROBE, "IOHIDEventDriver load failed rc=%d\n", (INT32)driverStatus);
+        }
         gTouchStats[0] = -5;
         return;
     }
+    gTouchStats[4] = (INT32)familyStatus;
+    gTouchStats[5] = (INT32)driverStatus;
 
-    VOID *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (handle == nullptr) {
-        gTouchStats[0] = -6;
-        LOG_ERROR(TAG_TOUCH, TOUCH_PROBE, "preModLoad failed\n");
-        return;
-    }
-    dagu_hid_static_init();
-    const OSReturn status = OSMetaClass::postModLoad(handle);
-    if (status != kOSReturnSuccess) {
-        gTouchStats[0] = -7;
-        LOG_ERROR(TAG_TOUCH, TOUCH_PROBE, "postModLoad failed rc=%d\n", (INT32)status);
+    /* The sentinel contract: `status` stays kOSReturnSuccess only when preModLoad itself failed. */
+    OSReturn status = kOSReturnSuccess;
+    if (!dagu_hid_stage_classes(g_kernel_kmod_info.name, dagu_hid_static_init, &status)) {
+        if (status == kOSReturnSuccess) {
+            gTouchStats[0] = -6;
+            LOG_ERROR(TAG_TOUCH, TOUCH_PROBE, "preModLoad failed\n");
+        } else {
+            gTouchStats[0] = -7;
+            LOG_ERROR(TAG_TOUCH, TOUCH_PROBE, "postModLoad failed rc=%d\n", (INT32)status);
+        }
         return;
     }
     gTouchStats[0] = 2;

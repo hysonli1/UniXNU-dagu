@@ -106,11 +106,9 @@
 #include "DaguSensorHub.h"
 #include "DaguSensorHidCore.h"
 #include "DaguSensorHidSink.h"
+#include "Display/DaguHidStage.h"
 
 extern kmod_info_t g_kernel_kmod_info;
-/* Same two entry points DaguTouchProbe.cpp uses: the family load is a plain C symbol, the event
- * driver load goes through OSKext so it can pull its dependencies. */
-extern "C" kern_return_t OSKextLoadKextWithIdentifier(const CHAR8 *identifier);
 
 /* The audited 21H461 original, bound with a content-verified .set by
  * scripts/dagu/dagu-gop-display.py (`_dagu_iokit_dispatch_als_event`): IOHIDEventService::
@@ -321,41 +319,40 @@ const UINT8 kReportId[kKinds] = {
     DAGU_SENSOR_HID_REPORT_ID_SENSOR,
 };
 
-/* The usage pairs each device's event driver advertises. Accel and gyro carry two: the vendor pair
- * (0xff00/3, 0xff00/9) is what locationd asks for, and the sensor-page pair matches the collection
- * the descriptor actually declares. Orientation is single-pair on the standard sensor page, with
- * pairCount 0 meaning "leave the driver's own DeviceUsagePairs alone". Compass and temperature
- * declare their own sensor-page pair, which is what the 21H461 plugins match on.
- *
- * `stampSingleUsage` additionally publishes the pair in its flat form (DeviceUsagePage /
- * DeviceUsage) on the same entries. Only the ALS host needs it: the auto-brightness consumers
- * resolve their service with IOHIDServiceClientConformsTo, which reads that spelling, while the
- * rest of the system reads PrimaryUsagePage / PrimaryUsage. It is off for every other kind so
- * their proven property sets do not change.
+/* The usage pairs each device's event driver advertises, as the shared DaguHidStampSpec (see
+ * Display/DaguHidStage.h). Accel and gyro carry two: the vendor pair (0xff00/3, 0xff00/9) is what
+ * locationd asks for, and the sensor-page pair matches the collection the descriptor actually
+ * declares. Orientation is single-pair on the standard sensor page, with pairCount 0 meaning
+ * "leave the driver's own DeviceUsagePairs alone". Compass and temperature declare their own
+ * sensor-page pair, which is what the 21H461 plugins match on.
  *
  * The ALS entry is the 21H461 correction: the primary pair is (0xFF00, 0x04) -- what
  * CBABModuleiOS / CBRearALSModule / AABC match on -- and (0x20, 0x41) rides along as the second
  * pair for the colour side. Both are also top-level collections in the descriptor, so they are in
- * the device's DeviceUsagePairs before registration; this stamp is the belt to that suspenders
- * (and the flat pair form the consumers read). */
-struct StampSpec {
-    UINT64 page;
-    UINT64 usage;
-    UINT64 pairPage[2];
-    UINT64 pairUsage[2];
-    UINT32 pairCount;
-    BOOL stampSingleUsage;
+ * the device's DeviceUsagePairs before registration; this stamp is the belt to that suspenders.
+ * The ALS host is also the only kind that sets flatPair: the auto-brightness consumers resolve
+ * their service with IOHIDServiceClientConformsTo, which reads the flat DeviceUsagePage /
+ * DeviceUsage spelling, while the rest of the system reads PrimaryUsagePage / PrimaryUsage. It is
+ * off for every other kind so their proven property sets do not change. The digitizer in
+ * Touch/DaguTouchProbe.cpp is the other user of the spec: it sets displayIntegrated and writes no
+ * DeviceUsagePairs (its descriptor declares them). */
+const DaguHidUsagePair kStampPairsAccel[] = {{0xff00u, 3u}, {0x20u, 0x73u}};
+const DaguHidUsagePair kStampPairsGyro[] = {{0xff00u, 9u}, {0x20u, 0x7au}};
+const DaguHidUsagePair kStampPairsCompass[] = {{0x20u, 0x8bu}};
+const DaguHidUsagePair kStampPairsTemp[] = {{0x20u, 0x33u}};
+const DaguHidUsagePair kStampPairsAls[] = {
+    {DAGU_HID_USAGE_PAGE_APPLE_VENDOR, DAGU_HID_USAGE_ALS_VENDOR},
+    {DAGU_HID_USAGE_PAGE_SENSOR, DAGU_HID_USAGE_ALS},
 };
 
-const StampSpec kStamp[kKinds] = {
-    {0xff00u, 3u, {0xff00u, 0x20u}, {3u, 0x73u}, 2u, FALSE},   /* accelerometer */
-    {0xff00u, 9u, {0xff00u, 0x20u}, {9u, 0x7au}, 2u, FALSE},   /* gyroscope */
-    {0x20u, 0x8au, {0u, 0u}, {0u, 0u}, 0u, FALSE},             /* device orientation */
-    {0x20u, 0x8bu, {0x20u, 0u}, {0x8bu, 0u}, 1u, FALSE},       /* compass */
-    {0x20u, 0x33u, {0x20u, 0u}, {0x33u, 0u}, 1u, FALSE},       /* temperature */
-    {DAGU_HID_USAGE_PAGE_APPLE_VENDOR, DAGU_HID_USAGE_ALS_VENDOR,
-     {DAGU_HID_USAGE_PAGE_APPLE_VENDOR, DAGU_HID_USAGE_PAGE_SENSOR},
-     {DAGU_HID_USAGE_ALS_VENDOR, DAGU_HID_USAGE_ALS}, 2u, TRUE}, /* ambient light */
+const DaguHidStampSpec kStamp[kKinds] = {
+    {0xff00u, 3u, kStampPairsAccel, 2u, TRUE, FALSE, FALSE},    /* accelerometer */
+    {0xff00u, 9u, kStampPairsGyro, 2u, TRUE, FALSE, FALSE},     /* gyroscope */
+    {0x20u, 0x8au, nullptr, 0u, TRUE, FALSE, FALSE},            /* device orientation */
+    {0x20u, 0x8bu, kStampPairsCompass, 1u, TRUE, FALSE, FALSE}, /* compass */
+    {0x20u, 0x33u, kStampPairsTemp, 1u, TRUE, FALSE, FALSE},    /* temperature */
+    {DAGU_HID_USAGE_PAGE_APPLE_VENDOR, DAGU_HID_USAGE_ALS_VENDOR, kStampPairsAls, 2u, TRUE, FALSE,
+     TRUE},                                                     /* ambient light */
 };
 
 /* Product names as the reference device advertises them; consumers match on these strings. The two
@@ -495,135 +492,6 @@ volatile UINT32 gOrientResends = 0;
  * __mod_init_func. */
 DaguOrientHysteresis gOrientHyst = {};
 
-/* ---- IOKit helpers -------------------------------------------------------- */
-
-/* The event driver below this device, if one has attached: the first IOHIDEventDriver found down the
- * service plane (identical to the digitizer's helper -- each device gets its own, which is the whole
- * point: DaguHidInput's edge::install latches globally and must never see these). */
-IORegistryEntry *findEventDriver(IORegistryEntry *parent, UINT32 depth)
-{
-    if (depth == 0 || parent == nullptr) return nullptr;
-    OSIterator *children = parent->getChildIterator(gIOServicePlane);
-    if (children == nullptr) return nullptr;
-    IORegistryEntry *found = nullptr;
-    while (OSObject *child = children->getNextObject()) {
-        IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, child);
-        if (entry == nullptr) continue;
-        if (entry->metaCast("IOHIDEventDriver") != nullptr) {
-            found = entry;
-            break;
-        }
-        if ((found = findEventDriver(entry, depth - 1)) != nullptr) break;
-    }
-    children->release();
-    return found;
-}
-
-/* The DeviceUsagePairs entries IOHIDEventDriver publishes and backboardd/locationd read:
- * [{ DeviceUsagePage = page, DeviceUsage = usage }, ...]. Every pair in the spec must be present. */
-BOOL carriesUsagePairs(IORegistryEntry *entry, const StampSpec &spec)
-{
-    OSObject *value = entry->copyProperty("DeviceUsagePairs");
-    OSArray *pairs = OSDynamicCast(OSArray, value);
-    UINT32 found = 0;
-    if (pairs != nullptr) {
-        const UINT32 count = pairs->getCount();
-        for (UINT32 want = 0; want < spec.pairCount; want++) {
-            for (UINT32 index = 0; index < count; index++) {
-                OSDictionary *pair = OSDynamicCast(OSDictionary, pairs->getObject(index));
-                if (pair == nullptr) continue;
-                OSNumber *pairPage = OSDynamicCast(OSNumber, pair->getObject("DeviceUsagePage"));
-                OSNumber *pairUsage = OSDynamicCast(OSNumber, pair->getObject("DeviceUsage"));
-                if (pairPage != nullptr && pairUsage != nullptr &&
-                    pairPage->unsigned32BitValue() == spec.pairPage[want] &&
-                    pairUsage->unsigned32BitValue() == spec.pairUsage[want]) {
-                    found = found + 1u;
-                    break;
-                }
-            }
-        }
-    }
-    OSSafeReleaseNULL(value);
-    return found == spec.pairCount;
-}
-
-BOOL carriesStamp(IORegistryEntry *entry, const StampSpec &spec)
-{
-    if (entry == nullptr) return TRUE;
-    OSObject *pageValue = entry->copyProperty("PrimaryUsagePage");
-    OSObject *usageValue = entry->copyProperty("PrimaryUsage");
-    OSObject *builtInValue = entry->copyProperty("Built-In");
-    OSNumber *page = OSDynamicCast(OSNumber, pageValue);
-    OSNumber *usage = OSDynamicCast(OSNumber, usageValue);
-    OSBoolean *builtIn = OSDynamicCast(OSBoolean, builtInValue);
-    BOOL ok = page != nullptr && usage != nullptr && builtIn != nullptr && builtIn->isTrue() &&
-              page->unsigned32BitValue() == spec.page && usage->unsigned32BitValue() == spec.usage &&
-              (spec.pairCount == 0u || carriesUsagePairs(entry, spec));
-    OSSafeReleaseNULL(builtInValue);
-    OSSafeReleaseNULL(usageValue);
-    OSSafeReleaseNULL(pageValue);
-    return ok;
-}
-
-/* Both the matched IOHIDEventDriver and its IOHIDInterface have to carry the pair: the registry entry
- * backboardd resolves the service through is the interface, while the event driver is what the usage
- * guard can still write after start(). */
-BOOL stampedOn(IORegistryEntry *driver, const StampSpec &spec)
-{
-    if (!carriesStamp(driver, spec)) return FALSE;
-    IORegistryEntry *interface = driver->getParentEntry(gIOServicePlane);
-    return interface != nullptr ? carriesStamp(interface, spec) : TRUE;
-}
-
-OSArray *makeUsagePairs(const StampSpec &spec)
-{
-    OSArray *pairs = OSArray::withCapacity(spec.pairCount);
-    if (pairs == nullptr) return nullptr;
-    for (UINT32 index = 0; index < spec.pairCount; index++) {
-        OSDictionary *pair = OSDictionary::withCapacity(2);
-        OSNumber *pageNumber = pair != nullptr ? OSNumber::withNumber(spec.pairPage[index], 32) : nullptr;
-        OSNumber *usageNumber = pair != nullptr ? OSNumber::withNumber(spec.pairUsage[index], 32) : nullptr;
-        const bool ok = pair != nullptr && pageNumber != nullptr && usageNumber != nullptr &&
-                        pair->setObject("DeviceUsagePage", pageNumber) &&
-                        pair->setObject("DeviceUsage", usageNumber) && pairs->setObject(pair);
-        OSSafeReleaseNULL(usageNumber);
-        OSSafeReleaseNULL(pageNumber);
-        OSSafeReleaseNULL(pair);
-        if (!ok) {
-            pairs->release();
-            return nullptr;
-        }
-    }
-    return pairs;
-}
-
-VOID publishStampOn(IORegistryEntry *entry, const StampSpec &spec)
-{
-    if (entry == nullptr) return;
-    entry->setProperty("Built-In", kOSBooleanTrue);
-    entry->setProperty("PrimaryUsagePage", spec.page, 32);
-    entry->setProperty("PrimaryUsage", spec.usage, 32);
-    /* The flat pair form, for the one service that is resolved by IOHIDServiceClientConformsTo
-     * (see the StampSpec comment); off for every other kind so their property sets do not change. */
-    if (spec.stampSingleUsage) {
-        entry->setProperty("DeviceUsagePage", spec.page, 32);
-        entry->setProperty("DeviceUsage", spec.usage, 32);
-    }
-    /* pairCount 0 means "leave the driver's own DeviceUsagePairs alone" (see kStamp). */
-    if (spec.pairCount == 0u) return;
-    OSArray *pairs = makeUsagePairs(spec);
-    if (pairs != nullptr) {
-        entry->setProperty("DeviceUsagePairs", pairs);
-        pairs->release();
-    }
-}
-
-VOID publishStamp(IORegistryEntry *driver, const StampSpec &spec)
-{
-    publishStampOn(driver, spec);
-    publishStampOn(driver->getParentEntry(gIOServicePlane), spec);
-}
-
 }  // namespace
 
 /* ---- the device ----------------------------------------------------------- */
@@ -722,13 +590,14 @@ public:
 
     OSString *newProductString() const override
     {
-        return OSString::withCString(kProduct[kind < kKinds ? kind : kKindAccel]);
+        /* `kind` is bounded by initKind(), so no per-use clamp is needed (see initKind). */
+        return OSString::withCString(kProduct[kind]);
     }
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override
     {
         if (out == nullptr) return kIOReturnBadArgument;
-        const DescriptorSpec &spec = kDescriptor[kind < kKinds ? kind : kKindAccel];
+        const DescriptorSpec &spec = kDescriptor[kind];
         *out = IOBufferMemoryDescriptor::withBytes(spec.bytes, spec.length, kIODirectionNone);
         return *out != nullptr ? kIOReturnSuccess : kIOReturnNoMemory;
     }
@@ -750,7 +619,7 @@ public:
          * in-kernel event personality on an owned device, and Built-In is the flag backboardd filters
          * on for a device that is part of the machine. Neither can be added afterwards -- the
          * personality is chosen during start(). */
-        setBehaviorProperty(kind < kKinds ? kind : kKindAccel);
+        setBehaviorProperty(kind);
         setProperty("Built-In", kOSBooleanTrue);
         /* The ambient-light host publishes its identity *before* start(): CoreBrightness resolves
          * the service through the (0x20, 0x41) pair plus Built-In, and on this board the matched
@@ -759,19 +628,18 @@ public:
          * matched event driver (refreshStamp) means both entries the registry can hand out answer
          * the same question. */
         if (kind == (UINT8)kKindAls) {
-            publishStampOn(this, kStamp[kind]);
+            dagu_hid_publish_stamp_on(this, &kStamp[kind]);
         }
         if (!IOHIDDevice::start(provider)) return false;
         /* INFO, because it is a milestone: the device exists and the system can now see it. */
-        LOG_INFO(TAG_SENSOR, kKindLogSub[kind < kKinds ? kind : kKindAccel],
-                 "published %s (report %u, %u-byte report, %u-byte descriptor)\n",
-                 kProduct[kind < kKinds ? kind : kKindAccel],
-                 (UINT32)kReportId[kind < kKinds ? kind : kKindAccel],
-                 kReportBytes[kind < kKinds ? kind : kKindAccel],
-                 kDescriptor[kind < kKinds ? kind : kKindAccel].length);
+        LOG_INFO(TAG_SENSOR, kKindLogSub[kind], "published %s (report %u, %u-byte report, %u-byte descriptor)\n",
+                 kProduct[kind], (UINT32)kReportId[kind], kReportBytes[kind], kDescriptor[kind].length);
         return true;
     }
 
+    /* RAII, not belt-and-braces: stop() can be skipped when start() itself failed after allocating
+     * inputLoop (the object then goes straight to free()), so each of the two paths releases the
+     * loop it created; OSSafeReleaseNULL makes the second one a no-op when both run. */
     void stop(IOService *provider) override
     {
         OSSafeReleaseNULL(inputLoop);
@@ -790,26 +658,6 @@ OSDefineMetaClassAndStructors(DaguSensorHid, IOHIDDevice)
 namespace {
 
 /* ---- bring-up ------------------------------------------------------------- */
-
-BOOL loadFamilies(VOID)
-{
-    /* The family first: IOHIDEventDriver depends on it, and a kext that cannot resolve its imports is
-     * not unloaded again. Both calls are no-ops returning KERN_SUCCESS when the touch probe already
-     * loaded them (the usual case -- `dagu-touch=1` and `dagu-sensors=15` are both in kernel_args). */
-    const kern_return_t familyStatus = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
-    if (familyStatus != KERN_SUCCESS) {
-        LOG_ERROR(TAG_SENSOR, SENSOR_MOTION, "IOHIDFamily load failed rc=%d\n", (INT32)familyStatus);
-        return FALSE;
-    }
-    const kern_return_t driverStatus = OSKext::loadKextWithIdentifier(
-        "com.apple.iokit.IOHIDEventDriver", /* startDependencies */ true, /* loadDependencies */ false,
-        kOSKextExcludeNone, kOSKextExcludeNone, /* newKexts */ nullptr);
-    if (driverStatus != KERN_SUCCESS) {
-        LOG_ERROR(TAG_SENSOR, SENSOR_MOTION, "IOHIDEventDriver load failed rc=%d\n", (INT32)driverStatus);
-        return FALSE;
-    }
-    return TRUE;
-}
 
 /* `dagu-motion-off`, `dagu-motion-orient` and `dagu-motion-ts`: all optional, all defaulted, so
  * `dagu-sensors=15` alone brings the persona up in portrait with the 0xff15/2 stamp. They exist
@@ -873,7 +721,7 @@ VOID refreshStamp(UINT32 index)
     HidState &state = gHid[index];
     if (state.device == nullptr || state.finished) return;
 
-    IORegistryEntry *driver = findEventDriver(state.device, kLookupDepth);
+    IORegistryEntry *driver = dagu_hid_find_event_driver(state.device, kLookupDepth);
     if (driver == nullptr) {
         if (state.waitTicks < kStampWaitTicks) {
             state.waitTicks = state.waitTicks + 1u;
@@ -890,15 +738,15 @@ VOID refreshStamp(UINT32 index)
      * already walks the service plane; the other kinds never read it. */
     state.eventService = driver;
 
-    const StampSpec &spec = kStamp[index];
-    if (!stampedOn(driver, spec)) {
-        publishStamp(driver, spec);
+    const DaguHidStampSpec &spec = kStamp[index];
+    if (!dagu_hid_driver_has_stamp(driver, &spec)) {
+        dagu_hid_publish_stamp(driver, &spec);
         state.publishes = state.publishes + 1u;
         if (!state.stampLogged) {
             state.stampLogged = TRUE;
             LOG_INFO(TAG_SENSOR, kKindLogSub[index],
                      "stamp on %s: page=0x%llx usage=0x%llx pairs=%u builtIn=1\n", kShortName[index],
-                     (UINT64)spec.page, (UINT64)spec.usage, spec.pairCount);
+                     (UINT64)spec.primaryPage, (UINT64)spec.primaryUsage, spec.pairCount);
         }
     }
     state.stamped = TRUE;
@@ -1073,6 +921,106 @@ VOID sendOrientationReport(VOID)
     }
 }
 
+/* ---- the hub-driven channels (compass / temperature / ambient light) -------- */
+
+/* The three hub-driven channels share one skeleton: a device that is up and stamped, one accepted
+ * hub sample with an effective source, the `(seq, src)`-change + heartbeat gate (the arithmetic
+ * lives in DaguSensorHidCore.h), one report or event, and one success/failure pair on the
+ * sink-wide counters. What actually goes out is the only per-channel part, so that is the emitter;
+ * keeping the cadence, the channel state and the accounting here is what makes gReports, gErrors
+ * and the (lastSeq, lastSrc, sinceSend) triple mean the same thing on all three channels. */
+enum DaguHubEmit : UINT32 {
+    kHubEmitNothing = 0, /* the payload could not be built: nothing goes out, no error counted */
+    kHubEmitSent = 1,    /* one report/event was delivered */
+    kHubEmitFailed = 2,  /* the transfer failed and the error counter takes it */
+};
+
+template <typename Sample>
+using DaguHubEmitter = UINT32 (*)(DaguSensorHid *device, Sample sample, UINT8 source);
+
+template <typename Sample>
+VOID serviceHubChannel(UINT32 index, UINT32 heartbeatTicks,
+                       BOOL (*getSample)(Sample *, DaguSensorActiveSource *),
+                       DaguHubEmitter<Sample> emit)
+{
+    HidState &state = gHid[index];
+    DaguSensorHid *device = state.device;
+    if (device == nullptr || !state.stamped) return;
+
+    Sample sample = {};
+    DaguSensorActiveSource source = DAGU_ACTIVE_NONE;
+    if (!getSample(&sample, &source)) return;
+
+    state.sinceSend = state.sinceSend + 1u;
+    if (!dagu_sensor_sink_report_due(state.haveSent, sample.seq, (UINT8)source, state.lastSeq,
+                                     state.lastSrc, state.sinceSend, heartbeatTicks)) {
+        return;
+    }
+
+    const UINT32 outcome = emit(device, sample, (UINT8)source);
+    if (outcome == kHubEmitSent) {
+        gReports = gReports + 1u;
+        state.haveSent = TRUE;
+        state.lastSeq = sample.seq;
+        state.lastSrc = (UINT8)source;
+        state.sinceSend = 0u;
+    } else if (outcome == kHubEmitFailed) {
+        gErrors = gErrors + 1u;
+    }
+}
+
+/* Compass: 3 x INT16 in 0.1 uT on Report ID 3. */
+UINT32 emitCompass(DaguSensorHid *device, DaguCompassSample sample, UINT8 source)
+{
+    UINT8 report[DAGU_SENSOR_COMPASS_REPORT_BYTES];
+    if (dagu_sensor_compass_pack_sample(sample, report) == 0u) return kHubEmitNothing;
+    if (device->send(report, DAGU_SENSOR_COMPASS_REPORT_BYTES) != kIOReturnSuccess) return kHubEmitFailed;
+    LOG_VERBOSE(TAG_SENSOR, SENSOR_HUB, "compass %d/%d/%d nT src=%u seq=%u\n", (INT32)sample.xMilliUT,
+                (INT32)sample.yMilliUT, (INT32)sample.zMilliUT, (UINT32)source, sample.seq);
+    return kHubEmitSent;
+}
+
+/* Temperature: 1 x INT16 in 0.01 C on Report ID 3. */
+UINT32 emitTemp(DaguSensorHid *device, DaguTempSample sample, UINT8 source)
+{
+    UINT8 report[DAGU_SENSOR_TEMP_REPORT_BYTES];
+    if (dagu_sensor_temp_pack_sample(sample, report) == 0u) return kHubEmitNothing;
+    if (device->send(report, DAGU_SENSOR_TEMP_REPORT_BYTES) != kIOReturnSuccess) return kHubEmitFailed;
+    LOG_VERBOSE(TAG_SENSOR, SENSOR_TEMP, "temp %d mC src=%u seq=%u\n", (INT32)sample.milliC,
+                (UINT32)source, sample.seq);
+    return kHubEmitSent;
+}
+
+/* Ambient light: no input report at all -- one audited type-12 event through the original
+ * dispatcher. `level` is integer lux: the original stores w2 straight into the event payload, so
+ * the clamp in DaguSensorHidCore.h is the only transformation allowed (a "<< 16" would arrive
+ * 65536x too bright). The four channel counts are placeholders derived from the level when the
+ * collector has none (see dagu_sensor_als_default_channels). The dispatch has no recovery path and
+ * no return value, so the outcome is always "sent". */
+UINT32 emitAls(DaguSensorHid *, DaguAlsSample sample, UINT8 source)
+{
+    const UINT32 level = dagu_sensor_als_clamp_lux(sample.lux);
+    UINT32 channel0 = 0;
+    UINT32 channel1 = 0;
+    dagu_sensor_als_default_channels(level, sample.rawCh, &channel0, &channel1);
+    dagu_iokit_dispatch_als_event(gHid[kKindAls].eventService, mach_absolute_time(), level, channel0,
+                                  channel1, sample.rawCh[2], sample.rawCh[3], 0u);
+
+    gAlsStatus.sent = gAlsStatus.sent + 1u;
+    gAlsStatus.lastLux = level;
+    if (gAlsStatus.sent <= 3u) {
+        /* The first three dispatches are the proof that the bridge is live: an INFO line each, then
+         * the per-report detail drops to VERBOSE (it is a 25 Hz-tick channel). */
+        LOG_INFO(TAG_SENSOR, SENSOR_HUB, "als dispatch %u: %u lux ch=%u/%u src=%u\n",
+                 gAlsStatus.sent, level, channel0, channel1, (UINT32)source);
+    } else {
+        LOG_VERBOSE(TAG_SENSOR, SENSOR_HUB, "als %u lux ch=%u/%u/%u/%u src=%u seq=%u\n", level,
+                    channel0, channel1, sample.rawCh[2], sample.rawCh[3], (UINT32)source,
+                    sample.seq);
+    }
+    return kHubEmitSent;
+}
+
 /* One compass report (0x20/0x8b, Report ID 3, 3 x INT16 in 0.1 uT).
  *
  * The hub is the source: it arbitrates the physical SLPI/S2 collector against the injectable
@@ -1082,33 +1030,8 @@ VOID sendOrientationReport(VOID)
  * sent at all. */
 VOID sendCompassReport(VOID)
 {
-    HidState &state = gHid[kKindCompass];
-    DaguSensorHid *device = state.device;
-    if (device == nullptr || !state.stamped) return;
-
-    DaguCompassSample sample{};
-    DaguSensorActiveSource source = DAGU_ACTIVE_NONE;
-    if (!dagu_sensor_hub_get_effective_compass(&sample, &source)) return;
-
-    state.sinceSend = state.sinceSend + 1u;
-    if (!dagu_sensor_sink_report_due(state.haveSent, sample.seq, (UINT8)source, state.lastSeq,
-                                     state.lastSrc, state.sinceSend, kCompassHeartbeatTicks)) {
-        return;
-    }
-
-    UINT8 report[DAGU_SENSOR_COMPASS_REPORT_BYTES];
-    if (dagu_sensor_compass_pack_sample(sample, report) == 0u) return;
-    if (device->send(report, DAGU_SENSOR_COMPASS_REPORT_BYTES) == kIOReturnSuccess) {
-        gReports = gReports + 1u;
-        state.haveSent = TRUE;
-        state.lastSeq = sample.seq;
-        state.lastSrc = (UINT8)source;
-        state.sinceSend = 0u;
-        LOG_VERBOSE(TAG_SENSOR, SENSOR_HUB, "compass %d/%d/%d nT src=%u seq=%u\n", (INT32)sample.xMilliUT,
-                    (INT32)sample.yMilliUT, (INT32)sample.zMilliUT, (UINT32)source, sample.seq);
-    } else {
-        gErrors = gErrors + 1u;
-    }
+    serviceHubChannel(kKindCompass, kCompassHeartbeatTicks, dagu_sensor_hub_get_effective_compass,
+                      emitCompass);
 }
 
 /* One temperature report (0x20/0x33, Report ID 3, 1 x INT16 in 0.01 C).
@@ -1119,33 +1042,7 @@ VOID sendCompassReport(VOID)
  * at 327.67 C. */
 VOID sendTempReport(VOID)
 {
-    HidState &state = gHid[kKindTemp];
-    DaguSensorHid *device = state.device;
-    if (device == nullptr || !state.stamped) return;
-
-    DaguTempSample sample{};
-    DaguSensorActiveSource source = DAGU_ACTIVE_NONE;
-    if (!dagu_sensor_hub_get_effective_temp(&sample, &source)) return;
-
-    state.sinceSend = state.sinceSend + 1u;
-    if (!dagu_sensor_sink_report_due(state.haveSent, sample.seq, (UINT8)source, state.lastSeq,
-                                     state.lastSrc, state.sinceSend, kTempHeartbeatTicks)) {
-        return;
-    }
-
-    UINT8 report[DAGU_SENSOR_TEMP_REPORT_BYTES];
-    if (dagu_sensor_temp_pack_sample(sample, report) == 0u) return;
-    if (device->send(report, DAGU_SENSOR_TEMP_REPORT_BYTES) == kIOReturnSuccess) {
-        gReports = gReports + 1u;
-        state.haveSent = TRUE;
-        state.lastSeq = sample.seq;
-        state.lastSrc = (UINT8)source;
-        state.sinceSend = 0u;
-        LOG_VERBOSE(TAG_SENSOR, SENSOR_TEMP, "temp %d mC src=%u seq=%u\n", (INT32)sample.milliC,
-                    (UINT32)source, sample.seq);
-    } else {
-        gErrors = gErrors + 1u;
-    }
+    serviceHubChannel(kKindTemp, kTempHeartbeatTicks, dagu_sensor_hub_get_effective_temp, emitTemp);
 }
 
 /* One ambient-light event (0x20/0x41, type 12), straight into the audited original dispatcher.
@@ -1168,44 +1065,10 @@ VOID sendAlsEvent(VOID)
     if (state.eventService == nullptr) {
         /* Not captured during the stamp window (the driver attached after the hold window, or the
          * device came up late): one walk, not a registry iterator per tick. */
-        state.eventService = findEventDriver(device, kLookupDepth);
+        state.eventService = dagu_hid_find_event_driver(device, kLookupDepth);
         if (state.eventService == nullptr) return;
     }
-
-    DaguAlsSample sample{};
-    DaguSensorActiveSource source = DAGU_ACTIVE_NONE;
-    if (!dagu_sensor_hub_get_effective_als(&sample, &source)) return;
-
-    state.sinceSend = state.sinceSend + 1u;
-    if (!dagu_sensor_sink_report_due(state.haveSent, sample.seq, (UINT8)source, state.lastSeq,
-                                     state.lastSrc, state.sinceSend, kAlsHeartbeatTicks)) {
-        return;
-    }
-
-    const UINT32 level = dagu_sensor_als_clamp_lux(sample.lux);
-    UINT32 channel0 = 0;
-    UINT32 channel1 = 0;
-    dagu_sensor_als_default_channels(level, sample.rawCh, &channel0, &channel1);
-    dagu_iokit_dispatch_als_event(state.eventService, mach_absolute_time(), level, channel0,
-                                  channel1, sample.rawCh[2], sample.rawCh[3], 0u);
-
-    gAlsStatus.sent = gAlsStatus.sent + 1u;
-    gAlsStatus.lastLux = level;
-    gReports = gReports + 1u;
-    state.haveSent = TRUE;
-    state.lastSeq = sample.seq;
-    state.lastSrc = (UINT8)source;
-    state.sinceSend = 0u;
-    if (gAlsStatus.sent <= 3u) {
-        /* The first three dispatches are the proof that the bridge is live: an INFO line each, then
-         * the per-report detail drops to VERBOSE (it is a 25 Hz-tick channel). */
-        LOG_INFO(TAG_SENSOR, SENSOR_HUB, "als dispatch %u: %u lux ch=%u/%u src=%u\n",
-                 gAlsStatus.sent, level, channel0, channel1, (UINT32)source);
-    } else {
-        LOG_VERBOSE(TAG_SENSOR, SENSOR_HUB, "als %u lux ch=%u/%u/%u/%u src=%u seq=%u\n", level,
-                    channel0, channel1, sample.rawCh[2], sample.rawCh[3], (UINT32)source,
-                    sample.seq);
-    }
+    serviceHubChannel(kKindAls, kAlsHeartbeatTicks, dagu_sensor_hub_get_effective_als, emitAls);
 }
 
 }  // namespace
@@ -1264,27 +1127,37 @@ extern "C" BOOL dagu_sensor_hid_start(UINT32 mask)
         return FALSE;
     }
 
-    if (!loadFamilies()) {
+    /* The two shared stage helpers own the load order and the preModLoad/postModLoad window
+     * (Display/DaguHidStage.h documents why they are `static inline`: this file is the archive's
+     * STAGE_SRCS object, the only one allowed to emit those imports, and the header keeps it that
+     * way). This function keeps the mask gate, the boot args and its own logging. */
+    kern_return_t familyStatus = KERN_SUCCESS;
+    kern_return_t driverStatus = KERN_SUCCESS;
+    if (!dagu_hid_load_families(&familyStatus, &driverStatus)) {
+        if (familyStatus != KERN_SUCCESS) {
+            LOG_ERROR(TAG_SENSOR, SENSOR_MOTION, "IOHIDFamily load failed rc=%d\n", (INT32)familyStatus);
+        } else {
+            LOG_ERROR(TAG_SENSOR, SENSOR_MOTION, "IOHIDEventDriver load failed rc=%d\n", (INT32)driverStatus);
+        }
         __atomic_store_n(&gStartState, kStartFailed, __ATOMIC_RELEASE);
         return FALSE;
     }
 
     /* Stage this file's own metaclass. IOHIDDevice is in an external kext, so the registration must
-     * wait for IOHIDFamily to be loaded (above) and must not run at early boot -- preModLoad/postModLoad
-     * is the window XNU provides for exactly that (same as the touch/backlight staging).
+     * wait for IOHIDFamily to be loaded (above) and must not run at early boot -- the
+     * preModLoad/postModLoad window is XNU's provision for exactly that (same as the
+     * touch/backlight staging).
      *
      * The sensors probe is the only caller, and it stages this class before its poll thread exists, so
-     * there is no second stager for this kmod here. */
-    VOID *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (handle == nullptr) {
-        LOG_ERROR(TAG_SENSOR, SENSOR_MOTION, "preModLoad failed\n");
-        __atomic_store_n(&gStartState, kStartFailed, __ATOMIC_RELEASE);
-        return FALSE;
-    }
-    dagu_sensor_hid_static_init();
-    const OSReturn status = OSMetaClass::postModLoad(handle);
-    if (status != kOSReturnSuccess) {
-        LOG_ERROR(TAG_SENSOR, SENSOR_MOTION, "postModLoad failed rc=%d\n", (INT32)status);
+     * there is no second stager for this kmod here. `status` stays kOSReturnSuccess only when
+     * preModLoad itself failed (the sentinel contract of dagu_hid_stage_classes). */
+    OSReturn status = kOSReturnSuccess;
+    if (!dagu_hid_stage_classes(g_kernel_kmod_info.name, dagu_sensor_hid_static_init, &status)) {
+        if (status == kOSReturnSuccess) {
+            LOG_ERROR(TAG_SENSOR, SENSOR_MOTION, "preModLoad failed\n");
+        } else {
+            LOG_ERROR(TAG_SENSOR, SENSOR_MOTION, "postModLoad failed rc=%d\n", (INT32)status);
+        }
         __atomic_store_n(&gStartState, kStartFailed, __ATOMIC_RELEASE);
         return FALSE;
     }
