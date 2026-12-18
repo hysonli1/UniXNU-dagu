@@ -212,6 +212,17 @@ def main() -> int:
             'bridge artifact is NOT the device floor-patched variant (would fail runtime floor on A650)!\n'
             f'run scripts/dagu/userland/dagu-gpu-metal-bridge-variant.py first; saw {bridge_meta}: {meta.get("identity")}'
         )
+    # The bridge's own patch travels with the artifact: report both, so a bundle built against a
+    # bridge without the rotation shadow is visible in the log rather than in a black screen.
+    identity = meta.get('identity', {})
+    bridge_patch = identity.get('bridge_patch')
+    if bridge_patch == 'dagu-gpu-metal-rotation-shadow.patch':
+        print(f'[device-variant] bridge artifact carries {bridge_patch} '
+              f'(sha256 {identity.get("bridge_patch_sha256")})', flush=True)
+    else:
+        print(f'[device-variant] WARNING: the bridge artifact carries no rotation shadow patch '
+              f'(bridge_patch={bridge_patch!r}); rotated framebuffer-only textures are refused as '
+              f'before', flush=True)
     staged = stage_frontend()
     real_run = subprocess.run
     stats = {'frontend': 0, 'includes': 0, 'bridge_skips': 0, 'verified': 0}
@@ -247,7 +258,8 @@ def main() -> int:
               'do not trust the bundle', flush=True)
         return 3
     print(f'[device-variant] built with the staged patched frontend ({stats["frontend"]} compile argument(s), '
-          f'{stats["includes"]} include root(s), {stats["bridge_skips"]} bridge build(s) skipped)', flush=True)
+          f'{stats["includes"]} include root(s), {stats["bridge_skips"]} bridge build(s) skipped; bridge '
+          f'{bridge_patch or "unpatched"})', flush=True)
     return 0
 
 

@@ -16,6 +16,18 @@ the same cargo invocation the framework uses. The result lands in the framework'
 output directory so the unmodified plugin script picks it up:
 `<framework>/build/adreno-metal-bridge/<target>/libadreno_metal_bridge.a`.
 
+The bridge's own Rust sources are staged the same way: `drivers/AdrenoMetal/bridge/` is copied to
+`build/dagu-bridge/bridge-src/`, `patches/dagu-gpu-metal-rotation-shadow.patch` is applied to that
+copy (idempotently: reverse-checked first), and `Cargo.toml`'s `[lib] path` points at the copy's
+`NativeMetalBridge.rs`. The patch adds `NativeMetalRotation.rs` and the hooks that give a rotated
+`framebufferOnly` IOSurface texture a logical shadow (`setRotation:`). `--no-rotation-patch` stages
+and builds the untouched bridge, which is the baseline the patched build is compared against.
+
+The patch's fifth AIR fixture, `package/drivers/Adreno650/shaders/rotate_convert.ll`, is assembled
+here like the framework's own shaders and exported as `NMB_ROTATE_AIR`; `NativeMetalRotation.rs`
+`include_bytes!`s it, so the bridge carries the kernels without the framework's shaders directory
+(the device repository owns the file).
+
 Nothing under `UniXNU/` sources is written; only `build/` (untracked output) is.
 """
 
@@ -28,18 +40,43 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]  # scripts/dagu/userland/<name>.py -> device repository
 FRAMEWORK = Path(os.environ.get('UNIXNU_ROOT', ROOT.parent / 'UniXNU')).resolve()
 TRANSLATOR = FRAMEWORK / '.cache/gpu-reference/metal2vulkan'
+BRIDGE_PATCH = ROOT / 'patches/dagu-gpu-metal-rotation-shadow.patch'
+ROTATE_SHADER = ROOT / 'package/drivers/Adreno650/shaders/rotate_convert.ll'
 PATCH = ROOT / 'patches/dagu-gpu-metal2vulkan-floor-a6xx.patch'
 STAGE = ROOT / 'build/dagu-bridge/src'
+BRIDGE = FRAMEWORK / 'drivers/AdrenoMetal/bridge'
+BRIDGE_STAGE = ROOT / 'build/dagu-bridge/bridge-src'
 
 
 def run(cmd, **kwargs):
     print('+', ' '.join(str(c) for c in cmd), flush=True)
     subprocess.run(cmd, check=True, **kwargs)
+
+
+def patch_env(where: Path) -> dict:
+    """The environment a staged-tree `git apply` runs under: as if no repository were above it.
+
+    The device repository ignores `build/`, and `git apply` inside a work tree silently SKIPS a
+    patch whose paths are ignored -- printing "Skipped patch" and returning success -- which would
+    leave a freshly staged copy unpatched and a `--reverse --check` answering "already applied"
+    for a tree that never was. Pointing `GIT_DIR` at a path that is not a repository makes the
+    call a plain patch application over the files, which is what staging is.
+    """
+    env = dict(os.environ)
+    env.pop('GIT_WORK_TREE', None)
+    env['GIT_DIR'] = str(Path(tempfile.gettempdir()) / 'dagu-staging-not-a-repository')
+    return env
+
+
+def git_apply(args: list, where: Path) -> int:
+    return subprocess.run(['git', 'apply', *args], cwd=where, env=patch_env(where),
+                          capture_output=True).returncode
 
 
 def stage_source(force: bool) -> None:
@@ -53,11 +90,59 @@ def stage_source(force: bool) -> None:
         shutil.copytree(TRANSLATOR, STAGE, symlinks=True,
                         ignore=shutil.ignore_patterns('target', '.git'))
     # Already applied? (`git apply --reverse --check` succeeds only if it is.)
-    applied = subprocess.run(['git', 'apply', '--reverse', '--check', str(PATCH)],
-                             cwd=STAGE, capture_output=True).returncode == 0
+    applied = git_apply(['--reverse', '--check', str(PATCH)], STAGE) == 0
     if not applied:
-        run(['git', 'apply', str(PATCH)], cwd=STAGE)
+        status = git_apply([str(PATCH)], STAGE)
+        if status != 0:
+            raise SystemExit(f'{PATCH.name} does not apply to the staged translator: {STAGE}')
         print('applied', PATCH.name)
+
+
+def apply_patch(patch: Path, where: Path) -> bool:
+    """Apply `patch` to `where` unless it is already applied, and answer whether it did.
+
+    `git apply --reverse --check` succeeds only on a tree that already carries the patch, which is
+    what makes staging idempotent: a copy staged by an earlier run, or a half-applied one, is not
+    patched twice.
+    """
+    if git_apply(['--reverse', '--check', str(patch)], where) == 0:
+        return False
+    run(['git', 'apply', str(patch)], cwd=where, env=patch_env(where))
+    return True
+
+
+def stage_bridge(force: bool, rotation_patch: bool) -> Path:
+    """Copy the framework bridge, and put the rotation shadow patch on (or take it off) the copy."""
+    if force and BRIDGE_STAGE.is_dir():
+        shutil.rmtree(BRIDGE_STAGE)
+    if not (BRIDGE_STAGE / 'NativeMetalBridge.rs').is_file():
+        if not BRIDGE.is_dir():
+            raise SystemExit(f'bridge source missing: {BRIDGE} (is the submodule initialized?)')
+        print(f'staging {BRIDGE} -> {BRIDGE_STAGE}')
+        BRIDGE_STAGE.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(BRIDGE, BRIDGE_STAGE, symlinks=True)
+    if rotation_patch:
+        if not BRIDGE_PATCH.is_file():
+            raise SystemExit(f'device bridge patch missing: {BRIDGE_PATCH}')
+        try:
+            if apply_patch(BRIDGE_PATCH, BRIDGE_STAGE):
+                print('applied', BRIDGE_PATCH.name)
+        except subprocess.CalledProcessError:
+            # The copy is not this patch's base (the framework's bridge moved on): start again from
+            # the framework's bytes rather than patching a stale tree.
+            print(f'{BRIDGE_PATCH.name} does not apply to the staged bridge; re-staging it')
+            shutil.rmtree(BRIDGE_STAGE)
+            shutil.copytree(BRIDGE, BRIDGE_STAGE, symlinks=True)
+            run(['git', 'apply', str(BRIDGE_PATCH)], cwd=BRIDGE_STAGE, env=patch_env(BRIDGE_STAGE))
+    else:
+        # The baseline: the framework's bridge exactly, without the rotation shadow. A copy that
+        # already carries it is taken back to the framework's bytes.
+        if BRIDGE_PATCH.is_file() and git_apply(['--reverse', '--check', str(BRIDGE_PATCH)], BRIDGE_STAGE) == 0:
+            run(['git', 'apply', '--reverse', str(BRIDGE_PATCH)], cwd=BRIDGE_STAGE, env=patch_env(BRIDGE_STAGE))
+            print('reversed', BRIDGE_PATCH.name, '(baseline build, no rotated textures)')
+    if not (BRIDGE_STAGE / 'NativeMetalBridge.rs').is_file():
+        raise SystemExit(f'staged bridge is incomplete: {BRIDGE_STAGE}')
+    return BRIDGE_STAGE / 'NativeMetalBridge.rs'
 
 
 def write_manifest(target_dir: Path, bridge_rs: Path) -> Path:
@@ -107,19 +192,19 @@ def assemble_fixture(llvm_as: str, source: Path, target: Path) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--target', default='ios', choices=['ios', 'ios27', 'macos27', 'host'])
-    ap.add_argument('--force-stage', action='store_true', help='re-copy the translator first')
+    ap.add_argument('--force-stage', action='store_true', help='re-copy the translator and the bridge first')
     ap.add_argument('--keep-staged', action='store_true', help='do not refresh the Cargo.toml')
+    ap.add_argument('--no-rotation-patch', action='store_true',
+                    help='build the bridge without patches/dagu-gpu-metal-rotation-shadow.patch '
+                         '(the bit-for-bit baseline the patched build is compared against)')
     args = ap.parse_args()
 
     stage_source(args.force_stage)
+    bridge_rs = stage_bridge(args.force_stage, not args.no_rotation_patch)
 
     triple = {'ios': 'aarch64-apple-ios', 'ios27': 'arm64e-apple-ios',
               'macos27': 'arm64e-apple-darwin', 'host': 'aarch64-apple-darwin'}[args.target]
     arm64e = args.target in ('ios27', 'macos27')
-
-    bridge_rs = FRAMEWORK / 'drivers/AdrenoMetal/bridge/NativeMetalBridge.rs'
-    if not bridge_rs.is_file():
-        raise SystemExit(f'bridge source missing: {bridge_rs} (is the submodule initialized?)')
 
     # Build where the unmodified plugin script looks.
     out = FRAMEWORK / 'build/adreno-metal-bridge' / args.target
@@ -138,17 +223,21 @@ def main() -> int:
     fc_air = fixtures / 'function_constant.air'
     scanout_air = fixtures / 'scanout_convert.air'
     ycbcr_air = fixtures / 'ycbcr_convert.air'
+    rotate_air = fixtures / 'rotate_convert.air'
     adr = FRAMEWORK / 'drivers/AdrenoMetal'
     assemble_fixture(llvm_as, STAGE / 'crates/metal2vulkan-validation/fixtures/public/examples/runtime_examples.ll', air)
     assemble_fixture(llvm_as, STAGE / 'crates/metal2vulkan-validation/fixtures/public/kernel_function_constant_gate_fold.ll', fc_air)
     assemble_fixture(llvm_as, adr / 'shaders/scanout_convert.ll', scanout_air)
     assemble_fixture(llvm_as, adr / 'shaders/ycbcr_convert.ll', ycbcr_air)
+    # The device repository's own shader: the rotated-plane kernels NativeMetalRotation.rs reads.
+    assemble_fixture(llvm_as, ROTATE_SHADER, rotate_air)
 
     env = dict(os.environ)
     env.update(NMB_COMPONENT_ID=os.environ.get('NMB_COMPONENT_ID', 'device'),
                NMB_RUNTIME_ID=os.environ.get('NMB_RUNTIME_ID', 'device'),
                NMB_FIXTURE_AIR=str(air), NMB_FC_AIR=str(fc_air),
                NMB_SCANOUT_AIR=str(scanout_air), NMB_YCBCR_AIR=str(ycbcr_air),
+               NMB_ROTATE_AIR=str(rotate_air),
                IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '17.0',
                MACOSX_DEPLOYMENT_TARGET='27.0' if args.target == 'macos27' else '14.0')
     if arm64e:
@@ -168,9 +257,15 @@ def main() -> int:
     component = subprocess.check_output(
         ['git', '-C', str(FRAMEWORK / 'drivers/AdrenoMetal'), 'rev-parse', 'HEAD'], text=True).strip()
     patch_digest = hashlib.sha256(PATCH.read_bytes()).hexdigest()[:32]
-    runtime = hashlib.sha256((component + '\n' + patch_digest).encode()).hexdigest()[:32]
+    # The bridge's own patch travels with the artifact too: the plugin script checks both, so an
+    # artifact cannot be mistaken for one built from the framework's bridge.
+    bridge_patch_digest = hashlib.sha256(BRIDGE_PATCH.read_bytes()).hexdigest()[:32] if BRIDGE_PATCH.is_file() else ''
+    applied = BRIDGE_PATCH.is_file() and git_apply(['--reverse', '--check', str(BRIDGE_PATCH)], BRIDGE_STAGE) == 0
+    runtime = hashlib.sha256((component + '\n' + patch_digest + '\n' + bridge_patch_digest).encode()).hexdigest()[:32]
     record = {'identity': {'target': args.target, 'component': component, 'runtime': runtime,
-                           'device_patch': PATCH.name, 'device_patch_sha256': patch_digest},
+                           'device_patch': PATCH.name, 'device_patch_sha256': patch_digest,
+                           'bridge_patch': BRIDGE_PATCH.name if applied else '',
+                           'bridge_patch_sha256': bridge_patch_digest if applied else ''},
               'artifact_sha256': hashlib.sha256(final.read_bytes()).hexdigest()}
     final.with_suffix('.a.json').write_text(json.dumps(record, indent=2) + '\n')
     print(f'\nbuilt {final} ({final.stat().st_size} bytes)')

@@ -1,0 +1,855 @@
+diff --git a/NativeMetalBridge.rs b/NativeMetalBridge.rs
+index 4cb9537..0ee9b8d 100644
+--- a/NativeMetalBridge.rs
++++ b/NativeMetalBridge.rs
+@@ -47,6 +47,9 @@ pub mod texture;
+ #[path = "NativeMetalYCbCr.rs"]
+ pub mod ycbcr;
+ 
++#[path = "NativeMetalRotation.rs"]
++pub mod rotation;
++
+ #[path = "NativeMetalResources.rs"]
+ pub mod resources;
+ 
+diff --git a/NativeMetalObjects.rs b/NativeMetalObjects.rs
+index 7a2ac80..3563184 100644
+--- a/NativeMetalObjects.rs
++++ b/NativeMetalObjects.rs
+@@ -1296,6 +1296,14 @@ pub extern "C" fn nmb_texture_new_on_buffer(buffer: *mut NmbBuffer, descriptor:
+         // IOSurface pages are imported once by the frontend. Runtime v2's ordinary
+         // buffer texture handles the image-in-place or synchronized-copy form.
+         let _ = iosurface;
++        // A rotated framebuffer-only surface keeps its plane turned: the texture is a logical
++        // shadow over that plane, and each pass moves its texels between the two
++        // (NativeMetalRotation.rs). Every other descriptor stays on the runtime's own path,
++        // which refuses a rotation with the consumer-transform error.
++        if crate::rotation::applies(&descriptor) {
++            let texture = crate::rotation::texture_over_plane(&buffer, &descriptor, offset, bytes_per_row)?;
++            return Ok(boxed(NmbTexture(Resource::tied(texture, tie))));
++        }
+         let texture = buffer.new_texture(&descriptor, offset, bytes_per_row)?;
+         Ok(boxed(NmbTexture(Resource::tied(texture, tie))))
+     })
+@@ -1316,6 +1324,9 @@ pub unsafe extern "C" fn nmb_texture_new_on_surface(device: *mut NmbDevice, buff
+     guard(std::ptr::null_mut(), || {
+         let descriptor = texture_descriptor(descriptor)?;
+         let (tie, buffer) = (get(buffer)?.0.tie(), get(buffer)?.0.live()?);
++        if crate::ycbcr::is_ycbcr_pixel_format(descriptor.pixel_format) && descriptor.rotation != 0 {
++            return Err(format!("rotation {}: a two-plane YCbCr surface has no rotation transform", descriptor.rotation));
++        }
+         if crate::ycbcr::is_ycbcr_pixel_format(descriptor.pixel_format) {
+             let converter = Arc::clone(&get(device)?.4);
+             let layout = crate::ycbcr::YCbCrSurfaceLayout {
+@@ -1483,7 +1494,9 @@ pub unsafe extern "C" fn nmb_texture_replace(texture: *mut NmbTexture, region_wo
+         }
+         // SAFETY: the caller's contract.
+         let bytes = unsafe { metal2vulkan_runtime::HostBytes::from_raw(bytes.cast(), usize::try_from(length).map_err(e("texture byte count"))?) };
+-        get(texture)?.0.live()?.replace_region(region(region_words)?, narrow(level)?, narrow(slice)?, bytes, bytes_per_row, bytes_per_image)
++        let texture = get(texture)?.0.live()?;
++        crate::rotation::refuse_direct(&texture, "replaceRegion:")?;
++        texture.replace_region(region(region_words)?, narrow(level)?, narrow(slice)?, bytes, bytes_per_row, bytes_per_image)
+             .map_err(e("replace region"))?;
+         Ok(true)
+     })
+@@ -1501,6 +1514,7 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(texture: *const NmbTexture, bytes
+         // SAFETY: the caller's contract.
+         let bytes = unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, length as usize) };
+         let texture = get(texture)?.0.live()?;
++        crate::rotation::refuse_direct(&texture, "getBytes:")?;
+         texture.refresh_ycbcr_for_use(0)?;
+         texture.get_bytes(bytes, bytes_per_row, bytes_per_image, region(region_words)?, narrow(level)?, narrow(slice)?)
+             .map_err(e("get bytes"))?;
+@@ -2517,7 +2531,8 @@ pub extern "C" fn nmb_depth_stencil_release(state: *mut NmbDepthStencil) {
+ // ---- queues and command buffers ----
+ 
+ pub struct NmbQueue(CommandQueue);
+-pub struct NmbCommandBuffer(CommandBuffer, Device, u64, Arc<Mutex<Vec<Owner>>>, CommandQueue, Mutex<Option<Arc<crate::completion::Completion>>>);
++pub struct NmbCommandBuffer(CommandBuffer, Device, u64, Arc<Mutex<Vec<Owner>>>, CommandQueue, Mutex<Option<Arc<crate::completion::Completion>>>,
++                          Arc<Mutex<crate::rotation::CommandState>>);
+ static COMMAND_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+ 
+ #[unsafe(no_mangle)]
+@@ -2539,7 +2554,8 @@ pub extern "C" fn nmb_command_buffer_new(queue: *mut NmbQueue) -> *mut NmbComman
+         let held = owners.clone();
+         command.add_completed_handler(move |_| held.lock().unwrap_or_else(|e| e.into_inner()).clear()).map_err(e("resource retirement"))?;
+         Ok(boxed(NmbCommandBuffer(command, queue.device().clone(),
+-            COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), owners, queue.clone(), Mutex::new(None))))
++            COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), owners, queue.clone(), Mutex::new(None),
++            Arc::new(Mutex::new(crate::rotation::CommandState::default())))))
+     })
+ }
+ 
+@@ -2631,6 +2647,15 @@ pub extern "C" fn nmb_command_buffer_commit(command_buffer: *mut NmbCommandBuffe
+         let buffer = get(command_buffer)?;
+         crate::trace::mark(buffer.2, 1, 0);
+         crate::trace::mark(buffer.2, 3, 0);
++        // Every pass that stored a rotated attachment has ended: its logical shadow is the frame,
++        // so the surface's plane is written from it before this command buffer is submitted.
++        {
++            let stores = buffer.6.lock().unwrap_or_else(|error| error.into_inner()).take_stores();
++            for plane in &stores {
++                crate::rotation::encode(&buffer.1, &buffer.0, plane, crate::rotation::Direction::Store).map_err(e("rotation store"))?;
++                crate::rotation::keep(plane, &buffer.3);
++            }
++        }
+         let mut completion = buffer.5.lock().unwrap_or_else(|e| e.into_inner());
+         if completion.is_none() { *completion = Some(crate::completion::Completion::attach(&buffer.0).map_err(e("completion handler"))?); }
+         drop(completion);
+@@ -3000,6 +3025,36 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer,
+             pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
+         }
+         let cb = get(command_buffer)?;
++        // A rotated framebuffer-only attachment's image is its logical shadow; the pass's load
++        // action says whether the surface's plane still has to be read into that shadow first
++        // (NativeMetalRotation.rs). The transfers are encoded on this command buffer, the load
++        // before the pass that reads it and the store at the commit, so they share its order.
++        {
++            let mut loads = Vec::new();
++            let mut state = cb.6.lock().unwrap_or_else(|error| error.into_inner());
++            for attachment in d.colors.iter() {
++                if attachment.texture.is_null() {
++                    continue;
++                }
++                if !attachment.resolve_texture.is_null()
++                    && get(attachment.resolve_texture)?.0.live()?.plane().is_some() {
++                    // A resolve writes the plane from the multisample attachment, which no
++                    // rotation shadow here covers (a rotated surface is single-sampled).
++                    return Err("rotation: a rotated texture cannot be a resolve attachment".into());
++                }
++                let Some(plane) = get(attachment.texture)?.0.live()?.plane().cloned() else { continue };
++                let load = LoadAction::from_raw(attachment.load).map_err(e("load action"))?;
++                let store = StoreAction::from_raw(attachment.store).map_err(e("store action"))?;
++                if state.note(&plane, load, store) {
++                    loads.push(plane);
++                }
++            }
++            drop(state);
++            for plane in &loads {
++                crate::rotation::encode(&cb.1, &cb.0, plane, crate::rotation::Direction::Load).map_err(e("rotation load"))?;
++                crate::rotation::keep(plane, &cb.3);
++            }
++        }
+         let encoder = cb.0.render_command_encoder(&pass).map_err(e("render encoder"))?;
+         Ok(boxed(NmbEncoder {
+             command_buffer_id: cb.2,
+@@ -3560,8 +3615,10 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
+     guard(false, || {
+         let use_tag = get(encoder)?.command_buffer_id;
+         let src = get(source)?.0.live()?;
++        crate::rotation::refuse_direct(&src, "a blit copy of")?;
+         src.refresh_ycbcr_for_use(use_tag)?;
+         let dst = get(destination)?.0.live()?;
++        crate::rotation::refuse_direct(&dst, "a blit copy into")?;
+         blit(encoder)?.copy_from_texture(&*src,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(source_slice)?, level: narrow(source_level)?, origin: origin(source_origin)? },
+             size(extent)?, &*dst,
+@@ -3587,8 +3644,10 @@ pub extern "C" fn nmb_blit_buffer_to_texture_options(encoder: *mut NmbEncoder, s
+                                                      level: u64, destination_origin: *const u64, options: u64) -> bool {
+     guard(false, || {
+         let option = blit_option(options)?;
++        let target = get(destination)?.0.live()?;
++        crate::rotation::refuse_direct(&target, "a blit into")?;
+         blit(encoder)?.copy_from_buffer_with_options(&*get(source)?.0.live()?,
+-            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*get(destination)?.0.live()?,
++            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*target,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? },
+             option)
+             .map_err(e("buffer to texture"))?;
+@@ -3613,6 +3672,7 @@ pub extern "C" fn nmb_blit_texture_to_buffer_options(encoder: *mut NmbEncoder, s
+         let option = blit_option(options)?;
+         let use_tag = get(encoder)?.command_buffer_id;
+         let src = get(source)?.0.live()?;
++        crate::rotation::refuse_direct(&src, "a blit out of")?;
+         src.refresh_ycbcr_for_use(use_tag)?;
+         blit(encoder)?.copy_from_texture_to_buffer_with_options(&*src,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
+@@ -3634,7 +3694,9 @@ pub extern "C" fn nmb_blit_texture_to_buffer(encoder: *mut NmbEncoder, source: *
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_blit_generate_mipmaps(encoder: *mut NmbEncoder, texture: *mut NmbTexture) -> bool {
+     guard(false, || {
+-        blit(encoder)?.generate_mipmaps(&*get(texture)?.0.live()?).map_err(e("mipmaps"))?;
++        let texture = get(texture)?.0.live()?;
++        crate::rotation::refuse_direct(&texture, "mipmap generation on")?;
++        blit(encoder)?.generate_mipmaps(&*texture).map_err(e("mipmaps"))?;
+         Ok(true)
+     })
+ }
+diff --git a/NativeMetalRotation.rs b/NativeMetalRotation.rs
+new file mode 100644
+index 0000000..9ae0e01
+--- /dev/null
++++ b/NativeMetalRotation.rs
+@@ -0,0 +1,572 @@
++// SPDX-License-Identifier: MIT
++//! Rotated `framebufferOnly` IOSurface textures: the plane a turn stores, over a logical shadow.
++//!
++//! A Metal texture over an IOSurface may carry Apple's `setRotation:` SPI. The surface then holds
++//! the frame turned (`IOSurfaceGetBytesPerRow` rows of the turned extent) while Metal's texture
++//! keeps the frame's own width and height: a pass draws in the logical frame, and the driver
++//! writes each texel where the turn puts it. The pinned runtime refuses such a texture
++//! (`TextureDescriptor::runtime`: "texture rotation needs the consumer's coordinate transform"),
++//! which is why QuartzCore's rotated layers never drew.
++//!
++//! This module is that transform. A rotated `framebufferOnly` texture is given a logical,
++//! `StorageMode::Private` shadow of the descriptor's own size and pixel format
++//! (`RT::Texture` below), and `shaders/rotate_convert.ll` moves texels between the shadow and the
++//! surface's plane on the GPU:
++//!
++//! - `rotate_in` runs on the command buffer before a pass that loads the attachment;
++//! - `rotate_out` runs after the last pass that stores it, before the commit.
++//!
++//! Both directions use the coordinate rule Apple's own Metal was measured to use, which the
++//! conformance recordings `rotated-planes-*` fix texel for texel (`_work/modules/gpu/scripts/
++//! verify_rotation_oracle.py` checks this module's rule against all twenty of them). With the
++//! logical frame `W x H` and the plane `PW x PH` (`(H, W)` at rotations 1, 3 and 4, `(W, H)` at
++//! rotation 2):
++//!
++//! | rotation | store (`rotate_out`) | load (`rotate_in`) |
++//! |---|---|---|
++//! | 1 (90° CW)  | `(H - 1 - y, x)` | `(H - 1 - y, x)` |
++//! | 2 (180°)    | `(W - 1 - x, H - 1 - y)` | `(W - 1 - x, H - 1 - y)` |
++//! | 3 (90° CCW) | `(y, W - 1 - x)` | `(y, W - 1 - x)` |
++//! | 4           | `(H - 1 - y, x)` | `(y, x)` — the transpose |
++//!
++//! Rotations 1 to 3 load exactly what they stored, so an untouched texel comes back unchanged.
++//! Rotation 4 does not: Metal loads the plane transposed (a plane it loaded comes back mirrored in
++//! the tile a pass reached, its untouched tile unchanged), and the transform reproduces the
++//! transposed load — the same thing `metal2vulkan`'s own reference implementation answers, and
++//! what the conformance suite's allowance for that tile covers.
++//!
++//! A texel is moved one of two ways. `rotate_{in,out}_f32` read and write a `texture2d<float>`,
++//! which is exact for an 8-bit unorm RGBA/BGRA texel (`c / 255` decodes and the device's unorm8
++//! conversion encodes it back to `c`). `rotate_{in,out}_u32` move the whole 32-bit word through an
++//! `R32Uint` view of the same image, which is exact for **every** 4-byte format — sRGB and 10-bit
++//! spellings included — because no format conversion happens at all. The `R32Uint` view needs the
++//! shadow's image to allow it, which the runtime grants a `Private` texture whose usage includes
++//! `PIXEL_FORMAT_VIEW` (`texture::view_formats`): the image then lists every 4-byte format of its
++//! class. Formats for which neither path is exact are refused with the reason.
++//!
++//! A rotated texture refuses what would bypass the shadow: `getBytes:`, `replaceRegion:`, blit
++//! copies and views of another pixel format or range (NativeMetalObjects refuses those at the
++//! call). Its Metal-side descriptor still reports the descriptor it was made with, so the
++//! frontend, the pipelines bound to it and shaders that sample it see the logical frame.
++//!
++//! `DAGU_METAL_ROTATION=0` in the environment or `dagu-metal-rotation=0` in the kernel boot
++//! arguments turns the whole path off (read once, so the answer cannot change under a frame): a
++//! rotated texture is then refused exactly as before, which is the rollback switch.
++
++use crate::library::Library;
++use crate::ownership::{self, Ownership};
++use crate::pipelines::ComputePipelineState;
++use crate::resources::Buffer;
++use crate::texture::{Texture, TextureDescriptor};
++use metal2vulkan::metal::format;
++use metal2vulkan::metal::{PixelFormat, TextureSwizzleChannels, TextureType, TextureUsage};
++use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
++use metal2vulkan::vk;
++use metal2vulkan_runtime as rt;
++use std::sync::{Arc, Mutex, OnceLock, Weak};
++
++/// `shaders/rotate_convert.ll`, assembled to AIR at build time by the device bridge script.
++static ROTATE_AIR: &[u8] = include_bytes!(env!("NMB_ROTATE_AIR"));
++
++/// Shadows kept per device. A rotated surface is one logical image per surface, and QuartzCore
++/// makes a fresh texture for the same surface every frame, so the cache is what keeps a frame's
++/// content across those calls; the cap bounds the memory they may hold.
++const CACHE_CAP: usize = 16;
++
++/// Threads a dispatch covers, a tile of the logical frame.
++const THREADS: [u32; 3] = [16, 16, 1];
++
++/// The direction of a transfer: the pass is about to load the plane, or has just stored it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Direction {
++    /// Plane → shadow, before a pass whose load action is `Load`.
++    Load,
++    /// Shadow → plane, after a pass whose store action keeps the attachment.
++    Store,
++}
++
++/// Which of the two texel transfers moves a 4-byte texel exactly.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Path {
++    /// `texture2d<float>`: an 8-bit unorm texel, `bgra` when the bytes are blue-green-red-alpha.
++    F32 { bgra: bool },
++    /// An `R32Uint` view of the shadow: every 4-byte format, bit for bit.
++    U32,
++}
++
++/// The 4-byte colour texel `pixel_format` holds, and how a rotated plane's texels move, or `None`
++/// for a format a rotation cannot carry exactly (fewer or more than four bytes a texel, a depth or
++/// stencil format, a compressed one, or an integer/float format of another width).
++pub fn texel_path(pixel_format: PixelFormat) -> Option<Path> {
++    let format = format::byte_format(pixel_format)?;
++    let block = format.block()?;
++    if block.size != 4 || block.texels != 1 || block.color.is_none() || block.depth.is_some() || block.stencil.is_some() {
++        return None;
++    }
++    Some(match format {
++        // The `_f32` kernels decode and encode an 8-bit unorm texel; the sRGB spellings go through
++        // the word path, where no transfer function is applied at all.
++        vk::Format::B8G8R8A8_UNORM => Path::F32 { bgra: true },
++        vk::Format::R8G8B8A8_UNORM => Path::F32 { bgra: false },
++        _ => Path::U32,
++    })
++}
++
++/// Whether the rotation shadow serves `descriptor`: a quarter turn of a `framebufferOnly`
++/// IOSurface texture, with the rollback switch on.
++pub fn applies(descriptor: &TextureDescriptor) -> bool {
++    (1..=4).contains(&descriptor.rotation) && descriptor.framebuffer_only && enabled()
++}
++
++/// Whether the rotation shadow is enabled for this process, asked once.
++pub fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        if std::env::var_os("DAGU_METAL_ROTATION").is_some_and(|value| value.to_string_lossy() == "0") {
++            return false;
++        }
++        !boot_arguments_disable()
++    })
++}
++
++/// `dagu-metal-rotation=0` in `kern.bootargs`: the rollback switch a boot argument carries, for a
++/// device whose userland environment no one can set.
++fn boot_arguments_disable() -> bool {
++    let name = c"kern.bootargs";
++    let mut size: libc::size_t = 0;
++    // SAFETY: a sysctl name and a null output ask for the value's size, as sysctl(3) states.
++    if unsafe { libc::sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) } != 0 || size == 0 {
++        return false;
++    }
++    let mut bytes = vec![0u8; size];
++    // SAFETY: `bytes` holds the `size` bytes the first call asked for, and `size` is its length.
++    if unsafe { libc::sysctlbyname(name.as_ptr(), bytes.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) } != 0 {
++        return false;
++    }
++    bytes.truncate(size.min(bytes.len()));
++    bytes.split(u8::is_ascii_whitespace).any(|word| word == b"dagu-metal-rotation=0")
++}
++
++/// The parameters `rotate_convert.ll` reads: two `uint4` words, `p0` and `p1`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PlaneLayout {
++    /// The logical frame, a texel a thread.
++    pub width: u32,
++    pub height: u32,
++    /// The turned plane inside the surface.
++    pub plane_w: u32,
++    pub plane_h: u32,
++    /// The plane's row pitch in 32-bit words, and its first texel's word in the surface buffer.
++    pub row_words: u32,
++    pub base_word: u32,
++    /// 1 to 4, and the kernel flags (bit 0: the texel is stored blue-green-red-alpha).
++    pub rotation: u32,
++    pub flags: u32,
++}
++
++impl PlaneBinding {
++    /// The pixel format of the logical shadow, which is the Metal texture's own and what a view of
++    /// it must keep.
++    pub fn shadow_format(&self) -> PixelFormat {
++        self.shadow.descriptor().pixel_format
++    }
++}
++
++impl PlaneLayout {
++    /// `p0` = (logical width, logical height, plane width, plane height).
++    pub fn p0(&self) -> [u8; 16] {
++        let mut bytes = [0u8; 16];
++        for (slot, value) in [self.width, self.height, self.plane_w, self.plane_h].into_iter().enumerate() {
++            bytes[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
++        }
++        bytes
++    }
++
++    /// `p1` = (row words, base word, rotation, flags).
++    pub fn p1(&self) -> [u8; 16] {
++        let mut bytes = [0u8; 16];
++        for (slot, value) in [self.row_words, self.base_word, self.rotation, self.flags].into_iter().enumerate() {
++            bytes[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
++        }
++        bytes
++    }
++}
++
++/// What identifies one surface plane's shadow: the surface's memory and the plane's geometry, so a
++/// texture made again over the same surface and offset reuses the shadow (and what it holds).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PlaneKey {
++    device: usize,
++    buffer: usize,
++    offset: u64,
++    row_bytes: u64,
++    width: u64,
++    height: u64,
++    format: u32,
++    rotation: u8,
++}
++
++/// A rotated texture's plane: the surface-side geometry, the logical shadow, and how to move
++/// texels between them.
++pub struct PlaneBinding {
++    pub key: PlaneKey,
++    pub layout: PlaneLayout,
++    /// The surface: imported without a copy, so the plane is the IOSurface's own bytes.
++    pub buffer: Buffer,
++    /// The logical image a pass renders into and shaders read.
++    pub shadow: rt::Texture,
++    /// What the kernels bind: the shadow itself, or its `R32Uint` view.
++    pub bound: rt::Texture,
++    /// Keeps the shadow's image and views alive while a command buffer uses them.
++    pub ownership: Arc<Ownership>,
++    pub path: Path,
++    /// The shadow's device memory, for the purge accounting a texture over a buffer reports.
++    pub backing_size: u64,
++}
++
++/// The shadows this process keeps, most recently used last.
++static CACHE: Mutex<Vec<(PlaneKey, Weak<PlaneBinding>)>> = Mutex::new(Vec::new());
++
++/// The compute pipelines, one set per device.
++static KERNELS: Mutex<Option<(usize, Arc<Kernels>)>> = Mutex::new(None);
++
++struct Kernels {
++    load_f32: ComputePipelineState,
++    store_f32: ComputePipelineState,
++    load_u32: ComputePipelineState,
++    store_u32: ComputePipelineState,
++}
++
++impl Kernels {
++    fn of(device: &rt::Device) -> Result<Arc<Kernels>, String> {
++        let mut guard = KERNELS.lock().unwrap_or_else(|e| e.into_inner());
++        let id = device as *const rt::Device as usize;
++        if let Some((known, kernels)) = guard.as_ref() {
++            if *known == id {
++                return Ok(Arc::clone(kernels));
++            }
++        }
++        let library = Library::from_air(ROTATE_AIR).map_err(|e| format!("rotation library: {e:?}"))?;
++        let pipeline = |name: &str| -> Result<ComputePipelineState, String> {
++            let function = library.new_function_with_name(name).map_err(|e| format!("rotation function {name}: {e:?}"))?;
++            crate::pipelines::compute(device, &ComputePipelineDescriptor::new(StageSource::Function(function.function_descriptor())))
++                .map_err(|e| format!("rotation pipeline {name}: {e:?}"))
++        };
++        let kernels = Arc::new(Kernels {
++            load_f32: pipeline("rotate_in_f32")?,
++            store_f32: pipeline("rotate_out_f32")?,
++            load_u32: pipeline("rotate_in_u32")?,
++            store_u32: pipeline("rotate_out_u32")?,
++        });
++        *guard = Some((id, Arc::clone(&kernels)));
++        Ok(kernels)
++    }
++
++    fn select(&self, direction: Direction, path: Path) -> &ComputePipelineState {
++        match (direction, path) {
++            (Direction::Load, Path::F32 { .. }) => &self.load_f32,
++            (Direction::Store, Path::F32 { .. }) => &self.store_f32,
++            (Direction::Load, Path::U32) => &self.load_u32,
++            (Direction::Store, Path::U32) => &self.store_u32,
++        }
++    }
++}
++
++/// One command buffer's rotated attachments: which planes it loaded, and which it stores.
++#[derive(Default)]
++pub struct CommandState {
++    spans: Vec<(PlaneKey, Arc<PlaneBinding>, Span)>,
++}
++
++#[derive(Clone, Copy, Default)]
++struct Span {
++    /// The shadow already holds the plane's texels for this command buffer.
++    loaded: bool,
++    /// A pass stores the attachment, so the plane is written before the commit.
++    stores: bool,
++}
++
++impl CommandState {
++    /// Notes that `binding` is a colour attachment of a pass that loads (`load`) and stores
++    /// (`store`) it, and answers whether the plane has to be read into the shadow first.
++    pub fn note(&mut self, binding: &Arc<PlaneBinding>, load: rt::LoadAction, store: rt::StoreAction) -> bool {
++        let at = match self.spans.iter().position(|(key, _, _)| *key == binding.key) {
++            Some(at) => at,
++            None => {
++                self.spans.push((binding.key, Arc::clone(binding), Span::default()));
++                self.spans.len() - 1
++            }
++        };
++        let span = &mut self.spans[at].2;
++        let read_in = load == rt::LoadAction::Load && !span.loaded;
++        // A clear or a don't-care starts the shadow from nothing the plane holds, so the plane is
++        // not read; either way the shadow is what the pass then reads and writes.
++        span.loaded = true;
++        if store != rt::StoreAction::DontCare {
++            span.stores = true;
++        }
++        read_in
++    }
++
++    /// The planes a pass stored, whose texels are written back before the commit, and this
++    /// command buffer's record of them.
++    pub fn take_stores(&mut self) -> Vec<Arc<PlaneBinding>> {
++        let spans = std::mem::take(&mut self.spans);
++        spans.into_iter().filter(|(_, _, span)| span.stores).map(|(_, binding, _)| binding).collect()
++    }
++}
++
++/// The bridge `Texture` a rotated plane's Metal texture is: the logical shadow, with the plane it
++/// came from. `None` where the descriptor needs no rotation (or the switch is off), which the
++/// caller answers with the runtime's original refusal.
++pub fn texture_over_plane(buffer: &Buffer, descriptor: &TextureDescriptor, offset: u64,
++                          bytes_per_row: u64) -> Result<Texture, String> {
++    let rotation = descriptor.rotation;
++    let width = u32::try_from(descriptor.width).map_err(|_| format!("rotation {rotation}: width {} exceeds u32", descriptor.width))?;
++    let height = u32::try_from(descriptor.height).map_err(|_| format!("rotation {rotation}: height {} exceeds u32", descriptor.height))?;
++    let refuse = |why: String| format!("rotation {rotation}: {why} (DAGU_METAL_ROTATION=0 refuses rotated textures instead)");
++    if width == 0 || height == 0 {
++        return Err(refuse("a zero-sized frame".into()));
++    }
++    if descriptor.texture_type != TextureType::Type2D || descriptor.depth != 1 || descriptor.mipmap_level_count != 1
++        || descriptor.array_length != 1 || descriptor.sample_count != 1 {
++        return Err(refuse(format!(
++            "only a single-sample 2D level of one slice rotates (type {:?}, {depth} deep, {levels} levels, {slices} slices, {samples} samples)",
++            descriptor.texture_type, depth = descriptor.depth, levels = descriptor.mipmap_level_count,
++            slices = descriptor.array_length, samples = descriptor.sample_count)));
++    }
++    let path = texel_path(descriptor.pixel_format).ok_or_else(|| refuse(format!(
++        "a {:?} texel has no exact 32-bit or 8-bit unorm transfer", descriptor.pixel_format)))?;
++    // The turned plane's extent: a quarter turn swaps the frame's axes.
++    let (plane_w, plane_h) = match rotation {
++        1 | 3 | 4 => (height, width),
++        _ => (width, height),
++    };
++    if bytes_per_row % 4 != 0 {
++        return Err(refuse(format!("a row pitch of {bytes_per_row} bytes is not a whole number of words")));
++    }
++    if offset % 4 != 0 {
++        return Err(refuse(format!("a plane at byte {offset} is not word aligned")));
++    }
++    let row_words = u32::try_from(bytes_per_row / 4).map_err(|_| refuse(format!("a row pitch of {bytes_per_row} bytes exceeds u32 words")))?;
++    let base_word = u32::try_from(offset / 4).map_err(|_| refuse(format!("a plane at byte {offset} exceeds u32 words")))?;
++    if bytes_per_row < u64::from(plane_w) * 4 {
++        // Metal asserts on this too (its own message is quoted by the conformance suite's surface
++        // module): the surface's rows must hold the turned texture's own row.
++        return Err(refuse(format!("a row pitch of {bytes_per_row} bytes is below the plane's {plane_w} texels", )));
++    }
++    let plane_end = u64::from(plane_h).checked_mul(bytes_per_row).and_then(|bytes| bytes.checked_add(offset))
++        .ok_or_else(|| refuse("the plane's extent overflows".into()))?;
++    if plane_end > buffer.length() {
++        return Err(refuse(format!("a {plane_w}x{plane_h} plane at {offset} needs {plane_end} bytes of a {} byte surface",
++                                  buffer.length())));
++    }
++    let flags = match path {
++        Path::F32 { bgra: true } => 1,
++        _ => 0,
++    };
++    let layout = PlaneLayout { width, height, plane_w, plane_h, row_words, base_word, rotation: rotation as u32, flags };
++    let key = PlaneKey {
++        device: buffer.device() as *const rt::Device as usize,
++        buffer: Arc::as_ptr(&buffer.ownership) as usize,
++        offset, row_bytes: bytes_per_row,
++        width: descriptor.width, height: descriptor.height,
++        format: descriptor.pixel_format.as_raw(), rotation: rotation as u8,
++    };
++    // A texture QuartzCore makes again for the same surface this frame, or the next, reuses the
++    // shadow and what it already holds.
++    if let Some(binding) = lookup(key) {
++        return Ok(rotated_texture(buffer.device().clone(), descriptor.clone(), &binding));
++    }
++    let binding = Arc::new(create(buffer, descriptor, path, key, layout)?);
++    remember(key, &binding);
++    Ok(rotated_texture(buffer.device().clone(), descriptor.clone(), &binding))
++}
++
++fn lookup(key: PlaneKey) -> Option<Arc<PlaneBinding>> {
++    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
++    guard.retain(|(_, weak)| weak.strong_count() > 0);
++    let at = guard.iter().position(|(known, _)| *known == key)?;
++    let (_, weak) = guard.remove(at);
++    let binding = weak.upgrade()?;
++    // Most recently used last: the front is what the cap drops first.
++    guard.push((key, Arc::downgrade(&binding)));
++    Some(binding)
++}
++
++fn remember(key: PlaneKey, binding: &Arc<PlaneBinding>) {
++    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
++    guard.retain(|(known, weak)| *known != key && weak.strong_count() > 0);
++    guard.push((key, Arc::downgrade(binding)));
++    while guard.len() > CACHE_CAP {
++        guard.remove(0);
++    }
++}
++
++/// The shadow and its views: a `Private` image of the descriptor's size and format, and (for the
++/// word path) the `R32Uint` view of it the kernels move whole texels through.
++fn create(buffer: &Buffer, descriptor: &TextureDescriptor, path: Path, key: PlaneKey,
++          layout: PlaneLayout) -> Result<PlaneBinding, String> {
++    let device = buffer.device();
++    let mut usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
++    if path == Path::U32 {
++        // The runtime lists an image's 4-byte view formats (and takes `EXTENDED_USAGE` for a
++        // storage view of another one) when the texture is made for pixel-format views.
++        usage |= TextureUsage::PIXEL_FORMAT_VIEW;
++    }
++    let mut shadow_descriptor = rt::TextureDescriptor::new(TextureType::Type2D, descriptor.pixel_format,
++                                                           layout.width, layout.height);
++    shadow_descriptor.depth = 1;
++    shadow_descriptor.mipmap_level_count = 1;
++    shadow_descriptor.sample_count = 1;
++    shadow_descriptor.array_length = 1;
++    shadow_descriptor.usage = usage;
++    shadow_descriptor.swizzle = TextureSwizzleChannels::DEFAULT;
++    shadow_descriptor.storage_mode = rt::StorageMode::Private;
++    let backing_size = device.heap_texture_size_and_align(&shadow_descriptor).map(|layout| layout.size)
++        .unwrap_or_else(|_| u64::from(layout.width) * u64::from(layout.height) * 4);
++    let index = ownership::reserve(device, rt::IndexClass::Texture)?;
++    let shadow = device.new_texture(&shadow_descriptor, Some(index.index()))
++        .map_err(|e| format!("rotation {}: logical shadow: {e:?}", descriptor.rotation))?;
++    let mut owners: Vec<Owner> = vec![index.owner()];
++    let bound = match path {
++        Path::F32 { .. } => shadow.clone(),
++        Path::U32 => {
++            let view_index = ownership::reserve(device, rt::IndexClass::Texture)?;
++            let view = shadow.new_texture_view_with_swizzle(PixelFormat::R32Uint, TextureType::Type2D, 0..1, 0..1,
++                                                            TextureSwizzleChannels::DEFAULT, Some(view_index.index()))
++                .map_err(|e| format!("rotation {}: the R32Uint view of the logical shadow: {e:?}", descriptor.rotation))?;
++            owners.push(view_index.owner());
++            view
++        }
++    };
++    Ok(PlaneBinding {
++        key, layout, buffer: buffer.clone(), shadow, bound, backing_size,
++        ownership: Ownership::new(owners), path,
++    })
++}
++
++/// `Texture` over the shadow, carrying the plane the texels come from.
++fn rotated_texture(device: rt::Device, descriptor: TextureDescriptor, binding: &Arc<PlaneBinding>) -> Texture {
++    Texture::rotated(device, descriptor, binding.shadow.clone(), Arc::clone(binding), binding.backing_size)
++}
++
++/// Refuses an operation that would move a rotated texture's bytes without the plane's turn: the
++/// texture's image is the logical shadow, so `getBytes:`, `replaceRegion:`, a blit copy or a view
++/// of another format would leave the surface's plane behind (or read the shadow's orientation).
++pub fn refuse_direct(texture: &Texture, what: &str) -> Result<(), String> {
++    match texture.plane() {
++        None => Ok(()),
++        Some(plane) => Err(format!(
++            "rotation {}: {what} a rotated framebuffer-only texture is refused; its bytes are the surface plane at word {} of a {} word row",
++            plane.layout.rotation, plane.layout.base_word, plane.layout.row_words)),
++    }
++}
++
++/// Encodes one transfer of `binding` on `command_buffer`: `rotate_in` before a loading pass, or
++/// `rotate_out` after the last storing one.
++pub fn encode(device: &rt::Device, command_buffer: &rt::CommandBuffer, binding: &Arc<PlaneBinding>,
++              direction: Direction) -> Result<(), String> {
++    let kernels = Kernels::of(device)?;
++    let pipeline = kernels.select(direction, binding.path);
++    let mut encoder = command_buffer.compute_command_encoder(rt::DispatchType::Serial)
++        .map_err(|e| format!("rotation compute encoder: {e:?}"))?;
++    encoder.set_compute_pipeline_state(pipeline).map_err(|e| format!("rotation pipeline bind: {e:?}"))?;
++    encoder.set_buffer(Some(&*binding.buffer), 0, 0).map_err(|e| format!("rotation plane bind: {e:?}"))?;
++    encoder.set_bytes(&binding.layout.p0(), 1).map_err(|e| format!("rotation p0 bind: {e:?}"))?;
++    encoder.set_bytes(&binding.layout.p1(), 2).map_err(|e| format!("rotation p1 bind: {e:?}"))?;
++    encoder.set_texture(Some(&binding.bound), 0).map_err(|e| format!("rotation texture bind: {e:?}"))?;
++    encoder.dispatch_threads([binding.layout.width, binding.layout.height, 1], THREADS)
++        .map_err(|e| format!("rotation dispatch: {e:?}"))?;
++    encoder.end_encoding();
++    Ok(())
++}
++
++/// The handles a command buffer holds until the GPU is done with `binding`: the plane itself, so
++/// its surface, its shadow, the view and the index leases outlive a texture QuartzCore releases
++/// before the GPU retires the command buffer.
++pub fn keep(binding: &Arc<PlaneBinding>, owners: &Mutex<Vec<Owner>>) {
++    let held: Owner = binding.clone();
++    owners.lock().unwrap_or_else(|e| e.into_inner()).push(held);
++}
++
++type Owner = crate::ownership::Owner;
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The transform the kernels apply, as `rotate_convert.ll` states it: what the tests below
++    /// check the measured recordings against.
++    fn coordinate(rotation: u32, x: u32, y: u32, width: u32, height: u32, load: bool) -> (u32, u32) {
++        let (mx, my) = (width - 1 - x, height - 1 - y);
++        let (sx, sy) = match rotation {
++            1 => (my, x),
++            2 => (mx, my),
++            3 => (y, mx),
++            _ => if load { (y, x) } else { (my, x) },
++        };
++        (sx, sy)
++    }
++
++    #[test]
++    fn quarter_turns_swap_the_frame_axes_and_two_do_not() {
++        // `plane_extent` of the conformance suite: rotations 1, 3 and 4 turn the frame.
++        for (rotation, frame, plane) in [(1, (64, 16), (16, 64)), (2, (64, 16), (64, 16)),
++                                         (3, (32, 32), (32, 32)), (4, (64, 16), (16, 64))] {
++            let (width, height) = frame;
++            let expected = if rotation == 2 { (width, height) } else { (height, width) };
++            assert_eq!(expected, plane, "rotation {rotation}");
++        }
++    }
++
++    #[test]
++    fn rotations_one_to_three_load_what_they_stored() {
++        for rotation in 1..=3 {
++            let (width, height) = (64, 16);
++            for y in 0..height {
++                for x in 0..width {
++                    let (sx, sy) = coordinate(rotation, x, y, width, height, false);
++                    let back = (0..height).flat_map(|oy| (0..width).map(move |ox| (ox, oy)))
++                        .find(|&(ox, oy)| coordinate(rotation, ox, oy, width, height, true) == (sx, sy));
++                    assert_eq!(back, Some((x, y)), "rotation {rotation}: ({x}, {y})");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn rotation_four_stores_where_one_does_and_loads_the_transpose() {
++        let (width, height) = (32, 32);
++        for y in 0..height {
++            for x in 0..width {
++                assert_eq!(coordinate(4, x, y, width, height, false),
++                           coordinate(1, x, y, width, height, true));
++                assert_eq!(coordinate(4, x, y, width, height, true), (y, x));
++            }
++        }
++    }
++
++    #[test]
++    fn parameters_are_the_two_words_the_kernels_read() {
++        let layout = PlaneLayout { width: 2732, height: 2048, plane_w: 2048, plane_h: 2732,
++                                   row_words: 1600, base_word: 3, rotation: 1, flags: 1 };
++        assert_eq!(layout.p0(), [2732u32.to_le_bytes(), 2048u32.to_le_bytes(), 2048u32.to_le_bytes(),
++                                 2732u32.to_le_bytes()].concat().as_slice());
++        assert_eq!(layout.p1(), [1600u32.to_le_bytes(), 3u32.to_le_bytes(), 1u32.to_le_bytes(),
++                                 1u32.to_le_bytes()].concat().as_slice());
++    }
++
++    #[test]
++    fn only_four_byte_colour_texels_take_a_rotation() {
++        assert_eq!(texel_path(PixelFormat::BGRA8Unorm), Some(Path::F32 { bgra: true }));
++        assert_eq!(texel_path(PixelFormat::RGBA8Unorm), Some(Path::F32 { bgra: false }));
++        assert_eq!(texel_path(PixelFormat::BGRA8UnormSRGB), Some(Path::U32));
++        assert_eq!(texel_path(PixelFormat::BGR10XR), Some(Path::U32));
++        // Eight bytes a texel: no 32-bit word moves it.
++        assert_eq!(texel_path(PixelFormat::RGBA16Float), None);
++        assert_eq!(texel_path(PixelFormat::A8Unorm), None);
++        assert_eq!(texel_path(PixelFormat::Depth32Float), None);
++        assert_eq!(texel_path(PixelFormat::R32Uint), Some(Path::U32));
++    }
++}
+diff --git a/NativeMetalTexture.rs b/NativeMetalTexture.rs
+index 9e47a6d..08f8325 100644
+--- a/NativeMetalTexture.rs
++++ b/NativeMetalTexture.rs
+@@ -110,6 +110,9 @@ pub struct Texture {
+     backing_size: u64,
+     backing: Arc<crate::ownership::Ownership>,
+     ycbcr: Option<Arc<crate::ycbcr::YCbCrRefresh>>,
++    /// The surface plane a rotated `framebufferOnly` texture turns its texels out of
++    /// (`crate::rotation`); `None` for a texture that is its own image.
++    plane: Option<Arc<crate::rotation::PlaneBinding>>,
+ }
+ impl Deref for Texture {
+     type Target = rt::Texture;
+@@ -141,6 +144,7 @@ impl Texture {
+             backing_size,
+             lease: Some(lease),
+             ycbcr: None,
++            plane: None,
+         }
+     }
+     pub fn make_aliasable(&self) -> Result<(), String> {
+@@ -175,6 +179,7 @@ impl Texture {
+             backing_size: allocation_size(device, descriptor),
+             lease: None,
+             ycbcr: None,
++            plane: None,
+         })
+     }
+     pub(crate) fn allocate_ycbcr_target(
+@@ -220,6 +225,7 @@ impl Texture {
+             backing_size,
+             lease: None,
+             ycbcr: Some(ycbcr),
++            plane: None,
+         }
+     }
+ 
+@@ -265,8 +271,37 @@ impl Texture {
+             backing: crate::ownership::Ownership::new(vec![buffer.ownership.clone()]),
+             lease: None,
+             ycbcr: None,
++            plane: None,
+         })
+     }
++    /// The surface plane this texture's texels are turned out of, where it is a rotated
++    /// `framebufferOnly` texture over an IOSurface (`crate::rotation`). `None` for every other
++    /// texture, including a view of a rotated one (which carries the same plane).
++    pub fn plane(&self) -> Option<&Arc<crate::rotation::PlaneBinding>> {
++        self.plane.as_ref()
++    }
++
++    /// A texture whose image is a rotated plane's logical shadow: `raw` is the shadow and `plane`
++    /// says which surface plane its texels come from and how the turn places them.
++    pub(crate) fn rotated(device: rt::Device, descriptor: TextureDescriptor, shadow: rt::Texture,
++                          plane: Arc<crate::rotation::PlaneBinding>, backing_size: u64) -> Self {
++        // The shadow's image and index leases are the plane's: a command buffer that keeps the
++        // texture keeps them with it.
++        let ownership = plane.ownership.clone();
++        Self {
++            raw: shadow,
++            descriptor,
++            device,
++            state: Arc::new(AtomicU64::new(2)),
++            lease: None,
++            ownership,
++            backing_size,
++            backing: crate::ownership::Ownership::new(vec![]),
++            ycbcr: None,
++            plane: Some(plane),
++        }
++    }
++
+     pub fn new_texture_view(&self, format: PixelFormat) -> Result<Self, String> {
+         let d = self.raw.descriptor();
+         let layers = if matches!(d.texture_type, TextureType::Cube | TextureType::CubeArray) {
+@@ -300,6 +335,15 @@ impl Texture {
+         slices: Range<u64>,
+         swizzle: TextureSwizzleChannels,
+     ) -> Result<Self, String> {
++        if let Some(plane) = &self.plane {
++            // A view of a rotated texture can only be the shadow itself: another pixel format or a
++            // level or slice range would be a plane this bridge has no transform for.
++            if kind != TextureType::Type2D || levels != (0..1) || slices != (0..1) || format != plane.shadow_format() {
++                return Err(format!(
++                    "rotation: a view of a rotated framebuffer-only texture must be the whole 2D level in its own pixel format ({:?}); {:?} levels {levels:?} slices {slices:?} is refused",
++                    plane.shadow_format(), format));
++            }
++        }
+         if let Some(ref ycbcr) = self.ycbcr {
+             if format != self.descriptor.pixel_format && crate::ycbcr::is_ycbcr_pixel_format(format)
+             {
+@@ -364,6 +408,7 @@ impl Texture {
+             backing_size: self.backing_size,
+             lease: self.lease.clone(),
+             ycbcr: self.ycbcr.clone(),
++            plane: self.plane.clone(),
+         })
+     }
+     pub fn texture_type(&self) -> TextureType {
