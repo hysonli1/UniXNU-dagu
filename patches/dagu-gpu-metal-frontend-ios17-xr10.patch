@@ -13,6 +13,11 @@ port-from: j716f (SM8150, iPadOS 17.7.11 21H461) hardware-verified M3.7 frontend
    EXC_GUARD (ns=25 code=0xdd): keep renderStderr false there.
  - Diagnosis: GpuTraceProblem carries 6 parts (528 B) and gFirstProblem holds 720 bytes, so a
    full refusal text reaches the kernel GPU ring instead of being cut at 176 characters.
+ - iOS 17 target: kSurfaceFlush defaults to false. dagu v119 kernel empirically showed every scanned
+   surface has owner_uncached=1 and the kernel maintains imports, so the userland whole-surface
+   sys_dcache_flush before submit and after finish (16 MiB each way per frame) is redundant. Reverse
+   diagnostic for on-device A/B: /private/var/ngpu/debug/force-surface-flush re-enables the flush
+   unless /private/var/ngpu/debug/no-surface-flush exists.
 
 --- a/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
 +++ b/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
@@ -34,7 +39,26 @@ port-from: j716f (SM8150, iPadOS 17.7.11 21H461) hardware-verified M3.7 frontend
     NativeGpuTraceRecord rec{};rec.event=GpuTraceProblem;rec.value[0]=part;
     strncpy((char *)&rec.value[1],text+part*88,88);(void)gFrameTransport(NativeGpuTraceMethod,&rec,sizeof(rec));
    }
-@@ -2029,6 +2029,11 @@
+@@ -1754,12 +1754,16 @@
+     (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000)
+ static constexpr bool kSurfaceFlush=false;
+ #else
+-static constexpr bool kSurfaceFlush=true;
++static constexpr bool kSurfaceFlush=false;
+ #endif
++// iOS 17 defaults surface flushing off: the kernel keeps imports coherent, so the per-frame userland
++// sys_dcache_flush is redundant. Reverse diagnostic for on-device A/B: force-surface-flush re-enables it
++// unless no-surface-flush exists.
+ // Diagnostic: while /private/var/ngpu/debug/no-surface-flush exists when the process starts, no surface is flushed here either.
+ static const bool gSkipSurfaceFlush=access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
++static const bool gForceSurfaceFlush=access("/private/var/ngpu/debug/force-surface-flush",0)==0;
+ static uint64_t flushSurfaces(NSMutableSet *surfaces) {
+- if(!kSurfaceFlush || !surfaces.count || gSkipSurfaceFlush)return 0;
++ if((!kSurfaceFlush && !gForceSurfaceFlush) || !surfaces.count || gSkipSurfaceFlush)return 0;
+  std::vector<std::pair<uintptr_t,size_t>> ranges;
+  ranges.reserve(surfaces.count);
+  for(NBTexture *texture in surfaces)if(texture.surface)
+@@ -2029,6 +2033,11 @@
  - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {
   return [self nb_newFunctionWithName:name constantValues:values zeroRest:NO error:error];
  }
@@ -46,7 +70,7 @@ port-from: j716f (SM8150, iPadOS 17.7.11 21H461) hardware-verified M3.7 frontend
  // zeroRest: every constant the function declares that values leaves out is zero (nmb_function_new_specialized_zero_rest); only for the
  // retry of a pipeline the runtime refused because such a constant had no value.
  - (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest
-@@ -5531,7 +5536,9 @@
+@@ -5531,7 +5540,9 @@
   p->fragment_private_linked=p->linked[3].data();p->fragment_private_linked_count=p->linked[3].size();
   for(unsigned i=0;i<8;i++) {
    MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
@@ -57,7 +81,7 @@ port-from: j716f (SM8150, iPadOS 17.7.11 21H461) hardware-verified M3.7 frontend
        (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
   }
   p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=singleSample()?1:d.rasterSampleCount;
-@@ -6915,7 +6922,7 @@
+@@ -6915,7 +6926,7 @@
   if(gPhase1Sh && cache && *cache) scanCacheDirPreOpen(cache,&preCacheFiles,&preCacheBytes);
   gMissing=missing;gInFlight=[NSMutableSet set];
   if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
