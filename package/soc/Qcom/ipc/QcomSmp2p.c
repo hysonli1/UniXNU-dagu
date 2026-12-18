@@ -262,3 +262,41 @@ INT32 qcom_smp2p_clear(QcomSmp2p *smp2p, INT32 index, UINT32 bits, QcomSmp2pKick
     }
     return 1;
 }
+
+INT32 qcom_smp2p_read_smem_entry(const QcomSmem *smem, const QcomSmemPartition *partition,
+                                 UINT16 item, UINT16 local_pid, UINT16 remote_pid,
+                                 const CHAR8 *entry_name, UINT32 *bits_out,
+                                 UINT32 *offset_out, UINT32 *size_out)
+{
+    UINT32 offset = 0u;
+    UINT32 size = 0u;
+    volatile UINT32 *in;
+    QcomSmp2p view;
+    INT32 entry;
+
+    if (!smem || !smem->base || !partition || !entry_name || !bits_out) {
+        return 0;
+    }
+    if (qcom_smem_find(smem, partition, item, &offset, &size) != QcomSmemOk) {
+        return 0;
+    }
+    if (size < QCOM_SMP2P_ITEM_BYTES) {
+        return 0;
+    }
+    if (offset_out) *offset_out = offset;
+    if (size_out) *size_out = size;
+    in = (volatile UINT32 *)(smem->base + offset);
+    if (qcom_smp2p_check_in(in, local_pid, remote_pid) != QcomSmp2pOk) {
+        return 0;
+    }
+    memset(&view, 0, sizeof(view));
+    view.in = in;
+    view.local_pid = local_pid;
+    view.remote_pid = remote_pid;
+    entry = qcom_smp2p_find_in(&view, entry_name);
+    if (entry < 0) {
+        return 0;
+    }
+    *bits_out = qcom_smp2p_in_value(&view, entry);
+    return 1;
+}

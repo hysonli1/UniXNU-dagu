@@ -1282,6 +1282,440 @@ static void test_qmp(void)
     CHECK(qcom_qmp_step(&qmp) == QcomQmpBadDescriptor);
 }
 
+/* ================================================== SMEM hardware mutex (TCSR) */
+
+/* One TCSR block, with the SMEM lock at base + 0x1000 * 3. The fake delay callback is how the
+ * "another processor releases it a few spins later" and "the owner never releases it" cases are
+ * driven without sleeping.
+ */
+alignas(8) static UINT8 g_tcsr[0x5000u]; /* five lock words, index 3 = SMEM */
+static UINT32 g_tcsr_delays;
+static UINT32 g_tcsr_release_on_delay; /* 0 = never */
+
+static volatile UINT32 *tcsr_word(UINT32 index)
+{
+    return reinterpret_cast<volatile UINT32 *>(g_tcsr +
+                                               (UINTN)QCOM_TCSR_MUTEX_STRIDE * (UINTN)index);
+}
+
+static void tcsr_delay(UINT32 usec)
+{
+    (VOID)usec;
+    ++g_tcsr_delays;
+    if (g_tcsr_release_on_delay != 0u && g_tcsr_delays == g_tcsr_release_on_delay) {
+        *tcsr_word(QCOM_TCSR_MUTEX_SMEM) &= ~QCOM_TCSR_MUTEX_BIT;
+    }
+}
+
+static void test_smem_hw_lock(void)
+{
+    volatile UINT8 *const base = g_tcsr;
+    UINT32 waits;
+
+    SECTION("SMEM: the TCSR hardware mutex");
+    CHECK(QCOM_TCSR_MUTEX_STRIDE == 0x1000u);
+    CHECK(QCOM_TCSR_MUTEX_SMEM == 3u);
+    CHECK(QCOM_TCSR_MUTEX_BIT == 1u);
+    CHECK(QCOM_TCSR_MUTEX_TRIES == 1000u);
+    CHECK(QCOM_TCSR_MUTEX_DELAY_US == 20u);
+
+    std::memset(g_tcsr, 0, sizeof(g_tcsr));
+    g_tcsr_delays = 0u;
+    g_tcsr_release_on_delay = 0u;
+
+    /* Immediate acquire: the bit is free, so no delay is issued and the first spin wins. */
+    waits = 0xffffffffu;
+    CHECK(qcom_smem_hw_lock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM, 4u,
+                            QCOM_TCSR_MUTEX_DELAY_US, tcsr_delay, &waits) == 1);
+    CHECK((*tcsr_word(QCOM_TCSR_MUTEX_SMEM) & QCOM_TCSR_MUTEX_BIT) != 0u);
+    CHECK(waits == 0u);
+    CHECK(g_tcsr_delays == 0u);
+    /* Stride * index addressing: only the SMEM register changed, no other lock word was touched. */
+    CHECK(*tcsr_word(0u) == 0u);
+    CHECK(*tcsr_word(1u) == 0u);
+    CHECK(*tcsr_word(2u) == 0u);
+    CHECK(*tcsr_word(4u) == 0u);
+    qcom_smem_hw_unlock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM);
+    CHECK((*tcsr_word(QCOM_TCSR_MUTEX_SMEM) & QCOM_TCSR_MUTEX_BIT) == 0u);
+
+    /* Unlock clears only the mutex bit; the other 31 bits of the register are the other locks. */
+    *tcsr_word(QCOM_TCSR_MUTEX_SMEM) = 0xAAAAAAu;
+    CHECK(qcom_smem_hw_lock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM, 1u, 0u, 0, 0) ==
+          1);
+    CHECK(*tcsr_word(QCOM_TCSR_MUTEX_SMEM) == (0xAAAAAAu | QCOM_TCSR_MUTEX_BIT));
+    qcom_smem_hw_unlock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM);
+    CHECK(*tcsr_word(QCOM_TCSR_MUTEX_SMEM) == 0xAAAAAAu);
+
+    /* Delayed acquire: somebody holds it for two spins. The delay counter is the proof that the
+     * wait really happened, and *waits_out reports which spin succeeded. */
+    *tcsr_word(QCOM_TCSR_MUTEX_SMEM) = QCOM_TCSR_MUTEX_BIT;
+    g_tcsr_delays = 0u;
+    g_tcsr_release_on_delay = 3u;
+    waits = 0xffffffffu;
+    CHECK(qcom_smem_hw_lock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM, 8u, 20u,
+                            tcsr_delay, &waits) == 1);
+    CHECK(g_tcsr_delays == 3u);
+    CHECK(waits == 3u); /* the fourth read found it free */
+    qcom_smem_hw_unlock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM);
+
+    /* Timeout: the bit stays taken, so every try misses and the call reports failure without
+     * writing *waits_out. The register still belongs to the other owner. */
+    *tcsr_word(QCOM_TCSR_MUTEX_SMEM) = QCOM_TCSR_MUTEX_BIT;
+    g_tcsr_delays = 0u;
+    g_tcsr_release_on_delay = 0u;
+    waits = 0xdeadbeefu;
+    CHECK(qcom_smem_hw_lock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM, 4u, 20u,
+                            tcsr_delay, &waits) == 0);
+    CHECK(g_tcsr_delays == 4u);
+    CHECK(waits == 0xdeadbeefu);
+    CHECK(*tcsr_word(QCOM_TCSR_MUTEX_SMEM) == QCOM_TCSR_MUTEX_BIT);
+
+    /* Arguments: no base, no tries, and a NULL delay callback are all refused/no-ops rather than
+     * a fault. A NULL delay with a free lock still acquires on the first read. */
+    CHECK(qcom_smem_hw_lock(0, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM, 4u, 20u, tcsr_delay,
+                            0) == 0);
+    CHECK(qcom_smem_hw_lock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM, 0u, 20u,
+                            tcsr_delay, 0) == 0);
+    *tcsr_word(QCOM_TCSR_MUTEX_SMEM) = 0u;
+    CHECK(qcom_smem_hw_lock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM, 1u, 0u, 0, 0) ==
+          1);
+    qcom_smem_hw_unlock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM);
+    CHECK(qcom_smem_hw_lock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM, 1u, 0u, tcsr_delay,
+                            0) == 1);
+    qcom_smem_hw_unlock(0, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM); /* inert */
+    qcom_smem_hw_unlock(base, QCOM_TCSR_MUTEX_STRIDE, QCOM_TCSR_MUTEX_SMEM);
+    CHECK(*tcsr_word(QCOM_TCSR_MUTEX_SMEM) == 0u);
+}
+
+/* ==================================================== SMEM crash reason (global) */
+
+/* The crash reason lives in the GLOBAL partition (host0 == host1 == 0xfffe) as item 423; the
+ * strings are what the ADSP firmware leaves behind after a fatal fault.
+ */
+static void test_smem_crash_reason(void)
+{
+    QcomSmem smem;
+    QcomSmemPartition global;
+    UINT32 offset = 0u;
+    UINT32 size = 0u;
+    UINT32 raw = 0xffffffffu;
+    CHAR8 out[48];
+
+    SECTION("SMEM: crash reason from the global partition");
+    smem_build(g_smem, SMEM_BYTES, SMEM_PART, SMEM_PART_SZ, QCOM_SMEM_HOST_GLOBAL,
+               QCOM_SMEM_HOST_GLOBAL, 8u);
+    smem.base = g_smem;
+    smem.size = SMEM_BYTES;
+    CHECK(qcom_smem_partition(&smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ==
+          QcomSmemOk);
+    CHECK(qcom_smem_alloc(&smem, &global, 423u, 32u) == QcomSmemOk);
+    CHECK(qcom_smem_find(&smem, &global, 423u, &offset, &size) == QcomSmemOk);
+    CHECK(size == 32u);
+
+    /* Present, NUL-terminated, 32-byte item. */
+    std::memset(out, 0x7f, sizeof(out));
+    std::memset(g_smem + offset, 0, size);
+    std::memcpy(g_smem + offset, "SIGSEGV at 0x1234", 17u);
+    raw = 0xffffffffu;
+    CHECK(qcom_smem_crash_reason(&smem, 423u, out, sizeof(out), &raw) == 1);
+    CHECK(std::strcmp(out, "SIGSEGV at 0x1234") == 0);
+    CHECK(raw == 32u); /* the item's byte length, not the string length */
+
+    /* Non-printable bytes are folded to '.', so an unknown build cannot put control sequences on
+     * the console; every other byte is preserved. */
+    std::memset(g_smem + offset, 0, size);
+    g_smem[offset + 0u] = 'A';
+    g_smem[offset + 1u] = 0x01u;
+    g_smem[offset + 2u] = 'B';
+    g_smem[offset + 3u] = 0x7fu;
+    g_smem[offset + 4u] = 0x80u;
+    g_smem[offset + 5u] = 'C';
+    g_smem[offset + 6u] = 0u;
+    CHECK(qcom_smem_crash_reason(&smem, 423u, out, sizeof(out), &raw) == 1);
+    CHECK(std::strcmp(out, "A.B..C") == 0);
+
+    /* A string longer than the caller's buffer is truncated to cap - 1 and still NUL-terminated;
+     * the raw size keeps saying how much the item holds. */
+    std::memset(g_smem + offset, 'Z', size);
+    raw = 0u;
+    std::memset(out, 0x7f, sizeof(out));
+    CHECK(qcom_smem_crash_reason(&smem, 423u, out, 8u, &raw) == 1);
+    CHECK(std::strcmp(out, "ZZZZZZZ") == 0);
+    CHECK(raw == 32u);
+
+    /* An item that exists but starts with NUL is not a crash reason; the length is still known. */
+    std::memset(g_smem + offset, 0, size);
+    raw = 0xffffffffu;
+    out[0] = 'x';
+    CHECK(qcom_smem_crash_reason(&smem, 423u, out, sizeof(out), &raw) == 0);
+    CHECK(out[0] == 0);
+    CHECK(raw == 32u);
+
+    /* Absent item: no string, raw size 0, output cleared. */
+    raw = 0xffffffffu;
+    out[0] = 'x';
+    CHECK(qcom_smem_crash_reason(&smem, 424u, out, sizeof(out), &raw) == 0);
+    CHECK(out[0] == 0);
+    CHECK(raw == 0u);
+
+    /* Argument checks: null smem/out/cap and a NULL raw pointer are tolerated. */
+    raw = 0xffffffffu;
+    CHECK(qcom_smem_crash_reason(0, 423u, out, sizeof(out), &raw) == 0);
+    CHECK(raw == 0u);
+    CHECK(qcom_smem_crash_reason(&smem, 423u, 0, sizeof(out), 0) == 0);
+    CHECK(qcom_smem_crash_reason(&smem, 423u, out, 0u, 0) == 0);
+    CHECK(qcom_smem_crash_reason(&smem, 423u, out, sizeof(out), 0) == 0);
+
+    /* It reads the GLOBAL partition only: the same item id in the APPS<->ADSP partition is not a
+     * crash reason. */
+    smem_build(g_smem, SMEM_BYTES, SMEM_PART, SMEM_PART_SZ, 0u, 2u, 8u);
+    CHECK(qcom_smem_partition(&smem, 0u, 2u, &global) == QcomSmemOk);
+    CHECK(qcom_smem_alloc(&smem, &global, 423u, 32u) == QcomSmemOk);
+    raw = 0xffffffffu;
+    CHECK(qcom_smem_crash_reason(&smem, 423u, out, sizeof(out), &raw) == 0);
+    CHECK(raw == 0u);
+}
+
+/* ============================================= SMP2P inbound item in SMEM */
+
+/* qcom_smp2p_read_smem_entry() is the survey's whole "read slave-kernel without owning the
+ * item" path: locate the item, validate its magic/version/pids, then read one named entry.
+ */
+static void test_smp2p_read_smem_entry(void)
+{
+    QcomSmem smem;
+    QcomSmemPartition part;
+    UINT32 offset = 0u;
+    UINT32 size = 0u;
+    UINT32 bits = 0u;
+    UINT32 out_offset = 0u;
+    UINT32 out_size = 0u;
+
+    SECTION("SMP2P: read slave-kernel from a published SMEM item");
+    smem_build(g_smem, SMEM_BYTES, SMEM_PART, SMEM_PART_SZ, 0u, 2u, 8u);
+    smem.base = g_smem;
+    smem.size = SMEM_BYTES;
+    CHECK(qcom_smem_partition(&smem, 0u, 2u, &part) == QcomSmemOk);
+    CHECK(qcom_smem_alloc(&smem, &part, 443u, QCOM_SMP2P_ITEM_BYTES) == QcomSmemOk);
+    CHECK(qcom_smem_find(&smem, &part, 443u, &offset, &size) == QcomSmemOk);
+    CHECK(offset % 4u == 0u); /* the item layout is 32-bit words */
+    CHECK(size == QCOM_SMP2P_ITEM_BYTES);
+    smp_build_in(reinterpret_cast<UINT32 *>(g_smem + offset), 0u, 2u,
+                 SMP_BIT_READY | SMP_BIT_FATAL, 0u);
+
+    CHECK(qcom_smp2p_read_smem_entry(&smem, &part, 443u, 0u, 2u, "slave-kernel", &bits,
+                                     &out_offset, &out_size) == 1);
+    CHECK(bits == (SMP_BIT_READY | SMP_BIT_FATAL));
+    CHECK(out_offset == offset);
+    CHECK(out_size == QCOM_SMP2P_ITEM_BYTES);
+
+    /* The offset/size outputs are optional; bits is not. */
+    CHECK(qcom_smp2p_read_smem_entry(&smem, &part, 443u, 0u, 2u, "slave-kernel", &bits, 0, 0) ==
+          1);
+    CHECK(qcom_smp2p_read_smem_entry(&smem, &part, 443u, 0u, 2u, "slave-kernel", 0, 0, 0) == 0);
+
+    /* The pids must be the pair the remote wrote (its own as local, ours as remote). */
+    CHECK(qcom_smp2p_read_smem_entry(&smem, &part, 443u, 0u, 3u, "slave-kernel", &bits, 0, 0) ==
+          0);
+    CHECK(qcom_smp2p_read_smem_entry(&smem, &part, 443u, 1u, 2u, "slave-kernel", &bits, 0, 0) ==
+          0);
+
+    /* Unknown entry name, unknown item, and a NULL argument anywhere in the contract. */
+    CHECK(qcom_smp2p_read_smem_entry(&smem, &part, 443u, 0u, 2u, "master-kernel", &bits, 0, 0) ==
+          0);
+    CHECK(qcom_smp2p_read_smem_entry(&smem, &part, 444u, 0u, 2u, "slave-kernel", &bits, 0, 0) ==
+          0);
+    CHECK(qcom_smp2p_read_smem_entry(0, &part, 443u, 0u, 2u, "slave-kernel", &bits, 0, 0) == 0);
+    CHECK(qcom_smp2p_read_smem_entry(&smem, 0, 443u, 0u, 2u, "slave-kernel", &bits, 0, 0) == 0);
+    CHECK(qcom_smp2p_read_smem_entry(&smem, &part, 443u, 0u, 2u, 0, &bits, 0, 0) == 0);
+
+    /* An item too short for the SMP2P layout is refused before the header is read. */
+    CHECK(qcom_smem_alloc(&smem, &part, 444u, 16u) == QcomSmemOk);
+    CHECK(qcom_smp2p_read_smem_entry(&smem, &part, 444u, 0u, 2u, "slave-kernel", &bits, 0, 0) ==
+          0);
+}
+
+/* ================================================ QMP blocking sender */
+
+static UINT32 g_qmp_now;
+static UINT32 g_qmp_sleeps;
+static UINT32 g_qmp_poll_calls;
+static UINT32 g_qmp_peer_takes;
+
+static UINT32 qmp_now_ms(void *context)
+{
+    (VOID)context;
+    return g_qmp_now++;
+}
+
+static void qmp_sleep_ms(void *context, UINT32 ms)
+{
+    (VOID)context;
+    ++g_qmp_sleeps;
+    g_qmp_now += ms;
+}
+
+/* Emulates the AOP at the other end: acknowledge each handshake word once we have published it,
+ * and (when g_qmp_peer_takes) consume the message by clearing the mailbox length word.
+ */
+static void qmp_peer_poll(void *context)
+{
+    (VOID)context;
+    ++g_qmp_poll_calls;
+    if (g_qmp[9] == QCOM_QMP_UP) g_qmp[10] = QCOM_QMP_UP;
+    if (g_qmp[11] == QCOM_QMP_UP) g_qmp[5] = QCOM_QMP_UP;
+    if (g_qmp[6] == QCOM_QMP_UP) g_qmp[12] = QCOM_QMP_UP;
+    if (g_qmp_peer_takes != 0u && g_qmp[0x40u / 4u] == QCOM_QMP_MESSAGE) {
+        g_qmp[0x40u / 4u] = 0u;
+    }
+}
+
+static void qmp_opts_init(QcomQmpSendOpts *opts, UINT32 open_timeout, UINT32 send_timeout,
+                          BOOL skip_if_open)
+{
+    std::memset(opts, 0, sizeof(*opts));
+    opts->kick = qmp_kick;
+    opts->poll = qmp_peer_poll;
+    opts->now_ms = qmp_now_ms;
+    opts->sleep_ms = qmp_sleep_ms;
+    opts->context = &g_qmp_kicks;
+    opts->open_timeout_ms = open_timeout;
+    opts->send_timeout_ms = send_timeout;
+    opts->skip_if_open = skip_if_open;
+}
+
+static void qmp_reset_counters(void)
+{
+    g_qmp_now = 0u;
+    g_qmp_sleeps = 0u;
+    g_qmp_poll_calls = 0u;
+    g_qmp_kicks = 0u;
+}
+
+static void test_qmp_send_blocking(void)
+{
+    QcomQmpSendOpts opts;
+    BOOL was_open = 1;
+    UINT32 magic = 0u;
+    UINT32 snapshot[32];
+
+    SECTION("QMP: blocking send on a fresh mailbox");
+    qmp_build(g_qmp, 0);
+    qmp_reset_counters();
+    g_qmp_peer_takes = 1u;
+    qmp_opts_init(&opts, 1000u, 1000u, 0);
+    CHECK(qcom_qmp_send_blocking(g_qmp, 0x400u, "hello", &opts, &was_open, &magic) == 0);
+    CHECK(was_open == 0);
+    CHECK(magic == QCOM_QMP_MAGIC);
+    /* The handshake really ran (kicks) and the message went into the mailbox and was taken. */
+    CHECK(g_qmp_kicks >= 4u);
+    CHECK(g_qmp_poll_calls != 0u);
+    CHECK(g_qmp[0x40u / 4u] == 0u);
+    CHECK(g_qmp[0x40u / 4u + 1u] ==
+          ((UINT32)'h' | (UINT32)'e' << 8 | (UINT32)'l' << 16 | (UINT32)'l' << 24));
+    CHECK(g_qmp[0x40u / 4u + 2u] == (UINT32)'o');
+
+    SECTION("QMP: skip_if_open adopts an open channel without touching it");
+    qmp_build(g_qmp, 1);
+    std::memcpy(snapshot, g_qmp, sizeof(snapshot));
+    qmp_reset_counters();
+    g_qmp_peer_takes = 1u;
+    was_open = 0;
+    magic = 0u;
+    qmp_opts_init(&opts, 1000u, 1000u, 1);
+    CHECK(qcom_qmp_send_blocking(g_qmp, 0x400u, "hello", &opts, &was_open, &magic) == 0);
+    CHECK(was_open == 1);
+    CHECK(magic == QCOM_QMP_MAGIC);
+    /* Nothing written, nothing rung, and the clock never consulted: read-only adoption. */
+    CHECK(std::memcmp(snapshot, g_qmp, sizeof(snapshot)) == 0);
+    CHECK(g_qmp_kicks == 0u);
+    CHECK(g_qmp_now == 0u);
+    CHECK(g_qmp_poll_calls == 0u);
+
+    /* skip_if_open only skips when the channel is ALREADY open: a fresh mailbox still completes
+     * the handshake and sends, reporting was_open = 0. */
+    qmp_build(g_qmp, 0);
+    qmp_reset_counters();
+    g_qmp_peer_takes = 1u;
+    was_open = 1;
+    qmp_opts_init(&opts, 1000u, 1000u, 1);
+    CHECK(qcom_qmp_send_blocking(g_qmp, 0x400u, "x", &opts, &was_open, &magic) == 0);
+    CHECK(was_open == 0);
+    CHECK(g_qmp_kicks >= 4u);
+
+    /* With skip_if_open = FALSE an already-open channel is adopted and the message is written. */
+    qmp_build(g_qmp, 1);
+    qmp_reset_counters();
+    g_qmp_peer_takes = 1u;
+    was_open = 0;
+    qmp_opts_init(&opts, 1000u, 1000u, 0);
+    CHECK(qcom_qmp_send_blocking(g_qmp, 0x400u, "adopt", &opts, &was_open, &magic) == 0);
+    CHECK(was_open == 1);
+    CHECK(g_qmp[0x40u / 4u + 1u] ==
+          ((UINT32)'a' | (UINT32)'d' << 8 | (UINT32)'o' << 16 | (UINT32)'p' << 24));
+
+    SECTION("QMP: a send the peer never takes times out and abandons");
+    qmp_build(g_qmp, 0);
+    qmp_reset_counters();
+    g_qmp_peer_takes = 0u; /* the handshake is answered, the message is never consumed */
+    qmp_opts_init(&opts, 1000u, 4u, 0);
+    was_open = 1;
+    magic = 0u;
+    CHECK(qcom_qmp_send_blocking(g_qmp, 0x400u, "stuck", &opts, &was_open, &magic) ==
+          QCOM_QMP_TIMEOUT);
+    CHECK(was_open == 0);
+    CHECK(magic == QCOM_QMP_MAGIC); /* the handshake did open */
+    CHECK(g_qmp[0x40u / 4u] == 0u); /* abandoned: the mailbox is clear again */
+    CHECK(g_qmp_sleeps != 0u);
+
+    /* A handshake the peer never answers times out too, with no magic and no mailbox write. */
+    qmp_build(g_qmp, 0);
+    qmp_reset_counters();
+    g_qmp_peer_takes = 1u;
+    qmp_opts_init(&opts, 4u, 1000u, 0);
+    opts.poll = 0; /* nobody answers */
+    was_open = 1;
+    magic = 0xffffffffu;
+    CHECK(qcom_qmp_send_blocking(g_qmp, 0x400u, "x", &opts, &was_open, &magic) ==
+          QCOM_QMP_TIMEOUT);
+    CHECK(was_open == 0);
+    CHECK(magic == 0u);
+    CHECK(g_qmp[0x40u / 4u] == 0u);
+
+    /* Argument checks: missing RAM, text, opts or the mandatory clock fail before any write. */
+    qmp_reset_counters();
+    qmp_opts_init(&opts, 1000u, 1000u, 0);
+    CHECK(qcom_qmp_send_blocking(0, 0x400u, "x", &opts, &was_open, &magic) ==
+          QcomQmpBadDescriptor);
+    CHECK(qcom_qmp_send_blocking(g_qmp, 0x400u, 0, &opts, &was_open, &magic) ==
+          QcomQmpBadDescriptor);
+    CHECK(qcom_qmp_send_blocking(g_qmp, 0x400u, "x", 0, &was_open, &magic) ==
+          QcomQmpBadDescriptor);
+    opts.now_ms = 0;
+    CHECK(qcom_qmp_send_blocking(g_qmp, 0x400u, "x", &opts, &was_open, &magic) ==
+          QcomQmpBadDescriptor);
+    /* was_open_out and magic_out are optional. */
+    qmp_build(g_qmp, 1);
+    g_qmp_peer_takes = 1u;
+    qmp_opts_init(&opts, 1000u, 1000u, 1);
+    CHECK(qcom_qmp_send_blocking(g_qmp, 0x400u, "x", &opts, 0, 0) == 0);
+
+    /* A message that cannot fit is refused with QcomQmpTooLong after the channel opens. */
+    {
+        CHAR8 too_long[QCOM_QMP_MESSAGE + 4u];
+
+        std::memset(too_long, 'x', sizeof(too_long));
+        too_long[sizeof(too_long) - 1u] = 0;
+        /* A closed mailbox is opened first, so the length check is the one that refuses. */
+        qmp_build(g_qmp, 0);
+        g_qmp_peer_takes = 1u;
+        qmp_opts_init(&opts, 1000u, 1000u, 0);
+        CHECK(qcom_qmp_send_blocking(g_qmp, 0x400u, too_long, &opts, 0, 0) ==
+              QcomQmpTooLong);
+        CHECK(g_qmp[0x40u / 4u] == 0u);
+    }
+}
+
 int main(void)
 {
     test_smem();
@@ -1289,6 +1723,10 @@ int main(void)
     test_glink();
     test_glink_pending_open();
     test_qmp();
+    test_smem_hw_lock();
+    test_smem_crash_reason();
+    test_smp2p_read_smem_entry();
+    test_qmp_send_blocking();
 
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

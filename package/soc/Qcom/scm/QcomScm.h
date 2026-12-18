@@ -144,6 +144,7 @@ static inline UINT32 QcomScmArgs(UINT32 count, UINT32 t0, UINT32 t1, UINT32 t2)
 
 #define QCOM_IPCC_CLIENT_AOP      0u
 #define QCOM_IPCC_CLIENT_LPASS    3u
+#define QCOM_IPCC_CLIENT_SSC      4u
 #define QCOM_IPCC_SIGNAL_GLINK_QMP 0u
 #define QCOM_IPCC_SIGNAL_SMP2P    2u
 
@@ -151,6 +152,19 @@ static inline UINT32 QcomScmArgs(UINT32 count, UINT32 t0, UINT32 t1, UINT32 t2)
 static inline UINT32 QcomIpccId(UINT32 client, UINT32 signal)
 {
     return (client << 16) | (signal & 0xffffu);
+}
+
+/* Rings an IPCC doorbell (send-side only, full barrier before and after). */
+static inline VOID qcom_ipcc_ring(volatile UINT8 *ipcc_base, UINT32 client, UINT32 signal)
+{
+    if (!ipcc_base) return;
+#if defined(KERNEL) && (defined(__aarch64__) || defined(__arm64__))
+    __asm__ __volatile__("dsb sy" ::: "memory");
+#endif
+    *(volatile UINT32 *)(ipcc_base + QCOM_IPCC_SEND) = QcomIpccId(client, signal);
+#if defined(KERNEL) && (defined(__aarch64__) || defined(__arm64__))
+    __asm__ __volatile__("dsb sy" ::: "memory");
+#endif
 }
 
 /* ---------------------------------------------------------------------------------------------

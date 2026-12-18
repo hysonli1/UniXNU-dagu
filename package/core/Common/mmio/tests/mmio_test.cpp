@@ -31,6 +31,7 @@
 #include "DaguMmio.h"
 
 #include <cstdio>
+#include <cstring>
 
 static int g_checks;
 static int g_failures;
@@ -695,7 +696,116 @@ static void testMapOnce()
 }
 
 /* ========================================================================================= */
-/* 8. cache-mode constants                                                                    */
+/* 9. cache clean to the point of coherency                                                   */
+/* ========================================================================================= */
+
+/* In a host build DaguMmio.h deliberately compiles the cache loop away (there is no CTR_EL0 and
+ * no ASID to clean for), leaving only the ordering fence. What a host suite can and must pin is
+ * the contract the kernel build shares with it:
+ *
+ *   - NULL / zero length are no-ops (a caller must not have to guard);
+ *   - the contents are never modified -- a clean is not a copy and not a fill;
+ *   - a misaligned start and a length that is not a whole number of cache lines are accepted
+ *     (the kernel arm snaps the start down and walks whole lines, so the guard must not reject
+ *     an unaligned range that a DMA buffer legitimately has), and the bytes outside the range
+ *     are left alone.
+ */
+static void testCleanToPoc()
+{
+    SECTION("cleanToPoc: no-op arguments, data preserved, unaligned range accepted");
+
+    /* Seed the fake register file with a pattern and remember it. */
+    for (UINT32 i = 0u; i < kWords; ++i) {
+        g_regs.words[i] = 0xA5A50000u | i;
+    }
+    UINT32 before[kWords];
+    for (UINT32 i = 0u; i < kWords; ++i) {
+        before[i] = g_regs.words[i];
+    }
+
+    daguMmioCleanToPoc(nullptr, 128u); /* must not fault */
+    daguMmioCleanToPoc(g_regs.words, 0u); /* zero bytes is not an access */
+    daguMmioCleanToPoc(nullptr, 0u);
+
+    /* A whole window, then an unaligned subrange (start and length). Neither may change a byte:
+     * clean-and-invalidate writes dirty lines back, it does not touch data. */
+    daguMmioCleanToPoc(g_regs.words, sizeof(g_regs.words));
+    daguMmioCleanToPoc(reinterpret_cast<const UINT8 *>(g_regs.words) + 2u, 61u);
+    daguMmioCleanToPoc(reinterpret_cast<const UINT8 *>(g_regs.words) + 3u, 1u);
+
+    for (UINT32 i = 0u; i < kWords; ++i) {
+        CHECK_U32(g_regs.words[i], before[i]);
+    }
+
+    /* A const-qualified pointer is what every PAS/FastRPC caller has; the parameter type must
+     * keep accepting it without a cast. */
+    const VOID *const const_va = g_regs.words;
+    daguMmioCleanToPoc(const_va, sizeof(g_regs.words));
+    CHECK_U32(g_regs.words[0], before[0]);
+}
+
+/* ========================================================================================= */
+/* 10. raw-VA 32-bit accessors                                                               */
+/* ========================================================================================= */
+
+/* daguMmioVaRd32/VaWr32 are the "already bounds-checked base pointer" pair: no window, no
+ * guard, exactly one 32-bit load or store. They are what a driver with a sub-block mapped by a
+ * parent controller uses, so the property to pin is that they address the SAME bytes a window
+ * accessor would -- same offset, same width, no adjacent-byte disturbance -- and that a read of
+ * a word that was never written is 0 rather than something from the neighbouring word.
+ */
+static void testVaAccessors()
+{
+    SECTION("VaRd32/VaWr32: 32-bit round trips, independent words, no window needed");
+
+    alignas(8) UINT8 regs[64];
+    for (UINT32 i = 0u; i < sizeof(regs); ++i) {
+        regs[i] = 0xEEu;
+    }
+
+    /* Every word can be written and read back independently. */
+    for (UINT32 word = 0u; word < sizeof(regs) / 4u; ++word) {
+        daguMmioVaWr32(regs, word * 4u, 0x10000000u + word);
+    }
+    for (UINT32 word = 0u; word < sizeof(regs) / 4u; ++word) {
+        CHECK_U32(daguMmioVaRd32(regs, word * 4u), 0x10000000u + word);
+    }
+
+    /* A store is exactly four bytes wide: nothing around it is disturbed. */
+    UINT8 around[64];
+    std::memcpy(around, regs, sizeof(around));
+    daguMmioVaWr32(regs, 8u, 0xCAFEBABEu);
+    CHECK(std::memcmp(around, regs, 8u) == 0);
+    CHECK(std::memcmp(around + 12u, regs + 12u, sizeof(regs) - 12u) == 0);
+    CHECK_U32(daguMmioVaRd32(regs, 8u), 0xCAFEBABEu);
+    CHECK_U32(daguMmioVaRd32(regs, 4u), 0x10000001u);
+    CHECK_U32(daguMmioVaRd32(regs, 12u), 0x10000003u);
+
+    /* The byte-level view of the value is the host's normal UINT32 store (little-endian on
+     * every target this tree builds); comparing against a UINT32 is what keeps the assertion
+     * independent of the byte order instead of hard-coding 0xBE 0xBA 0xFE 0xCA. */
+    UINT32 expected = 0xCAFEBABEu;
+    CHECK(std::memcmp(regs + 8u, &expected, sizeof(expected)) == 0);
+
+    /* Cross-check against the window accessor over the same bytes: the VA pair is not a second
+     * implementation with its own idea of the address. */
+    DaguMmioWindow win = DAGU_MMIO_WINDOW_INIT;
+    CHECK(daguMmioBindHostWindow(&win, 0x9000u, regs, (UINT32)sizeof(regs)) == TRUE);
+    CHECK_U32(daguMmioRd32(&win, 16u), daguMmioVaRd32(regs, 16u));
+    daguMmioVaWr32(regs, 20u, 0x01234567u);
+    CHECK_U32(daguMmioRd32(&win, 20u), 0x01234567u);
+    daguMmioWr32(&win, 24u, 0x89ABCDEFu);
+    CHECK_U32(daguMmioVaRd32(regs, 24u), 0x89ABCDEFu);
+    daguMmioUnmap(&win);
+
+    /* There is no bounds guard on this pair (that is the contract), so the suite exercises it
+     * only at offsets a caller has already validated -- 0 and the last word. */
+    daguMmioVaWr32(regs, 60u, 0x5555AAAAu);
+    CHECK_U32(daguMmioVaRd32(regs, 60u), 0x5555AAAAu);
+}
+
+/* ========================================================================================= */
+/* 11. cache-mode constants                                                                   */
 /* ========================================================================================= */
 
 static void testConstants()
@@ -735,6 +845,8 @@ int main()
     testReadModifyWrite();
     testPoll();
     testMapOnce();
+    testCleanToPoc();
+    testVaAccessors();
 
     if (g_failures != 0) {
         std::printf("mmio: %d of %d checks FAILED\n", g_failures, g_checks);

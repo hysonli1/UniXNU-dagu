@@ -15,6 +15,7 @@
 #define QCOM_SMP2P_H
 
 #include "types.h"
+#include "QcomSmem.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -92,6 +93,14 @@ INT32 qcom_smp2p_raise(QcomSmp2p *smp2p, INT32 index, UINT32 bits, QcomSmp2pKick
                        void *context);
 INT32 qcom_smp2p_clear(QcomSmp2p *smp2p, INT32 index, UINT32 bits, QcomSmp2pKick kick,
                        void *context);
+
+/* Locates inbound SMP2P `item` in `partition`, validates it against (local_pid, remote_pid),
+ * and reads the value of `entry_name` (e.g. "slave-kernel"). Returns 1 on hit (filling
+ * `*bits_out` and optional `*offset_out` / `*size_out`), 0 otherwise. */
+INT32 qcom_smp2p_read_smem_entry(const QcomSmem *smem, const QcomSmemPartition *partition,
+                                 UINT16 item, UINT16 local_pid, UINT16 remote_pid,
+                                 const CHAR8 *entry_name, UINT32 *bits_out,
+                                 UINT32 *offset_out, UINT32 *size_out);
 
 #ifdef __cplusplus
 }

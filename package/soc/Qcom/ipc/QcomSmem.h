@@ -61,6 +61,27 @@ INT32 qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *partition,
 UINT32 qcom_smem_read32(const QcomSmem *smem, UINT32 offset);
 VOID qcom_smem_write32(const QcomSmem *smem, UINT32 offset, UINT32 value);
 
+/* TCSR hardware mutex constants for SMEM allocation serialisation (0x01F40000). */
+#define QCOM_TCSR_MUTEX_STRIDE    0x1000u
+#define QCOM_TCSR_MUTEX_SMEM      3u
+#define QCOM_TCSR_MUTEX_BIT       1u
+#define QCOM_TCSR_MUTEX_TRIES     1000u
+#define QCOM_TCSR_MUTEX_DELAY_US  20u
+
+/* Acquires the TCSR hardware mutex at (tcsr_base + stride * index).
+ * `delay_us_fn` may be NULL in host tests. Returns 1 on acquire, 0 on timeout. */
+BOOL qcom_smem_hw_lock(volatile UINT8 *tcsr_base, UINT32 stride, UINT32 index,
+                       UINT32 tries, UINT32 delay_us, VOID (*delay_us_fn)(UINT32),
+                       UINT32 *waits_out);
+VOID qcom_smem_hw_unlock(volatile UINT8 *tcsr_base, UINT32 stride, UINT32 index);
+
+/* Reads a crash-reason string from the global SMEM partition (e.g. item 423 ADSP / 424 SLPI),
+ * sanitising to printable ASCII (0x20..0x7E, else '.') and NUL-terminating `out` (`cap` bytes).
+ * Sets optional `*raw_size_out` to the SMEM item's byte length (0 when absent).
+ * Returns 1 when a non-empty string was extracted, 0 otherwise. */
+BOOL qcom_smem_crash_reason(const QcomSmem *smem, UINT16 item, CHAR8 *out, UINT32 cap,
+                            UINT32 *raw_size_out);
+
 #ifdef __cplusplus
 }
 #endif

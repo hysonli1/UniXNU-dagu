@@ -235,3 +235,88 @@ INT32 qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *partition,
     qcom_smem_write32(smem, partition->offset + 12u, at + need);
     return QcomSmemOk;
 }
+
+BOOL qcom_smem_hw_lock(volatile UINT8 *tcsr_base, UINT32 stride, UINT32 index,
+                       UINT32 tries, UINT32 delay_us, VOID (*delay_us_fn)(UINT32),
+                       UINT32 *waits_out)
+{
+    volatile UINT32 *reg;
+    UINT32 spin;
+
+    if (!tcsr_base || tries == 0u) {
+        return 0;
+    }
+    reg = (volatile UINT32 *)(tcsr_base + (UINTN)stride * (UINTN)index);
+    for (spin = 0u; spin < tries; ++spin) {
+        if ((*reg & QCOM_TCSR_MUTEX_BIT) == 0u) {
+            *reg = *reg | QCOM_TCSR_MUTEX_BIT;
+#if defined(__aarch64__) && defined(KERNEL)
+            __asm__ volatile("dsb sy" ::: "memory");
+#endif
+            if ((*reg & QCOM_TCSR_MUTEX_BIT) != 0u) {
+                if (waits_out) {
+                    *waits_out = spin;
+                }
+                return 1;
+            }
+        }
+        if (delay_us != 0u && delay_us_fn) {
+            delay_us_fn(delay_us);
+        }
+    }
+    return 0;
+}
+
+VOID qcom_smem_hw_unlock(volatile UINT8 *tcsr_base, UINT32 stride, UINT32 index)
+{
+    volatile UINT32 *reg;
+
+    if (!tcsr_base) {
+        return;
+    }
+    reg = (volatile UINT32 *)(tcsr_base + (UINTN)stride * (UINTN)index);
+    *reg = *reg & ~QCOM_TCSR_MUTEX_BIT;
+#if defined(__aarch64__) && defined(KERNEL)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+BOOL qcom_smem_crash_reason(const QcomSmem *smem, UINT16 item, CHAR8 *out, UINT32 cap,
+                            UINT32 *raw_size_out)
+{
+    QcomSmemPartition global;
+    UINT32 offset = 0u;
+    UINT32 size = 0u;
+    UINT32 n = 0u;
+
+    if (raw_size_out) {
+        *raw_size_out = 0u;
+    }
+    if (out && cap > 0u) {
+        out[0] = 0;
+    }
+    if (!smem || !smem->base || !out || cap == 0u) {
+        return 0;
+    }
+    memset(&global, 0, sizeof(global));
+    if (qcom_smem_partition(smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) !=
+        QcomSmemOk) {
+        return 0;
+    }
+    if (qcom_smem_find(smem, &global, item, &offset, &size) != QcomSmemOk || size == 0u) {
+        return 0;
+    }
+    if (raw_size_out) {
+        *raw_size_out = size;
+    }
+    while (n + 1u < cap && n < size) {
+        const UINT8 value = smem->base[offset + n];
+        if (value == 0u) {
+            break;
+        }
+        out[n] = (value >= 0x20u && value <= 0x7eu) ? (CHAR8)value : '.';
+        ++n;
+    }
+    out[n] = 0;
+    return n != 0u;
+}

@@ -78,6 +78,27 @@ static inline BOOL qcom_qmp_is_open(const QcomQmp *qmp)
     return qmp != 0 && qmp->state == QcomQmpOpen;
 }
 
+#define QCOM_QMP_TIMEOUT       (-110)
+
+typedef struct {
+    VOID (*kick)(void *context);
+    VOID (*poll)(void *context);       /* optional: e.g. drain IPCC doorbells */
+    UINT32 (*now_ms)(void *context);   /* monotonic millisecond clock */
+    VOID (*sleep_ms)(void *context, UINT32 ms);
+    void *context;
+    UINT32 open_timeout_ms;
+    UINT32 send_timeout_ms;
+    BOOL skip_if_open;                 /* adopt read-only & skip send if already open */
+} QcomQmpSendOpts;
+
+/* Opens or adopts the AOSS QMP mailbox and sends `text` (unless `opts->skip_if_open` is set
+ * and the channel is already open, in which case `*was_open_out` is set to 1 and 0 is returned
+ * without disturbing the mailbox). Returns 0 on success, QCOM_QMP_TIMEOUT on deadline, or a
+ * negative QcomQmp* status. */
+INT32 qcom_qmp_send_blocking(volatile UINT32 *ram, UINT32 ram_bytes, const CHAR8 *text,
+                             const QcomQmpSendOpts *opts, BOOL *was_open_out,
+                             UINT32 *magic_out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -213,6 +213,34 @@ static inline VOID daguMmioBarrierWrite(VOID)
 #endif
 }
 
+/* Clean and invalidate [va, va + bytes) to the point of coherency, then a full barrier.
+ * Required before a remote processor or secure world (PAS/FastRPC/DMA) reads memory through
+ * its own uncached/bypass mapping. Cache line size comes from CTR_EL0.DminLine. */
+static inline VOID daguMmioCleanToPoc(const VOID *va, UINTN bytes)
+{
+    if (va == NULL || bytes == 0u) return;
+#if defined(DAGU_MMIO_KERNEL) && (defined(__aarch64__) || defined(__arm64__))
+    {
+        UINT64 ctr = 0u;
+        UINTN line;
+        ADDRESS start;
+        ADDRESS end;
+        ADDRESS at;
+
+        __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
+        line = (UINTN)4u << ((UINT32)(ctr >> 16) & 15u);
+        start = PTR_TO_ADDR(va) & ~(ADDRESS)(line - 1u);
+        end = PTR_TO_ADDR(va) + bytes;
+        for (at = start; at < end; at += line) {
+            __asm__ __volatile__("dc civac, %0" ::"r"(at) : "memory");
+        }
+        __asm__ __volatile__("dsb sy" ::: "memory");
+    }
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 /* ============================================================================================
  * 5. Window predicates
  *
@@ -291,6 +319,19 @@ static inline VOID daguMmioWr64Raw(const DaguMmioWindow *win, UINT32 offset, UIN
 {
     if (daguMmioAccessOk(win, offset, 8u) == FALSE) return;
     *(volatile UINT64 *)(win->va + offset) = value;
+}
+
+/* Raw-VA 32-bit helpers for drivers holding an already-bounds-checked virtual base pointer
+ * (e.g. a sub-block mapped by a parent controller). Prefer DaguMmioWindow accessors for any
+ * new code. */
+static inline UINT32 daguMmioVaRd32(const volatile UINT8 *base, UINT32 offset)
+{
+    return *(const volatile UINT32 *)(base + offset);
+}
+
+static inline VOID daguMmioVaWr32(volatile UINT8 *base, UINT32 offset, UINT32 value)
+{
+    *(volatile UINT32 *)(base + offset) = value;
 }
 
 /* ============================================================================================

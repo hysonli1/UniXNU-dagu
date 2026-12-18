@@ -203,3 +203,78 @@ VOID qcom_qmp_abandon(QcomQmp *qmp)
     qmp_barrier();
     qmp->state = QcomQmpOpen;
 }
+
+INT32 qcom_qmp_send_blocking(volatile UINT32 *ram, UINT32 ram_bytes, const CHAR8 *text,
+                             const QcomQmpSendOpts *opts, BOOL *was_open_out,
+                             UINT32 *magic_out)
+{
+    QcomQmp qmp;
+    QcomQmpProbe probe;
+    UINT32 started;
+    INT32 state;
+    INT32 send_rc;
+
+    if (was_open_out) *was_open_out = 0;
+    if (magic_out) *magic_out = 0u;
+    if (!ram || !opts || !opts->now_ms || !text) {
+        return QcomQmpBadDescriptor;
+    }
+
+    if (qcom_qmp_probe(ram, ram_bytes, &probe) == 0 && probe.open != 0u) {
+        if (was_open_out) *was_open_out = 1;
+        if (magic_out) *magic_out = probe.magic;
+        if (opts->skip_if_open) {
+            return 0;
+        }
+    }
+
+    qcom_qmp_init(&qmp, ram, ram_bytes, opts->kick, opts->context);
+    started = opts->now_ms(opts->context);
+    for (;;) {
+        if (opts->poll) {
+            opts->poll(opts->context);
+        }
+        state = qcom_qmp_step(&qmp);
+        if (state == QcomQmpOpen) {
+            break;
+        }
+        if (state < 0) {
+            return state;
+        }
+        if ((UINT32)(opts->now_ms(opts->context) - started) >= opts->open_timeout_ms) {
+            return QCOM_QMP_TIMEOUT;
+        }
+        if (opts->sleep_ms) {
+            opts->sleep_ms(opts->context, 2u);
+        }
+    }
+    if (magic_out) {
+        *magic_out = ram[QCOM_QMP_D_MAGIC];
+    }
+
+    send_rc = qcom_qmp_send(&qmp, text);
+    if (send_rc != QcomQmpSending) {
+        return send_rc;
+    }
+
+    started = opts->now_ms(opts->context);
+    for (;;) {
+        if (opts->poll) {
+            opts->poll(opts->context);
+        }
+        state = qcom_qmp_step(&qmp);
+        if (state == QcomQmpOpen) {
+            return 0;
+        }
+        if (state < 0) {
+            return state;
+        }
+        if ((UINT32)(opts->now_ms(opts->context) - started) >= opts->send_timeout_ms) {
+            qcom_qmp_abandon(&qmp);
+            return QCOM_QMP_TIMEOUT;
+        }
+        if (opts->sleep_ms) {
+            opts->sleep_ms(opts->context, 2u);
+        }
+    }
+}

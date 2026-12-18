@@ -746,6 +746,147 @@ static void test_firmware(DaguFatVolume *vol16, DaguFatVolume *vol32)
     }
 }
 
+/* ========================================================================================= */
+/* DaguFirmware split-image helpers: "image/adsp.bNN" and the chunked FAT copy                 */
+/* ========================================================================================= */
+
+/* The formatter is the one place the split-image convention is spelled out: the two digits are
+ * DECIMAL program-header indices (mdt_loader.c does sprintf(fw_name + len - 3, "b%02d", i)), so
+ * index 10 must produce "b10" and never "b0a". The buffer length rule is the other half: the
+ * result is strlen(stem) + 5 bytes including the NUL, and anything shorter is refused rather
+ * than truncated into a name that would open the wrong file. */
+static void test_segment_path(void)
+{
+    CHAR8 path[32];
+    static const struct {
+        UINT32 index;
+        const CHAR8 *text;
+    } cases[] = {
+        {0u, "image/adsp.b00"},
+        {9u, "image/adsp.b09"},
+        {10u, "image/adsp.b10"},
+        {99u, "image/adsp.b99"},
+    };
+    UINT32 i;
+
+    SECTION("DaguFirmware: image/adsp.bNN is decimal and bounded");
+
+    for (i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        std::memset(path, 0x7f, sizeof(path));
+        CHECK(daguFirmwareFormatSegmentPath("image/adsp", cases[i].index, path, sizeof(path)) ==
+              1);
+        CHECK(std::strcmp(path, cases[i].text) == 0);
+    }
+
+    /* Two digits is the ABI: 100.. would need a third and is refused, not wrapped. */
+    std::memset(path, 0x5a, sizeof(path));
+    CHECK(daguFirmwareFormatSegmentPath("image/adsp", 100u, path, sizeof(path)) == 0);
+    CHECK(daguFirmwareFormatSegmentPath("image/adsp", 250u, path, sizeof(path)) == 0);
+    CHECK(daguFirmwareFormatSegmentPath("image/adsp", 0xffffffffu, path, sizeof(path)) == 0);
+    CHECK(path[0] == 0x5a); /* a refused call writes nothing */
+
+    /* Null and empty inputs. */
+    CHECK(daguFirmwareFormatSegmentPath(0, 0u, path, sizeof(path)) == 0);
+    CHECK(daguFirmwareFormatSegmentPath("image/adsp", 0u, 0, sizeof(path)) == 0);
+    CHECK(daguFirmwareFormatSegmentPath("", 0u, path, sizeof(path)) == 0);
+    CHECK(daguFirmwareFormatSegmentPath("image/adsp", 0u, path, 0u) == 0);
+
+    /* The cap rule, from the exact boundary: "image/adsp" is 10 bytes, so the result needs 15
+     * (10 + "." + "b" + two digits + NUL). 14 must be refused, 15 must succeed. */
+    std::memset(path, 0x33, sizeof(path));
+    CHECK(daguFirmwareFormatSegmentPath("image/adsp", 7u, path, 14u) == 0);
+    CHECK(daguFirmwareFormatSegmentPath("image/adsp", 7u, path, 15u) == 1);
+    CHECK(std::strcmp(path, "image/adsp.b07") == 0);
+    /* Exactly the five result bytes were written; the canary behind them is intact. */
+    CHECK(path[15] == 0x33 && path[16] == 0x33);
+
+    /* A one-character stem has the same rule on the other end of the scale: "a.b00" is 5 + NUL. */
+    std::memset(path, 0, sizeof(path));
+    CHECK(daguFirmwareFormatSegmentPath("a", 0u, path, 5u) == 0);
+    CHECK(daguFirmwareFormatSegmentPath("a", 0u, path, 6u) == 1);
+    CHECK(std::strcmp(path, "a.b00") == 0);
+}
+
+/* The chunked copy is what keeps a multi-megabyte PT_LOAD piece off the kernel stack: the caller
+ * supplies the bounce buffer (and its size) and the helper turns one big read into chunkBytes
+ * reads at consecutive offsets. The assertions that matter are that every byte lands where the
+ * file had it (a chunk boundary is the easy place to get the offset arithmetic wrong), that the
+ * tail shorter than chunkBytes is handled, and that nothing past `len` is written. */
+static void test_firmware_copy(DaguFatVolume *volume)
+{
+    static const UINT32 kSize = 1500u; /* image/app.b00's size in the synthetic FAT16 volume */
+    DaguFatFile file;
+    UINT8 chunk[37]; /* deliberately coprime-ish with 512 and not a power of two */
+    UINT8 big[kSize]; /* the same request through one chunk, for the chunkBytes > len case */
+    UINT8 dst[kSize + 16u];
+    UINT32 i;
+
+    SECTION("DaguFirmware: chunked copy lands every byte");
+    CHECK(dagu_fat_find_path(volume, "image/app.b00", &file) == DaguFatOk);
+    CHECK(file.size == kSize);
+
+    std::memset(dst, 0xee, sizeof(dst));
+    CHECK(daguFirmwareCopyFileChunked(volume, &file, 0u, dst, (UINT64)kSize, chunk,
+                                      (UINT32)sizeof(chunk)) == DAGU_FW_OK);
+    for (i = 0u; i < kSize; ++i) {
+        if (dst[i] != pattern(i)) {
+            break;
+        }
+    }
+    CHECK(i == kSize);
+    CHECK(dst[kSize] == 0xee && dst[kSize + 1u] == 0xee); /* no overrun past len */
+
+    /* Unaligned start that crosses cluster boundaries, through a chunk that does not divide it. */
+    std::memset(dst, 0xcc, sizeof(dst));
+    CHECK(daguFirmwareCopyFileChunked(volume, &file, 400u, dst, 700u, chunk,
+                                      (UINT32)sizeof(chunk)) == DAGU_FW_OK);
+    for (i = 0u; i < 700u; ++i) {
+        if (dst[i] != pattern(400u + i)) {
+            break;
+        }
+    }
+    CHECK(i == 700u);
+    CHECK(dst[700u] == 0xcc);
+
+    /* The last byte, a zero-length copy, and a chunk larger than the whole request. */
+    std::memset(dst, 0x00, sizeof(dst));
+    CHECK(daguFirmwareCopyFileChunked(volume, &file, kSize - 1u, dst, 1u, chunk,
+                                      (UINT32)sizeof(chunk)) == DAGU_FW_OK);
+    CHECK(dst[0] == pattern(kSize - 1u));
+    CHECK(daguFirmwareCopyFileChunked(volume, &file, 0u, dst, 0u, chunk,
+                                      (UINT32)sizeof(chunk)) == DAGU_FW_OK);
+    CHECK(dst[0] == pattern(kSize - 1u)); /* len == 0 wrote nothing */
+    CHECK(daguFirmwareCopyFileChunked(volume, &file, 0u, dst, (UINT64)kSize, big,
+                                      (UINT32)sizeof(big)) == DAGU_FW_OK);
+    CHECK(dst[kSize - 1u] == pattern(kSize - 1u));
+
+    /* One byte at a time is slow but the same result: no chunk-size special case. */
+    std::memset(dst, 0x11, sizeof(dst));
+    CHECK(daguFirmwareCopyFileChunked(volume, &file, 511u, dst, 40u, chunk, 1u) == DAGU_FW_OK);
+    for (i = 0u; i < 40u; ++i) {
+        if (dst[i] != pattern(511u + i)) {
+            break;
+        }
+    }
+    CHECK(i == 40u);
+
+    /* A read that would run past the end of the file fails with DAGU_FW_ERR_IO, the code the
+     * caller maps to "segment is shorter than its program header". */
+    CHECK(daguFirmwareCopyFileChunked(volume, &file, kSize, dst, 1u, chunk,
+                                      (UINT32)sizeof(chunk)) == DAGU_FW_ERR_IO);
+    CHECK(daguFirmwareCopyFileChunked(volume, &file, kSize - 8u, dst, 9u, chunk,
+                                      (UINT32)sizeof(chunk)) == DAGU_FW_ERR_IO);
+
+    /* Argument checks: every pointer and the chunk size are mandatory. */
+    CHECK(daguFirmwareCopyFileChunked(0, &file, 0u, dst, 8u, chunk, 8u) == DAGU_FW_ERR_ARG);
+    CHECK(daguFirmwareCopyFileChunked(volume, 0, 0u, dst, 8u, chunk, 8u) == DAGU_FW_ERR_ARG);
+    CHECK(daguFirmwareCopyFileChunked(volume, &file, 0u, 0, 8u, chunk, 8u) == DAGU_FW_ERR_ARG);
+    CHECK(daguFirmwareCopyFileChunked(volume, &file, 0u, dst, 8u, 0, 8u) == DAGU_FW_ERR_ARG);
+    CHECK(daguFirmwareCopyFileChunked(volume, &file, 0u, dst, 8u, chunk, 0u) == DAGU_FW_ERR_ARG);
+    /* ... and nothing above wrote to dst on a refused call. */
+    CHECK(dst[0] == pattern(511u));
+}
+
 int main(void)
 {
     DaguFatVolume vol16;
@@ -765,6 +906,9 @@ int main(void)
     CHECK(vol16.cluster_limit == 126u);
     CHECK(vol16.total_clusters == 124u);
     CHECK(g_fat16_first_lba == 0u);
+
+    test_segment_path();
+    test_firmware_copy(&vol16);
 
     {
         DaguFatFile file;

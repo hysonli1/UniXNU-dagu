@@ -318,4 +318,124 @@ static inline VOID daguFirmwareMemInit(DaguFirmwareReader *reader, DaguFirmwareM
     reader->size = daguFirmwareMemSize;
 }
 
+/* ------------------------------------------------ split-image / UFS FAT glue */
+/* Shared helpers for Qualcomm split-image firmware on UFS FAT32 partitions
+ * (modem_a / modem / modem_b -> image/<stem>.mdt + image/<stem>.b00..b99).
+ *
+ * Formats "<stem>.bNN" using DECIMAL two-digit program-header indices (%02d, matching
+ * mdt_loader.c and the firmware shipped on modem_a). Rejects index >= 100 or insufficient cap. */
+static inline BOOL daguFirmwareFormatSegmentPath(const CHAR8 *stem, UINT32 index,
+                                                 CHAR8 *out, UINT32 cap)
+{
+    UINT32 len = 0u;
+
+    if (stem == 0 || out == 0 || index >= 100u) {
+        return 0;
+    }
+    while (stem[len] != 0) {
+        if (len + 5u >= cap) {
+            return 0;
+        }
+        out[len] = stem[len];
+        ++len;
+    }
+    if (len == 0u || len + 5u > cap) {
+        return 0;
+    }
+    out[len + 0u] = '.';
+    out[len + 1u] = 'b';
+    out[len + 2u] = (CHAR8)('0' + (index / 10u) % 10u);
+    out[len + 3u] = (CHAR8)('0' + index % 10u);
+    out[len + 4u] = 0;
+    return 1;
+}
+
+/* Copies `len` bytes from a FAT file at `offset` into `dst` (which may be a write-combined
+ * carveout mapping) through a caller-supplied bounce buffer so no piece size overflows the
+ * kernel stack. */
+static inline INT32 daguFirmwareCopyFileChunked(const DaguFatVolume *volume,
+                                                const DaguFatFile *file, UINT64 offset,
+                                                UINT8 *dst, UINT64 len,
+                                                UINT8 *chunkBuf, UINT32 chunkBytes)
+{
+    UINT64 done = 0u;
+
+    if (volume == 0 || file == 0 || dst == 0 || chunkBuf == 0 || chunkBytes == 0u) {
+        return DAGU_FW_ERR_ARG;
+    }
+    while (done < len) {
+        UINT32 take = (UINT32)((len - done > (UINT64)chunkBytes) ? (UINT64)chunkBytes
+                                                                 : (len - done));
+        if (dagu_fat_read_file(volume, file, offset + done, chunkBuf, (BYTES)take) != DaguFatOk) {
+            return DAGU_FW_ERR_IO;
+        }
+        __builtin_memcpy(dst + done, chunkBuf, take);
+        done += take;
+    }
+    return DAGU_FW_OK;
+}
+
+#if defined(KERNEL) && !defined(DAGU_FW_HOST_TEST)
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* Single ABI declaration for package/drivers/UfsDisk's partition reader (weak_import so
+ * kernels built without UfsDisk still link cleanly). */
+extern INT32 native_ufs_part_find(const CHAR8 *name, UINT32 *lun, UINT64 *first,
+                                  UINT64 *blocks) __attribute__((weak_import));
+extern INT32 native_ufs_part_read(UINT32 lun, UINT64 lba, UINT32 blocks, VOID *dst)
+    __attribute__((weak_import));
+#ifdef __cplusplus
+}
+#endif
+
+typedef struct {
+    UINT32 lun;
+} DaguUfsFatCtx;
+
+static inline INT32 daguFirmwareUfsReadBlocks(void *context, UINT64 lba4k, UINT32 count4k,
+                                              UINT8 *dst)
+{
+    const DaguUfsFatCtx *ufs = (const DaguUfsFatCtx *)context;
+    if (!native_ufs_part_read || ufs == 0 || dst == 0) {
+        return DaguFatIoError;
+    }
+    return native_ufs_part_read(ufs->lun, lba4k, count4k, dst) ? 0 : DaguFatIoError;
+}
+
+/* Tries candidate UFS partitions (e.g. {"modem_a", "modem", "modem_b"}) in order, mounts the
+ * first FAT32 volume containing `probePath`, and fills `probeOut` and optional `chosenPartOut`. */
+static inline BOOL daguFirmwareUfsMountAndFind(DaguFatVolume *volume, DaguUfsFatCtx *ctx,
+                                               const CHAR8 *const *parts, UINT32 partCount,
+                                               const CHAR8 *probePath, DaguFatFile *probeOut,
+                                               const CHAR8 **chosenPartOut)
+{
+    UINT32 i;
+
+    if (chosenPartOut != 0) *chosenPartOut = 0;
+    if (volume == 0 || ctx == 0 || parts == 0 || probePath == 0 || probeOut == 0 ||
+        !native_ufs_part_find) {
+        return 0;
+    }
+    for (i = 0u; i < partCount; ++i) {
+        UINT32 lun = 0u;
+        UINT64 first = 0u;
+        UINT64 blocks = 0u;
+
+        if (!parts[i] || !native_ufs_part_find(parts[i], &lun, &first, &blocks) || blocks == 0u) {
+            continue;
+        }
+        ctx->lun = lun;
+        if (dagu_fat_mount(volume, daguFirmwareUfsReadBlocks, ctx, first, blocks) != DaguFatOk) {
+            continue;
+        }
+        if (dagu_fat_find_path(volume, probePath, probeOut) == DaguFatOk) {
+            if (chosenPartOut != 0) *chosenPartOut = parts[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif /* KERNEL && !DAGU_FW_HOST_TEST */
+
 #endif /* DAGU_FIRMWARE_H */
