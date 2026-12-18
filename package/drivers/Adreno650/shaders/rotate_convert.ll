@@ -4,8 +4,12 @@
 ; bridge gives it a logical, Private shadow texture and moves texels between the two here.
 ;
 ; Hand-written AIR in the form Metal's front end emits, as shaders/scanout_convert.ll and
-; shaders/ycbcr_convert.ll are. One thread a texel of the LOGICAL frame (`gid` is the shadow's
-; (x, y)); `p0` and `p1` are two `uint4` words of parameters:
+; shaders/ycbcr_convert.ll are. The compute kernels move one texel a thread, dispatched so that
+; every buffer access is coalesced: `rotate_in` scans the LOGICAL frame (`gid` is the shadow's
+; (x, y)) and reads the physical plane with a per-rotation gather; `rotate_out` scans the
+; PHYSICAL plane (`gid` is the plane's (sx, sy)) and samples the logical shadow, so its plane
+; writes are contiguous along sx.
+; `p0` and `p1` are two `uint4` words of parameters:
 ;
 ;   p0 = (logical width, logical height, plane width, plane height)
 ;   p1 = (plane row words, plane base word, rotation 1..4, flags)
@@ -24,6 +28,14 @@
 ;                       rot 3: (sx, sy) = (y, W - 1 - x)
 ;                       rot 4: (sx, sy) = (H - 1 - y, x)      (as rot 1, measured)
 ;
+;   `rotate_out` is dispatched over the physical plane (sx, sy); it inverts that forward map to
+;   find the logical shadow texel (x, y) it samples:
+;
+;   store inverse        rot 1: x = sy,        y = H - 1 - sx
+;                       rot 2: x = W - 1 - sx, y = H - 1 - sy
+;                       rot 3: x = W - 1 - sy, y = sx
+;                       rot 4: x = sy,         y = H - 1 - sx  (as rot 1)
+;
 ;   load  (rotate_in)   rot 1: (sx, sy) = (H - 1 - y, x)
 ;                       rot 2: (sx, sy) = (W - 1 - x, H - 1 - y)
 ;                       rot 3: (sx, sy) = (y, W - 1 - x)
@@ -41,6 +53,15 @@
 ; move the whole 32-bit word through an `R32Uint` view of the same image (lanes 0..3 are the
 ; word, 0, 0 and 1), which is exact for EVERY 4-byte format, sRGB and 10-bit spellings included,
 ; because no format conversion happens at all.
+;
+; The common unorm F32 path is entirely graphics: `rotate_in_vertex` draws a full-screen triangle
+; and both fragment functions sample a 2D `texture2d<float, read>` (TPL1) instead of touching the
+; raw plane buffer. `rotate_in_fragment_f32` reads the physical plane texture at the rotated
+; coordinate and writes the logical shadow render target (no `SHADER_WRITE`, which A650 Turnip
+; needs to keep the shadow's UBWC compression); `rotate_out_fragment_f32` reads the logical shadow
+; texture at the inverse-mapped coordinate and returns the texel to the physical plane render
+; target, so the RB writes the linear IOSurface with no compute dispatch and no 3D<->compute drain.
+; Both transforms are identical to `rotate_in_f32` / `rotate_out_f32`.
 
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v28-apple-macosx26.0.0"
@@ -125,6 +146,10 @@ entry:
   %w = load i32, ptr addrspace(2) %p0, align 4
   %h1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 1
   %h = load i32, ptr addrspace(2) %h1, align 4
+  %pw1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 2
+  %pw = load i32, ptr addrspace(2) %pw1, align 4
+  %ph1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 3
+  %ph = load i32, ptr addrspace(2) %ph1, align 4
   %rw1 = load i32, ptr addrspace(2) %p1, align 4
   %bw1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i64 1
   %bw = load i32, ptr addrspace(2) %bw1, align 4
@@ -132,29 +157,33 @@ entry:
   %rot = load i32, ptr addrspace(2) %ro1, align 4
   %fl1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i64 3
   %flags = load i32, ptr addrspace(2) %fl1, align 4
-  %x = extractelement <2 x i32> %gid, i64 0
-  %y = extractelement <2 x i32> %gid, i64 1
-  %inx = icmp ult i32 %x, %w
-  %iny = icmp ult i32 %y, %h
+  %sx = extractelement <2 x i32> %gid, i64 0
+  %sy = extractelement <2 x i32> %gid, i64 1
+  %inx = icmp ult i32 %sx, %pw
+  %iny = icmp ult i32 %sy, %ph
   %in = and i1 %inx, %iny
   br i1 %in, label %body, label %done
 
 body:
   %mxc = sub i32 %w, 1
-  %mx = sub i32 %mxc, %x
+  %mx = sub i32 %mxc, %sx
+  %mxsy = sub i32 %mxc, %sy
   %myc = sub i32 %h, 1
-  %my = sub i32 %myc, %y
+  %mysx = sub i32 %myc, %sx
+  %mysy = sub i32 %myc, %sy
   %is1 = icmp eq i32 %rot, 1
   %is2 = icmp eq i32 %rot, 2
   %is3 = icmp eq i32 %rot, 3
-  %sx_3 = select i1 %is3, i32 %y, i32 %my
-  %sx_2 = select i1 %is2, i32 %mx, i32 %sx_3
-  %sx = select i1 %is1, i32 %my, i32 %sx_2
-  %sy_3 = select i1 %is3, i32 %mx, i32 %x
-  %sy_2 = select i1 %is2, i32 %my, i32 %sy_3
-  %sy = select i1 %is1, i32 %x, i32 %sy_2
+  %x_3 = select i1 %is3, i32 %mxsy, i32 %sy
+  %x_2 = select i1 %is2, i32 %mx, i32 %x_3
+  %x = select i1 %is1, i32 %sy, i32 %x_2
+  %y_3 = select i1 %is3, i32 %sx, i32 %mysx
+  %y_2 = select i1 %is2, i32 %mysy, i32 %y_3
+  %y = select i1 %is1, i32 %mysx, i32 %y_2
+  %c0 = insertelement <2 x i32> undef, i32 %x, i64 0
+  %coord = insertelement <2 x i32> %c0, i32 %y, i64 1
   %smp = tail call ptr addrspace(2) @air.get_read_sampler()
-  %rd = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* nocapture %tex, ptr addrspace(2) %smp, <2 x i32> %gid, <2 x i32> zeroinitializer, i32 0, i32 1) #3
+  %rd = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* nocapture %tex, ptr addrspace(2) %smp, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1) #3
   %v = extractvalue { <4 x float>, i8 } %rd, 0
   %rf = extractelement <4 x float> %v, i64 0
   %gf = extractelement <4 x float> %v, i64 1
@@ -258,34 +287,42 @@ entry:
   %w = load i32, ptr addrspace(2) %p0, align 4
   %h1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 1
   %h = load i32, ptr addrspace(2) %h1, align 4
+  %pw1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 2
+  %pw = load i32, ptr addrspace(2) %pw1, align 4
+  %ph1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 3
+  %ph = load i32, ptr addrspace(2) %ph1, align 4
   %rw1 = load i32, ptr addrspace(2) %p1, align 4
   %bw1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i64 1
   %bw = load i32, ptr addrspace(2) %bw1, align 4
   %ro1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i64 2
   %rot = load i32, ptr addrspace(2) %ro1, align 4
-  %x = extractelement <2 x i32> %gid, i64 0
-  %y = extractelement <2 x i32> %gid, i64 1
-  %inx = icmp ult i32 %x, %w
-  %iny = icmp ult i32 %y, %h
+  %sx = extractelement <2 x i32> %gid, i64 0
+  %sy = extractelement <2 x i32> %gid, i64 1
+  %inx = icmp ult i32 %sx, %pw
+  %iny = icmp ult i32 %sy, %ph
   %in = and i1 %inx, %iny
   br i1 %in, label %body, label %done
 
 body:
   %mxc = sub i32 %w, 1
-  %mx = sub i32 %mxc, %x
+  %mx = sub i32 %mxc, %sx
+  %mxsy = sub i32 %mxc, %sy
   %myc = sub i32 %h, 1
-  %my = sub i32 %myc, %y
+  %mysx = sub i32 %myc, %sx
+  %mysy = sub i32 %myc, %sy
   %is1 = icmp eq i32 %rot, 1
   %is2 = icmp eq i32 %rot, 2
   %is3 = icmp eq i32 %rot, 3
-  %sx_3 = select i1 %is3, i32 %y, i32 %my
-  %sx_2 = select i1 %is2, i32 %mx, i32 %sx_3
-  %sx = select i1 %is1, i32 %my, i32 %sx_2
-  %sy_3 = select i1 %is3, i32 %mx, i32 %x
-  %sy_2 = select i1 %is2, i32 %my, i32 %sy_3
-  %sy = select i1 %is1, i32 %x, i32 %sy_2
+  %x_3 = select i1 %is3, i32 %mxsy, i32 %sy
+  %x_2 = select i1 %is2, i32 %mx, i32 %x_3
+  %x = select i1 %is1, i32 %sy, i32 %x_2
+  %y_3 = select i1 %is3, i32 %sx, i32 %mysx
+  %y_2 = select i1 %is2, i32 %mysy, i32 %y_3
+  %y = select i1 %is1, i32 %mysx, i32 %y_2
+  %c0 = insertelement <2 x i32> undef, i32 %x, i64 0
+  %coord = insertelement <2 x i32> %c0, i32 %y, i64 1
   %smp = tail call ptr addrspace(2) @air.get_read_sampler()
-  %rd = tail call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(%struct._texture_2d_t addrspace(1)* nocapture %tex, ptr addrspace(2) %smp, <2 x i32> %gid, <2 x i32> zeroinitializer, i32 0, i32 1) #3
+  %rd = tail call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(%struct._texture_2d_t addrspace(1)* nocapture %tex, ptr addrspace(2) %smp, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1) #3
   %v = extractvalue { <4 x i32>, i8 } %rd, 0
   %pix = extractelement <4 x i32> %v, i64 0
   %sx64 = zext i32 %sx to i64
@@ -301,6 +338,119 @@ body:
 
 done:
   ret void
+}
+
+
+; Graphics `rotate_in` for the common unorm F32 path: instead of a compute kernel writing the
+; shadow through a storage image (`SHADER_WRITE`, which disables A650 UBWC), a full-screen
+; triangle rasterizes the shadow as a render target. The vertex function covers the whole
+; attachment with three vertices; `rotate_in_fragment_f32` samples the physical plane texture at
+; the same rotated coordinate as `rotate_in_f32` and returns the texel's unorm value. Its render
+; target is the shadow itself (`BGRA8Unorm` or `RGBA8Unorm`), so the bit image the pass writes is
+; the same one `rotate_in_f32` wrote, without `VK_IMAGE_USAGE_STORAGE_BIT`.
+; `rotate_out_fragment_f32` is the other half of that pair: a full-screen triangle over the
+; physical plane render target samples the logical shadow at the inverse-mapped coordinate and
+; returns the texel, so the RB writes the linear IOSurface directly.
+define <{ <4 x float> }> @rotate_in_vertex(i32 noundef %vid) local_unnamed_addr #0 {
+entry:
+  %is1 = icmp eq i32 %vid, 1
+  %is2 = icmp eq i32 %vid, 2
+  %x = select i1 %is1, float 3.000000e+00, float -1.000000e+00
+  %y = select i1 %is2, float 3.000000e+00, float -1.000000e+00
+  %v0 = insertelement <4 x float> undef, float %x, i64 0
+  %v1 = insertelement <4 x float> %v0, float %y, i64 1
+  %v2 = insertelement <4 x float> %v1, float 0.000000e+00, i64 2
+  %v3 = insertelement <4 x float> %v2, float 1.000000e+00, i64 3
+  %r = insertvalue <{ <4 x float> }> undef, <4 x float> %v3, 0
+  ret <{ <4 x float> }> %r
+}
+
+define <4 x float> @rotate_in_fragment_f32(<4 x float> %position, %struct._texture_2d_t addrspace(1)* nocapture %phys_tex, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p0, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p1) local_unnamed_addr #0 {
+entry:
+  %w = load i32, ptr addrspace(2) %p0, align 4
+  %h1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 1
+  %h = load i32, ptr addrspace(2) %h1, align 4
+  %ro1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i64 2
+  %rot = load i32, ptr addrspace(2) %ro1, align 4
+  %xpos = extractelement <4 x float> %position, i64 0
+  %ypos = extractelement <4 x float> %position, i64 1
+  %x = fptoui float %xpos to i32
+  %y = fptoui float %ypos to i32
+  %inx = icmp ult i32 %x, %w
+  %iny = icmp ult i32 %y, %h
+  %in = and i1 %inx, %iny
+  br i1 %in, label %body, label %done
+
+body:
+  %mxc = sub i32 %w, 1
+  %mx = sub i32 %mxc, %x
+  %myc = sub i32 %h, 1
+  %my = sub i32 %myc, %y
+  %is1 = icmp eq i32 %rot, 1
+  %is2 = icmp eq i32 %rot, 2
+  %is3 = icmp eq i32 %rot, 3
+  %sx_3 = select i1 %is3, i32 %y, i32 %y
+  %sx_2 = select i1 %is2, i32 %mx, i32 %sx_3
+  %sx = select i1 %is1, i32 %my, i32 %sx_2
+  %sy_3 = select i1 %is3, i32 %mx, i32 %x
+  %sy_2 = select i1 %is2, i32 %my, i32 %sy_3
+  %sy = select i1 %is1, i32 %x, i32 %sy_2
+  %c0 = insertelement <2 x i32> undef, i32 %sx, i64 0
+  %coord = insertelement <2 x i32> %c0, i32 %sy, i64 1
+  %smp = tail call ptr addrspace(2) @air.get_read_sampler()
+  %rd = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* nocapture %phys_tex, ptr addrspace(2) %smp, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1) #3
+  %v = extractvalue { <4 x float>, i8 } %rd, 0
+  ret <4 x float> %v
+
+done:
+  ret <4 x float> zeroinitializer
+}
+
+define <4 x float> @rotate_out_fragment_f32(<4 x float> %position, %struct._texture_2d_t addrspace(1)* nocapture %shadow_tex, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p0, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p1) local_unnamed_addr #0 {
+entry:
+  %w = load i32, ptr addrspace(2) %p0, align 4
+  %h1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 1
+  %h = load i32, ptr addrspace(2) %h1, align 4
+  %pw1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 2
+  %pw = load i32, ptr addrspace(2) %pw1, align 4
+  %ph1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 3
+  %ph = load i32, ptr addrspace(2) %ph1, align 4
+  %ro1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i64 2
+  %rot = load i32, ptr addrspace(2) %ro1, align 4
+  %sxpos = extractelement <4 x float> %position, i64 0
+  %sypos = extractelement <4 x float> %position, i64 1
+  %sx = fptoui float %sxpos to i32
+  %sy = fptoui float %sypos to i32
+  %inx = icmp ult i32 %sx, %pw
+  %iny = icmp ult i32 %sy, %ph
+  %in = and i1 %inx, %iny
+  br i1 %in, label %body, label %done
+
+body:
+  %mxc = sub i32 %w, 1
+  %mx = sub i32 %mxc, %sx
+  %mxsy = sub i32 %mxc, %sy
+  %myc = sub i32 %h, 1
+  %mysx = sub i32 %myc, %sx
+  %mysy = sub i32 %myc, %sy
+  %is1 = icmp eq i32 %rot, 1
+  %is2 = icmp eq i32 %rot, 2
+  %is3 = icmp eq i32 %rot, 3
+  %x_3 = select i1 %is3, i32 %mxsy, i32 %sy
+  %x_2 = select i1 %is2, i32 %mx, i32 %x_3
+  %x = select i1 %is1, i32 %sy, i32 %x_2
+  %y_3 = select i1 %is3, i32 %sx, i32 %mysx
+  %y_2 = select i1 %is2, i32 %mysy, i32 %y_3
+  %y = select i1 %is1, i32 %mysx, i32 %y_2
+  %c0 = insertelement <2 x i32> undef, i32 %x, i64 0
+  %coord = insertelement <2 x i32> %c0, i32 %y, i64 1
+  %smp = tail call ptr addrspace(2) @air.get_read_sampler()
+  %rd = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* nocapture %shadow_tex, ptr addrspace(2) %smp, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1) #3
+  %v = extractvalue { <4 x float>, i8 } %rd, 0
+  ret <4 x float> %v
+
+done:
+  ret <4 x float> zeroinitializer
 }
 
 ; Function Attrs: mustprogress nounwind willreturn
@@ -328,6 +478,8 @@ attributes #3 = { argmemonly nounwind willreturn }
 
 !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
 !air.kernel = !{!9, !19, !29, !39}
+!air.vertex = !{!42}
+!air.fragment = !{!50, !58}
 !air.compile_options = !{!17, !18}
 !llvm.ident = !{!16}
 !air.version = !{!15}
@@ -369,3 +521,19 @@ attributes #3 = { argmemonly nounwind willreturn }
 !39 = !{ptr @rotate_out_u32, !10, !40}
 !40 = !{!12, !13, !20, !41, !22}
 !41 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint, read>", !"air.arg_name", !"tex"}
+!42 = !{ptr @rotate_in_vertex, !43, !45}
+!43 = !{!44}
+!44 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!45 = !{!46}
+!46 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
+!50 = !{ptr @rotate_in_fragment_f32, !51, !53}
+!51 = !{!52}
+!52 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+!53 = !{!54, !55, !56, !57}
+!55 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, read>", !"air.arg_name", !"phys_tex"}
+!56 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"p0"}
+!57 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"p1"}
+!54 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!58 = !{ptr @rotate_out_fragment_f32, !51, !59}
+!59 = !{!54, !60, !56, !57}
+!60 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, read>", !"air.arg_name", !"shadow_tex"}
