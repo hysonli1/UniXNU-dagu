@@ -284,6 +284,20 @@ public:
      * 不再有 `getRetainCount() > 1` 作为释放门禁。 */
     Result Free(UINT64 handle, const VOID *owner = nullptr);
 
+    /* ---- v120（Wave 3-T1）：非阻塞 BoFree 的 per-BO fence 锁存与安全守卫 ----
+     * 在 arena 锁内判定这笔 BO 现在能不能安全拆表/释放，是 BoFree 非阻塞化的唯一判据：
+     *   - 未找到 / owner 不匹配 → Argument；
+     *   - 从未映射（mapped == false，如 darwin_map_failure 新建 BO）→ 允许立即释放；
+     *   - clientLastFence 与 free_fence 都为 0 → 没有在途 GPU 工作，允许释放；
+     *   - need = (free_fence != 0) ? free_fence : clientLastFence；若 fence 已知且
+     *     retiredFence >= need → 允许释放；
+     *   - 否则：首次遇到时把 clientLastFence 锁存进 free_fence（防止后续新帧把
+     *     clientLastFence 推高而饿死这笔 BO），返回 Busy，调用方必须立刻重试而非阻塞。
+     * 成功返回时 `*outNeedFence` 写入本 BO 所需的退休 fence（无 fence 需求时为 0）。 */
+    Result CheckOrLatchFree(UINT64 handle, const VOID *owner, UINT32 clientLastFence,
+                            BOOL fenceKnown, UINT32 retiredFence, UINT32 *outNeedFence);
+
+
     /* ---- 归属与关闭回收（GAP-07 / FL-06；G2：归属粒度 = 连接实例）----
      *
      * 归属**不能按 pid**。fl36 真机实证（gen/bootlog/boot-fl36-20261204-2100/
@@ -476,6 +490,15 @@ private:
         UINT64 handle = 0;      /* 0 = 空槽 */
         UINT32 token = 0;       /* CPU 映射 token（slot + 1） */
         UINT64 iova = 0;        /* 0 = 未映射 */
+
+        /* v120：是否曾成功映射进 GPU（Map 成功时锁存 1，Unmap 不清零；只在清槽/新条目
+         * 时归零）。free_fence 判定用它区分“从未映射”（如 darwin_map_failure 新建 BO
+         * 未映射即释放）与“映射过、GPU 可能访问过”——后者必须等 fence 退休。 */
+        bool   mapped = false;
+        /* v120：首次 BoFree 判定需要等待时锁存的 retirement fence（0 = 未锁存）。
+         * 锁存后不再被新的 clientLastFence 覆盖，保证这笔 BO 不会因后续帧推进
+         * clientLastFence 而永远等不到 retired >= need。 */
+        UINT32 free_fence = 0;
         /* GAP-22 Phase 2：这笔 BO 映射在哪个 VM 的地址空间里（默认 kKernelVm =
          * 无 VM 语义的后端/内核窗）。Unmap 必须带着它走 UnmapVm，否则会去拆
          * 另一张（甚至已经不存在的）页表。 */

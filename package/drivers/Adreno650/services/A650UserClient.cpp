@@ -236,11 +236,12 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
      * 任何失败返回路径都必须自己 `release()`，否则引用计数泄漏。 */
     IOMemoryDescriptor *md = nullptr;
     BOOL bo_wc = false;
-    if (gArena.DescriptorForToken(type, &md, &bo_wc, this) != Result::Ok || !md) {
+    const Result dr = gArena.DescriptorForToken(type, &md, &bo_wc, this);
+    if (dr != Result::Ok || !md) {
         LOG_ERROR(TAG_GPU, GPU_PUBLISH,
             "clientMemoryForType type=%u: no leased BO for this connection (owner=%p)\n",
             type, (const void *)this);
-        return kIOReturnBadArgument;
+        return dr == Result::Busy ? kIOReturnBusy : kIOReturnBadArgument;
     }
 
     /* ★ 不再强行 `|= kIOMapInhibitCache`（2026-12-04，GAP-10 实验）。
@@ -855,7 +856,7 @@ IOReturn AGXDeviceUserClient::SubmitCore(IOExternalMethodArguments *args, const 
          * v116：把"这一笔写了哪些 BO 的哪些页"登记进退休环。非 manifest 提交（或写条目
          * 超过环槽上限）记成 full_acquire，退休时退回全量 —— 正确性优先。 */
         RecordSubmittedJob(done, this, manifest_complete, accesses, access_count);
-        lastFence_ = done;
+        __atomic_store_n(&lastFence_, done, __ATOMIC_RELEASE);
         const UINT32 sc = ++submits_;
         if (sc == 1 || sc == 2 || sc == 4 || sc == 8 || sc == 16 || sc == 32 || (sc % 64u) == 0u) {
             LOG_DEBUG(TAG_GPU, GPU_CLIENT, "Submit pid=%d slot=%u count=%u ibs=%u fence=%u\n",
@@ -1035,6 +1036,7 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
          * eff_wb == 0 时，A650BoArena::Map 会标记 needs_cache_maint 并在映射前清刷 CPU D-cache。 */
         const Result r = gArena.Map(in->handle, in->iova, eff_perms, eff_wb, eff_share, this,
                                     win_start, win_bytes, vmId_);
+        if (r == Result::Busy) return kIOReturnBusy;
         if (r != Result::Ok) return kIOReturnBadArgument;
         /* ---- 插件窗口用量峰值（v110）----
          * 客户端自选 iova，所以我们只能在 Map 成功后才知道它用到哪：peak =
@@ -1059,47 +1061,48 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
     case abi::kMethodBoFree: {
         ClientSpan spTrace(0x04u);   /* 0x04 BoFree：arg0 = 释放结果码 */
         DAGU_ABI_IN(0, abi::BoFree, in);
-        /* Result::Busy = 用户态映射还活着，物理页暂时不能回收（防 UAF）。这**不是**客户端的
-         * 错误，必须回 kIOReturnBusy：Turnip 的 BoFree 只把 kIOReturnBusy 当"稍后重试"
-         * （tu_knl_darwin.cc:752-753 → VK_NOT_READY，再由 :956-958 的 reap 重排），
-         * 其它任何错误码都会走 :754 的 vk_device_set_lost("deferred BoFree failed")。
-         * 之前这里返回 BadArgument，等于把一次正常的延迟释放升级成设备丢失。 */
-        /* 红线 #4（BO 生命周期）：异步提交后 GPU 可能仍在读/写这个 BO。先在 2 个地方
-         * 建一道闸：① 本连接最后一个提交还没 retire 就先等 100 ms；② 等不到就拒绘
-         * 释放（kIOReturnBusy）。启动/关闭路径真正的后盾是 waitPendingWork 的 2 s 等待。
-         * 为什么不直接放行：拆 PTE 后 CP 再取指 = SMMU TF，通常是不可恢复的 CP hang。 */
-        if (GpuCp *cp = ServiceCp()) {
-            if (lastFence_) {
-                UINT32 issued = 0, retired = 0;
-                const BOOL known = cp->FenceProgress(&issued, &retired);
-                /* 组 4：CP 已中毒（异步停滞熔断 / 环判据故障 / WPTR fenced 打不出去）
-                 * ⇒ 这个 fence **永远不会** retire。继续回 kIOReturnBusy 只会让
-                 * Turnip 无限重试，而每次重试都建在同一个死 fence 上：BO 不回收、
-                 * wired 页与用户态映射一起泄漏（真机是越跑越瘦、最后 OOM）。
-                 * 直接回错误让调用方走 vk_device_set_lost → 重建设备。 */
-                if (cp->IsPoisoned()) {
-                    LOG_ERROR(TAG_GPU, GPU_BO,
-                              "BoFree refused: CP poisoned, fence %u will never retire (retired=%u)\n",
-                              lastFence_, retired);
-                    return kIOReturnError;
-                }
-                if (!known || retired < lastFence_) {
-                    if (cp->WaitFenceTimeout(lastFence_, 100000000ull) != Result::Ok) {
-                        /* 等超时也可能是"这一刻刚熔断"：再查一次，别再回 Busy。 */
-                        if (cp->IsPoisoned()) {
-                            LOG_ERROR(TAG_GPU, GPU_BO,
-                                      "BoFree refused: CP poisoned after the wait, "
-                                      "fence %u will never retire (retired=%u)\n",
-                                      lastFence_, retired);
-                            return kIOReturnError;
-                        }
-                        LOG_ERROR(TAG_GPU, GPU_BO,
-                                  "BoFree deferred: last fence %u still in flight (retired=%u known=%u)\n",
-                                  lastFence_, retired, known ? 1u : 0u);
-                        return kIOReturnBusy;
-                    }
-                }
-            }
+        /* v120（Wave 3-T1）：**零阻塞** BoFree。
+         * 旧实现每次 BoFree 都 WaitFenceTimeout(lastFence_, 100 ms)，真机 trace 里
+         * BoFree 257–395 ms 的尖峰与 100 ms 超时一一对应；它阻塞 Turnip 的
+         * retire->lock，连带拖慢同一把锁下的 BoAlloc。
+         * 现在只用 FenceProgress 读一次进度，若 GPU 尚未退休到本 BO 所需 fence，
+         * 由 CheckOrLatchFree 锁存 per-BO free_fence 并立刻返回 kIOReturnBusy；
+         * Turnip 的 darwin_release_native 明确把 Busy 处理为 VK_NOT_READY，保留
+         * BO 记录与 IOVA 到下一轮 sweep 重试。绝不在这里等待、绝不拆表。 */
+        GpuCp *const cp = ServiceCp();
+        if (cp && cp->IsPoisoned()) {
+            /* 组 4：CP 已中毒（异步停滞熔断 / 环判据故障 / WPTR fenced 打不出去）
+             * ⇒ fence 永远不会 retire。继续回 Busy 只会让 Turnip 无限重试、BO 与
+             * wired 页一起泄漏（越跑越瘦、最后 OOM）；直接回错误让调用方走
+             * vk_device_set_lost → 重建设备。 */
+            LOG_ERROR(TAG_GPU, GPU_BO,
+                      "BoFree refused: CP poisoned, fence %u will never retire\n",
+                      lastFence_);
+            return kIOReturnError;
+        }
+        UINT32 issued = 0, retired = 0;
+        BOOL known = false;
+        if (cp) {
+            /* 同时取环上最新 issued 与 retired：防止 SubmitIbsVm 已发出新 fence 但
+             * lastFence_ 尚未回写时，并发 BoFree 误用旧 lastFence_ 提前拆表。 */
+            known = cp->FenceProgress(&issued, &retired);
+        }
+        const UINT32 curLast = __atomic_load_n(&lastFence_, __ATOMIC_ACQUIRE);
+        const UINT32 safeFence = (known && issued > curLast) ? issued : curLast;
+        UINT32 needFence = 0;
+        const Result guard = gArena.CheckOrLatchFree(in->handle, this, safeFence, known,
+                                                     retired, &needFence);
+        if (guard == Result::Argument) {
+            spTrace.Arg((UINT64)(UINT32)guard);
+            return kIOReturnBadArgument;
+        }
+        if (guard == Result::Busy) {
+            /* 非阻塞：锁存 free_fence 后立刻返回 Busy，绝不 WaitFenceTimeout。 */
+            LOG_DEBUG(TAG_GPU, GPU_BO,
+                      "BoFree deferred: handle=0x%llx need=%u retired=%u known=%u\n",
+                      (unsigned long long)in->handle, needFence, retired, known ? 1u : 0u);
+            spTrace.Arg((UINT64)(UINT32)guard);
+            return kIOReturnBusy;
         }
         const Result r = gArena.Free(in->handle, this);
         spTrace.Arg((UINT64)(UINT32)r);
@@ -1308,7 +1311,15 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
          * :802-827 的 mapping_leases）。Lease 在 arena 锁内一次做完归属 / !imported /
          * descriptor 存在 / !unreleasable / 计数上限 五道校验，并返回 token = slot + 1。
          * clientMemoryForType 只认"有租约"的 token —— 光知道 token 不再能拿到映射。 */
-        if (gArena.Lease(in->handle, &token, this) != Result::Ok) {
+        const Result lease = gArena.Lease(in->handle, &token, this);
+        if (lease != Result::Ok) {
+            if (lease == Result::Busy) {
+                /* v120：BO 已进入待释放态（free_fence 已锁存）→ 拒绝再次映射。 */
+                LOG_DEBUG(TAG_GPU, GPU_BO,
+                    "BoCpuMap deferred (BO pending free): handle=0x%llx owner=%p\n",
+                    (unsigned long long)in->handle, (const void *)this);
+                return kIOReturnBusy;
+            }
             LOG_ERROR(TAG_GPU, GPU_BO,
                 "BoCpuMap refused (no lease): handle=0x%llx owner=%p\n",
                 (unsigned long long)in->handle, (const void *)this);

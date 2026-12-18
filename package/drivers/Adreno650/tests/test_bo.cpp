@@ -1196,6 +1196,108 @@ static BOOL PagesUncachedMixedHook(UINT64 pa, UINT64 bytes, UINT32 *attr_out)
  *   ④ 混合页（尾页可缓存）⇒ fail-closed 判 owner_uncached=false、照常维护；
  *   ⑤ 额外：全部页落在内核 DRAM 之外（固件帧缓冲形态）⇒ 同②，免维护。
  * 收尾必须把钩子与开关都还原，否则后面（以及重跑）所有用例都会被污染。 */
+/* ---- 组：v120 BoFree 非阻塞状态机（per-BO free_fence 锁存与安全守卫）----
+ * 真机 trace 中 BoFree 257–395 ms 的尖峰来自 100 ms WaitFenceTimeout 阻塞 Turnip
+ * 的 retire->lock，连带拖慢同一把锁下的 BoAlloc。BoFree 现在只做零阻塞判定：
+ *   - 从未映射（darwin_map_failure）→ 直接放行；
+ *   - 映射过且 retired < need → 首次锁存 free_fence=clientLastFence，返回 Busy；
+ *   - 后续帧抬高 clientLastFence 不得饿死已锁存的 BO（retired >= free_fence 即放行）；
+ *   - free_fence 锁存后 Map / CpuMap(Lease) 必须拒绝（Busy），防止重新映进 GPU；
+ *   - 连接断开清理（ReleaseAllFor）不受 free_fence 阻挡。 */
+static VOID A650BoArenaFreeFenceStateMachine()
+{
+    static int owner;
+    static int other;
+    static int fakeDescriptor;
+    ReentrantSmmu smmu;
+    A650BoArena arena;
+    Check(arena.Init(&smmu) == Result::Ok, "free-fence arena ready");
+
+    UINT32 need = 0;
+    UINT32 tok = 0;
+    const UINT64 va = A650BoArena::kBoWindowIova + 0x30000;
+
+    /* 未找到 / 归属不匹配 → Argument。 */
+    Check(arena.CheckOrLatchFree(1, &owner, 100, true, 0, &need) == Result::Argument,
+          "free-fence: unknown handle refused");
+    UINT64 unmapped = 0;
+    Check(arena.SeedHostTestEntry(0x1000, &owner, &unmapped) == Result::Ok,
+          "free-fence: seed an unmapped BO");
+    Check(arena.CheckOrLatchFree(unmapped, &other, 100, true, 0, &need) == Result::Argument,
+          "free-fence: owner mismatch refused");
+
+    /* 1) 未映射 BO：即使 retired < clientLastFence 也立即可释放（darwin_map_failure）。 */
+    need = 0xdeadbeefu;
+    Check(arena.CheckOrLatchFree(unmapped, &owner, 100, true, 0, &need) == Result::Ok,
+          "free-fence: never-mapped BO is freed immediately despite retired < lastFence");
+    Check(arena.Free(unmapped, &owner) == Result::Ok,
+          "free-fence: never-mapped BO frees cleanly");
+    Check(arena.Live() == 0, "free-fence: arena empty after the unmapped case");
+
+    /* 2) 已映射 BO：首次 BoFree 时 retired < lastFence → 锁存 free_fence=lastFence 并 Busy。 */
+    UINT64 h = 0;
+    Check(arena.SeedHostTestEntry(0x2000, &owner, &h) == Result::Ok,
+          "free-fence: seed a mapped BO");
+    Check(arena.Map(h, va, 3, 1, 3, &owner) == Result::Ok, "free-fence: BO maps into GPU");
+    need = 0;
+    Check(arena.CheckOrLatchFree(h, &owner, 100, true, 0, &need) == Result::Busy,
+          "free-fence: mapped BO is deferred while retired < lastFence");
+    Check(need == 100u, "free-fence: need reports the client's last fence");
+    Check(arena.Live() == 1, "free-fence: BO entry is kept after deferral");
+
+    /* 3) 后续提交把 clientLastFence 推到 105，retired=100 已 >= free_fence=100
+     *    （即使 retired < clientLastFence）→ 第二次 BoFree 立即 Ok，无饥饿。 */
+    need = 0;
+    Check(arena.CheckOrLatchFree(h, &owner, 105, true, 100, &need) == Result::Ok,
+          "free-fence: retired >= latched free_fence releases despite newer clientLastFence");
+    Check(need == 100u, "free-fence: need stays pinned to the latched free_fence");
+    Check(arena.Free(h, &owner) == Result::Ok,
+          "free-fence: BO frees once retired reaches free_fence");
+    Check(arena.Live() == 0, "free-fence: arena empty after the first state machine");
+
+    /* 4) free_fence 锁存后，Map / CpuMap(Lease) 必须被拒为 Busy。 */
+    UINT64 gpu = 0;
+    Check(arena.SeedHostTestEntry(0x2000, &owner, &gpu, &fakeDescriptor) == Result::Ok,
+          "free-fence: seed a BO with an owning descriptor");
+    Check(arena.Map(gpu, va + 0x10000, 3, 1, 3, &owner) == Result::Ok,
+          "free-fence: BO maps before deferral");
+    Check(arena.CheckOrLatchFree(gpu, &owner, 200, true, 150, &need) == Result::Busy,
+          "free-fence: retired 150 < lastFence 200 latches free_fence=200");
+    Check(need == 200u, "free-fence: need is 200 after latching");
+    const UINT32 mapsBefore = smmu.maps;
+    Check(arena.Map(gpu, va + 0x20000, 1, 1, 3, &owner) == Result::Busy,
+          "free-fence: Map is refused with Busy for a BO pending free");
+    Check(arena.Lease(gpu, &tok, &owner) == Result::Busy,
+          "free-fence: CpuMap/Lease is refused with Busy for a BO pending free");
+    Check(smmu.maps == mapsBefore, "free-fence: refused Map never reaches the SMMU");
+
+    /* 5) retired < free_fence 时重复 BoFree：新 clientLastFence 不得覆盖 free_fence，
+     *    仍持续 Busy；直到 retired >= free_fence 才放行（此时 clientLastFence 远高于 free_fence）。 */
+    need = 0;
+    Check(arena.CheckOrLatchFree(gpu, &owner, 500, true, 199, &need) == Result::Busy,
+          "free-fence: repeated BoFree below free_fence stays Busy");
+    Check(need == 200u, "free-fence: free_fence is not overwritten by a newer clientLastFence");
+    need = 0;
+    Check(arena.CheckOrLatchFree(gpu, &owner, 500, true, 200, &need) == Result::Ok,
+          "free-fence: retired == free_fence releases even while retired < clientLastFence");
+    Check(need == 200u, "free-fence: need is still the latched 200");
+    Check(arena.Free(gpu, &owner) == Result::Ok,
+          "free-fence: BO frees after the repeated-deferral case");
+    Check(arena.Live() == 0, "free-fence: arena empty after the guard checks");
+
+    /* 6) 连接断开清理路径（ReleaseAllFor）不受 free_fence 阻挡。 */
+    UINT64 closing = 0;
+    Check(arena.SeedHostTestEntry(0x1000, &owner, &closing) == Result::Ok,
+          "free-fence: seed a closing BO");
+    Check(arena.Map(closing, va + 0x30000, 3, 1, 3, &owner) == Result::Ok,
+          "free-fence: closing BO maps");
+    Check(arena.CheckOrLatchFree(closing, &owner, 300, true, 0, &need) == Result::Busy,
+          "free-fence: closing BO latches free_fence=300");
+    Check(arena.ReleaseAllFor(&owner, 58) == 1,
+          "free-fence: ReleaseAllFor reclaims a pending-free BO on client close");
+    Check(arena.Live() == 0, "free-fence: arena empty after the close path");
+}
+
 static VOID V119OwnerUncachedGate()
 {
     static const UINT8 owner_storage = 0x7Cu;
@@ -1371,4 +1473,6 @@ VOID RunBoTests()
     A650BoArenaScopedKeepCleanTag();
     A650BoArenaScopedTrace();
     V119OwnerUncachedGate();
+
+    A650BoArenaFreeFenceStateMachine();
 }
