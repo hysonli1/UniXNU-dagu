@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SM8250-AC EPSS CPU-frequency driver for dagu (Xiaomi Pad 5 Pro 12.4).
 //
-// Two exports, both plain C so the archive can be linked into the kernel without C++ mangling:
+// Three exports, all plain C so the archive can be linked into the kernel without C++ mangling:
 //
 //   dagu_epss_init()            maps the three EPSS windows, decodes the LUTs, records the boot
 //                               index/clock of every cluster, publishes the per-core frequency and
@@ -10,21 +10,28 @@
 //                               dagu_power_halt_restart_init() (package/Power/DaguPlatformReset.cpp),
 //                               the zero-constructor TU the board glue always runs.
 //
-//   dagu_epss_handle_command()  the `cpu.*` console family (cpu.help / cpu.freq / cpu.lut), in the
-//                               same shape as dagu_sensors_handle_command and
+//   dagu_epss_handle_command()  the `cpu.*` console family (cpu.help / cpu.freq / cpu.load /
+//                               cpu.lut), in the same shape as dagu_sensors_handle_command and
 //                               dagu_audio_handle_command: the console in package/UsbDagu weak-imports
 //                               it, so a build without this archive still answers `help` unchanged.
+//
+//   dagu_epss_sample_cpu_load() read-only per-CPU utilization sampler: reads XNU's cumulative
+//                               scheduler tick counters for CPU0..7, differences them against the
+//                               previous snapshot (DaguEpssCore.h's dagu_cpu_load_step), updates
+//                               `cpu.<0..7>.busy_pct` (DETAIL) and says whether this call produced
+//                               a valid sample (the first call only records the baseline).
 //
 // The decision half -- LUT decode, cap selection, the core_count reconcile, vote/restore -- lives in
 // DaguEpssCore.h, which has no IOKit in it and is covered by package/Performance/epss/tests. This
 // header carries what the kernel side, the console and the monitor have to agree on, and it
-// deliberately includes nothing but "types.h" and "hwmonitor/HWMonitor.h" so including it can never
-// drag IOKit into a caller that does not want it.
+// deliberately includes only "types.h", "DaguEpssCore.h" (pure C++, no IOKit) and
+// "hwmonitor/HWMonitor.h" so including it can never drag IOKit into a caller that does not want it.
 #ifndef DAGU_EPSS_H
 #define DAGU_EPSS_H
 
 #include "types.h"
 
+#include "DaguEpssCore.h"
 #include "hwmonitor/HWMonitor.h"
 
 // The boot argument, `dagu-epss` (board.toml pins it to 1 on this board). 0 = probe only: the three
@@ -37,6 +44,9 @@
 // geometry is, exactly like /sys/devices/system/cpu/cpuN on Linux.
 #define DAGU_EPSS_CPU_COUNT 8u
 
+static_assert(DAGU_EPSS_CPU_COUNT == DAGU_CPU_LOAD_CORE_COUNT,
+              "EPSS monitor slots and the CPU-load sampler must agree on the core count");
+
 // Idempotent. Returns after the probe and, in modes 1..3, after the clusters were moved and verified.
 extern "C" VOID dagu_epss_init(VOID);
 
@@ -46,15 +56,26 @@ extern "C" BOOL dagu_epss_handle_command(const CHAR8 *cmd,
                                          VOID (*emit)(VOID *ctx, const CHAR8 *str),
                                          VOID *ctx);
 
+// Read-only per-CPU busy sampler. Reads the eight logical CPUs' cumulative (user, system, idle,
+// nice) ticks from XNU's `processor_array` / `processor_cpu_load_info()`, feeds them to
+// dagu_cpu_load_step() and copies the result to `out` (which must not be null). The first call
+// records the baseline and returns true with out->valid == false (all percentages zero); the next
+// call differences against that baseline and returns true with out->valid == true. A valid sample
+// also publishes `cpu.<0..7>.busy_pct`. Returns false only when `out` is null, another sampler is
+// in flight, or the core count is unusable -- `out` is cleared in that case. Never writes hardware.
+extern "C" BOOL dagu_epss_sample_cpu_load(DaguCpuLoadSample *out);
+
 // ---------------------------------------------------------------------------------------------
 // HWMonitor publication.
 //
 // HWMonitor (package/Common/hwmonitor) is the one place consumers read telemetry from -- HUD, the
 // USB console and the runtime sysctls all go through it -- so this driver exposes no getter of its
-// own. It registers sixteen value slots once and then publishes into them:
+// own. It registers twenty-four value slots once and then publishes into them:
 //
 //   cpu.<0..7>.freq_mhz   group "cpu", unit "MHz", HW_MON_U64, BASIC   that core's cluster MHz
 //   cpu.<0..7>.domain     group "cpu", unit "",    HW_MON_U64, DETAIL  that core's EPSS cluster
+//   cpu.<0..7>.busy_pct   group "cpu", unit "%",   HW_MON_U64, DETAIL  that core's busy% over the
+//                                                                      last sampler window
 //
 // They are Push slots, not Pull callbacks: a read returns the value of the last publish instead of
 // taking its own MMIO sample, which is what makes a frequency change visible to every reader at the
@@ -75,6 +96,7 @@ extern "C" BOOL dagu_epss_handle_command(const CHAR8 *cmd,
 typedef struct DaguEpssMonHandles {
     HwMonHandle freq[DAGU_EPSS_CPU_COUNT];
     HwMonHandle domain[DAGU_EPSS_CPU_COUNT];
+    HwMonHandle busy_pct[DAGU_EPSS_CPU_COUNT];
 } DaguEpssMonHandles;
 
 // "cpu.<core>.<suffix>" into `buf`; the caller's buffer must hold at least 24 bytes. FALSE when the
@@ -127,7 +149,7 @@ static inline HwMonHandle daguEpssMonRegisterOne(const CHAR8 *path, const CHAR8 
     return hw_mon_register_value(&desc);
 }
 
-// Register all sixteen slots. Idempotent by path (the registry keys on it), and the handles are
+// Register all twenty-four slots. Idempotent by path (the registry keys on it), and the handles are
 // stored in `handles` so publication never does a string lookup. FALSE when any slot was refused
 // (table full); the refused entries stay HW_MON_INVALID_HANDLE and publishing to them is a no-op.
 static inline BOOL daguEpssMonRegister(DaguEpssMonHandles *handles)
@@ -140,6 +162,7 @@ static inline BOOL daguEpssMonRegister(DaguEpssMonHandles *handles)
     for (UINT32 core = 0u; core < DAGU_EPSS_CPU_COUNT; core++) {
         handles->freq[core] = HW_MON_INVALID_HANDLE;
         handles->domain[core] = HW_MON_INVALID_HANDLE;
+        handles->busy_pct[core] = HW_MON_INVALID_HANDLE;
 
         if (!daguEpssMonPath(path, sizeof(path), core, "freq_mhz")) {
             ok = false;
@@ -156,6 +179,15 @@ static inline BOOL daguEpssMonRegister(DaguEpssMonHandles *handles)
         }
         handles->domain[core] = daguEpssMonRegisterOne(path, "", HW_MON_LVL_DETAIL);
         if (handles->domain[core] == HW_MON_INVALID_HANDLE) {
+            ok = false;
+        }
+
+        if (!daguEpssMonPath(path, sizeof(path), core, "busy_pct")) {
+            ok = false;
+            continue;
+        }
+        handles->busy_pct[core] = daguEpssMonRegisterOne(path, "%", HW_MON_LVL_DETAIL);
+        if (handles->busy_pct[core] == HW_MON_INVALID_HANDLE) {
             ok = false;
         }
     }
@@ -195,6 +227,27 @@ static inline UINT32 daguEpssMonPublishDomain(const DaguEpssMonHandles *handles,
          core++) {
         const HwMonHandle handle = handles->domain[core];
         if (handle != HW_MON_INVALID_HANDLE && hw_mon_publish_u64(handle, domain)) {
+            published++;
+        }
+    }
+    return published;
+}
+
+// Publish one sample's per-core busy% to `cpu.<0..7>.busy_pct`. A baseline sample (valid == false)
+// publishes nothing: the slot must not show a made-up zero for a window that was never measured.
+// DETAIL level, so it is a no-op until the "cpu" group mask is raised. Returns how many slots
+// accepted the value.
+static inline UINT32 daguEpssMonPublishBusy(const DaguEpssMonHandles *handles,
+                                            const DaguCpuLoadSample *sample)
+{
+    if (handles == nullptr || sample == nullptr || !sample->valid) {
+        return 0u;
+    }
+    UINT32 published = 0u;
+    for (UINT32 core = 0u; core < DAGU_EPSS_CPU_COUNT; core++) {
+        const HwMonHandle handle = handles->busy_pct[core];
+        if (handle != HW_MON_INVALID_HANDLE &&
+            hw_mon_publish_u64(handle, (UINT64)sample->busy_pct[core])) {
             published++;
         }
     }

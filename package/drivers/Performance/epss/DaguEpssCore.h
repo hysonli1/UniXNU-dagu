@@ -893,4 +893,161 @@ static inline BOOL daguEpssRestorePlan(DaguEpssDomainState *st, UINT32 *outPerfI
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Per-CPU utilization sampling (Wave 1: observation for `armcpu-edge`; Wave 2: the 50 ms DVFS
+// governor's input).
+//
+// The kernel exposes each CPU's cumulative time in four scheduler states as 32-bit tick counters
+// (processor_cpu_load_info(): CPU_STATE_USER / SYSTEM / IDLE / NICE, the last one is always 0 on
+// XNU). This block is the pure half: it turns two snapshots of those counters into a per-core
+// busy percentage and folds the eight logical CPUs into the three EPSS domains (Silver CPU0..3,
+// Gold CPU4..6, Prime CPU7). No XNU, no IOKit, no allocation -- the kernel TU supplies the tick
+// values and this file only does the arithmetic, so the host test can replay a device's numbers.
+//
+// Rules that matter for a 50 ms sampler:
+//   - The first call has no previous snapshot. It records the baseline and answers valid=false
+//     with every percentage zero: a fresh sampler must never report a made-up 100% busy core just
+//     because the counter started at zero.
+//   - Deltas are computed with UINT32 wrap-around subtraction. The XNU tick counters are 32-bit
+//     and do wrap (roughly every 49 days at 1 kHz), and the subtraction modulo 2^32 gives the
+//     elapsed ticks across the wrap as long as the window is shorter than 2^31 ticks -- the 50 ms
+//     (or 100 ms console) window is many orders of magnitude below that.
+//   - A core whose total delta is zero (counter did not move, or the core is missing) reports 0%,
+//     not 0/0. Sums use UINT64 so four wrapped-looking deltas cannot overflow the denominator.
+//   - busy% is rounded to the nearest integer and clamped to 0..100. Domain max is the largest
+//     per-core busy%, domain avg is the rounded mean over the physical cores in that domain.
+//
+// State is a plain POD: zero-initialise it once (`DaguCpuLoadState state{};`), then call
+// dagu_cpu_load_step() with the current snapshot on every sample. `coreCount` is the number of
+// leading CPUs valid in `ticks` (normally DAGU_CPU_LOAD_CORE_COUNT); entries outside a domain are
+// ignored by that domain's aggregate, so a partially populated snapshot cannot skew Silver.
+#define DAGU_CPU_LOAD_CORE_COUNT 8u
+
+typedef struct DaguCpuTicks {
+    UINT32 user;
+    UINT32 system;
+    UINT32 idle;
+    UINT32 nice;
+} DaguCpuTicks;
+
+typedef struct DaguCpuLoadSample {
+    UINT32 busy_pct[DAGU_CPU_LOAD_CORE_COUNT];
+    UINT32 max_busy_pct[DAGU_EPSS_DOMAIN_COUNT];
+    UINT32 avg_busy_pct[DAGU_EPSS_DOMAIN_COUNT];
+    BOOL   valid;  // false for the first (baseline) sample only
+} DaguCpuLoadSample;
+
+typedef struct DaguCpuLoadState {
+    DaguCpuTicks prev[DAGU_CPU_LOAD_CORE_COUNT];
+    BOOL         havePrev;
+} DaguCpuLoadState;
+
+static inline VOID dagu_cpu_load_sample_clear(DaguCpuLoadSample *out)
+{
+    if (out == nullptr) {
+        return;
+    }
+    UINT8 *bytes = (UINT8 *)out;
+    for (UINTN i = 0u; i < sizeof(*out); i++) {
+        bytes[i] = 0u;
+    }
+}
+
+static inline VOID dagu_cpu_ticks_clear(DaguCpuTicks *ticks)
+{
+    if (ticks == nullptr) {
+        return;
+    }
+    ticks->user = 0u;
+    ticks->system = 0u;
+    ticks->idle = 0u;
+    ticks->nice = 0u;
+}
+
+// One sample.
+//
+// Returns true when the snapshot was accepted (including the first baseline call, whose result
+// has valid=false), and false for a null argument or a coreCount outside 1..DAGU_CPU_LOAD_CORE_COUNT.
+// On any failure `out` is cleared, so a caller that ignores the return value still cannot read a
+// stale percentage. On success `state` holds the snapshot just consumed.
+static inline BOOL dagu_cpu_load_step(DaguCpuLoadState *state, const DaguCpuTicks *ticks,
+                                      UINT32 coreCount, DaguCpuLoadSample *out)
+{
+    dagu_cpu_load_sample_clear(out);
+    if (state == nullptr || ticks == nullptr || out == nullptr || coreCount == 0u ||
+        coreCount > DAGU_CPU_LOAD_CORE_COUNT) {
+        return false;
+    }
+
+    // First call: record the baseline, publish no percentage at all.
+    if (!state->havePrev) {
+        for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+            if (cpu < coreCount) {
+                state->prev[cpu] = ticks[cpu];
+            } else {
+                dagu_cpu_ticks_clear(&state->prev[cpu]);
+            }
+        }
+        state->havePrev = true;
+        out->valid = false;
+        return true;
+    }
+
+    // Per-core busy% over the interval since the previous snapshot.
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        if (cpu >= coreCount) {
+            out->busy_pct[cpu] = 0u;
+            continue;
+        }
+        const DaguCpuTicks *prev = &state->prev[cpu];
+        const DaguCpuTicks *cur = &ticks[cpu];
+        // Unsigned subtraction wraps modulo 2^32: that is the wrap-safe delta.
+        const UINT32 dUser = (UINT32)(cur->user - prev->user);
+        const UINT32 dSystem = (UINT32)(cur->system - prev->system);
+        const UINT32 dIdle = (UINT32)(cur->idle - prev->idle);
+        const UINT32 dNice = (UINT32)(cur->nice - prev->nice);
+        const UINT64 busy = (UINT64)dUser + (UINT64)dSystem + (UINT64)dNice;
+        const UINT64 total = busy + (UINT64)dIdle;
+        UINT32 pct = 0u;
+        if (total != 0u) {
+            const UINT64 rounded = (busy * 100u + (total / 2u)) / total;
+            pct = (rounded > 100u) ? 100u : (UINT32)rounded;
+        }
+        out->busy_pct[cpu] = pct;
+    }
+
+    // Fold into the three EPSS domains using the same geometry the frequency planner uses.
+    for (UINT32 d = 0u; d < DAGU_EPSS_DOMAIN_COUNT; d++) {
+        const UINT32 first = daguEpssDomainFirstCpu(d);
+        const UINT32 domainCores = daguEpssDomainCpuCount(d);
+        UINT32 maxPct = 0u;
+        UINT32 sum = 0u;
+        UINT32 used = 0u;
+        for (UINT32 i = 0u; i < domainCores; i++) {
+            const UINT32 cpu = first + i;
+            if (cpu >= coreCount || cpu >= DAGU_CPU_LOAD_CORE_COUNT) {
+                continue;
+            }
+            const UINT32 pct = out->busy_pct[cpu];
+            if (used == 0u || pct > maxPct) {
+                maxPct = pct;
+            }
+            sum += pct;
+            used++;
+        }
+        out->max_busy_pct[d] = (used == 0u) ? 0u : maxPct;
+        out->avg_busy_pct[d] = (used == 0u) ? 0u : (sum + used / 2u) / used;
+    }
+
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        if (cpu < coreCount) {
+            state->prev[cpu] = ticks[cpu];
+        } else {
+            dagu_cpu_ticks_clear(&state->prev[cpu]);
+        }
+    }
+    out->valid = true;
+    return true;
+}
+
 #endif /* DAGU_EPSS_CORE_H */

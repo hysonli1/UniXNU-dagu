@@ -40,11 +40,23 @@
 
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <mach/mach_types.h>     /* processor_t, PROCESSOR_NULL */
+#include <mach/processor_info.h> /* natural_t, CPU_STATE_* */
 #include <pexpert/pexpert.h>
 
 extern "C" {
 INT32 snprintf(CHAR8 *, UINTN, const CHAR8 *, ...) __printflike(3, 4);
 VOID IODelay(UINT32 microseconds);
+VOID IOSleep(UINT32 milliseconds);
+
+// XNU exports these two symbols from kern/processor.c, but kern/processor.h declares them inside
+// `#ifdef MACH_KERNEL_PRIVATE` and the IOKit C++ compile record does not define that macro. They
+// are external, non-static symbols in kernel.macho (`nm -m`: _processor_array in
+// (__DATA,__common) external, _processor_cpu_load_info in (__TEXT_EXEC,__text) external), so the
+// archive links directly against them. The array is `processor_t[MAX_SCHED_CPUS]` with
+// MAX_SCHED_CPUS == 64; CPU_STATE_MAX == 4 (mach/machine.h).
+extern processor_t processor_array[64];
+VOID processor_cpu_load_info(processor_t processor, natural_t ticks[CPU_STATE_MAX]);
 }
 
 namespace {
@@ -52,6 +64,7 @@ namespace {
 constexpr UINT32 kDomainCount = DAGU_EPSS_DOMAIN_COUNT;
 constexpr UINT32 kSettleUs = 500u;  // "wait <= 500 us, then read the register back"
 constexpr UINT32 kLutRows = DAGU_EPSS_LUT_MAX_ROWS;
+constexpr UINT32 kLoadWindowMs = 100u;  // first `cpu.load` baseline window
 
 // Short and long names for the three domains, in the order DaguEpssCore.h's accessors use.
 constexpr const CHAR8 *kDomainShort[kDomainCount] = {"L", "G", "P"};
@@ -85,6 +98,14 @@ UINT32 gInitClaim;  // 0 = not attempted, 1 = claimed (idempotence, set before a
 // The sixteen HWMonitor handles. All HW_MON_INVALID_HANDLE until dagu_epss_init() registers them;
 // .bss, POD, no constructor -- part of the force-loaded archive's zero-constructor promise.
 DaguEpssMonHandles gMon;
+
+// Per-CPU utilization sampler. `gCpuLoadState` is the shared differential baseline (kept here,
+// not in HWMonitor, so `cpu.load` and a later 50 ms governor see one chain); `gCpuLoadLast` is the
+// most recent valid sample `cpu.freq` prints. All PODs in .bss: no constructor.
+DaguCpuLoadState gCpuLoadState;
+DaguCpuLoadSample gCpuLoadLast;
+BOOL gCpuLoadHaveLast;
+UINT32 gCpuLoadSampling;  // 0/1 atomic claim: one sampler at a time, never blocks a caller
 
 // ---------------------------------------------------------------------------------------------
 // MMIO and small helpers.
@@ -240,7 +261,7 @@ static BOOL registerMonitor(VOID)
 {
     if (!daguEpssMonRegister(&gMon)) {
         LOG_WARN(TAG_CPU, CPU_FREQ,
-                 "EPSS: hwmonitor slots unavailable (table full); cpu.* frequencies unpublished\n");
+                 "EPSS: hwmonitor slots unavailable (table full); cpu.* values unpublished\n");
         return false;
     }
     for (UINT32 d = 0u; d < kDomainCount; d++) {
@@ -601,6 +622,33 @@ static BOOL applyMode(UINT32 mode, EpssOut *out, const CHAR8 *why)
 // ---------------------------------------------------------------------------------------------
 // Console output.
 
+// The three clusters' max/avg busy% from one sample.
+static VOID formatBusyClusters(const DaguCpuLoadSample &sample, CHAR8 *buf, UINTN cap)
+{
+    snprintf(buf, cap, "L max=%u avg=%u | G max=%u avg=%u | P max=%u avg=%u",
+             (unsigned)sample.max_busy_pct[0], (unsigned)sample.avg_busy_pct[0],
+             (unsigned)sample.max_busy_pct[1], (unsigned)sample.avg_busy_pct[1],
+             (unsigned)sample.max_busy_pct[2], (unsigned)sample.avg_busy_pct[2]);
+}
+
+static VOID printLoadSample(const EpssOut &out, const DaguCpuLoadSample &sample,
+                            const CHAR8 *window)
+{
+    CHAR8 line[224];
+    snprintf(line, sizeof(line),
+             "[cpu] load busy%% c0..c3=%u %u %u %u | c4..c6=%u %u %u | c7=%u (window=%s)\r\n",
+             (unsigned)sample.busy_pct[0], (unsigned)sample.busy_pct[1],
+             (unsigned)sample.busy_pct[2], (unsigned)sample.busy_pct[3],
+             (unsigned)sample.busy_pct[4], (unsigned)sample.busy_pct[5],
+             (unsigned)sample.busy_pct[6], (unsigned)sample.busy_pct[7], window);
+    out.line(line);
+
+    CHAR8 clusters[160];
+    formatBusyClusters(sample, clusters, sizeof(clusters));
+    snprintf(line, sizeof(line), "[cpu] load cluster %s\r\n", clusters);
+    out.line(line);
+}
+
 static VOID printStatus(const EpssOut &out)
 {
     CHAR8 line[200];
@@ -616,6 +664,26 @@ static VOID printStatus(const EpssOut &out)
                  (unsigned)daguEpssDomainFirstCpu(d),
                  (unsigned)(daguEpssDomainFirstCpu(d) + daguEpssDomainCpuCount(d) - 1u));
         out.line(line);
+    }
+
+    // Tail: the last sampled busy% for the three clusters. If no valid sample exists yet, take a
+    // single baseline (no sleep -- cpu.freq must stay a fast status command) so the next command
+    // already has a reference point.
+    if (gCpuLoadHaveLast) {
+        CHAR8 clusters[160];
+        formatBusyClusters(gCpuLoadLast, clusters, sizeof(clusters));
+        snprintf(line, sizeof(line), "[cpu] busy(last sample) %s\r\n", clusters);
+        out.line(line);
+    } else {
+        DaguCpuLoadSample sample{};
+        if (dagu_epss_sample_cpu_load(&sample) && sample.valid) {
+            CHAR8 clusters[160];
+            formatBusyClusters(sample, clusters, sizeof(clusters));
+            snprintf(line, sizeof(line), "[cpu] busy(last sample) %s\r\n", clusters);
+            out.line(line);
+        } else {
+            out.line("[cpu] busy(last sample) none yet (run cpu.load)\r\n");
+        }
     }
 }
 
@@ -688,9 +756,9 @@ static VOID dumpDomain(const EpssOut &out, UINT32 domain)
 
 static VOID printHelp(const EpssOut &out)
 {
-    out.line("[cpu] commands: cpu.freq | cpu.lut [0|1|2] | cpu.help\r\n");
+    out.line("[cpu] commands: cpu.freq | cpu.load | cpu.lut [0|1|2] | cpu.help\r\n");
     out.line("[cpu] cpu.freq                   current mode and each cluster's idx/MHz/mV, LUT row "
-             "count, MHz window and write counters\r\n");
+             "count, MHz window, write counters and last busy sample\r\n");
     out.line("[cpu] cpu.freq <0|1|2> <mhz>      highest usable row at or below <mhz>; a target below "
              "the slowest row lands on the slowest row\r\n");
     out.line("[cpu] cpu.freq <0|1|2> idx <N>    that cluster's usable LUT index N directly\r\n");
@@ -698,6 +766,9 @@ static VOID printHelp(const EpssOut &out)
              "2 = balanced; 3 = top of the table (all three clusters)\r\n");
     out.line("[cpu] cpu.freq reset              all three clusters back to the index the bootloader "
              "left\r\n");
+    out.line("[cpu] cpu.load                   sample 8-core busy% (c0..3 / c4..6 / c7) and the three "
+             "clusters' max/avg; first call takes a 100 ms baseline window, later calls show the "
+             "window since the last sample\r\n");
     out.line("[cpu] cpu.lut [0|1|2]             every decoded row of one cluster (0 = little, "
              "1 = big, 2 = prime) or of all three\r\n");
     out.line("[cpu] clusters: 0 = little CPU0..3, 1 = big CPU4..6, 2 = prime CPU7. An explicit "
@@ -799,10 +870,83 @@ static VOID handleLut(EpssOut &out, const CHAR8 *cursor)
     dumpDomain(out, domain);
 }
 
+static VOID handleLoad(EpssOut &out, const CHAR8 *cursor)
+{
+    const CHAR8 *p = skipSpaces(cursor);
+    if (*p != '\0' && *p != '\r' && *p != '\n') {
+        out.line("[cpu] usage: cpu.load\r\n");
+        return;
+    }
+
+    DaguCpuLoadSample sample{};
+    if (!dagu_epss_sample_cpu_load(&sample)) {
+        out.line("[cpu] load: sample unavailable (another sample in flight?)\r\n");
+        return;
+    }
+
+    BOOL freshWindow = false;
+    if (!sample.valid) {
+        // First sample ever: it only recorded the baseline. Wait a short interval and take the
+        // second sample, so the command always answers with real percentages.
+        IOSleep(kLoadWindowMs);
+        freshWindow = true;
+        if (!dagu_epss_sample_cpu_load(&sample) || !sample.valid) {
+            out.line("[cpu] load: baseline recorded, no delta yet; run cpu.load again\r\n");
+            return;
+        }
+    }
+    printLoadSample(out, sample, freshWindow ? "100ms" : "since-last-sample");
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
 // Exports.
+
+extern "C" BOOL dagu_epss_sample_cpu_load(DaguCpuLoadSample *out)
+{
+    if (out == nullptr) {
+        return false;
+    }
+    dagu_cpu_load_sample_clear(out);
+
+    // One sampler at a time: a concurrent caller gets false rather than a torn baseline, and no
+    // caller ever blocks another (the console and a future governor stay independent).
+    if (__atomic_exchange_n(&gCpuLoadSampling, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+
+    DaguCpuTicks ticks[DAGU_CPU_LOAD_CORE_COUNT] = {};
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        // XNU's scheduler table is the external global `processor_array[]` and the counters are
+        // filled by `processor_cpu_load_info()`; both were verified as non-static, external
+        // symbols in kernel.macho (`nm -m`: (__DATA,__common) external _processor_array,
+        // (__TEXT_EXEC,__text) external _processor_cpu_load_info). Read-only: no register writes.
+        processor_t processor = processor_array[cpu];
+        if (processor == PROCESSOR_NULL) {
+            continue;  // a missing CPU contributes a zero delta, never a made-up percentage
+        }
+        // `natural_t` is the XNU prototype's own element type for processor_cpu_load_info();
+        // it is the same 32-bit unsigned type as UINT32 on arm64.
+        natural_t raw[CPU_STATE_MAX] = {0u, 0u, 0u, 0u};
+        processor_cpu_load_info(processor, raw);
+        ticks[cpu].user = (UINT32)raw[CPU_STATE_USER];
+        ticks[cpu].system = (UINT32)raw[CPU_STATE_SYSTEM];
+        ticks[cpu].idle = (UINT32)raw[CPU_STATE_IDLE];
+        ticks[cpu].nice = (UINT32)raw[CPU_STATE_NICE];
+    }
+
+    const BOOL ok = dagu_cpu_load_step(&gCpuLoadState, ticks, DAGU_CPU_LOAD_CORE_COUNT, out);
+    if (ok && out->valid) {
+        gCpuLoadLast = *out;
+        gCpuLoadHaveLast = true;
+        // Optional: if the monitor table was full at boot every handle is invalid and the publish
+        // is a no-op; the sampler itself is unaffected.
+        (VOID)daguEpssMonPublishBusy(&gMon, out);
+    }
+    __atomic_store_n(&gCpuLoadSampling, 0u, __ATOMIC_RELEASE);
+    return ok;
+}
 
 extern "C" VOID dagu_epss_init(VOID)
 {
@@ -913,6 +1057,10 @@ extern "C" BOOL dagu_epss_handle_command(const CHAR8 *cmd, VOID (*emit)(VOID *, 
     }
     if (tokenLen == 7u && p[4] == 'l' && p[5] == 'u' && p[6] == 't') {
         handleLut(out, rest);
+        return true;
+    }
+    if (tokenLen == 8u && p[4] == 'l' && p[5] == 'o' && p[6] == 'a' && p[7] == 'd') {
+        handleLoad(out, rest);
         return true;
     }
     if (tokenLen == 8u && p[4] == 'f' && p[5] == 'r' && p[6] == 'e' && p[7] == 'q') {

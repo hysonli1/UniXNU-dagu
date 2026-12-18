@@ -17,10 +17,11 @@
  * boost row, and then a repeated frequency that marks the end of the table. A row placed after
  * that marker proves the parser stops where the hardware says it stops.
  *
- * The last suite (MonitorSlots) covers the half the driver hands to the rest of the system: the
- * sixteen HWMonitor slots declared in DaguEpss.h. It links the real HwMonRegistry, so the paths,
- * units, levels, the core->cluster fan-out and the refresh-after-switch are checked against the
- * same registry the kernel runs, not against a stub.
+ * The last two suites cover the half the driver hands to the rest of the system: the pure per-CPU
+ * busy% differential (DaguEpssCore.h) and the twenty-four HWMonitor slots declared in DaguEpss.h.
+ * The monitor suite links the real HwMonRegistry, so the paths, units, levels, the core->cluster
+ * fan-out, the refresh-after-switch and the DETAIL gating are checked against the same registry
+ * the kernel runs, not against a stub.
  *
  * Build/run: package/Performance/epss/tests/run-host-tests.sh.
  */
@@ -1145,22 +1146,227 @@ static VOID Sm8250DeviceShape()
     CheckEq(index, 3u, "prime's highest cap stops at the last flag row, not the cc=3 tail");
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * Per-CPU utilization differential (DaguEpssCore.h).
+ *
+ * The sampler is the observation half of the `armcpu-edge` experiment and the input to a 50 ms
+ * governor: two cumulative tick snapshots in, per-core busy% and per-domain max/avg out. The
+ * cases below are the ones that could silently produce a wrong governor input: a fresh baseline
+ * that claims 100%, a window with no ticks (0/0), a 32-bit tick wrap, a total delta above 2^32
+ * (summed in 32 bits it would wrap to zero), and the three-cluster fold with rounding. */
+static DaguCpuTicks MakeTicks(UINT32 user, UINT32 system, UINT32 idle, UINT32 nice)
+{
+    DaguCpuTicks t;
+    t.user = user;
+    t.system = system;
+    t.idle = idle;
+    t.nice = nice;
+    return t;
+}
+
+/* One core's delta with exactly `busy` busy ticks out of 100 total -> `busy` percent. */
+static DaguCpuTicks BusyDelta(UINT32 busy)
+{
+    return MakeTicks(busy, 0u, 100u - busy, 0u);
+}
+
+static VOID CpuLoadDifferential()
+{
+    DaguCpuTicks ticks[DAGU_CPU_LOAD_CORE_COUNT] = {};
+    DaguCpuLoadState state{};
+    DaguCpuLoadSample sample{};
+
+    /* Argument validation: false and a cleared output (never stale percentages). */
+    sample.busy_pct[0] = 99u;
+    sample.valid = true;
+    Check(!dagu_cpu_load_step(nullptr, ticks, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "a null state is refused");
+    Check(!sample.valid && sample.busy_pct[0] == 0u,
+          "a refused step clears the sample instead of leaving stale values");
+    Check(!dagu_cpu_load_step(&state, nullptr, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "a null tick snapshot is refused");
+    Check(!dagu_cpu_load_step(&state, ticks, 0u, &sample),
+          "a zero core count is refused");
+    Check(!dagu_cpu_load_step(&state, ticks, DAGU_CPU_LOAD_CORE_COUNT + 1u, &sample),
+          "a core count past the SM8250 count is refused");
+    Check(!dagu_cpu_load_step(&state, ticks, DAGU_CPU_LOAD_CORE_COUNT, nullptr),
+          "a null sample output is refused");
+
+    /* First call: baseline only. Not 100%, not a stale value: valid=false and all zeros. */
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        ticks[cpu] = MakeTicks(1000u + cpu, 200u, 5000u, 10u);
+    }
+    Check(dagu_cpu_load_step(&state, ticks, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "the first sample is accepted as the baseline");
+    Check(!sample.valid, "the baseline sample is marked invalid, never a fake 100%");
+    Check(state.havePrev, "the baseline is remembered in the state");
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        CheckEq(sample.busy_pct[cpu], 0u, "baseline per-core busy% is zero");
+    }
+    for (UINT32 d = 0u; d < DAGU_EPSS_DOMAIN_COUNT; d++) {
+        CheckEq(sample.max_busy_pct[d], 0u, "baseline domain max is zero");
+        CheckEq(sample.avg_busy_pct[d], 0u, "baseline domain avg is zero");
+    }
+
+    /* Same snapshot again: total delta 0 must be 0%, not 0/0 or 100%. */
+    Check(dagu_cpu_load_step(&state, ticks, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "the second sample with identical ticks is accepted");
+    Check(sample.valid, "the second sample is valid");
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        CheckEq(sample.busy_pct[cpu], 0u, "zero total delta reports 0% for the core");
+    }
+    for (UINT32 d = 0u; d < DAGU_EPSS_DOMAIN_COUNT; d++) {
+        CheckEq(sample.max_busy_pct[d], 0u, "zero total delta gives domain max 0");
+        CheckEq(sample.avg_busy_pct[d], 0u, "zero total delta gives domain avg 0");
+    }
+
+    /* All busy: user+system+nice advance, idle does not -> 100% on every core. */
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        ticks[cpu].user += 30u;
+        ticks[cpu].system += 10u;
+        ticks[cpu].nice += 5u;
+    }
+    Check(dagu_cpu_load_step(&state, ticks, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "the all-busy sample is accepted");
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        CheckEq(sample.busy_pct[cpu], 100u, "busy with no idle delta is 100%");
+    }
+    for (UINT32 d = 0u; d < DAGU_EPSS_DOMAIN_COUNT; d++) {
+        CheckEq(sample.max_busy_pct[d], 100u, "all-busy domain max is 100%");
+        CheckEq(sample.avg_busy_pct[d], 100u, "all-busy domain avg is 100%");
+    }
+
+    /* All idle: only idle ticks advance -> 0%, no divide-by-zero. */
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        ticks[cpu].idle += 45u;
+    }
+    Check(dagu_cpu_load_step(&state, ticks, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "the all-idle sample is accepted");
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        CheckEq(sample.busy_pct[cpu], 0u, "idle-only ticks report 0%");
+    }
+    for (UINT32 d = 0u; d < DAGU_EPSS_DOMAIN_COUNT; d++) {
+        CheckEq(sample.max_busy_pct[d], 0u, "all-idle domain max is 0");
+        CheckEq(sample.avg_busy_pct[d], 0u, "all-idle domain avg is 0");
+    }
+
+    /* Mixed: Silver {0,50,100,25} -> max 100 avg 44; Gold {10,20,30} -> max 30 avg 20;
+     * Prime {7} -> max 7 avg 7. The Silver mean is 43.75 and checks the rounding rule. */
+    static const UINT32 kMixed[DAGU_CPU_LOAD_CORE_COUNT] = {0u, 50u, 100u, 25u,
+                                                             10u, 20u, 30u, 7u};
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        const DaguCpuTicks d = BusyDelta(kMixed[cpu]);
+        ticks[cpu].user += d.user;
+        ticks[cpu].idle += d.idle;
+    }
+    Check(dagu_cpu_load_step(&state, ticks, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "the mixed sample is accepted");
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        CheckEq(sample.busy_pct[cpu], kMixed[cpu], "each core reports its own busy%");
+    }
+    CheckEq(sample.max_busy_pct[0], 100u, "Silver max is the busiest core");
+    CheckEq(sample.avg_busy_pct[0], 44u, "Silver avg rounds 43.75 to 44");
+    CheckEq(sample.max_busy_pct[1], 30u, "Gold max is the busiest core");
+    CheckEq(sample.avg_busy_pct[1], 20u, "Gold avg is the mean of its three cores");
+    CheckEq(sample.max_busy_pct[2], 7u, "Prime max is its only core");
+    CheckEq(sample.avg_busy_pct[2], 7u, "Prime avg is its only core");
+
+    /* A core whose counters do not move contributes 0% (not 0/0), the others still measure. */
+    for (UINT32 cpu = 1u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        ticks[cpu].user += 50u;
+        ticks[cpu].idle += 50u;
+    }
+    Check(dagu_cpu_load_step(&state, ticks, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "the sample with one unchanged core is accepted");
+    CheckEq(sample.busy_pct[0], 0u, "an unchanged core reports 0%");
+    for (UINT32 cpu = 1u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        CheckEq(sample.busy_pct[cpu], 50u, "the other cores report 50%");
+    }
+    CheckEq(sample.max_busy_pct[0], 50u, "Silver max ignores the unchanged core's zero");
+    CheckEq(sample.avg_busy_pct[0], 38u, "Silver avg rounds 37.5 to 38");
+    CheckEq(sample.avg_busy_pct[1], 50u, "Gold avg is 50");
+    CheckEq(sample.avg_busy_pct[2], 50u, "Prime avg is 50");
+
+    /* 32-bit counter wrap: every field crosses 0xFFFFFFFF and the delta is still right.
+     * Deltas: user 32, system 2, idle 6, nice 5 -> busy 39/45 -> 86.67% -> 87%. */
+    DaguCpuLoadState wrapState{};
+    DaguCpuTicks wrap[DAGU_CPU_LOAD_CORE_COUNT] = {};
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        wrap[cpu] = MakeTicks(0xFFFFFFF0u, 0xFFFFFFFEu, 0xFFFFFFFFu, 0xFFFFFFFCu);
+    }
+    Check(dagu_cpu_load_step(&wrapState, wrap, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "a baseline near the 32-bit limit is accepted");
+    Check(!sample.valid, "that first wrapped snapshot is still only a baseline");
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        wrap[cpu] = MakeTicks(0x00000010u, 0x00000000u, 0x00000005u, 0x00000001u);
+    }
+    Check(dagu_cpu_load_step(&wrapState, wrap, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "the wrapped sample is accepted");
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        CheckEq(sample.busy_pct[cpu], 87u, "a 32-bit tick wrap still yields 87% busy");
+    }
+    CheckEq(sample.max_busy_pct[0], 87u, "wrapped Silver max is 87");
+    CheckEq(sample.avg_busy_pct[1], 87u, "wrapped Gold avg is 87");
+
+    /* Four wrapped-looking deltas: total is 2^32. A 32-bit sum would overflow to 0 and report 0%;
+     * the 64-bit denominator must yield 50%. */
+    DaguCpuLoadState bigState{};
+    DaguCpuTicks big[DAGU_CPU_LOAD_CORE_COUNT] = {};
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        big[cpu] = MakeTicks(0u, 0u, 0u, 0u);
+    }
+    Check(dagu_cpu_load_step(&bigState, big, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "the zero baseline for the large-window case is accepted");
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        big[cpu] = MakeTicks(0x80000000u, 0u, 0x80000000u, 0u);
+    }
+    Check(dagu_cpu_load_step(&bigState, big, DAGU_CPU_LOAD_CORE_COUNT, &sample),
+          "a window totalling 2^32 ticks is accepted");
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        CheckEq(sample.busy_pct[cpu], 50u, "a 2^32-tick window is 50% busy, not a 32-bit overflow");
+    }
+
+    /* Partial snapshot: only the four Silver cores are valid; the other domains stay zero. */
+    DaguCpuLoadState partState{};
+    DaguCpuTicks part[DAGU_CPU_LOAD_CORE_COUNT] = {};
+    for (UINT32 cpu = 0u; cpu < DAGU_CPU_LOAD_CORE_COUNT; cpu++) {
+        part[cpu] = MakeTicks(10u, 0u, 10u, 0u);
+    }
+    Check(dagu_cpu_load_step(&partState, part, 4u, &sample),
+          "a four-core baseline is accepted");
+    Check(!sample.valid, "the four-core baseline is still invalid");
+    for (UINT32 cpu = 0u; cpu < 4u; cpu++) {
+        part[cpu].user += 50u;
+        part[cpu].idle += 50u;
+    }
+    Check(dagu_cpu_load_step(&partState, part, 4u, &sample),
+          "a four-core sample is accepted");
+    Check(sample.valid, "the four-core sample is valid");
+    CheckEq(sample.busy_pct[0], 50u, "Silver core 0 is 50%");
+    CheckEq(sample.busy_pct[4], 0u, "a core outside coreCount reports 0%");
+    CheckEq(sample.max_busy_pct[0], 50u, "Silver aggregate covers the supplied cores");
+    CheckEq(sample.max_busy_pct[1], 0u, "Gold aggregate is empty and reports 0");
+    CheckEq(sample.avg_busy_pct[2], 0u, "Prime aggregate is empty and reports 0");
+}
+
 
 /* ---------------------------------------------------------------------------------------------
  * HWMonitor publication (package/Performance/epss/DaguEpss.h).
  *
- * The driver exposes no getter: consumers read `cpu.<N>.freq_mhz` (BASIC) and `cpu.<N>.domain`
- * (DETAIL) from HWMonitor, so what has to hold is (a) the sixteen paths/units/levels those
- * consumers were promised, (b) one publish reaching exactly the cores of one cluster, (c) a
- * switched frequency replacing the old value in the same slot, and (d) the DETAIL mask behaving
- * the way the registry documents. This suite links the real HwMonRegistry and drives the exact
- * header the kernel compiles; what it cannot prove from here is only that DaguEpss.cpp's MMIO half
- * calls publishCluster() -- that call site has no IOKit-free form and stays a device-time check. */
+ * The driver exposes no getter: consumers read `cpu.<N>.freq_mhz` (BASIC), `cpu.<N>.domain`
+ * (DETAIL) and `cpu.<N>.busy_pct` (DETAIL) from HWMonitor, so what has to hold is (a) the
+ * twenty-four paths/units/levels those consumers were promised, (b) one publish reaching exactly
+ * the cores of one cluster, (c) a switched frequency replacing the old value in the same slot,
+ * (d) the DETAIL mask behaving the way the registry documents, and (e) a baseline load sample
+ * publishing no busy_pct. This suite links the real HwMonRegistry and drives the exact header the
+ * kernel compiles; what it cannot prove from here is only that DaguEpss.cpp's MMIO half calls
+ * publishCluster() -- that call site has no IOKit-free form and stays a device-time check. */
 static VOID MonitorSlots()
 {
     DaguEpssMonHandles handles{};
-    Check(daguEpssMonRegister(&handles), "the driver registers all sixteen monitor slots");
-    CheckEq((UINT32)hw_mon_node_count(), 16u, "the registry holds exactly 8 freq + 8 domain nodes");
+    Check(daguEpssMonRegister(&handles), "the driver registers all twenty-four monitor slots");
+    CheckEq((UINT32)hw_mon_node_count(), 24u,
+            "the registry holds exactly 8 freq + 8 domain + 8 busy_pct nodes");
 
     CHAR8 dir[2048];
     const UINTN dirLen = hw_mon_list("cpu.", dir, sizeof(dir));
@@ -1173,6 +1379,10 @@ static VOID MonitorSlots()
           "cpu.0.domain is group cpu, empty unit, u64, DETAIL and masked off by default");
     Check(std::strstr(dir, "cpu.7.domain\tcpu\t\tu64\tr\t2\t0\n") != nullptr,
           "cpu.7.domain carries the same contract as cpu.0");
+    Check(std::strstr(dir, "cpu.0.busy_pct\tcpu\t%\tu64\tr\t2\t0\n") != nullptr,
+          "cpu.0.busy_pct is group cpu, unit %, u64, DETAIL and masked off by default");
+    Check(std::strstr(dir, "cpu.7.busy_pct\tcpu\t%\tu64\tr\t2\t0\n") != nullptr,
+          "cpu.7.busy_pct carries the same contract as cpu.0");
 
     /* Nothing has been published yet: the slot has never held a value and a reader must be told so,
      * rather than being handed a zero that looks like an idle cluster. */
@@ -1200,6 +1410,14 @@ static VOID MonitorSlots()
     Check(!hw_mon_enabled("cpu", HW_MON_LVL_DETAIL), "cpu DETAIL is off by default");
     CheckEq(daguEpssMonPublishDomain(&handles, 0u, 4u, 0u), 0u,
             "a masked DETAIL publish is refused, not silently stored");
+    DaguCpuLoadSample load{};
+    DaguCpuLoadSample baseline{};
+    load.valid = true;
+    for (UINT32 core = 0u; core < DAGU_EPSS_CPU_COUNT; core++) {
+        load.busy_pct[core] = core * 10u;
+    }
+    CheckEq(daguEpssMonPublishBusy(&handles, &load), 0u,
+            "a masked DETAIL busy_pct publish is refused, not silently stored");
     Check(hw_mon_set_mask("cpu", HW_MON_LVL_ALL), "the cpu group mask can be raised to all levels");
     Check(hw_mon_enabled("cpu", HW_MON_LVL_DETAIL), "DETAIL is enabled for cpu afterwards");
     CheckEq(daguEpssMonPublishDomain(&handles, 0u, 4u, 0u), 4u,
@@ -1212,6 +1430,15 @@ static VOID MonitorSlots()
     value = 0u;
     CheckEq((UINT32)hw_mon_read_u64_fresh("cpu.7.domain", 0u, &value, nullptr),
             (UINT32)HW_MON_ESTALE, "a core whose domain was never published is still ESTALE");
+
+    /* busy_pct publishes all eight cores and a baseline sample publishes none. */
+    CheckEq(daguEpssMonPublishBusy(&handles, &load), 8u,
+            "all eight busy_pct slots publish once DETAIL is on");
+    value = 0u;
+    Check(hw_mon_read_u64_force("cpu.3.busy_pct", &value), "a published busy_pct reads back");
+    CheckEq((UINT32)value, 30u, "cpu.3.busy_pct carries core 3's percentage");
+    CheckEq(daguEpssMonPublishBusy(&handles, &baseline), 0u,
+            "a baseline sample (valid=false) publishes no busy_pct at all");
 
     /* Switching a cluster overwrites the same slots: this is what "visible immediately" means. */
     CheckEq(daguEpssMonPublishRate(&handles, 0u, 4u, 710u), 4u,
@@ -1235,14 +1462,16 @@ static VOID MonitorSlots()
             "an unregistered handle set publishes nothing");
     CheckEq(daguEpssMonPublishDomain(&none, 0u, DAGU_EPSS_CPU_COUNT, 2u), 0u,
             "and neither does its domain half");
+    CheckEq(daguEpssMonPublishBusy(&none, &load), 0u,
+            "and neither does its busy_pct half");
     CheckEq(daguEpssMonPublishRate(&handles, 6u, 99u, 900u), 2u,
             "a range past cpu.7 clamps to the two remaining cores");
 
     /* Registration is keyed on path: re-registering must not grow the table, and it invalidates the
      * previous generation's handles exactly like the registry promises. */
     DaguEpssMonHandles again{};
-    Check(daguEpssMonRegister(&again), "re-registering the same sixteen paths succeeds");
-    CheckEq((UINT32)hw_mon_node_count(), 16u, "and adds no node");
+    Check(daguEpssMonRegister(&again), "re-registering the same twenty-four paths succeeds");
+    CheckEq((UINT32)hw_mon_node_count(), 24u, "and adds no node");
     Check(!hw_mon_publish_u64(handles.freq[0], 123u),
           "the pre-re-registration handle no longer publishes");
     CheckEq(daguEpssMonPublishRate(&again, 0u, 4u, 1517u), 4u,
@@ -1250,6 +1479,8 @@ static VOID MonitorSlots()
     value = 0u;
     Check(hw_mon_read_u64_force("cpu.0.freq_mhz", &value), "the republished node reads");
     CheckEq((UINT32)value, 1517u, "with the value the new handle published");
+    CheckEq(daguEpssMonPublishBusy(&again, &load), 8u,
+            "the new generation's busy_pct handles publish too");
 }
 
 int main()
@@ -1268,6 +1499,7 @@ int main()
     TableEndMarkers();
     VoteAndRestore();
     FullState();
+    CpuLoadDifferential();
     MonitorSlots();
 
     if (gFailures != 0u) {
