@@ -12,10 +12,11 @@
 #   qcom/tsens/       DaguTsensCore.h (frozen registers, decode, three-read rule, zones)
 #   qcom/adc/         DaguAdc5Core.h (PPIDs, conversion block, gains, NTC table, summary)
 #   qcom/slpi/        DaguSlpiCore.h (frozen S0-D facts, six instruments, A/B/C rule),
-#                     DaguSlpiProbe.{h,cpp} (the one blocking round + the shared-GLINK bridge)
+#                     DaguSlpiProbe.{h,cpp} (the one blocking round + the shared-GLINK bridge),
+#                     DaguSlpiBridgeCore.h (the SEE -> Hub/HID integer unit bridge, S3-2 Wave 1A)
 #   qcom/slpi/fastrpc DaguSlpiHexFs.h (the frozen 49-file image + 128 KiB registry RAM layer),
 #                     DaguSlpiFastRpc.{h,cpp} (the engine; kernel-only, never linked here)
-#   tests/            this script + the nine host suites
+#   tests/            this script + the eleven host suites
 #
 # Eight suites, all without a device:
 #   1. sensors_hw_test.cpp      pure hall debounce + clamshell machine (headers only);
@@ -61,6 +62,13 @@
 #                               aliases, readdir over the frozen tree, fopen_with_env's search
 #                               order, the /mnt registry write loop (seek/tell/flen/truncate), the
 #                               128 KiB pool compactor and every error path -- headers only.
+#  11. sensors_slpi_bridge_test.cpp
+#                               pure S3-2 Wave 1A unit bridge (qcom/slpi/DaguSlpiBridgeCore.h): the
+#                               frozen unit contract, the accelerometer's SEE proper-acceleration ->
+#                               Apple milli-g sign flip and five cardinal gravity vectors, the
+#                               saturating clamp, the gyroscope's 1:1 milli-rad/s pass-through, the
+#                               magnetometer copy and the milli-lux -> lux rounding/ceiling -- the
+#                               exact conversions the live stream runs per sample (headers only).
 # Suites 2, 3 and 4 link the **real** HWMonitor registry (package/core/Common/hwmonitor/core), so the
 # node registration/publish path is exercised against the same code the kernel runs.
 set -eu
@@ -274,4 +282,19 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
     || fail "compile failed: sensors_iobuf_test.cpp"
 "$OUT/sensors-iobuf-test" || fail "sensors_iobuf_test failed"
 
-printf 'run-host-tests: all suites PASS (hw, hub+hwmonitor, motion, sink, tsens, adc5, slpi, see, hexfs, iobuf)\n'
+# 11. S3-2 Wave 1A: the SEE -> Hub/HID integer unit bridge (qcom/slpi/DaguSlpiBridgeCore.h).
+#     Headers only -- the same inline conversions the live stream calls on every sample -- so the
+#     accelerometer sign flip, the five cardinal gravity vectors, the gyro pass-through and the
+#     milli-lux rounding are pinned against live-device numbers without a device.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+    -I"$REPO/package/core/Common" \
+    -I"$SENSORS/hub" \
+    -I"$SENSORS/simulated/motion" \
+    -I"$SENSORS/qcom/slpi" \
+    "$SENSORS/tests/sensors_slpi_bridge_test.cpp" \
+    -o "$OUT/sensors-slpi-bridge-test" \
+    || fail "compile failed: sensors_slpi_bridge_test.cpp"
+"$OUT/sensors-slpi-bridge-test" || fail "sensors_slpi_bridge_test failed"
+
+printf 'run-host-tests: all suites PASS (hw, hub+hwmonitor, motion, sink, tsens, adc5, slpi, see, hexfs, iobuf, slpi-bridge)\n'

@@ -67,6 +67,10 @@ enum DaguSensorKind : UINT8 {
     DAGU_SENSOR_KIND_TEMP,
     DAGU_SENSOR_KIND_PROX,
     DAGU_SENSOR_KIND_BARO,
+    /* S3-2 Wave 1B: the motion channel. Appended after BARO, so every existing kind keeps its
+     * number and `DAGU_SENSOR_KIND_COUNT` still bounds every per-kind array. It has no `sim` slot:
+     * the synthetic side is the HID driver's own orient -> gravity table, which is always valid. */
+    DAGU_SENSOR_KIND_MOTION,
     DAGU_SENSOR_KIND_COUNT
 };
 
@@ -189,6 +193,34 @@ struct DaguBaroChannel {
     DaguSensorActiveSource active;
 };
 
+/* S3-2 Wave 1B: the hardware motion sample, in the HID report's own units so the sink never
+ * converts. `accel*` is milli-g (the accel collection's Unit Exponent -3: 1 g = 1000), `gyro*` is
+ * milli-radian/s. `hasGyro` is the LSM6DSO's "this sample carried a rate" flag -- a collector that
+ * only drained the accel FIFO must leave it FALSE, because a zero rate and "no rate" are different
+ * facts and only the latter may publish a still gyro report. `seq` is stamped by the hub, exactly
+ * like every other channel's sample. */
+struct DaguMotionHwSample {
+    BOOL   valid;
+    BOOL   hasGyro;
+    INT16  accelX;   /* Apple HID milli-g (1g = 1000) */
+    INT16  accelY;
+    INT16  accelZ;
+    INT16  gyroX;    /* milli-rad/s */
+    INT16  gyroY;
+    INT16  gyroZ;
+    UINT32 seq;
+};
+
+/* The motion channel is arbitrated like the five above, but its synthetic side is not a sample
+ * struct in the snapshot: it is the sink's own orientation table. So the channel carries only the
+ * hw slot plus the mode/active pair; a reader resolves the synthetic side through
+ * dagu_motion_gravity_for_orient() and only ever needs the hardware sample from here. */
+struct DaguMotionHwChannel {
+    DaguMotionHwSample     hw;
+    DaguSensorSourceMode   mode;
+    DaguSensorActiveSource active;
+};
+
 /* The merged sensor view handed to the reporting layer and to `sensor.status`. pollCount is
  * monotonic since dagu_sensor_hub_init(); the hall sample is the last good value. The five
  * S1-A channels are appended after it: their `sim` slots are seeded with DaguSimEnv.h
@@ -203,6 +235,14 @@ struct DaguSensorSnapshot {
     DaguTempChannel    temp;
     DaguProxChannel    prox;
     DaguBaroChannel    baro;
+    /* S3-2 Wave 1B, appended last so every existing offset is unchanged. */
+    DaguMotionHwChannel motionHw;
+    /* S3-3, appended last so every existing offset is unchanged: the SLPI rear (world-facing)
+     * ambient-light part -- the Rohm BU27030 behind the SSC, not the TCS3701 the front channel
+     * reads. It carries no `sim` slot and no arbitration: the rear part is a stream the SSC
+     * owns, so a reader either has a live sample (`valid`) or does not, and the hub publishes it
+     * under its own `sensor.als.rear_lux` node. `seq` is hub-stamped like every other slot. */
+    DaguAlsSample      rearAls;
 };
 
 #endif /* DAGU_SENSOR_TYPES_H */

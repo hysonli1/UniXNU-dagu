@@ -18,21 +18,25 @@
  * blocks a 10 ms hall poll and never returns a half-updated struct. No lock object is taken:
  * the counter itself is the whole protocol.
  *
- * HWMonitor: the hub registers nine value slots once, in dagu_sensor_hub_init(), and then
+ * HWMonitor: the hub registers twelve value slots once, in dagu_sensor_hub_init(), and then
  * publishes through the handles (never through a path lookup):
  *   sensor.hall.lid       group "sensor", U64, BASIC  -- published on the first sample and on
  *   sensor.hall.tablet    group "sensor", U64, BASIC     every settled transition (zero delay)
  *   sensor.motion.orient  group "sensor", STR, DETAIL -- published only while the group mask
  *   sensor.motion.reports group "sensor", U64, DETAIL    has DETAIL enabled (default: off)
+ *   sensor.accel.vec      group "sensor", STR, DETAIL -- the live hw motion sample, "x,y,z" in
+ *   sensor.gyro.vec       group "sensor", STR, DETAIL    milli-g / milli-rad/s (S3-3)
  *   sensor.als.lux        group "sensor", U64, DETAIL -- effective value of the S1-A channels,
  *   sensor.mag.vec        group "sensor", STR, DETAIL    republished on every accepted hw/sim
  *   sensor.temp.soc       group "sensor", I64, DETAIL    sample and on `sensor.src`; a channel
  *   sensor.prox.near      group "sensor", U64, DETAIL    with no effective source publishes
  *   sensor.baro.pa        group "sensor", U64, DETAIL    nothing (the old value goes stale)
+ *   sensor.als.rear_lux   group "sensor", U64, DETAIL -- the SLPI rear (BU27030) ALS stream,
+ *                                                        published per live sample (S3-3)
  * BASE nodes are on by default, so the lid state is visible to `hwmon.read`/HUD from the
  * moment the first hall poll lands; the DETAIL nodes stay completely silent until an operator
  * opens the level (`hwmon.mask sensor 3`), which is what keeps both a 25 Hz counter and the
- * five per-sample publishes out of every default dump.
+ * per-sample publishes out of every default dump.
  *
  * Linkage: the update/init/snapshot entry points are C++ (only C++ callers exist); the
  * console command handler and the hooks the hub calls back into are extern "C".
@@ -49,7 +53,7 @@
 #include "../qcom/slpi/DaguSlpiProbe.h"
 
 /* Bring the hub up once, recording which collectors the probe enabled
- * (`dagu-sensors=<DAGU_SENS_* mask>`), registering the nine HWMonitor value slots and
+ * (`dagu-sensors=<DAGU_SENS_* mask>`), registering the twelve HWMonitor value slots and
  * seeding the five S1-A `sim` slots from DaguSimEnv.h (mode AUTO, so a boot with no physical
  * collector reports the bench value instead of "no data"). First
  * call configures the TAG_SENSOR log masks (SENSOR_HUB at INFO/WARN/ERROR, overridable by
@@ -122,6 +126,49 @@ BOOL dagu_sensor_hub_get_effective_temp(DaguTempSample *out, DaguSensorActiveSou
 BOOL dagu_sensor_hub_get_effective_prox(DaguProxSample *out, DaguSensorActiveSource *srcOut);
 BOOL dagu_sensor_hub_get_effective_baro(DaguBaroSample *out, DaguSensorActiveSource *srcOut);
 
+/* ---- S3-2 Wave 1B: the arbitrated hardware motion channel ------------------
+ *
+ * Motion has one physical slot and no `sim` sample: the synthetic side of the arbitration is the
+ * HID driver's orient -> gravity table (DaguMotionCore.h), which always exists. That is why this
+ * channel exposes only the hw door plus the resolver, and why DAGU_SRC_SIM resolves to
+ * DAGU_ACTIVE_SIM with no sample to copy -- the sink answers SIM from its own table.
+ *
+ * `_update_motion_hw` is the collector's door (the SLPI/SEE motion stream, or a bench replay): it
+ * stores the sample, stamps the hub-owned `seq` and refreshes the resolved source, exactly like
+ * the five S1-A writers. A null sample is ignored. It never publishes an HWMonitor node: the
+ * motion persona nodes are the HID driver's counters, not the raw sample.
+ *
+ * S3-3 adds the one exception: while the resolved source is DAGU_ACTIVE_HW it republishes the raw
+ * vector pair `sensor.accel.vec` / `sensor.gyro.vec` (DETAIL, so a default BASIC boot still pays
+ * one masked-off load per sample and nothing else).*/
+VOID dagu_sensor_hub_update_motion_hw(const DaguMotionHwSample *s);
+
+/* ---- S3-3: the SLPI rear (world-facing) ambient-light stream --------------
+ *
+ * The BU27030 sits behind the SSC as its own SEE sensor, not on the S1-A `als` channel: it has
+ * no `sim` slot, no mode and no arbitration, because it is the one channel nothing on this board
+ * can synthesise. So the door is a plain writer -- null-safe, one seqlock section, hub-stamped
+ * `seq` -- and the only reader-visible effect is `DaguSensorSnapshot.rearAls` plus the DETAIL
+ * `sensor.als.rear_lux` node (published only while an effective `valid` sample lands and the
+ * "sensor" group keeps DETAIL open, exactly like the five S1-A nodes).
+ *
+ * Not ABI-visible to the arbitration getters: nothing selects between a rear and a front part,
+ * and `sensor.status` prints it as a ` rear=<lux>` suffix on the existing `als` line. */
+VOID dagu_sensor_hub_update_rear_als_hw(const DaguAlsSample *s);
+
+/* Resolve the motion channel and copy the winning hardware sample out.
+ *
+ *   mode OFF                 -> active NONE, returns FALSE;
+ *   mode SIM                 -> active SIM,  returns FALSE (no hw sample to hand back);
+ *   mode HW                  -> hw.valid ? (active HW, copy, TRUE) : (active NONE, FALSE);
+ *   mode AUTO (default)      -> hw.valid ? (active HW, copy, TRUE) : (active SIM, FALSE).
+ *
+ * `*srcOut` always receives the resolved source (NONE for a null `out`), and `*out` is zeroed
+ * whenever the answer is FALSE, so a caller can never mistake a stale local for a fresh sample.
+ * Lock-free reading, same seqlock as every other channel; safe from the poll/console threads. */
+BOOL dagu_sensor_hub_get_effective_motion_hw(DaguMotionHwSample *out,
+                                             DaguSensorActiveSource *srcOut);
+
 /* Copy the merged view out. Never blocks, may retry internally against a concurrent write;
  * a null out is ignored. */
 VOID dagu_sensor_hub_snapshot(DaguSensorSnapshot *out);
@@ -130,10 +177,10 @@ VOID dagu_sensor_hub_snapshot(DaguSensorSnapshot *out);
  *   sensor.status [all] | sensor.lid <open|close|auto>
  *   sensor.orient <p|ll|lr|ud> | sensor.orient raw <x> <y> <z>
  *   sensor.motion <on|off> | sensor.motion ts <0|1|2>
- *   sensor.src <als|mag|temp|prox|baro> <auto|hw|sim|off>
+ *   sensor.src <als|mag|temp|prox|baro|motion> <auto|hw|sim|off>
  *   sensor.als <lux> [cct] | sensor.mag <x_uT> <y_uT> <z_uT> | sensor.temp <mC>
  *   sensor.prox <0|1> [dist_mm] | sensor.baro <pa>
- *   sensor.slpi [run]
+ *   sensor.slpi [run|dryrun|see|fastrpc|live|stop]
  *   sensor.help
  *
  * The five channel lines of `sensor.status` appear for a channel that the boot enabled

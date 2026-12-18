@@ -148,11 +148,23 @@ typedef enum {
     DaguSlpiSeeAmbientLight = 3, /* "ambient_light"  */
     DaguSlpiSeeProximity = 4,    /* "proximity"      */
     DaguSlpiSeePressure = 5,     /* "pressure"       */
-    DaguSlpiSeeKindCount = 6
+    /* S3-3: the rear (world-facing) ambient-light part -- the Rohm BU27030 the SSC owns behind
+     * its own driver. It is NOT `ambient_light`: that name is the TCS3701 on the front, and this
+     * board's SSC registers the rear one under one of several Xiaomi data types (see the alias
+     * table on dagu_slpi_see_kind_of_name), which is why its lookup is a probe rather than one
+     * fixed query. Appended after `pressure` so 0..5 keep their frozen numbers and their
+     * txnId = kind + 1 wire order. */
+    DaguSlpiSeeRearAls = 6,      /* "rear_als"       */
+    DaguSlpiSeeKindCount = 7
 } DaguSlpiSeeSensorKind;
 
 /* The channel array's dimension, as a macro so a C caller needs no cast. */
-#define DAGU_SLPI_SEE_KINDS           6u
+#define DAGU_SLPI_SEE_KINDS           7u
+/* The 5 candidate `data_type` strings the SSC may have registered the BU27030 under, and the
+ * transaction-id band their lookups ride in. 20+i keeps them clear of the 1..7 physical band and
+ * of the self test (100) / registry (200) bands, so one log line always names its owner. */
+#define DAGU_SLPI_SEE_REAR_ALS_ALIASES 5u
+#define DAGU_SLPI_SEE_REAR_ALS_TXN    20u
 /* data_type[] of a sns_suid_event, NUL included (the longest name above is 13 characters). */
 #define DAGU_SLPI_SEE_DATATYPE_MAX    32u
 /* The QMI report body the decoder copies into: QcomQmiSnsInd is a little under 300 bytes and
@@ -475,7 +487,9 @@ static inline INT32 dagu_slpi_find_service400(const DaguSlpiProbeState *state, U
     return DAGU_SLPI_SEE_NO_SERVICE;
 }
 
-/* "accel", "gyro", "mag", "ambient_light", "proximity", "pressure"; "?" outside the six. */
+/* "accel", "gyro", "mag", "ambient_light", "proximity", "pressure", "rear_als"; "?" outside the
+ * seven. The first six strings are the *query* names S3-1 sends, so they must never change; the
+ * seventh is a label only -- the rear part is looked up through its Xiaomi aliases below. */
 static inline const CHAR8 *dagu_slpi_see_kind_name(UINT32 index)
 {
     switch (index) {
@@ -485,28 +499,59 @@ static inline const CHAR8 *dagu_slpi_see_kind_name(UINT32 index)
     case DaguSlpiSeeAmbientLight: return "ambient_light";
     case DaguSlpiSeeProximity: return "proximity";
     case DaguSlpiSeePressure: return "pressure";
+    case DaguSlpiSeeRearAls: return "rear_als";
     default: return "?";
     }
 }
 
+/* Case-insensitive EXACT equality over the ASCII alphabet. Exact, not prefix: the rear part's
+ * aliases ("ambient_light_back", "back_lux", ...) all begin with a name that is itself a valid
+ * channel ("ambient_light", ""), and a prefix match would have handed every one of them to the
+ * front TCS3701 -- the two parts would then share one channel and the rear stream would be
+ * discarded as a duplicate. Returns TRUE only when both strings ended together. */
+static inline BOOL dagu_slpi_see_name_eq(const CHAR8 *a, const CHAR8 *b)
+{
+    UINTN i = 0u;
+    if ((a == 0) || (b == 0)) return (BOOL)0;
+    for (;;) {
+        CHAR8 x = a[i];
+        CHAR8 y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (CHAR8)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (CHAR8)(y - 'A' + 'a');
+        if (x != y) return (BOOL)0;
+        if (x == '\0') return (BOOL)1;
+        ++i;
+    }
+}
+
 /* The reverse mapping, used to turn a sns_suid_event's data_type into a channel index. The
- * comparison is case-insensitive and prefix-based on the ASCII alphabet only (the DSP is free
- * to append a suffix such as "accel_0"): -1 when the name matches none of the six. */
+ * comparison is case-insensitive and **exact** (see dagu_slpi_see_name_eq): -1 when the name
+ * matches none of the seven data types or of the rear ALS aliases.
+ *
+ * The alias table is deliberately tried last, and it never contains a string that is also an
+ * exact channel name, so `ambient_light` still resolves to the front part and
+ * `ambient_light_back` to the rear one. A firmware that appends an instance suffix
+ * ("accel_1") is no longer matched on purpose: an unreachable suffix and a *different* part
+ * must not be the same answer. */
 static inline INT32 dagu_slpi_see_kind_of_name(const CHAR8 *name)
 {
     UINT32 kind;
     if (name == 0) return -1;
     for (kind = 0u; kind < DAGU_SLPI_SEE_KINDS; ++kind) {
-        const CHAR8 *want = dagu_slpi_see_kind_name(kind);
-        UINTN i = 0u;
-        while (want[i] != '\0') {
-            CHAR8 got = name[i];
-            if (got == '\0') break;
-            if (got >= 'A' && got <= 'Z') got = (CHAR8)(got - 'A' + 'a');
-            if (got != want[i]) break;
-            ++i;
+        if (dagu_slpi_see_name_eq(name, dagu_slpi_see_kind_name(kind))) return (INT32)kind;
+    }
+    /* The Xiaomi SEE data types the BU27030 has been registered under. Constant-initialised, so
+     * this table contributes no static constructor. */
+    {
+        static const CHAR8 *const kRearAlsAliases[DAGU_SLPI_SEE_REAR_ALS_ALIASES] = {
+            "back_lux", "ambient_light_back", "bu27030_back", "rear_ambient_light", "light_back"
+        };
+        UINT32 i;
+        for (i = 0u; i < DAGU_SLPI_SEE_REAR_ALS_ALIASES; ++i) {
+            if (dagu_slpi_see_name_eq(name, kRearAlsAliases[i])) {
+                return (INT32)DaguSlpiSeeRearAls;
+            }
         }
-        if (want[i] == '\0') return (INT32)kind;
     }
     return -1;
 }

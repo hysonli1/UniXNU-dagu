@@ -392,6 +392,143 @@ static VOID TestPackOrientReport(VOID)
     CHECK(dagu_motion_pack_orient_report(1u, (UINT64)0u, nullptr) == 0u);
 }
 
+/* ---- 1b. S3-2 Wave 1B: gravity -> orientation hysteresis ------------------ */
+
+/* Feed `ticks` copies of one gravity vector and count the commits. Writes the vector as the sink
+ * would: the accelerometer sample it is about to publish, in milli-g. */
+static UINT8 FeedGravity(DaguOrientHysteresis *h, INT16 x, INT16 y, INT16 z, UINT32 ticks,
+                         UINT32 *changes)
+{
+    DaguMotionVec3 v;
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    UINT8 orient = h->current;
+    for (UINT32 i = 0u; i < ticks; ++i) {
+        BOOL changed = false;
+        orient = dagu_orient_hyst_update(h, v, &changed);
+        if (changed) {
+            *changes = *changes + 1u;
+        }
+    }
+    return orient;
+}
+
+static VOID TestOrientHysteresis(VOID)
+{
+    DaguOrientHysteresis h;
+    UINT32 changes = 0u;
+
+    /* Init pins both the current and the pending bucket, so the first sample for the boot attitude
+     * is a no-op instead of a half-counted commit. */
+    dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
+    CHECK(h.current == DAGU_ORIENT_PORTRAIT);
+    CHECK(h.pending == DAGU_ORIENT_PORTRAIT);
+    CHECK(h.count == 0u && h.reserved == 0u);
+    dagu_orient_hyst_init(&h, DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(h.current == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(h.pending == DAGU_ORIENT_LANDSCAPE_RIGHT && h.count == 0u);
+
+    /* Flat on a desk: gravity is on Z, both horizontal axes are tiny, and the orientation never
+     * moves no matter how many samples arrive. This is the jitter case the hysteresis exists for. */
+    dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
+    CHECK(FeedGravity(&h, 0, 0, 1000, 20u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(FeedGravity(&h, 300, -250, 900, 20u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 0u && h.count == 0u);
+
+    /* All four transitions commit on exactly the fifth agreeing sample, not the fourth. */
+    CHECK(FeedGravity(&h, -1000, 0, 0, 4u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 0u && h.count == 4u && h.pending == DAGU_ORIENT_LANDSCAPE_LEFT);
+    CHECK(FeedGravity(&h, -1000, 0, 0, 1u, &changes) == DAGU_ORIENT_LANDSCAPE_LEFT);
+    CHECK(changes == 1u && h.count == 0u);
+
+    CHECK(FeedGravity(&h, 0, 1000, 0, 4u, &changes) == DAGU_ORIENT_LANDSCAPE_LEFT);
+    CHECK(FeedGravity(&h, 0, 1000, 0, 1u, &changes) == DAGU_ORIENT_UPSIDE_DOWN);
+    CHECK(changes == 2u);
+
+    CHECK(FeedGravity(&h, 1000, 0, 0, 4u, &changes) == DAGU_ORIENT_UPSIDE_DOWN);
+    CHECK(FeedGravity(&h, 1000, 0, 0, 1u, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(changes == 3u);
+
+    CHECK(FeedGravity(&h, 0, -1000, 0, 4u, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(FeedGravity(&h, 0, -1000, 0, 1u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 4u);
+
+    /* Diagonal (|ax - ay| < 200) is a deadband: 45 degrees is a rotation in progress, and the
+     * sample must neither commit nor keep a run alive. 900/850 is well above the flat threshold,
+     * so only the axis margin can reject it. */
+    changes = 0u;
+    dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
+    CHECK(FeedGravity(&h, 900, 850, 0, 20u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 0u && h.count == 0u);
+    CHECK(FeedGravity(&h, 850, 900, 0, 20u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 0u && h.count == 0u);
+
+    /* Threshold edges, pinned: max horizontal 599 is flat, 600 is a candidate; |ax - ay| 199 is
+     * ambiguous, 200 is a candidate. */
+    changes = 0u;
+    dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
+    CHECK(FeedGravity(&h, 599, 0, 800, 10u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 0u);
+    CHECK(FeedGravity(&h, 600, 0, 800, 5u, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(changes == 1u);
+
+    changes = 0u;
+    dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
+    CHECK(FeedGravity(&h, 700, 501, 0, 10u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 0u && h.count == 0u);
+    CHECK(FeedGravity(&h, 700, 500, 0, 5u, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(changes == 1u);
+
+    /* Bounce: a run that is interrupted -- here by a diagonal sample -- starts over, so two short
+     * bursts never add up to a commit. */
+    changes = 0u;
+    dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
+    CHECK(FeedGravity(&h, 1000, 0, 0, 3u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(h.count == 3u && h.pending == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(FeedGravity(&h, 900, 850, 0, 1u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(h.count == 0u);
+    CHECK(FeedGravity(&h, 1000, 0, 0, 3u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 0u && h.count == 3u);
+    CHECK(FeedGravity(&h, 1000, 0, 0, 2u, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(changes == 1u);
+
+    /* A different candidate also restarts the count at 1 (it does not accumulate across
+     * directions): 3 samples toward landscape right, 1 toward upside down, then 4 toward landscape
+     * right must still not commit. */
+    changes = 0u;
+    dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
+    CHECK(FeedGravity(&h, 1000, 0, 0, 3u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(FeedGravity(&h, 0, 1000, 0, 1u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(h.count == 1u && h.pending == DAGU_ORIENT_UPSIDE_DOWN);
+    CHECK(FeedGravity(&h, 1000, 0, 0, 4u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 0u && h.count == 4u);
+
+    /* A null `changedOut` still commits; a null machine is inert and answers portrait (the boot
+     * attitude) instead of dereferencing anything. */
+    dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
+    DaguMotionVec3 v;
+    v.x = -1000;
+    v.y = 0;
+    v.z = 0;
+    UINT8 last = h.current;
+    for (UINT32 i = 0u; i < 5u; ++i) {
+        last = dagu_orient_hyst_update(&h, v, nullptr);
+    }
+    CHECK(last == DAGU_ORIENT_LANDSCAPE_LEFT && h.current == DAGU_ORIENT_LANDSCAPE_LEFT);
+    CHECK(dagu_orient_hyst_update(nullptr, v, nullptr) == DAGU_ORIENT_PORTRAIT);
+
+    /* The INT16_MIN corner: |x| is widened before negating, so the sample is usable instead of
+     * undefined. Both horizontal axes at the negative limit tie, so it is rejected as diagonal. */
+    dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
+    v.x = (INT16)(-32768);
+    v.y = (INT16)(-32768);
+    v.z = 0;
+    BOOL cornerChanged = true;
+    CHECK(dagu_orient_hyst_update(&h, v, &cornerChanged) == DAGU_ORIENT_PORTRAIT);
+    CHECK(cornerChanged == false && h.count == 0u);
+}
+
 /* ---- 2. console dispatch through the real hub object --------------------- */
 
 static VOID TestOrientCommand(VOID)
@@ -580,6 +717,7 @@ int main(void)
     TestOrientFlagIndex();
     TestOrientFlagIndexFromVec();
     TestPackOrientReport();
+    TestOrientHysteresis();
 
     TestOrientCommand();
     TestOrientRawCommand();

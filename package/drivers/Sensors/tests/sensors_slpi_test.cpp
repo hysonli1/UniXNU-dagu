@@ -815,7 +815,7 @@ void test_seeEndpoint()
      * ports never collide with the one SUID session. */
     CHECK(DAGU_SLPI_SEE_PORT_SUID == 0x1001u);
     CHECK(DAGU_SLPI_SEE_PORT_CLIENT_BASE == 0x1010u);
-    CHECK((DAGU_SLPI_SEE_PORT_CLIENT_BASE + DAGU_SLPI_SEE_KINDS - 1u) == 0x1015u);
+    CHECK((DAGU_SLPI_SEE_PORT_CLIENT_BASE + DAGU_SLPI_SEE_KINDS - 1u) == 0x1016u);
     CHECK(DAGU_SLPI_SEE_COLLECT_MS == 2500u);
     CHECK(DAGU_SLPI_SEE_TX_BYTES == 384u);
     CHECK(DAGU_SLPI_SEE_IND_BYTES == 1200u);
@@ -826,36 +826,64 @@ void test_seeKinds()
 {
     DaguSlpiProbeState state;
 
-    CHECK(DAGU_SLPI_SEE_KINDS == 6u);
+    CHECK(DAGU_SLPI_SEE_KINDS == 7u);
     CHECK((UINT32)DaguSlpiSeeKindCount == DAGU_SLPI_SEE_KINDS);
-    /* The order is frozen: it is the SUID lookup's transaction number minus one (txnId 1..6). */
+    /* The order is frozen: it is the SUID lookup's transaction number minus one (txnId 1..6). The
+     * S3-3 rear ALS was appended after `pressure`, so 0..5 keep both their numbers and their wire
+     * order; it asks through its own txnId band (see DAGU_SLPI_SEE_REAR_ALS_TXN). */
     CHECK(DaguSlpiSeeAccel == 0);
     CHECK(DaguSlpiSeeGyro == 1);
     CHECK(DaguSlpiSeeMag == 2);
     CHECK(DaguSlpiSeeAmbientLight == 3);
     CHECK(DaguSlpiSeeProximity == 4);
     CHECK(DaguSlpiSeePressure == 5);
+    CHECK(DaguSlpiSeeRearAls == 6);
     CHECK(std::string_view(dagu_slpi_see_kind_name(DaguSlpiSeeAccel)) == "accel");
     CHECK(std::string_view(dagu_slpi_see_kind_name(DaguSlpiSeeGyro)) == "gyro");
     CHECK(std::string_view(dagu_slpi_see_kind_name(DaguSlpiSeeMag)) == "mag");
     CHECK(std::string_view(dagu_slpi_see_kind_name(DaguSlpiSeeAmbientLight)) == "ambient_light");
     CHECK(std::string_view(dagu_slpi_see_kind_name(DaguSlpiSeeProximity)) == "proximity");
     CHECK(std::string_view(dagu_slpi_see_kind_name(DaguSlpiSeePressure)) == "pressure");
+    CHECK(std::string_view(dagu_slpi_see_kind_name(DaguSlpiSeeRearAls)) == "rear_als");
     /* Out of range never indexes anything: it answers "?", which no data type can equal. */
-    CHECK(std::string_view(dagu_slpi_see_kind_name(6u)) == "?");
+    CHECK(std::string_view(dagu_slpi_see_kind_name(7u)) == "?");
     CHECK(std::string_view(dagu_slpi_see_kind_name(0xFFFFFFFFu)) == "?");
 
-    /* The reverse map, including the DSP's freedom to suffix an instance name. */
+    /* The reverse map: every exact name, in both cases. */
     for (UINT32 kind = 0u; kind < DAGU_SLPI_SEE_KINDS; ++kind) {
         CHECK(dagu_slpi_see_kind_of_name(dagu_slpi_see_kind_name(kind)) == (INT32)kind);
     }
     CHECK(dagu_slpi_see_kind_of_name("Accel") == DaguSlpiSeeAccel);
     CHECK(dagu_slpi_see_kind_of_name("AMBIENT_LIGHT") == DaguSlpiSeeAmbientLight);
-    CHECK(dagu_slpi_see_kind_of_name("accel_0") == DaguSlpiSeeAccel);
-    CHECK(dagu_slpi_see_kind_of_name("pressure1") == DaguSlpiSeePressure);
+    CHECK(dagu_slpi_see_kind_of_name("Rear_ALS") == DaguSlpiSeeRearAls);
+
+    /* Exact, not prefix: S3-3 made the match exact precisely because the rear part's aliases all
+     * extend a front-part name. A prefix match would hand `ambient_light_back` to the TCS3701 and
+     * the BU27030's stream would be decoded as a duplicate front sample. */
+    CHECK(dagu_slpi_see_kind_of_name("accel_0") == -1);
+    CHECK(dagu_slpi_see_kind_of_name("pressure1") == -1);
+    CHECK(dagu_slpi_see_kind_of_name("ambient_light_back") == DaguSlpiSeeRearAls);
+    CHECK(dagu_slpi_see_kind_of_name("ambient_light") == DaguSlpiSeeAmbientLight);
+    CHECK(dagu_slpi_see_kind_of_name("AMBIENT_LIGHT_BACK") == DaguSlpiSeeRearAls);
+    CHECK(dagu_slpi_see_kind_of_name("light_back") == DaguSlpiSeeRearAls);
+    CHECK(dagu_slpi_see_kind_of_name("back_lux") == DaguSlpiSeeRearAls);
+    CHECK(dagu_slpi_see_kind_of_name("bu27030_back") == DaguSlpiSeeRearAls);
+    CHECK(dagu_slpi_see_kind_of_name("rear_ambient_light") == DaguSlpiSeeRearAls);
+    /* Nothing partial matches, and an alias never steals a front name. */
+    CHECK(dagu_slpi_see_kind_of_name("back") == -1);
+    CHECK(dagu_slpi_see_kind_of_name("back_lux_0") == -1);
+    CHECK(dagu_slpi_see_kind_of_name("ambient") == -1);
+    CHECK(dagu_slpi_see_kind_of_name("rear") == -1);
     CHECK(dagu_slpi_see_kind_of_name("step_counter") == -1);
     CHECK(dagu_slpi_see_kind_of_name("acc") == -1);
     CHECK(dagu_slpi_see_kind_of_name(nullptr) == -1);
+
+    /* The rear-ALS alias probe: five names, txnId band 20..24, clear of the physical 1..7 band,
+     * the self test (100) and the registry (200). */
+    CHECK(DAGU_SLPI_SEE_REAR_ALS_ALIASES == 5u);
+    CHECK(DAGU_SLPI_SEE_REAR_ALS_TXN == 20u);
+    CHECK(DAGU_SLPI_SEE_REAR_ALS_TXN > DAGU_SLPI_SEE_KINDS);
+    CHECK((DAGU_SLPI_SEE_REAR_ALS_TXN + DAGU_SLPI_SEE_REAR_ALS_ALIASES) < DAGU_SLPI_SEE_SELFTEST_TXN);
 
     /* A fresh record's SEE group is all zero, which is what `seeRan == 0` reports to the
      * console: "no SEE round yet", never "a round found nothing". */

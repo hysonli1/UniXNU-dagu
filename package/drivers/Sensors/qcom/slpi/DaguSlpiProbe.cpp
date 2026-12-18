@@ -106,6 +106,25 @@ BOOL dagu_slpi_probe_busy(VOID)
     return FALSE;
 }
 
+/* S3-2 Wave 2's live stream has no host form for the same reason: it is one more QRTR/SEE session
+ * on the same GLINK FIFO. These three are still defined (not weak imports) so a hosted build that
+ * links this TU together with DaguSensorHub.cpp resolves the hub's weak definitions to this
+ * "no hardware half" answer instead of a missing symbol. */
+INT32 dagu_slpi_live_start(VOID)
+{
+    return DaguSlpiNoKernel;
+}
+
+INT32 dagu_slpi_live_stop(VOID)
+{
+    return DaguSlpiNoKernel;
+}
+
+BOOL dagu_slpi_live_running(VOID)
+{
+    return FALSE;
+}
+
 INT32 dagu_slpi_get_state(DaguSlpiProbeState *out)
 {
     if (out == 0) return DaguSlpiArgument;
@@ -173,6 +192,14 @@ VOID dagu_slpi_glink_fastrpc_diag(QcomGlinkStats *statsOut, UINT32 *lcidOut, UIN
 #include "rpmh/DaguRpmh.h" /* the ARC rail survey (read-only; see the header comment) */
 #include "fs/DaguFatFs.h"  /* the FAT32/FAT16 reader */
 #include "debug/DebugUtil.h"
+/* S3-2 Wave 2: the resident live stream. DaguSlpiBridgeCore.h is the pure integer unit bridge
+ * (SEE milli-m/s^2 -> Apple milli-g, milli-rad/s 1:1, milli-uT 1:1, milli-lux -> lux) the live
+ * samples go through; DaguSlpiFastRpc.h is the engine whose INIT_ATTACH_SNS handshake is what
+ * brings the sensor PD up; DaguSensorHub.h is where the converted samples land. All three are
+ * "types.h"-only headers, so including them here adds no IOKit dependency of its own. */
+#include "DaguSlpiBridgeCore.h"
+#include "fastrpc/DaguSlpiFastRpc.h"
+#include "../../hub/DaguSensorHub.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -1186,6 +1213,37 @@ static_assert(sizeof(QcomQmiSnsInd) <= DAGU_SLPI_SEE_IND_BYTES,
 static_assert(DAGU_SLPI_SEE_KINDS == (UINT32)DaguSlpiSeeKindCount,
               "the SEE channel array and the sensor kind enum have to agree");
 
+/* ---- S3-2 Wave 2: the resident live stream's state ----------------------------------------
+ *
+ * Three latches and four samples, all zero-initialised .bss PODs (no constructor, so this file
+ * keeps contributing nothing to __DATA,__mod_init_func):
+ *
+ *   gLiveRunning     the live thread exists (set by dagu_slpi_live_start, cleared on every exit)
+ *   gLiveStop        the stop flag (dagu_slpi_live_stop raises it; the streaming loop polls it)
+ *   gLiveStreaming   TRUE exactly while samples are being forwarded into the hub. This is the one
+ *                    latch the GLINK receive callback reads: an SEE sample only reaches
+ *                    DaguSensorHub while a subscription this stream owns is live, so a console
+ *                    `sensor.slpi see` round (or any other client) can never push samples the
+ *                    caller did not ask for.
+ *
+ * The four samples are the live stream's working copies, not the hub's: the hub copies them in
+ * under its own seqlock and stamps its own `seq`, and `dagu_slpi_mag_to_sample()` /
+ * `dagu_slpi_als_to_sample()` leave `seq` at 0 on purpose (DaguSlpiBridgeCore.h). They stay in
+ * .bss because a kernel thread's 16 KiB stack is the wrong place for anything a receive callback
+ * touches -- and because two different threads can be inside the link gate across a boot (the
+ * live thread's own pump and the FastRPC engine's next2 loop), so the samples must not live in
+ * either frame. */
+volatile UINT32 gLiveRunning = 0u;
+volatile UINT32 gLiveStop = 0u;
+volatile UINT32 gLiveStreaming = 0u;
+DaguMotionHwSample gLiveMotionHw = {};
+DaguAlsSample gLiveAls = {};
+/* S3-3: the rear (Rohm BU27030) ALS working copy. Its own sample, because the front TCS3701 and
+ * the rear part are two channels -- sharing `gLiveAls` would make one overwrite the other in the
+ * same receive callback. Zero-initialised .bss like the other three (no constructor). */
+DaguAlsSample gLiveRearAls = {};
+DaguCompassSample gLiveMag = {};
+
 /* ---- QRTR flow control (see DaguSlpiCore.h) ------------------------------------------------
  * One frame per confirmed DATA message. Built by hand rather than with
  * qcom_qrtr_encode_ctrl() because that helper fills the *server* arm (service/instance/node/
@@ -1265,11 +1323,18 @@ const CHAR8 *seeHex32(const UINT8 *pb, UINT32 bytes)
     return hex;
 }
 
-/* The six sensor kinds a channel index may name, in the frozen order. */
+/* Which kinds are subscribed as ON_CHANGE_CONFIG rather than at a rate.
+ *
+ * S3-1 measured ambient light and proximity as on-change; S3-3 adds the rear ALS (kind 6): a
+ * world-facing light sensor on a phone steps only when the light does, and the BU27030's own
+ * driver gates on a threshold, so asking for a rate would cost a 10 Hz bus read for a value that
+ * does not move. Accel/gyro/mag/pressure stay on their rates. */
 BOOL seeKindIsOnChange(UINT32 kind)
 {
-    return (kind == (UINT32)DaguSlpiSeeAmbientLight || kind == (UINT32)DaguSlpiSeeProximity) ? TRUE
-                                                                                            : FALSE;
+    return (kind == (UINT32)DaguSlpiSeeAmbientLight || kind == (UINT32)DaguSlpiSeeProximity ||
+            kind == (UINT32)DaguSlpiSeeRearAls)
+               ? TRUE
+               : FALSE;
 }
 
 /* Clears one record's SEE group. Called at the start of a round so a failed second attempt can
@@ -1429,6 +1494,25 @@ VOID seeHandleSuidEvent(DaguSlpiProbeState *st, const QcomSeeEvent *event)
         return;
     }
     ch = &st->see[kind];
+    /* S3-3: the rear ALS is looked up through FIVE aliases, so the registry answers several of
+     * them -- four with an empty list and one with the SUID. An empty answer must not erase the
+     * SUID a previous alias already found: the probe sends the aliases in order, and "0 results
+     * for bu27030_back" is not "the part disappeared". Every other kind keeps the overwrite: its
+     * data type is asked exactly once, so a second, empty answer really is a re-registered part. */
+    if (kind == (INT32)DaguSlpiSeeRearAls) {
+        if (gSeeSuids.count == 0u) {
+            LOG_DEBUG(TAG_SENSOR, SENSOR_SLPI, "see suid [rear_als/%s]: empty, kept count=%u\n",
+                      gSeeSuids.dataType, (unsigned)ch->suidCount);
+            return;
+        }
+        ch->suidCount = (UINT8)(gSeeSuids.count > 255u ? 255u : gSeeSuids.count);
+        ch->suidLow = gSeeSuids.suid[0].low;
+        ch->suidHigh = gSeeSuids.suid[0].high;
+        LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "see suid [rear_als/%s]: count=%u suid=%016llx:%016llx\n",
+                 gSeeSuids.dataType, (unsigned)ch->suidCount,
+                 (unsigned long long)ch->suidLow, (unsigned long long)ch->suidHigh);
+        return;
+    }
     ch->suidCount = (UINT8)(gSeeSuids.count > 255u ? 255u : gSeeSuids.count);
     if (gSeeSuids.count > 0u) {
         ch->suidLow = gSeeSuids.suid[0].low;
@@ -1437,6 +1521,73 @@ VOID seeHandleSuidEvent(DaguSlpiProbeState *st, const QcomSeeEvent *event)
     LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "see suid [%s]: count=%u suid=%016llx:%016llx\n",
              dagu_slpi_see_kind_name((UINT32)kind), (unsigned)ch->suidCount,
              (unsigned long long)ch->suidLow, (unsigned long long)ch->suidHigh);
+}
+
+/* S3-2 Wave 2: hand one live SEE sample to the sensor hub.
+ *
+ * Called from seeHandleSensorEvent() -- i.e. from inside qcom_glink_poll(), on whichever thread
+ * holds the link gate -- only while gLiveStreaming is set. The conversion is
+ * DaguSlpiBridgeCore.h's, verbatim, because that header is the one place the two unit systems
+ * (SEE's milli-m/s^2 + milli-rad/s + milli-uT + milli-lux, and the hub's milli-g + milli-rad/s +
+ * milli-uT + whole lux) are written down; this function only chooses *which* door of the hub a
+ * converted sample belongs to.
+ *
+ * The three static samples are shared with no one else: a channel keeps one record per kind, and
+ * the accel/gyro pair keeps one DaguMotionHwSample because the hub's motion contract is a single
+ * sample carrying both (`hasGyro` says whether the gyro half is present). Note what is *not* done
+ * here: a gyro sample only publishes when the accel half has already made the sample valid, so a
+ * still accelerometer can never be flipped to "valid 0 g" by a gyro report that arrived first. */
+VOID seeLiveForwardSample(UINT32 kind, const DaguSlpiSeeChannel *ch)
+{
+    switch (kind) {
+    case (UINT32)DaguSlpiSeeAccel: {
+        const DaguMotionVec3 mg = dagu_slpi_accel_to_apple_mg(ch->lastMilli[0], ch->lastMilli[1],
+                                                              ch->lastMilli[2]);
+        gLiveMotionHw.valid = TRUE;
+        gLiveMotionHw.accelX = mg.x;
+        gLiveMotionHw.accelY = mg.y;
+        gLiveMotionHw.accelZ = mg.z;
+        dagu_sensor_hub_update_motion_hw(&gLiveMotionHw);
+        break;
+    }
+    case (UINT32)DaguSlpiSeeGyro: {
+        const DaguMotionVec3 gr = dagu_slpi_gyro_to_hid_mrads(ch->lastMilli[0], ch->lastMilli[1],
+                                                             ch->lastMilli[2]);
+        gLiveMotionHw.hasGyro = TRUE;
+        gLiveMotionHw.gyroX = gr.x;
+        gLiveMotionHw.gyroY = gr.y;
+        gLiveMotionHw.gyroZ = gr.z;
+        /* A gyro-only sample is not a motion sample: the accel half has to have arrived for the
+         * hub's channel to be valid, so an ordering surprise in the DSP's reports can only delay
+         * the first sample by one 25 Hz period, never publish a bogus zero-gravity vector. */
+        if (gLiveMotionHw.valid) {
+            dagu_sensor_hub_update_motion_hw(&gLiveMotionHw);
+        }
+        break;
+    }
+    case (UINT32)DaguSlpiSeeMag:
+        dagu_slpi_mag_to_sample(ch->lastMilli[0], ch->lastMilli[1], ch->lastMilli[2], &gLiveMag);
+        dagu_sensor_hub_update_compass_hw(&gLiveMag);
+        break;
+    case (UINT32)DaguSlpiSeeAmbientLight:
+        dagu_slpi_als_to_sample(ch->lastMilli[0], &gLiveAls);
+        dagu_sensor_hub_update_als_hw(&gLiveAls);
+        break;
+    case (UINT32)DaguSlpiSeeRearAls:
+        /* S3-3: the rear part publishes through the hub's own rear door, never through the S1-A
+         * als channel -- the front TCS3701 keeps `sensor.als.lux`, and this becomes
+         * `sensor.als.rear_lux` + the ` rear=` suffix on `sensor.status`. Same integer conversion
+         * (milli-lux -> whole lux, saturating), so the two parts report in one unit. */
+        dagu_slpi_als_to_sample(ch->lastMilli[0], &gLiveRearAls);
+        dagu_sensor_hub_update_rear_als_hw(&gLiveRearAls);
+        break;
+    default:
+        /* proximity / pressure: SEE reports them as a 4-byte "far/near" or a one-axis pascal
+         * reading, and the hub's Prox/Baro channels have no proven HID descriptor yet
+         * (sink/DaguSensorHidSink.cpp says so too). Their samples are recorded in the channel
+         * record -- the console shows them -- but not published as if they were usable. */
+        break;
+    }
 }
 
 /* SNS_STD_SENSOR_EVENT (msg 1025): the sample. Stored as milli-units; the first two samples of
@@ -1477,6 +1628,14 @@ VOID seeHandleSensorEvent(DaguSlpiProbeState *st, UINT32 dstPort, const QcomSeeS
         LOG_VERBOSE(TAG_SENSOR, SENSOR_SLPI, "see sample [%s] #%u v=(%d,%d,%d)\n",
                     dagu_slpi_see_kind_name((UINT32)kind), (unsigned)ch->sampleCount,
                     (int)ch->lastMilli[0], (int)ch->lastMilli[1], (int)ch->lastMilli[2]);
+    }
+
+    /* S3-2 Wave 2: the same sample, converted and published, while the live stream owns a
+     * subscription. The latch is read on every sample: it is one relaxed-load-class compare and
+     * it is what keeps a one-shot `sensor.slpi see` round from writing into a channel its caller
+     * never asked to feed. */
+    if (__atomic_load_n(&gLiveStreaming, __ATOMIC_ACQUIRE) != 0u) {
+        seeLiveForwardSample((UINT32)kind, ch);
     }
 }
 
@@ -1608,54 +1767,108 @@ VOID handleSeeQmi(UINT32 dstPort, const UINT8 *payload, UINT32 size)
                 (unsigned)flag, (unsigned)msgId);
 }
 
-/* The SEE round itself, on a live GLINK "IPCRTR" channel. `st` is the record being filled and
- * is also the one glinkReceive() writes through activeState(), so an answer that arrives inside
- * a pump() lands in the same place as one that arrives between two of them. */
-__attribute__((noinline)) INT32 seeLocked(DaguSlpiProbeState *st)
+/* S3-2 Wave 2: how many of the seven channels (S3-3 added the rear ALS) hold a SUID after a
+ * discovery round. This is the
+ * number both callers act on ("at least one answered" for the live stream, "these are what Step B
+ * subscribes" for the one-shot round), so it is computed in exactly one place. */
+UINT32 seeSuidCount(const DaguSlpiProbeState *st)
 {
-    UINT32 node = 0u;
-    UINT32 port = 0u;
     UINT32 kind;
-    UINT32 subscribed = 0u;
-    INT32 rc;
+    UINT32 count = 0u;
 
-    /* ---- 1. the SEE endpoint, out of the directory and never out of a constant ---- */
-    rc = dagu_slpi_find_service400(st, &node, &port);
-    if (rc != 0 && st->glinkUp != 0u) {
-        /* The directory the earlier round recorded may predate the registry's announcement;
-         * one more NEW_LOOKUP answers whether it is really absent. */
-        const UINT32 remote = (st->remoteNode != 0u) ? st->remoteNode : DAGU_SLPI_QRTR_LOCAL_NODE;
-        LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "see: service %u not recorded yet, asking again\n",
-                 DAGU_SLPI_QRTR_SERVICE_REG);
-        sendNewLookup(remote, DAGU_SLPI_QRTR_SERVICE_REG);
-        pump(DAGU_SLPI_QRTR_REPLY_MS, false);
-        rc = dagu_slpi_find_service400(st, &node, &port);
+    for (kind = 0u; kind < DAGU_SLPI_SEE_KINDS; ++kind) {
+        if (st->see[kind].suidCount != 0u) ++count;
     }
-    if (rc != 0) {
-        LOG_WARN(TAG_SENSOR, SENSOR_SLPI,
-                 "see: service %u is not in the directory (%u entries): no SEE endpoint\n",
-                 DAGU_SLPI_QRTR_SERVICE_REG, (unsigned)st->serviceCount);
-        return DAGU_SLPI_SEE_NO_SERVICE;
-    }
-    st->seeNode = node;
-    st->seePort = port;
-    LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "see: ep=%u:%u (service %u instance 1)\n", (unsigned)node,
-             (unsigned)port, DAGU_SLPI_QRTR_SERVICE_REG);
+    return count;
+}
 
-    /* ---- 2. Step A: libssc's client handshake, on ONE port that stays open ----------------
-     *
-     * A1 -- the registry poll. libssc-sensor.c:606-650 asks for the "registry" pseudo-sensor
-     * every 500 ms (registry-only lookup: includeDefaultOnly = TRUE, defaultOnly = TRUE) and
-     * only moves on once an indication arrives. This step was missing from the first device
-     * round, and it is the one the SEE framework publishes its SUID table through: the six
-     * lookups that follow are answered out of that table, so skipping it asks a registry that
-     * has not been built yet.
-     *
-     * Neither half deletes the client: qcsi purges its TX queue and drops the session the
-     * moment a DEL_CLIENT lands, so the old "wait 1.2 s then DEL_CLIENT 0x1001" was writing
-     * every later request into a dead session. The delete happens once, at the end of the round
-     * (step 4), exactly like libssc. */
-    {
+/* Step A of the SEE client: libssc's client handshake, on ONE port that stays open.
+ *
+ * Shared by the one-shot round (`sensor.slpi see`, seeLocked) and the resident live stream
+ * (slpiLiveRun), so the proven wire sequence exists in one place and a fix to it cannot land in
+ * one caller while missing the other. The two halves:
+ *
+ * A1 -- the registry poll. libssc-sensor.c:606-650 asks for the "registry" pseudo-sensor every
+ * 500 ms (registry-only lookup: includeDefaultOnly = TRUE, defaultOnly = TRUE) and only moves on
+ * once an indication arrives. This step was missing from the first device round, and it is the one
+ * the SEE framework publishes its SUID table through: the six lookups that follow are answered out
+ * of that table, so skipping it asks a registry that has not been built yet.
+ *
+ * The poll runs only while the registry has never answered (`st->seeIndRx == 0`). The live stream
+ * calls this helper again every 1.5 s until a SUID appears, and re-running eight seconds of
+ * registry polls on every one of those attempts would turn a slow DSP into a stalled stream; a
+ * registry that has already emitted one indication is built, and the lookups below are what the
+ * retry actually needs to repeat.
+ *
+ * A2 -- the "suid" self test, then the six physical data types, on the port A1 opened. The "suid"
+ * query is the self test: every Qualcomm SEE firmware carries that sensor and answers it with the
+ * SUID_LOOKUP magic, so an IND coming back proves the QMI + protobuf + report path end to end --
+ * and then an empty list for "accel" is a registry fact, not a broken client. useJumbo = TRUE on
+ * all seven is what libssc sends and what the 58-byte golden frame pins; the channel's 8 KiB
+ * intents carry any of them with room to spare.
+ *
+ * Neither half deletes the client: qcsi purges its TX queue and drops the session the moment a
+ * DEL_CLIENT lands, so the old "wait 1.2 s then DEL_CLIENT 0x1001" was writing every later request
+ * into a dead session. The delete happens once, at the end of the caller's run, exactly like
+ * libssc. Returns the number of the seven channels that answered with a SUID. */
+/* S3-3: the rear (Rohm BU27030) ALS is not registered under one predictable data type. Xiaomi's
+ * SSC images have used five different names for it, so the lookup is a probe: ask each alias in
+ * turn, on the same SUID client port, and stop at the first one the registry answers with a SUID.
+ * Stopping early matters -- every extra lookup costs DAGU_SLPI_SEE_QUERY_MS of pump(), and this
+ * sequence runs inside the live stream's boot path too.
+ *
+ * Transaction ids 20..24 keep the five apart from the 1..7 physical band and from the self test
+ * (100) / registry (200) bands, so a log line always names its owner. An alias that answers with
+ * an empty list costs nothing but the pump; the channel stays `suidCount == 0` and the stream
+ * simply has no rear part (which is the honest answer on a board without it). */
+__attribute__((noinline)) VOID seeDiscoverRearAls(DaguSlpiProbeState *st)
+{
+    static const CHAR8 *const kAliases[DAGU_SLPI_SEE_REAR_ALS_ALIASES] = {
+        "back_lux", "ambient_light_back", "bu27030_back", "rear_ambient_light", "light_back"
+    };
+    UINT32 i;
+
+    /* An SUID found by an earlier sweep is final: the registry is compiled, so re-probing five
+     * aliases on every live retry would only spend 5 x QUERY_MS on a part already known. */
+    if (st->see[DaguSlpiSeeRearAls].suidCount != 0u) {
+        return;
+    }
+
+    for (i = 0u; i < DAGU_SLPI_SEE_REAR_ALS_ALIASES; ++i) {
+        const UINT16 txnId = (UINT16)(DAGU_SLPI_SEE_REAR_ALS_TXN + i);
+        const INT32 qmiLen = qcom_see_build_suid_qmi_req(gSeeQmi, sizeof(gSeeQmi), txnId,
+                                                         kAliases[i], FALSE, TRUE, FALSE, TRUE);
+        if (qmiLen <= 0) {
+            LOG_WARN(TAG_SENSOR, SENSOR_SLPI, "see suid [rear_als/%s]: encode rc=%d\n",
+                     kAliases[i], (int)qmiLen);
+            continue;
+        }
+        if (seeSendQmi(st, DAGU_SLPI_SEE_PORT_SUID, gSeeQmi, (UINT32)qmiLen) == QcomGlinkOk) {
+            st->seeReqSent++;
+            LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "see suid [rear_als/%s]: asked (txn %u)\n",
+                     kAliases[i], (unsigned)txnId);
+        } else {
+            LOG_DEBUG(TAG_SENSOR, SENSOR_SLPI, "see suid [rear_als/%s]: send busy\n",
+                      kAliases[i]);
+        }
+        pump(DAGU_SLPI_SEE_QUERY_MS, false);
+        if (st->see[DaguSlpiSeeRearAls].suidCount != 0u) {
+            return;
+        }
+    }
+}
+
+__attribute__((noinline)) UINT32 seeDiscoverSuids(DaguSlpiProbeState *st, BOOL registryPoll)
+{
+    UINT32 kind;
+
+    /* `registryPoll` is the caller's decision, not this helper's: the one-shot round always sends
+     * it once (that is the proven sequence), while the live stream only tries it on its first
+     * sweep. An attempt that re-ran the poll after a failed sweep would spend eight more seconds
+     * per retry on a registry that has already had its say -- and the guard below is still the
+     * second half of the rule, because an indication that has already arrived means the table is
+     * built and the retry only needs the lookups. */
+    if (registryPoll && st->seeIndRx == 0u) {
         UINT32 polls = 0u;
         UINT32 ready = 0u;
 
@@ -1720,6 +1933,12 @@ __attribute__((noinline)) INT32 seeLocked(DaguSlpiProbeState *st)
     }
 
     for (kind = 0u; kind < DAGU_SLPI_SEE_KINDS; ++kind) {
+        /* S3-3: the rear ALS has no single data type to ask for, so it runs its own alias probe
+         * (which knows when to stop) instead of one lookup with txnId = kind + 1. */
+        if (kind == (UINT32)DaguSlpiSeeRearAls) {
+            seeDiscoverRearAls(st);
+            continue;
+        }
         const UINT16 txnId = (UINT16)(kind + 1u);
         const INT32 qmiLen = qcom_see_build_suid_qmi_req(gSeeQmi, sizeof(gSeeQmi), txnId,
                                                          dagu_slpi_see_kind_name(kind), FALSE,
@@ -1738,8 +1957,54 @@ __attribute__((noinline)) INT32 seeLocked(DaguSlpiProbeState *st)
         pump(DAGU_SLPI_SEE_QUERY_MS, false);
     }
     /* The tail wait is for the 768 (SUID_EVENT) and 769 (SUID_DONE) indications of the whole
-     * seven-request sequence -- the registry is only "discovered" once they have landed. */
+     * request sequence -- one self test, six physical lookups and up to five rear-ALS aliases.
+     * The registry is only "discovered" once they have landed. */
     pump(DAGU_SLPI_SEE_IND_WAIT_MS, false);
+
+    return seeSuidCount(st);
+}
+
+/* The SEE round itself, on a live GLINK "IPCRTR" channel. `st` is the record being filled and
+ * is also the one glinkReceive() writes through activeState(), so an answer that arrives inside
+ * a pump() lands in the same place as one that arrives between two of them. */
+__attribute__((noinline)) INT32 seeLocked(DaguSlpiProbeState *st)
+{
+    UINT32 node = 0u;
+    UINT32 port = 0u;
+    UINT32 kind;
+    UINT32 subscribed = 0u;
+    INT32 rc;
+
+    /* ---- 1. the SEE endpoint, out of the directory and never out of a constant ---- */
+    rc = dagu_slpi_find_service400(st, &node, &port);
+    if (rc != 0 && st->glinkUp != 0u) {
+        /* The directory the earlier round recorded may predate the registry's announcement;
+         * one more NEW_LOOKUP answers whether it is really absent. */
+        const UINT32 remote = (st->remoteNode != 0u) ? st->remoteNode : DAGU_SLPI_QRTR_LOCAL_NODE;
+        LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "see: service %u not recorded yet, asking again\n",
+                 DAGU_SLPI_QRTR_SERVICE_REG);
+        sendNewLookup(remote, DAGU_SLPI_QRTR_SERVICE_REG);
+        pump(DAGU_SLPI_QRTR_REPLY_MS, false);
+        rc = dagu_slpi_find_service400(st, &node, &port);
+    }
+    if (rc != 0) {
+        LOG_WARN(TAG_SENSOR, SENSOR_SLPI,
+                 "see: service %u is not in the directory (%u entries): no SEE endpoint\n",
+                 DAGU_SLPI_QRTR_SERVICE_REG, (unsigned)st->serviceCount);
+        return DAGU_SLPI_SEE_NO_SERVICE;
+    }
+    st->seeNode = node;
+    st->seePort = port;
+    LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "see: ep=%u:%u (service %u instance 1)\n", (unsigned)node,
+             (unsigned)port, DAGU_SLPI_QRTR_SERVICE_REG);
+
+    /* ---- 2. Step A: libssc's client handshake, on ONE port that stays open ----------------
+     *
+     * The exchange is seeDiscoverSuids(), shared verbatim with the resident live stream: registry
+     * poll -> "suid" self test -> the six physical lookups -> the 768/769 tail wait, all on one
+     * still-open client port. Its answer -- how many of the six channels hold a SUID -- is the
+     * only thing Step B needs from it, and a one-shot round always runs the registry poll. */
+    (VOID)seeDiscoverSuids(st, TRUE);
 
     /* ---- 3. Step B: subscribe everything that answered, capture 2.5 s ---- */
     for (kind = 0u; kind < DAGU_SLPI_SEE_KINDS; ++kind) {
@@ -1811,6 +2076,398 @@ __attribute__((noinline)) INT32 seeLocked(DaguSlpiProbeState *st)
              (unsigned)st->seeRespRx, (unsigned)st->seeRespErr, (unsigned)st->seeIndRx,
              (unsigned)st->seeEventRx, (unsigned)st->seeErrorEvents);
     return 0;
+}
+
+/* ============================================================================================
+ * S3-2 Wave 2: the resident live stream (`dagu_slpi_live_start`, `sensor.slpi live`)
+ *
+ * The three rounds above are one-shot observers: they prove the transport, list the SUIDs, record
+ * 2.5 s of samples and then delete every client they opened, because a stalled reader attached to
+ * a 10 Hz subscription is how the SSC's RX FIFO fills up and the whole GLINK channel wedges. This
+ * block is the other half of that rule: it is the *reader*, so it keeps its subscriptions for as
+ * long as it runs, pumps the link on its own cadence, and forwards every delivered sample into
+ * DaguSensorHub through the five `update_*_hw()` doors.
+ *
+ * The order is forced, not chosen:
+ *
+ *   1. dagu_slpi_fastrpc_start() first, because the sensor PD does not exist until the FastRPC
+ *      handshake (INIT_ATTACH_SNS + the reverse listener) has completed. That call also boots the
+ *      SLPI when nothing has yet (dagu_slpi_ensure_booted -> the S3-0 round), which is why the
+ *      live stream works on a boot whose only bit was `dagu-sensors=1663`.
+ *   2. then the registry: sns_reg compiles its configuration out of the DSP's file service, so a
+ *      SUID sweep issued the instant the engine says SERVING can legitimately come back empty.
+ *      The settle window below waits for the engine's own write counter (it counts sns_reg's
+ *      fwrites) rather than for a fixed sleep -- real work is the signal, not the clock.
+ *   3. then the SUID sweep, which is seeDiscoverSuids() -- the exact sequence `sensor.slpi see`
+ *      uses, shared so the two callers cannot drift.
+ *   4. only then the subscriptions, and the streaming loop, which is nothing but pump(40) plus a
+ *      once-a-second snapshot of the counters into gState (`sensor.slpi` prints that).
+ *
+ * Stack discipline (the 16 KiB XNU rule): on the kernel stack the 1,808-byte record alone was
+ * enough to panic inside the PAS load (see gWorkState's comment), so the record and the three
+ * published samples are file-scope .bss, and every helper here is noinline so the compiler cannot
+ * merge them back into the thread. What is left in slpiLiveRun()'s own frame is one
+ * DaguSlpiFastRpcStatus (~200 B, the snapshot dagu_slpi_fastrpc_get_status() fills) plus a handful
+ * of scalars -- well inside what a kernel thread may carry, and never the record.
+ *
+ * No floating point, no allocation, no lock beyond the link gate: the same D-019 rules as the rest
+ * of this file.
+ * =========================================================================================== */
+
+/* Every wait in the stream, named once, so the constants and the log text cannot disagree. */
+constexpr UINT32 kLiveBootPollMs = 100u;   /* the granularity of every bounded wait below        */
+constexpr UINT32 kLiveBootTries = 250u;    /* 250 x 100 ms = the 25 s FastRPC handshake window   */
+constexpr UINT32 kLiveSettleTries = 30u;   /* 30 x 100 ms = the 3 s sns_reg settle window        */
+constexpr UINT32 kLiveSettleWrites = 20u;  /* ... left early once the DSP made this many fwrites */
+constexpr UINT32 kLiveSuidRounds = 6u;     /* SUID discovery attempts before the stream gives up */
+constexpr UINT32 kLiveSuidRetryMs = 1500u; /* ... the wait between two of them                   */
+constexpr UINT32 kLiveBusyTries = 50u;     /* 50 x 100 ms waiting for another round to finish    */
+constexpr UINT32 kLivePumpMs = 40u;        /* one streaming iteration = 40 ms of link service    */
+constexpr UINT32 kLiveSnapshotEvery = 25u; /* 25 x 40 ms = a 1 s `sensor.slpi` refresh           */
+
+/* The subscription rate per channel kind, exactly as S3-2 asks for it: accel and gyro at 25 Hz
+ * (the cadence the HID sink builds its motion report for), mag and pressure at 10 Hz (neither a
+ * magnetic field nor a pressure reading needs more), and ALS/proximity on change (both are edge
+ * events; a fixed rate would only fill the RX FIFO with identical lux words). */
+UINT32 seeKindRate(UINT32 kind)
+{
+    switch (kind) {
+    case (UINT32)DaguSlpiSeeAccel:
+    case (UINT32)DaguSlpiSeeGyro:
+        return (UINT32)QCOM_SEE_RATE_25HZ;
+    case (UINT32)DaguSlpiSeeMag:
+    case (UINT32)DaguSlpiSeePressure:
+        return (UINT32)QCOM_SEE_RATE_10HZ;
+    default:
+        /* Unused: ALS and proximity go out as ON_CHANGE_CONFIG, which carries no rate at all. */
+        return (UINT32)QCOM_SEE_RATE_10HZ;
+    }
+}
+
+/* The rate as the one word the subscription line prints. */
+const CHAR8 *seeKindRateName(UINT32 kind)
+{
+    if (seeKindIsOnChange(kind)) return "on-change";
+    return (seeKindRate(kind) == (UINT32)QCOM_SEE_RATE_25HZ) ? "25 Hz" : "10 Hz";
+}
+
+/* Refreshes the record's GLINK counters and publishes it as the record `sensor.slpi` reads.
+ *
+ * The snapshot pattern is the one probeRun()/seeRun() use (`gState = *state`, under gBusy): the
+ * record being filled is gWorkState, gState is the published copy, so a console read during
+ * streaming sees live counters and live readings instead of the boot round's numbers. Called once
+ * a second, which is also the cadence the console's own summary line is read at. */
+__attribute__((noinline)) VOID slpiLiveSnapshot(DaguSlpiProbeState *state)
+{
+    QcomGlinkStats stats = {};
+
+    qcom_glink_stats(&gLink, gChannel, &stats);
+    state->glinkTxPackets = stats.tx_packets;
+    state->glinkRxPackets = stats.rx_packets;
+    state->glinkRxBytes = stats.rx_bytes;
+    state->glinkDropped = stats.dropped;
+    state->glinkIntentRefused = stats.intent_req_refused;
+    state->glinkLastIntentReqSize = stats.last_intent_req_size;
+    state->glinkUp = stats.up;
+    gState = *state;
+}
+
+/* Drops every client this stream opened, then the Step A port, and refreshes the counters once
+ * more. Runs on the live thread only, with gBusy held. Each DEL_CLIENT is followed by one short
+ * pump() so the control frame is on the wire before the port can be reused -- the same order
+ * seeLocked() tears down in. */
+__attribute__((noinline)) VOID slpiLiveTeardown(DaguSlpiProbeState *state)
+{
+    UINT32 kind;
+
+    for (kind = 0u; kind < DAGU_SLPI_SEE_KINDS; ++kind) {
+        if (state->see[kind].subscribed == 0u) continue;
+        seeDelClient(state, DAGU_SLPI_SEE_PORT_CLIENT_BASE + kind);
+        state->see[kind].subscribed = 0u;
+        pump(100u, false);
+    }
+    /* And only now the Step A port: it stayed open across the whole stream, exactly like libssc's
+     * single session, and deleting it earlier would purge the TX queue of every later request. */
+    seeDelClient(state, DAGU_SLPI_SEE_PORT_SUID);
+    pump(100u, false);
+    slpiLiveSnapshot(state);
+}
+
+/* The stream, on slpiLiveThread(). Four bounded waits (25 s engine, 3 s registry settle, 6 x 1.5 s
+ * SUID rounds, then the loop), then teardown -- one exit path, so no latch can be left set. */
+__attribute__((noinline)) INT32 slpiLiveRun(VOID)
+{
+    DaguSlpiProbeState *state = &gWorkState;
+    DaguSlpiFastRpcStatus fSt = {};
+    BOOL locked = FALSE;
+    BOOL serving = FALSE;
+    BOOL ok = TRUE;
+    UINT32 tries;
+    UINT32 round;
+    UINT32 kind;
+    UINT32 subscribed = 0u;
+    INT32 rc = DaguSlpiOk;
+
+    /* 1. Nothing may be published before the first real sample: a zeroed record that still carried
+     *    valid = TRUE would read as a genuine "0 g, no field" measurement. */
+    memset(&gLiveMotionHw, 0, sizeof(gLiveMotionHw));
+    memset(&gLiveAls, 0, sizeof(gLiveAls));
+    memset(&gLiveRearAls, 0, sizeof(gLiveRearAls));
+    memset(&gLiveMag, 0, sizeof(gLiveMag));
+
+    /* 2. The engine's handshake is what creates the sensor PD; it also boots the SLPI when nothing
+     *    has yet. DaguSlpiBusy is not an error -- an engine already serving is exactly the state
+     *    this stream wants. */
+    {
+        const INT32 startRc = dagu_slpi_fastrpc_start();
+
+        if (startRc != DaguSlpiOk && startRc != DaguSlpiBusy) {
+            LOG_WARN(TAG_SENSOR, SENSOR_SLPI, "slpi live: fastrpc start rc=%d\n", (int)startRc);
+            rc = startRc;
+            ok = FALSE;
+        }
+    }
+
+    /* 3. Wait for SERVING. FAILED/STOPPED end the wait at once: the engine will not move again
+     *    without a new start, and 25 s of polling would only delay the log that says so. */
+    for (tries = 0u; ok && tries < kLiveBootTries; ++tries) {
+        if (__atomic_load_n(&gLiveStop, __ATOMIC_ACQUIRE) != 0u) {
+            rc = DaguSlpiOk;
+            ok = FALSE;
+            break;
+        }
+        if (dagu_slpi_fastrpc_get_status(&fSt) != DaguSlpiOk) {
+            rc = DaguSlpiNoKernel;
+            ok = FALSE;
+            break;
+        }
+        if (fSt.stage == DAGU_SLPI_FASTRPC_STAGE_SERVING) {
+            serving = TRUE;
+            break;
+        }
+        if (fSt.stage == DAGU_SLPI_FASTRPC_STAGE_FAILED ||
+            fSt.stage == DAGU_SLPI_FASTRPC_STAGE_STOPPED) {
+            rc = (fSt.rc != 0) ? fSt.rc : DaguSlpiTimeout;
+            ok = FALSE;
+            break;
+        }
+        IOSleep(kLiveBootPollMs);
+    }
+    if (ok && !serving) {
+        LOG_WARN(TAG_SENSOR, SENSOR_SLPI,
+                 "slpi live: the engine never reached SERVING (stage=%u rc=%d)\n",
+                 (unsigned)fSt.stage, (int)fSt.rc);
+        rc = DaguSlpiTimeout;
+        ok = FALSE;
+    }
+    if (ok) {
+        LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "slpi live: fastrpc serving after %u ms\n",
+                 (unsigned)((tries + 1u) * kLiveBootPollMs));
+    }
+
+    /* 4. The settle window. The engine's write counter is sns_reg's own fwrite count, so "20
+     *    writes" is the DSP telling us the registry is compiled -- a fact, unlike a sleep. */
+    for (tries = 0u; ok && tries < kLiveSettleTries; ++tries) {
+        if (__atomic_load_n(&gLiveStop, __ATOMIC_ACQUIRE) != 0u) {
+            rc = DaguSlpiOk;
+            ok = FALSE;
+            break;
+        }
+        if (dagu_slpi_fastrpc_get_status(&fSt) != DaguSlpiOk) {
+            rc = DaguSlpiNoKernel;
+            ok = FALSE;
+            break;
+        }
+        if (fSt.writes >= kLiveSettleWrites) break;
+        IOSleep(kLiveBootPollMs);
+    }
+    if (ok) {
+        LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "slpi live: registry settle %u ms (fwrites=%u)\n",
+                 (unsigned)((tries + 1u) * kLiveBootPollMs), (unsigned)fSt.writes);
+    }
+
+    /* 5. The round latch. Held until teardown, so a console `sensor.slpi see` answers Busy instead
+     *    of opening a second SEE session on the same client ports while this one is streaming. */
+    if (ok) {
+        for (tries = 0u; tries < kLiveBusyTries; ++tries) {
+            if (__atomic_exchange_n(&gBusy, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                locked = TRUE;
+                break;
+            }
+            IOSleep(kLiveBootPollMs);
+        }
+        if (!locked) {
+            LOG_WARN(TAG_SENSOR, SENSOR_SLPI,
+                     "slpi live: another round holds the SLPI, giving up\n");
+            rc = DaguSlpiBusy;
+            ok = FALSE;
+        }
+    }
+
+    /* 6. The recorded transport, then the endpoint. The FastRPC boot ran the S3-0 round, so the
+     *    service directory is gState's; the (node, port) pair is looked up out of it, never a
+     *    constant (9:11 happens to be this board's, and a second board will publish others). */
+    if (ok) {
+        UINT32 node = 0u;
+        UINT32 port = 0u;
+
+        *state = gState;
+        state->dryRun = FALSE;
+        seeResetState(state);
+        /* The console's whole SEE block (`see ep=... req=... ind=...` plus one line per channel
+         * with its `n=` sample count and last vector) is gated on `seeRan`, and for reporting
+         * purposes this stream *is* a SEE round: those counters are its own, refreshed once a
+         * second by slpiLiveSnapshot(). Without the flag a running stream would print nothing but
+         * the hub's `live=1`, and the requirement that `sensor.slpi` show incrementing counts
+         * would be invisible. `seeRc` stays 0 on purpose: the stream's failures are its WARN lines,
+         * not a round's result code. */
+        state->seeRan = TRUE;
+        state->seeRc = DaguSlpiOk;
+        __atomic_store_n(&gActiveState, state, __ATOMIC_RELEASE);
+
+        if (state->glinkUp == 0u && __atomic_load_n(&gChannelUp, __ATOMIC_ACQUIRE) == 0u) {
+            LOG_WARN(TAG_SENSOR, SENSOR_SLPI, "slpi live: glink %s is not up\n",
+                     DAGU_SLPI_GLINK_CHANNEL);
+            rc = DaguSlpiNoGlink;
+            ok = FALSE;
+        }
+        if (ok) {
+            rc = dagu_slpi_find_service400(state, &node, &port);
+            if (rc != 0 && __atomic_load_n(&gChannelUp, __ATOMIC_ACQUIRE) != 0u) {
+                /* The directory may predate the registry's announcement: one more NEW_LOOKUP
+                 * answers whether service 400 is really absent. */
+                const UINT32 remote = (state->remoteNode != 0u) ? state->remoteNode
+                                                               : DAGU_SLPI_QRTR_LOCAL_NODE;
+                LOG_INFO(TAG_SENSOR, SENSOR_SLPI,
+                         "slpi live: service %u not recorded yet, asking again\n",
+                         DAGU_SLPI_QRTR_SERVICE_REG);
+                sendNewLookup(remote, DAGU_SLPI_QRTR_SERVICE_REG);
+                pump(DAGU_SLPI_QRTR_REPLY_MS, false);
+                rc = dagu_slpi_find_service400(state, &node, &port);
+            }
+            if (rc != 0) {
+                LOG_WARN(TAG_SENSOR, SENSOR_SLPI,
+                         "slpi live: no SEE endpoint (glinkUp=%u saw400=%u services=%u)\n",
+                         (unsigned)state->glinkUp,
+                         (unsigned)((state->sawService400 != FALSE) ? 1u : 0u),
+                         (unsigned)state->serviceCount);
+                rc = DAGU_SLPI_SEE_NO_SERVICE;
+                ok = FALSE;
+            } else {
+                state->seeNode = node;
+                state->seePort = port;
+                LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "slpi live: ep=%u:%u glinkUp=%u\n",
+                         (unsigned)node, (unsigned)port, (unsigned)state->glinkUp);
+            }
+        }
+    }
+
+    /* 6b. The SUID sweep: the same Step A the one-shot round runs, up to six times 1.5 s apart,
+     *     until at least one of the six physical kinds answers. A registry that has just been
+     *     compiled can still be empty for the first attempt, which is why this retries at all. */
+    for (round = 0u; ok && round < kLiveSuidRounds; ++round) {
+        const UINT32 found = seeDiscoverSuids(state, (round == 0u) ? TRUE : FALSE);
+
+        if (found != 0u) {
+            LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "slpi live: %u of %u sensor kinds answered\n",
+                     (unsigned)found, (unsigned)DAGU_SLPI_SEE_KINDS);
+            break;
+        }
+        if (__atomic_load_n(&gLiveStop, __ATOMIC_ACQUIRE) != 0u) {
+            rc = DaguSlpiOk;
+            ok = FALSE;
+            break;
+        }
+        if ((round + 1u) < kLiveSuidRounds) {
+            LOG_INFO(TAG_SENSOR, SENSOR_SLPI,
+                     "slpi live: no SUID yet (attempt %u/%u), retrying\n",
+                     (unsigned)(round + 1u), (unsigned)kLiveSuidRounds);
+            pump(kLiveSuidRetryMs, false);
+        }
+    }
+    if (ok && seeSuidCount(state) == 0u) {
+        LOG_WARN(TAG_SENSOR, SENSOR_SLPI, "slpi live: no SUID answered (%u attempts)\n",
+                 (unsigned)kLiveSuidRounds);
+        rc = DAGU_SLPI_SEE_NO_SERVICE;
+        ok = FALSE;
+    }
+
+    /* 7. One subscription per discovered kind, on its own client port, at the rate its data
+     *    deserves (see seeKindRate). A send that the link refuses leaves that channel
+     *    unsubscribed rather than failing the stream: the other sensors are still worth having. */
+    for (kind = 0u; ok && kind < DAGU_SLPI_SEE_KINDS; ++kind) {
+        DaguSlpiSeeChannel *ch = &state->see[kind];
+        const BOOL onchange = seeKindIsOnChange(kind);
+        const UINT32 clientPort = DAGU_SLPI_SEE_PORT_CLIENT_BASE + kind;
+        QcomSeeSuid suid;
+        INT32 qmiLen;
+
+        if (ch->suidCount == 0u) continue;
+        suid.low = ch->suidLow;
+        suid.high = ch->suidHigh;
+        qmiLen = seeBuildSubscribe(gSeeQmi, sizeof(gSeeQmi), (UINT16)(10u + kind), &suid,
+                                   onchange, seeKindRate(kind));
+        if (qmiLen <= 0) {
+            LOG_WARN(TAG_SENSOR, SENSOR_SLPI, "slpi live [%s]: subscribe encode rc=%d\n",
+                     dagu_slpi_see_kind_name(kind), (int)qmiLen);
+            continue;
+        }
+        if (seeSendQmi(state, clientPort, gSeeQmi, (UINT32)qmiLen) == QcomGlinkOk) {
+            state->seeReqSent++;
+            ch->subscribed = 1u;
+            subscribed++;
+            LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "slpi live: %s subscribed on 0x%x (%s)\n",
+                     dagu_slpi_see_kind_name(kind), (unsigned)clientPort, seeKindRateName(kind));
+        } else {
+            LOG_DEBUG(TAG_SENSOR, SENSOR_SLPI, "slpi live [%s]: subscribe send busy\n",
+                      dagu_slpi_see_kind_name(kind));
+        }
+        pump(120u, false);
+    }
+
+    /* 8. Streaming. Everything the samples need happens inside pump(): qcom_glink_poll() ->
+     *    glinkReceive() -> handleSeeQmi() -> seeHandleSensorEvent() -> seeLiveForwardSample() ->
+     *    the hub. This loop only keeps the link serviced and the record fresh. */
+    if (ok && subscribed != 0u) {
+        LOG_INFO(TAG_SENSOR, SENSOR_SLPI,
+                 "slpi live: streaming %u sensor(s) into DaguSensorHub\n", (unsigned)subscribed);
+        __atomic_store_n(&gLiveStreaming, 1u, __ATOMIC_RELEASE);
+        for (round = 1u;; ++round) {
+            if (__atomic_load_n(&gLiveStop, __ATOMIC_ACQUIRE) != 0u) break;
+            pump(kLivePumpMs, false);
+            if ((round % kLiveSnapshotEvery) == 0u) slpiLiveSnapshot(state);
+        }
+        __atomic_store_n(&gLiveStreaming, 0u, __ATOMIC_RELEASE);
+        rc = DaguSlpiOk;
+    } else if (ok) {
+        LOG_WARN(TAG_SENSOR, SENSOR_SLPI, "slpi live: nothing could be subscribed\n");
+        rc = DAGU_SLPI_SEE_NO_SERVICE;
+        ok = FALSE;
+    }
+
+    /* 9. Teardown, once, whatever the reason. gBusy is released here and nowhere else, so a stream
+     *    that fails at any step still hands the round latch back (a stuck latch would make every
+     *    later `sensor.slpi run|see|live` answer Busy for the rest of the boot). */
+    if (locked) {
+        slpiLiveTeardown(state);
+        __atomic_store_n(&gActiveState, nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gLiveStreaming, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLiveRunning, 0u, __ATOMIC_RELEASE);
+    LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "slpi live: stopped\n");
+    return rc;
+}
+
+/* The live stream's thread entry. noinline for the same 16 KiB reason as probeThread(): the record
+ * stays in .bss and the stream's own frame is a few hundred bytes, so this entry adds nothing but
+ * the thread-terminate tail. */
+__attribute__((noinline)) VOID slpiLiveThread(VOID *arg, wait_result_t waitResult)
+{
+    (VOID)arg;
+    (VOID)waitResult;
+    (VOID)slpiLiveRun();
+    thread_terminate(current_thread());
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -2731,6 +3388,53 @@ INT32 dagu_slpi_probe_see_async(VOID)
     thread_deallocate(worker);
     LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "async SEE probe started\n");
     return DaguSlpiOk;
+}
+
+/* S3-2 Wave 2: the resident live stream's starter. Same shape as the two starters above -- claim a
+ * latch with one atomic exchange, publish the arguments, start one kernel thread -- but its latch
+ * is gLiveRunning rather than gRunning, because a live stream is not a round: `sensor.slpi` reports
+ * the two independently (`live=1` and `running=1` mean different things), and the streaming loop
+ * owns gBusy later, for the duration of the stream.
+ *
+ * The two cheap checks in front of the exchange are diagnostics, not the protocol: the exchange is
+ * what makes a second call Busy, and a caller that would have raced it into the "already running"
+ * answer gets DaguSlpiBusy either way. */
+INT32 dagu_slpi_live_start(VOID)
+{
+    thread_t worker = THREAD_NULL;
+    kern_return_t created;
+
+    if (__atomic_load_n(&gLiveRunning, __ATOMIC_ACQUIRE) != 0u) return DaguSlpiBusy;
+    if (__atomic_load_n(&gBusy, __ATOMIC_ACQUIRE) != 0u) return DaguSlpiBusy;
+    if (__atomic_exchange_n(&gLiveRunning, 1u, __ATOMIC_ACQ_REL) != 0u) return DaguSlpiBusy;
+    /* Cleared before the thread exists, so the new thread can never see a stale stop request; the
+     * kernel's own publication of the start orders this store before the thread's first load. */
+    __atomic_store_n(&gLiveStop, 0u, __ATOMIC_RELEASE);
+    created = kernel_thread_start(slpiLiveThread, nullptr, &worker);
+    if (created != KERN_SUCCESS) {
+        __atomic_store_n(&gLiveRunning, 0u, __ATOMIC_RELEASE);
+        LOG_ERROR(TAG_SENSOR, SENSOR_SLPI, "live thread start failed rc=%d\n", (INT32)created);
+        return (INT32)created;
+    }
+    thread_deallocate(worker);
+    /* The caller is the sensors poll thread (6 s into the boot) or a console callback: this line
+     * and the return are all it does. The thread itself logs the streaming state. */
+    LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "slpi live: start requested\n");
+    return DaguSlpiOk;
+}
+
+/* Raises the stop flag and returns at once. The thread notices it at the top of the streaming loop
+ * (40 ms) or between two discovery attempts (1.5 s), unwinds its subscriptions and exits; a later
+ * start is allowed. Worth is not a status: `dagu_slpi_live_running()` answers that. */
+INT32 dagu_slpi_live_stop(VOID)
+{
+    __atomic_store_n(&gLiveStop, 1u, __ATOMIC_RELEASE);
+    return DaguSlpiOk;
+}
+
+BOOL dagu_slpi_live_running(VOID)
+{
+    return (__atomic_load_n(&gLiveRunning, __ATOMIC_ACQUIRE) != 0u) ? TRUE : FALSE;
 }
 
 BOOL dagu_slpi_probe_busy(VOID)

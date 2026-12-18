@@ -127,7 +127,9 @@ kernel_args = [
   "offline-key-events=1",
   "dagu-touch=1",
   "dagu-buttons=1",
-  "dagu-sensors=639",
+  # 1663 = 639 | 0x400: the S3-2 live SLPI stream (FastRPC handshake -> SUID discovery ->
+  # subscriptions -> sample flow into DaguSensorHub) is started 6 s into the sensors thread.
+  "dagu-sensors=1663",
   "dagu-usb=1",
   "dagu-usb-id=apple",
   "dagu-bt-sk=1",

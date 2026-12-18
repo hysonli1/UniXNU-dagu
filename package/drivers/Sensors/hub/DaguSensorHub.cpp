@@ -38,8 +38,11 @@
  *   sensor.temp.soc       I64 DETAIL  effective milli-degree C of the temp channel
  *   sensor.prox.near      U64 DETAIL  1 while the proximity channel reports `near`
  *   sensor.baro.pa        U64 DETAIL  effective pascal of the barometer channel
+ *   sensor.accel.vec      STR DETAIL  "x,y,z" in milli-g of the live hw motion sample
+ *   sensor.gyro.vec       STR DETAIL  "x,y,z" in milli-rad/s of the same sample (hasGyro only)
+ *   sensor.als.rear_lux   U64 DETAIL  the SLPI rear (Rohm BU27030) ALS stream, whole lux
  * The group default is declared BASIC-only, so a default `hwmon.read` never carries the
- * 25 Hz motion counters or the five per-sample channel values; an operator opens them with
+ * 25 Hz motion counters or the per-sample channel values; an operator opens them with
  * `hwmon.mask sensor 3`.
  */
 #include "DaguSensorHub.h"
@@ -104,6 +107,28 @@ extern "C" __attribute__((weak)) INT32 dagu_slpi_fastrpc_get_status(DaguSlpiFast
     return DaguSlpiNoKernel;
 }
 
+/* S3-2 Wave 1B: the SLPI live sensor stream's three entry points, weak *definitions* for the same
+ * reason as the FastRPC pair above -- every hosted suite links DaguSensorHub.cpp without the live
+ * engine, and `sensor.slpi live` must answer "not loaded" (-19) instead of failing to link. A real
+ * qcom/slpi implementation of these extern "C" symbols overrides all three at link time, which is
+ * also what makes `dagu_slpi_live_running()` a truthful status probe rather than a flag the hub
+ * keeps for it. They are definitions, not weak imports, so no -Wl,-U bookkeeping is needed on
+ * ld64 and a board that drops the engine still boots. */
+extern "C" __attribute__((weak)) INT32 dagu_slpi_live_start(VOID)
+{
+    return DaguSlpiNoKernel;
+}
+
+extern "C" __attribute__((weak)) INT32 dagu_slpi_live_stop(VOID)
+{
+    return DaguSlpiNoKernel;
+}
+
+extern "C" __attribute__((weak)) BOOL dagu_slpi_live_running(VOID)
+{
+    return false;
+}
+
 /* The ambient-light host's status contract (sink/DaguSensorHidSink.h). Weak *definition*, exactly
  * like the SLPI pair above and for the same reason: every hosted suite and any build that does not
  * link sink/DaguSensorHidSink.cpp has to keep linking, and "no ALS host on this boot" is the honest
@@ -122,7 +147,7 @@ typedef VOID (*EmitFn)(VOID *ctx, const CHAR8 *str);
 /* ---- HWMonitor node identity ---------------------------------------------- */
 
 /* One group for this module: `sensor.*`. Its mask is declared in hub init, which is what
- * keeps the seven DETAIL nodes off until somebody asks for them. */
+ * keeps the ten DETAIL nodes off until somebody asks for them. */
 constexpr CHAR8 kGroup[] = "sensor";
 
 constexpr CHAR8 kNodeHallLid[] = "sensor.hall.lid";
@@ -137,6 +162,13 @@ constexpr CHAR8 kNodeMagVec[] = "sensor.mag.vec";
 constexpr CHAR8 kNodeTempSoc[] = "sensor.temp.soc";
 constexpr CHAR8 kNodeProxNear[] = "sensor.prox.near";
 constexpr CHAR8 kNodeBaroPa[] = "sensor.baro.pa";
+/* S3-3: the live hardware motion vector pair and the SLPI rear ALS. All three are DETAIL for the
+ * same reason as the five above -- they are per-sample, and a default `hwmon.read` must not carry
+ * a 25 Hz stream. The two vector slots are STR so the three axes of one sample are readable
+ * together (three U64 slots could be interleaved by a concurrent publish). */
+constexpr CHAR8 kNodeAccelVec[] = "sensor.accel.vec";
+constexpr CHAR8 kNodeGyroVec[] = "sensor.gyro.vec";
+constexpr CHAR8 kNodeAlsRearLux[] = "sensor.als.rear_lux";
 
 /* ---- aggregation state ---------------------------------------------------- */
 
@@ -165,6 +197,9 @@ static HwMonHandle gMagVecHandle = HW_MON_INVALID_HANDLE;
 static HwMonHandle gTempSocHandle = HW_MON_INVALID_HANDLE;
 static HwMonHandle gProxNearHandle = HW_MON_INVALID_HANDLE;
 static HwMonHandle gBaroPaHandle = HW_MON_INVALID_HANDLE;
+static HwMonHandle gAccelVecHandle = HW_MON_INVALID_HANDLE;
+static HwMonHandle gGyroVecHandle = HW_MON_INVALID_HANDLE;
+static HwMonHandle gAlsRearLuxHandle = HW_MON_INVALID_HANDLE;
 
 /* Which S1-A channels have actually received a sample since boot (DAGU_SENS_* bits). This is
  * a status hint, not arbitration state: `sensor.status` lists a channel when it was enabled
@@ -264,6 +299,21 @@ static inline VOID CopyFields(DaguBaroSample *dst, const DaguBaroSample *src)
     dst->seq = src->seq;
 }
 
+/* S3-2 Wave 1B: the motion hw slot. Field-by-field like every other sample, because the sink's
+ * reader copies it while a collector may be storing the next one. */
+static inline VOID CopyFields(DaguMotionHwSample *dst, const DaguMotionHwSample *src)
+{
+    dst->valid = src->valid;
+    dst->hasGyro = src->hasGyro;
+    dst->accelX = src->accelX;
+    dst->accelY = src->accelY;
+    dst->accelZ = src->accelZ;
+    dst->gyroX = src->gyroX;
+    dst->gyroY = src->gyroY;
+    dst->gyroZ = src->gyroZ;
+    dst->seq = src->seq;
+}
+
 static inline VOID CopyAlsChannel(DaguAlsChannel *dst, const DaguAlsChannel *src)
 {
     CopyFields(&dst->hw, &src->hw);
@@ -304,6 +354,13 @@ static inline VOID CopyBaroChannel(DaguBaroChannel *dst, const DaguBaroChannel *
     dst->active = src->active;
 }
 
+static inline VOID CopyMotionChannel(DaguMotionHwChannel *dst, const DaguMotionHwChannel *src)
+{
+    CopyFields(&dst->hw, &src->hw);
+    dst->mode = src->mode;
+    dst->active = src->active;
+}
+
 static inline VOID CopySnapshot(DaguSensorSnapshot *dst, const DaguSensorSnapshot *src)
 {
     dst->activeMask = src->activeMask;
@@ -321,6 +378,8 @@ static inline VOID CopySnapshot(DaguSensorSnapshot *dst, const DaguSensorSnapsho
     CopyTempChannel(&dst->temp, &src->temp);
     CopyProxChannel(&dst->prox, &src->prox);
     CopyBaroChannel(&dst->baro, &src->baro);
+    CopyMotionChannel(&dst->motionHw, &src->motionHw);
+    CopyFields(&dst->rearAls, &src->rearAls);
 }
 
 /* ---- S1-A per-channel seqlock helpers ------------------------------------
@@ -507,6 +566,61 @@ static VOID PublishBaroNode(VOID)
     if (dagu_sensor_hub_get_effective_baro(&s, &src)) {
         (VOID)hw_mon_publish_u64(h, (UINT64)s.pascal);
     }
+}
+
+/* S3-3: the live hardware motion vector pair, straight from the sample the collector just pushed
+ * (post-arbitration: the caller only reaches here when it resolved to DAGU_ACTIVE_HW). Two masked
+ * loads gate the whole thing, so a default BASIC boot costs one branch per sample and formats
+ * nothing -- the same contract PublishCompassNode keeps for `sensor.mag.vec`. `gyro.vec` is only
+ * published when the sample carries a rate: `hasGyro == false` means "no rate in this report", and
+ * republishing the previous triple would invent one. */
+static VOID PublishMotionVecNodes(const DaguMotionHwSample *s)
+{
+    if (s == nullptr) {
+        return;
+    }
+    const HwMonHandle ha = __atomic_load_n(&gAccelVecHandle, __ATOMIC_RELAXED);
+    const HwMonHandle hg = __atomic_load_n(&gGyroVecHandle, __ATOMIC_RELAXED);
+    const BOOL accelOn = hw_mon_handle_enabled(ha);
+    const BOOL gyroOn = hw_mon_handle_enabled(hg);
+    if (!accelOn && !gyroOn) {
+        return;
+    }
+
+    /* One STR slot per vector keeps the three axes of a sample atomically consistent (three U64
+     * slots could be interleaved by the next 25 Hz sample). 40 bytes covers "-32768,-32768,-32768"
+     * twice over; the snprintf result is checked so a truncation publishes nothing. */
+    CHAR8 buf[40];
+    if (accelOn) {
+        const INT32 n = (INT32)snprintf(buf, sizeof(buf), "%d,%d,%d", (INT32)s->accelX,
+                                        (INT32)s->accelY, (INT32)s->accelZ);
+        if (n > 0) {
+            (VOID)hw_mon_publish_str(ha, buf);
+        }
+    }
+    if (gyroOn && (s->hasGyro != false)) {
+        const INT32 n = (INT32)snprintf(buf, sizeof(buf), "%d,%d,%d", (INT32)s->gyroX,
+                                        (INT32)s->gyroY, (INT32)s->gyroZ);
+        if (n > 0) {
+            (VOID)hw_mon_publish_str(hg, buf);
+        }
+    }
+}
+
+/* S3-3: the rear ALS is its own node, not the front channel's effective value -- nothing
+ * arbitrates between the two parts, so `sensor.als.lux` keeps meaning "the S1-A als channel" and
+ * this one means "the BU27030 the SSC streams". A sample that is not `valid` publishes nothing: a
+ * stale timestamp is honest, a fabricated 0 lux would read as "the rear part sees darkness". */
+static VOID PublishRearAlsNode(const DaguAlsSample *s)
+{
+    if ((s == nullptr) || (s->valid == false)) {
+        return;
+    }
+    const HwMonHandle h = __atomic_load_n(&gAlsRearLuxHandle, __ATOMIC_RELAXED);
+    if (!hw_mon_handle_enabled(h)) {
+        return;
+    }
+    (VOID)hw_mon_publish_u64(h, (UINT64)s->lux);
 }
 
 /* ---- console helpers ------------------------------------------------------ */
@@ -704,6 +818,12 @@ static BOOL ParseKindName(const CHAR8 *s, DaguSensorKind *out)
         *out = DAGU_SENSOR_KIND_BARO;
         return true;
     }
+    /* S3-2 Wave 1B: the hardware motion channel. `accel` is the alias an operator reading the HID
+     * side types; both spellings drive the same mode. */
+    if (StrEqNoCase(s, "motion") || StrEqNoCase(s, "accel")) {
+        *out = DAGU_SENSOR_KIND_MOTION;
+        return true;
+    }
     return false;
 }
 
@@ -744,6 +864,8 @@ static const CHAR8 *KindName(DaguSensorKind kind)
         return "prox";
     case DAGU_SENSOR_KIND_BARO:
         return "baro";
+    case DAGU_SENSOR_KIND_MOTION:
+        return "motion";
     default:
         return "?";
     }
@@ -856,11 +978,21 @@ static VOID EmitAlsStatus(EmitFn emit, VOID *ctx, const DaguSensorSnapshot *snap
                        (UINT32)hs.pubUsage, (UINT32)hs.pubPairs, (UINT32)hs.sent);
     }
 
-    CHAR8 buf[192];
+    /* S3-3: the rear (BU27030) part rides on this line as a suffix, because it is the same physical
+     * quantity from a different part and an operator reading `sensor.status` wants both at once. An
+     * empty string while `rearAls.valid` is FALSE keeps the pre-S3-3 text byte for byte identical
+     * -- a boot with no SLPI rear stream prints exactly what it printed before. */
+    CHAR8 rear[32];
+    rear[0] = '\0';
+    if (snap->rearAls.valid != false) {
+        (VOID)snprintf(rear, sizeof(rear), " rear=%u", (UINT32)snap->rearAls.lux);
+    }
+
+    CHAR8 buf[224];
     (VOID)snprintf(buf, sizeof(buf),
-                   "[sensor] als v=%u src=%s act=%s lux=%u cct=%u seq=%u%s\r\n",
+                   "[sensor] als v=%u src=%s act=%s lux=%u cct=%u seq=%u%s%s\r\n",
                    (UINT32)s.valid, SourceModeName(snap->als.mode), ActiveName(active),
-                   (UINT32)s.lux, (UINT32)s.cctKelvin, (UINT32)s.seq, tail);
+                   (UINT32)s.lux, (UINT32)s.cctKelvin, (UINT32)s.seq, tail, rear);
     emit(ctx, buf);
 }
 
@@ -955,6 +1087,29 @@ static VOID EmitStatus(EmitFn emit, VOID *ctx, BOOL all)
                        (INT32)motion.gx, (INT32)motion.gy, (INT32)motion.gz,
                        (UINT32)motion.reports, (UINT32)motion.errors,
                        (UINT32)motion.tsInjected);
+        emit(ctx, buf);
+    }
+
+    /* S3-2 Wave 1B: the arbitrated motion source, printed only when it says something. AUTO with
+     * no hardware sample resolves to the synthetic orient table -- the state every committed
+     * `dagu-sensors=15` boot is in -- and that case emits nothing at all, so the status text above
+     * stays byte-for-byte what it always was. Anything else (a live collector's first sample, or
+     * an operator's `sensor.src motion hw|sim|off`) is worth one line: it answers "why is the
+     * cursor rotating by itself / why is it not" without a second command. */
+    if ((snap.motionHw.hw.valid != false) || (snap.motionHw.mode != DAGU_SRC_AUTO)) {
+        DaguMotionHwSample mhw = {};
+        DaguSensorActiveSource msrc = DAGU_ACTIVE_NONE;
+        const BOOL have = dagu_sensor_hub_get_effective_motion_hw(&mhw, &msrc);
+        CHAR8 gyroText[40];
+        if (have && (mhw.hasGyro != false)) {
+            (VOID)snprintf(gyroText, sizeof(gyroText), "(%d,%d,%d)", (INT32)mhw.gyroX,
+                           (INT32)mhw.gyroY, (INT32)mhw.gyroZ);
+        } else {
+            (VOID)snprintf(gyroText, sizeof(gyroText), "none");
+        }
+        (VOID)snprintf(buf, sizeof(buf), "[sensor] motion src=%s act=%s hw=%u gyro=%s\r\n",
+                       SourceModeName(snap.motionHw.mode), ActiveName(msrc), (UINT32)have,
+                       gyroText);
         emit(ctx, buf);
     }
 
@@ -1123,6 +1278,14 @@ static VOID EmitSlpiStatus(EmitFn emit, VOID *ctx)
 {
     DaguSlpiProbeState *const stp = &gSlpiStatusSnap;
     CHAR8 *const buf = gSlpiLine;
+
+    /* S3-2 Wave 1B: the live stream is its own state. It is reported before any early return
+     * because "the stream is up" stays true even on a build whose probe record was never filled
+     * (the two halves boot the SLPI independently), and one line only -- `live=1` is absent when
+     * the stream is down, which is exactly the pre-S3-2 text. */
+    if ((dagu_slpi_live_running != nullptr) && (dagu_slpi_live_running() != false)) {
+        emit(ctx, "[sensor] slpi: live=1\r\n");
+    }
 
     if (dagu_slpi_get_state == nullptr) {
         emit(ctx, "[sensor] slpi probe not loaded\r\n");
@@ -1297,6 +1460,12 @@ VOID dagu_sensor_hub_init(UINT32 activeMask)
         gProxNearHandle = RegisterValue(kNodeProxNear, nullptr, HW_MON_U64,
                                         HW_MON_LVL_DETAIL);
         gBaroPaHandle = RegisterValue(kNodeBaroPa, "Pa", HW_MON_U64, HW_MON_LVL_DETAIL);
+        /* S3-3: the hardware motion vectors and the SLPI rear ALS, same one-shot block, same
+         * DETAIL default. */
+        gAccelVecHandle = RegisterValue(kNodeAccelVec, "mg", HW_MON_STR, HW_MON_LVL_DETAIL);
+        gGyroVecHandle = RegisterValue(kNodeGyroVec, "mrad/s", HW_MON_STR, HW_MON_LVL_DETAIL);
+        gAlsRearLuxHandle = RegisterValue(kNodeAlsRearLux, "lux", HW_MON_U64,
+                                          HW_MON_LVL_DETAIL);
 
         if ((gHallLidHandle == HW_MON_INVALID_HANDLE) ||
             (gHallTabletHandle == HW_MON_INVALID_HANDLE) ||
@@ -1306,7 +1475,10 @@ VOID dagu_sensor_hub_init(UINT32 activeMask)
             (gMagVecHandle == HW_MON_INVALID_HANDLE) ||
             (gTempSocHandle == HW_MON_INVALID_HANDLE) ||
             (gProxNearHandle == HW_MON_INVALID_HANDLE) ||
-            (gBaroPaHandle == HW_MON_INVALID_HANDLE)) {
+            (gBaroPaHandle == HW_MON_INVALID_HANDLE) ||
+            (gAccelVecHandle == HW_MON_INVALID_HANDLE) ||
+            (gGyroVecHandle == HW_MON_INVALID_HANDLE) ||
+            (gAlsRearLuxHandle == HW_MON_INVALID_HANDLE)) {
             LOG_WARN(TAG_SENSOR, SENSOR_HUB, "HWMonitor slots unavailable (registry full?)\n");
         }
 
@@ -1342,6 +1514,12 @@ VOID dagu_sensor_hub_init(UINT32 activeMask)
         gSnap.baro.active = dagu_sensor_select_source((UINT8)DAGU_SRC_AUTO,
                                                       gSnap.baro.hw.valid,
                                                       gSnap.baro.sim.valid);
+        /* S3-2 Wave 1B: the motion channel starts AUTO with no hardware sample and the synthetic
+         * side always available, so the resolved source is SIM from the first instruction. The hw
+         * slot stays `valid == false` until a collector publishes, which is what lets the sink
+         * tell "no live stream" from "a live stream of zeroes". */
+        gSnap.motionHw.mode = DAGU_SRC_AUTO;
+        gSnap.motionHw.active = DAGU_ACTIVE_SIM;
         SeqEnd();
     }
 
@@ -1353,11 +1531,12 @@ VOID dagu_sensor_hub_init(UINT32 activeMask)
 
     LOG_INFO(TAG_SENSOR, SENSOR_HUB,
              "hub up mask=0x%x default=0x%x hwmon=%u/%u/%u/%u als=%u mag=%u temp=%u"
-             " prox=%u baro=%u\n",
+             " prox=%u baro=%u acc=%u gyro=%u rear=%u\n",
              (UINT32)activeMask, (UINT32)DAGU_SENS_DEFAULT, (UINT32)gHallLidHandle,
              (UINT32)gHallTabletHandle, (UINT32)gMotionOrientHandle,
              (UINT32)gMotionReportsHandle, (UINT32)gAlsLuxHandle, (UINT32)gMagVecHandle,
-             (UINT32)gTempSocHandle, (UINT32)gProxNearHandle, (UINT32)gBaroPaHandle);
+             (UINT32)gTempSocHandle, (UINT32)gProxNearHandle, (UINT32)gBaroPaHandle,
+             (UINT32)gAccelVecHandle, (UINT32)gGyroVecHandle, (UINT32)gAlsRearLuxHandle);
 }
 
 VOID dagu_sensor_hub_update_hall(const DaguHallSample *s)
@@ -1522,6 +1701,112 @@ VOID dagu_sensor_hub_update_baro_sim(const DaguBaroSample *s)
     PublishBaroNode();
 }
 
+/* S3-2 Wave 1B: the physical motion collector's door. It follows StoreInSlot's contract -- one
+ * seqlock section, hub-stamped `seq`, resolved source refreshed -- but with the synthetic side
+ * always valid, because that side is the HID driver's orient table rather than a sample slot.
+ *
+ * S3-3: while the resolved source is DAGU_ACTIVE_HW it now also republishes the raw vector pair
+ * `sensor.accel.vec` / `sensor.gyro.vec`. The resolved source is captured inside the seqlock
+ * section instead of re-read afterwards, so the publish decision and the sample it publishes come
+ * from one consistent store. The two persona nodes (`sensor.motion.orient` / `.reports`) stay the
+ * HID driver's own state and are not touched here. */
+VOID dagu_sensor_hub_update_motion_hw(const DaguMotionHwSample *s)
+{
+    if (s == nullptr) {
+        return;
+    }
+
+    SeqBegin();
+    const UINT32 seq = gSnap.motionHw.hw.seq + 1u;
+    gSnap.motionHw.hw = *s;
+    gSnap.motionHw.hw.seq = seq;
+    const DaguSensorActiveSource active = dagu_sensor_select_source((UINT8)gSnap.motionHw.mode,
+                                                                   gSnap.motionHw.hw.valid, true);
+    gSnap.motionHw.active = active;
+    SeqEnd();
+
+    /* Outside the seqlock: the publish is wait-free and must not lengthen the writer's critical
+     * section (a reader retry is what a longer section costs). */
+    if (active == DAGU_ACTIVE_HW) {
+        PublishMotionVecNodes(s);
+    }
+}
+
+BOOL dagu_sensor_hub_get_effective_motion_hw(DaguMotionHwSample *out,
+                                             DaguSensorActiveSource *srcOut)
+{
+    if (out == nullptr) {
+        /* No destination means no answer: report NONE so a null-`out` caller still sees "there is
+         * nothing to act on", and touch no memory it did not provide. */
+        if (srcOut != nullptr) {
+            *srcOut = DAGU_ACTIVE_NONE;
+        }
+        return false;
+    }
+
+    /* Copy hw + mode under the seqlock, then resolve outside it: the arbitration is a pure
+     * function of those two values (the synthetic side is always valid), so the getter, the
+     * snapshot and `sensor.status` can never disagree. */
+    DaguMotionHwSample hw{};
+    UINT8 mode = (UINT8)DAGU_SRC_AUTO;
+    for (;;) {
+        const UINT32 start = SeqReadBegin();
+        CopyFields(&hw, &gSnap.motionHw.hw);
+        mode = (UINT8)gSnap.motionHw.mode;
+        if (!SeqReadMoved(start)) {
+            break;
+        }
+    }
+
+    DaguSensorActiveSource active = DAGU_ACTIVE_NONE;
+    switch (mode) {
+    case (UINT8)DAGU_SRC_OFF:
+        active = DAGU_ACTIVE_NONE;
+        break;
+    case (UINT8)DAGU_SRC_SIM:
+        /* The synthetic source is the sink's own orient table: nothing to copy, but the caller
+         * must still learn which side won so it can pick that table. */
+        active = DAGU_ACTIVE_SIM;
+        break;
+    case (UINT8)DAGU_SRC_HW:
+        active = (hw.valid != false) ? DAGU_ACTIVE_HW : DAGU_ACTIVE_NONE;
+        break;
+    default: /* DAGU_SRC_AUTO and any unknown byte */
+        active = (hw.valid != false) ? DAGU_ACTIVE_HW : DAGU_ACTIVE_SIM;
+        break;
+    }
+
+    if (srcOut != nullptr) {
+        *srcOut = active;
+    }
+    if ((active == DAGU_ACTIVE_HW) && (hw.valid != false)) {
+        *out = hw;
+        return true;
+    }
+
+    *out = DaguMotionHwSample{};
+    return false;
+}
+
+/* S3-3: the SLPI rear (world-facing) ALS door. Plain writer, no arbitration -- see the header for
+ * why this channel has neither a `sim` slot nor a mode: nothing on this board can synthesise the
+ * rear part, so "no stream yet" must stay `valid == false` rather than become a bench value. */
+VOID dagu_sensor_hub_update_rear_als_hw(const DaguAlsSample *s)
+{
+    if (s == nullptr) {
+        return;
+    }
+
+    SeqBegin();
+    const UINT32 seq = gSnap.rearAls.seq + 1u;
+    gSnap.rearAls = *s;
+    gSnap.rearAls.seq = seq;
+    SeqEnd();
+
+    /* Outside the seqlock (same reason as the motion pair): the publish is wait-free. */
+    PublishRearAlsNode(s);
+}
+
 VOID dagu_sensor_hub_set_source(DaguSensorKind kind, DaguSensorSourceMode mode)
 {
     /* Normalise once, then store: an out-of-range byte from a scripted console becomes AUTO
@@ -1561,6 +1846,28 @@ VOID dagu_sensor_hub_set_source(DaguSensorKind kind, DaguSensorSourceMode mode)
     case DAGU_SENSOR_KIND_BARO:
         StoreMode(&gSnap.baro, resolved);
         PublishBaroNode();
+        break;
+    case DAGU_SENSOR_KIND_MOTION:
+        {
+            /* No sim slot to republish: only the mode and the resolved source move, and the sink's
+             * very next tick reads them through the getter. The synthetic side counts as valid,
+             * which is why AUTO/SIM both resolve to SIM while no collector has published. */
+            SeqBegin();
+            gSnap.motionHw.mode = resolved;
+            gSnap.motionHw.active = dagu_sensor_select_source((UINT8)resolved,
+                                                              gSnap.motionHw.hw.valid, true);
+            SeqEnd();
+
+            /* S3-3: `sensor.src motion hw` has to show the live vector at once, not at the next
+             * 40 ms sample. The getter is the copy that also re-checks the resolution, so the
+             * publish happens only when the channel really is serving the hardware slot. */
+            DaguMotionHwSample hwSample{};
+            DaguSensorActiveSource mactive = DAGU_ACTIVE_NONE;
+            if (dagu_sensor_hub_get_effective_motion_hw(&hwSample, &mactive) &&
+                (mactive == DAGU_ACTIVE_HW)) {
+                PublishMotionVecNodes(&hwSample);
+            }
+        }
         break;
     default:
         LOG_WARN(TAG_SENSOR, SENSOR_HUB, "set_source: unknown kind %u ignored\n",
@@ -1659,6 +1966,11 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
          *                         and then the resident next2 reverse loop that serves the sensor
          *                         PD's files out of DaguSlpiHexFs. Returns at once; the engine
          *                         runs on its own thread for the rest of the boot.
+         *   `sensor.slpi live` (or `start`) starts the S3-2 live sensor stream through the
+         *                         `dagu_slpi_live_*` weak hooks; `sensor.slpi stop` stops it.
+         *                         Both return at once and answer with the hook's rc (-19 = this
+         *                         build has no live engine), and the bare status line carries
+         *                         `live=1` while the stream is up.
          * Every form returns to the console immediately -- a round is up to ~15 s and this
          * callback runs on the USB CDC/usbmux path, which must never block that long. */
         CHAR8 arg[16];
@@ -1686,8 +1998,38 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
                     }
                 }
                 return true;
+            } else if (StrEqNoCase(arg, "live") || StrEqNoCase(arg, "start")) {
+                /* S3-2 Wave 1B: the live SLPI sensor stream (the resident SEE/QRTR subscription
+                 * that keeps feeding the motion channel). `start` is the spelling an operator
+                 * reaches for; both land on the same weak hook, and the rc says whether the
+                 * engine exists in this build (-19 = no live engine linked). */
+                const INT32 lrc = (dagu_slpi_live_start != nullptr) ? dagu_slpi_live_start()
+                                                                    : DaguSlpiNoKernel;
+                if (lrc == DaguSlpiOk) {
+                    emit(ctx, "[sensor] slpi: live stream started (sensor.slpi to watch)\r\n");
+                } else if (lrc == DaguSlpiBusy) {
+                    emit(ctx, "[sensor] slpi: live stream already running\r\n");
+                } else {
+                    CHAR8 lbuf[96];
+                    (VOID)snprintf(lbuf, sizeof(lbuf),
+                                   "[sensor] slpi: live start rc=%d\r\n", (INT32)lrc);
+                    emit(ctx, lbuf);
+                }
+                return true;
+            } else if (StrEqNoCase(arg, "stop")) {
+                const INT32 lrc = (dagu_slpi_live_stop != nullptr) ? dagu_slpi_live_stop()
+                                                                   : DaguSlpiNoKernel;
+                if (lrc == DaguSlpiOk) {
+                    emit(ctx, "[sensor] slpi: live stream stopped\r\n");
+                } else {
+                    CHAR8 lbuf[96];
+                    (VOID)snprintf(lbuf, sizeof(lbuf),
+                                   "[sensor] slpi: live stop rc=%d\r\n", (INT32)lrc);
+                    emit(ctx, lbuf);
+                }
+                return true;
             } else if (!StrEqNoCase(arg, "run")) {
-                emit(ctx, "[sensor] usage: sensor.slpi [run|dryrun|see|fastrpc]\r\n");
+                emit(ctx, "[sensor] usage: sensor.slpi [run|dryrun|see|fastrpc|live|stop]\r\n");
                 return true;
             }
         }
@@ -1721,11 +2063,11 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
              "[sensor] commands: sensor.status [all] | sensor.lid <open|close|auto> |"
              " sensor.orient <p|ll|lr|ud> | sensor.orient raw <x> <y> <z> |"
              " sensor.motion <on|off> | sensor.motion ts <0|1|2> |"
-             " sensor.slpi [run|dryrun|see|fastrpc] |"
+             " sensor.slpi [run|dryrun|see|fastrpc|live|stop] |"
              " sensor.help"
              " (battery: battery.status)\r\n");
         emit(ctx,
-             "[sensor] inject: sensor.src <als|mag|temp|prox|baro> <auto|hw|sim|off> |"
+             "[sensor] inject: sensor.src <als|mag|temp|prox|baro|motion> <auto|hw|sim|off> |"
              " sensor.als <lux> [cct] | sensor.mag <x_uT> <y_uT> <z_uT> |"
              " sensor.temp <mC> | sensor.prox <0|1> [dist_mm] | sensor.baro <pa>\r\n");
         return true;
@@ -1898,7 +2240,7 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
         if (!NextToken(&cursor, kindArg, sizeof(kindArg)) ||
             !NextToken(&cursor, modeArg, sizeof(modeArg)) ||
             !ParseKindName(kindArg, &kind) || !ParseSourceName(modeArg, &mode)) {
-            emit(ctx, "[sensor] usage: sensor.src <als|mag|temp|prox|baro>"
+            emit(ctx, "[sensor] usage: sensor.src <als|mag|temp|prox|baro|motion>"
                       " <auto|hw|sim|off>\r\n");
             return true;
         }

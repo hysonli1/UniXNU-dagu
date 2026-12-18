@@ -489,6 +489,11 @@ volatile INT16 gLastZ = 0;
 volatile UINT32 gOrientVersion = 0;
 /* Fallback reports sent so far this boot (bounded by kOrientResendLimit). */
 volatile UINT32 gOrientResends = 0;
+/* S3-2 Wave 1B: the gravity -> orientation debounce for a *real* accelerometer sample. Only the
+ * HW source feeds it; the synthetic path keeps publishing the bench's chosen bucket verbatim, and
+ * `gRawOverride` still bypasses both. POD, zero-initialised, so it adds nothing to
+ * __mod_init_func. */
+DaguOrientHysteresis gOrientHyst = {};
 
 /* ---- IOKit helpers -------------------------------------------------------- */
 
@@ -941,24 +946,66 @@ VOID refreshStamp(UINT32 index)
 VOID sendAxisReports(VOID)
 {
     DaguMotionVec3 vector;
+    DaguMotionVec3 gyroVec = {0, 0, 0};
+
     if (gRawOverride) {
+        /* The bench's literal triple still wins over everything, and it still says "no rotation":
+         * a replay is a static attitude by definition. This is the pre-S3-2 behaviour, unchanged. */
         vector.x = gRawX;
         vector.y = gRawY;
         vector.z = gRawZ;
     } else {
-        vector = dagu_motion_gravity_for_orient(gOrient);
+        /* S3-2 Wave 1B: arbitrate the physical sample against the synthetic table first. The hub
+         * owns the rule (`sensor.src motion auto|hw|sim|off`); this callback only obeys it:
+         *   NONE -- nothing to publish, so no axis report goes out at all (off, or hw forced with
+         *           no collector): a stale vector would fight whatever the user does next;
+         *   HW   -- the accelerator's own milli-g sample drives both reports, and the gravity
+         *           hysteresis turns it into an orientation with one clean event-only Report 5 per
+         *           rotation instead of per-sample jitter;
+         *   SIM  -- the synthesised gravity of the bench-chosen bucket, gyro still. */
+        DaguMotionHwSample hw = {};
+        DaguSensorActiveSource src = DAGU_ACTIVE_NONE;
+        const BOOL have = dagu_sensor_hub_get_effective_motion_hw(&hw, &src);
+        if (src == DAGU_ACTIVE_NONE) {
+            return;
+        }
+
+        if (have && (src == DAGU_ACTIVE_HW)) {
+            vector.x = hw.accelX;
+            vector.y = hw.accelY;
+            vector.z = hw.accelZ;
+            if (hw.hasGyro != FALSE) {
+                gyroVec.x = hw.gyroX;
+                gyroVec.y = hw.gyroY;
+                gyroVec.z = hw.gyroZ;
+            }
+
+            BOOL orientChanged = FALSE;
+            const UINT8 orient = dagu_orient_hyst_update(&gOrientHyst, vector, &orientChanged);
+            if (orientChanged != FALSE) {
+                /* One report, one version bump: sendOrientationReport() sends Report 5 exactly once
+                 * because its last-sent version no longer matches, which is what locationd reads as
+                 * "the panel turned" -- never a repeating stream. */
+                gOrient = orient;
+                gOrientVersion = gOrientVersion + 1u;
+                LOG_DEBUG(TAG_SENSOR, SENSOR_MOTION, "gravity orient=%s accel=(%d,%d,%d)\n",
+                          dagu_motion_orient_name(orient), (INT32)vector.x, (INT32)vector.y,
+                          (INT32)vector.z);
+            }
+        } else {
+            vector = dagu_motion_gravity_for_orient(gOrient);
+        }
     }
     gLastX = vector.x;
     gLastY = vector.y;
     gLastZ = vector.z;
 
-    const DaguMotionVec3 still = {0, 0, 0};
     UINT8 report[DAGU_MOTION_REPORT_BYTES];
     for (UINT32 index = 0; index < kMotionKinds; index++) {
         if (index == kKindOrientation) continue;   /* its own report, below */
         DaguSensorHid *device = gHid[index].device;
         if (device == nullptr || !gHid[index].stamped) continue;
-        const DaguMotionVec3 &payload = index == kKindGyro ? still : vector;
+        const DaguMotionVec3 &payload = index == kKindGyro ? gyroVec : vector;
         if (dagu_motion_pack_vec3_report(DAGU_MOTION_REPORT_ID_SENSOR, payload, report) == 0u) continue;
         if (device->send(report, DAGU_MOTION_REPORT_BYTES) == kIOReturnSuccess) {
             gReports = gReports + 1u;
@@ -1177,6 +1224,9 @@ extern "C" BOOL dagu_sensor_hid_start(UINT32 mask)
 
     gRequestedMask = mask;
     parseBootArgs();
+    /* S3-2 Wave 1B: the debounce starts at the boot/bench attitude, so the first live accelerometer
+     * sample cannot "change" the orientation just because the state was zero-initialised. */
+    dagu_orient_hyst_init(&gOrientHyst, gOrient);
 
     const BOOL wantMotion = (mask & DAGU_SENS_MOTION) != 0u;
     const BOOL wantCompass = (mask & DAGU_SENS_COMPASS) != 0u;
@@ -1325,6 +1375,12 @@ extern "C" VOID dagu_sensor_motion_set_orient(UINT8 orient)
      * tick send this one immediately instead of waiting. */
     gRawOverride = FALSE;
     gOrientVersion = gOrientVersion + 1u;
+    /* S3-2 Wave 1B: keep the hysteresis machine on the same bucket the console just chose, so a
+     * later live sample measures drift from what the operator actually asked for -- and a pending
+     * run toward some other direction is cancelled rather than committed on the next sample. */
+    gOrientHyst.current = orient;
+    gOrientHyst.pending = orient;
+    gOrientHyst.count = 0u;
     const DaguMotionVec3 vector = dagu_motion_gravity_for_orient(orient);
     LOG_DEBUG(TAG_SENSOR, SENSOR_MOTION, "orient=%s gravity=(%d,%d,%d)\n", dagu_motion_orient_name(orient),
              (INT32)vector.x, (INT32)vector.y, (INT32)vector.z);

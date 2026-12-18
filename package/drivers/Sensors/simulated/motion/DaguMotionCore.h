@@ -265,4 +265,124 @@ static inline UINT32 dagu_motion_ts_usage_for_mode(UINT8 tsMode)
     return DAGU_MOTION_TS_USAGE_NONE;
 }
 
+/* ---- S3-2 Wave 1B: gravity -> orientation hysteresis ----------------------
+ *
+ * A real accelerometer sample is noisy, and the panel already sits at one of five attitudes, so
+ * mapping every sample straight to an orientation makes the cursor flip while the device rests on
+ * a desk. The helper below is the whole "auto-rotate" rule, pure integer, and it is deliberately
+ * the *only* place the thresholds live:
+ *
+ *   - a sample whose larger horizontal axis is below DAGU_ORIENT_HYST_MIN_HORIZ_MG is "flat on
+ *     the desk": gravity is on Z, both X and Y are near zero, and the orientation must not move;
+ *   - a sample whose two horizontal axes are within DAGU_ORIENT_HYST_AXIS_MARGIN_MG of each other
+ *     is diagonal: the winner is ambiguous, so it is also ignored (a pure deadband -- the bench
+ *     holds the panel at 45 degrees for a moment all the time);
+ *   - only a clear new direction held for DAGU_ORIENT_HYST_DEBOUNCE consecutive samples commits.
+ *     At the sink's 25 Hz stream that is 200 ms, long enough to swallow a jolt, short enough that
+ *     a real rotation still feels immediate.
+ *
+ * Units are milli-g, the accel report's own unit (DAGU_MOTION_ONE_G == 1000): the caller passes
+ * the vector it is about to publish, so there is no second conversion to get wrong.
+ */
+
+/* Both horizontal axes below this means the panel is flat: never rotate. Flat on a desk the true
+ * mechanical bias is a few tens of milli-g, so 600 leaves a wide margin while still reacting to a
+ * genuine tilt. */
+#define DAGU_ORIENT_HYST_MIN_HORIZ_MG ((INT32)600)
+
+/* |ax - ay| below this is diagonal: the dominant axis is ambiguous, so hold the current bucket. */
+#define DAGU_ORIENT_HYST_AXIS_MARGIN_MG ((INT32)200)
+
+/* Consecutive agreeing samples before the new orientation is committed (5 x 40 ms = 200 ms). */
+#define DAGU_ORIENT_HYST_DEBOUNCE ((UINT8)5u)
+
+/* One channel's debounce state. `current` is what the HID orientation report says, `pending` is
+ * the candidate being counted, `count` its run length. POD and zero-initialisable, so the sink can
+ * keep it in __BSS; `reserved` keeps the size at 4 bytes and lets a later revision add a field
+ * without moving `count`. */
+struct DaguOrientHysteresis {
+    UINT8 current;
+    UINT8 pending;
+    UINT8 count;
+    UINT8 reserved;
+};
+
+/* Start the machine at a known orientation (the driver's start-time gOrient). `pending` starts
+ * equal to `current` so the first sample for the current bucket is a no-op, not a commit. */
+static inline VOID dagu_orient_hyst_init(DaguOrientHysteresis *h, UINT8 initialOrient)
+{
+    if (h == nullptr) {
+        return;
+    }
+    h->current = initialOrient;
+    h->pending = initialOrient;
+    h->count = 0u;
+    h->reserved = 0u;
+}
+
+/* Feed one accelerometer sample (milli-g) and return the orientation that should be published now.
+ *
+ * `*changedOut` (optional) is FALSE on every call that did not move `current` and TRUE on the one
+ * call that did, which is exactly the edge the report path needs: one clean event-only Report 5 per
+ * rotation, never a per-sample stream. A null `h` returns PORTRAIT and changes nothing -- there is
+ * no state to corrupt, and portrait is the boot attitude (same default the gravity table uses).
+ *
+ * The mapping matches dagu_motion_gravity_for_orient() exactly: X dominates -> landscape
+ * (x < 0 is LANDSCAPE_LEFT, x > 0 is LANDSCAPE_RIGHT); Y dominates -> portrait/upside down
+ * (y < 0 is PORTRAIT, y > 0 is UPSIDE_DOWN). Integer only: no float, no divide, no libm. */
+static inline UINT8 dagu_orient_hyst_update(DaguOrientHysteresis *h, DaguMotionVec3 accelMg,
+                                            BOOL *changedOut)
+{
+    if (changedOut != nullptr) {
+        *changedOut = false;
+    }
+    if (h == nullptr) {
+        return (UINT8)DAGU_ORIENT_PORTRAIT;
+    }
+
+    /* Widen before negating: |INT16_MIN| does not fit an INT16 (same rule as the flag helper). */
+    const INT32 ax = (accelMg.x < 0) ? -(INT32)accelMg.x : (INT32)accelMg.x;
+    const INT32 ay = (accelMg.y < 0) ? -(INT32)accelMg.y : (INT32)accelMg.y;
+    const INT32 maxXY = (ax >= ay) ? ax : ay;
+    const INT32 diff = (ax >= ay) ? (ax - ay) : (ay - ax);
+
+    /* Flat, or too close to 45 degrees: no candidate this sample, and a pending run is dropped --
+     * a roll through the diagonal is a rotation in progress, not a direction. */
+    if ((maxXY < DAGU_ORIENT_HYST_MIN_HORIZ_MG) || (diff < DAGU_ORIENT_HYST_AXIS_MARGIN_MG)) {
+        h->count = 0u;
+        return h->current;
+    }
+
+    UINT8 cand;
+    if (ax > ay) {
+        cand = (accelMg.x < 0) ? (UINT8)DAGU_ORIENT_LANDSCAPE_LEFT
+                               : (UINT8)DAGU_ORIENT_LANDSCAPE_RIGHT;
+    } else {
+        cand = (accelMg.y < 0) ? (UINT8)DAGU_ORIENT_PORTRAIT : (UINT8)DAGU_ORIENT_UPSIDE_DOWN;
+    }
+
+    /* Already there: nothing to count, and a half-finished run toward somewhere else is dead. */
+    if (cand == h->current) {
+        h->count = 0u;
+        return h->current;
+    }
+
+    if (cand == h->pending) {
+        h->count = (UINT8)(h->count + 1u);
+    } else {
+        h->pending = cand;
+        h->count = 1u;
+    }
+
+    if (h->count >= DAGU_ORIENT_HYST_DEBOUNCE) {
+        h->current = cand;
+        h->count = 0u;
+        if (changedOut != nullptr) {
+            *changedOut = true;
+        }
+    }
+
+    return h->current;
+}
+
 #endif /* DAGU_MOTION_CORE_H */

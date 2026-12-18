@@ -104,6 +104,30 @@ INT32 dagu_slpi_probe_see_async(VOID);
 /* TRUE while a round is in flight, whichever entry point started it. */
 BOOL dagu_slpi_probe_busy(VOID);
 
+/* S3-2 Wave 2: the resident live stream. One kernel thread boots/reuses the SLPI exactly like the
+ * rounds above, then keeps ONE SEE session open for the rest of the boot: it discovers the six
+ * physical SUIDs, subscribes every channel that answered (25 Hz accel/gyro, 10 Hz mag/pressure,
+ * on-change ALS/proximity), and forwards each delivered sample straight into the sensor hub
+ * (`dagu_sensor_hub_update_motion_hw()` / `_compass_hw()` / `_als_hw()`), so the HID sink and the
+ * `sensor.*` console see a live device instead of the bench simulation. The unit conversion
+ * between a SEE report and the hub's sample structs is DaguSlpiBridgeCore.h's, not this file's.
+ *
+ * `dagu_slpi_live_start()` returns at once: DaguSlpiOk when the thread was started, DaguSlpiBusy
+ * when a stream is already running or another round holds the round latch, DaguSlpiNoKernel in a
+ * build without the XNU record, or the kernel_thread_start failure. The thread's own progress (the
+ * FastRPC handshake it waits out, then the streaming state) is reported on the console through
+ * `sensor.slpi`, whose record this stream refreshes once per second while it runs.
+ *
+ * `dagu_slpi_live_stop()` raises the stop flag and returns DaguSlpiOk; the thread unwinds its
+ * subscriptions, deletes every client it opened, publishes the final counters and exits. A later
+ * start is allowed.
+ *
+ * `dagu_slpi_live_running()` is TRUE while that thread is alive, which is what makes `sensor.slpi`'s
+ * `live=1` line a fact about the engine rather than about the hub's memory of a command. */
+INT32 dagu_slpi_live_start(VOID);
+INT32 dagu_slpi_live_stop(VOID);
+BOOL dagu_slpi_live_running(VOID);
+
 /* Copies the recorded state of the last (or current) round into *out. Returns DaguSlpiOk, or
  * DaguSlpiArgument for a null pointer. Before the first round the copy carries stage =
  * DaguSlpiStageIdle, verdict = DaguSlpiVerdictNone and rc = 0: "not probed", not "probe

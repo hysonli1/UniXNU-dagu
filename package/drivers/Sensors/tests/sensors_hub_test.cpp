@@ -74,11 +74,11 @@ static BOOL Contains(const CHAR8 *hay, const CHAR8 *needle)
     return false;
 }
 
-/* The HWMonitor nodes the hub must own (DaguSensorHub.h documents the nine). */
+/* The HWMonitor nodes the hub must own (DaguSensorHub.h documents the twelve). */
 static void CheckRegisteredNodes(void)
 {
-    /* Exactly the nine slots: this binary links the registry only, so nothing else registered. */
-    CHECK(hw_mon_node_count() == 9u);
+    /* Exactly the twelve slots: this binary links the registry only, so nothing else registered. */
+    CHECK(hw_mon_node_count() == 12u);
 
     /* Both motion nodes are DETAIL and the group default is BASIC-only: a default dump has no
      * motion row at all, which is what keeps a 25 Hz counter out of every `hwmon.read`. */
@@ -92,11 +92,12 @@ static void CheckRegisteredNodes(void)
     CHAR8 dump[256];
     CHECK(hw_mon_read("sensor.motion", dump, sizeof(dump)) == 0u);
 
-    /* The five S1-A channel slots exist from init, all DETAIL so they add nothing to a default
-     * dump. Their values only appear once a sample with an effective source lands (step 12). */
+    /* The five S1-A channel slots, the S3-3 accel/gyro vector pair and the SLPI rear ALS exist from
+     * init, all DETAIL so they add nothing to a default dump. Their values only appear once a
+     * sample with an effective source lands (steps 12 and 18). */
     static const CHAR8 *const kChannelNodes[] = {
         "sensor.als.lux", "sensor.mag.vec", "sensor.temp.soc", "sensor.prox.near",
-        "sensor.baro.pa",
+        "sensor.baro.pa", "sensor.accel.vec", "sensor.gyro.vec", "sensor.als.rear_lux",
     };
     for (UINTN i = 0; i < (sizeof(kChannelNodes) / sizeof(kChannelNodes[0])); ++i) {
         CHAR8 listed2[128];
@@ -184,7 +185,7 @@ int main(void)
     dagu_sensor_hub_init(DAGU_SENS_MOTION);
     dagu_sensor_hub_snapshot(&snap);
     CHECK(snap.activeMask == DAGU_SENS_DEFAULT);
-    CHECK(hw_mon_node_count() == 9u);
+    CHECK(hw_mon_node_count() == 12u);
     hall.lidClosed = true;
     dagu_sensor_hub_update_hall(&hall);
     CHECK(hw_mon_read_u64("sensor.hall.lid", &value) == true && value == 1u);
@@ -357,7 +358,7 @@ int main(void)
     CHECK(dagu_sensors_handle_command("sensor.mag 1 2", EmitLine, &bad) != false);
     CHECK(Contains(bad.text, "usage: sensor.mag"));
     CHECK(dagu_sensors_handle_command("sensor.help", EmitLine, &bad) != false);
-    CHECK(Contains(bad.text, "sensor.src <als|mag|temp|prox|baro>"));
+    CHECK(Contains(bad.text, "sensor.src <als|mag|temp|prox|baro|motion>"));
     CHECK(Contains(bad.text, "sensor.baro <pa>"));
 
     /* 15. Plain `sensor.status` lists a channel once it has reported: steps 12-14 touched all
@@ -395,7 +396,7 @@ int main(void)
     dagu_sensor_hub_snapshot(&snap2);
     CHECK(snap2.activeMask == (DAGU_SENS_DEFAULT | DAGU_SENS_ALS | DAGU_SENS_COMPASS |
                                DAGU_SENS_TEMP | DAGU_SENS_PROX | DAGU_SENS_BARO));
-    CHECK(hw_mon_node_count() == 9u);
+    CHECK(hw_mon_node_count() == 12u);
 
     Capture masked = {};
     CHECK(dagu_sensors_handle_command("sensor.status", EmitLine, &masked) != false);
@@ -403,6 +404,160 @@ int main(void)
     CHECK(Contains(masked.text, "hub mask=0x1f9"));
     CHECK(Contains(masked.text, "als v="));
     CHECK(Contains(masked.text, "baro v="));
+
+    /* 17. S3-2 Wave 1B: the hardware motion channel. AUTO is the default and the synthetic side
+     * is always available (it is the HID driver's orient table, not a sample slot), so before a
+     * collector publishes the answer is "SIM, no sample" -- which is why the sink keeps using its
+     * synthetic vector and why a committed `dagu-sensors=15` boot is unaffected. */
+    DaguMotionHwSample mhw = {};
+    DaguSensorActiveSource msrc = DAGU_ACTIVE_NONE;
+    CHECK(dagu_sensor_hub_get_effective_motion_hw(&mhw, &msrc) == false);
+    CHECK(msrc == DAGU_ACTIVE_SIM && !mhw.valid && mhw.seq == 0u);
+    dagu_sensor_hub_snapshot(&snap2);
+    CHECK(snap2.motionHw.mode == DAGU_SRC_AUTO && snap2.motionHw.active == DAGU_ACTIVE_SIM);
+    CHECK(!snap2.motionHw.hw.valid);
+
+    /* The default status text is unchanged: no motion-source line while hw is invalid and the mode
+     * is AUTO. That is the exact text the pre-S3-2 hub printed. */
+    Capture defstat = {};
+    CHECK(dagu_sensors_handle_command("sensor.status", EmitLine, &defstat) != false);
+    CHECK(!Contains(defstat.text, "motion src="));
+
+    /* HW forced with no physical sample means "no output", never a silent synthetic fallback. */
+    CHECK(dagu_sensors_handle_command("sensor.src motion hw", EmitLine, &defstat) != false);
+    CHECK(Contains(defstat.text, "src motion=hw"));
+    CHECK(dagu_sensor_hub_get_effective_motion_hw(&mhw, &msrc) == false);
+    CHECK(msrc == DAGU_ACTIVE_NONE && !mhw.valid);
+
+    /* A physical sample then wins forced HW: the hub stamps the slot's own `seq` and copies every
+     * field, including `hasGyro` and the milli-rad/s rate. */
+    DaguMotionHwSample sample = {};
+    sample.valid = true;
+    sample.hasGyro = true;
+    sample.accelX = 120;
+    sample.accelY = -980;
+    sample.accelZ = 40;
+    sample.gyroX = 11;
+    sample.gyroY = -22;
+    sample.gyroZ = 33;
+    dagu_sensor_hub_update_motion_hw(&sample);
+    CHECK(dagu_sensor_hub_get_effective_motion_hw(&mhw, &msrc) == true);
+    CHECK(msrc == DAGU_ACTIVE_HW && mhw.seq == 1u && mhw.valid && mhw.hasGyro);
+    CHECK(mhw.accelX == 120 && mhw.accelY == -980 && mhw.accelZ == 40);
+    CHECK(mhw.gyroX == 11 && mhw.gyroY == -22 && mhw.gyroZ == 33);
+
+    /* The one status line appears only now, and it agrees with the getter: mode, resolved source,
+     * whether a sample is being served, and the gyro triple. */
+    Capture mstat = {};
+    CHECK(dagu_sensors_handle_command("sensor.status", EmitLine, &mstat) != false);
+    CHECK(Contains(mstat.text, "motion src=hw act=hw hw=1 gyro=(11,-22,33)"));
+
+    /* AUTO picks the physical sample, SIM forces the synthetic side (no sample to hand back) and
+     * OFF answers nothing -- the three non-default modes, each with its own resolved source. */
+    dagu_sensor_hub_set_source(DAGU_SENSOR_KIND_MOTION, DAGU_SRC_AUTO);
+    CHECK(dagu_sensor_hub_get_effective_motion_hw(&mhw, &msrc) == true && msrc == DAGU_ACTIVE_HW);
+    dagu_sensor_hub_set_source(DAGU_SENSOR_KIND_MOTION, DAGU_SRC_SIM);
+    CHECK(dagu_sensor_hub_get_effective_motion_hw(&mhw, &msrc) == false && msrc == DAGU_ACTIVE_SIM);
+    CHECK(!mhw.valid && mhw.accelX == 0);
+    dagu_sensor_hub_set_source(DAGU_SENSOR_KIND_MOTION, DAGU_SRC_OFF);
+    CHECK(dagu_sensor_hub_get_effective_motion_hw(&mhw, &msrc) == false && msrc == DAGU_ACTIVE_NONE);
+
+    /* Non-default mode is worth a status line even with no sample -- `hw=0` and `gyro=none` is the
+     * honest answer, and the sink will send no axis report at all in this state. */
+    Capture offstat = {};
+    CHECK(dagu_sensors_handle_command("sensor.status", EmitLine, &offstat) != false);
+    CHECK(Contains(offstat.text, "motion src=off act=none hw=0 gyro=none"));
+
+    /* Null arguments and a sample with no gyro half: both are handled, and a second sample keeps
+     * the slot's own counter moving (the hub, not the collector, owns `seq`). */
+    CHECK(dagu_sensor_hub_get_effective_motion_hw(nullptr, &msrc) == false);
+    CHECK(msrc == DAGU_ACTIVE_NONE);
+    dagu_sensor_hub_update_motion_hw(nullptr);
+    dagu_sensor_hub_set_source(DAGU_SENSOR_KIND_MOTION, DAGU_SRC_AUTO);
+    sample.hasGyro = false;
+    dagu_sensor_hub_update_motion_hw(&sample);
+    CHECK(dagu_sensor_hub_get_effective_motion_hw(&mhw, &msrc) == true);
+    CHECK(msrc == DAGU_ACTIVE_HW && mhw.seq == 2u && !mhw.hasGyro);
+    Capture autorev = {};
+    CHECK(dagu_sensors_handle_command("sensor.status", EmitLine, &autorev) != false);
+    CHECK(Contains(autorev.text, "motion src=auto act=hw hw=1 gyro=none"));
+
+    /* 18. S3-3: the accel/gyro vector pair and the rear (BU27030) ALS.
+     *
+     * First the default-boot rule: with the group back at BASIC the three new nodes must publish
+     * nothing at all, even though the samples below are perfectly valid. That is the "0 overhead
+     * in BASIC mode" half of the contract -- the publish sites are gated on the handle mask, not
+     * on the sample. */
+    CHECK(hw_mon_set_mask("sensor", HW_MON_LVL_BASIC) == true);
+
+    /* The pre-S3-3 `als` line: no rear sample has ever landed, so the suffix must be absent and
+     * the text is exactly the eight-line pre-S3-3 output. */
+    Capture prear = {};
+    CHECK(dagu_sensors_handle_command("sensor.status", EmitLine, &prear) != false);
+    CHECK(!Contains(prear.text, "rear="));
+
+    DaguMotionHwSample mvec = {};
+    mvec.valid = true;
+    mvec.hasGyro = true;
+    mvec.accelX = 75;
+    mvec.accelY = 49;
+    mvec.accelZ = -1001;
+    mvec.gyroX = -2;
+    mvec.gyroY = -12;
+    mvec.gyroZ = 1;
+    dagu_sensor_hub_update_motion_hw(&mvec);
+    CHAR8 mvecDump[128];
+    CHECK(hw_mon_read("sensor.accel.vec", mvecDump, sizeof(mvecDump)) == 0u);
+    CHECK(hw_mon_read("sensor.gyro.vec", mvecDump, sizeof(mvecDump)) == 0u);
+
+    DaguAlsSample rear = {};
+    rear.valid = true;
+    rear.lux = 4321u;
+    dagu_sensor_hub_update_rear_als_hw(&rear);
+    CHECK(hw_mon_read_u64("sensor.als.rear_lux", &value) == false);
+
+    /* Then the DETAIL half: the same two sample paths, now with the level open, publish the
+     * integer triples and the whole-lux value. */
+    CHECK(hw_mon_set_mask("sensor", HW_MON_LVL_BASIC | HW_MON_LVL_DETAIL) == true);
+    dagu_sensor_hub_update_motion_hw(&mvec);
+    CHECK(hw_mon_read("sensor.accel.vec", mvecDump, sizeof(mvecDump)) > 0u);
+    CHECK(Contains(mvecDump, "75,49,-1001"));
+    CHECK(hw_mon_read("sensor.gyro.vec", mvecDump, sizeof(mvecDump)) > 0u);
+    CHECK(Contains(mvecDump, "-2,-12,1"));
+    dagu_sensor_hub_update_rear_als_hw(&rear);
+    CHECK(hw_mon_read_u64("sensor.als.rear_lux", &value) == true && value == 4321u);
+
+    /* The rear sample is in the snapshot with a hub-stamped `seq` (the collector's own 0 is
+     * never what a reader sees), and `sensor.status` appends it to the als line. */
+    dagu_sensor_hub_snapshot(&snap2);
+    CHECK(snap2.rearAls.valid && snap2.rearAls.lux == 4321u && snap2.rearAls.seq == 2u);
+    Capture rearstat = {};
+    CHECK(dagu_sensors_handle_command("sensor.status", EmitLine, &rearstat) != false);
+    CHECK(Contains(rearstat.text, " rear=4321"));
+
+    /* A sample with no rate half must refresh the accel triple and leave the gyro one alone:
+     * `hasGyro == false` means "this report carried no rate", and republishing the previous
+     * rate would invent a measurement. */
+    mvec.hasGyro = false;
+    mvec.accelX = -1;
+    mvec.accelY = 2;
+    mvec.accelZ = 3;
+    dagu_sensor_hub_update_motion_hw(&mvec);
+    CHECK(hw_mon_read("sensor.accel.vec", mvecDump, sizeof(mvecDump)) > 0u);
+    CHECK(Contains(mvecDump, "-1,2,3"));
+    CHECK(hw_mon_read("sensor.gyro.vec", mvecDump, sizeof(mvecDump)) > 0u);
+    CHECK(Contains(mvecDump, "-2,-12,1"));
+
+    /* Null doors are ignored (a collector that loses its link must not publish anything), and a
+     * rear sample that is not `valid` publishes nothing rather than a fabricated 0 lux. */
+    dagu_sensor_hub_update_rear_als_hw(nullptr);
+    DaguAlsSample rearDead = {};
+    rearDead.valid = false;
+    rearDead.lux = 0u;
+    dagu_sensor_hub_update_rear_als_hw(&rearDead);
+    CHECK(hw_mon_read_u64("sensor.als.rear_lux", &value) == true && value == 4321u);
+    dagu_sensor_hub_snapshot(&snap2);
+    CHECK(!snap2.rearAls.valid && snap2.rearAls.lux == 0u && snap2.rearAls.seq == 3u);
 
     std::printf("%s: %d check(s), %d failure(s)\n", gFailures == 0 ? "PASS" : "FAIL", gChecks,
                 gFailures);

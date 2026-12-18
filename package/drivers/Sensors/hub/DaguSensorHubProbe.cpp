@@ -16,11 +16,13 @@
 // package/Power/battery's, so the probe runs no I2C pass, no SPMI observer pass, no charger tick,
 // and there is no weak edge into package/Power/charging any more.
 //
-// A second hardware door, with the opposite shape: the S3-0 SLPI/SSC cease-loss probe (mask bit
-// 0x400, qcom/slpi/DaguSlpiProbe.cpp) is a single *blocking* round of up to ~12 s that this thread
-// runs once, before its loop, because it must not sit between two hall polls and must not delay
-// this probe's own return to the display path. The loop below never calls it; `sensor.slpi run` is
-// the console's way to repeat the observation half on a boot that did not ask for the bit.
+// A second hardware door, and since S3-2 Wave 2 an asynchronous one: mask bit 0x400
+// (qcom/slpi/DaguSlpiProbe.cpp) now starts the resident *live* stream -- FastRPC handshake, SUID
+// discovery, a subscription per physical sensor, and every delivered sample converted into the
+// hub's motion/compass/ALS channels. Nothing blocks: the start is one call from inside the loop at
+// tick 600 (6.0 s in), which is safely after DaguAudioProbe (prio 70) has initialised AOSS QMP,
+// and the hall/thermal work above never waits for it. The three one-shot rounds (boot observation,
+// SEE probe, FastRPC) stay reachable from the console (`sensor.slpi run|dryrun|see|fastrpc`).
 //
 // One exception to "the thread does the work": the HID sink is staged by the probe itself, before
 // the thread exists, because its OSKextLoadKextWithIdentifier + preModLoad/postModLoad pair has to
@@ -76,6 +78,12 @@ static volatile UINT32 gProbeStarted = 0;
  * channel was asked for or the staging failed; both are equally non-fatal to the rest of the hub. */
 static volatile BOOL gSinkOk = FALSE;
 
+/* S3-2 Wave 2: the live stream's starter. qcom/slpi/DaguSlpiProbe.h declares it plainly for the
+ * engine's own TU; here it is a weak import so a build that never links DaguSlpiProbe.cpp still
+ * boots (the call below is skipped, exactly like the hub's `dagu_slpi_probe_run` edge). The symbol
+ * resolves to this archive's own strong definition whenever the engine is in the image. */
+extern "C" INT32 dagu_slpi_live_start(VOID) __attribute__((weak_import));
+
 /* ---- poll thread ---------------------------------------------------------- */
 
 static constexpr UINT32 kTickMs = 10u;
@@ -87,6 +95,12 @@ static constexpr UINT32 kSinkTicks = 4u;
  * conversions are seconds-scale on the silicon, so a faster loop only re-reads the same numbers,
  * and `tick == 0` is included so a boot log carries one temperature before the first second. */
 static constexpr UINT32 kThermalTicks = 100u;
+/* S3-2 Wave 2: 600 ticks = 6.0 s into this thread's life, which is comfortably after the prio-70
+ * DaguAudioProbe has initialised AOSS QMP -- the mailbox the SLPI's FastRPC handshake and its S3-0
+ * boot underneath both need. Starting the sensor DSP before that races the audio probe for the QMP
+ * channel; starting it here means the first six seconds of this loop (hall, HID, thermal) do not
+ * wait for a single SLPI register. */
+static constexpr UINT32 kLiveStartTicks = 600u;
 
 static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
 {
@@ -119,38 +133,38 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
     const BOOL tsensOk = thermalAsked && dagu_tsens_init();
     const BOOL adcOk = thermalAsked && dagu_adc5_init();
 
-    /* S3-0: the SLPI/SSC cease-loss probe is one *blocking* round -- up to ~12 s on a cold boot
-     * (5 s SMP2P + 2 s QMP + 3 s GLINK + the QRTR reply window). It therefore runs here, once,
-     * on this thread, after the hall/thermal collectors have finished their own bring-up, and
-     * never inside the 10 ms loop below: the round must not sit between a hall poll and its
-     * heartbeat, and it touches no collector state (a UFS image read, PAS/SMC, SMP2P, GLINK and
-     * QRTR, all through package/soc/Qcom). Every failure is a recorded verdict, not an error
-     * return, so this is as non-fatal to the rest of the hub as an unmapped pad: `sensor.slpi`
-     * reports what the round saw, and `sensor.slpi run` repeats the observation half from the
-     * console without a reboot. The weak symbol is why a build that never linked the probe file
-     * still boots: the call is skipped and the log line reads slpi=0/0 (ran/rc). */
+    /* S3-2 Wave 2: the SLPI door is no longer a blocking round. It used to run the whole S3-0
+     * observation here -- up to ~12 s of UFS image read, PAS/SMC, SMP2P, GLINK and QRTR -- before
+     * this thread's first hall poll, which put the SLPI's bring-up in front of the 10 ms heartbeat
+     * and in front of a mailbox DaguAudioProbe (prio 70) is still initialising. The resident live
+     * stream replaces it: the mask bit only records that the boot asked for it, and the actual
+     * dagu_slpi_live_start() happens 6.0 s into the loop (kLiveStartTicks), asynchronously, on the
+     * engine's own thread. This thread never waits for the SLPI again.
+     *
+     * `slpiLinked` is the weak-import answer: a build that never linked qcom/slpi still boots, and
+     * the tick-600 line then reads rc=-19 (DaguSlpiNoKernel) instead of failing to link. */
     const BOOL slpiAsked = ((mask & (UINT32)DAGU_SENS_SLPI) != 0u) ? TRUE : FALSE;
-    const BOOL slpiLinked = (dagu_slpi_probe_run != nullptr) ? TRUE : FALSE;
-    const BOOL slpiRan = (slpiAsked && slpiLinked) ? TRUE : FALSE;
-    INT32 slpiRc = 0;
-    if (slpiRan) {
-        slpiRc = dagu_slpi_probe_run();
-    }
+    const BOOL slpiLinked = (dagu_slpi_live_start != nullptr) ? TRUE : FALSE;
 
     LOG_INFO(TAG_SENSOR, SENSOR_HUB,
-             "probe started mask=0x%x hall=%u sink=%u tsens=%u adc=%u slpi=%u/%d\n", (UINT32)mask,
-             (UINT32)hallOk, (UINT32)sinkOk, (UINT32)tsensOk, (UINT32)adcOk, (UINT32)slpiRan,
-             (INT32)slpiRc);
+             "probe started mask=0x%x hall=%u sink=%u tsens=%u adc=%u slpi=%u/%u\n", (UINT32)mask,
+             (UINT32)hallOk, (UINT32)sinkOk, (UINT32)tsensOk, (UINT32)adcOk, (UINT32)slpiAsked,
+             (UINT32)slpiLinked);
 
     /* Nothing came up: do not hold a kernel thread for the whole boot, and do not let
      * `sensor.status` claim samples that will never arrive. A boot whose only bit was 0x400 is
-     * the one exception: the round above already ran and the mask still names a collector, so
-     * the thread stays -- the loop body is then empty apart from the sleep (hall, sink, tsens
-     * and adc are all off), which is the honest shape of "the SLPI was the only thing asked
+     * the one exception: the live stream still has to be started (tick 600 below), so the thread
+     * stays -- the loop body is then empty apart from the sleep and that one start (hall, sink,
+     * tsens and adc are all off), which is the honest shape of "the SLPI was the only thing asked
      * for". */
     if (!hallOk && !sinkOk && !tsensOk && !adcOk && !slpiAsked) {
         return;
     }
+
+    /* The live stream is started exactly once, from inside the loop (kLiveStartTicks), never from
+     * a laxity/thread-start path: it owns its own kernel thread and this thread only hands it the
+     * request. */
+    BOOL slpiStarted = FALSE;
 
     for (UINT32 tick = 0;; tick++) {
         /* The hall poll is the heartbeat: it runs every tick, so the hub's pollCount keeps moving
@@ -191,6 +205,20 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
             }
         }
 
+        /* S3-2 Wave 2: 6.0 s in, ask the resident SLPI live stream to start. One call, once: the
+         * engine runs on its own kernel thread from here on (FastRPC handshake -> SUID sweep ->
+         * subscriptions -> streaming), and while it runs every delivered sample lands in the hub's
+         * motion/compass/ALS channels through the update_*_hw() doors. The rc is logged once, at
+         * INFO, because it is the answer to "did the boot's 0x400 bit actually buy anything?" --
+         * 0 = started, -2 = an SLPI round already held the latch, -19 = this build has no live
+         * engine, anything else = the thread could not be created or the engine refused. */
+        if (slpiAsked && !slpiStarted && (tick >= kLiveStartTicks)) {
+            const INT32 lrc = (dagu_slpi_live_start != nullptr) ? dagu_slpi_live_start()
+                                                               : DaguSlpiNoKernel;
+            slpiStarted = TRUE;
+            LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "live stream start rc=%d\n", (INT32)lrc);
+        }
+
         IOSleep(kTickMs);
     }
 }
@@ -218,13 +246,20 @@ extern "C" VOID dagu_sensors_probe(VOID)
         return;
     }
 
-    /* Default log mask for this module: the four sub-bits the sensors print (hub/hall/motion/temp)
-     * get I/W/E, read back and OR-ed so no earlier module's mask is dropped.
+    /* Default log mask for this module: the five sub-bits the sensors print (hub/hall/motion/temp/
+     * slpi) get I/W/E, read back and OR-ed so no earlier module's mask is dropped.
      * `dagu-log-sensor-{v,d,i,w,e}` overrides; the 25 Hz motion stream is VERBOSE, so it stays quiet
-     * unless asked for. */
+     * unless asked for.
+     *
+     * S3-2 Wave 2 added SENSOR_SLPI to this list: the live stream's only boot-visible output is a
+     * handful of INFO lines (engine serving, SUIDs answered, "streaming N sensor(s)", stopped), and
+     * a mask that kept the sub-bit closed would make a working stream and a missing one look
+     * identical from the console. The 10 Hz sample dump is VERBOSE inside DaguSlpiProbe.cpp, so this
+     * does not turn the stream into console spam. */
     {
         const UINT64 ownSubs = DEBUGUTIL_SUB_BIT(SENSOR_HUB) | DEBUGUTIL_SUB_BIT(SENSOR_HALL) |
-                               DEBUGUTIL_SUB_BIT(SENSOR_MOTION) | DEBUGUTIL_SUB_BIT(SENSOR_TEMP);
+                               DEBUGUTIL_SUB_BIT(SENSOR_MOTION) | DEBUGUTIL_SUB_BIT(SENSOR_TEMP) |
+                               DEBUGUTIL_SUB_BIT(SENSOR_SLPI);
         constexpr UINT32 levels = MASK_I | MASK_W | MASK_E;
         for (UINT32 lvl = LVL_V; lvl < LVL_COUNT; lvl++) {
             if ((levels & (1u << lvl)) == 0u) continue;
