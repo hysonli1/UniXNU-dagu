@@ -59,6 +59,9 @@ Result LoadA650PlatformData(GpuPlatformData *out)
         d.gfx[i].freq_khz = gpu_freq_khz[i];
         d.gfx[i].rpmh_level = gpu_rpmh[i];
     }
+    /* 默认性能档显式取最高档 7（670 MHz，gfx[7]），不再依赖 0 的 fallback；
+     * GpuPlatformData::ValidateFirmware() 也要求 1..gfx_count，0 会被判 Argument。 */
+    d.perf_index = 7u;
     d.mx_count = 2;
     d.mx[0] = {0, 0};
     d.mx[1] = {200000, 48};

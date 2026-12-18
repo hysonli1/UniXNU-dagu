@@ -60,6 +60,24 @@ struct ClientSpan {
     VOID Arg(UINT64 a) { arg0 = a; }
     ~ClientSpan() { TRACE_SPAN_END(t0, TAG_GPU, GPU_CLIENT, event, arg0); }
 };
+
+/* dagu-gpu-step-log：硬复位现场取证开关，默认 0（关闭）。
+ * boot_log_step 每次调用会同步写 4 KiB 块并触发阻塞式 UFS SYNCHRONIZE CACHE（在
+ * log=1 下），放在每次 GPU ioctl 的路径上等于把热路径拖死。启动参数只解析一次并
+ * 缓存；多线程首次同时调用时解析的是同一份只读启动参数，结果一致。 */
+constexpr INT32 kStepLogUnset = -1;
+INT32 gStepLog = kStepLogUnset;
+
+BOOL StepLogEnabled()
+{
+    INT32 on = __atomic_load_n(&gStepLog, __ATOMIC_ACQUIRE);
+    if (on >= 0) return on != 0;
+    INT32 want = 0;
+    /* 仅在显式 dagu-gpu-step-log=1 时开启；未设或其他取值都按关闭处理。 */
+    on = (PE_parse_boot_argn("dagu-gpu-step-log", &want, sizeof(want)) && want == 1) ? 1 : 0;
+    __atomic_store_n(&gStepLog, on, __ATOMIC_RELEASE);
+    return on != 0;
+}
 } // namespace
 
 /* A650LogPolicy.h 固定了 kIOReturnTimeout 的数值（host 侧没有 IOReturn.h 可引用）；
@@ -104,12 +122,13 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
         if (lock) IOLockLock(lock);
         OpenRecord *rec = OpenRecordFor(pid_, true);
         prevType = rec ? rec->lastType : 0;
-        prevMethods = rec ? rec->methods : 0;
+        __atomic_store_n(&openRec_, rec, __ATOMIC_RELEASE);
         if (rec) {
-            ++rec->opens;
-            openIndex_ = rec->opens;
-            rec->methods = 0;
-            rec->calls = 0;
+            /* methods/calls 由 recordMethod 无锁原子更新（同一 pid 的多条连接共享条目），
+             * 这里用原子交换/清零，避免与热路径的 fetch_or/add 形成撕裂的读-改-写。 */
+            prevMethods = __atomic_exchange_n(&rec->methods, 0u, __ATOMIC_RELAXED);
+            openIndex_ = __atomic_add_fetch(&rec->opens, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&rec->calls, 0u, __ATOMIC_RELAXED);
             rec->lastType = type_;
             prevOpenIndex = openIndex_;
         }
@@ -681,19 +700,14 @@ void AGXDeviceUserClient::recordMethod(UINT32 method)
 {
     ++calls_;
     if (method < 32) methods_ |= (1u << method);
-    /* C2：OpenRecord 表（diag/A650Diag.cpp 的 gOpenTable）是**按 pid 全局共享**的，
-     * 同一进程的多条连接会并发写同一个 rec（openIndex_>=2 的探测连接就是这种）。
-     * 用队列表那把锁把它串起来：那张表本身就是诊断用的，多开一把锁不值当。
-     * `rec->opens` 只在 initWithTask 里在**同一把锁**下递增，所以 noteClose
-     * 读到的 opens/closes 也是一致的快照。 */
-    IOLock *const lock = QueueLock();
-    if (lock) IOLockLock(lock);
-    OpenRecord *rec = OpenRecordFor(pid_, true);
-    if (rec) {
-        rec->calls = calls_;
-        if (method < 32) rec->methods |= (1u << method);
-    }
-    if (lock) IOLockUnlock(lock);
+    /* 热路径：不再拿全局 QueueLock，也不再从 gOpenTable 线性扫 pid。
+     * gOpenTable 条目永不释放/复用（见 AGXDeviceUserClient.h 的 openRec_ 注释），
+     * 所以 initWithTask 缓存的指针一直有效；同一 pid 的多条连接并发写同一条目时
+     * 用原子 add/or 保持计数与位图不丢更新。 */
+    OpenRecord *const rec = __atomic_load_n(&openRec_, __ATOMIC_ACQUIRE);
+    if (!rec) return;
+    __atomic_add_fetch(&rec->calls, 1u, __ATOMIC_RELAXED);
+    if (method < 32) __atomic_fetch_or(&rec->methods, 1u << method, __ATOMIC_RELAXED);
 }
 
 void AGXDeviceUserClient::noteClose(const CHAR8 *how)
@@ -725,15 +739,13 @@ void AGXDeviceUserClient::noteClose(const CHAR8 *how)
             calls_, BuildMethodSet(methods_, set, (UINT32)sizeof set));
     }
     UINT32 opens = 0, closes = 0;
-    IOLock *const lock = QueueLock();
-    if (lock) IOLockLock(lock);
-    OpenRecord *rec = OpenRecordFor(pid_, true);
+    /* 冷路径也用 init 缓存的条目，避免再扫表；opens/closes/calls 与热路径的原子更新
+     * 同一套语义（opens 在 initWithTask 里原子递增、closes 这里原子递增）。 */
+    OpenRecord *const rec = __atomic_load_n(&openRec_, __ATOMIC_ACQUIRE);
     if (rec) {
-        ++rec->closes;
-        opens = rec->opens;
-        closes = rec->closes;
+        closes = __atomic_add_fetch(&rec->closes, 1u, __ATOMIC_RELAXED);
+        opens = __atomic_load_n(&rec->opens, __ATOMIC_RELAXED);
     }
-    if (lock) IOLockUnlock(lock);
     if (rec && type_ == abi::kPluginOpenType) {
         LOG_DEBUG(TAG_GPU, GPU_LIFE, "pid=%d totals: opens=%u closes=%u calls(last open)=%u\n",
             pid_, opens, closes, calls_);
@@ -883,7 +895,7 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
     }
 
     /* id: 0x02<<16 | 方法号；arg: 输入长度。硬复位后状态块直接告诉我们是哪个方法。 */
-    if (boot_log_step) {
+    if (StepLogEnabled() && boot_log_step) {
         (void)boot_log_step((0x02u << 16) | (method & 0xffffu),
                             (uint64_t)(args->structureInput ? args->structureInputSize : 0));
     }
@@ -1430,13 +1442,17 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
                          ? (UINT32)(arguments->structureInputSize / 4) : 0;
     const UINT32 *inPtr = arguments && arguments->structureInput
                         ? static_cast<const UINT32 *>(arguments->structureInput) : nullptr;
+    /* dump 只在真正要打印的失败/诊断分支里格式化；成功热路径不再做 8 个 dword 的
+     * snprintf（每次 ioctl 都付一次不必要的格式化开销）。 */
     char dump[96];
-    if (inPtr) snprintf(dump, sizeof dump, "%08x %08x %08x %08x %08x %08x %08x %08x",
-                        inWords > 0 ? inPtr[0] : 0, inWords > 1 ? inPtr[1] : 0,
-                        inWords > 2 ? inPtr[2] : 0, inWords > 3 ? inPtr[3] : 0,
-                        inWords > 4 ? inPtr[4] : 0, inWords > 5 ? inPtr[5] : 0,
-                        inWords > 6 ? inPtr[6] : 0, inWords > 7 ? inPtr[7] : 0);
-    else snprintf(dump, sizeof dump, "-");
+    auto formatDump = [&]() {
+        if (inPtr) snprintf(dump, sizeof dump, "%08x %08x %08x %08x %08x %08x %08x %08x",
+                            inWords > 0 ? inPtr[0] : 0, inWords > 1 ? inPtr[1] : 0,
+                            inWords > 2 ? inPtr[2] : 0, inWords > 3 ? inPtr[3] : 0,
+                            inWords > 4 ? inPtr[4] : 0, inWords > 5 ? inPtr[5] : 0,
+                            inWords > 6 ? inPtr[6] : 0, inWords > 7 ? inPtr[7] : 0);
+        else snprintf(dump, sizeof dump, "-");
+    };
     /* 逐 selector 打点：真机死机时日志的**最后一行**就是嫌疑方法。
      * 硬复位/看门狗复位时 panic 钩子不会执行（state 仍是 2），只有这种"事前"日志能定位。
      * 默认关闭，避免高频写日志影响时序。 */
@@ -1454,7 +1470,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
         innerMethod, openIndex_);
     /* 硬复位没有"之后"：动手前先把"即将进入哪个 selector / 哪个 inner 方法"写进状态块。
      * id: 0x01<<16 | selector；arg: 低 32 位=inner，高 32 位=输入长度。 */
-    if (boot_log_step) {
+    if (StepLogEnabled() && boot_log_step) {
         (void)boot_log_step((0x01u << 16) | (selector & 0xffffu),
                             ((uint64_t)innerMethod & 0xffffffffu) |
                             ((uint64_t)inWords << 32));
@@ -1465,6 +1481,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
         static UINT32 sExtBusyLogs = 0;
         const UINT32 n = __sync_add_and_fetch(&sExtBusyLogs, 1u);
         if (n <= 3u || (n % 1024u) == 0u) {
+            formatDump();
             LOG_ERROR(TAG_GPU, GPU_PUBLISH,
                 "raw: selector=%u in=%u out=%u words=[%s]\n",
                 selector, (UINT32)(arguments ? arguments->structureInputSize : 0),
@@ -1481,6 +1498,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
             LOG_DEBUG(TAG_GPU, GPU_PUBLISH, "externalMethod %u (%s) -> 0x%x (poll)\n",
                 selector, MethodName(selector), (UINT32)r);
         } else {
+            formatDump();
             LOG_ERROR(TAG_GPU, GPU_PUBLISH,
                 "raw: selector=%u in=%u out=%u words=[%s]\n",
                 selector, (UINT32)(arguments ? arguments->structureInputSize : 0),

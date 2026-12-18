@@ -133,6 +133,50 @@ extern "C" void native_adreno_disarm_display_watch(void)
     irq::DisarmDisplayWatch();
 }
 
+/* Query/GetDeviceInfo（方法 15）的 A650 硬件事实：内核 PublishAccelerator 与 host
+ * 单测共用这一份填充逻辑，避免两处各写一遍导致 ABI 漂移。 */
+VOID FillDeviceInfoAbi(abi::DeviceInfo *out)
+{
+    if (!out) return;
+    *out = abi::DeviceInfo{};
+    /* chip_id 必须是硬件/DTS 的 ADRENO_CHIPID，而不是 freedreno 设备表的编码：
+     * SM8250 的 qcom,chipid = 0x06050002（参考实现 A650Gmu.h:21 注释 "DTS qcom,chipid"；
+     * kgsl 把该值原样上报给用户态，adreno.c:2597-2600）。
+     * 本装置的 GPU 节点仍未启用、仓内也没有 qcom,chipid（dts/dagu.dts:101-116），
+     * 硬件值取自同 SoC 参考实测
+     * （GpuProbe.cpp:1041、1047）。Turnip 只用高 3 字节算 gpu_id
+     * （tu_knl_darwin.cc:2595-2598）⇒ 650，与 Mesa 表项 GPUId(650) 的
+     * 0x060500ff（freedreno_dev_info.py:75，低字节 0xff 是 patch 通配位）按 gpu_id
+     * 匹配（freedreno_dev_info.c:28-31），因此换值不会失配。 */
+    out->chip_id = 0x06050002u;            /* ADRENO_CHIPID（DTS qcom,chipid） */
+    /* GMEM 1152 KiB = 0x120000：vendor adreno-gpulist.h:1228 的 a650 组
+     * .gmem_size = SZ_1M + SZ_128K（注释 verified 1152kB；a650v2 同值 :1257），
+     * kgsl 原样上报（adreno.c:2600）；Mesa 设备表不含 gmem_size，由内核查询
+     * （tu_knl_drm_msm.cc:64-76）。a620 组才是 512K（adreno-gpulist.h:1062）。 */
+    out->gmem_bytes = 0x120000u;
+    out->gmem_base = 0;
+    /* hw_init 写 UCHE_TRAP_BASE = 0x0001fffffffff000（adreno_a6xx.c:446-447；
+     * 参考实现 GpuProbe.cpp:645），Turnip 直接消费（tu_knl_darwin.cc:2605），
+     * kgsl 后端读不到时也用同一常量兜底（tu_knl_kgsl.cc:1828-1832）。 */
+    out->uche_trap_base = 0x1fffffffff000ull;
+    /* va_start/va_size 必须是我们真正允许映射的 BO 窗口：官方插件第一次 BoMap
+     * 就拿它当基址，填 0 会让它把 BO 映到 0 地址。 */
+    out->va_start = A650BoArena::WindowStart();
+    out->va_size = A650BoArena::WindowBytes();
+    /* Mesa freedreno A650 表项：highest_bank_bit = 16（freedreno_devices.py:531）。
+     * A650 条目没有覆盖 ubwc_swizzle / macrotile_mode，继承 A6xxGPUInfo 的构造默认
+     * （freedreno_dev_info.py:138-139）：ubwc_swizzle = 0x6、macrotile_mode = 1。
+     * 同 SoC 参考实测一致（GpuProbe.cpp:1047-1048）；Mesa 的 kgsl 后端对 UBWC 4.0
+     * 也是 swizzle 0x6 + 八通道（tu_knl_kgsl.cc:1903-1907）。 */
+    out->highest_bank_bit = 16;
+    out->ubwc_swizzle = 6;                 /* level1 不置位，level2|level3 */
+    out->macrotile_mode = 1;               /* 1 = 八通道 */
+    /* A650 硬件为 UBWC 4.0（与参考实现一致）；旧值 0 只是未填的 fallback。 */
+    out->ubwc_version = 4;
+    out->flags = abi::kDeviceClientIova;   /* 客户端自己选 BO 地址（BoMap 的 iova） */
+    out->reserved = 0;
+}
+
 #ifdef DAGU_GPU_KERNEL
 /* kern_exec.c 里的 GPU addon 全局计数器（非 static）。用来判断 addon 的写入与两处挂载
  * 到底成不成——这是"daemon 为什么没起来"唯一现成的内核侧证据。 */
@@ -1714,41 +1758,7 @@ Result PublishAccelerator(GpuDevice *device)
         gInfo.params.flags = flags;
     }
     gInfo.params.max_bo_bytes = 1ull << A650BoArena::kMaxBoShift;
-    /* chip_id 必须是硬件/DTS 的 ADRENO_CHIPID，而不是 freedreno 设备表的编码：
-     * SM8250 的 qcom,chipid = 0x06050002（参考实现 A650Gmu.h:21 注释 "DTS qcom,chipid"；
-     * kgsl 把该值原样上报给用户态，adreno.c:2597-2600）。
-     * 本装置的 GPU 节点仍未启用、仓内也没有 qcom,chipid（dts/dagu.dts:101-116），
-     * 硬件值取自同 SoC 参考实测
-     * （GpuProbe.cpp:1041、1047）。Turnip 只用高 3 字节算 gpu_id
-     * （tu_knl_darwin.cc:2595-2598）⇒ 650，与 Mesa 表项 GPUId(650) 的
-     * 0x060500ff（freedreno_dev_info.py:75，低字节 0xff 是 patch 通配位）按 gpu_id
-     * 匹配（freedreno_dev_info.c:28-31），因此换值不会失配。 */
-    gInfo.info.chip_id = 0x06050002u;            /* ADRENO_CHIPID（DTS qcom,chipid） */
-    /* GMEM 1152 KiB = 0x120000：vendor adreno-gpulist.h:1228 的 a650 组
-     * .gmem_size = SZ_1M + SZ_128K（注释 verified 1152kB；a650v2 同值 :1257），
-     * kgsl 原样上报（adreno.c:2600）；Mesa 设备表不含 gmem_size，由内核查询
-     * （tu_knl_drm_msm.cc:64-76）。a620 组才是 512K（adreno-gpulist.h:1062）。 */
-    gInfo.info.gmem_bytes = 0x120000u;
-    gInfo.info.gmem_base = 0;
-    /* hw_init 写 UCHE_TRAP_BASE = 0x0001fffffffff000（adreno_a6xx.c:446-447；
-     * 参考实现 GpuProbe.cpp:645），Turnip 直接消费（tu_knl_darwin.cc:2605），
-     * kgsl 后端读不到时也用同一常量兜底（tu_knl_kgsl.cc:1828-1832）。 */
-    gInfo.info.uche_trap_base = 0x1fffffffff000ull;
-    /* va_start/va_size 必须是我们真正允许映射的 BO 窗口：官方插件第一次 BoMap
-     * 就拿它当基址，填 0 会让它把 BO 映到 0 地址。 */
-    gInfo.info.va_start = A650BoArena::WindowStart();
-    gInfo.info.va_size = A650BoArena::WindowBytes();
-    /* Mesa freedreno A650 表项：highest_bank_bit = 16（freedreno_devices.py:531）。
-     * A650 条目没有覆盖 ubwc_swizzle / macrotile_mode，继承 A6xxGPUInfo 的构造默认
-     * （freedreno_dev_info.py:138-139）：ubwc_swizzle = 0x6、macrotile_mode = 1。
-     * 同 SoC 参考实测一致（GpuProbe.cpp:1047-1048）；Mesa 的 kgsl 后端对 UBWC 4.0
-     * 也是 swizzle 0x6 + 八通道（tu_knl_kgsl.cc:1903-1907）。 */
-    gInfo.info.highest_bank_bit = 16;
-    gInfo.info.ubwc_swizzle = 6;                 /* level1 不置位，level2|level3 */
-    gInfo.info.macrotile_mode = 1;               /* 1 = 八通道 */
-    gInfo.info.ubwc_version = 0;                 /* Turnip 后端不消费该字段（tu_knl_darwin.cc:2626-2629 只用前三个） */
-    gInfo.info.flags = abi::kDeviceClientIova;   /* 客户端自己选 BO 地址（BoMap 的 iova） */
-    gInfo.info.reserved = 0;
+    FillDeviceInfoAbi(&gInfo.info);
 
     /* 把我们的 user client 创建逻辑交给加速器类（放在自检与 gInfo 填完之后，
      * 避免早到的用户进程在 SelfTestPerProcIsolation / gInfo 完成前抢进 MakeUserClient）。 */

@@ -51,6 +51,7 @@ BOOL StatusPageDescriptor(IOMemoryDescriptor **md, IOOptionBits *options);
 #endif
 
 #ifdef DAGU_GPU_KERNEL
+struct OpenRecord;
 class AGXDeviceUserClient final : public IOUserClient {
     OSDeclareDefaultStructors(AGXDeviceUserClient)
 public:
@@ -113,6 +114,11 @@ private:
     UINT64 openedAt_ = 0;
     UINT32 methods_ = 0;
     UINT32 calls_ = 0;
+    /* 诊断表条目缓存（A650Diag.cpp 的 gOpenTable）：条目一旦按 pid 建立就**永不回收/
+     * 复用**（OpenRecordFor 只写 pid，没有删除路径），所以这个指针在连接存活期间稳定。
+     * recordMethod 热路径直接对 rec->calls / rec->methods 做原子更新，不再拿 QueueLock
+     * 或线性扫表。initWithTask 里建立条目后缓存一次，失败（表满/pid 无效）则保持空。 */
+    OpenRecord *openRec_ = nullptr;
     bool   closed_ = false;
     UINT32 pluginSlot_ = 0xffffffffu;
     UINT64 vaStart_ = 0;

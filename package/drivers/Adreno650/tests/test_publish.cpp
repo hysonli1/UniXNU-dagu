@@ -7,6 +7,12 @@
  */
 #include "test_common.h"
 
+namespace dagu_gpu {
+/* Query/GetDeviceInfo 的 ABI 默认值（services/A650Publish.cpp，内核与 host 两个
+ * 构建都编译）。这里就地声明，不为一个 host 测试改产品头。 */
+VOID FillDeviceInfoAbi(abi::DeviceInfo *out);
+} // namespace dagu_gpu
+
 static VOID AdapterCallsKit()
 {
     /* Zeroed registers: the kit must report a power failure instead of pretending. */
@@ -29,6 +35,29 @@ static VOID PlatformDataLoader()
     Check(data.gfx_count == 8 && data.gfx[7].freq_khz == 670000 && data.gfx[7].rpmh_level == 320,
           "8 GPU OPPs from the DTS table");
     Check(data.mx_count == 2 && data.cx_count == 2, "2 GMU OPPs");
+    Check(data.perf_index == 7u, "default GPU perf index is the top 670 MHz OPP");
+}
+
+static VOID DeviceInfoAbiDefaults()
+{
+    abi::DeviceInfo info{};
+    info.ubwc_version = 0xdeadbeefu;
+    info.reserved = 0xdeadbeefu;
+    FillDeviceInfoAbi(&info);
+    Check(info.chip_id == 0x06050002u, "DeviceInfo chip_id is the DTS ADRENO_CHIPID");
+    Check(info.gmem_bytes == 0x120000u && info.gmem_base == 0,
+          "DeviceInfo GMEM is the a650 1152 KiB window");
+    Check(info.va_start == A650BoArena::WindowStart() &&
+              info.va_size == A650BoArena::WindowBytes(),
+          "DeviceInfo exposes the arena's mappable VA window");
+    Check(info.uche_trap_base == 0x1fffffffff000ull, "DeviceInfo UCHE trap base matches hw_init");
+    Check(info.highest_bank_bit == 16 && info.ubwc_swizzle == 6 && info.macrotile_mode == 1,
+          "DeviceInfo reports the A650 UBWC geometry");
+    Check(info.ubwc_version == 4u, "DeviceInfo reports UBWC 4.0 (ubwc_version=4, not 0)");
+    Check(info.flags == abi::kDeviceClientIova && info.reserved == 0,
+          "DeviceInfo flags/reserved are canonical");
+    FillDeviceInfoAbi(nullptr);
+    Check(true, "FillDeviceInfoAbi tolerates a null out-pointer");
 }
 
 static VOID TraceAndBreakpoint()
@@ -1079,6 +1108,7 @@ VOID RunPublishTests()
 {
     AdapterCallsKit();
     PlatformDataLoader();
+    DeviceInfoAbiDefaults();
     TraceAndBreakpoint();
     ProbeDevicesOrder();
     InitOrder();
