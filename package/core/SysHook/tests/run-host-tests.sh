@@ -87,5 +87,22 @@ if [ -z "$count" ] || [ "$count" -lt 150 ]; then
     fail "the suite printed no plausible check count (got '$count'; expected >= 150)"
 fi
 
-echo "== syshook: PASS ($count checks; parser + gates + monitor nodes + sandbox contract, ASan/UBSan clean)"
+echo "== syshook: dynamic trust cache core (TSV parser + v2 module bytes + table + chain, ASan/UBSan clean)"
+compile tests/test_trust_cache.cpp "$OUT/test_trust_cache.o"
+
+# shellcheck disable=SC2086
+$CXX $COMMON_FLAGS "$OUT/test_trust_cache.o" $LINKFLAGS -o "$OUT/test_trust_cache" ||
+    fail "link failed: test_trust_cache"
+
+if ! "$OUT/test_trust_cache" > "$OUT/tc-suite.log" 2>&1; then
+    cat "$OUT/tc-suite.log"
+    fail "test_trust_cache FAILED"
+fi
+cat "$OUT/tc-suite.log"
+tc_count=$(grep -o '[0-9][0-9]* checks' "$OUT/tc-suite.log" | tail -n 1 | cut -d' ' -f1)
+if [ -z "$tc_count" ] || [ "$tc_count" -lt 100 ]; then
+    fail "trust cache suite printed no plausible check count (got '$tc_count'; expected >= 100)"
+fi
+
+echo "== syshook: PASS ($count syshook checks + $tc_count trust-cache checks; ASan/UBSan clean)"
 exit 0

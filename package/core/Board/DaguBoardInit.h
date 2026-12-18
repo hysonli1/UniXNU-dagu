@@ -6,6 +6,7 @@
  *
  *   DAGU_INIT_L0_CORE:
  *     prio 10   "hwmon"           -> hw_mon_init                    [D8-3, optional/weak]
+ *     prio 20   "dagutc"          -> dagu_trust_cache_init         [optional/weak]
  *
  *   DAGU_INIT_L1_SOC:
  *     prio 10   "apps_smmu_adopt" -> QcomAppsSmmu::Adopt()          [A5 & R2, mandatory]
@@ -53,19 +54,19 @@
 extern "C" {
 #endif
 
-#define DAGU_BOARD_INIT_HOOK_COUNT ((UINT32)18u)
+#define DAGU_BOARD_INIT_HOOK_COUNT ((UINT32)19u)
 
-/* Idempotently register all 18 dagu board hooks (L0, L1, L2, L3, L4, L6) into DaguInitTable via
+/* Idempotently register all 19 dagu board hooks (L0, L1, L2, L3, L4, L6) into DaguInitTable via
  * dagu_init_register_table(). Safe to call multiple times or before IOWorkLoop exists (R4). */
 VOID dagu_board_init_register_all(VOID);
 
-/* Register all hooks and execute L0_CORE..L1_SOC (hwmon + Apps SMMU Adopt).
+/* Register all hooks and execute L0_CORE..L1_SOC (hwmon + dagutc + Apps SMMU Adopt).
  * Idempotent: safe to invoke from bsd_init / DaguVideoEntry before launchd (A1, A5, D8-3). */
 VOID dagu_board_init_run_early(VOID);
 
 /* Register all hooks and execute L0_CORE..L3_EARLY_SERVICES in strict order (the XNU bsd_init.c
  * dagu-board-bsd-init.patch entry point, right after vfsinit()):
- *   L0 hwmon -> L1 apps_smmu_adopt -> L2 ufs_storage -> L3 gpu_bringup -> L3 video.
+ *   L0 hwmon -> L0 dagutc -> L1 apps_smmu_adopt -> L2 ufs_storage -> L3 gpu_bringup -> L3 video.
  * This is the single early-boot hand-off point that replaced the former per-driver bsd_init.c calls.
  * Idempotent: once run, every later run_* entry point skips L0..L3 automatically. */
 VOID dagu_board_init_run_bsd(VOID);
@@ -80,9 +81,10 @@ VOID dagu_board_init_run_peripherals(VOID);
  * Must be called strictly after all display and sensor preModLoad/postModLoad staging (A2). */
 VOID dagu_board_init_run_late_gpu(VOID);
 
-/* Full 18-hook table shape; used internally for manifest registration and exposed for host tests. */
+/* Full 19-hook table shape; used internally for manifest registration and exposed for host tests. */
 typedef struct DaguBoardInitHooks {
     DaguInitFn monitor;            /* L0 prio 10  "hwmon"           (D8-3) */
+    DaguInitFn trust_cache;        /* L0 prio 20  "dagutc"          (dynamic trust cache sysctls) */
     DaguInitFn apps_smmu_adopt;    /* L1 prio 10  "apps_smmu_adopt" (A5/R2) */
     DaguInitFn ufs_storage;        /* L2 prio 10  "ufs_storage" */
     DaguInitFn gpu_bringup;        /* L3 prio 10  "gpu_bringup" */

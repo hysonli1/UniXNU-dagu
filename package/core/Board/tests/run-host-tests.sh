@@ -124,8 +124,8 @@ int main(void)
     if (ARRAY_SIZE(kDaguReservedMemory) != DAGU_BOARD_RESERVED_MEM_COUNT) return 10;
     if (daguBoardPinPhys(&kDaguBoardPins[0]) != 0x0F18B000ULL) return 11;
     if (daguBoardSmmuStreamsOverlap(0x0820u, 0x0402u, 0x0821u, 0x0400u) != FALSE) return 12;
-    if (DAGU_BOARD_INIT_HOOK_COUNT != 18u) return 13;
-    if (sizeof(DaguBoardInitHooks) != 18u * sizeof(DaguInitFn)) return 14;
+    if (DAGU_BOARD_INIT_HOOK_COUNT != 19u) return 13;
+    if (sizeof(DaguBoardInitHooks) != 19u * sizeof(DaguInitFn)) return 14;
     return 0;
 }
 PROBE

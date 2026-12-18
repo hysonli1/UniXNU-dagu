@@ -15,6 +15,7 @@
  * unresolved weak_import symbols evaluate to NULL and are skipped cleanly by DaguInitTable
  * because every optional entry carries DAGU_INIT_FLAG_OPTIONAL. */
 extern "C" VOID hw_mon_init(VOID) __attribute__((weak_import));
+extern "C" VOID dagu_trust_cache_init(VOID) __attribute__((weak_import));
 extern "C" VOID native_keystore_probe(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_backlight_probe(VOID) __attribute__((weak_import));
 extern "C" VOID dagu_usb_debug_probe(VOID) __attribute__((weak_import));
@@ -55,6 +56,11 @@ VOID RegisterManifest(const DaguBoardInitHooks *hooks)
     const DaguInitEntry entries[DAGU_BOARD_INIT_HOOK_COUNT] = {
         /* DAGU_INIT_L0_CORE — D8-3: explicit HWMonitor init before any consumer/early service. */
         { "hwmon",           DAGU_INIT_L0_CORE,        10u,  hooks->monitor,         DAGU_INIT_FLAG_OPTIONAL },
+
+        /* DAGU_INIT_L0_CORE prio 20 — dynamic TrustCache sysctl registration (kern.dagu_tc_*).
+         * Only registers 4 OIDs; trust cache handlers run long after osfmk startup's
+         * trust_cache_runtime_init(), so this hook never touches the runtime at boot. */
+        { "dagutc",          DAGU_INIT_L0_CORE,        20u,  hooks->trust_cache,     DAGU_INIT_FLAG_OPTIONAL },
 
         /* DAGU_INIT_L1_SOC — A5 & R2: adopt Apps SMMU and lock firmware translating banks. */
         { "apps_smmu_adopt", DAGU_INIT_L1_SOC,         10u,  hooks->apps_smmu_adopt, DAGU_INIT_FLAG_NONE     },
@@ -98,7 +104,7 @@ extern "C" VOID dagu_board_init_set_hooks_for_test(const DaguBoardInitHooks *hoo
 {
     if (hooks == nullptr) {
         const DaguBoardInitHooks empty = {
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr
         };
@@ -116,6 +122,7 @@ extern "C" VOID dagu_board_init_register_all(VOID)
 #else
     DaguBoardInitHooks hooks;
     hooks.monitor         = hw_mon_init;
+    hooks.trust_cache     = dagu_trust_cache_init;
     hooks.apps_smmu_adopt = daguAppsSmmuAdoptHook;
     hooks.ufs_storage     = native_source_storage_start;
     hooks.gpu_bringup     = dagu_platform_late_init;

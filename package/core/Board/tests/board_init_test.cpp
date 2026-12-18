@@ -2,13 +2,13 @@
 /* Host verification suite for package/core/Board/DaguBoardInit.{h,cpp} (Wave 4 W4-2 Part B).
  *
  * Links the real Layer-2 board manifest (DaguBoardInit.cpp, compiled with DAGU_BOARD_INIT_HOST_TEST)
- * against Layer-0's DaguInitTable.cpp, injects recording stubs for all 18 board hooks, and proves:
+ * against Layer-0's DaguInitTable.cpp, injects recording stubs for all 19 board hooks, and proves:
  *   1. Exact manifest metadata (names, levels L0/L1/L2/L3/L4/L6, priorities, mandatory vs optional flags).
  *   2. Exact staged cold-boot order across run_bsd() -> run_peripherals() -> display preModLoad ->
  *      run_late_gpu(), including strict idempotency and single-execution guarantees.
  *      run_bsd() is the unified XNU bsd_init.c entry point (dagu-board-bsd-init.patch) that replaced
- *      the three former per-driver calls: L0 hwmon -> L1 apps_smmu_adopt -> L2 ufs_storage ->
- *      L3 gpu_bringup -> L3 video.
+ *      the three former per-driver calls: L0 hwmon -> L0 dagutc -> L1 apps_smmu_adopt -> L2
+ *      ufs_storage -> L3 gpu_bringup -> L3 video.
  *   3. Architecture redlines:
  *        - D8-3: hwmon (hw_mon_init) executes first in L0_CORE.
  *        - A5 & R2: apps_smmu_adopt (QcomAppsSmmu::Adopt) executes in L1_SOC before any DMA/SMMU
@@ -103,8 +103,9 @@ UINT32 TraceCountOf(const CHAR8 *tag)
     return count;
 }
 
-/* Recording stubs for all 18 board hooks. */
+/* Recording stubs for all 19 board hooks. */
 VOID StubHwmon(VOID)        { Record("hwmon"); }
+VOID StubTrustCache(VOID)    { Record("dagutc"); }
 VOID StubAppsSmmuAdopt(VOID) { Record("apps_smmu_adopt"); }
 VOID StubUfsStorage(VOID)    { Record("ufs_storage"); }
 VOID StubGpuBringup(VOID)    { Record("gpu_bringup"); }
@@ -138,6 +139,7 @@ DaguBoardInitHooks MakeAllStubHooks(VOID)
 {
     DaguBoardInitHooks h;
     h.monitor         = StubHwmon;
+    h.trust_cache     = StubTrustCache;
     h.apps_smmu_adopt = StubAppsSmmuAdopt;
     h.ufs_storage     = StubUfsStorage;
     h.gpu_bringup     = StubGpuBringup;
@@ -167,6 +169,7 @@ struct ExpectedSpec {
 
 constexpr ExpectedSpec kExpectedManifest[DAGU_BOARD_INIT_HOOK_COUNT] = {
     { "hwmon",           DAGU_INIT_L0_CORE,        10u,  DAGU_INIT_FLAG_OPTIONAL },
+    { "dagutc",          DAGU_INIT_L0_CORE,        20u,  DAGU_INIT_FLAG_OPTIONAL },
     { "apps_smmu_adopt", DAGU_INIT_L1_SOC,         10u,  DAGU_INIT_FLAG_NONE     },
     { "ufs_storage",     DAGU_INIT_L2_STORAGE,     10u,  DAGU_INIT_FLAG_OPTIONAL },
     { "gpu_bringup",     DAGU_INIT_L3_EARLY_SERVICES, 10u, DAGU_INIT_FLAG_OPTIONAL },
@@ -200,7 +203,7 @@ VOID TestManifestMetadata(VOID)
 
     dagu_board_init_register_all();
     CheckU32(dagu_init_entry_count(), DAGU_BOARD_INIT_HOOK_COUNT,
-             "register_all populates exact 18 board hooks");
+             "register_all populates exact 19 board hooks");
 
     /* Idempotent repeated registration keeps exact count and leaves nothing executed. */
     dagu_board_init_register_all();
@@ -238,44 +241,45 @@ VOID TestStagedColdBootAndRedlines(VOID)
 
     /* Stage 1: bsd_init.c after vfsinit() (dagu-board-bsd-init.patch) calls run_bsd(). */
     dagu_board_init_run_bsd();
-    CheckU32(gTraceCount, 5u, "run_bsd executes exactly L0..L3 (5 hooks)");
+    CheckU32(gTraceCount, 6u, "run_bsd executes exactly L0..L3 (6 hooks)");
     CheckStr(gTrace[0], "hwmon", "D8-3: hwmon runs first in L0_CORE");
-    CheckStr(gTrace[1], "apps_smmu_adopt", "A5/R2: apps_smmu_adopt runs second in L1_SOC");
-    CheckStr(gTrace[2], "ufs_storage", "L2_STORAGE: ufs_storage runs third");
-    CheckStr(gTrace[3], "gpu_bringup", "L3_EARLY_SERVICES: gpu_bringup runs fourth (prio 10)");
-    CheckStr(gTrace[4], "video", "L3_EARLY_SERVICES: video runs fifth (prio 20)");
+    CheckStr(gTrace[1], "dagutc", "L0 prio 20: dagutc registers dynamic trust cache sysctls");
+    CheckStr(gTrace[2], "apps_smmu_adopt", "A5/R2: apps_smmu_adopt runs third in L1_SOC");
+    CheckStr(gTrace[3], "ufs_storage", "L2_STORAGE: ufs_storage runs fourth");
+    CheckStr(gTrace[4], "gpu_bringup", "L3_EARLY_SERVICES: gpu_bringup runs fifth (prio 10)");
+    CheckStr(gTrace[5], "video", "L3_EARLY_SERVICES: video runs sixth (prio 20)");
     Check(dagu_init_has_run("ufs_storage"), "ufs_storage marked ran after run_bsd");
     Check(dagu_init_has_run("gpu_bringup"), "gpu_bringup marked ran after run_bsd");
     Check(dagu_init_has_run("video"), "video marked ran after run_bsd");
-    for (UINT32 i = 5u; i < DAGU_BOARD_INIT_HOOK_COUNT; ++i) {
+    for (UINT32 i = 6u; i < DAGU_BOARD_INIT_HOOK_COUNT; ++i) {
         Check(dagu_init_has_run(kExpectedManifest[i].name) == FALSE ? TRUE : FALSE,
               "L4/L6 hooks remain pending after run_bsd");
     }
 
     /* Idempotency of run_bsd() and compatibility of the older run_early() entry point. */
     dagu_board_init_run_bsd();
-    CheckU32(gTraceCount, 5u, "second run_bsd() is a strict no-op");
+    CheckU32(gTraceCount, 6u, "second run_bsd() is a strict no-op");
     dagu_board_init_run_early();
-    CheckU32(gTraceCount, 5u, "run_early() after run_bsd() is a strict no-op");
+    CheckU32(gTraceCount, 6u, "run_early() after run_bsd() is a strict no-op");
 
     /* Stage 2: DaguDisplayGlue daguDisplayLateProbeBody() calls dagu_board_init_run_peripherals().
      * L0..L3 are already ran, so this executes exactly the 12 L4 peripherals. */
     dagu_board_init_run_peripherals();
-    CheckU32(gTraceCount, 17u, "run_peripherals after run_bsd skips L0..L3 and executes 12 L4 hooks");
-    CheckStr(gTrace[5], "keystore", "run_peripherals starts L4 at keystore (L3 already done)");
+    CheckU32(gTraceCount, 18u, "run_peripherals after run_bsd skips L0..L3 and executes 12 L4 hooks");
+    CheckStr(gTrace[6], "keystore", "run_peripherals starts L4 at keystore (L3 already done)");
     Check(dagu_init_has_run("gpu_late_start") == FALSE ? TRUE : FALSE,
           "A2: gpu_late_start stays pending during L4 peripherals");
 
     /* Idempotency of run_peripherals(). */
     dagu_board_init_run_peripherals();
-    CheckU32(gTraceCount, 17u, "second run_peripherals() is a strict no-op");
+    CheckU32(gTraceCount, 18u, "second run_peripherals() is a strict no-op");
 
     /* Display's own preModLoad/postModLoad staging occurs between L4 and L6. */
     Record("display_premodload");
 
     /* Stage 3: native_legacy_display_late_probe() epilogue calls dagu_board_init_run_late_gpu(). */
     dagu_board_init_run_late_gpu();
-    CheckU32(gTraceCount, 19u, "run_late_gpu executes gpu_late_start after display preModLoad");
+    CheckU32(gTraceCount, 20u, "run_late_gpu executes gpu_late_start after display preModLoad");
     Check(dagu_init_has_run("gpu_late_start"), "gpu_late_start marked ran after run_late_gpu");
 
     /* Idempotency across every entry point and dagu_init_run_all() after full boot. */
@@ -284,11 +288,12 @@ VOID TestStagedColdBootAndRedlines(VOID)
     dagu_board_init_run_peripherals();
     dagu_board_init_run_late_gpu();
     CheckU32(dagu_init_run_all(), 0u, "dagu_init_run_all() executes 0 hooks after staged boot");
-    CheckU32(gTraceCount, 19u, "no hook ever executes twice across repeated calls");
+    CheckU32(gTraceCount, 20u, "no hook ever executes twice across repeated calls");
 
-    /* Exact sequence verification across all 19 trace positions. */
-    static const CHAR8 *const kExpectedTrace[19] = {
+    /* Exact sequence verification across all 20 trace positions. */
+    static const CHAR8 *const kExpectedTrace[20] = {
         "hwmon",
+        "dagutc",
         "apps_smmu_adopt",
         "ufs_storage",
         "gpu_bringup",
@@ -308,22 +313,23 @@ VOID TestStagedColdBootAndRedlines(VOID)
         "display_premodload",
         "gpu_late_start",
     };
-    for (UINT32 i = 0u; i < 19u; ++i) {
+    for (UINT32 i = 0u; i < 20u; ++i) {
         CheckStr(gTrace[i], kExpectedTrace[i], "exact cold-boot execution position matches");
     }
 
-    /* Every one of the 18 board hooks ran exactly once and has monotonic run_seq 1..18. */
+    /* Every one of the 19 board hooks ran exactly once and has monotonic run_seq 1..19. */
     for (UINT32 i = 0u; i < DAGU_BOARD_INIT_HOOK_COUNT; ++i) {
         CheckU32(TraceCountOf(kExpectedManifest[i].name), 1u, "hook ran exactly once");
         DaguInitRecord rec;
         memset(&rec, 0, sizeof(rec));
         Check(dagu_init_get_record(i, &rec), "get_record post-boot succeeds");
         Check(rec.ran, "record marked ran post-boot");
-        CheckU32(rec.run_seq, i + 1u, "record run_seq is strictly monotonic 1..18");
+        CheckU32(rec.run_seq, i + 1u, "record run_seq is strictly monotonic 1..19");
     }
 
     /* Explicit Redline Assertions: D8-3, A5/R2, A3, A2, unified L0..L3 ordering. */
     const INT32 idxMon   = TraceIndexOf("hwmon");
+    const INT32 idxDagutc = TraceIndexOf("dagutc");
     const INT32 idxSmmu  = TraceIndexOf("apps_smmu_adopt");
     const INT32 idxUfs   = TraceIndexOf("ufs_storage");
     const INT32 idxGpuB  = TraceIndexOf("gpu_bringup");
@@ -339,18 +345,18 @@ VOID TestStagedColdBootAndRedlines(VOID)
     const INT32 idxDisp  = TraceIndexOf("display_premodload");
     const INT32 idxGpu   = TraceIndexOf("gpu_late_start");
 
-    Check((idxMon == 0 && idxMon < idxSmmu) ? TRUE : FALSE,
-          "D8-3: hwmon (L0_CORE) precedes apps_smmu_adopt and all services");
-    Check((idxSmmu == 1 && idxSmmu < idxUfs && idxSmmu < idxUsb && idxSmmu < idxAud &&
+    Check((idxMon == 0 && idxMon < idxDagutc && idxDagutc < idxSmmu) ? TRUE : FALSE,
+          "D8-3: hwmon (L0_CORE prio 10) then dagutc (prio 20) before apps_smmu_adopt and all services");
+    Check((idxSmmu == 2 && idxSmmu < idxUfs && idxSmmu < idxUsb && idxSmmu < idxAud &&
            idxSmmu < idxWifi && idxSmmu < idxDisp && idxSmmu < idxGpu) ? TRUE : FALSE,
           "A5/R2: apps_smmu_adopt (L1_SOC) precedes every SMMU/DMA peripheral and display/GPU");
-    Check((idxUfs == 2 && idxUfs < idxGpuB && idxGpuB < idxVid && idxVid < idxKey) ? TRUE : FALSE,
+    Check((idxUfs == 3 && idxUfs < idxGpuB && idxGpuB < idxVid && idxVid < idxKey) ? TRUE : FALSE,
           "L2/L3: ufs_storage -> gpu_bringup -> video strictly precede every L4 peripheral");
     Check((idxSens > 0 && idxSens < idxBatt && idxBatt < idxChg) ? TRUE : FALSE,
           "A3/charging: sensors before battery, battery before charging (battery temp ready)");
     Check((idxSens < idxDisp && idxSens < idxGpu) ? TRUE : FALSE,
           "A3/A2: sensors executes serially before display staging and GPU late start");
-    Check((idxGpu > idxDisp && idxGpu > idxPwr && idxGpu == 18) ? TRUE : FALSE,
+    Check((idxGpu > idxDisp && idxGpu > idxPwr && idxGpu == 19) ? TRUE : FALSE,
           "A2: gpu_late_start executes strictly last after all display/sensor preModLoad");
 }
 
@@ -368,24 +374,25 @@ VOID TestStandalonePeripheralsFallback(VOID)
 
     /* Even if run_bsd()/run_early() did not run, run_peripherals() still executes L0 -> L4. */
     dagu_board_init_run_peripherals();
-    CheckU32(gTraceCount, 17u, "standalone run_peripherals runs L0..L3 + 12 L4 hooks");
+    CheckU32(gTraceCount, 18u, "standalone run_peripherals runs L0..L3 + 12 L4 hooks");
     CheckStr(gTrace[0], "hwmon", "standalone run_peripherals still runs hwmon first");
-    CheckStr(gTrace[1], "apps_smmu_adopt", "standalone run_peripherals still runs apps_smmu_adopt second");
-    CheckStr(gTrace[2], "ufs_storage", "standalone run_peripherals still runs L2 ufs_storage third");
-    CheckStr(gTrace[3], "gpu_bringup", "standalone run_peripherals still runs L3 gpu_bringup fourth");
-    CheckStr(gTrace[4], "video", "standalone run_peripherals still runs L3 video fifth");
-    CheckStr(gTrace[5], "keystore", "standalone run_peripherals starts L4 at keystore");
-    CheckStr(gTrace[16], "power_reset", "standalone run_peripherals ends L4 at power_reset");
+    CheckStr(gTrace[1], "dagutc", "standalone run_peripherals runs dagutc second");
+    CheckStr(gTrace[2], "apps_smmu_adopt", "standalone run_peripherals still runs apps_smmu_adopt third");
+    CheckStr(gTrace[3], "ufs_storage", "standalone run_peripherals still runs L2 ufs_storage fourth");
+    CheckStr(gTrace[4], "gpu_bringup", "standalone run_peripherals still runs L3 gpu_bringup fifth");
+    CheckStr(gTrace[5], "video", "standalone run_peripherals still runs L3 video sixth");
+    CheckStr(gTrace[6], "keystore", "standalone run_peripherals starts L4 at keystore");
+    CheckStr(gTrace[17], "power_reset", "standalone run_peripherals ends L4 at power_reset");
 
     /* Late run_early() / run_bsd() are clean no-ops. */
     dagu_board_init_run_early();
     dagu_board_init_run_bsd();
-    CheckU32(gTraceCount, 17u, "run_early()/run_bsd() after run_peripherals() are no-ops");
+    CheckU32(gTraceCount, 18u, "run_early()/run_bsd() after run_peripherals() are no-ops");
 
-    /* Completing with run_late_gpu() runs gpu_late_start as #18. */
+    /* Completing with run_late_gpu() runs gpu_late_start as #19. */
     dagu_board_init_run_late_gpu();
-    CheckU32(gTraceCount, 18u, "run_late_gpu() appends gpu_late_start as final hook");
-    CheckStr(gTrace[17], "gpu_late_start", "gpu_late_start runs at index 17");
+    CheckU32(gTraceCount, 19u, "run_late_gpu() appends gpu_late_start as final hook");
+    CheckStr(gTrace[18], "gpu_late_start", "gpu_late_start runs at index 18");
 }
 
 /* ============================================================================================
@@ -398,9 +405,10 @@ VOID TestOptionalWeakImportOmission(VOID)
     ResetTrace();
 
     DaguBoardInitHooks hooks = MakeAllStubHooks();
-    /* Drop optional archives: hwmon, ufs_storage, gpu_bringup, video, sensors, battery, audio,
-     * charging, bluetooth, wifi, gpu_late_start. */
+    /* Drop optional archives: hwmon, dagutc, ufs_storage, gpu_bringup, video, sensors, battery,
+     * audio, charging, bluetooth, wifi, gpu_late_start. */
     hooks.monitor        = nullptr;
+    hooks.trust_cache    = nullptr;
     hooks.ufs_storage    = nullptr;
     hooks.gpu_bringup    = nullptr;
     hooks.video          = nullptr;
@@ -455,8 +463,9 @@ VOID TestMandatoryAppsSmmuGuard(VOID)
     dagu_board_init_set_hooks_for_test(&hooks);
 
     dagu_board_init_register_all();
-    /* hwmon (index 0) registers, then apps_smmu_adopt (index 1, DAGU_INIT_FLAG_NONE) rejects NULL. */
-    CheckU32(dagu_init_entry_count(), 1u,
+    /* hwmon (index 0) and dagutc (index 1, both optional) register, then apps_smmu_adopt
+     * (index 2, DAGU_INIT_FLAG_NONE) rejects NULL. */
+    CheckU32(dagu_init_entry_count(), 2u,
              "A5: NULL apps_smmu_adopt is rejected (mandatory, not DAGU_INIT_FLAG_OPTIONAL)");
     Check(dagu_init_has_run("apps_smmu_adopt") == FALSE ? TRUE : FALSE,
           "NULL apps_smmu_adopt is never marked ran");
@@ -487,7 +496,7 @@ VOID TestReentrantCallbackSafety(VOID)
     dagu_board_init_run_late_gpu();
 
     Check(gReentrantOk, "R4: re-entrant register_all/run_early/has_run inside L4 hook succeeds");
-    CheckU32(gTraceCount, 18u, "re-entrant hook still executes every hook exactly once");
+    CheckU32(gTraceCount, 19u, "re-entrant hook still executes every hook exactly once");
     for (UINT32 i = 0u; i < DAGU_BOARD_INIT_HOOK_COUNT; ++i) {
         CheckU32(TraceCountOf(kExpectedManifest[i].name), 1u,
                  "every hook ran exactly once under re-entrancy");
