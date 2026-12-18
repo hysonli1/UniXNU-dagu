@@ -264,10 +264,10 @@ index 7a2ac80..c25af2d 100644
  }
 diff --git a/NativeMetalRotation.rs b/NativeMetalRotation.rs
 new file mode 100644
-index 0000000..bac4f97
+index 0000000..aa685a4
 --- /dev/null
 +++ b/NativeMetalRotation.rs
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,1204 @@
 +// SPDX-License-Identifier: MIT
 +//! Rotated `framebufferOnly` IOSurface textures: the plane a turn stores, over a logical shadow.
 +//!
@@ -360,9 +360,23 @@ index 0000000..bac4f97
 +/// `shaders/rotate_convert.ll`, assembled to AIR at build time by the device bridge script.
 +static ROTATE_AIR: &[u8] = include_bytes!(env!("NMB_ROTATE_AIR"));
 +
-+/// Shadows kept per device. A rotated surface is one logical image per surface, and QuartzCore
-+/// makes a fresh texture for the same surface every frame, so the cache is what keeps a frame's
-+/// content across those calls; the cap bounds the memory they may hold.
++/// Shadows kept strongly per process, most recently used last: a bounded LRU that keeps the
++/// logical shadow (and its surface `Buffer`) alive across the texture QuartzCore makes again for
++/// the same surface every frame. A `Weak` reference lets the shadow be destroyed the moment the
++/// frame's command buffer retires (`BoFree`), and the next frame allocates the same 16 MiB image
++/// again (`BoAlloc`); a strong reference turns that churn into a cache hit. Four slots cover
++/// QuartzCore's three-buffer display swapchain plus one spare, so the retained shadow memory is
++/// bounded at all times: at most 4 x 16 MiB = 64 MiB. Keeping a strong `Arc` also means a
++/// re-allocated surface `Buffer` cannot alias a stale `Arc::as_ptr(&buffer.ownership)` value
++/// (`PlaneKey::buffer`), which would otherwise be an ABA hazard for a weak cache entry.
++const STRONG_CAP: usize = 4;
++
++/// Shadows kept weakly per device, most recently used last. A rotated surface is one logical
++/// image per surface, and QuartzCore makes a fresh texture for the same surface every frame, so
++/// the weak table is what keeps a shadow's content across calls whose reference has gone; its
++/// cap only bounds the table itself, not the device memory (the strong `STRONG_CAP` table does
++/// that). A `PlaneBinding` that the strong table evicts, and that no live texture, command
++/// buffer or owner still holds, stays reusable here for as long as the surface itself does.
 +const CACHE_CAP: usize = 16;
 +
 +/// Threads a dispatch covers, a tile of the dispatched frame (logical for load, physical for store).
@@ -559,8 +573,99 @@ index 0000000..bac4f97
 +    physical: Mutex<Option<(rt::Texture, Owner)>>,
 +}
 +
-+/// The shadows this process keeps, most recently used last.
-+static CACHE: Mutex<Vec<(PlaneKey, Weak<PlaneBinding>)>> = Mutex::new(Vec::new());
++/// The shadows this process keeps, most recently used last. The strong table is a bounded LRU
++/// (`BoundedLru`) — it is what holds shadows alive across QuartzCore's per-frame texture churn,
++/// bounded at `STRONG_CAP` slots — and the weak table still remembers a shadow the strong table
++/// evicted while something else (a live texture, a command buffer's `keep`, an owner) holds it.
++static CACHE: Mutex<Option<ShadowCache>> = Mutex::new(None);
++
++/// What the cache holds: the strong-reference LRU pool and the weak table behind it.
++pub(crate) struct ShadowCache {
++    /// Strong references, most recently used last; bounded at `STRONG_CAP` slots (64 MiB).
++    strong: BoundedLru<PlaneKey, Arc<PlaneBinding>>,
++    /// Weak entries for shadows the strong pool evicted that are still owned elsewhere, most
++    /// recently used last; bounded at `CACHE_CAP` slots (metadata only, no device memory).
++    weak: BoundedLru<PlaneKey, Weak<PlaneBinding>>,
++}
++
++impl ShadowCache {
++    fn new() -> Self {
++        ShadowCache {
++            strong: BoundedLru::new(STRONG_CAP),
++            weak: BoundedLru::new(CACHE_CAP),
++        }
++    }
++}
++
++/// A bounded, clone-based LRU of `(key, value)`. Entries are kept most-recently-used last:
++/// `lookup` promotes a hit to the tail and `remember` inserts at the tail and evicts the head
++/// until the table is within `cap`. Both return a value's clone for the *caller* to drop, so
++/// a value's destructor never runs while the table's mutex is held — dropping a `PlaneBinding`
++/// frees its surface `Buffer` and shadow image, which may take other locks or block another
++/// thread, and holding the cache lock across that would invert or deadlock them.
++///
++/// The table is keyed by `K` (`PlaneKey` in the bridge, a small integer in the tests): the
++/// generic shape is what lets the tests exercise the eviction and promotion policy without a
++/// Vulkan device.
++pub(crate) struct BoundedLru<K, V> {
++    capacity: usize,
++    entries: Vec<(K, V)>,
++}
++
++impl<K: PartialEq, V: Clone> BoundedLru<K, V> {
++    pub(crate) fn new(capacity: usize) -> Self {
++        BoundedLru { capacity, entries: Vec::new() }
++    }
++
++    /// The value for `key`, promoted to the tail as the most recently used entry. The caller
++    /// owns the returned clone; nothing is dropped here.
++    pub(crate) fn lookup(&mut self, key: &K) -> Option<V> {
++        let at = self.entries.iter().position(|(known, _)| known == key)?;
++        let (key, value) = self.entries.remove(at);
++        let found = value.clone();
++        self.entries.push((key, value));
++        Some(found)
++    }
++
++    /// Insertion at the tail, after de-duplication: a key already present is replaced rather
++    /// than duplicated, so re-remembering a key never grows the table. Any entries the cap
++    /// pushes off the head are returned to the caller, which drops them *after* releasing the
++    /// cache mutex (see the struct comment).
++    pub(crate) fn remember(&mut self, key: K, value: V) -> Vec<(K, V)> {
++        self.entries.retain(|(known, _)| known != &key);
++        self.entries.push((key, value));
++        let mut evicted = Vec::new();
++        while self.entries.len() > self.capacity {
++            evicted.push(self.entries.remove(0));
++        }
++        evicted
++    }
++
++    /// Drop every entry whose value `keep` rejects, returning the removed entries to the
++    /// caller to drop outside the lock.
++    pub(crate) fn retain(&mut self, keep: impl Fn(&K, &V) -> bool) -> Vec<(K, V)> {
++        let mut removed = Vec::new();
++        let mut index = 0;
++        while index < self.entries.len() {
++            if keep(&self.entries[index].0, &self.entries[index].1) {
++                index += 1;
++            } else {
++                removed.push(self.entries.remove(index));
++            }
++        }
++        removed
++    }
++
++    /// The keys held, least recently used first. Only used to assert the policy in tests.
++    #[cfg(test)]
++    pub(crate) fn keys(&self) -> Vec<&K> {
++        self.entries.iter().map(|(key, _)| key).collect()
++    }
++
++    pub(crate) fn len(&self) -> usize {
++        self.entries.len()
++    }
++}
 +
 +/// The rotation pipelines, one set per device.
 +static KERNELS: Mutex<Option<(usize, Arc<Kernels>)>> = Mutex::new(None);
@@ -774,24 +879,62 @@ index 0000000..bac4f97
 +    Ok(rotated_texture(buffer.device().clone(), descriptor.clone(), &binding))
 +}
 +
++/// The cache, locked; dropping the guard ends the critical section. A value whose drop could do
++/// work (a `PlaneBinding` freeing its shadow, a dead `Weak`'s allocation) is returned out of the
++/// locked region and dropped by the caller, never while `CACHE` is held.
++fn cache() -> std::sync::MutexGuard<'static, Option<ShadowCache>> {
++    CACHE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
 +fn lookup(key: PlaneKey) -> Option<Arc<PlaneBinding>> {
-+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-+    guard.retain(|(_, weak)| weak.strong_count() > 0);
-+    let at = guard.iter().position(|(known, _)| *known == key)?;
-+    let (_, weak) = guard.remove(at);
-+    let binding = weak.upgrade()?;
-+    // Most recently used last: the front is what the cap drops first.
-+    guard.push((key, Arc::downgrade(&binding)));
-+    Some(binding)
++    let mut dead: Vec<(PlaneKey, Weak<PlaneBinding>)> = Vec::new();
++    let mut evicted: Vec<(PlaneKey, Arc<PlaneBinding>)> = Vec::new();
++    let found = {
++        let mut guard = cache();
++        let cache = guard.get_or_insert_with(ShadowCache::new);
++        // A hit in the strong pool is promoted to most recently used and is already strong, so
++        // there is nothing for the weak table to do for it.
++        if let Some(binding) = cache.strong.lookup(&key) {
++            drop(guard);
++            return Some(binding);
++        }
++        // A shadow the strong pool evicted but something else still holds: upgrade it and put
++        // the strong reference back at the head of the pool, evicting the least recently used
++        // entry if the pool is full (whose weak entry stays, so it is not lost while other
++        // owners remain).
++        let found = cache.weak.lookup(&key).and_then(|weak| weak.upgrade());
++        if let Some(binding) = &found {
++            evicted.extend(cache.strong.remember(key, Arc::clone(binding)));
++        }
++        // A `Weak` whose strong count is zero is a dead entry: drop it here — a `Weak`'s drop
++        // only frees a small allocation, and nothing in the cache lock depends on it.
++        dead.extend(cache.weak.retain(|_, weak| weak.strong_count() > 0));
++        found
++    };
++    // The evicted entry and dead weaks die here, outside the cache lock (see `BoundedLru`):
++    // dropping a binding frees its shadow image and surface buffer.
++    drop(evicted);
++    drop(dead);
++    found
 +}
 +
 +fn remember(key: PlaneKey, binding: &Arc<PlaneBinding>) {
-+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-+    guard.retain(|(known, weak)| *known != key && weak.strong_count() > 0);
-+    guard.push((key, Arc::downgrade(binding)));
-+    while guard.len() > CACHE_CAP {
-+        guard.remove(0);
-+    }
++    let evicted = {
++        let mut guard = cache();
++        let cache = guard.get_or_insert_with(ShadowCache::new);
++        // A key already in the pool replaces it rather than duplicating, so re-remembering a
++        // key never grows the table. The pool is the one place that is strong: what goes in
++        // gets a strong reference, and what the cap pushes off the head is returned to drop.
++        let evicted = cache.strong.remember(key, Arc::clone(binding));
++        // Keep the weak table in step with the strong one, so a later lookup cannot find a
++        // dead entry named the same as a live pool member.
++        let _ = cache.weak.remember(key, Arc::downgrade(binding));
++        evicted
++    };
++    // The evicted binding (if any) dies *here*, outside the cache lock: its `Drop` frees a
++    // shadow image and a surface buffer, and running that under `CACHE` could block or deadlock
++    // every other thread that looks the cache up.
++    drop(evicted);
 +}
 +
 +/// The shadow's usage. The common unorm F32 path needs no `SHADER_WRITE`: its `rotate_in` is a
@@ -1147,6 +1290,163 @@ index 0000000..bac4f97
 +        let word = physical_usage(Path::U32);
 +        assert!(word.contains(TextureUsage::SHADER_READ));
 +        assert!(!word.contains(TextureUsage::RENDER_TARGET));
++    }
++
++    /// A value that counts its drops: what the strong pool must release, and *when*, for the
++    /// eviction and lock-boundary tests below.
++    struct Counted {
++        id: u32,
++        drops: Arc<std::sync::atomic::AtomicU32>,
++    }
++
++    impl Clone for Counted {
++        fn clone(&self) -> Self {
++            Counted { id: self.id, drops: Arc::clone(&self.drops) }
++        }
++    }
++
++    impl Drop for Counted {
++        fn drop(&mut self) {
++            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        }
++    }
++
++    fn counted(id: u32, drops: &Arc<std::sync::atomic::AtomicU32>) -> Counted {
++        Counted { id, drops: Arc::clone(drops) }
++    }
++
++    #[test]
++    fn strong_pool_promotes_a_hit_to_most_recently_used_and_stays_bounded() {
++        let drops = Arc::new(std::sync::atomic::AtomicU32::new(0));
++        let mut pool: BoundedLru<u32, Counted> = BoundedLru::new(STRONG_CAP);
++        for id in 0..4 {
++            let evicted = pool.remember(id, counted(id, &drops));
++            assert!(evicted.is_empty(), "filling the pool below the cap evicts nothing");
++        }
++        assert_eq!(pool.len(), 4);
++        // The four slots keep the order they were inserted in: least recently used first.
++        assert_eq!(pool.keys(), vec![&0, &1, &2, &3]);
++        // A hit is promoted to the tail and returns a clone without dropping anything.
++        let hit = pool.lookup(&1).expect("key 1 is in the pool");
++        assert_eq!(hit.id, 1);
++        assert_eq!(pool.keys(), vec![&0, &2, &3, &1]);
++        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0, "a lookup never drops");
++        // `hit` is a clone: it is the caller's, and dropping it leaves the pool's own copy in
++        // the pool (the pool only owns the original entry).
++        drop(hit);
++        assert_eq!(pool.len(), 4, "a lookup neither removes nor adds an entry");
++        // A miss does not move anything.
++        assert!(pool.lookup(&99).is_none());
++        assert_eq!(pool.keys(), vec![&0, &2, &3, &1]);
++        // A fifth key pushes the least recently used (0, not 2: 2 was not the LRU) off the
++        // head; the evicted entry is handed back to the caller.
++        let before = drops.load(std::sync::atomic::Ordering::SeqCst);
++        let evicted = pool.remember(4, counted(4, &drops));
++        assert_eq!(evicted.len(), 1);
++        assert_eq!(evicted[0].1.id, 0);
++        assert_eq!(pool.keys(), vec![&2, &3, &1, &4]);
++        // The evicted entry is the caller's to drop: the pool does not release it while
++        // `evicted` is held, and dropping it is the single release the drop count shows.
++        assert_eq!(evicted.len(), 1);
++        assert_eq!(pool.len(), STRONG_CAP);
++        // Nothing was released at eviction time: the evicted entry is still owned by the
++        // caller, and the pool kept its four live entries.
++        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), before);
++        drop(evicted);
++        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), before + 1);
++    }
++
++    #[test]
++    fn strong_pool_remembering_an_existing_key_replaces_it_instead_of_growing() {
++        let drops = Arc::new(std::sync::atomic::AtomicU32::new(0));
++        let mut pool: BoundedLru<u32, Counted> = BoundedLru::new(STRONG_CAP);
++        for id in 0..4 {
++            assert!(pool.remember(id, counted(id, &drops)).is_empty());
++        }
++        // Re-remember key 3: it moves to the tail, and no key is duplicated or evicted.
++        let evicted = pool.remember(3, counted(3, &drops));
++        assert!(evicted.is_empty());
++        assert_eq!(pool.len(), STRONG_CAP);
++        assert_eq!(pool.keys(), vec![&0, &1, &2, &3]);
++        // The same key is replaced, not stacked: still four entries after every repeat.
++        for _ in 0..8 {
++            assert!(pool.remember(2, counted(2, &drops)).is_empty());
++        }
++        assert_eq!(pool.len(), STRONG_CAP);
++        assert_eq!(pool.keys(), vec![&0, &1, &3, &2]);
++    }
++
++    #[test]
++    fn strong_pool_hands_the_evicted_entry_to_the_caller_to_drop_outside_the_lock() {
++        // `remember` hands the evicted entry back to the caller and does not release it itself:
++        // the caller's drop (outside the cache lock) is what releases it.
++        let drops = Arc::new(std::sync::atomic::AtomicU32::new(0));
++        let mut pool: BoundedLru<u32, Counted> = BoundedLru::new(2);
++        assert!(pool.remember(0, counted(0, &drops)).is_empty());
++        assert!(pool.remember(1, counted(1, &drops)).is_empty());
++        let evicted = pool.remember(2, counted(2, &drops));
++        assert_eq!(evicted.len(), 1);
++        assert_eq!(evicted[0].0, 0, "the least recently used entry is evicted");
++        // The evicted entry is `evicted[0]`, still alive: the caller decides when to drop it.
++        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
++        drop(evicted);
++        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
++        // A `lookup` that misses evicts nothing and leaves nothing pending.
++        assert!(pool.lookup(&7).is_none());
++        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
++    }
++
++    #[test]
++    fn strong_pool_lookup_by_weak_table_hit_evicts_and_returns_the_lru() {
++        // A weak-table hit that is re-promoted into the strong pool must not grow it past
++        // STRONG_CAP: the least recently used strong entry is returned as an eviction.
++        let drops = Arc::new(std::sync::atomic::AtomicU32::new(0));
++        let mut pool: BoundedLru<u32, Counted> = BoundedLru::new(STRONG_CAP);
++        for id in 0..4 {
++            assert!(pool.remember(id, counted(id, &drops)).is_empty());
++        }
++        let evicted = pool.remember(5, counted(5, &drops));
++        assert_eq!(evicted.len(), 1);
++        assert_eq!(pool.len(), STRONG_CAP);
++        assert_eq!(pool.keys(), vec![&1, &2, &3, &5]);
++    }
++
++
++    #[test]
++    fn bounded_lru_retain_returns_removed_entries_for_the_caller_to_drop() {
++        // `retain` backs the weak-table cleanup in `lookup`: dead entries are returned to the
++        // caller so their `Weak` drops outside the cache lock.
++        fn is_live(_: &u32, _: &std::sync::Weak<Counted>) -> bool { true }
++        let mut pool: BoundedLru<u32, Arc<Counted>> = BoundedLru::new(3);
++        let drops = Arc::new(std::sync::atomic::AtomicU32::new(0));
++        pool.remember(0, Arc::new(counted(0, &drops)));
++        pool.remember(1, Arc::new(counted(1, &drops)));
++        let removed: Vec<(u32, Arc<Counted>)> = pool.retain(|key, _| *key == 1);
++        assert_eq!(removed.len(), 1);
++        assert_eq!(removed[0].0, 0);
++        assert_eq!(pool.keys(), vec![&1]);
++        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0, "retain does not drop");
++        drop(removed);
++        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
++        let _ = is_live;
++    }
++
++    #[test]
++    fn bounded_lru_retain_drops_dead_weak_entries() {
++        let drops = Arc::new(std::sync::atomic::AtomicU32::new(0));
++        let mut pool: BoundedLru<u32, std::sync::Weak<Counted>> = BoundedLru::new(STRONG_CAP);
++        let live = Arc::new(counted(1, &drops));
++        let gone = Arc::new(counted(2, &drops));
++        assert!(pool.remember(1, Arc::downgrade(&live)).is_empty());
++        assert!(pool.remember(2, Arc::downgrade(&gone)).is_empty());
++        drop(gone);
++        let removed = pool.retain(|_, weak| weak.strong_count() > 0);
++        assert_eq!(removed.len(), 1, "only the dead weak is removed");
++        assert_eq!(removed[0].0, 2);
++        assert_eq!(pool.keys(), vec![&1]);
++        drop(removed);
++        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
++        drop(live);
 +    }
 +
 +    #[test]

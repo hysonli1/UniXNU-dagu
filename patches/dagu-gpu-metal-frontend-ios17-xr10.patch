@@ -18,6 +18,10 @@ port-from: j716f (SM8150, iPadOS 17.7.11 21H461) hardware-verified M3.7 frontend
    sys_dcache_flush before submit and after finish (16 MiB each way per frame) is redundant. Reverse
    diagnostic for on-device A/B: /private/var/ngpu/debug/force-surface-flush re-enables the flush
    unless /private/var/ngpu/debug/no-surface-flush exists.
+ - finish trims the held surface imports only after the completed handlers are handed to the
+   completion queue: dispatch_async returns at once, so QuartzCore starts the next frame's encoding
+   while the finishing thread runs the trim's lock and releases, instead of the frame interval
+   growing by them.
 
 --- a/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
 +++ b/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
@@ -70,7 +74,29 @@ port-from: j716f (SM8150, iPadOS 17.7.11 21H461) hardware-verified M3.7 frontend
  // zeroRest: every constant the function declares that values leaves out is zero (nmb_function_new_specialized_zero_rest); only for the
  // retry of a pipeline the runtime refused because such a constant had no value.
  - (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest
-@@ -5531,7 +5540,9 @@
+@@ -5070,8 +5079,6 @@
+  [_surfaces removeAllObjects];[self disown];
+  self.wallpaperOutput=nil;
+  @synchronized(gInFlight){[gInFlight removeObject:self];}
+- // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
+- trimHeldImports(false);
+  frontStage(traceNumber,self.commitIndex,11);
+  // A local refusal never reaches the runtime's completion: its runtime command buffer, which holds every resource its encoders
+  // recorded, goes now, as Metal releases a failed command buffer's resources once it completes with its error, however long the
+@@ -5121,8 +5128,12 @@
+   dispatch_group_leave(self->_handlers);
+   if(lost)endRenderServerAfterGpuLoss();
+  };
++ // Held imports are trimmed after the completed handlers are handed off: dispatch_async returns
++ // at once, so QuartzCore starts the next frame's encoding while this thread trims the surfaces
++ // this command buffer kept alive, instead of the frame interval growing by the trim's lock.
+  dispatch_queue_t queue=_queue.completionQueue;
+  if(queue)dispatch_async(queue,run);else run();
++ trimHeldImports(false);
+  frontStage(traceNumber,self.commitIndex,14);
+ }
+ - (void)commit {
+@@ -5531,7 +5542,9 @@
   p->fragment_private_linked=p->linked[3].data();p->fragment_private_linked_count=p->linked[3].size();
   for(unsigned i=0;i<8;i++) {
    MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
@@ -81,7 +107,7 @@ port-from: j716f (SM8150, iPadOS 17.7.11 21H461) hardware-verified M3.7 frontend
        (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
   }
   p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=singleSample()?1:d.rasterSampleCount;
-@@ -6915,7 +6926,7 @@
+@@ -6915,7 +6928,7 @@
   if(gPhase1Sh && cache && *cache) scanCacheDirPreOpen(cache,&preCacheFiles,&preCacheBytes);
   gMissing=missing;gInFlight=[NSMutableSet set];
   if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
