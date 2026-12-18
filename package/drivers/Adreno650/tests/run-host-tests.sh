@@ -54,8 +54,8 @@ printf 'run-host-tests: fw=%s\n' "$FW"
 $CC -std=c11 -Wall -Wextra -Werror -I"$KIT" \
     -c "$KIT/A650GmuPower.c" -o "$OUT/A650GmuPower.o"
 
-# --- Core host tests: 5 TU (test_main + one TU per domain: SMMU, CP, BO,
-# publish/platform). The domains are linked into one binary so the historical
+# --- Core host tests: 6 TU (test_main + one TU per domain: SMMU, CP, BO,
+# publish/platform, DCVS). The domains are linked into one binary so the historical
 # "gpu M0 host tests: ok" contract and the -Werror gate stay unchanged.
 # -include cstdlib: package/core/Common/debug/DebugUtil.cpp calls abort() in its
 # DEBUGUTIL_HOSTED branch without including <cstdlib>; that is product code
@@ -65,7 +65,7 @@ $CXX -std=c++17 -Wall -Wextra -Werror \
     -Ikernel/cp -Ikernel/irq -Ikernel/zap -Idiag -Itests -Iservices -Iservices/bo \
     -I"$KIT" -I"$FW" -I"$GPU/../.." -I"$GPU/../../core/Common" \
     tests/test_main.cpp tests/test_smmu.cpp tests/test_cp.cpp tests/test_bo.cpp \
-    tests/test_publish.cpp \
+    tests/test_publish.cpp tests/test_dcvs.cpp \
     kernel/GpuPlatformData.cpp kernel/GpuDevice.cpp \
     kernel/board/A650Power.cpp kernel/smmu/A650Smmu.cpp kernel/smmu/A650SmmuPageTable.cpp \
     kernel/smmu/A650PtPool.cpp kernel/memory/A650Memory.cpp \

@@ -263,5 +263,6 @@ VOID RunSmmuTests();
 VOID RunCpTests();
 VOID RunBoTests();
 VOID RunPublishTests();
+VOID RunDcvsTests();
 
 #endif /* DAGU_GPU_HOST_TEST_COMMON_H */

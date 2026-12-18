@@ -3,6 +3,9 @@
 #include "debug/DebugUtil.h"
 #include "GpuMemory.h"
 #include <mach/mach_time.h>
+#ifdef DAGU_GPU_KERNEL
+#include <IOKit/IOLib.h>
+#endif
 
 namespace dagu_gpu {
 
@@ -248,6 +251,17 @@ Result A650GmuAdapter::StartColdBoot()
     LOG_INFO(TAG_GPU, GPU_GMU, "GMU cold boot done: fw init=0x%x hfi ready (phase=%u)\n",
              fw_init_result_, (UINT32)cold_phase_);
 
+#ifdef DAGU_GPU_KERNEL
+    /* HFI 通道在冷启动后一直保留（dev_.hfi 与 hfi 内存生命周期覆盖设备存活期）；
+     * 运行期换频需要一条独立串行锁，和 CP ring/dispatch 锁完全无关。 */
+    if (!hfi_lock_) {
+        hfi_lock_ = IOLockAlloc();
+        if (!hfi_lock_) {
+            LOG_ERROR(TAG_GPU, GPU_GMU,
+                      "dcvs: hfi lock alloc failed; runtime freq switch disabled\n");
+        }
+    }
+#endif
     return Result::Ok;
 }
 

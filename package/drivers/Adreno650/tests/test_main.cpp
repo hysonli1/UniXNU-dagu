@@ -41,6 +41,7 @@ INT32 main()
     RunCpTests();
     RunBoTests();
     RunPublishTests();
+    RunDcvsTests();
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;

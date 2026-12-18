@@ -11,6 +11,9 @@
 #include "GpuMemory.h"
 #include "debug/DebugUtil.h"
 #include <mach/mach_time.h>
+#ifdef DAGU_GPU_KERNEL
+#include <IOKit/IOLib.h>
+#endif
 
 /* `dagu-gpu-ddr-vote`：GMU 是否替 GPU 向 RPMh 投 DDR 带宽（缺省 1 = 开，0 = 回退旧的
  * vote=0 行为）。内核签名是 `boolean_t PE_parse_boot_argn(const char *, void *, int)`
@@ -698,6 +701,58 @@ int A650GmuAdapter::HfiNotify(void *cookie)
     self->CoreWrite(kGmuHost2gmuIntrSet, 1);
     self->io_.Barrier();
     return 0;
+}
+
+/* ---------------------------------------------------------------- 运行期换频 */
+
+/* 纯 HFI msg 30 GX_BW_PERF_VOTE：{ack=1 (blocking), perf_index, ddr_vote}。
+ * 返回 Ok 的唯一判据是 AdrenoHfiExchange 收到并校验了匹配本命令 sequence 的
+ * 正常 ACK（error=0）；不做 OOB 握手，也不读 GX 状态位。 */
+Result A650GmuAdapter::SendHfiMsg30(UINT32 perf_index, UINT32 *fw_error)
+{
+    if (perf_index < 1u || perf_index > 7u) return Result::Argument;
+    const UINT32 ddr_vote = ::A650GmuDdrVote ? 1u : 0u;
+    const UINT32 vote[3] = {1u, perf_index, ddr_vote};
+    uint32_t reply[16] = {0};
+    size_t reply_words = 0;
+    uint32_t error = 0;
+    const AdrenoHfiStatus hs = AdrenoHfiExchange(&dev_.hfi, 30, vote, 3, 1000,
+                                                 &A650GmuAdapter::HfiWaitOnce, reply, 16,
+                                                 &reply_words, &error);
+    if (fw_error) *fw_error = error;
+    if (hs == AdrenoHfiSuccess) return Result::Ok;
+    LOG_ERROR(TAG_GPU, GPU_GMU,
+              "runtime HFI msg30 perf=%u failed: status=%u fw_err=0x%x words=%u poisoned=%u\n",
+              perf_index, (UINT32)hs, error, (UINT32)reply_words,
+              (UINT32)dev_.hfi.poisoned);
+    return hs == AdrenoHfiFirmwareError ? Result::HfiFailed : Result::Timeout;
+}
+
+Result A650GmuAdapter::SetGxPerfIndex(UINT32 perf_index)
+{
+    if (perf_index < 1u || perf_index > 7u) return Result::Argument;
+    if (!hfi_started_ || !configured_) return Result::Unsupported;
+    if (!hfi_lock_) return Result::Unsupported;
+    if (dev_.hfi.poisoned) {
+        LOG_ERROR(TAG_GPU, GPU_GMU, "dcvs: HFI poisoned, cannot switch to perf=%u\n", perf_index);
+        return Result::HfiFailed;
+    }
+
+    /* 独立锁串行：与 CP 的 dispatch/ring 锁无交集，也不在 ISR/SubmitIbs 路径上调用。 */
+    UINT32 fw_error = 0;
+    Result r;
+#ifdef DAGU_GPU_KERNEL
+    IOLockLock(static_cast<IOLock *>(hfi_lock_));
+    r = SendHfiMsg30(perf_index, &fw_error);
+    IOLockUnlock(static_cast<IOLock *>(hfi_lock_));
+#else
+    r = SendHfiMsg30(perf_index, &fw_error);
+#endif
+    if (r == Result::Ok) {
+        LOG_DEBUG(TAG_GPU, GPU_GMU, "dcvs: HFI msg30 perf=%u acked (ddr_vote=%u)\n",
+                  perf_index, (UINT32)(::A650GmuDdrVote ? 1u : 0u));
+    }
+    return r;
 }
 
 /* ---------------------------------------------------------------- GX */

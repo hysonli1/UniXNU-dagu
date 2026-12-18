@@ -28,6 +28,8 @@ public:
     Result StartEngine();
     VOID Stop() override;
     BOOL Published() const override { return published_; }
+    /* GAP-15：运行期 GMU 换频（HFI msg 30 纯投票）。只应由 DCVS 后台线程调用。 */
+    Result SetGpuPerfIndex(UINT32 perf_index);
 
     GpuPower *Power() { return power_; }
     GpuIo *Io() { return io_; }

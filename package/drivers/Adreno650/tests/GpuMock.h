@@ -224,6 +224,12 @@ public:
     Result LoadAndStartHfi() override { loaded = true; return load_result; }
     Result ColdStart() override { cold = true; return cold_result; }
     Result PowerGx(UINT32) override { powered = true; return gx_result; }
+    Result SetGxPerfIndex(UINT32 perf_index) override
+    {
+        set_perf = true;
+        last_perf = perf_index;
+        return set_perf_result;
+    }
     VOID Reset() override { loaded = cold = powered = false; }
     BOOL probed = false, firmware_prealloc = false, hfi_inited = false;
     BOOL cold_boot = false, memory_attached = false;
@@ -231,11 +237,14 @@ public:
     BOOL rsc_pdc = false, tcm = false, cm3 = false, fw_wait = false;
     BOOL sptprac = false, hfi_ctrl = false, hfi_proto = false, oob = false, oob_enable = false;
     BOOL loaded = false, cold = false, powered = false;
+    BOOL set_perf = false;
+    UINT32 last_perf = 0;
     Result probe_result = Result::Ok, fw_result = Result::Ok, hfi_result = Result::Ok;
     Result rsc_result = Result::Ok, tcm_result = Result::Ok, cm3_result = Result::Ok;
     Result fw_init_result = Result::Ok, sptprac_result = Result::Ok;
     Result hfi_ctrl_result = Result::Ok, hfi_proto_result = Result::Ok, oob_result = Result::Ok;
     Result load_result = Result::Ok, cold_result = Result::Ok, gx_result = Result::Ok;
+    Result set_perf_result = Result::Ok;
 };
 
 inline GpuPlatformData MockData()

@@ -6,11 +6,13 @@
  *   ClocksOn()  -> A650GmuClocksEnable(mode 6): GPLL0 votes, gmu_clk_src 200 MHz, 5 branches
  *   RscInit()   -> 空实现：RSC/RSCC 唤醒实际在 GMU 冷启动里做（A650GmuColdStart 阶段 3）
  *   GxOn()      -> **当前恒返回 Unsupported**（GX 上电走 GMU 的 OobSet 路径）；
- *                  真正的 DCVS 换频（A650GmuSetFreq）尚未接线，见审计 GAP-15
  *   GxOff()     -> 空实现（掉电/回滚路径尚未实现，审计 GAP-33）
  *
- * ★ 现状说明（2026-12-04 审计后订正）：上表曾被写成"全部已接线"，与实现不符——
- *   `PowerGx` 在生产代码里零调用方、`GxOn` 恒 Unsupported。留此说明避免再次误读。
+ * ★ 现状说明（2026-12-04 审计后订正；2026-12-18 GAP-15 更新）：上表曾被写成
+ *   "全部已接线"，与实现不符——`PowerGx` 在生产代码里零调用方、`GxOn` 恒
+ *   Unsupported。GAP-15 的运行期 DCVS 不经过 A650Power，而是由
+ *   A650GmuAdapter::SetGxPerfIndex 走独立锁的 HFI msg 30 纯投票（A650DcvsCore.h
+ *   策略 + services/A650Publish.cpp 后台线程），本类不再承载换频。留此说明避免误读。
  */
 #ifndef DAGU_GPU_A650_POWER_H
 #define DAGU_GPU_A650_POWER_H

@@ -7,6 +7,7 @@
 #include "A650BoArena.h"
 #include "A650StatusPage.h"   /* v116 seqlock 写入器：内核与 host 单测共用的唯一实现 */
 #include "A650Retire.h"       /* v116 退休去重判据：内核与 host 单测共用的唯一实现 */
+#include "A650DcvsCore.h"      /* GAP-15：DCVS 纯策略核（host/kernel 共用） */
 #include "GpuDevice.h"
 #include "debug/DebugUtil.h"
 /* ISR 记账（irq/A650Irq.cpp）：dagu_gpu_get_irq_stats() 的读源。本头不引 kern 头，
@@ -176,6 +177,20 @@ VOID FillDeviceInfoAbi(abi::DeviceInfo *out)
     out->flags = abi::kDeviceClientIova;   /* 客户端自己选 BO 地址（BoMap 的 iova） */
     out->reserved = 0;
 }
+
+/* GAP-15：DCVS 运行期共享状态（host 构建也定义，A650Submit.cpp 两个构建都引用）。
+ * 一律 __atomic_* 访问，不产生静态构造器。 */
+namespace dcvs {
+UINT64 gLastSubmitNs = 0u;
+UINT32 gCurPerfIndex = kTopPerf;
+UINT32 gCurFreqMhz = kTopMhz;
+UINT32 gDcvsTopPerf = kTopPerf;
+UINT32 gDcvsFused = 0u;
+UINT32 gDcvsWake = 0u;
+UINT64 gDcvsSwitches = 0u;
+UINT64 gDcvsErrs = 0u;
+volatile UINT32 gDcvsEvent = 0u;
+} // namespace dcvs
 
 #ifdef DAGU_GPU_KERNEL
 /* kern_exec.c 里的 GPU addon 全局计数器（非 static）。用来判断 addon 的写入与两处挂载
@@ -513,6 +528,146 @@ VOID StartV116RetireWorker()
     LOG_INFO(TAG_GPU, GPU_PUBLISH,
              "v116: retire worker started (slice=%u ms, event=irq::gFenceEvent)\n",
              (UINT32)kRetireSliceMs);
+}
+
+/* =====================================================================================
+ * GAP-15：运行期 DCVS 后台线程（`dagu-gpu-dcvs=1` 才启动，默认 0）
+ * =====================================================================================
+ * 所有 GMU HFI 切频都只在这里串行执行（A650GmuAdapter::SetGxPerfIndex 内部再拿
+ * 独立 hfi_lock_）；SubmitIbs/ISR 只写 gLastSubmitNs + 置 gDcvsWake + thread_wakeup，
+ * 绝不持 CP 锁调用 HFI。周期 20 ms，submit 唤醒可立刻打断睡眠实现零延迟升频。
+ * 频率变化时同步 gCurFreqMhz，`gpu.freq_mhz` 因此暴露真实当前值；并累计
+ * gDcvsSwitches / gDcvsErrs 遥测。连续失败达到阈值熔断并尝试恢复到 670 MHz。 */
+constexpr UINT32 kDcvsTickMs = 20u;
+volatile UINT32 gDcvsWorkerRun = 0u;
+
+UINT64 DcvsNowNs()
+{
+    UINT64 ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+BOOL ReadHwMonU32(const CHAR8 *path, UINT32 *out)
+{
+    if (!out) return FALSE;
+    UINT64 v = 0u;
+    if (!hw_mon_read_u64_force(path, &v)) return FALSE;
+    if (v > 0xffffffffull) v = 0xffffffffull;
+    *out = (UINT32)v;
+    return TRUE;
+}
+
+VOID DcvsTick(dcvs::State *st)
+{
+    GpuDevice *dev = __atomic_load_n(&gDevice, __ATOMIC_ACQUIRE);
+    if (!dev) return;
+
+    dcvs::Inputs in{};
+    in.now_ns = DcvsNowNs();
+    in.last_submit_ns = __atomic_load_n(&dcvs::gLastSubmitNs, __ATOMIC_ACQUIRE);
+
+    /* 在途任务：CP 未就绪/中毒时读不到进度，保守按"有任务"处理保持顶档。 */
+    UINT32 issued = 0u, retired = 0u;
+    GpuCp *cp = dev->Cp();
+    const BOOL have_progress = (cp != nullptr) && cp->FenceProgress(&issued, &retired);
+    in.work_pending = have_progress ? (issued != retired) : TRUE;
+
+    UINT32 active = 0u;
+    if (ReadHwMonU32("touch.active", &active)) in.touch_active = (active != 0u);
+    UINT32 last_ms = 0u;
+    if (ReadHwMonU32("touch.last_active_ms", &last_ms)) in.touch_last_active_ms = last_ms;
+
+    UINT32 cap = 0u;
+    if (ReadHwMonU32("perf.cap.gpu_mhz", &cap)) in.perf_cap_mhz = cap;
+    UINT32 gpu_mc = 0u;
+    if (ReadHwMonU32("sensor.tsens.gpu", &gpu_mc)) in.tsens_gpu_mc = gpu_mc;
+
+    const UINT32 target = dcvs::Step(st, in);
+    const UINT32 top = dcvs::AllowedTop(*st, in.perf_cap_mhz);
+    __atomic_store_n(&dcvs::gDcvsTopPerf, top, __ATOMIC_RELEASE);
+
+    if (target == st->perf_index) return;
+    const UINT32 prev = st->perf_index;
+    const Result r = dev->SetGpuPerfIndex(target);
+    if (r == Result::Ok) {
+        dcvs::OnSwitchOk(st, target);
+        __atomic_store_n(&dcvs::gCurPerfIndex, target, __ATOMIC_RELEASE);
+        __atomic_store_n(&dcvs::gCurFreqMhz, dcvs::OppMhz(target), __ATOMIC_RELEASE);
+        __atomic_add_fetch(&dcvs::gDcvsSwitches, 1ull, __ATOMIC_RELAXED);
+        LOG_DEBUG(TAG_GPU, GPU_PUBLISH, "dcvs: perf %u -> %u (%u MHz)\n",
+                  prev, target, dcvs::OppMhz(target));
+        return;
+    }
+
+    __atomic_add_fetch(&dcvs::gDcvsErrs, 1ull, __ATOMIC_RELAXED);
+    const BOOL fused = dcvs::OnSwitchError(st);
+    LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+              "dcvs: switch perf=%u failed: %s (streak=%u/%u)\n",
+              target, ResultName(r), st->err_streak, st->fuse_threshold);
+    if (!fused) return;
+
+    __atomic_store_n(&dcvs::gDcvsFused, 1u, __ATOMIC_RELEASE);
+    LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+              "dcvs: consecutive failures exceeded threshold; fusing to fixed 670 MHz\n");
+    const UINT32 actual = __atomic_load_n(&dcvs::gCurPerfIndex, __ATOMIC_RELAXED);
+    if (actual != dcvs::kTopPerf) {
+        const Result rr = dev->SetGpuPerfIndex(dcvs::kTopPerf);
+        if (rr == Result::Ok) {
+            dcvs::OnSwitchOk(st, dcvs::kTopPerf);
+            __atomic_store_n(&dcvs::gCurPerfIndex, dcvs::kTopPerf, __ATOMIC_RELEASE);
+            __atomic_store_n(&dcvs::gCurFreqMhz, dcvs::OppMhz(dcvs::kTopPerf), __ATOMIC_RELEASE);
+            __atomic_add_fetch(&dcvs::gDcvsSwitches, 1ull, __ATOMIC_RELAXED);
+            LOG_INFO(TAG_GPU, GPU_PUBLISH, "dcvs: restored 670 MHz and stopped\n");
+        } else {
+            __atomic_add_fetch(&dcvs::gDcvsErrs, 1ull, __ATOMIC_RELAXED);
+            LOG_ERROR(TAG_GPU, GPU_PUBLISH,
+                      "dcvs: restore 670 MHz failed: %s; staying at last good perf=%u\n",
+                      ResultName(rr), actual);
+        }
+    }
+    __atomic_store_n(&gDcvsWorkerRun, 0u, __ATOMIC_RELEASE);
+}
+
+VOID GpuDcvsThread(VOID *, wait_result_t)
+{
+    dcvs::State st{};
+    st.perf_index = dcvs::ClampPerf(
+        __atomic_load_n(&dcvs::gCurPerfIndex, __ATOMIC_ACQUIRE));
+    while (__atomic_load_n(&gDcvsWorkerRun, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&dcvs::gDcvsWake, 0u, __ATOMIC_RELEASE);
+        DcvsTick(&st);
+        if (__atomic_load_n(&gDcvsWorkerRun, __ATOMIC_ACQUIRE) == 0u) break;
+        assert_wait_timeout((event_t)(UINTPTR)&dcvs::gDcvsEvent, THREAD_UNINT,
+                            kDcvsTickMs, NSEC_PER_MSEC);
+        if (__atomic_load_n(&dcvs::gDcvsWake, __ATOMIC_ACQUIRE) != 0u) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            continue;
+        }
+        (void)thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
+/* boot-arg `dagu-gpu-dcvs` 默认 0：显式 =1 才启用（单变量开关，便于回归）。 */
+VOID StartDcvsWorker()
+{
+    INT32 on = 0;
+    if (!PE_parse_boot_argn("dagu-gpu-dcvs", &on, sizeof(on)) || on != 1) {
+        LOG_DEBUG(TAG_GPU, GPU_PUBLISH, "dcvs: disabled (dagu-gpu-dcvs=%d, default 0)\n", on);
+        return;
+    }
+    if (__atomic_exchange_n(&gDcvsWorkerRun, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    thread_t worker = THREAD_NULL;
+    const kern_return_t created = kernel_thread_start(GpuDcvsThread, nullptr, &worker);
+    if (created != KERN_SUCCESS) {
+        __atomic_store_n(&gDcvsWorkerRun, 0u, __ATOMIC_RELEASE);
+        LOG_ERROR(TAG_GPU, GPU_PUBLISH, "dcvs: worker refused rc=%d\n", (INT32)created);
+        return;
+    }
+    thread_deallocate(worker);
+    LOG_INFO(TAG_GPU, GPU_PUBLISH,
+             "dcvs: worker started (idle=%llu ms, tick=%u ms, OPP 305/400/442/490/525/587/670 MHz)\n",
+             (unsigned long long)(dcvs::kIdleTimerNs / 1000000ull), kDcvsTickMs);
 }
 
 } // namespace
@@ -1779,6 +1934,8 @@ Result PublishAccelerator(GpuDevice *device)
      * 每一次 CP_CACHE_FLUSH_TS 中断都会把它唤醒，把 scoped cache 维护和状态页
      * 更新在几十微秒内做完（WaitFence 因此几乎总是走 0 µs 快路径）。 */
     StartV116RetireWorker();
+    /* GAP-15：DCVS 后台线程（仅 dagu-gpu-dcvs=1 启动；默认 0）。 */
+    StartDcvsWorker();
 
     /* GPU addon 的写入/挂载结果（kern_exec.c 里的全局计数器，非 static，可直接读）。
      * 这是"addon 到底装没装上、daemons 挂没挂上"的唯一现成证据：
@@ -1857,9 +2014,17 @@ extern "C" void dagu_gpu_get_monitor_stats(uint32_t *active, uint32_t *req_mhz,
     }
 
     const dagu_gpu::GpuPlatformData &d = dev->Data();
-    const UINT32 perf = (d.perf_index >= 1u && d.perf_index <= 7u) ? d.perf_index : 7u;
-    if (req_mhz && perf < d.gfx_count) {
-        *req_mhz = d.gfx[perf].freq_khz / 1000u;
+    if (req_mhz) {
+        /* GAP-15：暴露运行期真实当前频率（DCVS 成功切频后同步更新；未启用时恒为
+         * 启动顶档 670 MHz）。与 OPP 表同源，441.6 MHz 显示为 442。 */
+        const UINT32 cur_mhz =
+            __atomic_load_n(&dagu_gpu::dcvs::gCurFreqMhz, __ATOMIC_RELAXED);
+        if (cur_mhz != 0u) {
+            *req_mhz = cur_mhz;
+        } else {
+            const UINT32 perf = (d.perf_index >= 1u && d.perf_index <= 7u) ? d.perf_index : 7u;
+            if (perf < d.gfx_count) *req_mhz = d.gfx[perf].freq_khz / 1000u;
+        }
     }
 
     /* A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_0_L/H (a6xx_reg.h:1016-1017: 0x1F844/0x1F845).
@@ -2163,6 +2328,24 @@ BOOL GpuNodeBusyTicks(VOID *, UINT64 *out)
     return true;
 }
 
+BOOL GpuNodeDcvsSwitches(VOID *, UINT64 *out)
+{
+    *out = __atomic_load_n(&dagu_gpu::dcvs::gDcvsSwitches, __ATOMIC_RELAXED);
+    return true;
+}
+
+BOOL GpuNodeDcvsErrs(VOID *, UINT64 *out)
+{
+    *out = __atomic_load_n(&dagu_gpu::dcvs::gDcvsErrs, __ATOMIC_RELAXED);
+    return true;
+}
+
+BOOL GpuNodeDcvsFused(VOID *, UINT64 *out)
+{
+    *out = __atomic_load_n(&dagu_gpu::dcvs::gDcvsFused, __ATOMIC_RELAXED);
+    return true;
+}
+
 BOOL GpuNodeIrqCount(VOID *, UINT64 *out)
 {
     uint32_t count = 0;
@@ -2195,6 +2378,9 @@ void RegisterGpuNodes()
         {"gpu.errors", "", HW_MON_LVL_BASIC, &GpuNodeErrs},
         {"gpu.fences", "", HW_MON_LVL_DETAIL, &GpuNodeFences},
         {"gpu.irq_count", "", HW_MON_LVL_DETAIL, &GpuNodeIrqCount},
+        {"gpu.dcvs_switches", "", HW_MON_LVL_DETAIL, &GpuNodeDcvsSwitches},
+        {"gpu.dcvs_errs", "", HW_MON_LVL_DETAIL, &GpuNodeDcvsErrs},
+        {"gpu.dcvs_fused", "", HW_MON_LVL_DETAIL, &GpuNodeDcvsFused},
         {"gpu.busy_ticks", "tick", HW_MON_LVL_DEBUG, &GpuNodeBusyTicks},
     };
     (void)hw_mon_register_str("gpu.model", "gpu", "", HW_MON_LVL_BASIC, "Adreno 650");

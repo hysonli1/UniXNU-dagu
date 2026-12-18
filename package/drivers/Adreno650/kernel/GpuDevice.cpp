@@ -263,6 +263,12 @@ Result GpuDevice::StartEngine()
     return Result::Ok;
 }
 
+Result GpuDevice::SetGpuPerfIndex(UINT32 perf_index)
+{
+    if (!probed_ || !gmu_) return Result::Argument;
+    return gmu_->SetGxPerfIndex(perf_index);
+}
+
 VOID GpuDevice::Stop()
 {
     published_ = false;

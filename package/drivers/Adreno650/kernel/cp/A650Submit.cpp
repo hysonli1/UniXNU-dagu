@@ -6,6 +6,7 @@
 #include "A650Layout.h"
 #include "A650Pm4.h"
 #include "A650Regs.h"
+#include "A650DcvsCore.h"
 #include "debug/DebugUtil.h"
 #include "debug/DebugTrace.h"
 #ifdef DAGU_GPU_KERNEL
@@ -91,6 +92,20 @@ bool FenceSleepOnce(const volatile UINT32 *fence, UINT32 seq, UINT32 slice_us)
     return *fence >= seq;
 }
 #endif
+/* GAP-15：提交成功路径（锁外）只做两件零阻塞的事——无锁原子写时间戳；
+ * 若当前生效档低于热控允许顶档，置唤醒令牌并 thread_wakeup 唤醒 DCVS 线程。
+ * 绝不在 CP ring/dispatch 锁内调用，也不发送任何 HFI 消息（HFI 只在后台线程）。 */
+VOID DcvsNoteSubmit(UINT64 now_ns)
+{
+    dcvs::NoteSubmit(now_ns);
+    if (dcvs::BoostNeeded()) {
+        dcvs::RequestWake();
+#ifdef DAGU_GPU_KERNEL
+        thread_wakeup((event_t)(UINTPTR)&dcvs::gDcvsEvent);
+#endif
+    }
+}
+
 } // namespace
 
 UINT32 FenceSleepUs()
@@ -680,6 +695,8 @@ Result A650Cp::SubmitIbsVm(UINT32 vm, const UINT64 *iovas, const UINT32 *bytes, 
             return r;
         }
         if (fence_out) *fence_out = seq;
+        /* 入环+WPTR 已成功且 dispatch/ring 锁都已释放：此时才记 DCVS 时间戳并唤醒。 */
+        DcvsNoteSubmit(NowNs());
         if (async_) {
             /* M5：真正异步 —— **不调用 WaitFence(seq)**。客户端拿到 fence_out 后按自己的
              * 节奏等（Turnip 在 vkQueueSubmit 尾部、显示端只查 FenceProgress）。
@@ -757,6 +774,8 @@ Result A650Cp::SubmitIbsVm(UINT32 vm, const UINT64 *iovas, const UINT32 *bytes, 
      * 它已经等到 CP 消费（rptr 追上 wptr），所以这一步是安全的。 */
     __atomic_store_n(&issued_seq_, seq, __ATOMIC_RELEASE);
     if (fence_out) *fence_out = seq;
+    /* 降级路径同样在 DispatchUnlock 之后：只写时间戳+唤醒，不碰 HFI。 */
+    DcvsNoteSubmit(NowNs());
     const Result wr = WaitFence(seq);
     TRACE_SPAN_END(tSubmit, TAG_GPU, GPU_CP, 0x34u, (UINT64)seq);
     return wr;

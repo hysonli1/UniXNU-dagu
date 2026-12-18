@@ -33,6 +33,9 @@ public:
     virtual Result LoadAndStartHfi() = 0;
     virtual Result ColdStart() = 0;
     virtual Result PowerGx(UINT32 perf_index) = 0;
+    /* 运行期纯 HFI msg 30（GX_BW_PERF_VOTE）投票：不做 OOB/GX 上电握手，
+     * 由持有 GMU HFI 的后台线程在独立锁下串行调用；缺省 Unsupported。 */
+    virtual Result SetGxPerfIndex(UINT32 perf_index) { (void)perf_index; return Result::Unsupported; }
     virtual VOID Reset() = 0;
 };
 

@@ -55,7 +55,11 @@ public:
     Result LoadAndStartHfi() override;
     Result ColdStart() override { return StartColdBoot(); }
     Result PowerGx(UINT32 perf_index) override;
-    VOID Reset() override { dev_ = {}; configured_ = false; }
+    /* GAP-15：运行期换频只发 HFI msg 30 {ack=1, perf_index, ddr_vote} 并等 HFI ACK；
+     * 不走 OOB 握手（GX 已上电后再等 OOB ack 永远不到，房 fix149 陷阱）。独立
+     * hfi_lock_ 串行，只在 DCVS 后台线程调用，绝不在 ISR / SubmitIbs / CP 锁内调用。 */
+    Result SetGxPerfIndex(UINT32 perf_index) override;
+    VOID Reset() override { dev_ = {}; configured_ = false; hfi_started_ = false; }
 
     /* kit callback helpers */
     UINT32 IoRead(Window w, UINT32 offset) { return io_.Read(w, offset); }
@@ -79,6 +83,7 @@ private:
     VOID   ResetAfterFailure();
     Result PlanBlocks();
     VOID   DumpSmmuFault();
+    Result SendHfiMsg30(UINT32 perf_index, UINT32 *fw_error);
 
     /* kit 的 HFI 服务接口是 C 函数指针，cookie 一律传 this。 */
     static int HfiNow(void *cookie, uint64_t *now);
@@ -105,6 +110,8 @@ private:
     BOOL   hfi_started_ = false;
     AdrenoHfiStartupResult protocol_{};
     UINT32 protocol_status_ = 0;
+    /* 独立于 CP ring/dispatch 锁的 HFI 串行锁（void* = IOLock*，只在 kernel 分配）。 */
+    void  *hfi_lock_ = nullptr;
 };
 
 } // namespace dagu_gpu
