@@ -114,6 +114,51 @@ INT32 dagu_slpi_get_state(DaguSlpiProbeState *out)
     return DaguSlpiOk;
 }
 
+/* S3-FastRPC Wave 1B's four bridge entry points have no host form either: every one of them is
+ * the SMEM GLINK FIFO pair. A build that links this TU on a host still answers "no hardware
+ * half" instead of leaving the symbols undefined, so the FastRPC engine's own stubs and this
+ * file can be linked together without a duplicate or a missing symbol. */
+INT32 dagu_slpi_ensure_booted(VOID)
+{
+    return DaguSlpiNoKernel;
+}
+
+QcomGlinkChannel *dagu_slpi_glink_open_fastrpc(QcomGlinkClient client, UINT8 *intentBuf,
+                                               UINT32 intentSize, UINT32 intentCount)
+{
+    (VOID)client;
+    (VOID)intentBuf;
+    (VOID)intentSize;
+    (VOID)intentCount;
+    return nullptr;
+}
+
+INT32 dagu_slpi_glink_send_fastrpc(const UINT8 *data, UINT32 len)
+{
+    (VOID)data;
+    (VOID)len;
+    return DaguSlpiNoKernel;
+}
+
+INT32 dagu_slpi_glink_poll(VOID)
+{
+    return DaguSlpiNoKernel;
+}
+
+VOID dagu_slpi_glink_fastrpc_diag(QcomGlinkStats *statsOut, UINT32 *lcidOut, UINT32 *rcidOut,
+                                 UINT32 *unkOpensOut, CHAR8 *unkNamesOut, UINTN unkNamesCap)
+{
+    if (statsOut != 0) {
+        UINT8 *p = (UINT8 *)statsOut;
+        UINTN i;
+        for (i = 0u; i < sizeof(*statsOut); ++i) p[i] = 0u;
+    }
+    if (lcidOut != 0) *lcidOut = 0u;
+    if (rcidOut != 0) *rcidOut = 0u;
+    if (unkOpensOut != 0) *unkOpensOut = 0u;
+    if (unkNamesOut != 0 && unkNamesCap != 0u) unkNamesOut[0] = '\0';
+}
+
 #else /* DAGU_SLPI_KERNEL */
 
 #include "scm/QcomScm.h"   /* package/soc/Qcom/scm: SMC ids and the IPCC doorbell registers */
@@ -122,6 +167,7 @@ INT32 dagu_slpi_get_state(DaguSlpiProbeState *out)
 #include "ipc/QcomSmem.h"  /* SMEM TOC/partition/item reader */
 #include "ipc/QcomSmp2p.h" /* the SMP2P item layout */
 #include "ipc/QcomGlink.h" /* the GLINK transport */
+#include "ipc/QcomFastRpc.h" /* QCOM_FASTRPC_GLINK_CHANNEL: the second channel's name */
 #include "ipc/QcomQmp.h"   /* the AOSS mailbox */
 #include "ipc/QcomSee.h"   /* the pure-integer SEE/QMI codec (S3-1) */
 #include "rpmh/DaguRpmh.h" /* the ARC rail survey (read-only; see the header comment) */
@@ -228,6 +274,16 @@ VOID cleanToPoc(const VOID *p, UINTN bytes)
  * The record, and the two latches around it
  * ------------------------------------------------------------------------------------------- */
 DaguSlpiProbeState gState = {};
+
+/* The record the round in flight is filling, in .bss instead of on a stack.
+ *
+ * DaguSlpiProbeState is 1,808 bytes. On the kernel stack it was the single largest contributor
+ * to the 16 KiB XNU thread-stack overflow that panicked inside `step 6: qcomPasLoad()`
+ * (probeThread 2,240 B + probeRun 1,888 B + FrRun 1,408 B + the FAT pair 8,592 B). It is
+ * private to whichever round holds gBusy -- the two starters exchange a CAS on gBusy before
+ * they touch it, and probeRun()/seeRun() are the only users -- so one file-scope record is
+ * exactly as safe as one stack record, and the frame drops to nothing. */
+DaguSlpiProbeState gWorkState = {};
 /* The record the round currently in flight is filling. probeLocked() works on a *local* copy of
  * the record and publishes it with `gState = state` when it returns, but glinkReceive() runs
  * inside qcom_glink_poll() *during* the round -- without this pointer every QRTR frame it
@@ -621,7 +677,11 @@ INT32 pasAllocMeta(VOID *context, UINT64 bytes, UINT64 *paOut, VOID **vaOut)
         kernel_task,
         static_cast<IOOptionBits>(kIODirectionInOut) |
             static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-        (IOByteCount)bytes, 0xFFFFFFF000ULL);
+        /* 0xFFFFF000ULL, not 0xFFFFFFF000ULL: the FastRPC/DSP side addresses this buffer with a
+         * 32-bit device address, and the dagu DMA rule is a strict < 4 GiB window. A 40-bit mask
+         * would let the allocator hand back an address above 4 GiB that the DSP can never
+         * translate or reach through the bypass SID. */
+        (IOByteCount)bytes, 0xFFFFF000ULL);
     if (!descriptor || descriptor->prepare() != kIOReturnSuccess) {
         if (descriptor) descriptor->release();
         LOG_ERROR(TAG_SENSOR, SENSOR_SLPI, "metadata buffer %llu B alloc failed\n",
@@ -824,6 +884,72 @@ VOID glinkState(VOID *context, QcomGlinkChannel *channel, UINT8 up)
     gChannelUp = up ? 1u : 0u;
 }
 
+/* ---- S3-FastRPC Wave 1B: the shared-link gate ---------------------------------------------
+ *
+ * One QcomGlink, two channels ("IPCRTR" for QRTR/SEE and "fastrpcglink-apps-dsp" for FastRPC), so
+ * every open / poll / send on the link runs under this gate. It is a home-grown atomic spin lock
+ * rather than an IOLock/IOSimpleLock for two reasons:
+ *
+ *   - it must be reentrant for the same thread, because qcom_glink_poll() calls glinkReceive(),
+ *     which may answer on the spot (seeSendResumeTxOnce's one qcom_glink_send), and a
+ *     non-recursive lock would deadlock against itself inside the receive callback;
+ *   - it must never allocate or sleep to acquire: the FastRPC engine and a `sensor.slpi see`
+ *     round both take it from kernel threads, and IOLockAlloc()/lck_mutex_alloc() would need a
+ *     lazy allocation race this file does not want.
+ *
+ * The discipline that makes a spin lock safe here: no IOSleep, and nothing that can sleep, while
+ * the gate is held. glinkSend() therefore takes it per attempt and drops it before its 1 ms
+ * retry sleep, and every critical section is one bounded FIFO drain long (qcom_glink_poll never
+ * waits). A nested take from the owning thread only bumps the depth, so no self-deadlock.
+ * ------------------------------------------------------------------------------------------- */
+volatile UINT32 gLinkGate = 0u;
+void *gLinkOwner = nullptr;
+UINT32 gLinkDepth = 0u;
+/* Set by probeLocked() once qcom_glink_init() has bound the SMEM FIFOs, so the FastRPC side can
+ * tell "the link exists" from "the SLPI is merely booted". */
+volatile UINT32 gLinkReady = 0u;
+QcomGlinkChannel *gFastRpcChannel = nullptr;
+
+BOOL linkTake(VOID)
+{
+    void *self = (void *)current_thread();
+    UINT32 spin;
+
+    if (__atomic_load_n(&gLinkOwner, __ATOMIC_ACQUIRE) == self) {
+        gLinkDepth++;
+        return FALSE;
+    }
+    for (spin = 0u;; ++spin) {
+        if (__atomic_exchange_n(&gLinkGate, 1u, __ATOMIC_ACQUIRE) == 0u) break;
+        /* Bounded, sleep-free backoff: the holder is another kernel thread inside one
+         * qcom_glink_poll() pass or one qcom_glink_send(). */
+        __asm__ volatile("yield" ::: "memory");
+        if ((spin & 0x3FFu) == 0x3FFu) IODelay(20u);
+    }
+    __atomic_store_n(&gLinkOwner, self, __ATOMIC_RELEASE);
+    gLinkDepth = 1u;
+    return TRUE;
+}
+
+VOID linkDrop(BOOL taken)
+{
+    if (gLinkDepth == 0u) return;
+    gLinkDepth--;
+    if (gLinkDepth != 0u) return;
+    __atomic_store_n(&gLinkOwner, nullptr, __ATOMIC_RELEASE);
+    if (taken) __atomic_store_n(&gLinkGate, 0u, __ATOMIC_RELEASE);
+}
+
+/* How many remote OPENs are parked waiting for a local qcom_glink_channel(). */
+UINT32 parkedRemote(VOID)
+{
+    UINT32 i;
+    UINT32 n = 0u;
+    for (i = 0u; i < QCOM_GLINK_MAX_PENDING_REMOTE; ++i)
+        if (gLink.pending_remote[i].valid) n++;
+    return n;
+}
+
 /* S3-1 Wave 2: one decoded QRTR DATA body (a QMI message). Declared here because the GLINK
  * receive callback below consumes it and the body is defined further down, next to the other
  * SEE helpers that need glinkSend()/pump(). */
@@ -925,11 +1051,18 @@ INT32 glinkService(VOID)
         smemItem((UINT16)DAGU_SLPI_GLINK_ITEM_RX, &offset, &size) == QcomSmemOk &&
         size >= DAGU_SLPI_GLINK_RX_MIN) {
         DaguSlpiProbeState *st = activeState();
+        BOOL took = linkTake();
         st->smemGlinkRxOff = offset;
         st->smemGlinkRxSize = size;
         qcom_glink_set_rx(&gLink, gSmemWindow.va + offset, size);
+        linkDrop(took);
     }
-    return qcom_glink_poll(&gLink);
+    {
+        BOOL took = linkTake();
+        const INT32 rc = qcom_glink_poll(&gLink);
+        linkDrop(took);
+        return rc;
+    }
 }
 
 INT32 glinkSend(const UINT8 *frame, UINT32 bytes)
@@ -938,7 +1071,9 @@ INT32 glinkSend(const UINT8 *frame, UINT32 bytes)
 
     if (!gChannel || gChannelUp == 0u) return QcomGlinkNotOpen;
     for (tries = 0; tries < 20u; ++tries) {
+        BOOL took = linkTake();
         const INT32 rc = qcom_glink_send(&gLink, gChannel, frame, bytes);
+        linkDrop(took);
         if (rc == QcomGlinkOk || rc != QcomGlinkAgain) return rc;
         (VOID)glinkService();
         IOSleep(1);
@@ -1476,7 +1611,7 @@ VOID handleSeeQmi(UINT32 dstPort, const UINT8 *payload, UINT32 size)
 /* The SEE round itself, on a live GLINK "IPCRTR" channel. `st` is the record being filled and
  * is also the one glinkReceive() writes through activeState(), so an answer that arrives inside
  * a pump() lands in the same place as one that arrives between two of them. */
-INT32 seeLocked(DaguSlpiProbeState *st)
+__attribute__((noinline)) INT32 seeLocked(DaguSlpiProbeState *st)
 {
     UINT32 node = 0u;
     UINT32 port = 0u;
@@ -1941,7 +2076,7 @@ VOID resetObservation(DaguSlpiProbeState *out)
     out->rpmhLmxVote = 0u;
 }
 
-INT32 probeLocked(DaguSlpiProbeState *out)
+__attribute__((noinline)) INT32 probeLocked(DaguSlpiProbeState *out)
 {
     const BOOL dryRun = out->dryRun != 0u;
     const BOOL booted = __atomic_load_n(&gBooted, __ATOMIC_ACQUIRE) != 0u;
@@ -2156,12 +2291,39 @@ INT32 probeLocked(DaguSlpiProbeState *out)
             return DaguSlpiNoGlink;
         }
 
+        /* S3-FastRPC Wave 1B: never re-init a live link. The FastRPC engine's second channel
+         * rides this same QcomGlink, and zeroing the four SMEM descriptor words under it would
+         * strand both channels (`qcom_glink_init` also resets our tx head). A repeated round --
+         * `sensor.slpi see` while FastRPC is serving -- only re-observes. */
+        if ((__atomic_load_n(&gLinkReady, __ATOMIC_ACQUIRE) != 0u) && (gChannel != nullptr)) {
+            LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "step 9: glink already live, keeping both channels\n");
+            out->glinkOpened = true;
+            {
+                QcomGlinkStats stats = {};
+                qcom_glink_stats(&gLink, gChannel, &stats);
+                out->glinkVersionAcked = stats.version_acked;
+                out->glinkOpenAcked = stats.open_acked;
+                out->glinkRemoteOpen = stats.remote_open;
+                out->glinkUp = stats.up;
+                out->glinkLcid = gChannel->lcid;
+                out->glinkRcid = gChannel->rcid;
+                out->glinkTxPackets = stats.tx_packets;
+                out->glinkRxPackets = stats.rx_packets;
+            }
+            out->stage = DaguSlpiStageGlink;
+            goto glink_ready;
+        }
+
         desc = reinterpret_cast<volatile UINT32 *>(gSmemWindow.va + out->smemGlinkDescOff);
-        desc[0] = 0u;
-        desc[1] = 0u;
-        desc[2] = 0u;
-        desc[3] = 0u;
-        __asm__ volatile("dsb sy" ::: "memory");
+        {
+            BOOL took = linkTake();
+            desc[0] = 0u;
+            desc[1] = 0u;
+            desc[2] = 0u;
+            desc[3] = 0u;
+            __asm__ volatile("dsb sy" ::: "memory");
+            linkDrop(took);
+        }
 
         tx.head = &desc[1];
         tx.tail = &desc[0];
@@ -2171,11 +2333,15 @@ INT32 probeLocked(DaguSlpiProbeState *out)
         rx.tail = &desc[2];
         rx.data = nullptr;
         rx.length = 0u;
-        qcom_glink_init(&gLink, tx, rx, glinkKick, nullptr);
-        gChannel = qcom_glink_channel(&gLink, DAGU_SLPI_GLINK_CHANNEL,
-                                      DAGU_SLPI_GLINK_INTENT_BYTES,
-                                      DAGU_SLPI_GLINK_INTENT_COUNT, gIntentStorage, &client,
-                                      nullptr, 1u);
+        {
+            BOOL took = linkTake();
+            qcom_glink_init(&gLink, tx, rx, glinkKick, nullptr);
+            gChannel = qcom_glink_channel(&gLink, DAGU_SLPI_GLINK_CHANNEL,
+                                          DAGU_SLPI_GLINK_INTENT_BYTES,
+                                          DAGU_SLPI_GLINK_INTENT_COUNT, gIntentStorage, &client,
+                                          nullptr, 1u);
+            linkDrop(took);
+        }
         if (!gChannel) {
             out->verdict = dagu_slpi_verdict(out);
             out->elapsedMs = (UINT32)(nowMs() - startedMs);
@@ -2184,7 +2350,9 @@ INT32 probeLocked(DaguSlpiProbeState *out)
             return DaguSlpiNoGlink;
         }
         out->glinkOpened = true;
+        __atomic_store_n(&gLinkReady, 1u, __ATOMIC_RELEASE);
 
+    glink_ready:
         {
             const UINT32 opened = nowMs();
             for (;;) {
@@ -2208,6 +2376,13 @@ INT32 probeLocked(DaguSlpiProbeState *out)
                  (unsigned)out->glinkUp, (unsigned)out->glinkVersionAcked,
                  (unsigned)out->glinkOpenAcked, (unsigned)out->glinkRemoteOpen,
                  (unsigned)out->glinkLcid, (unsigned)out->glinkRcid);
+        /* The DSP opens every channel it serves in one burst right after VERSION_ACK, so this
+         * line is the channel table of the whole subsystem: anything listed here was opened
+         * before we registered it and is now parked in pending_remote[] until the owner claims
+         * it (`unk=` is the same counter the status line prints as `iref`-style evidence). */
+        LOG_INFO(TAG_SENSOR, SENSOR_SLPI,
+                 "glink %s: unknown_opens=%u parked=%u names=\"%s\"\n", DAGU_SLPI_GLINK_CHANNEL,
+                 (unsigned)gLink.unknown_opens, (unsigned)parkedRemote(), gLink.unknown_names);
     }
 
     /* ---- 10. the first QRTR frames ---- */
@@ -2263,28 +2438,33 @@ INT32 probeLocked(DaguSlpiProbeState *out)
  * PAS_AUTH_AND_RESET over a running SLPI is refused by the secure world, so a repeated round
  * re-observes the live link instead of resetting it. A dryrun never touches that latch and
  * never runs a PAS step. */
-INT32 probeRun(BOOL dryRun)
+/* noinline is load-bearing, not cosmetic: when probeRun() was inlined into probeThread() the
+ * 1,808-byte record came with it and the thread frame became 2,240 B on a 16 KiB stack. Kept as
+ * its own function, both frames stay under a few hundred bytes and the record lives in .bss. */
+__attribute__((noinline)) INT32 probeRun(BOOL dryRun)
 {
-    DaguSlpiProbeState state;
+    DaguSlpiProbeState *state = &gWorkState;
     const BOOL booted = __atomic_load_n(&gBooted, __ATOMIC_ACQUIRE) != 0u;
     INT32 rc;
 
-    dagu_slpi_state_init(&state);
-    state.dryRun = dryRun ? TRUE : FALSE;
+    /* Take the latch BEFORE touching the record: it is file-scope now, so a caller that lost
+     * the CAS must not have zeroed it first (that would erase a round in flight). */
     if (__atomic_exchange_n(&gBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return DaguSlpiBusy;
+    dagu_slpi_state_init(state);
+    state->dryRun = dryRun ? TRUE : FALSE;
 
     if (booted && !dryRun) {
         /* Keep the boot instruments of the completed round, re-observe the live link. */
-        state = gState;
-        resetObservation(&state);
-        state.dryRun = FALSE;
+        *state = gState;
+        resetObservation(state);
+        state->dryRun = FALSE;
     }
-    /* Publish the local record while the round runs: the GLINK receive callback writes through
+    /* Publish the record while the round runs: the GLINK receive callback writes through
      * activeState() and would otherwise be erased by the assignment below. */
-    __atomic_store_n(&gActiveState, &state, __ATOMIC_RELEASE);
-    rc = probeLocked(&state);
+    __atomic_store_n(&gActiveState, state, __ATOMIC_RELEASE);
+    rc = probeLocked(state);
     __atomic_store_n(&gActiveState, nullptr, __ATOMIC_RELEASE);
-    gState = state;
+    gState = *state;
     __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
     return rc;
 }
@@ -2292,9 +2472,9 @@ INT32 probeRun(BOOL dryRun)
 /* One SEE round, whichever way it is entered: boot/re-observe if there is no live channel, then
  * the SEE steps. Shares gBusy with probeRun(), so a console-typed `see` can never race a
  * boot-time round, and publishes the record through gActiveState() for glinkReceive(). */
-INT32 seeRun(VOID)
+__attribute__((noinline)) INT32 seeRun(VOID)
 {
-    DaguSlpiProbeState state;
+    DaguSlpiProbeState *state = &gWorkState;
     const BOOL booted = __atomic_load_n(&gBooted, __ATOMIC_ACQUIRE) != 0u;
     INT32 rc;
 
@@ -2303,33 +2483,33 @@ INT32 seeRun(VOID)
     /* A reused record keeps S3-0's boot evidence (that is still true); only the SEE group is
      * cleared. A first-ever round starts from a zeroed record. */
     if (booted) {
-        state = gState;
+        *state = gState;
     } else {
-        dagu_slpi_state_init(&state);
+        dagu_slpi_state_init(state);
     }
-    state.dryRun = FALSE;
-    seeResetState(&state);
-    __atomic_store_n(&gActiveState, &state, __ATOMIC_RELEASE);
+    state->dryRun = FALSE;
+    seeResetState(state);
+    __atomic_store_n(&gActiveState, state, __ATOMIC_RELEASE);
 
     if (!booted || __atomic_load_n(&gChannelUp, __ATOMIC_ACQUIRE) == 0u) {
         /* Cold boot, or the channel that was up went away: the S3-0 round is what brings the
          * transport back, and it also re-fills the service directory Step A reads. */
         LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "see: %s, running the boot round first\n",
                  booted ? "glink is down" : "no boot yet");
-        if (booted) resetObservation(&state);
-        rc = probeLocked(&state);
+        if (booted) resetObservation(state);
+        rc = probeLocked(state);
     } else {
         LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "see: reusing glink %s up=%u node=%u svc=%u\n",
-                 DAGU_SLPI_GLINK_CHANNEL, (unsigned)state.glinkUp, (unsigned)state.remoteNode,
-                 (unsigned)state.serviceCount);
+                 DAGU_SLPI_GLINK_CHANNEL, (unsigned)state->glinkUp,
+                 (unsigned)state->remoteNode, (unsigned)state->serviceCount);
         rc = 0;
     }
-    if (rc == 0) rc = seeLocked(&state);
+    if (rc == 0) rc = seeLocked(state);
 
-    state.seeRan = TRUE;
-    state.seeRc = rc;
+    state->seeRan = TRUE;
+    state->seeRc = rc;
     __atomic_store_n(&gActiveState, nullptr, __ATOMIC_RELEASE);
-    gState = state;
+    gState = *state;
     __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
     LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "see round finished rc=%d\n", (int)rc);
     return rc;
@@ -2355,6 +2535,138 @@ VOID probeThread(VOID *arg, wait_result_t waitResult)
 }
 
 } /* namespace */
+
+/* ---------------------------------------------------------------------------------------------
+ * S3-FastRPC Wave 1B: the shared-GLINK bridge
+ *
+ * These four are the whole contract between the FastRPC engine (qcom/slpi/fastrpc) and the one
+ * link this file owns. Each one is a thin, gate-wrapped call: the policy (when to boot, what to
+ * open, how to retry) belongs to the engine, and the transport discipline (the gate, the SMEM
+ * FIFO binding, the doorbell) belongs here.
+ * ------------------------------------------------------------------------------------------- */
+
+/* Boots the SLPI through the S3-0 round when it is not up, then answers whether a usable GLINK
+ * link with the "IPCRTR" channel exists. A round already in flight (a `sensor.slpi see` on the
+ * console) is waited out rather than raced: the boot latch is one-shot per boot, so the caller
+ * simply arrives a few hundred milliseconds later. */
+INT32 dagu_slpi_ensure_booted(VOID)
+{
+    UINT32 attempt;
+
+    for (attempt = 0u; attempt < 240u; ++attempt) {
+        const BOOL live = (__atomic_load_n(&gBooted, __ATOMIC_ACQUIRE) != 0u) &&
+                          (__atomic_load_n(&gLinkReady, __ATOMIC_ACQUIRE) != 0u) &&
+                          (gChannel != nullptr);
+        INT32 rc;
+
+        if (live) return DaguSlpiOk;
+        rc = probeRun(FALSE);
+        if (rc == DaguSlpiBusy) {
+            IOSleep(250);
+            continue;
+        }
+        if (rc != DaguSlpiOk) {
+            LOG_ERROR(TAG_SENSOR, SENSOR_SLPI, "fastrpc bridge: boot rc=%d\n", (int)rc);
+            return rc;
+        }
+        if ((__atomic_load_n(&gLinkReady, __ATOMIC_ACQUIRE) != 0u) && (gChannel != nullptr)) {
+            return DaguSlpiOk;
+        }
+        /* The round completed but the channel never came up: a second round would only repeat
+         * the same 12 s, so say so once. */
+        LOG_ERROR(TAG_SENSOR, SENSOR_SLPI, "fastrpc bridge: no glink %s after boot\n",
+                  DAGU_SLPI_GLINK_CHANNEL);
+        return DaguSlpiNoGlink;
+    }
+    return DaguSlpiBusy;
+}
+
+QcomGlinkChannel *dagu_slpi_glink_open_fastrpc(QcomGlinkClient client, UINT8 *intentBuf,
+                                               UINT32 intentSize, UINT32 intentCount)
+{
+    QcomGlinkChannel *channel;
+    BOOL took;
+
+    if (gFastRpcChannel != nullptr) return gFastRpcChannel;   /* idempotent */
+    if ((__atomic_load_n(&gLinkReady, __ATOMIC_ACQUIRE) == 0u) || (gChannel == nullptr)) {
+        if (dagu_slpi_ensure_booted() != DaguSlpiOk) return nullptr;
+    }
+    if ((__atomic_load_n(&gLinkReady, __ATOMIC_ACQUIRE) == 0u) || (gChannel == nullptr)) {
+        return nullptr;
+    }
+    took = linkTake();
+    channel = qcom_glink_channel(&gLink, QCOM_FASTRPC_GLINK_CHANNEL, intentSize, intentCount,
+                                 intentBuf, &client, nullptr, 1u);
+    linkDrop(took);
+    if (channel == nullptr) {
+        LOG_ERROR(TAG_SENSOR, SENSOR_SLPI, "fastrpc bridge: no channel slot for %s\n",
+                  QCOM_FASTRPC_GLINK_CHANNEL);
+        return nullptr;
+    }
+    gFastRpcChannel = channel;
+    LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "fastrpc bridge: %s opened (%u x %u B)\n",
+             QCOM_FASTRPC_GLINK_CHANNEL, (unsigned)intentCount, (unsigned)intentSize);
+    return channel;
+}
+
+INT32 dagu_slpi_glink_send_fastrpc(const UINT8 *data, UINT32 len)
+{
+    UINT32 tries;
+
+    if (gFastRpcChannel == nullptr) return QcomGlinkNotOpen;
+    if (__atomic_load_n(&gLinkReady, __ATOMIC_ACQUIRE) == 0u) return QcomGlinkNotOpen;
+    for (tries = 0u; tries < 20u; ++tries) {
+        BOOL took = linkTake();
+        const INT32 rc = qcom_glink_send(&gLink, gFastRpcChannel, data, len);
+        linkDrop(took);
+        if (rc == QcomGlinkOk || rc != QcomGlinkAgain) return rc;
+        /* Not now (no free remote intent / no FIFO room): service the link, then retry. The
+         * gate is dropped across the sleep on purpose -- it is a spin lock. */
+        (VOID)glinkService();
+        IOSleep(1);
+    }
+    return QcomGlinkAgain;
+}
+
+INT32 dagu_slpi_glink_poll(VOID)
+{
+    if (__atomic_load_n(&gLinkReady, __ATOMIC_ACQUIRE) == 0u) return QcomGlinkNotOpen;
+    return glinkService();
+}
+
+/* One gated snapshot for the FastRPC engine's post-claim log line. Everything it returns is
+ * copied out while the gate is held, so the caller never reads a half-updated channel. */
+VOID dagu_slpi_glink_fastrpc_diag(QcomGlinkStats *statsOut, UINT32 *lcidOut, UINT32 *rcidOut,
+                                 UINT32 *unkOpensOut, CHAR8 *unkNamesOut, UINTN unkNamesCap)
+{
+    BOOL took;
+    UINTN i;
+
+    if (statsOut != 0) {
+        UINT8 *p = (UINT8 *)statsOut;
+        for (i = 0u; i < sizeof(*statsOut); ++i) p[i] = 0u;
+    }
+    if (lcidOut != 0) *lcidOut = 0u;
+    if (rcidOut != 0) *rcidOut = 0u;
+    if (unkOpensOut != 0) *unkOpensOut = 0u;
+    if (unkNamesOut != 0 && unkNamesCap != 0u) unkNamesOut[0] = '\0';
+
+    took = linkTake();
+    if (statsOut != 0) qcom_glink_stats(&gLink, gFastRpcChannel, statsOut);
+    if (gFastRpcChannel != nullptr) {
+        if (lcidOut != 0) *lcidOut = (UINT32)gFastRpcChannel->lcid;
+        if (rcidOut != 0) *rcidOut = (UINT32)gFastRpcChannel->rcid;
+    }
+    if (unkOpensOut != 0) *unkOpensOut = gLink.unknown_opens;
+    if (unkNamesOut != 0 && unkNamesCap != 0u) {
+        for (i = 0u; i + 1u < unkNamesCap && i < (UINTN)QCOM_GLINK_UNKNOWN_NAMES; ++i) {
+            unkNamesOut[i] = gLink.unknown_names[i];
+            if (unkNamesOut[i] == '\0') break;
+        }
+        unkNamesOut[(i < unkNamesCap) ? i : (unkNamesCap - 1u)] = '\0';
+    }
+    linkDrop(took);
+}
 
 /* ---------------------------------------------------------------------------------------------
  * Public entry points

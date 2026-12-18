@@ -48,6 +48,10 @@
 /* Only the DaguAlsHidStatus POD and its one accessor -- the sink header is IOKit-free by design, so
  * the hub can include it for the status line without linking (or knowing about) the staged device. */
 #include "../sink/DaguSensorHidSink.h"
+/* S3-FastRPC Wave 1B: the status POD and the two accessor prototypes. The header is types.h-only
+ * on purpose, so the hub can print the engine's summary without linking (or knowing about) the
+ * engine itself -- see the weak definitions below. */
+#include "../qcom/slpi/fastrpc/DaguSlpiFastRpc.h"
 #include "types.h"
 #include "debug/DebugUtil.h"
 #include "hwmonitor/HWMonitor.h"
@@ -82,6 +86,21 @@ extern "C" __attribute__((weak)) BOOL dagu_slpi_probe_busy(VOID)
  * is still what the command checks before calling it. */
 extern "C" __attribute__((weak)) INT32 dagu_slpi_probe_see_async(VOID)
 {
+    return DaguSlpiNoKernel;
+}
+
+/* S3-FastRPC Wave 1B: the engine's starter and its status accessor, weak *definitions* for the
+ * same reason as the SLPI pair above -- every hosted suite links DaguSensorHub.cpp without
+ * qcom/slpi/fastrpc, and `sensor.slpi fastrpc` must answer "this build has no FastRPC engine"
+ * instead of failing to link. A real DaguSlpiFastRpc.o overrides both at link time. */
+extern "C" __attribute__((weak)) INT32 dagu_slpi_fastrpc_start(VOID)
+{
+    return DaguSlpiNoKernel;
+}
+
+extern "C" __attribute__((weak)) INT32 dagu_slpi_fastrpc_get_status(DaguSlpiFastRpcStatus *out)
+{
+    (VOID)out;
     return DaguSlpiNoKernel;
 }
 
@@ -1043,105 +1062,163 @@ static VOID EmitSlpiServices(EmitFn emit, VOID *ctx, const DaguSlpiProbeState *s
  * Nothing here touches hardware: dagu_slpi_get_state() copies the last record, so the command
  * is safe to type while a round is in flight -- a group can be one step stale, never a
  * half-formed line. */
+/* The probe record and the engine's snapshot are ~1.8 KiB and ~200 B. As locals they put the
+ * whole record on the kernel stack of the caller, and `sensor.slpi` runs on the USB CDC /
+ * usbmux thread -- the same 16 KiB class of stack that panicked inside the PAS load. This
+ * change is why EmitSlpiStatus()'s frame drops from 2,656 B to a few hundred: the console
+ * command is a single-threaded, one-at-a-time path (the hub's command dispatch is serialised),
+ * so file-scope records are exact substitutes for the stack copies. */
+DaguSlpiProbeState gSlpiStatusSnap = {};
+DaguSlpiFastRpcStatus gSlpiFastRpcSnap = {};
+/* One console line buffer, shared by the two emitters: the hub's dispatch is serialised, and a
+ * 256-byte .bss buffer is 256 bytes the USB thread's stack does not have to carry. */
+CHAR8 gSlpiLine[256] = {};
+
+/* S3-FastRPC Wave 1B: the engine's one summary line. It is printed before the probe record's
+ * early returns so `sensor.slpi` always answers "is the reverse file service up?" -- that question
+ * is independent of whether the S3-0 instrumentation ever ran, and the FastRPC engine boots the
+ * SLPI itself when it has to. */
+__attribute__((noinline)) static VOID EmitSlpiFastRpc(EmitFn emit, VOID *ctx)
+{
+    DaguSlpiFastRpcStatus *const frp = &gSlpiFastRpcSnap;
+    CHAR8 *const buf = gSlpiLine;
+
+    if (dagu_slpi_fastrpc_get_status == nullptr ||
+        dagu_slpi_fastrpc_get_status(frp) != DaguSlpiOk) {
+        emit(ctx, "[sensor] slpi: fastrpc not loaded\r\n");
+        return;
+    }
+    if (frp->stage == DAGU_SLPI_FASTRPC_STAGE_IDLE && frp->running == 0u) {
+        emit(ctx, "[sensor] slpi: fastrpc idle (sensor.slpi fastrpc)\r\n");
+        return;
+    }
+    (VOID)snprintf(buf, sizeof(gSlpiLine),
+                   "[sensor] slpi: fastrpc up=%u attach=%d/%d lis=%u next2=%u opens=%u reads=%u"
+                   " writes=%u errs=%u last=\"%s\"\r\n",
+                   (UINT32)frp->up, (INT32)frp->attachRc, (INT32)frp->attachRetval,
+                   (UINT32)frp->lisHandle, (UINT32)frp->next2, (UINT32)frp->opens, (UINT32)frp->reads,
+                   (UINT32)frp->writes, (UINT32)frp->errs, frp->last);
+    emit(ctx, buf);
+    /* The rest of the snapshot only when it says something the summary cannot: a failure, or the
+     * DMA/SMMU facts that explain a DSP that refuses to attach. */
+    if (frp->stage == DAGU_SLPI_FASTRPC_STAGE_FAILED) {
+        (VOID)snprintf(buf, sizeof(gSlpiLine),
+                       "[sensor] slpi: fastrpc failed stage=%u rc=%d running=%u\r\n",
+                       (UINT32)frp->stage, (INT32)frp->rc, (UINT32)frp->running);
+        emit(ctx, buf);
+    } else if (frp->stage >= DAGU_SLPI_FASTRPC_STAGE_ATTACH) {
+        (VOID)snprintf(buf, sizeof(gSlpiLine),
+                       "[sensor] slpi: fastrpc stage=%u smmu=%u/3(reused %u) dma=%u(in_pool %u)"
+                       " pd=%u open=%d register=%d init2=%d next2err=%u seeks=%u stats=%u"
+                       " dirs=%u v2=%u\r\n",
+                       (UINT32)frp->stage, (UINT32)frp->smmuSids, (UINT32)frp->smmuReused,
+                       (UINT32)frp->dmaBytes, (UINT32)frp->dmaInPool, (UINT32)frp->pd, (INT32)frp->openRc,
+                       (INT32)frp->registerRc, (INT32)frp->init2Rc, (UINT32)frp->next2Errors,
+                       (UINT32)frp->seeks, (UINT32)frp->stats, (UINT32)frp->dirs, (UINT32)frp->attachV2);
+        emit(ctx, buf);
+    }
+}
+
 static VOID EmitSlpiStatus(EmitFn emit, VOID *ctx)
 {
-    DaguSlpiProbeState st = {};
-    CHAR8 buf[176];
+    DaguSlpiProbeState *const stp = &gSlpiStatusSnap;
+    CHAR8 *const buf = gSlpiLine;
 
     if (dagu_slpi_get_state == nullptr) {
         emit(ctx, "[sensor] slpi probe not loaded\r\n");
         return;
     }
-    if (dagu_slpi_get_state(&st) != DaguSlpiOk) {
+    if (dagu_slpi_get_state(stp) != DaguSlpiOk) {
         emit(ctx, "[sensor] slpi state unavailable\r\n");
         return;
     }
-    if (st.rc == DaguSlpiNoKernel) {
+    if (stp->rc == DaguSlpiNoKernel) {
         emit(ctx, "[sensor] slpi: no hardware half in this build (rc=-19)\r\n");
         return;
     }
+    EmitSlpiFastRpc(emit, ctx);
     /* A round in flight is a fact about the command, not about the record: the record it
      * publishes is still the previous round (or nothing, on a first-ever round) until it
      * finishes, so `running=1` comes before the "not probed yet" answer. */
     if ((dagu_slpi_probe_busy != nullptr) && dagu_slpi_probe_busy()) {
         emit(ctx, "[sensor] slpi: running=1 (the values below are the previous round)\r\n");
     }
-    if (st.stage == DaguSlpiStageIdle) {
+    if (stp->stage == DaguSlpiStageIdle) {
         emit(ctx, "[sensor] slpi: not probed yet (sensor.slpi run)\r\n");
         return;
     }
 
     /* 6. The verdict, with the two numbers that say how the round ended. */
-    (VOID)snprintf(buf, sizeof(buf), "[sensor] slpi: verdict=%s stage=%d rc=%d t=%ums\r\n",
-                   dagu_slpi_verdict_name(st.verdict), (INT32)st.stage, (INT32)st.rc,
-                   (UINT32)st.elapsedMs);
+    (VOID)snprintf(buf, sizeof(gSlpiLine), "[sensor] slpi: verdict=%s stage=%d rc=%d t=%ums\r\n",
+                   dagu_slpi_verdict_name(stp->verdict), (INT32)stp->stage, (INT32)stp->rc,
+                   (UINT32)stp->elapsedMs);
     emit(ctx, buf);
 
     /* 1. PAS. */
-    (VOID)snprintf(buf, sizeof(buf),
+    (VOID)snprintf(buf, sizeof(gSlpiLine),
                    "[sensor] slpi: pas init=%d mem=%d auth=%d segs=%u b=%uKB carveout=%u\r\n",
-                   (INT32)st.pasInitRc, (INT32)st.pasMemRc, (INT32)st.pasAuthRc,
-                   (UINT32)st.segmentsLoaded, (UINT32)(st.segmentBytes / 1024u),
-                   (UINT32)st.carveoutOk);
+                   (INT32)stp->pasInitRc, (INT32)stp->pasMemRc, (INT32)stp->pasAuthRc,
+                   (UINT32)stp->segmentsLoaded, (UINT32)(stp->segmentBytes / 1024u),
+                   (UINT32)stp->carveoutOk);
     emit(ctx, buf);
 
     /* 2. SMP2P: READY and FATAL are the two bits that decide verdict C. */
-    (VOID)snprintf(buf, sizeof(buf),
+    (VOID)snprintf(buf, sizeof(gSlpiLine),
                    "[sensor] slpi: smp2p rc=%d ready=%u fatal=%u bits=0x%x rdy=%ums\r\n",
-                   (INT32)st.smp2pRc, (UINT32)st.smp2pReady, (UINT32)st.smp2pFatal,
-                   (UINT32)st.smp2pBits, (UINT32)st.readyMs);
+                   (INT32)stp->smp2pRc, (UINT32)stp->smp2pReady, (UINT32)stp->smp2pFatal,
+                   (UINT32)stp->smp2pBits, (UINT32)stp->readyMs);
     emit(ctx, buf);
-    if (st.crashPresent) {
-        (VOID)snprintf(buf, sizeof(buf), "[sensor] slpi: crash \"%s\"\r\n", st.crashReason);
+    if (stp->crashPresent) {
+        (VOID)snprintf(buf, sizeof(gSlpiLine), "[sensor] slpi: crash \"%s\"\r\n", stp->crashReason);
         emit(ctx, buf);
     }
 
     /* 3. SMEM: the three GLINK items of the host-3 partition. */
-    (VOID)snprintf(buf, sizeof(buf),
+    (VOID)snprintf(buf, sizeof(gSlpiLine),
                    "[sensor] slpi: smem found=%u 478=%u/%u 479=%u/%u 480=%u/%u\r\n",
-                   (UINT32)st.glinkItemsFound, (UINT32)st.smemGlinkDescOff,
-                   (UINT32)st.smemGlinkDescSize, (UINT32)st.smemGlinkTxOff,
-                   (UINT32)st.smemGlinkTxSize, (UINT32)st.smemGlinkRxOff,
-                   (UINT32)st.smemGlinkRxSize);
+                   (UINT32)stp->glinkItemsFound, (UINT32)stp->smemGlinkDescOff,
+                   (UINT32)stp->smemGlinkDescSize, (UINT32)stp->smemGlinkTxOff,
+                   (UINT32)stp->smemGlinkTxSize, (UINT32)stp->smemGlinkRxOff,
+                   (UINT32)stp->smemGlinkRxSize);
     emit(ctx, buf);
 
     /* 4. GLINK "IPCRTR": `up` is the gate the verdict uses. `iref=%u(%u)` is the receive-intent
      * count we answered "no" to and the size the last such request asked for: a non-zero iref
      * with zero rx is the transport telling us the intent pool is too small, not that the DSP
      * is silent. */
-    (VOID)snprintf(buf, sizeof(buf),
+    (VOID)snprintf(buf, sizeof(gSlpiLine),
                    "[sensor] slpi: glink up=%u open=%u rx=%u tx=%u drop=%u iref=%u(%u)\r\n",
-                   (UINT32)st.glinkUp, (UINT32)st.glinkOpened, (UINT32)st.glinkRxPackets,
-                   (UINT32)st.glinkTxPackets, (UINT32)st.glinkDropped,
-                   (UINT32)st.glinkIntentRefused, (UINT32)st.glinkLastIntentReqSize);
+                   (UINT32)stp->glinkUp, (UINT32)stp->glinkOpened, (UINT32)stp->glinkRxPackets,
+                   (UINT32)stp->glinkTxPackets, (UINT32)stp->glinkDropped,
+                   (UINT32)stp->glinkIntentRefused, (UINT32)stp->glinkLastIntentReqSize);
     emit(ctx, buf);
 
     /* 5. QRTR: the tallies, then the whole service directory. */
-    (VOID)snprintf(buf, sizeof(buf),
+    (VOID)snprintf(buf, sizeof(gSlpiLine),
                    "[sensor] slpi: qrtr frames=%u hello=%u new=%u del=%u bad=%u svc400=%u"
                    " resume=%u\r\n",
-                   (UINT32)st.qrtrFrames, (UINT32)st.qrtrHello, (UINT32)st.qrtrNewServer,
-                   (UINT32)st.qrtrDelServer, (UINT32)st.qrtrBadFrames, (UINT32)st.sawService400,
-                   (UINT32)st.seeResumeTx);
+                   (UINT32)stp->qrtrFrames, (UINT32)stp->qrtrHello, (UINT32)stp->qrtrNewServer,
+                   (UINT32)stp->qrtrDelServer, (UINT32)stp->qrtrBadFrames, (UINT32)stp->sawService400,
+                   (UINT32)stp->seeResumeTx);
     emit(ctx, buf);
-    EmitSlpiServices(emit, ctx, &st);
+    EmitSlpiServices(emit, ctx, stp);
 
     /* 7. S3-1: a dryrun's preconditions, or what the real round did with the shared mailbox
      * and the SSC's RPMh column. */
-    if (st.dryRun) {
-        (VOID)snprintf(buf, sizeof(buf),
+    if (stp->dryRun) {
+        (VOID)snprintf(buf, sizeof(gSlpiLine),
                        "[sensor] slpi: dryrun segments=%u/%u smem part=%u 430=%u 478=%u 479=%u\r\n",
-                       (UINT32)st.segmentsPresent,
-                       (UINT32)(st.segmentsPresent + st.segmentsMissing),
-                       (UINT32)st.smemPartitionOk, (UINT32)st.smemSmp2pOut,
-                       (UINT32)st.smemGlinkDesc, (UINT32)st.smemGlinkTx);
+                       (UINT32)stp->segmentsPresent,
+                       (UINT32)(stp->segmentsPresent + stp->segmentsMissing),
+                       (UINT32)stp->smemPartitionOk, (UINT32)stp->smemSmp2pOut,
+                       (UINT32)stp->smemGlinkDesc, (UINT32)stp->smemGlinkTx);
         emit(ctx, buf);
     } else {
-        (VOID)snprintf(buf, sizeof(buf),
+        (VOID)snprintf(buf, sizeof(gSlpiLine),
                        "[sensor] slpi: qmp shared=%u rpmh voted=%u rc=%d rel=%u/%d lcx=%u lmx=%u\r\n",
-                       (UINT32)st.qmpShared, (UINT32)st.rpmhVoted, (INT32)st.rpmhRc,
-                       (UINT32)st.rpmhReleased, (INT32)st.rpmhReleaseRc, (UINT32)st.rpmhLcxVote,
-                       (UINT32)st.rpmhLmxVote);
+                       (UINT32)stp->qmpShared, (UINT32)stp->rpmhVoted, (INT32)stp->rpmhRc,
+                       (UINT32)stp->rpmhReleased, (INT32)stp->rpmhReleaseRc, (UINT32)stp->rpmhLcxVote,
+                       (UINT32)stp->rpmhLmxVote);
         emit(ctx, buf);
     }
 
@@ -1149,31 +1226,31 @@ static VOID EmitSlpiStatus(EmitFn emit, VOID *ctx)
      * a constant), the counters are what the round actually saw, and then one line per channel
      * that either answered a SUID lookup or produced a sample -- a channel with neither is "not
      * on this board", which needs no line. */
-    if (st.seeRan) {
+    if (stp->seeRan) {
         /* `sns=` is the SEE-level result TLV (0x11) of the last RESP that carried one: a QMI
          * result of 0 with a non-zero sns_result is a refusal, and the first device round could
          * not tell those apart. `cid=` is the real client_id TLV (0x10), not the has-flag. */
         /* `done=` counts SUID_DISCOVERY_DONE (event msg 769): the framework's own "the SUID
          * table is complete" marker, and what libssc waits for before it stops polling. */
-        (VOID)snprintf(buf, sizeof(buf),
+        (VOID)snprintf(buf, sizeof(gSlpiLine),
                        "[sensor] slpi: see ep=%u:%u req=%u resp=%u err=%u ind=%u ev=%u errEv=%u"
                        " sns=%u cid=%llu done=%u\r\n",
-                       (UINT32)st.seeNode, (UINT32)st.seePort, (UINT32)st.seeReqSent,
-                       (UINT32)st.seeRespRx, (UINT32)st.seeRespErr, (UINT32)st.seeIndRx,
-                       (UINT32)st.seeEventRx, (UINT32)st.seeErrorEvents,
-                       (UINT32)st.seeLastSnsResult, (unsigned long long)st.seeClientId,
-                       (UINT32)st.seeDiscoveryDone);
+                       (UINT32)stp->seeNode, (UINT32)stp->seePort, (UINT32)stp->seeReqSent,
+                       (UINT32)stp->seeRespRx, (UINT32)stp->seeRespErr, (UINT32)stp->seeIndRx,
+                       (UINT32)stp->seeEventRx, (UINT32)stp->seeErrorEvents,
+                       (UINT32)stp->seeLastSnsResult, (unsigned long long)stp->seeClientId,
+                       (UINT32)stp->seeDiscoveryDone);
         emit(ctx, buf);
-        if (st.seeRc != 0) {
-            (VOID)snprintf(buf, sizeof(buf), "[sensor] slpi: see rc=%d\r\n", (INT32)st.seeRc);
+        if (stp->seeRc != 0) {
+            (VOID)snprintf(buf, sizeof(gSlpiLine), "[sensor] slpi: see rc=%d\r\n", (INT32)stp->seeRc);
             emit(ctx, buf);
         }
         for (UINT32 kind = 0u; kind < DAGU_SLPI_SEE_KINDS; kind++) {
-            const DaguSlpiSeeChannel *ch = &st.see[kind];
+            const DaguSlpiSeeChannel *ch = &stp->see[kind];
             if ((ch->suidCount == 0u) && (ch->sampleCount == 0u)) {
                 continue;
             }
-            (VOID)snprintf(buf, sizeof(buf),
+            (VOID)snprintf(buf, sizeof(gSlpiLine),
                            "[sensor] slpi: see %s suids=%u id=%08x..%08x n=%u st=%u v=(%d,%d,%d)\r\n",
                            dagu_slpi_see_kind_name(kind), (UINT32)ch->suidCount,
                            (UINT32)(ch->suidLow & 0xFFFFFFFFu),
@@ -1576,6 +1653,12 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
          *                         six physical sensors followed by a 2.5 s trial capture -- on a
          *                         kernel thread. It boots/reuses the SLPI exactly like `run` and
          *                         deletes every client it opened before it returns.
+         *   `sensor.slpi fastrpc` S3-FastRPC Wave 1B: starts the asynchronous FastRPC engine --
+         *                         the three compute-SID bypasses, the DMA pool, the second GLINK
+         *                         channel, INIT_ATTACH_SNS + the default-listener registration,
+         *                         and then the resident next2 reverse loop that serves the sensor
+         *                         PD's files out of DaguSlpiHexFs. Returns at once; the engine
+         *                         runs on its own thread for the rest of the boot.
          * Every form returns to the console immediately -- a round is up to ~15 s and this
          * callback runs on the USB CDC/usbmux path, which must never block that long. */
         CHAR8 arg[16];
@@ -1587,8 +1670,24 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
                 dryRun = 1;
             } else if (StrEqNoCase(arg, "see")) {
                 see = 1;
+            } else if (StrEqNoCase(arg, "fastrpc")) {
+                {
+                    const INT32 frc = dagu_slpi_fastrpc_start();
+                    if (frc == DaguSlpiOk) {
+                        emit(ctx, "[sensor] slpi: async FastRPC started (watch klog or run "
+                                  "'sensor.slpi')\r\n");
+                    } else if (frc == DaguSlpiBusy) {
+                        emit(ctx, "[sensor] slpi: fastrpc busy, the engine is already running\r\n");
+                    } else {
+                        CHAR8 fbuf[96];
+                        (VOID)snprintf(fbuf, sizeof(fbuf),
+                                       "[sensor] slpi: fastrpc start rc=%d\r\n", (INT32)frc);
+                        emit(ctx, fbuf);
+                    }
+                }
+                return true;
             } else if (!StrEqNoCase(arg, "run")) {
-                emit(ctx, "[sensor] usage: sensor.slpi [run|dryrun|see]\r\n");
+                emit(ctx, "[sensor] usage: sensor.slpi [run|dryrun|see|fastrpc]\r\n");
                 return true;
             }
         }
@@ -1621,7 +1720,8 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
         emit(ctx,
              "[sensor] commands: sensor.status [all] | sensor.lid <open|close|auto> |"
              " sensor.orient <p|ll|lr|ud> | sensor.orient raw <x> <y> <z> |"
-             " sensor.motion <on|off> | sensor.motion ts <0|1|2> | sensor.slpi [run|dryrun|see] |"
+             " sensor.motion <on|off> | sensor.motion ts <0|1|2> |"
+             " sensor.slpi [run|dryrun|see|fastrpc] |"
              " sensor.help"
              " (battery: battery.status)\r\n");
         emit(ctx,

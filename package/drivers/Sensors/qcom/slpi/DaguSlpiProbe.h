@@ -50,6 +50,11 @@
 
 #include "types.h"
 #include "DaguSlpiCore.h"
+/* QcomGlinkChannel / QcomGlinkClient, spelled out in full: the two bridge entry points below
+ * hand a channel back and take a client callback pair by value, so this header carries the
+ * transport's own types rather than an opaque void *. It is a header-only C99 surface with no
+ * IOKit, so the hub (which includes this file) still compiles on a host. */
+#include "QcomGlink.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -104,6 +109,49 @@ BOOL dagu_slpi_probe_busy(VOID);
  * DaguSlpiStageIdle, verdict = DaguSlpiVerdictNone and rc = 0: "not probed", not "probe
  * failed". */
 INT32 dagu_slpi_get_state(DaguSlpiProbeState *out);
+
+/* ============================================================================================
+ * S3-FastRPC Wave 1B: the shared-GLINK bridge.
+ *
+ * The SLPI side owns exactly ONE QcomGlink (the host-3 SMEM FIFO pair 478/479/480), and two
+ * channels now ride it at the same time:
+ *
+ *   "IPCRTR"                    QRTR / the SEE client (`sensor.slpi see`, S3-1 Wave 2);
+ *   "fastrpcglink-apps-dsp"     the FastRPC engine and its reverse apps_std service.
+ *
+ * So the FastRPC engine never touches the link directly: it asks for these four entry points,
+ * every one of which runs under the file's own link gate (a reentrant atomic spin lock: the
+ * GLINK receive callback may legitimately send from inside qcom_glink_poll(), and a nested take
+ * from the same thread must not deadlock). No IOSleep is ever taken while the gate is held; the
+ * send retry loop drops it, sleeps, and takes it again.
+ *
+ * dagu_slpi_ensure_booted()      runs the S3-0 cold boot when the SLPI is not up yet, otherwise
+ *                                reuses the live link and channel; returns DaguSlpiOk only when
+ *                                a GLINK link with the "IPCRTR" channel is usable, DaguSlpiBusy
+ *                                when a probe round holds the boot latch.
+ * dagu_slpi_glink_open_fastrpc() registers the second channel on that one link and returns it,
+ *                                or nullptr (no channel slot / the link is not up). Idempotent:
+ *                                the second call returns the same channel.
+ * dagu_slpi_glink_send_fastrpc() one complete message, retrying across QcomGlinkAgain rounds.
+ * dagu_slpi_glink_poll()         one locked qcom_glink_poll() pass, so the engine's wait loops
+ *                                keep both channels serviced while they wait for a reply.
+ * ============================================================================================ */
+INT32 dagu_slpi_ensure_booted(VOID);
+
+QcomGlinkChannel *dagu_slpi_glink_open_fastrpc(QcomGlinkClient client, UINT8 *intentBuf,
+                                               UINT32 intentSize, UINT32 intentCount);
+
+INT32 dagu_slpi_glink_send_fastrpc(const UINT8 *data, UINT32 len);
+
+INT32 dagu_slpi_glink_poll(VOID);
+
+/* A snapshot of the FastRPC channel plus the audit trail of every remote OPEN nobody served
+ * yet, taken under the same link gate. The engine prints it after Step 4 so a serial console
+ * shows, in one line, whether the second channel really came up and which channels the DSP
+ * offered us (that list is where a missing registration shows up). Any output pointer may be
+ * null; `unkNamesOut` is always NUL-terminated when it is non-null and unkNamesCap > 0. */
+VOID dagu_slpi_glink_fastrpc_diag(QcomGlinkStats *statsOut, UINT32 *lcidOut, UINT32 *rcidOut,
+                                 UINT32 *unkOpensOut, CHAR8 *unkNamesOut, UINTN unkNamesCap);
 
 #ifdef __cplusplus
 }

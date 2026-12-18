@@ -12,8 +12,10 @@
 #   qcom/tsens/       DaguTsensCore.h (frozen registers, decode, three-read rule, zones)
 #   qcom/adc/         DaguAdc5Core.h (PPIDs, conversion block, gains, NTC table, summary)
 #   qcom/slpi/        DaguSlpiCore.h (frozen S0-D facts, six instruments, A/B/C rule),
-#                     DaguSlpiProbe.{h,cpp} (the one blocking round)
-#   tests/            this script + the seven host suites
+#                     DaguSlpiProbe.{h,cpp} (the one blocking round + the shared-GLINK bridge)
+#   qcom/slpi/fastrpc DaguSlpiHexFs.h (the frozen 49-file image + 128 KiB registry RAM layer),
+#                     DaguSlpiFastRpc.{h,cpp} (the engine; kernel-only, never linked here)
+#   tests/            this script + the nine host suites
 #
 # Eight suites, all without a device:
 #   1. sensors_hw_test.cpp      pure hall debounce + clamshell machine (headers only);
@@ -48,6 +50,17 @@
 #                               conversion, every defensive path -- and the 58-byte golden
 #                               request frame, compared byte for byte against a hand-written
 #                               constant (headers only; no floating point in the test either).
+#  10. sensors_iobuf_test.cpp   pure S3-FastRPC Wave 1B reverse-RPC codec (qcom/slpi/fastrpc/
+#                               DaguSlpiIoBuf.h): the `iobuffer` 8-byte alignment rule in both
+#                               directions, the exact offsets for lengths 0/4/8/22/256, the fread
+#                               2-outbuf shape (8 + 4096), round trips and every bound -- the
+#                               format that made the DSP answer AEE_EBADPARM on remotectl_open.
+#   9. sensors_hexfs_test.cpp    pure S3-FastRPC Wave 2 file system (qcom/slpi/fastrpc/
+#                               DaguSlpiHexFs.h): the generated 49-file / 80,077-byte image, every
+#                               sns_reg_config path and the three dagu device JSONs, path canon and
+#                               aliases, readdir over the frozen tree, fopen_with_env's search
+#                               order, the /mnt registry write loop (seek/tell/flen/truncate), the
+#                               128 KiB pool compactor and every error path -- headers only.
 # Suites 2, 3 and 4 link the **real** HWMonitor registry (package/core/Common/hwmonitor/core), so the
 # node registration/publish path is exercised against the same code the kernel runs.
 set -eu
@@ -138,6 +151,7 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
     -I"$REPO/package/core/Common/debug" \
     -I"$SENSORS/hub" \
     -I"$SENSORS/simulated/motion" \
+    -I"$REPO/package/soc/Qcom/ipc" \
     "$SENSORS/tests/sensors_hub_test.cpp" \
     "$SENSORS/hub/DaguSensorHub.cpp" \
     "$REPO/package/core/Common/debug/DebugUtil.cpp" \
@@ -159,6 +173,7 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
     -I"$REPO/package/core/Common/debug" \
     -I"$SENSORS/hub" \
     -I"$SENSORS/simulated/motion" \
+    -I"$REPO/package/soc/Qcom/ipc" \
     "$SENSORS/tests/sensors_motion_test.cpp" \
     "$SENSORS/hub/DaguSensorHub.cpp" \
     "$REPO/package/core/Common/debug/DebugUtil.cpp" \
@@ -180,6 +195,7 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG $WEAK_FLAG -std=c++17 -Wall -Wextra -Werror \
     -I"$SENSORS/hub" \
     -I"$SENSORS/sink" \
     -I"$SENSORS/simulated/motion" \
+    -I"$REPO/package/soc/Qcom/ipc" \
     "$SENSORS/tests/sensors_sink_test.cpp" \
     "$SENSORS/hub/DaguSensorHub.cpp" \
     "$REPO/package/core/Common/debug/DebugUtil.cpp" \
@@ -236,4 +252,26 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
     || fail "compile failed: sensors_see_test.cpp"
 "$OUT/sensors-see-test" || fail "sensors_see_test failed"
 
-printf 'run-host-tests: all suites PASS (hw, hub+hwmonitor, motion, sink, tsens, adc5, slpi, see)\n'
+# 9. S3-FastRPC Wave 1B/2 reverse file service: the pure DaguSlpiHexFs.h surface. Headers only --
+#    no IOKit, no DMA, no GLINK -- so the exact bytes sns_reg will read are pinned on the host.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
+    -I"$REPO/package/core/Common" \
+    -I"$SENSORS/qcom/slpi/fastrpc" \
+    "$SENSORS/tests/sensors_hexfs_test.cpp" \
+    -o "$OUT/sensors-hexfs-test" \
+    || fail "compile failed: sensors_hexfs_test.cpp"
+"$OUT/sensors-hexfs-test" || fail "sensors_hexfs_test failed"
+
+# 10. S3-FastRPC Wave 1B: the reverse-RPC `iobuffer` codec. Headers only -- the same inline
+#     functions the engine compiles -- so the byte offsets the DSP decodes are pinned here.
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG -std=c++17 -Wall -Wextra -Werror \
+    -I"$REPO/package/core/Common" \
+    -I"$SENSORS/qcom/slpi/fastrpc" \
+    "$SENSORS/tests/sensors_iobuf_test.cpp" \
+    -o "$OUT/sensors-iobuf-test" \
+    || fail "compile failed: sensors_iobuf_test.cpp"
+"$OUT/sensors-iobuf-test" || fail "sensors_iobuf_test failed"
+
+printf 'run-host-tests: all suites PASS (hw, hub+hwmonitor, motion, sink, tsens, adc5, slpi, see, hexfs, iobuf)\n'
