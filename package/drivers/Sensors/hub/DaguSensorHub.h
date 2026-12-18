@@ -47,10 +47,6 @@
 #include "DaguSensorTypes.h"
 #include "../simulated/motion/DaguMotionCore.h"
 #include "types.h"
-/* S3-0: the SLPI/SSC cease-loss probe's record (DaguSlpiProbeState). The header is pure
- * C/C++ over "types.h" -- no IOKit, no MMIO -- so the hub's hosted suite still compiles
- * against it; only the two entry points below are weak. */
-#include "../qcom/slpi/DaguSlpiProbe.h"
 
 /* Bring the hub up once, recording which collectors the probe enabled
  * (`dagu-sensors=<DAGU_SENS_* mask>`), registering the twelve HWMonitor value slots and
@@ -168,6 +164,7 @@ VOID dagu_sensor_hub_update_rear_als_hw(const DaguAlsSample *s);
  * Lock-free reading, same seqlock as every other channel; safe from the poll/console threads. */
 BOOL dagu_sensor_hub_get_effective_motion_hw(DaguMotionHwSample *out,
                                              DaguSensorActiveSource *srcOut);
+BOOL dagu_sensor_hub_get_effective_rear_als(DaguAlsSample *out, DaguSensorActiveSource *srcOut);
 
 /* Copy the merged view out. Never blocks, may retry internally against a concurrent write;
  * a null out is ignored. */
@@ -203,10 +200,8 @@ extern "C" VOID dagu_hall_set_override(UINT8 mode) __attribute__((weak));
 
 /* ---- M1 P0-4: the synthetic motion persona -------------------------------- */
 
-/* dagu has no readable accelerometer, so motion here is a scenario driver: the orientation
- * the bench selects becomes a gravity vector published through a HID device
- * (simulated/motion/DaguSensorHid.cpp). The hub only routes console commands into it, which
- * is why these are weak like the hook above -- that driver may simply not be linked in.
+/* Motion scenario driver published through a HID device (sink/DaguSensorHidSink.cpp). The hub
+ * routes console commands into it via weak hooks so a build without the sink still links.
  *
  * The four setters mirror the four things `sensor.orient` / `sensor.motion` can change; each
  * is also reachable through the boot args the driver itself parses, so the console is a
@@ -221,22 +216,12 @@ extern "C" VOID dagu_sensor_motion_set_ts_mode(UINT8 tsMode) __attribute__((weak
  * zeroes that would read as "device present but dead". */
 extern "C" BOOL dagu_sensor_motion_get_status(DaguMotionStatus *out) __attribute__((weak));
 
-/* ---- S3-0: the SLPI/SSC cease-loss probe ---------------------------------- */
+/* ---- S3: SLPI status formatting hook (inverted: owned by qcom/slpi/) ------- */
 
-/* The one-call gate in front of S3-1: qcom/slpi/DaguSlpiProbe.cpp loads image/slpi.mdt off the
- * UFS "modem" volume, boots the sensor DSP through PAS 12, waits for SMP2P READY on item 481,
- * opens the GLINK "IPCRTR" channel and decodes every QRTR frame that arrives -- six instrument
- * groups and one A/B/C verdict, recorded in DaguSlpiProbeState.
- *
- * Weak for the same reason as the hall/motion hooks: the console text must answer on a build
- * that never linked the probe file, and "not loaded" is a better answer than a link error. A
- * boot with the 0x400 bit (`dagu-sensors=<mask>`) runs one round from the poll thread; a boot
- * without it can run the same round from the console (`sensor.slpi run`) without a reflash,
- * which is the whole point of exposing it here.
- *
- * Both calls block: a cold round takes up to ~12 s. Never call them from an interrupt, a lock
- * the display/GPU path takes, or the 10 ms poll loop. */
-extern "C" INT32 dagu_slpi_get_state(DaguSlpiProbeState *out) __attribute__((weak));
-extern "C" INT32 dagu_slpi_probe_run(VOID) __attribute__((weak));
+/* Formats the `sensor.slpi` console summary. Owned by qcom/slpi/DaguSlpiProbe.cpp so the hub
+ * does not need to include SLPI's internal probe/FastRPC state headers. Weak import: a build
+ * without qcom/slpi resolves this to null and `sensor.slpi` prints "slpi probe not loaded". */
+extern "C" VOID dagu_slpi_emit_status(VOID (*emit)(VOID *ctx, const CHAR8 *str), VOID *ctx)
+    __attribute__((weak));
 
 #endif /* DAGU_SENSOR_HUB_H */

@@ -63,16 +63,6 @@ INT32 dagu_slpi_fastrpc_start(VOID)
     return DaguSlpiNoKernel;
 }
 
-INT32 dagu_slpi_fastrpc_stop(VOID)
-{
-    return DaguSlpiNoKernel;
-}
-
-BOOL dagu_slpi_fastrpc_busy(VOID)
-{
-    return FALSE;
-}
-
 INT32 dagu_slpi_fastrpc_get_status(DaguSlpiFastRpcStatus *out)
 {
     if (out == 0) return DaguSlpiArgument;
@@ -94,11 +84,13 @@ INT32 dagu_slpi_fastrpc_get_status(DaguSlpiFastRpcStatus *out)
 #include "smmu/QcomAppsSmmu.h"     /* package/soc/Qcom/smmu: the one apps_smmu writer */
 #include "scm/QcomScm.h"           /* package/soc/Qcom/scm: the Hypervisor MP assign */
 #include "debug/DebugUtil.h"
+#include "mmio/DaguMmio.h"
+#include "time/DaguTime.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
-#include <mach/mach_time.h>
+#include <string.h>
 
 namespace {
 
@@ -168,8 +160,6 @@ DaguHexFs gHexFs = {};
 DaguSlpiFastRpcStatus gStatus = {};
 
 volatile UINT32 gRunning = 0u;   /* a worker thread exists */
-volatile UINT32 gStop = 0u;      /* ... and has been asked to leave */
-volatile UINT32 gDead = 0u;      /* an invoke was left unanswered: no restart without a reboot */
 /* The pool was handed to the SSC: it must never flow back into the OS page allocator (the
  * Hypervisor still has stage-2 mappings into it), so teardown completes the descriptor and
  * deliberately does not release it. */
@@ -232,42 +222,28 @@ UINT32 gCtxSeq = 1u;               /* the ctx word's sequence nibble, bumped per
 UINT32 gLogBudget = kLogBudget;
 
 /* ============================================================================================
- * 2. Small helpers (no libc string calls: the kernel's memcpy is fine but strlen/strcmp via
- *    <string.h> in a driver is a needless dependency)
+ * 2. Small helpers (delegating to libkern <string.h>, Common/time, Common/mmio)
  * ============================================================================================ */
 
 VOID frZero(VOID *dst, UINTN bytes)
 {
-    UINT8 *p = (UINT8 *)dst;
-    UINTN i;
-    for (i = 0u; i < bytes; ++i) p[i] = 0u;
+    if (dst != nullptr && bytes != 0u) memset(dst, 0, bytes);
 }
 
 VOID frCopy(VOID *dst, const VOID *src, UINTN bytes)
 {
-    UINT8 *d = (UINT8 *)dst;
-    const UINT8 *s = (const UINT8 *)src;
-    UINTN i;
-    for (i = 0u; i < bytes; ++i) d[i] = s[i];
+    if (dst != nullptr && src != nullptr && bytes != 0u) memcpy(dst, src, bytes);
 }
 
 UINTN frStrLen(const CHAR8 *s)
 {
-    UINTN n = 0u;
-    if (s == nullptr) return 0u;
-    while (s[n] != '\0') n++;
-    return n;
+    return (s != nullptr) ? (UINTN)strlen(s) : 0u;
 }
 
 BOOL frStrEq(const CHAR8 *a, const CHAR8 *b)
 {
-    UINTN i = 0u;
     if (a == nullptr || b == nullptr) return FALSE;
-    while (a[i] != '\0' && b[i] != '\0') {
-        if (a[i] != b[i]) return FALSE;
-        i++;
-    }
-    return (a[i] == b[i]) ? TRUE : FALSE;
+    return (strcmp(a, b) == 0) ? TRUE : FALSE;
 }
 
 /* Bounded copy of a NUL-terminated string out of a wire buffer: the DSP's strings are only
@@ -298,33 +274,29 @@ VOID frRemember(const CHAR8 *what)
 
 UINT32 frNowMs(VOID)
 {
-    UINT64 nanoseconds = 0u;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
-    return (UINT32)(nanoseconds / 1000000ull);
+    return daguMs();
 }
 
-/* Clean and invalidate [p, p + bytes) to the point of coherency, then a full barrier. The DSP
- * reads/writes the DMA windows through its own mapping, so every send starts with a clean and
- * every reply with an invalidate (line size from CTR_EL0, as DaguSlpiProbe.cpp does). */
+/* Clean+invalidate (send) or invalidate-only (out window) [p, p + bytes) to PoC. */
 VOID frSync(const VOID *p, UINTN bytes, BOOL invalidateOnly)
 {
+    if (p == nullptr || bytes == 0u) return;
+    if (!invalidateOnly) {
+        daguMmioCleanToPoc(p, bytes);
+        return;
+    }
     UINT64 ctr = 0u;
     UINTN line;
     ADDRESS start;
     ADDRESS end;
     ADDRESS at;
 
-    if (p == nullptr || bytes == 0u) return;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     line = (UINTN)(4u) << ((UINT32)(ctr >> 16) & 15u);
     start = PTR_TO_ADDR(p) & ~(ADDRESS)(line - 1u);
     end = PTR_TO_ADDR(p) + bytes;
     for (at = start; at < end; at += line) {
-        if (invalidateOnly) {
-            __asm__ volatile("dc ivac, %0" ::"r"(at) : "memory");
-        } else {
-            __asm__ volatile("dc civac, %0" ::"r"(at) : "memory");
-        }
+        __asm__ volatile("dc ivac, %0" ::"r"(at) : "memory");
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
@@ -483,12 +455,16 @@ INT32 FrInvoke(UINT32 handle, UINT32 sc, QcomFastRpcArg *args, UINT32 nargs, UIN
                 FrLinkDiag("invoke timeout");
                 return DaguSlpiTimeout;
             }
-            if (waitMs == 0u && __atomic_load_n(&gStop, __ATOMIC_ACQUIRE) != 0u && slept >= 2000u) {
-                __atomic_store_n(&gRspWait, 0u, __ATOMIC_RELEASE);
-                return DaguSlpiTimeout;
-            }
-            IOSleep(kPollSleepMs);
-            slept += kPollSleepMs;
+            /* Exponential backoff when parked in idle next2 (waitMs == 0): stay at 2 ms during
+             * bursty boot registry reads (< 40 ms), then back off 8 -> 32 -> 64 ms so an idle
+             * tablet drops from ~500 wakeups/s to ~15 wakeups/s with zero boot latency cost. */
+            const UINT32 stepMs = (waitMs != 0u) ? kPollSleepMs
+                                : (slept < 40u)  ? kPollSleepMs
+                                : (slept < 200u) ? 8u
+                                : (slept < 1000u) ? 32u
+                                                  : 64u;
+            IOSleep(stepMs);
+            if (slept < 0xFFFFFF00u) slept += stepMs;
         }
     }
 
@@ -1869,13 +1845,8 @@ __attribute__((noinline)) VOID FrRun(VOID)
     for (;;) {
         BOOL got = FALSE;
 
-        if (__atomic_load_n(&gStop, __ATOMIC_ACQUIRE) != 0u) break;
         rc = FrNext2(&outBlobLen, &got);
         if (rc != DaguSlpiOk) {
-            if (__atomic_load_n(&gStop, __ATOMIC_ACQUIRE) != 0u) break;
-            /* A timeout only means the DSP kept us waiting for work it never had. Any other rc
-             * is the link telling us it is gone; either way the loop re-offers the same result,
-             * which is exactly what the DSP's own protocol expects. */
             if (rc != DaguSlpiTimeout) {
                 LOG_WARN(TAG_SENSOR, SENSOR_SLPI, "fastrpc: next2 transport rc=%d\n", (int)rc);
                 if (rc == DaguSlpiNoGlink) {
@@ -1888,16 +1859,6 @@ __attribute__((noinline)) VOID FrRun(VOID)
         }
         if (!got) IOSleep(kPollSleepMs);
     }
-
-    gStatus.stage = DAGU_SLPI_FASTRPC_STAGE_STOPPED;
-    /* The DSP may still owe us the reply of the next2 we walked away from, and a restarted
-     * engine would read that stale reply as its own first answer. Refusing a restart for the
-     * rest of the boot is the only honest option; the console line says why. */
-    __atomic_store_n(&gDead, 1u, __ATOMIC_RELEASE);
-    LOG_INFO(TAG_SENSOR, SENSOR_SLPI,
-             "fastrpc: loop left (next2=%u opens=%u reads=%u writes=%u errs=%u)\n",
-             (unsigned)gStatus.next2, (unsigned)gStatus.opens, (unsigned)gStatus.reads,
-             (unsigned)gStatus.writes, (unsigned)gStatus.errs);
 }
 
 VOID FrThread(VOID *arg, wait_result_t waitResult)
@@ -1938,13 +1899,7 @@ INT32 dagu_slpi_fastrpc_start(VOID)
     thread_t worker = THREAD_NULL;
     kern_return_t created;
 
-    if (__atomic_load_n(&gDead, __ATOMIC_ACQUIRE) != 0u) {
-        LOG_ERROR(TAG_SENSOR, SENSOR_SLPI,
-                  "fastrpc: a previous round left an unanswered invoke; restart needs a reboot\n");
-        return DaguSlpiBusy;
-    }
     if (__atomic_exchange_n(&gRunning, 1u, __ATOMIC_ACQ_REL) != 0u) return DaguSlpiBusy;
-    __atomic_store_n(&gStop, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gChannelUp, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gRspWait, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gRspSeen, 0u, __ATOMIC_RELEASE);
@@ -1967,19 +1922,6 @@ INT32 dagu_slpi_fastrpc_start(VOID)
     thread_deallocate(worker);
     LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "fastrpc: async FastRPC engine started\n");
     return DaguSlpiOk;
-}
-
-INT32 dagu_slpi_fastrpc_stop(VOID)
-{
-    if (__atomic_load_n(&gRunning, __ATOMIC_ACQUIRE) == 0u) return DaguSlpiOk;
-    __atomic_store_n(&gStop, 1u, __ATOMIC_RELEASE);
-    LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "fastrpc: stop requested\n");
-    return DaguSlpiOk;
-}
-
-BOOL dagu_slpi_fastrpc_busy(VOID)
-{
-    return (__atomic_load_n(&gRunning, __ATOMIC_ACQUIRE) != 0u) ? TRUE : FALSE;
 }
 
 INT32 dagu_slpi_fastrpc_get_status(DaguSlpiFastRpcStatus *out)

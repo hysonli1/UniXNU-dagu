@@ -530,7 +530,8 @@ int main(void)
     /* The rear sample is in the snapshot with a hub-stamped `seq` (the collector's own 0 is
      * never what a reader sees), and `sensor.status` appends it to the als line. */
     dagu_sensor_hub_snapshot(&snap2);
-    CHECK(snap2.rearAls.valid && snap2.rearAls.lux == 4321u && snap2.rearAls.seq == 2u);
+    CHECK(snap2.rearAls.hw.valid && snap2.rearAls.hw.lux == 4321u && snap2.rearAls.hw.seq == 2u);
+    CHECK(snap2.rearAls.active == DAGU_ACTIVE_HW);
     Capture rearstat = {};
     CHECK(dagu_sensors_handle_command("sensor.status", EmitLine, &rearstat) != false);
     CHECK(Contains(rearstat.text, " rear=4321"));
@@ -557,7 +558,23 @@ int main(void)
     dagu_sensor_hub_update_rear_als_hw(&rearDead);
     CHECK(hw_mon_read_u64("sensor.als.rear_lux", &value) == true && value == 4321u);
     dagu_sensor_hub_snapshot(&snap2);
-    CHECK(!snap2.rearAls.valid && snap2.rearAls.lux == 0u && snap2.rearAls.seq == 3u);
+    CHECK(!snap2.rearAls.hw.valid && snap2.rearAls.hw.lux == 0u && snap2.rearAls.hw.seq == 3u);
+    CHECK(snap2.rearAls.active == DAGU_ACTIVE_NONE);
+
+    /* Rear ALS channel arbitration: AUTO/HW resolve to HW when valid, OFF suppresses output. */
+    rear.valid = true;
+    rear.lux = 1234u;
+    dagu_sensor_hub_update_rear_als_hw(&rear);
+    DaguAlsSample effRear = {};
+    DaguSensorActiveSource rearSrc = DAGU_ACTIVE_NONE;
+    CHECK(dagu_sensor_hub_get_effective_rear_als(&effRear, &rearSrc) &&
+          rearSrc == DAGU_ACTIVE_HW && effRear.lux == 1234u);
+    dagu_sensor_hub_set_source(DAGU_SENSOR_KIND_REAR_ALS, DAGU_SRC_OFF);
+    CHECK(!dagu_sensor_hub_get_effective_rear_als(&effRear, &rearSrc) &&
+          rearSrc == DAGU_ACTIVE_NONE);
+    dagu_sensor_hub_set_source(DAGU_SENSOR_KIND_REAR_ALS, DAGU_SRC_AUTO);
+    CHECK(dagu_sensor_hub_get_effective_rear_als(&effRear, &rearSrc) &&
+          rearSrc == DAGU_ACTIVE_HW && effRear.lux == 1234u);
 
     std::printf("%s: %d check(s), %d failure(s)\n", gFailures == 0 ? "PASS" : "FAIL", gChecks,
                 gFailures);

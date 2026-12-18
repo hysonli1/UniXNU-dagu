@@ -112,7 +112,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     WEAK_FLAG="$WEAK_FLAG -Wl,-U,_dagu_sensor_motion_get_status"
     # S3-0: the SLPI probe hooks are weak in DaguSensorHub.h for the same reason (a build may
     # not link qcom/slpi at all), so the suites that link the hub must allow them undefined.
-    WEAK_FLAG="$WEAK_FLAG -Wl,-U,_dagu_slpi_get_state -Wl,-U,_dagu_slpi_probe_run"
+    WEAK_FLAG="$WEAK_FLAG -Wl,-U,_dagu_slpi_emit_status"
 fi
 
 # 0. Residue gate: this tree is sensor-only. The fuel gauge / PMIC mirror / IOPMPowerSource and

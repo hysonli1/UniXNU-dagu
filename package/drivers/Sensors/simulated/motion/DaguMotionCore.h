@@ -6,7 +6,7 @@
  * user-visible device orientation instead of from hardware. Everything that has to be exactly
  * right about that synthesis -- the gravity vector per orientation, the 7-byte accel report,
  * the 10-byte orientation report and the descriptor usage a timestamp mode maps to -- is
- * decided here. No IOKit, no MMIO, no hardware address, no floating point: DaguSensorHid.cpp
+ * decided here. No IOKit, no MMIO, no hardware address, no floating point: DaguSensorHidSink.cpp
  * owns the IOHIDDevice and calls in, and the host test drives the same functions.
  *
  * Units are set by the descriptor's Unit Exponent, NOT by a Logical/Physical ratio. The accel

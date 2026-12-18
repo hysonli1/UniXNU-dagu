@@ -93,18 +93,13 @@ typedef struct DaguSlpiFastRpcStatus {
     CHAR8  last[DAGU_SLPI_FASTRPC_LAST_BYTES];
 } DaguSlpiFastRpcStatus;
 
-/* Starts the engine on a kernel thread and returns at once. Returns DaguSlpiOk when the
- * thread was started, DaguSlpiBusy when one is already running (idempotent start: a second
- * call on a live engine is Busy, not an error the console must explain), DaguSlpiNoKernel
- * without the XNU record, or the kernel_thread_start failure. */
+/* Starts the resident reverse-RPC engine on a kernel thread and returns at once.
+ * FastRPC reverse-RPC (`adsp_listener_next2`) is a boot-lifetime singleton service: once
+ * SERVING, the DSP holds an open next2 invoke and the engine stays resident across
+ * `sensor.slpi live` / `stop` / `live` cycles. Returns DaguSlpiOk when started,
+ * DaguSlpiBusy when already running, DaguSlpiNoKernel without the XNU record, or the
+ * kernel_thread_start failure. */
 INT32 dagu_slpi_fastrpc_start(VOID);
-
-/* Asks the loop to leave (checked once per next2 round, never mid-invoke). The thread then
- * tears the engine down and exits; a later start() is allowed. Returns DaguSlpiOk. */
-INT32 dagu_slpi_fastrpc_stop(VOID);
-
-/* TRUE while the worker thread is alive. */
-BOOL dagu_slpi_fastrpc_busy(VOID);
 
 /* Copies a snapshot into *out. DaguSlpiOk, or DaguSlpiArgument for a null pointer. Before the
  * first start the copy is all zero with stage = IDLE: "not started", not "failed". */

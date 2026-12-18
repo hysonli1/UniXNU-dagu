@@ -5,7 +5,7 @@
 // file parses the mask once, opens the TAG_SENSOR log sub-bits, and then hands the actual polling to
 // a single background thread. Same shape as package/Backlight/DaguBacklightProbe.cpp and
 // package/Buttons/DaguButtonsRuntime.cpp, for the same reason: the board glue
-// (Display/DaguDisplayGlue.cpp, next to dagu_buttons_probe) calls this from the display-late probe,
+// (package/core/Board/DaguBoardInit.cpp, L4 peripherals prio 60) calls this during boot init,
 // and a probe that returns quickly is what keeps that path short.
 //
 // Hardware scope: this file only ever touches the two TLMM hall pads (qcom/hall/DaguHall.cpp), the
@@ -80,27 +80,29 @@ static volatile BOOL gSinkOk = FALSE;
 
 /* S3-2 Wave 2: the live stream's starter. qcom/slpi/DaguSlpiProbe.h declares it plainly for the
  * engine's own TU; here it is a weak import so a build that never links DaguSlpiProbe.cpp still
- * boots (the call below is skipped, exactly like the hub's `dagu_slpi_probe_run` edge). The symbol
+ * boots (the call below is skipped, exactly like the hub's `dagu_slpi_emit_status` edge). The symbol
  * resolves to this archive's own strong definition whenever the engine is in the image. */
 extern "C" INT32 dagu_slpi_live_start(VOID) __attribute__((weak_import));
 
 /* ---- poll thread ---------------------------------------------------------- */
 
-static constexpr UINT32 kTickMs = 10u;
-/* The HID sink is serviced at 25 Hz: four 10 ms ticks, matching the reference gts7xlwifi cadence and
- * v12h's motion stream. The compass/temperature heartbeats are counted inside the sink in these
- * units, so this constant is the one place the cadence is decided. */
-static constexpr UINT32 kSinkTicks = 4u;
-/* The S2 AP-thermal witnesses (TSENS + ADC5) are sampled at 1 Hz: a hundred 10 ms ticks. Their
+static constexpr UINT32 kTickMs = 40u;
+/* The HID sink is serviced at 25 Hz (one 40 ms tick), matching the reference gts7xlwifi cadence
+ * and v12h's motion stream. Hall polling rides the same 25 Hz heartbeat (120 ms 3-sample debounce
+ * for the magnetic folio cover) instead of waking 100 times/s to scan TLMM. */
+static constexpr UINT32 kSinkTicks = 1u;
+/* The S2 AP-thermal witnesses (TSENS + ADC5) are sampled at 1 Hz: 25 ticks of 40 ms. Their
  * conversions are seconds-scale on the silicon, so a faster loop only re-reads the same numbers,
  * and `tick == 0` is included so a boot log carries one temperature before the first second. */
-static constexpr UINT32 kThermalTicks = 100u;
-/* S3-2 Wave 2: 600 ticks = 6.0 s into this thread's life, which is comfortably after the prio-70
- * DaguAudioProbe has initialised AOSS QMP -- the mailbox the SLPI's FastRPC handshake and its S3-0
- * boot underneath both need. Starting the sensor DSP before that races the audio probe for the QMP
- * channel; starting it here means the first six seconds of this loop (hall, HID, thermal) do not
- * wait for a single SLPI register. */
-static constexpr UINT32 kLiveStartTicks = 600u;
+static constexpr UINT32 kThermalTicks = 25u;
+/* S3-2 Wave 2: 150 ticks * 40 ms = 6.0 s into this thread's life, which is comfortably after the
+ * prio-70 DaguAudioProbe has initialised AOSS QMP -- the mailbox the SLPI's FastRPC handshake and
+ * its S3-0 boot underneath both need. Starting the sensor DSP before that races the audio probe
+ * for the QMP channel; starting it here means the first six seconds of this loop (hall, HID,
+ * thermal) do not wait for a single SLPI register. */
+static constexpr UINT32 kLiveStartTicks = 150u;
+static constexpr UINT32 kLiveRetryTicks = 25u;
+static constexpr UINT32 kLiveRetryMax = 10u;
 
 static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
 {
@@ -165,6 +167,7 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
      * a laxity/thread-start path: it owns its own kernel thread and this thread only hands it the
      * request. */
     BOOL slpiStarted = FALSE;
+    UINT32 slpiRetries = 0u;
 
     for (UINT32 tick = 0;; tick++) {
         /* The hall poll is the heartbeat: it runs every tick, so the hub's pollCount keeps moving
@@ -212,11 +215,19 @@ static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)
          * INFO, because it is the answer to "did the boot's 0x400 bit actually buy anything?" --
          * 0 = started, -2 = an SLPI round already held the latch, -19 = this build has no live
          * engine, anything else = the thread could not be created or the engine refused. */
-        if (slpiAsked && !slpiStarted && (tick >= kLiveStartTicks)) {
+        if (slpiAsked && !slpiStarted && (tick >= kLiveStartTicks) &&
+            (((tick - kLiveStartTicks) % kLiveRetryTicks) == 0u)) {
             const INT32 lrc = (dagu_slpi_live_start != nullptr) ? dagu_slpi_live_start()
                                                                : DaguSlpiNoKernel;
-            slpiStarted = TRUE;
-            LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "live stream start rc=%d\n", (INT32)lrc);
+            if (lrc == DaguSlpiBusy && slpiRetries < kLiveRetryMax) {
+                slpiRetries++;
+                LOG_WARN(TAG_SENSOR, SENSOR_SLPI,
+                         "live stream busy at boot (attempt %u/%u), retrying in 1s\n",
+                         (UINT32)slpiRetries, (UINT32)kLiveRetryMax);
+            } else {
+                slpiStarted = TRUE;
+                LOG_INFO(TAG_SENSOR, SENSOR_SLPI, "live stream start rc=%d\n", (INT32)lrc);
+            }
         }
 
         IOSleep(kTickMs);

@@ -25,12 +25,14 @@
  *                port is the name service, and the one service this probe asks about is 400
  *                (0x190), the SEE registry service SNS_REG_SVC.
  *
- * The state struct is filled in step order by DaguSlpiProbe.cpp. Two rules make the report
- * honest rather than pretty: a step that could not run leaves its group zero and its flag
- * false, and `rc`/`stage` are the single summary (a negative stage means "got this far, then
- * stopped here"). The verdict is derived from the instruments by dagu_slpi_verdict() below, so
- * the A/B/C branch is testable on the host with a synthetic state -- exactly the branches the
- * host suite pins.
+ * The state struct is filled in step order by qcom/slpi's four translation units
+ * (DaguSlpiTransport.cpp = the hardware half, DaguSlpiBoot.cpp = the round's staging,
+ * DaguSlpiSee.cpp = the SEE client and the live stream, DaguSlpiProbe.cpp = the entry points
+ * and the `sensor.slpi` text). Two rules make the report honest rather than pretty: a step that
+ * could not run leaves its group zero and its flag false, and `rc`/`stage` are the single
+ * summary (a negative stage means "got this far, then stopped here"). The verdict is derived
+ * from the instruments by dagu_slpi_verdict() below, so the A/B/C branch is testable on the host
+ * with a synthetic state -- exactly the branches the host suite pins.
  *
  * Pure C/C++: no IOKit, no MMIO, no globals, no allocation. */
 #ifndef DAGU_SLPI_CORE_H
@@ -129,7 +131,6 @@ extern "C" {
 /* ---- 7. QRTR ----------------------------------------------------------------------------- */
 /* qrtr_alloc_local() hands out node ids from 1; the AP is the first one in this tree. */
 #define DAGU_SLPI_QRTR_LOCAL_NODE     1u
-#define DAGU_SLPI_QRTR_LOCAL_PORT     0x0001u
 /* SNS_REG_SVC: the SEE registry service. If the SSC's NEW_SERVER list does not carry it, the
  * SUID list cannot be resolved the way S3-1 would need it. */
 #define DAGU_SLPI_QRTR_SERVICE_REG    400u
@@ -165,8 +166,6 @@ typedef enum {
  * of the self test (100) / registry (200) bands, so one log line always names its owner. */
 #define DAGU_SLPI_SEE_REAR_ALS_ALIASES 5u
 #define DAGU_SLPI_SEE_REAR_ALS_TXN    20u
-/* data_type[] of a sns_suid_event, NUL included (the longest name above is 13 characters). */
-#define DAGU_SLPI_SEE_DATATYPE_MAX    32u
 /* The QMI report body the decoder copies into: QcomQmiSnsInd is a little under 300 bytes and
  * a probe's indicator can arrive at 10 Hz, so the decode output lives in one static POD instead
  * of on a kernel stack (see gSeeIndPb in DaguSlpiProbe.cpp). 1200 is the frozen size. */
@@ -265,7 +264,7 @@ enum {
 enum {
     DaguSlpiOk = 0,
     DaguSlpiArgument = -1, /* null output */
-    DaguSlpiBusy = -2,     /* another thread is inside dagu_slpi_probe_run() */
+    DaguSlpiBusy = -2,     /* another thread is inside probeRun()/seeRun()/liveRun() */
     DaguSlpiNoKernel = -19,/* this TU was built without the XNU record: no hardware half */
     DaguSlpiNoUfs = -38,   /* native_ufs_part_find/read were not linked in */
     DaguSlpiNoFirmware = -4,

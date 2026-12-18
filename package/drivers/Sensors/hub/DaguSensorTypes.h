@@ -56,7 +56,8 @@ enum {
     DAGU_SENS_PROX       = (1u << 7),
     DAGU_SENS_BARO       = (1u << 8),
     DAGU_SENS_AP_THERMAL = (1u << 9),
-    DAGU_SENS_SLPI       = (1u << 10)
+    DAGU_SENS_SLPI       = (1u << 10),
+    DAGU_SENS_REAR_ALS   = (1u << 11)
 };
 
 /* Channel identity for the per-kind hub APIs (set_source / update_*_hw|sim /
@@ -71,6 +72,10 @@ enum DaguSensorKind : UINT8 {
      * number and `DAGU_SENSOR_KIND_COUNT` still bounds every per-kind array. It has no `sim` slot:
      * the synthetic side is the HID driver's own orient -> gravity table, which is always valid. */
     DAGU_SENSOR_KIND_MOTION,
+    /* S3-3: the SLPI rear (world-facing, Rohm BU27030) ambient-light channel. Hardware-only
+     * (no synthetic slot), folded into the standard channel arbitration model so `sensor.src`
+     * and any future CBRearALSModule HID consumer use the same contract as every other sensor. */
+    DAGU_SENSOR_KIND_REAR_ALS,
     DAGU_SENSOR_KIND_COUNT
 };
 
@@ -221,6 +226,15 @@ struct DaguMotionHwChannel {
     DaguSensorActiveSource active;
 };
 
+/* Hardware-only rear ambient light channel (Rohm BU27030 via SLPI SEE). Arbitrated through the
+ * same mode/active rules as every other channel (with simValid == false, so AUTO/HW resolve to
+ * HW when a live sample is present and NONE/OFF otherwise). */
+struct DaguRearAlsChannel {
+    DaguAlsSample          hw;
+    DaguSensorSourceMode   mode;
+    DaguSensorActiveSource active;
+};
+
 /* The merged sensor view handed to the reporting layer and to `sensor.status`. pollCount is
  * monotonic since dagu_sensor_hub_init(); the hall sample is the last good value. The five
  * S1-A channels are appended after it: their `sim` slots are seeded with DaguSimEnv.h
@@ -228,7 +242,7 @@ struct DaguMotionHwChannel {
  * still answers with the simulated value instead of "no data". */
 struct DaguSensorSnapshot {
     UINT32             activeMask;
-    UINT32             pollCount;   /* hall poll rounds = the hub's 10 ms heartbeat */
+    UINT32             pollCount;   /* hall poll rounds = the hub's 25 Hz heartbeat */
     DaguHallSample     hall;
     DaguAlsChannel     als;
     DaguCompassChannel compass;
@@ -237,12 +251,8 @@ struct DaguSensorSnapshot {
     DaguBaroChannel    baro;
     /* S3-2 Wave 1B, appended last so every existing offset is unchanged. */
     DaguMotionHwChannel motionHw;
-    /* S3-3, appended last so every existing offset is unchanged: the SLPI rear (world-facing)
-     * ambient-light part -- the Rohm BU27030 behind the SSC, not the TCS3701 the front channel
-     * reads. It carries no `sim` slot and no arbitration: the rear part is a stream the SSC
-     * owns, so a reader either has a live sample (`valid`) or does not, and the hub publishes it
-     * under its own `sensor.als.rear_lux` node. `seq` is hub-stamped like every other slot. */
-    DaguAlsSample      rearAls;
+    /* S3-3, appended last: the SLPI rear (world-facing, Rohm BU27030) ALS channel. */
+    DaguRearAlsChannel  rearAls;
 };
 
 #endif /* DAGU_SENSOR_TYPES_H */

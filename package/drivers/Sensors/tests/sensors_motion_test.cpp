@@ -21,7 +21,7 @@ extern "C" VOID dagu_hall_set_override(UINT8 /* mode */)
 {
 }
 
-/* ---- strong motion hooks: what DaguSensorHid.cpp will provide in the kernel ---- */
+/* ---- strong motion hooks: what DaguSensorHidSink.cpp will provide in the kernel ---- */
 
 static UINT8  gOrient    = 0xffu; /* 0xff = never called */
 static INT16  gRaw[3]    = { 0, 0, 0 };

@@ -51,10 +51,6 @@
 /* Only the DaguAlsHidStatus POD and its one accessor -- the sink header is IOKit-free by design, so
  * the hub can include it for the status line without linking (or knowing about) the staged device. */
 #include "../sink/DaguSensorHidSink.h"
-/* S3-FastRPC Wave 1B: the status POD and the two accessor prototypes. The header is types.h-only
- * on purpose, so the hub can print the engine's summary without linking (or knowing about) the
- * engine itself -- see the weak definitions below. */
-#include "../qcom/slpi/fastrpc/DaguSlpiFastRpc.h"
 #include "types.h"
 #include "debug/DebugUtil.h"
 #include "hwmonitor/HWMonitor.h"
@@ -67,66 +63,38 @@
 extern "C" int snprintf(char *, UINTN, const char *, ...);
 #endif
 
-/* S3-1: the two asynchronous entry points live in qcom/slpi/DaguSlpiProbe.cpp. They are
- * declared weak *definitions* here -- not weak imports -- so a build that does not link
- * qcom/slpi (every hosted suite, and any board that drops the probe) still links with no
- * -Wl,-U bookkeeping, while a real DaguSlpiProbe.o always overrides them at link time. The
- * "probe not loaded" answer is still the null dagu_slpi_get_state weak import above, checked
- * before either is called. */
+/* Local SLPI status codes matching DaguSlpiCore.h so the hub needs no SLPI headers. */
+static constexpr INT32 kSlpiOk = 0;
+static constexpr INT32 kSlpiBusy = -2;
+static constexpr INT32 kSlpiNoKernel = -19;
+
+/* Weak fallback definitions for the asynchronous SLPI/FastRPC command starters. Builds that link
+ * qcom/slpi override all of them at link time; hosted suites and SLPI-less builds link cleanly
+ * with no extra -Wl,-U flags, and `dagu_slpi_emit_status == nullptr` reports "probe not loaded". */
 extern "C" __attribute__((weak)) INT32 dagu_slpi_probe_run_async(BOOL dryRun)
 {
     (VOID)dryRun;
-    return DaguSlpiNoKernel;
+    return kSlpiNoKernel;
 }
 
-extern "C" __attribute__((weak)) BOOL dagu_slpi_probe_busy(VOID)
-{
-    return 0;
-}
-
-/* S3-1 Wave 2: the SEE round's starter, weak *definition* for the same reason as the pair
- * above -- a build without qcom/slpi keeps linking, and the null dagu_slpi_get_state weak import
- * is still what the command checks before calling it. */
 extern "C" __attribute__((weak)) INT32 dagu_slpi_probe_see_async(VOID)
 {
-    return DaguSlpiNoKernel;
+    return kSlpiNoKernel;
 }
 
-/* S3-FastRPC Wave 1B: the engine's starter and its status accessor, weak *definitions* for the
- * same reason as the SLPI pair above -- every hosted suite links DaguSensorHub.cpp without
- * qcom/slpi/fastrpc, and `sensor.slpi fastrpc` must answer "this build has no FastRPC engine"
- * instead of failing to link. A real DaguSlpiFastRpc.o overrides both at link time. */
 extern "C" __attribute__((weak)) INT32 dagu_slpi_fastrpc_start(VOID)
 {
-    return DaguSlpiNoKernel;
+    return kSlpiNoKernel;
 }
 
-extern "C" __attribute__((weak)) INT32 dagu_slpi_fastrpc_get_status(DaguSlpiFastRpcStatus *out)
-{
-    (VOID)out;
-    return DaguSlpiNoKernel;
-}
-
-/* S3-2 Wave 1B: the SLPI live sensor stream's three entry points, weak *definitions* for the same
- * reason as the FastRPC pair above -- every hosted suite links DaguSensorHub.cpp without the live
- * engine, and `sensor.slpi live` must answer "not loaded" (-19) instead of failing to link. A real
- * qcom/slpi implementation of these extern "C" symbols overrides all three at link time, which is
- * also what makes `dagu_slpi_live_running()` a truthful status probe rather than a flag the hub
- * keeps for it. They are definitions, not weak imports, so no -Wl,-U bookkeeping is needed on
- * ld64 and a board that drops the engine still boots. */
 extern "C" __attribute__((weak)) INT32 dagu_slpi_live_start(VOID)
 {
-    return DaguSlpiNoKernel;
+    return kSlpiNoKernel;
 }
 
 extern "C" __attribute__((weak)) INT32 dagu_slpi_live_stop(VOID)
 {
-    return DaguSlpiNoKernel;
-}
-
-extern "C" __attribute__((weak)) BOOL dagu_slpi_live_running(VOID)
-{
-    return false;
+    return kSlpiNoKernel;
 }
 
 /* The ambient-light host's status contract (sink/DaguSensorHidSink.h). Weak *definition*, exactly
@@ -314,7 +282,8 @@ static inline VOID CopyFields(DaguMotionHwSample *dst, const DaguMotionHwSample 
     dst->seq = src->seq;
 }
 
-static inline VOID CopyAlsChannel(DaguAlsChannel *dst, const DaguAlsChannel *src)
+template <typename Channel>
+static inline VOID CopyDualChannel(Channel *dst, const Channel *src)
 {
     CopyFields(&dst->hw, &src->hw);
     CopyFields(&dst->sim, &src->sim);
@@ -322,39 +291,8 @@ static inline VOID CopyAlsChannel(DaguAlsChannel *dst, const DaguAlsChannel *src
     dst->active = src->active;
 }
 
-static inline VOID CopyCompassChannel(DaguCompassChannel *dst, const DaguCompassChannel *src)
-{
-    CopyFields(&dst->hw, &src->hw);
-    CopyFields(&dst->sim, &src->sim);
-    dst->mode = src->mode;
-    dst->active = src->active;
-}
-
-static inline VOID CopyTempChannel(DaguTempChannel *dst, const DaguTempChannel *src)
-{
-    CopyFields(&dst->hw, &src->hw);
-    CopyFields(&dst->sim, &src->sim);
-    dst->mode = src->mode;
-    dst->active = src->active;
-}
-
-static inline VOID CopyProxChannel(DaguProxChannel *dst, const DaguProxChannel *src)
-{
-    CopyFields(&dst->hw, &src->hw);
-    CopyFields(&dst->sim, &src->sim);
-    dst->mode = src->mode;
-    dst->active = src->active;
-}
-
-static inline VOID CopyBaroChannel(DaguBaroChannel *dst, const DaguBaroChannel *src)
-{
-    CopyFields(&dst->hw, &src->hw);
-    CopyFields(&dst->sim, &src->sim);
-    dst->mode = src->mode;
-    dst->active = src->active;
-}
-
-static inline VOID CopyMotionChannel(DaguMotionHwChannel *dst, const DaguMotionHwChannel *src)
+template <typename Channel>
+static inline VOID CopyHwOnlyChannel(Channel *dst, const Channel *src)
 {
     CopyFields(&dst->hw, &src->hw);
     dst->mode = src->mode;
@@ -373,13 +311,13 @@ static inline VOID CopySnapshot(DaguSensorSnapshot *dst, const DaguSensorSnapsho
     dst->hall.rawLid = src->hall.rawLid;
     dst->hall.rawTablet = src->hall.rawTablet;
 
-    CopyAlsChannel(&dst->als, &src->als);
-    CopyCompassChannel(&dst->compass, &src->compass);
-    CopyTempChannel(&dst->temp, &src->temp);
-    CopyProxChannel(&dst->prox, &src->prox);
-    CopyBaroChannel(&dst->baro, &src->baro);
-    CopyMotionChannel(&dst->motionHw, &src->motionHw);
-    CopyFields(&dst->rearAls, &src->rearAls);
+    CopyDualChannel(&dst->als, &src->als);
+    CopyDualChannel(&dst->compass, &src->compass);
+    CopyDualChannel(&dst->temp, &src->temp);
+    CopyDualChannel(&dst->prox, &src->prox);
+    CopyDualChannel(&dst->baro, &src->baro);
+    CopyHwOnlyChannel(&dst->motionHw, &src->motionHw);
+    CopyHwOnlyChannel(&dst->rearAls, &src->rearAls);
 }
 
 /* ---- S1-A per-channel seqlock helpers ------------------------------------
@@ -453,6 +391,64 @@ static VOID StoreMode(Channel *channel, DaguSensorSourceMode mode)
     channel->mode = mode;
     channel->active = dagu_sensor_select_source((UINT8)channel->mode, channel->hw.valid,
                                                 channel->sim.valid);
+    SeqEnd();
+}
+
+/* Hardware-only channel variants (no `sim` slot: motionHw with implicit synthetic simValid=true,
+ * rearAls with simValid=false). Reuses the exact same seqlock + arbitration rules. */
+template <typename Channel, typename Sample>
+static BOOL ResolveHwOnlyChannel(const Channel *channel, BOOL simValid, Sample *out,
+                                 DaguSensorActiveSource *srcOut)
+{
+    if (out == nullptr) {
+        if (srcOut != nullptr) *srcOut = DAGU_ACTIVE_NONE;
+        return false;
+    }
+
+    Sample hw{};
+    UINT8 mode = (UINT8)DAGU_SRC_AUTO;
+    for (;;) {
+        const UINT32 start = SeqReadBegin();
+        CopyFields(&hw, &channel->hw);
+        mode = (UINT8)channel->mode;
+        if (!SeqReadMoved(start)) {
+            break;
+        }
+    }
+
+    const DaguSensorActiveSource active = dagu_sensor_select_source(mode, hw.valid, simValid);
+    if (srcOut != nullptr) {
+        *srcOut = active;
+    }
+    if (active != DAGU_ACTIVE_HW) {
+        *out = Sample{};
+        return false;
+    }
+    *out = hw;
+    return true;
+}
+
+template <typename Channel, typename Sample>
+static VOID StoreHwOnlySample(Channel *channel, const Sample *s, BOOL simValid, UINT32 touchBit)
+{
+    SeqBegin();
+    const UINT32 seq = channel->hw.seq + 1u;
+    channel->hw = *s;
+    channel->hw.seq = seq;
+    channel->active = dagu_sensor_select_source((UINT8)channel->mode, channel->hw.valid, simValid);
+    SeqEnd();
+
+    if (touchBit != 0u) {
+        (VOID)__atomic_fetch_or(&gTouchedMask, touchBit, __ATOMIC_RELAXED);
+    }
+}
+
+template <typename Channel>
+static VOID StoreHwOnlyMode(Channel *channel, DaguSensorSourceMode mode, BOOL simValid)
+{
+    SeqBegin();
+    channel->mode = mode;
+    channel->active = dagu_sensor_select_source((UINT8)channel->mode, channel->hw.valid, simValid);
     SeqEnd();
 }
 
@@ -611,16 +607,18 @@ static VOID PublishMotionVecNodes(const DaguMotionHwSample *s)
  * arbitrates between the two parts, so `sensor.als.lux` keeps meaning "the S1-A als channel" and
  * this one means "the BU27030 the SSC streams". A sample that is not `valid` publishes nothing: a
  * stale timestamp is honest, a fabricated 0 lux would read as "the rear part sees darkness". */
-static VOID PublishRearAlsNode(const DaguAlsSample *s)
+static VOID PublishRearAlsNode(VOID)
 {
-    if ((s == nullptr) || (s->valid == false)) {
-        return;
-    }
     const HwMonHandle h = __atomic_load_n(&gAlsRearLuxHandle, __ATOMIC_RELAXED);
     if (!hw_mon_handle_enabled(h)) {
         return;
     }
-    (VOID)hw_mon_publish_u64(h, (UINT64)s->lux);
+    DaguAlsSample s{};
+    DaguSensorActiveSource active = DAGU_ACTIVE_NONE;
+    if (!dagu_sensor_hub_get_effective_rear_als(&s, &active) || (s.valid == false)) {
+        return;
+    }
+    (VOID)hw_mon_publish_u64(h, (UINT64)s.lux);
 }
 
 /* ---- console helpers ------------------------------------------------------ */
@@ -790,39 +788,35 @@ static BOOL ParseUInt32(const CHAR8 *s, UINT32 *out)
     return true;
 }
 
-/* The `sensor.src` / `sensor.status` spelling of each channel. Short names are the primary
- * ones (they are what the usage line advertises); the long aliases exist because an operator
- * reading design.md types `compass` and `pressure`. */
+/* Single channel-name table driving both `ParseKindName` and `KindName`. Adding a new sensor
+ * channel only appends one row here instead of maintaining parallel switch/if chains. */
+struct KindNameEntry {
+    DaguSensorKind kind;
+    const CHAR8   *primary;
+    const CHAR8   *alias;
+};
+
+static constexpr KindNameEntry kKindNames[] = {
+    {DAGU_SENSOR_KIND_ALS,      "als",      "light"},
+    {DAGU_SENSOR_KIND_COMPASS,  "mag",      "compass"},
+    {DAGU_SENSOR_KIND_TEMP,     "temp",     "temperature"},
+    {DAGU_SENSOR_KIND_PROX,     "prox",     "proximity"},
+    {DAGU_SENSOR_KIND_BARO,     "baro",     "pressure"},
+    {DAGU_SENSOR_KIND_MOTION,   "motion",   "accel"},
+    {DAGU_SENSOR_KIND_REAR_ALS, "rear_als", "rear"},
+};
+
 static BOOL ParseKindName(const CHAR8 *s, DaguSensorKind *out)
 {
     if ((s == nullptr) || (out == nullptr)) {
         return false;
     }
-    if (StrEqNoCase(s, "als") || StrEqNoCase(s, "light")) {
-        *out = DAGU_SENSOR_KIND_ALS;
-        return true;
-    }
-    if (StrEqNoCase(s, "mag") || StrEqNoCase(s, "compass")) {
-        *out = DAGU_SENSOR_KIND_COMPASS;
-        return true;
-    }
-    if (StrEqNoCase(s, "temp") || StrEqNoCase(s, "temperature")) {
-        *out = DAGU_SENSOR_KIND_TEMP;
-        return true;
-    }
-    if (StrEqNoCase(s, "prox") || StrEqNoCase(s, "proximity")) {
-        *out = DAGU_SENSOR_KIND_PROX;
-        return true;
-    }
-    if (StrEqNoCase(s, "baro") || StrEqNoCase(s, "pressure")) {
-        *out = DAGU_SENSOR_KIND_BARO;
-        return true;
-    }
-    /* S3-2 Wave 1B: the hardware motion channel. `accel` is the alias an operator reading the HID
-     * side types; both spellings drive the same mode. */
-    if (StrEqNoCase(s, "motion") || StrEqNoCase(s, "accel")) {
-        *out = DAGU_SENSOR_KIND_MOTION;
-        return true;
+    for (UINT32 i = 0u; i < (UINT32)ARRAY_SIZE(kKindNames); ++i) {
+        if (StrEqNoCase(s, kKindNames[i].primary) ||
+            ((kKindNames[i].alias != nullptr) && StrEqNoCase(s, kKindNames[i].alias))) {
+            *out = kKindNames[i].kind;
+            return true;
+        }
     }
     return false;
 }
@@ -853,22 +847,12 @@ static BOOL ParseSourceName(const CHAR8 *s, DaguSensorSourceMode *out)
 
 static const CHAR8 *KindName(DaguSensorKind kind)
 {
-    switch (kind) {
-    case DAGU_SENSOR_KIND_ALS:
-        return "als";
-    case DAGU_SENSOR_KIND_COMPASS:
-        return "mag";
-    case DAGU_SENSOR_KIND_TEMP:
-        return "temp";
-    case DAGU_SENSOR_KIND_PROX:
-        return "prox";
-    case DAGU_SENSOR_KIND_BARO:
-        return "baro";
-    case DAGU_SENSOR_KIND_MOTION:
-        return "motion";
-    default:
-        return "?";
+    for (UINT32 i = 0u; i < (UINT32)ARRAY_SIZE(kKindNames); ++i) {
+        if (kKindNames[i].kind == kind) {
+            return kKindNames[i].primary;
+        }
     }
+    return "?";
 }
 
 static const CHAR8 *SourceModeName(DaguSensorSourceMode mode)
@@ -984,8 +968,11 @@ static VOID EmitAlsStatus(EmitFn emit, VOID *ctx, const DaguSensorSnapshot *snap
      * -- a boot with no SLPI rear stream prints exactly what it printed before. */
     CHAR8 rear[32];
     rear[0] = '\0';
-    if (snap->rearAls.valid != false) {
-        (VOID)snprintf(rear, sizeof(rear), " rear=%u", (UINT32)snap->rearAls.lux);
+    DaguAlsSample rearSample{};
+    DaguSensorActiveSource rearActive = DAGU_ACTIVE_NONE;
+    if (dagu_sensor_hub_get_effective_rear_als(&rearSample, &rearActive) &&
+        (rearSample.valid != false)) {
+        (VOID)snprintf(rear, sizeof(rear), " rear=%u", (UINT32)rearSample.lux);
     }
 
     CHAR8 buf[224];
@@ -1073,7 +1060,7 @@ static VOID EmitStatus(EmitFn emit, VOID *ctx, BOOL all)
     emit(ctx, "[sensor] battery: not here (fuel gauge/charger moved to Power/battery),"
               " use battery.status\r\n");
 
-    /* P0-4: the motion persona is a separate, optional link (simulated/motion/DaguSensorHid.cpp),
+    /* P0-4: the motion persona is a separate, optional link (sink/DaguSensorHidSink.cpp),
      * so this line exists only when that driver answers. No hook = no line: an all-zero motion
      * row would read as "accelerometer present but stuck" and send a debugging session the
      * wrong way. */
@@ -1140,290 +1127,7 @@ static VOID EmitStatus(EmitFn emit, VOID *ctx, BOOL all)
     }
 }
 
-/* ---- S3-0: `sensor.slpi` -- the cease-loss probe's six instruments ---------- */
-
-/* Bounded append: never runs past `cap`, always leaves a terminator, returns the new length.
- * The service-directory dump is the one console line whose length is decided at runtime (the
- * name service can announce up to DAGU_SLPI_QRTR_SERVICES entries), so it is assembled with
- * this instead of one 1 KiB snprintf. */
-static UINTN AppendText(CHAR8 *buf, UINTN cap, UINTN used, const CHAR8 *str)
-{
-    if ((buf == nullptr) || (cap == 0u) || (used >= cap) || (str == nullptr)) {
-        return used;
-    }
-    while ((*str != 0) && ((used + 1u) < cap)) {
-        buf[used] = *str;
-        used++;
-        str++;
-    }
-    buf[used] = 0;
-    return used;
-}
-
-/* The whole NEW_SERVER directory as `service:instance@node:port`, wrapped at the buffer edge,
- * so a full directory stays readable on a serial console. An empty directory says so instead
- * of printing nothing: "the router spoke but announced nothing" and "the router never spoke"
- * are different verdicts. */
-static VOID EmitSlpiServices(EmitFn emit, VOID *ctx, const DaguSlpiProbeState *state)
-{
-    CHAR8 buf[112];
-    CHAR8 entry[44];
-    UINTN used;
-    /* Two bytes stay reserved for the line's CRLF, two more so an append can never land on top
-     * of the terminator: every line is assembled here, so the terminator is this code's job. */
-    const UINTN cap = sizeof(buf) - 4u;
-
-    if (state->serviceCount == 0u) {
-        emit(ctx, "[sensor] slpi: new_server none (empty service directory)\r\n");
-    } else {
-        buf[0] = 0;
-        used = AppendText(buf, cap, 0u, "[sensor] slpi: new_server");
-        for (UINT32 i = 0u; i < state->serviceCount; i++) {
-            const DaguSlpiService *svc = &state->service[i];
-            const INT32 need = snprintf(entry, sizeof(entry), " %u:%u@%u:%u",
-                                        (UINT32)svc->service, (UINT32)svc->instance,
-                                        (UINT32)svc->node, (UINT32)svc->port);
-            /* Wrap before the entry that would not fit, so no line is truncated mid-number. */
-            if ((need > 0) && (((UINTN)need + used + 1u) > cap)) {
-                (VOID)AppendText(buf, cap, used, "\r\n");
-                emit(ctx, buf);
-                buf[0] = 0;
-                used = AppendText(buf, cap, 0u, "[sensor] slpi: new_server +");
-            }
-            used = AppendText(buf, cap, used, entry);
-        }
-        if (buf[0] != 0) {
-            (VOID)AppendText(buf, cap, used, "\r\n");
-            emit(ctx, buf);
-        }
-    }
-    if (state->serviceOverflow) {
-        emit(ctx, "[sensor] slpi: service table overflowed (directory truncated)\r\n");
-    }
-}
-
-/* The six instrument groups, in the order qcom/slpi/DaguSlpiProbe.cpp fills them, with the
- * verdict first because that is the answer and the rest is the evidence for it:
- *
- *   1. PAS       the four steps of the image load (init/mem/auth + segments);
- *   2. SMP2P     READY/FATAL on "slave-kernel" (item 481) and the crash reason, if any;
- *   3. SMEM      items 478/479/480 of the host-3 partition, offset/size in bytes;
- *   4. GLINK     whether "IPCRTR" opened and stayed up, plus its packet counters;
- *   5. QRTR      the frame tallies and the whole NEW_SERVER directory (400 = SNS_REG_SVC is
- *                called out because that is the service S3-1 cannot start without);
- *   6. verdict   A/B/C, with `stage`/`rc` as the one-line summary of where a failed round
- *                stopped (a negative stage means "got this far, then stopped here").
- *
- * Nothing here touches hardware: dagu_slpi_get_state() copies the last record, so the command
- * is safe to type while a round is in flight -- a group can be one step stale, never a
- * half-formed line. */
-/* The probe record and the engine's snapshot are ~1.8 KiB and ~200 B. As locals they put the
- * whole record on the kernel stack of the caller, and `sensor.slpi` runs on the USB CDC /
- * usbmux thread -- the same 16 KiB class of stack that panicked inside the PAS load. This
- * change is why EmitSlpiStatus()'s frame drops from 2,656 B to a few hundred: the console
- * command is a single-threaded, one-at-a-time path (the hub's command dispatch is serialised),
- * so file-scope records are exact substitutes for the stack copies. */
-DaguSlpiProbeState gSlpiStatusSnap = {};
-DaguSlpiFastRpcStatus gSlpiFastRpcSnap = {};
-/* One console line buffer, shared by the two emitters: the hub's dispatch is serialised, and a
- * 256-byte .bss buffer is 256 bytes the USB thread's stack does not have to carry. */
-CHAR8 gSlpiLine[256] = {};
-
-/* S3-FastRPC Wave 1B: the engine's one summary line. It is printed before the probe record's
- * early returns so `sensor.slpi` always answers "is the reverse file service up?" -- that question
- * is independent of whether the S3-0 instrumentation ever ran, and the FastRPC engine boots the
- * SLPI itself when it has to. */
-__attribute__((noinline)) static VOID EmitSlpiFastRpc(EmitFn emit, VOID *ctx)
-{
-    DaguSlpiFastRpcStatus *const frp = &gSlpiFastRpcSnap;
-    CHAR8 *const buf = gSlpiLine;
-
-    if (dagu_slpi_fastrpc_get_status == nullptr ||
-        dagu_slpi_fastrpc_get_status(frp) != DaguSlpiOk) {
-        emit(ctx, "[sensor] slpi: fastrpc not loaded\r\n");
-        return;
-    }
-    if (frp->stage == DAGU_SLPI_FASTRPC_STAGE_IDLE && frp->running == 0u) {
-        emit(ctx, "[sensor] slpi: fastrpc idle (sensor.slpi fastrpc)\r\n");
-        return;
-    }
-    (VOID)snprintf(buf, sizeof(gSlpiLine),
-                   "[sensor] slpi: fastrpc up=%u attach=%d/%d lis=%u next2=%u opens=%u reads=%u"
-                   " writes=%u errs=%u last=\"%s\"\r\n",
-                   (UINT32)frp->up, (INT32)frp->attachRc, (INT32)frp->attachRetval,
-                   (UINT32)frp->lisHandle, (UINT32)frp->next2, (UINT32)frp->opens, (UINT32)frp->reads,
-                   (UINT32)frp->writes, (UINT32)frp->errs, frp->last);
-    emit(ctx, buf);
-    /* The rest of the snapshot only when it says something the summary cannot: a failure, or the
-     * DMA/SMMU facts that explain a DSP that refuses to attach. */
-    if (frp->stage == DAGU_SLPI_FASTRPC_STAGE_FAILED) {
-        (VOID)snprintf(buf, sizeof(gSlpiLine),
-                       "[sensor] slpi: fastrpc failed stage=%u rc=%d running=%u\r\n",
-                       (UINT32)frp->stage, (INT32)frp->rc, (UINT32)frp->running);
-        emit(ctx, buf);
-    } else if (frp->stage >= DAGU_SLPI_FASTRPC_STAGE_ATTACH) {
-        (VOID)snprintf(buf, sizeof(gSlpiLine),
-                       "[sensor] slpi: fastrpc stage=%u smmu=%u/3(reused %u) dma=%u(in_pool %u)"
-                       " pd=%u open=%d register=%d init2=%d next2err=%u seeks=%u stats=%u"
-                       " dirs=%u v2=%u\r\n",
-                       (UINT32)frp->stage, (UINT32)frp->smmuSids, (UINT32)frp->smmuReused,
-                       (UINT32)frp->dmaBytes, (UINT32)frp->dmaInPool, (UINT32)frp->pd, (INT32)frp->openRc,
-                       (INT32)frp->registerRc, (INT32)frp->init2Rc, (UINT32)frp->next2Errors,
-                       (UINT32)frp->seeks, (UINT32)frp->stats, (UINT32)frp->dirs, (UINT32)frp->attachV2);
-        emit(ctx, buf);
-    }
-}
-
-static VOID EmitSlpiStatus(EmitFn emit, VOID *ctx)
-{
-    DaguSlpiProbeState *const stp = &gSlpiStatusSnap;
-    CHAR8 *const buf = gSlpiLine;
-
-    /* S3-2 Wave 1B: the live stream is its own state. It is reported before any early return
-     * because "the stream is up" stays true even on a build whose probe record was never filled
-     * (the two halves boot the SLPI independently), and one line only -- `live=1` is absent when
-     * the stream is down, which is exactly the pre-S3-2 text. */
-    if ((dagu_slpi_live_running != nullptr) && (dagu_slpi_live_running() != false)) {
-        emit(ctx, "[sensor] slpi: live=1\r\n");
-    }
-
-    if (dagu_slpi_get_state == nullptr) {
-        emit(ctx, "[sensor] slpi probe not loaded\r\n");
-        return;
-    }
-    if (dagu_slpi_get_state(stp) != DaguSlpiOk) {
-        emit(ctx, "[sensor] slpi state unavailable\r\n");
-        return;
-    }
-    if (stp->rc == DaguSlpiNoKernel) {
-        emit(ctx, "[sensor] slpi: no hardware half in this build (rc=-19)\r\n");
-        return;
-    }
-    EmitSlpiFastRpc(emit, ctx);
-    /* A round in flight is a fact about the command, not about the record: the record it
-     * publishes is still the previous round (or nothing, on a first-ever round) until it
-     * finishes, so `running=1` comes before the "not probed yet" answer. */
-    if ((dagu_slpi_probe_busy != nullptr) && dagu_slpi_probe_busy()) {
-        emit(ctx, "[sensor] slpi: running=1 (the values below are the previous round)\r\n");
-    }
-    if (stp->stage == DaguSlpiStageIdle) {
-        emit(ctx, "[sensor] slpi: not probed yet (sensor.slpi run)\r\n");
-        return;
-    }
-
-    /* 6. The verdict, with the two numbers that say how the round ended. */
-    (VOID)snprintf(buf, sizeof(gSlpiLine), "[sensor] slpi: verdict=%s stage=%d rc=%d t=%ums\r\n",
-                   dagu_slpi_verdict_name(stp->verdict), (INT32)stp->stage, (INT32)stp->rc,
-                   (UINT32)stp->elapsedMs);
-    emit(ctx, buf);
-
-    /* 1. PAS. */
-    (VOID)snprintf(buf, sizeof(gSlpiLine),
-                   "[sensor] slpi: pas init=%d mem=%d auth=%d segs=%u b=%uKB carveout=%u\r\n",
-                   (INT32)stp->pasInitRc, (INT32)stp->pasMemRc, (INT32)stp->pasAuthRc,
-                   (UINT32)stp->segmentsLoaded, (UINT32)(stp->segmentBytes / 1024u),
-                   (UINT32)stp->carveoutOk);
-    emit(ctx, buf);
-
-    /* 2. SMP2P: READY and FATAL are the two bits that decide verdict C. */
-    (VOID)snprintf(buf, sizeof(gSlpiLine),
-                   "[sensor] slpi: smp2p rc=%d ready=%u fatal=%u bits=0x%x rdy=%ums\r\n",
-                   (INT32)stp->smp2pRc, (UINT32)stp->smp2pReady, (UINT32)stp->smp2pFatal,
-                   (UINT32)stp->smp2pBits, (UINT32)stp->readyMs);
-    emit(ctx, buf);
-    if (stp->crashPresent) {
-        (VOID)snprintf(buf, sizeof(gSlpiLine), "[sensor] slpi: crash \"%s\"\r\n", stp->crashReason);
-        emit(ctx, buf);
-    }
-
-    /* 3. SMEM: the three GLINK items of the host-3 partition. */
-    (VOID)snprintf(buf, sizeof(gSlpiLine),
-                   "[sensor] slpi: smem found=%u 478=%u/%u 479=%u/%u 480=%u/%u\r\n",
-                   (UINT32)stp->glinkItemsFound, (UINT32)stp->smemGlinkDescOff,
-                   (UINT32)stp->smemGlinkDescSize, (UINT32)stp->smemGlinkTxOff,
-                   (UINT32)stp->smemGlinkTxSize, (UINT32)stp->smemGlinkRxOff,
-                   (UINT32)stp->smemGlinkRxSize);
-    emit(ctx, buf);
-
-    /* 4. GLINK "IPCRTR": `up` is the gate the verdict uses. `iref=%u(%u)` is the receive-intent
-     * count we answered "no" to and the size the last such request asked for: a non-zero iref
-     * with zero rx is the transport telling us the intent pool is too small, not that the DSP
-     * is silent. */
-    (VOID)snprintf(buf, sizeof(gSlpiLine),
-                   "[sensor] slpi: glink up=%u open=%u rx=%u tx=%u drop=%u iref=%u(%u)\r\n",
-                   (UINT32)stp->glinkUp, (UINT32)stp->glinkOpened, (UINT32)stp->glinkRxPackets,
-                   (UINT32)stp->glinkTxPackets, (UINT32)stp->glinkDropped,
-                   (UINT32)stp->glinkIntentRefused, (UINT32)stp->glinkLastIntentReqSize);
-    emit(ctx, buf);
-
-    /* 5. QRTR: the tallies, then the whole service directory. */
-    (VOID)snprintf(buf, sizeof(gSlpiLine),
-                   "[sensor] slpi: qrtr frames=%u hello=%u new=%u del=%u bad=%u svc400=%u"
-                   " resume=%u\r\n",
-                   (UINT32)stp->qrtrFrames, (UINT32)stp->qrtrHello, (UINT32)stp->qrtrNewServer,
-                   (UINT32)stp->qrtrDelServer, (UINT32)stp->qrtrBadFrames, (UINT32)stp->sawService400,
-                   (UINT32)stp->seeResumeTx);
-    emit(ctx, buf);
-    EmitSlpiServices(emit, ctx, stp);
-
-    /* 7. S3-1: a dryrun's preconditions, or what the real round did with the shared mailbox
-     * and the SSC's RPMh column. */
-    if (stp->dryRun) {
-        (VOID)snprintf(buf, sizeof(gSlpiLine),
-                       "[sensor] slpi: dryrun segments=%u/%u smem part=%u 430=%u 478=%u 479=%u\r\n",
-                       (UINT32)stp->segmentsPresent,
-                       (UINT32)(stp->segmentsPresent + stp->segmentsMissing),
-                       (UINT32)stp->smemPartitionOk, (UINT32)stp->smemSmp2pOut,
-                       (UINT32)stp->smemGlinkDesc, (UINT32)stp->smemGlinkTx);
-        emit(ctx, buf);
-    } else {
-        (VOID)snprintf(buf, sizeof(gSlpiLine),
-                       "[sensor] slpi: qmp shared=%u rpmh voted=%u rc=%d rel=%u/%d lcx=%u lmx=%u\r\n",
-                       (UINT32)stp->qmpShared, (UINT32)stp->rpmhVoted, (INT32)stp->rpmhRc,
-                       (UINT32)stp->rpmhReleased, (INT32)stp->rpmhReleaseRc, (UINT32)stp->rpmhLcxVote,
-                       (UINT32)stp->rpmhLmxVote);
-        emit(ctx, buf);
-    }
-
-    /* 8. S3-1 Wave 2: the SEE client. The endpoint is the one the name service announced (never
-     * a constant), the counters are what the round actually saw, and then one line per channel
-     * that either answered a SUID lookup or produced a sample -- a channel with neither is "not
-     * on this board", which needs no line. */
-    if (stp->seeRan) {
-        /* `sns=` is the SEE-level result TLV (0x11) of the last RESP that carried one: a QMI
-         * result of 0 with a non-zero sns_result is a refusal, and the first device round could
-         * not tell those apart. `cid=` is the real client_id TLV (0x10), not the has-flag. */
-        /* `done=` counts SUID_DISCOVERY_DONE (event msg 769): the framework's own "the SUID
-         * table is complete" marker, and what libssc waits for before it stops polling. */
-        (VOID)snprintf(buf, sizeof(gSlpiLine),
-                       "[sensor] slpi: see ep=%u:%u req=%u resp=%u err=%u ind=%u ev=%u errEv=%u"
-                       " sns=%u cid=%llu done=%u\r\n",
-                       (UINT32)stp->seeNode, (UINT32)stp->seePort, (UINT32)stp->seeReqSent,
-                       (UINT32)stp->seeRespRx, (UINT32)stp->seeRespErr, (UINT32)stp->seeIndRx,
-                       (UINT32)stp->seeEventRx, (UINT32)stp->seeErrorEvents,
-                       (UINT32)stp->seeLastSnsResult, (unsigned long long)stp->seeClientId,
-                       (UINT32)stp->seeDiscoveryDone);
-        emit(ctx, buf);
-        if (stp->seeRc != 0) {
-            (VOID)snprintf(buf, sizeof(gSlpiLine), "[sensor] slpi: see rc=%d\r\n", (INT32)stp->seeRc);
-            emit(ctx, buf);
-        }
-        for (UINT32 kind = 0u; kind < DAGU_SLPI_SEE_KINDS; kind++) {
-            const DaguSlpiSeeChannel *ch = &stp->see[kind];
-            if ((ch->suidCount == 0u) && (ch->sampleCount == 0u)) {
-                continue;
-            }
-            (VOID)snprintf(buf, sizeof(gSlpiLine),
-                           "[sensor] slpi: see %s suids=%u id=%08x..%08x n=%u st=%u v=(%d,%d,%d)\r\n",
-                           dagu_slpi_see_kind_name(kind), (UINT32)ch->suidCount,
-                           (UINT32)(ch->suidLow & 0xFFFFFFFFu),
-                           (UINT32)(ch->suidHigh & 0xFFFFFFFFu), (UINT32)ch->sampleCount,
-                           (UINT32)ch->lastStatus, (INT32)ch->lastMilli[0],
-                           (INT32)ch->lastMilli[1], (INT32)ch->lastMilli[2]);
-            emit(ctx, buf);
-        }
-    }
-}
+/* SLPI status formatting is owned by qcom/slpi/DaguSlpiProbe.cpp (dagu_slpi_emit_status). */
 
 } /* namespace */
 
@@ -1788,23 +1492,17 @@ BOOL dagu_sensor_hub_get_effective_motion_hw(DaguMotionHwSample *out,
     return false;
 }
 
-/* S3-3: the SLPI rear (world-facing) ALS door. Plain writer, no arbitration -- see the header for
- * why this channel has neither a `sim` slot nor a mode: nothing on this board can synthesise the
- * rear part, so "no stream yet" must stay `valid == false` rather than become a bench value. */
+/* S3-3: the SLPI rear (world-facing, Rohm BU27030) ALS door. Uses the unified hw-only channel
+ * arbitration model (simValid == false) so `sensor.src rear_als <auto|hw|off>` and any future
+ * CBRearALSModule HID consumer share the same contract as every other sensor. */
 VOID dagu_sensor_hub_update_rear_als_hw(const DaguAlsSample *s)
 {
     if (s == nullptr) {
         return;
     }
 
-    SeqBegin();
-    const UINT32 seq = gSnap.rearAls.seq + 1u;
-    gSnap.rearAls = *s;
-    gSnap.rearAls.seq = seq;
-    SeqEnd();
-
-    /* Outside the seqlock (same reason as the motion pair): the publish is wait-free. */
-    PublishRearAlsNode(s);
+    StoreHwOnlySample(&gSnap.rearAls, s, false, DAGU_SENS_REAR_ALS);
+    PublishRearAlsNode();
 }
 
 VOID dagu_sensor_hub_set_source(DaguSensorKind kind, DaguSensorSourceMode mode)
@@ -1848,19 +1546,8 @@ VOID dagu_sensor_hub_set_source(DaguSensorKind kind, DaguSensorSourceMode mode)
         PublishBaroNode();
         break;
     case DAGU_SENSOR_KIND_MOTION:
+        StoreHwOnlyMode(&gSnap.motionHw, resolved, true);
         {
-            /* No sim slot to republish: only the mode and the resolved source move, and the sink's
-             * very next tick reads them through the getter. The synthetic side counts as valid,
-             * which is why AUTO/SIM both resolve to SIM while no collector has published. */
-            SeqBegin();
-            gSnap.motionHw.mode = resolved;
-            gSnap.motionHw.active = dagu_sensor_select_source((UINT8)resolved,
-                                                              gSnap.motionHw.hw.valid, true);
-            SeqEnd();
-
-            /* S3-3: `sensor.src motion hw` has to show the live vector at once, not at the next
-             * 40 ms sample. The getter is the copy that also re-checks the resolution, so the
-             * publish happens only when the channel really is serving the hardware slot. */
             DaguMotionHwSample hwSample{};
             DaguSensorActiveSource mactive = DAGU_ACTIVE_NONE;
             if (dagu_sensor_hub_get_effective_motion_hw(&hwSample, &mactive) &&
@@ -1868,6 +1555,10 @@ VOID dagu_sensor_hub_set_source(DaguSensorKind kind, DaguSensorSourceMode mode)
                 PublishMotionVecNodes(&hwSample);
             }
         }
+        break;
+    case DAGU_SENSOR_KIND_REAR_ALS:
+        StoreHwOnlyMode(&gSnap.rearAls, resolved, false);
+        PublishRearAlsNode();
         break;
     default:
         LOG_WARN(TAG_SENSOR, SENSOR_HUB, "set_source: unknown kind %u ignored\n",
@@ -1902,6 +1593,11 @@ BOOL dagu_sensor_hub_get_effective_prox(DaguProxSample *out, DaguSensorActiveSou
 BOOL dagu_sensor_hub_get_effective_baro(DaguBaroSample *out, DaguSensorActiveSource *srcOut)
 {
     return ResolveChannel(&gSnap.baro, out, srcOut);
+}
+
+BOOL dagu_sensor_hub_get_effective_rear_als(DaguAlsSample *out, DaguSensorActiveSource *srcOut)
+{
+    return ResolveHwOnlyChannel(&gSnap.rearAls, false, out, srcOut);
 }
 
 VOID dagu_sensor_hub_snapshot(DaguSensorSnapshot *out)
@@ -1985,10 +1681,10 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
             } else if (StrEqNoCase(arg, "fastrpc")) {
                 {
                     const INT32 frc = dagu_slpi_fastrpc_start();
-                    if (frc == DaguSlpiOk) {
+                    if (frc == kSlpiOk) {
                         emit(ctx, "[sensor] slpi: async FastRPC started (watch klog or run "
                                   "'sensor.slpi')\r\n");
-                    } else if (frc == DaguSlpiBusy) {
+                    } else if (frc == kSlpiBusy) {
                         emit(ctx, "[sensor] slpi: fastrpc busy, the engine is already running\r\n");
                     } else {
                         CHAR8 fbuf[96];
@@ -2004,10 +1700,10 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
                  * reaches for; both land on the same weak hook, and the rc says whether the
                  * engine exists in this build (-19 = no live engine linked). */
                 const INT32 lrc = (dagu_slpi_live_start != nullptr) ? dagu_slpi_live_start()
-                                                                    : DaguSlpiNoKernel;
-                if (lrc == DaguSlpiOk) {
+                                                                    : kSlpiNoKernel;
+                if (lrc == kSlpiOk) {
                     emit(ctx, "[sensor] slpi: live stream started (sensor.slpi to watch)\r\n");
-                } else if (lrc == DaguSlpiBusy) {
+                } else if (lrc == kSlpiBusy) {
                     emit(ctx, "[sensor] slpi: live stream already running\r\n");
                 } else {
                     CHAR8 lbuf[96];
@@ -2018,8 +1714,8 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
                 return true;
             } else if (StrEqNoCase(arg, "stop")) {
                 const INT32 lrc = (dagu_slpi_live_stop != nullptr) ? dagu_slpi_live_stop()
-                                                                   : DaguSlpiNoKernel;
-                if (lrc == DaguSlpiOk) {
+                                                                   : kSlpiNoKernel;
+                if (lrc == kSlpiOk) {
                     emit(ctx, "[sensor] slpi: live stream stopped\r\n");
                 } else {
                     CHAR8 lbuf[96];
@@ -2033,20 +1729,20 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
                 return true;
             }
         }
-        if (dagu_slpi_get_state == nullptr) {
+        if (dagu_slpi_emit_status == nullptr) {
             emit(ctx, "[sensor] slpi probe not loaded\r\n");
             return true;
         }
         if (hasArg) {
             CHAR8 buf[96];
             const INT32 rc = see ? dagu_slpi_probe_see_async() : dagu_slpi_probe_run_async(dryRun);
-            if (rc == DaguSlpiOk) {
+            if (rc == kSlpiOk) {
                 emit(ctx, see
                              ? "[sensor] slpi: async SEE probe started (watch klog or run "
                                "'sensor.slpi')\r\n"
                              : "[sensor] slpi: async probe started (watch klog or run "
                                "'sensor.slpi')\r\n");
-            } else if (rc == DaguSlpiBusy) {
+            } else if (rc == kSlpiBusy) {
                 emit(ctx, "[sensor] slpi: busy, a round is already running\r\n");
             } else {
                 (VOID)snprintf(buf, sizeof(buf), "[sensor] slpi: async start rc=%d\r\n", (INT32)rc);
@@ -2054,7 +1750,7 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
             }
             return true;
         }
-        EmitSlpiStatus(emit, ctx);
+        dagu_slpi_emit_status(emit, ctx);
         return true;
     }
 
@@ -2067,7 +1763,7 @@ extern "C" BOOL dagu_sensors_handle_command(const CHAR8 *cmd,
              " sensor.help"
              " (battery: battery.status)\r\n");
         emit(ctx,
-             "[sensor] inject: sensor.src <als|mag|temp|prox|baro|motion> <auto|hw|sim|off> |"
+             "[sensor] inject: sensor.src <als|mag|temp|prox|baro|motion|rear_als> <auto|hw|sim|off> |"
              " sensor.als <lux> [cct] | sensor.mag <x_uT> <y_uT> <z_uT> |"
              " sensor.temp <mC> | sensor.prox <0|1> [dist_mm] | sensor.baro <pa>\r\n");
         return true;

@@ -5,7 +5,7 @@
  * rather than opinions, whether the sensor DSP on this board can be reached the way the S3
  * plan assumes:
  *
- *   dagu_slpi_probe_run()   loads image/slpi.mdt from the UFS "modem" FAT32 volume, boots the
+ *   the S3-0 round          loads image/slpi.mdt from the UFS "modem" FAT32 volume, boots the
  *                           SLPI through QcomPas (PAS id 12, carveout 0x88c00000 + 47 MiB,
  *                           kQcomPasAdspPolicy), waits for SMP2P READY on item 481, records the
  *                           SMEM GLINK items 478/479/480 of the host-3 partition, opens the
@@ -24,11 +24,8 @@
  * (a second PAS_AUTH_AND_RESET over a running SLPI is refused by the secure world, so the boot
  * is the one step that is latched).
  *
- * Three entry points, one state record:
+ * Two entry points, one state record:
  *
- *   dagu_slpi_probe_run()             the original blocking round. The boot path (mask 0x400,
- *                                     DaguSensorHubProbe.cpp) and every host test still call
- *                                     this one; it runs on the caller's thread.
  *   dagu_slpi_probe_run_async(dryRun) starts one kernel thread that runs the round and returns
  *                                     immediately, so a console callback never blocks USB CDC /
  *                                     usbmux. dryRun = TRUE runs the zero-risk precondition
@@ -40,6 +37,11 @@
  *                                     console prints `running=1` with it.
  *
  * A second async start while one is running gets DaguSlpiBusy and starts nothing.
+ *
+ * The blocking form is gone on purpose: it existed for the boot path (mask 0x400) and the host
+ * tests, both of which now either use the async starter (the boot path) or never ran it (the
+ * host tests are header-only). Every caller that needs the record reads it with
+ * dagu_slpi_get_state() instead of blocking on a round.
  *
  * Return value: DaguSlpiOk (0) whenever the round ran to completion, whatever the verdict
  * says -- A, B and C are all results, not errors, and are read from the state. A negative
@@ -59,12 +61,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* Runs one observation round. Fills the recorded state in every case. Idempotent in the sense
- * that the boot half is latched: a second call does not reset a live SLPI. Serialised: a
- * concurrent caller gets DaguSlpiBusy without touching a register. Returns DaguSlpiOk when the
- * round completed (read `verdict` for A/B/C), or the first failure. */
-INT32 dagu_slpi_probe_run(VOID);
 
 /* Starts one asynchronous round on a kernel thread and returns at once. dryRun selects the
  * precondition-only half (see the header comment): that form never issues a PAS SMC, so it is
@@ -176,6 +172,24 @@ INT32 dagu_slpi_glink_poll(VOID);
  * null; `unkNamesOut` is always NUL-terminated when it is non-null and unkNamesCap > 0. */
 VOID dagu_slpi_glink_fastrpc_diag(QcomGlinkStats *statsOut, UINT32 *lcidOut, UINT32 *rcidOut,
                                  UINT32 *unkOpensOut, CHAR8 *unkNamesOut, UINTN unkNamesCap);
+
+/* ============================================================================================
+ * `sensor.slpi`: the console text, exported so the hub does not need this module's internals.
+ *
+ * The whole command used to live in hub/DaguSensorHub.cpp, which meant the hub read a record
+ * (DaguSlpiProbeState) and a snapshot (DaguSlpiFastRpcStatus) it does not own and kept a second
+ * copy of every format string. It is the other way round now: the hub passes its own bounded
+ * append and this module prints.
+ *
+ * `emit(ctx, str)` must append `str` (already CRLF-terminated) to the console. The text is
+ * byte-for-byte the hub's previous one, and this function only calls dagu_slpi_get_state(),
+ * dagu_slpi_fastrpc_get_status(), dagu_slpi_probe_busy() and dagu_slpi_live_running(), so it is
+ * safe to call from the console thread while a round or a stream is in flight -- the record is
+ * a copy and the counters may be one step stale, never a half-formed line. It touches no
+ * hardware and allocates nothing; a null `emit` is a no-op.
+ * ============================================================================================ */
+typedef VOID (*DaguSlpiEmitFn)(VOID *ctx, const CHAR8 *str);
+VOID dagu_slpi_emit_status(DaguSlpiEmitFn emit, VOID *ctx);
 
 #ifdef __cplusplus
 }
