@@ -148,13 +148,13 @@ constexpr UINT32 kLiveSettleWrites = 20u;  /* ... left early once the DSP made t
 constexpr UINT32 kLiveSuidRounds = 6u;     /* SUID discovery attempts before the stream gives up */
 constexpr UINT32 kLiveSuidRetryMs = 1500u; /* ... the wait between two of them                   */
 constexpr UINT32 kLiveBusyTries = 50u;     /* 50 x 100 ms waiting for another round to finish    */
-constexpr UINT32 kLivePumpMs = 40u;        /* one streaming iteration = 40 ms of link service    */
-constexpr UINT32 kLiveSnapshotEvery = 25u; /* 25 x 40 ms = a 1 s `sensor.slpi` refresh           */
-/* Wave 2: the streaming loop's own poll cadence. The probe/boot rounds keep the 5 ms
+constexpr UINT32 kLivePumpMs = 100u;       /* one streaming iteration = 100 ms of link service   */
+constexpr UINT32 kLiveSnapshotEvery = 10u; /* 10 x 100 ms = a 1 s `sensor.slpi` refresh          */
+/* Wave 2+: the streaming loop's own poll cadence. The probe/boot rounds keep the 5 ms
  * DAGU_SLPI_QRTR_POLL_MS (they are bounded and short); a stream that runs for the whole boot
- * costs 50 wakeups/s at 20 ms instead of 200, and pump()'s stop predicate still cuts `stop`
- * latency to one step. */
-constexpr UINT32 kLivePollStepMs = 20u;
+ * costs 20 wakeups/s at 50 ms (comfortably within the 4-intent IPCRTR pool at 10/10/5 Hz), and
+ * pump()'s stop predicate still cuts `stop` latency to one step. */
+constexpr UINT32 kLivePollStepMs = 50u;
 /* Wave 2 watchdog: how many consecutive 1-second snapshot rounds may show no new GLINK packet
  * and no new sample before the stream calls the link dead. 15 s is long enough for a sensor
  * whose rate is 1 Hz to prove it is alive, short enough that a wedged FIFO does not sit there
@@ -263,22 +263,22 @@ static BOOL seeKindIsOnChange(UINT32 kind)
                : FALSE;
 }
 
-/* The subscription rate per channel kind, exactly as S3-2 asks for it: accel and gyro at 25 Hz
- * (the cadence the HID sink builds its motion report for), mag and pressure at 10 Hz (neither a
- * magnetic field nor a pressure reading needs more), and ALS/proximity on change (both are edge
- * events; a fixed rate would only fill the RX FIFO with identical lux words). */
+/* The subscription rate per channel kind: accel and gyro at 10 Hz (matches the 10 Hz HID sink
+ * cadence and halves LSM6DSO I3C/DSP/GLINK traffic compared to 25 Hz while keeping 300 ms
+ * auto-rotate snappy), mag and pressure at 5 Hz, and ALS/proximity/rear-ALS on change (edge
+ * events; a fixed rate would only fill the RX FIFO with identical words). */
 static UINT32 seeKindRate(UINT32 kind)
 {
     switch (kind) {
     case (UINT32)DaguSlpiSeeAccel:
     case (UINT32)DaguSlpiSeeGyro:
-        return (UINT32)QCOM_SEE_RATE_25HZ;
+        return (UINT32)QCOM_SEE_RATE_10HZ;
     case (UINT32)DaguSlpiSeeMag:
     case (UINT32)DaguSlpiSeePressure:
-        return (UINT32)QCOM_SEE_RATE_10HZ;
+        return (UINT32)QCOM_SEE_RATE_5HZ;
     default:
         /* Unused: ALS and proximity go out as ON_CHANGE_CONFIG, which carries no rate at all. */
-        return (UINT32)QCOM_SEE_RATE_10HZ;
+        return (UINT32)QCOM_SEE_RATE_5HZ;
     }
 }
 
@@ -286,7 +286,16 @@ static UINT32 seeKindRate(UINT32 kind)
 static const CHAR8 *seeKindRateName(UINT32 kind)
 {
     if (seeKindIsOnChange(kind)) return "on-change";
-    return (seeKindRate(kind) == (UINT32)QCOM_SEE_RATE_25HZ) ? "25 Hz" : "10 Hz";
+    switch (seeKindRate(kind)) {
+    case (UINT32)QCOM_SEE_RATE_25HZ:
+        return "25 Hz";
+    case (UINT32)QCOM_SEE_RATE_10HZ:
+        return "10 Hz";
+    case (UINT32)QCOM_SEE_RATE_5HZ:
+        return "5 Hz";
+    default:
+        return "10 Hz";
+    }
 }
 
 /* Clears one record's SEE group. Called at the start of a round so a failed second attempt can

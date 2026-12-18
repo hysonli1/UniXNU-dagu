@@ -154,22 +154,19 @@ constexpr UINT64 kResourceWaitNs = 5000000000ULL;
  * downward search is bounded like the digitizer's: four levels is what IOHIDFamily nests. */
 constexpr UINT32 kLookupDepth = 4u;
 
-/* Stamp/wrapper retry budget, in 40 ms probe ticks: the family and the event driver can attach well
- * after the device starts (boot order, late kext load). The number is v12h's, kept verbatim so the
- * motion path's timing cannot change; it is generous on purpose (~6 min) because the alternative --
- * giving up on an event driver that attaches late -- silently costs a rotation consumer. */
-constexpr UINT32 kStampWaitTicks = 9000u;
-/* Then keep re-checking for 10 s after the first publish: IOHIDEventService::start() runs on another
+/* The probe drives dagu_sensor_hid_tick() every 100 ms (10 Hz): these are counted in those ticks. */
+constexpr UINT32 kTicksPerSecond = 10u;
+
+/* Stamp/wrapper retry budget (~6 min): the family and the event driver can attach well after the
+ * device starts (boot order, late kext load). Generous on purpose because giving up on a late
+ * event driver silently costs a rotation consumer. */
+constexpr UINT32 kStampWaitTicks = 360u * kTicksPerSecond;
+/* Then keep re-checking for 20 s after the first publish: IOHIDEventService::start() runs on another
  * core and can overwrite PrimaryUsagePage/PrimaryUsage right before registerService(), which is the
  * exact race touch's usageGuard holds its window open for. */
-constexpr UINT32 kStampHoldTicks = 500u;
+constexpr UINT32 kStampHoldTicks = 20u * kTicksPerSecond;
 
-/* The probe drives dagu_sensor_hid_tick() every 40 ms (kMotionTicks = 4 x 10 ms), so one tick is
- * 1/25 s: these are counted in those ticks. */
-constexpr UINT32 kTicksPerSecond = 25u;
-
-/* One VERBOSE line every 10 s instead of one per report: the axis stream is 25 Hz per device and a
- * per-report line would drown the console. */
+/* One VERBOSE line every 10 s instead of one per report. */
 constexpr UINT32 kStreamLogTicks = 10u * kTicksPerSecond;
 
 /* Orientation fallback period: 30 s, only for the boot-time window described in
@@ -179,16 +176,16 @@ constexpr UINT32 kOrientResendTicks = 30u * kTicksPerSecond;
 /* How many of those fallback reports a boot may send before the report becomes event-only. */
 constexpr UINT32 kOrientResendLimit = 2u;
 
-/* Compass heartbeat: ~200 ms. The hub already reports on every accepted update; this is the "a
- * consumer started after us" fallback, cheap enough (7 bytes) to keep steady. */
-constexpr UINT32 kCompassHeartbeatTicks = 5u;
-/* Temperature heartbeat: ~1000 ms. A die temperature changes on a thermal timescale; the report is
- * driven by hub updates and this heartbeat. */
-constexpr UINT32 kTempHeartbeatTicks = 25u;
-/* ALS heartbeat: ~1000 ms, the same cadence. CoreBrightness keeps the last level it was given, so
- * the heartbeat only has to be fast enough to republish after a consumer appears late, and slow
- * enough that an unchanging lux value is not turned into a 25 Hz event stream. */
-constexpr UINT32 kAlsHeartbeatTicks = 25u;
+/* Motion (accel/gyro) idle keepalive: 1.0 s when resting within deadband; active movement emits
+ * immediately at the full 10 Hz sink cadence. */
+constexpr UINT32 kMotionIdleHeartbeatTicks = 1u * kTicksPerSecond;
+/* Compass heartbeat: 5.0 s when magnetic field is steady within deadband; movement emits at once. */
+constexpr UINT32 kCompassHeartbeatTicks = 5u * kTicksPerSecond;
+/* Temperature heartbeat: 10.0 s when die temperature is steady within 0.5 C; steps emit at once. */
+constexpr UINT32 kTempHeartbeatTicks = 10u * kTicksPerSecond;
+/* ALS heartbeat: 10.0 s. CoreBrightness keeps the last lux level it was given, and any lux change
+ * dispatches immediately on the next tick. */
+constexpr UINT32 kAlsHeartbeatTicks = 10u * kTicksPerSecond;
 
 /* ---- the report descriptors ----------------------------------------------- */
 
@@ -433,6 +430,7 @@ struct HidState {
     UINT32 lastSeq = 0;
     UINT8 lastSrc = 0;
     UINT32 sinceSend = 0;
+    INT32 lastVal[3] = {0, 0, 0};
     /* The attached IOHIDEventDriver (as an IOHIDEventService) of the ambient-light host: the target
      * of the original dispatcher. Captured by refreshStamp() while it walks the service plane; the
      * driver lives for the boot, like the device itself, so the pointer is not re-walked at 25 Hz. */
@@ -786,15 +784,15 @@ VOID refreshStamp(UINT32 index)
     }
 }
 
-/* 25 Hz axis pass: Report ID 3, three little-endian INT16 in milli-units. The accelerometer carries
- * the synthesised gravity (or the bench's literal triple); the gyroscope reports zero rotation rate,
- * which is what keeps the system from fighting that gravity. Only devices whose event driver has
- * matched are fed -- a report written before it exists would sit in the interface and be delivered
- * later, when it would still be true but for the wrong reason. */
+/* 10 Hz axis pass with resting deadband: Report ID 3, three little-endian INT16 in milli-units.
+ * Gravity -> orientation hysteresis still evaluates every 100 ms tick, while HID reports are
+ * emitted immediately on movement (>= deadband), source change, or the 1 s idle keepalive so a
+ * resting tablet does not flood backboardd/locationd with identical Mach IPC reports. */
 VOID sendAxisReports(VOID)
 {
     DaguMotionVec3 vector;
     DaguMotionVec3 gyroVec = {0, 0, 0};
+    UINT8 srcTag = 0xFFu;
 
     if (gRawOverride) {
         /* The bench's literal triple still wins over everything, and it still says "no rotation":
@@ -817,6 +815,7 @@ VOID sendAxisReports(VOID)
         if (src == DAGU_ACTIVE_NONE) {
             return;
         }
+        srcTag = (UINT8)src;
 
         if (have && (src == DAGU_ACTIVE_HW)) {
             vector.x = hw.accelX;
@@ -851,12 +850,29 @@ VOID sendAxisReports(VOID)
     UINT8 report[DAGU_MOTION_REPORT_BYTES];
     for (UINT32 index = 0; index < kMotionKinds; index++) {
         if (index == kKindOrientation) continue;   /* its own report, below */
-        DaguSensorHid *device = gHid[index].device;
-        if (device == nullptr || !gHid[index].stamped) continue;
+        HidState &state = gHid[index];
+        DaguSensorHid *device = state.device;
+        if (device == nullptr || !state.stamped) continue;
         const DaguMotionVec3 &payload = index == kKindGyro ? gyroVec : vector;
+        const INT32 deadband =
+            (index == kKindGyro) ? DAGU_SENSOR_GYRO_DEADBAND_MRADS : DAGU_SENSOR_ACCEL_DEADBAND_MG;
+        state.sinceSend = state.sinceSend + 1u;
+        const BOOL changed =
+            dagu_sensor_vec3_changed((INT32)payload.x, (INT32)payload.y, (INT32)payload.z,
+                                     state.lastVal[0], state.lastVal[1], state.lastVal[2], deadband);
+        if (!dagu_sensor_sink_value_due(state.haveSent, srcTag, state.lastSrc, changed,
+                                        state.sinceSend, kMotionIdleHeartbeatTicks)) {
+            continue;
+        }
         if (dagu_motion_pack_vec3_report(DAGU_MOTION_REPORT_ID_SENSOR, payload, report) == 0u) continue;
         if (device->send(report, DAGU_MOTION_REPORT_BYTES) == kIOReturnSuccess) {
             gReports = gReports + 1u;
+            state.haveSent = TRUE;
+            state.lastSrc = srcTag;
+            state.lastVal[0] = (INT32)payload.x;
+            state.lastVal[1] = (INT32)payload.y;
+            state.lastVal[2] = (INT32)payload.z;
+            state.sinceSend = 0u;
         } else {
             gErrors = gErrors + 1u;
         }
@@ -939,9 +955,12 @@ template <typename Sample>
 using DaguHubEmitter = UINT32 (*)(DaguSensorHid *device, Sample sample, UINT8 source);
 
 template <typename Sample>
-VOID serviceHubChannel(UINT32 index, UINT32 heartbeatTicks,
+using DaguHubExtract = VOID (*)(const Sample &sample, INT32 out[3]);
+
+template <typename Sample>
+VOID serviceHubChannel(UINT32 index, UINT32 heartbeatTicks, INT32 deadband,
                        BOOL (*getSample)(Sample *, DaguSensorActiveSource *),
-                       DaguHubEmitter<Sample> emit)
+                       DaguHubExtract<Sample> extract, DaguHubEmitter<Sample> emit)
 {
     HidState &state = gHid[index];
     DaguSensorHid *device = state.device;
@@ -951,9 +970,14 @@ VOID serviceHubChannel(UINT32 index, UINT32 heartbeatTicks,
     DaguSensorActiveSource source = DAGU_ACTIVE_NONE;
     if (!getSample(&sample, &source)) return;
 
+    INT32 cur[3] = {0, 0, 0};
+    extract(sample, cur);
+
     state.sinceSend = state.sinceSend + 1u;
-    if (!dagu_sensor_sink_report_due(state.haveSent, sample.seq, (UINT8)source, state.lastSeq,
-                                     state.lastSrc, state.sinceSend, heartbeatTicks)) {
+    const BOOL changed = dagu_sensor_vec3_changed(cur[0], cur[1], cur[2], state.lastVal[0],
+                                                  state.lastVal[1], state.lastVal[2], deadband);
+    if (!dagu_sensor_sink_value_due(state.haveSent, (UINT8)source, state.lastSrc, changed,
+                                    state.sinceSend, heartbeatTicks)) {
         return;
     }
 
@@ -963,6 +987,9 @@ VOID serviceHubChannel(UINT32 index, UINT32 heartbeatTicks,
         state.haveSent = TRUE;
         state.lastSeq = sample.seq;
         state.lastSrc = (UINT8)source;
+        state.lastVal[0] = cur[0];
+        state.lastVal[1] = cur[1];
+        state.lastVal[2] = cur[2];
         state.sinceSend = 0u;
     } else if (outcome == kHubEmitFailed) {
         gErrors = gErrors + 1u;
@@ -1028,35 +1055,50 @@ UINT32 emitAls(DaguSensorHid *, DaguAlsSample sample, UINT8 source)
  * value a consumer would read changed, and at least every ~200 ms". A FALSE answer means the channel
  * has no effective source (`sensor.src mag off`, or HW forced with no physical sample) and nothing is
  * sent at all. */
+VOID extractCompass(const DaguCompassSample &sample, INT32 out[3])
+{
+    out[0] = sample.xMilliUT;
+    out[1] = sample.yMilliUT;
+    out[2] = sample.zMilliUT;
+}
+
+VOID extractTemp(const DaguTempSample &sample, INT32 out[3])
+{
+    out[0] = sample.milliC;
+    out[1] = 0;
+    out[2] = 0;
+}
+
+VOID extractAls(const DaguAlsSample &sample, INT32 out[3])
+{
+    out[0] = (INT32)dagu_sensor_als_clamp_lux(sample.lux);
+    out[1] = 0;
+    out[2] = 0;
+}
+
 VOID sendCompassReport(VOID)
 {
-    serviceHubChannel(kKindCompass, kCompassHeartbeatTicks, dagu_sensor_hub_get_effective_compass,
-                      emitCompass);
+    serviceHubChannel(kKindCompass, kCompassHeartbeatTicks, DAGU_SENSOR_COMPASS_DEADBAND_NT,
+                      dagu_sensor_hub_get_effective_compass, extractCompass, emitCompass);
 }
 
 /* One temperature report (0x20/0x33, Report ID 3, 1 x INT16 in 0.01 C).
  *
- * Same hub-driven policy as the compass with a slower ~1000 ms heartbeat: a die temperature moves on a
- * thermal timescale, and the report is already emitted on every accepted update. The published range
- * is clamped to -40.00..+125.00 C in DaguSensorHidCore.h, which is what keeps the INT16 from wrapping
- * at 327.67 C. */
+ * Emits immediately on a >= 0.50 C change or source switch, plus a 10 s keepalive heartbeat.
+ * The published range is clamped to -40.00..+125.00 C in DaguSensorHidCore.h, which is what
+ * keeps the INT16 from wrapping at 327.67 C. */
 VOID sendTempReport(VOID)
 {
-    serviceHubChannel(kKindTemp, kTempHeartbeatTicks, dagu_sensor_hub_get_effective_temp, emitTemp);
+    serviceHubChannel(kKindTemp, kTempHeartbeatTicks, DAGU_SENSOR_TEMP_DEADBAND_MC,
+                      dagu_sensor_hub_get_effective_temp, extractTemp, emitTemp);
 }
 
 /* One ambient-light event (0x20/0x41, type 12), straight into the audited original dispatcher.
  *
  * This is not a HID report: the host device exists to be a live IOHIDEventService (and to satisfy
  * CoreBrightness's pair match), and the value is delivered as the kIOHIDEventTypeAmbientLightSensor
- * event the original builds, dispatches and releases in one call. The policy is the compass /
- * temperature policy -- emit when the (seq, src) a consumer would read changed, plus a ~1000 ms
- * heartbeat -- because lux is state, not a 25 Hz stream.
- *
- * `level` is integer lux. The original stores w2 straight into the event payload, so the clamp in
- * DaguSensorHidCore.h is the only transformation allowed: a "<< 16" would arrive 65536x too bright.
- * The four channel counts are placeholders derived from the level when the collector has none
- * (see dagu_sensor_als_default_channels). */
+ * event the original builds, dispatches and releases in one call. Emits immediately on any lux
+ * change (>= 1 lux) or source switch, plus a 10 s keepalive heartbeat. */
 VOID sendAlsEvent(VOID)
 {
     HidState &state = gHid[kKindAls];
@@ -1068,7 +1110,8 @@ VOID sendAlsEvent(VOID)
         state.eventService = dagu_hid_find_event_driver(device, kLookupDepth);
         if (state.eventService == nullptr) return;
     }
-    serviceHubChannel(kKindAls, kAlsHeartbeatTicks, dagu_sensor_hub_get_effective_als, emitAls);
+    serviceHubChannel(kKindAls, kAlsHeartbeatTicks, DAGU_SENSOR_ALS_DEADBAND_LUX,
+                      dagu_sensor_hub_get_effective_als, extractAls, emitAls);
 }
 
 }  // namespace

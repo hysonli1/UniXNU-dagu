@@ -424,6 +424,55 @@ static inline BOOL dagu_sensor_sink_report_due(BOOL haveSent, UINT32 sampleSeq, 
     return ticksSince >= heartbeatTicks;
 }
 
+/* Pure-integer deadbands for idle HID report throttling: suppress resting sensor noise while
+ * letting any genuine tilt, turn, heading change, thermal step, or lux step emit on the very
+ * next 100 ms sink tick. */
+#define DAGU_SENSOR_ACCEL_DEADBAND_MG   ((INT32)25)    /* 0.025 g    */
+#define DAGU_SENSOR_GYRO_DEADBAND_MRADS ((INT32)30)    /* ~1.7 deg/s */
+#define DAGU_SENSOR_COMPASS_DEADBAND_NT ((INT32)1500)  /* 1.5 uT     */
+#define DAGU_SENSOR_TEMP_DEADBAND_MC    ((INT32)500)   /* 0.50 C     */
+#define DAGU_SENSOR_ALS_DEADBAND_LUX    ((INT32)1)     /* 1 lux      */
+
+/* Overflow-safe |a - b| >= deadband in 64-bit integer arithmetic. A deadband <= 0 always reports
+ * changed (convenient for tests or disabling gating). */
+static inline BOOL dagu_sensor_scalar_changed(INT32 cur, INT32 last, INT32 deadband)
+{
+    if (deadband <= 0) {
+        return true;
+    }
+    const INT64 diff = (INT64)cur - (INT64)last;
+    const INT64 mag = (diff < 0) ? -diff : diff;
+    return mag >= (INT64)deadband;
+}
+
+static inline BOOL dagu_sensor_vec3_changed(INT32 x, INT32 y, INT32 z,
+                                            INT32 lastX, INT32 lastY, INT32 lastZ,
+                                            INT32 deadband)
+{
+    return dagu_sensor_scalar_changed(x, lastX, deadband) ||
+           dagu_sensor_scalar_changed(y, lastY, deadband) ||
+           dagu_sensor_scalar_changed(z, lastZ, deadband);
+}
+
+/* Value-gated cadence decision used by all periodic HID channels: emit immediately on first
+ * publish, on a source arbitration switch (SIM <-> HW / raw override), when the sample moved
+ * past its deadband, or when the idle keepalive heartbeat elapses. */
+static inline BOOL dagu_sensor_sink_value_due(BOOL haveSent, UINT8 sampleSrc, UINT8 lastSrc,
+                                              BOOL valueChanged, UINT32 ticksSince,
+                                              UINT32 heartbeatTicks)
+{
+    if (!haveSent) {
+        return true;
+    }
+    if (sampleSrc != lastSrc) {
+        return true;
+    }
+    if (valueChanged) {
+        return true;
+    }
+    return ticksSince >= heartbeatTicks;
+}
+
 /* ---- the J120AP temperature-name red line --------------------------------- */
 
 /* The factory thermal-zone tokens a dagu temperature service must never carry. Case-insensitive

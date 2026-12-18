@@ -456,13 +456,14 @@ INT32 FrInvoke(UINT32 handle, UINT32 sc, QcomFastRpcArg *args, UINT32 nargs, UIN
                 return DaguSlpiTimeout;
             }
             /* Exponential backoff when parked in idle next2 (waitMs == 0): stay at 2 ms during
-             * bursty boot registry reads (< 40 ms), then back off 8 -> 32 -> 64 ms so an idle
-             * tablet drops from ~500 wakeups/s to ~15 wakeups/s with zero boot latency cost. */
-            const UINT32 stepMs = (waitMs != 0u) ? kPollSleepMs
-                                : (slept < 40u)  ? kPollSleepMs
-                                : (slept < 200u) ? 8u
+             * bursty boot registry reads (< 40 ms), then back off 8 -> 32 -> 100 -> 500 ms so an
+             * idle tablet drops to 2 wakeups/s with zero boot latency cost. */
+            const UINT32 stepMs = (waitMs != 0u)  ? kPollSleepMs
+                                : (slept < 40u)   ? kPollSleepMs
+                                : (slept < 200u)  ? 8u
                                 : (slept < 1000u) ? 32u
-                                                  : 64u;
+                                : (slept < 4000u) ? 100u
+                                                  : 500u;
             IOSleep(stepMs);
             if (slept < 0xFFFFFF00u) slept += stepMs;
         }

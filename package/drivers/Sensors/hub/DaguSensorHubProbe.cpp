@@ -86,22 +86,22 @@ extern "C" INT32 dagu_slpi_live_start(VOID) __attribute__((weak_import));
 
 /* ---- poll thread ---------------------------------------------------------- */
 
-static constexpr UINT32 kTickMs = 40u;
-/* The HID sink is serviced at 25 Hz (one 40 ms tick), matching the reference gts7xlwifi cadence
- * and v12h's motion stream. Hall polling rides the same 25 Hz heartbeat (120 ms 3-sample debounce
- * for the magnetic folio cover) instead of waking 100 times/s to scan TLMM. */
+static constexpr UINT32 kTickMs = 100u;
+/* The HID sink is serviced at 10 Hz (one 100 ms tick), matching the 10 Hz SLPI motion cadence and
+ * avoiding unnecessary kernel wakeups when idle. Hall polling rides the same 10 Hz heartbeat
+ * (~300 ms 3-sample debounce for the magnetic folio cover). */
 static constexpr UINT32 kSinkTicks = 1u;
-/* The S2 AP-thermal witnesses (TSENS + ADC5) are sampled at 1 Hz: 25 ticks of 40 ms. Their
+/* The S2 AP-thermal witnesses (TSENS + ADC5) are sampled every 3.0 s: 30 ticks of 100 ms. Their
  * conversions are seconds-scale on the silicon, so a faster loop only re-reads the same numbers,
- * and `tick == 0` is included so a boot log carries one temperature before the first second. */
-static constexpr UINT32 kThermalTicks = 25u;
-/* S3-2 Wave 2: 150 ticks * 40 ms = 6.0 s into this thread's life, which is comfortably after the
+ * and `tick == 0` is included so a boot log carries one temperature before the first window. */
+static constexpr UINT32 kThermalTicks = 30u;
+/* S3-2 Wave 2: 60 ticks * 100 ms = 6.0 s into this thread's life, which is comfortably after the
  * prio-70 DaguAudioProbe has initialised AOSS QMP -- the mailbox the SLPI's FastRPC handshake and
  * its S3-0 boot underneath both need. Starting the sensor DSP before that races the audio probe
  * for the QMP channel; starting it here means the first six seconds of this loop (hall, HID,
  * thermal) do not wait for a single SLPI register. */
-static constexpr UINT32 kLiveStartTicks = 150u;
-static constexpr UINT32 kLiveRetryTicks = 25u;
+static constexpr UINT32 kLiveStartTicks = 60u;
+static constexpr UINT32 kLiveRetryTicks = 10u;
 static constexpr UINT32 kLiveRetryMax = 10u;
 
 static VOID daguSensorThread(VOID *arg, wait_result_t waitResult)

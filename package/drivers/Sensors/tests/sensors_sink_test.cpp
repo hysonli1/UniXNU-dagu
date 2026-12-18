@@ -602,6 +602,39 @@ static void TestReportDue(void)
     CHECK(dagu_sensor_sink_report_due(true, 7u, 2u, 7u, 2u, 0u, 0u));
 }
 
+static void TestValueDueAndDeadband(void)
+{
+    /* Scalar deadband: strictly below is suppressed, exact threshold fires (both signs). */
+    CHECK(!dagu_sensor_scalar_changed(1000, 1000, DAGU_SENSOR_ACCEL_DEADBAND_MG));
+    CHECK(!dagu_sensor_scalar_changed(1024, 1000, DAGU_SENSOR_ACCEL_DEADBAND_MG));
+    CHECK(!dagu_sensor_scalar_changed(976, 1000, DAGU_SENSOR_ACCEL_DEADBAND_MG));
+    CHECK(dagu_sensor_scalar_changed(1025, 1000, DAGU_SENSOR_ACCEL_DEADBAND_MG));
+    CHECK(dagu_sensor_scalar_changed(975, 1000, DAGU_SENSOR_ACCEL_DEADBAND_MG));
+    /* Zero/negative deadband disables suppression. */
+    CHECK(dagu_sensor_scalar_changed(1000, 1000, 0));
+    CHECK(dagu_sensor_scalar_changed(1000, 1000, -5));
+    /* INT32 extreme subtraction must not overflow 32-bit signed arithmetic. */
+    CHECK(dagu_sensor_scalar_changed(2147483647, -2147483647 - 1, 1000));
+    CHECK(dagu_sensor_scalar_changed(-2147483647 - 1, 2147483647, 1000));
+
+    /* Vec3 deadband: any single axis crossing threshold fires; all below suppresses. */
+    CHECK(!dagu_sensor_vec3_changed(10, -24, 999, 0, 0, 980, DAGU_SENSOR_ACCEL_DEADBAND_MG));
+    CHECK(dagu_sensor_vec3_changed(25, 0, 980, 0, 0, 980, DAGU_SENSOR_ACCEL_DEADBAND_MG));
+    CHECK(dagu_sensor_vec3_changed(0, -25, 980, 0, 0, 980, DAGU_SENSOR_ACCEL_DEADBAND_MG));
+    CHECK(dagu_sensor_vec3_changed(0, 0, 1005, 0, 0, 980, DAGU_SENSOR_ACCEL_DEADBAND_MG));
+    CHECK(!dagu_sensor_vec3_changed(1499, -1499, 0, 0, 0, 0, DAGU_SENSOR_COMPASS_DEADBAND_NT));
+    CHECK(dagu_sensor_vec3_changed(0, 0, 1500, 0, 0, 0, DAGU_SENSOR_COMPASS_DEADBAND_NT));
+
+    /* Value-gated cadence: first report always fires, stationary jitter suppresses until heartbeat,
+     * movement or source switch fires immediately. */
+    CHECK(dagu_sensor_sink_value_due(false, 2u, 2u, false, 0u, 10u));
+    CHECK(!dagu_sensor_sink_value_due(true, 2u, 2u, false, 0u, 10u));
+    CHECK(!dagu_sensor_sink_value_due(true, 2u, 2u, false, 9u, 10u));
+    CHECK(dagu_sensor_sink_value_due(true, 2u, 2u, false, 10u, 10u));
+    CHECK(dagu_sensor_sink_value_due(true, 2u, 2u, true, 1u, 10u));
+    CHECK(dagu_sensor_sink_value_due(true, 1u, 2u, false, 1u, 10u));
+}
+
 /* ---- the hub as the sink's data source ------------------------------------ */
 
 static void TestHubCompassSource(void)
@@ -800,6 +833,7 @@ int main(void)
     TestPack();
     TestTempNameSafety();
     TestReportDue();
+    TestValueDueAndDeadband();
 
     TestHubCompassSource();
     TestHubTempSource();

@@ -293,8 +293,8 @@ static inline UINT32 dagu_motion_ts_usage_for_mode(UINT8 tsMode)
 /* |ax - ay| below this is diagonal: the dominant axis is ambiguous, so hold the current bucket. */
 #define DAGU_ORIENT_HYST_AXIS_MARGIN_MG ((INT32)200)
 
-/* Consecutive agreeing samples before the new orientation is committed (5 x 40 ms = 200 ms). */
-#define DAGU_ORIENT_HYST_DEBOUNCE ((UINT8)5u)
+/* Consecutive agreeing samples before the new orientation is committed (3 x 100 ms = 300 ms). */
+#define DAGU_ORIENT_HYST_DEBOUNCE ((UINT8)3u)
 
 /* One channel's debounce state. `current` is what the HID orientation report says, `pending` is
  * the candidate being counted, `count` its run length. POD and zero-initialisable, so the sink can

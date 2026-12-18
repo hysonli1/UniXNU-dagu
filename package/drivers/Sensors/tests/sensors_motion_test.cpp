@@ -436,21 +436,22 @@ static VOID TestOrientHysteresis(VOID)
     CHECK(FeedGravity(&h, 300, -250, 900, 20u, &changes) == DAGU_ORIENT_PORTRAIT);
     CHECK(changes == 0u && h.count == 0u);
 
-    /* All four transitions commit on exactly the fifth agreeing sample, not the fourth. */
-    CHECK(FeedGravity(&h, -1000, 0, 0, 4u, &changes) == DAGU_ORIENT_PORTRAIT);
-    CHECK(changes == 0u && h.count == 4u && h.pending == DAGU_ORIENT_LANDSCAPE_LEFT);
+    /* All four transitions commit on exactly the DAGU_ORIENT_HYST_DEBOUNCE-th agreeing sample. */
+    const UINT32 almost = (UINT32)DAGU_ORIENT_HYST_DEBOUNCE - 1u;
+    CHECK(FeedGravity(&h, -1000, 0, 0, almost, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 0u && h.count == almost && h.pending == DAGU_ORIENT_LANDSCAPE_LEFT);
     CHECK(FeedGravity(&h, -1000, 0, 0, 1u, &changes) == DAGU_ORIENT_LANDSCAPE_LEFT);
     CHECK(changes == 1u && h.count == 0u);
 
-    CHECK(FeedGravity(&h, 0, 1000, 0, 4u, &changes) == DAGU_ORIENT_LANDSCAPE_LEFT);
+    CHECK(FeedGravity(&h, 0, 1000, 0, almost, &changes) == DAGU_ORIENT_LANDSCAPE_LEFT);
     CHECK(FeedGravity(&h, 0, 1000, 0, 1u, &changes) == DAGU_ORIENT_UPSIDE_DOWN);
     CHECK(changes == 2u);
 
-    CHECK(FeedGravity(&h, 1000, 0, 0, 4u, &changes) == DAGU_ORIENT_UPSIDE_DOWN);
+    CHECK(FeedGravity(&h, 1000, 0, 0, almost, &changes) == DAGU_ORIENT_UPSIDE_DOWN);
     CHECK(FeedGravity(&h, 1000, 0, 0, 1u, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
     CHECK(changes == 3u);
 
-    CHECK(FeedGravity(&h, 0, -1000, 0, 4u, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(FeedGravity(&h, 0, -1000, 0, almost, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
     CHECK(FeedGravity(&h, 0, -1000, 0, 1u, &changes) == DAGU_ORIENT_PORTRAIT);
     CHECK(changes == 4u);
 
@@ -470,39 +471,39 @@ static VOID TestOrientHysteresis(VOID)
     dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
     CHECK(FeedGravity(&h, 599, 0, 800, 10u, &changes) == DAGU_ORIENT_PORTRAIT);
     CHECK(changes == 0u);
-    CHECK(FeedGravity(&h, 600, 0, 800, 5u, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(FeedGravity(&h, 600, 0, 800, DAGU_ORIENT_HYST_DEBOUNCE, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
     CHECK(changes == 1u);
 
     changes = 0u;
     dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
     CHECK(FeedGravity(&h, 700, 501, 0, 10u, &changes) == DAGU_ORIENT_PORTRAIT);
     CHECK(changes == 0u && h.count == 0u);
-    CHECK(FeedGravity(&h, 700, 500, 0, 5u, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(FeedGravity(&h, 700, 500, 0, DAGU_ORIENT_HYST_DEBOUNCE, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
     CHECK(changes == 1u);
 
     /* Bounce: a run that is interrupted -- here by a diagonal sample -- starts over, so two short
      * bursts never add up to a commit. */
     changes = 0u;
     dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
-    CHECK(FeedGravity(&h, 1000, 0, 0, 3u, &changes) == DAGU_ORIENT_PORTRAIT);
-    CHECK(h.count == 3u && h.pending == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(FeedGravity(&h, 1000, 0, 0, almost, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(h.count == almost && h.pending == DAGU_ORIENT_LANDSCAPE_RIGHT);
     CHECK(FeedGravity(&h, 900, 850, 0, 1u, &changes) == DAGU_ORIENT_PORTRAIT);
     CHECK(h.count == 0u);
-    CHECK(FeedGravity(&h, 1000, 0, 0, 3u, &changes) == DAGU_ORIENT_PORTRAIT);
-    CHECK(changes == 0u && h.count == 3u);
-    CHECK(FeedGravity(&h, 1000, 0, 0, 2u, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(FeedGravity(&h, 1000, 0, 0, almost, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 0u && h.count == almost);
+    CHECK(FeedGravity(&h, 1000, 0, 0, 1u, &changes) == DAGU_ORIENT_LANDSCAPE_RIGHT);
     CHECK(changes == 1u);
 
     /* A different candidate also restarts the count at 1 (it does not accumulate across
-     * directions): 3 samples toward landscape right, 1 toward upside down, then 4 toward landscape
-     * right must still not commit. */
+     * directions): `almost` samples toward landscape right, 1 toward upside down, then `almost`
+     * toward landscape right must still not commit. */
     changes = 0u;
     dagu_orient_hyst_init(&h, DAGU_ORIENT_PORTRAIT);
-    CHECK(FeedGravity(&h, 1000, 0, 0, 3u, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(FeedGravity(&h, 1000, 0, 0, almost, &changes) == DAGU_ORIENT_PORTRAIT);
     CHECK(FeedGravity(&h, 0, 1000, 0, 1u, &changes) == DAGU_ORIENT_PORTRAIT);
     CHECK(h.count == 1u && h.pending == DAGU_ORIENT_UPSIDE_DOWN);
-    CHECK(FeedGravity(&h, 1000, 0, 0, 4u, &changes) == DAGU_ORIENT_PORTRAIT);
-    CHECK(changes == 0u && h.count == 4u);
+    CHECK(FeedGravity(&h, 1000, 0, 0, almost, &changes) == DAGU_ORIENT_PORTRAIT);
+    CHECK(changes == 0u && h.count == almost);
 
     /* A null `changedOut` still commits; a null machine is inert and answers portrait (the boot
      * attitude) instead of dereferencing anything. */
