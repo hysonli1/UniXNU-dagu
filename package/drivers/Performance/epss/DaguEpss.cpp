@@ -30,12 +30,15 @@
 // 18/18 rows 710-2419 MHz, prime cc=0x18), not the physical 4/3/1 -- which is why DaguEpssCore.h
 // filters on 4 everywhere and keeps a cc=3 row out, exactly like qcom-cpufreq-hw.c:484. With that
 // known, mode 1 fixes the boot lock (big came up on 710 MHz, prime on 845 MHz) through a verified
-// write, and modes 0/2/3 plus the console's `cpu.freq` / `cpu.lut` remain available: a frequency
-// experiment is a serial command, not a reflash.
+// write, modes 0/2/3/dynamic-4 plus the console's `cpu.freq` / `cpu.lut` / `cpu.thermal` remain
+// available: a frequency experiment is a serial command, not a reflash. Mode 4 writes the
+// conservative rows first and then starts DaguThermal.cpp (2 s) + DaguCpuDvfs.cpp (50 ms).
 
 #include "DaguEpss.h"
 
 #include "DaguEpssCore.h"
+#include "DaguCpuDvfs.h"
+#include "DaguThermal.h"
 #include "debug/DebugUtil.h"
 
 #include <IOKit/IOLocks.h>
@@ -62,7 +65,9 @@ VOID processor_cpu_load_info(processor_t processor, natural_t ticks[CPU_STATE_MA
 namespace {
 
 constexpr UINT32 kDomainCount = DAGU_EPSS_DOMAIN_COUNT;
-constexpr UINT32 kSettleUs = 500u;  // "wait <= 500 us, then read the register back"
+constexpr UINT32 kSettleUs = 500u;  // fixed settle wait used by the restore path
+constexpr UINT32 kSettlePollUs = 50u;    // writeIndex(): read REG_DOMAIN_STATE every 50 us
+constexpr UINT32 kSettleMaxUs = 1000u;   // writeIndex(): give a high-load row switch up to 1 ms
 constexpr UINT32 kLutRows = DAGU_EPSS_LUT_MAX_ROWS;
 constexpr UINT32 kLoadWindowMs = 100u;  // first `cpu.load` baseline window
 
@@ -134,6 +139,7 @@ static const CHAR8 *modeName(UINT32 mode)
     case DAGU_EPSS_MODE_CONSERVATIVE: return "conservative";
     case DAGU_EPSS_MODE_BALANCED: return "balanced";
     case DAGU_EPSS_MODE_FULL: return "full-table";
+    case DAGU_EPSS_MODE_DYNAMIC: return "dynamic";
     default: return "unknown";
     }
 }
@@ -231,6 +237,18 @@ static UINT32 publishedMhz(const EpssDomain &dom)
     if (mhz != 0u) {
         return mhz;
     }
+    const UINT32 index = perfIndex(dom);
+    if (dom.lutOk && index < dom.table.entryCount) {
+        return daguEpssKhzToMhz(dom.table.rows[index].freqKhz);
+    }
+    return 0u;
+}
+
+// The MHz of the row REG_PERF_STATE currently points at: what we asked the hardware to run.
+// Paired with lockedMhz() (REG_DOMAIN_STATE, what it actually locked) this is the "req vs hw"
+// comparison `cpu.freq` prints, which is how a silent hardware downclock shows up on the device.
+static UINT32 requestedRowMhz(const EpssDomain &dom)
+{
     const UINT32 index = perfIndex(dom);
     if (dom.lutOk && index < dom.table.entryCount) {
         return daguEpssKhzToMhz(dom.table.rows[index].freqKhz);
@@ -430,8 +448,9 @@ static VOID probeDomain(UINT32 domain)
 
 // Move one cluster to one LUT row. DaguEpssCore.h answers whether the write is allowed at all
 // (enabled domain, usable row, saved value expressible); this function owns the register write, the
-// barrier, the settle delay and the readback.
-static BOOL writeIndex(UINT32 domain, UINT32 index, const CHAR8 *why, EpssOut *out)
+// barrier, the settle poll and the readback. `quiet` turns the per-tick DVFS success path into
+// LOG_DEBUG so the 50 ms governor does not flood the kernel serial log.
+static BOOL writeIndex(UINT32 domain, UINT32 index, const CHAR8 *why, EpssOut *out, BOOL quiet)
 {
     EpssDomain &dom = gBoard.domain[domain];
     CHAR8 line[224];
@@ -476,12 +495,25 @@ static BOOL writeIndex(UINT32 domain, UINT32 index, const CHAR8 *why, EpssOut *o
 
     mmioWrite(dom.base, DAGU_EPSS_REG_PERF_STATE, index & DAGU_EPSS_PERF_INDEX_MASK);
     mmioBarrier();
-    IODelay(kSettleUs);
+
+    // Poll REG_DOMAIN_STATE in 50 us steps instead of a fixed 500 us wait: an ordinary row switch
+    // settles in 100-200 us (so this returns sooner), while a big-cluster high-load switch that
+    // takes 550-800 us still verifies inside the 1 ms budget instead of being counted as an error.
+    ok = false;
+    UINT32 waitedUs = 0u;
+    for (;;) {
+        const UINT32 domainState = mmioRead(dom.base, DAGU_EPSS_REG_DOMAIN_STATE);
+        ok = daguEpssVerifyReadback(&dom.vote, dom.table, domainState,
+                                    DAGU_EPSS_VERIFY_TOLERANCE_KHZ);
+        if (ok || waitedUs >= kSettleMaxUs) {
+            break;
+        }
+        IODelay(kSettlePollUs);
+        waitedUs += kSettlePollUs;
+    }
 
     const UINT32 after = perfIndex(dom);
     const UINT32 afterMhz = lockedMhz(dom);
-    ok = daguEpssVerifyReadback(&dom.vote, dom.table, mmioRead(dom.base, DAGU_EPSS_REG_DOMAIN_STATE),
-                                DAGU_EPSS_VERIFY_TOLERANCE_KHZ);
     if (ok) {
         dom.writes++;
     } else {
@@ -507,8 +539,15 @@ static BOOL writeIndex(UINT32 domain, UINT32 index, const CHAR8 *why, EpssOut *o
         out->line(line);
     }
     if (ok) {
-        LOG_INFO(TAG_CPU, CPU_FREQ, "EPSS %s %s: idx %u -> %u, %u -> %u MHz\n", kDomainLong[domain],
-                 why, (unsigned)before, (unsigned)after, (unsigned)beforeMhz, (unsigned)afterMhz);
+        if (quiet) {
+            LOG_DEBUG(TAG_CPU, CPU_FREQ, "EPSS %s %s: idx %u -> %u, %u -> %u MHz\n",
+                      kDomainLong[domain], why, (unsigned)before, (unsigned)after,
+                      (unsigned)beforeMhz, (unsigned)afterMhz);
+        } else {
+            LOG_INFO(TAG_CPU, CPU_FREQ, "EPSS %s %s: idx %u -> %u, %u -> %u MHz\n",
+                     kDomainLong[domain], why, (unsigned)before, (unsigned)after,
+                     (unsigned)beforeMhz, (unsigned)afterMhz);
+        }
     } else {
         LOG_WARN(TAG_CPU, CPU_FREQ, "EPSS %s %s: readback idx=%u %uMHz != req idx=%u %uMHz\n",
                  kDomainLong[domain], why, (unsigned)after, (unsigned)afterMhz, (unsigned)index,
@@ -612,7 +651,7 @@ static BOOL applyMode(UINT32 mode, EpssOut *out, const CHAR8 *why)
                      (unsigned)mode);
             continue;
         }
-        if (!writeIndex(d, index, why, out)) {
+        if (!writeIndex(d, index, why, out, false)) {
             allOk = false;
         }
     }
@@ -666,6 +705,15 @@ static VOID printStatus(const EpssOut &out)
         out.line(line);
     }
 
+    // Every cluster's real readback next to the row we asked for: REG_DOMAIN_STATE is the
+    // hardware's own LVAL report, so a request that silently settled lower is visible here.
+    for (UINT32 d = 0u; d < kDomainCount; d++) {
+        snprintf(line, sizeof(line), "[cpu] %s hw=%uMHz req=%uMHz\r\n", kDomainLong[d],
+                 (unsigned)dagu_epss_read_actual_mhz(d),
+                 (unsigned)requestedRowMhz(gBoard.domain[d]));
+        out.line(line);
+    }
+
     // Tail: the last sampled busy% for the three clusters. If no valid sample exists yet, take a
     // single baseline (no sleep -- cpu.freq must stay a fast status command) so the next command
     // already has a reference point.
@@ -685,6 +733,12 @@ static VOID printStatus(const EpssOut &out)
             out.line("[cpu] busy(last sample) none yet (run cpu.load)\r\n");
         }
     }
+
+    // The governor's own view last: enabled state, counters, effective caps and per-cluster
+    // request vs readback. Kept as one buffer (it already contains its own CRLF lines).
+    CHAR8 dvfs[DAGU_CPU_DVFS_STATUS_CAP];
+    dagu_cpu_dvfs_format_status(dvfs, sizeof(dvfs));
+    out.line(dvfs);
 }
 
 // The rows of one cluster, compact enough for a serial console. A cluster whose decode was refused
@@ -756,14 +810,15 @@ static VOID dumpDomain(const EpssOut &out, UINT32 domain)
 
 static VOID printHelp(const EpssOut &out)
 {
-    out.line("[cpu] commands: cpu.freq | cpu.load | cpu.lut [0|1|2] | cpu.help\r\n");
+    out.line("[cpu] commands: cpu.freq | cpu.load | cpu.lut [0|1|2] | cpu.thermal | cpu.help\r\n");
     out.line("[cpu] cpu.freq                   current mode and each cluster's idx/MHz/mV, LUT row "
-             "count, MHz window, write counters and last busy sample\r\n");
+             "count, MHz window, write counters, hw/req readback, last busy sample and DVFS status\r\n");
     out.line("[cpu] cpu.freq <0|1|2> <mhz>      highest usable row at or below <mhz>; a target below "
              "the slowest row lands on the slowest row\r\n");
     out.line("[cpu] cpu.freq <0|1|2> idx <N>    that cluster's usable LUT index N directly\r\n");
-    out.line("[cpu] cpu.freq mode <0|1|2|3>     0 = report only; 1 = conservative ceiling; "
-             "2 = balanced; 3 = top of the table (all three clusters)\r\n");
+    out.line("[cpu] cpu.freq mode <0|1|2|3|4>   0 = report only; 1 = conservative ceiling; "
+             "2 = balanced; 3 = top of the table; 4 = dynamic 50 ms governor (conservative "
+             "initial rows, then thermal caps)\r\n");
     out.line("[cpu] cpu.freq reset              all three clusters back to the index the bootloader "
              "left\r\n");
     out.line("[cpu] cpu.load                   sample 8-core busy% (c0..3 / c4..6 / c7) and the three "
@@ -771,8 +826,41 @@ static VOID printHelp(const EpssOut &out)
              "window since the last sample\r\n");
     out.line("[cpu] cpu.lut [0|1|2]             every decoded row of one cluster (0 = little, "
              "1 = big, 2 = prime) or of all three\r\n");
+    out.line("[cpu] cpu.thermal                current vskin (mC), gold/prime/gpu cap MHz, each "
+             "level and the fallback/clamped flags\r\n");
     out.line("[cpu] clusters: 0 = little CPU0..3, 1 = big CPU4..6, 2 = prime CPU7. An explicit "
              "cpu.freq write happens even when dagu-epss=0 at boot: that is the operator asking.\r\n");
+}
+
+// `cpu.thermal`: the caps the thermal shell last decided (seqlock snapshot). If no poll has run
+// yet (modes 0..3 do not start the governor's 2 s refresh), take one sample now via the null-out
+// entry point, which lazily initialises the thermal shell as well.
+static VOID handleThermal(EpssOut &out, const CHAR8 *cursor)
+{
+    const CHAR8 *p = skipSpaces(cursor);
+    if (*p != '\0' && *p != '\r' && *p != '\n') {
+        out.line("[cpu] usage: cpu.thermal\r\n");
+        return;
+    }
+
+    DaguThermalCaps caps;
+    if (!dagu_thermal_get_caps(&caps)) {
+        (VOID)dagu_thermal_poll_once(nullptr);
+        if (!dagu_thermal_get_caps(&caps)) {
+            out.line("[cpu] thermal: no valid caps yet\r\n");
+            return;
+        }
+    }
+
+    CHAR8 line[224];
+    snprintf(line, sizeof(line),
+             "[cpu] thermal vskin=%dmC gold=%uMHz L%u prime=%uMHz L%u gpu=%uMHz L%u "
+             "fallback=%u clamped=%u\r\n",
+             (int)caps.vskinMc, (unsigned)caps.goldCapMhz, (unsigned)caps.goldLevel,
+             (unsigned)caps.primeCapMhz, (unsigned)caps.primeLevel, (unsigned)caps.gpuCapMhz,
+             (unsigned)caps.gpuLevel, (unsigned)(caps.tsensFallback ? 1u : 0u),
+             (unsigned)(caps.tsensClamped ? 1u : 0u));
+    out.line(line);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -794,14 +882,22 @@ static VOID handleFreq(EpssOut &out, const CHAR8 *cursor)
     if (takeKeyword(&p, "mode")) {
         UINT32 mode = 0u;
         if (!parseDecimal(&p, &mode) || mode > DAGU_EPSS_MODE_MAX) {
-            out.line("[cpu] usage: cpu.freq mode <0|1|2|3>\r\n");
+            out.line("[cpu] usage: cpu.freq mode <0|1|2|3|4>\r\n");
             return;
         }
+        // Static modes must stop the 50 ms governor first, or its next tick would overwrite the
+        // row we are about to write. Dynamic mode also programs the conservative rows before the
+        // governor is enabled, so mode 4 has the same safe starting point as a mode-4 boot.
+        dagu_cpu_dvfs_set_enabled(false);
         (void)applyMode(mode, &out, "mode");
+        if (mode == DAGU_EPSS_MODE_DYNAMIC) {
+            dagu_cpu_dvfs_set_enabled(true);
+        }
         return;
     }
 
     if (takeKeyword(&p, "reset")) {
+        dagu_cpu_dvfs_set_enabled(false);
         for (UINT32 d = 0u; d < kDomainCount; d++) {
             if (!restoreDomain(d, &out)) {
                 CHAR8 line[128];
@@ -816,7 +912,7 @@ static VOID handleFreq(EpssOut &out, const CHAR8 *cursor)
     UINT32 domain = 0u;
     if (!parseDecimal(&p, &domain) || domain >= kDomainCount) {
         out.line("[cpu] usage: cpu.freq | cpu.freq <0|1|2> <mhz> | cpu.freq <0|1|2> idx <N> | "
-                 "cpu.freq mode <0|1|2|3> | cpu.freq reset\r\n");
+                 "cpu.freq mode <0|1|2|3|4> | cpu.freq reset\r\n");
         return;
     }
 
@@ -826,7 +922,8 @@ static VOID handleFreq(EpssOut &out, const CHAR8 *cursor)
             out.line("[cpu] usage: cpu.freq <0|1|2> idx <N>\r\n");
             return;
         }
-        (void)writeIndex(domain, index, "idx", &out);
+        dagu_cpu_dvfs_set_enabled(false);
+        (void)writeIndex(domain, index, "idx", &out, false);
         return;
     }
 
@@ -849,7 +946,8 @@ static VOID handleFreq(EpssOut &out, const CHAR8 *cursor)
         out.line("[cpu] no usable row for that target\r\n");
         return;
     }
-    (void)writeIndex(domain, index, "mhz", &out);
+    dagu_cpu_dvfs_set_enabled(false);
+    (void)writeIndex(domain, index, "mhz", &out, false);
 }
 
 static VOID handleLut(EpssOut &out, const CHAR8 *cursor)
@@ -1016,10 +1114,95 @@ extern "C" VOID dagu_epss_init(VOID)
         LOG_INFO(TAG_CPU, CPU_FREQ, "%s", line);
     }
 
-    if (!daguEpssModeWrites(mode)) {
-        return;  // mode 0: probe only, REG_PERF_STATE untouched
+    if (daguEpssModeWrites(mode)) {
+        // Modes 1..3 write their fixed caps; mode 4 first writes the conservative mode-1 rows so
+        // the domains are safe before the governor thread exists.
+        (void)applyMode(mode, nullptr, "boot");
     }
-    (void)applyMode(mode, nullptr, "boot");
+
+    if (mode == DAGU_EPSS_MODE_DYNAMIC) {
+        // Mode 4: start the 2 s thermal refresh first, then the 50 ms governor whose tick reads
+        // its caps. Both are idempotent and keep their own .bss state.
+        dagu_thermal_init();
+        dagu_cpu_dvfs_init();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Execution-layer thin interfaces driven by DaguCpuDvfs.cpp.
+
+extern "C" BOOL dagu_epss_is_ready(VOID)
+{
+    return gBoard.ready;
+}
+
+extern "C" UINT32 dagu_epss_get_boot_mode(VOID)
+{
+    return gBoard.mode;
+}
+
+extern "C" UINT32 dagu_epss_get_current_mhz(UINT32 domain)
+{
+    if (domain >= kDomainCount) {
+        return 0u;
+    }
+    return publishedMhz(gBoard.domain[domain]);
+}
+
+// Live REG_DOMAIN_STATE read. The SM8250-AC (kona) data block puts DOMAIN_STATE at 0x020
+// (qcom-cpufreq-hw.c:110-115); the driver maps the full 0x1000 window, so the offset is inside
+// it. bits[7:0] are the LVAL the controller locked, one LVAL = 19.2 MHz
+// (qcom-cpufreq-hw.c:142). Returns 0 when the domain is invalid or the window is unmapped.
+extern "C" UINT32 dagu_epss_read_actual_mhz(UINT32 domain)
+{
+    if (domain >= kDomainCount) {
+        return 0u;
+    }
+    return lockedMhz(gBoard.domain[domain]);
+}
+
+// Program one cluster for the governor. Only a usable row (core_count == maxCores, i.e. never
+// the cc=3 park-a-core/boost rows) is ever selected. When the selected index is already the one
+// REG_PERF_STATE holds, no MMIO write happens at all and the row's MHz is returned; otherwise
+// writeIndex() performs the write, the barrier/settle/readback verification against
+// REG_DOMAIN_STATE, and republishes cpu.<0..7>.freq_mhz.
+extern "C" BOOL dagu_epss_set_domain_mhz(UINT32 domain, UINT32 targetMhz, UINT32 *outAppliedMhz)
+{
+    if (outAppliedMhz != nullptr) {
+        *outAppliedMhz = 0u;
+    }
+    if (domain >= kDomainCount) {
+        return false;
+    }
+    EpssDomain &dom = gBoard.domain[domain];
+    if (dom.base == nullptr || !dom.lutOk || !dom.enabled) {
+        return false;
+    }
+    UINT32 index = DAGU_EPSS_NO_INDEX;
+    if (!daguEpssSelectIndex(dom.table, targetMhz, &index)) {
+        return false;
+    }
+    // The governor only ever runs a row carrying the domain's logical core flag: a reconciled
+    // over-declared table (usable via the fallback parser) is not a row this path may write.
+    const DaguEpssLutRow &row = dom.table.rows[index];
+    if (!row.usable || row.coreCount != dom.table.maxCores) {
+        return false;
+    }
+    const UINT32 appliedMhz = daguEpssKhzToMhz(row.freqKhz);
+    if (perfIndex(dom) == index) {
+        // Already on this row: skip the register write, but tell the caller what is running.
+        if (outAppliedMhz != nullptr) {
+            *outAppliedMhz = appliedMhz;
+        }
+        return true;
+    }
+    if (!writeIndex(domain, index, "dvfs", nullptr, true)) {
+        return false;
+    }
+    if (outAppliedMhz != nullptr) {
+        *outAppliedMhz = appliedMhz;
+    }
+    return true;
 }
 
 extern "C" BOOL dagu_epss_handle_command(const CHAR8 *cmd, VOID (*emit)(VOID *, const CHAR8 *),
@@ -1065,6 +1248,11 @@ extern "C" BOOL dagu_epss_handle_command(const CHAR8 *cmd, VOID (*emit)(VOID *, 
     }
     if (tokenLen == 8u && p[4] == 'f' && p[5] == 'r' && p[6] == 'e' && p[7] == 'q') {
         handleFreq(out, rest);
+        return true;
+    }
+    if (tokenLen == 11u && p[4] == 't' && p[5] == 'h' && p[6] == 'e' && p[7] == 'r' &&
+        p[8] == 'm' && p[9] == 'a' && p[10] == 'l') {
+        handleThermal(out, rest);
         return true;
     }
 

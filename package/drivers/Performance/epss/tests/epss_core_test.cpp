@@ -463,7 +463,14 @@ static VOID ModePresets()
     Check(!daguEpssModeCapMhz(DAGU_EPSS_MODE_READONLY, 0u, &cap), "read-only mode has no cap");
     Check(!daguEpssModeCapMhz(DAGU_EPSS_MODE_FULL, 0u, &cap),
           "the full-table mode has no MHz cap either");
-    Check(!daguEpssModeCapMhz(4u, 0u, &cap), "unknown mode has no cap");
+    Check(daguEpssModeCapMhz(DAGU_EPSS_MODE_DYNAMIC, 0u, &cap),
+          "dynamic mode has a conservative initial cap");
+    CheckEq(cap, 1517u, "dynamic silver cap is the conservative one");
+    Check(daguEpssModeCapMhz(DAGU_EPSS_MODE_DYNAMIC, 1u, &cap), "dynamic gold cap");
+    CheckEq(cap, 1805u, "dynamic gold cap is the conservative one");
+    Check(daguEpssModeCapMhz(DAGU_EPSS_MODE_DYNAMIC, 2u, &cap), "dynamic prime cap");
+    CheckEq(cap, 2016u, "dynamic prime cap is the conservative one");
+    Check(!daguEpssModeCapMhz(5u, 0u, &cap), "unknown mode has no cap");
     Check(!daguEpssModeCapMhz(DAGU_EPSS_MODE_CONSERVATIVE, 3u, &cap), "no fourth domain cap");
     Check(!daguEpssModeCapMhz(DAGU_EPSS_MODE_CONSERVATIVE, 0u, nullptr), "null cap pointer refused");
 
@@ -471,8 +478,10 @@ static VOID ModePresets()
     Check(daguEpssModeWrites(DAGU_EPSS_MODE_CONSERVATIVE), "mode 1 writes");
     Check(daguEpssModeWrites(DAGU_EPSS_MODE_BALANCED), "mode 2 writes");
     Check(daguEpssModeWrites(DAGU_EPSS_MODE_FULL), "mode 3 writes");
-    CheckEq(DAGU_EPSS_MODE_MAX, DAGU_EPSS_MODE_FULL, "the highest known mode is 3");
-    Check(!daguEpssModeWrites(4u), "unknown mode never writes");
+    Check(daguEpssModeWrites(DAGU_EPSS_MODE_DYNAMIC), "mode 4 writes the conservative initial rows");
+    CheckEq(DAGU_EPSS_MODE_MAX, DAGU_EPSS_MODE_DYNAMIC, "the highest known mode is 4");
+    CheckEq(DAGU_EPSS_MODE_DYNAMIC, 4u, "dynamic mode is 4");
+    Check(!daguEpssModeWrites(5u), "unknown mode never writes");
 
     Fixture silver;
     Fixture gold;
@@ -514,6 +523,13 @@ static VOID ModePresets()
         CheckEq(e.tbl->rows[index].freqKhz, e.wantMode1Khz, "mode 1 frequency");
         Check(e.tbl->rows[index].usable, "mode 1 row is usable");
         CheckEq(e.tbl->rows[index].coreCount, e.tbl->maxCores, "mode 1 row runs the whole cluster");
+
+        Check(daguEpssSelectForMode(*e.tbl, DAGU_EPSS_MODE_DYNAMIC, e.domain, &index),
+              "mode 4 selects for every domain");
+        CheckEq(index, e.wantMode1Index, "mode 4 initial row is the conservative row");
+        CheckEq(e.tbl->rows[index].freqKhz, e.wantMode1Khz, "mode 4 initial frequency");
+        Check(e.tbl->rows[index].usable, "mode 4 row is usable");
+        CheckEq(e.tbl->rows[index].coreCount, e.tbl->maxCores, "mode 4 row runs the whole cluster");
 
         Check(daguEpssSelectForMode(*e.tbl, DAGU_EPSS_MODE_BALANCED, e.domain, &index),
               "mode 2 selects for every domain");

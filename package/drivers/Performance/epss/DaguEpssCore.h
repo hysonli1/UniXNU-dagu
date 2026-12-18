@@ -685,19 +685,22 @@ static inline BOOL daguEpssSelect(const DaguEpssDomainTable &tbl, UINT32 capMhz,
 // of the usable range rather than at it: mode 1 keeps the big cluster at its 1.805 GHz step and
 // the prime core off its hottest rows, mode 2 is the "balanced" step below the top. Mode 3 is the
 // whole table: no ceiling, i.e. the highest usable row, and it is the only mode with no cap to
-// report (daguEpssSelectForMode answers it directly instead of going through a MHz ceiling). The
-// numbers are MHz ceilings and the selection below them is done by the table, so a domain whose
-// LUT differs from the one this header was written against simply lands lower.
+// report (daguEpssSelectForMode answers it directly instead of going through a MHz ceiling). Mode 4
+// is the external 50 ms governor: the boot path first programs the conservative mode-1 rows as a
+// safe initial value, then hands the domains to DaguCpuDvfs.cpp, which owns them until the console
+// stops it. The numbers are MHz ceilings and the selection below them is done by the table, so a
+// domain whose LUT differs from the one this header was written against simply lands lower.
 #define DAGU_EPSS_MODE_READONLY      0u
 #define DAGU_EPSS_MODE_CONSERVATIVE  1u
 #define DAGU_EPSS_MODE_BALANCED      2u
 #define DAGU_EPSS_MODE_FULL          3u
-#define DAGU_EPSS_MODE_MAX           DAGU_EPSS_MODE_FULL
+#define DAGU_EPSS_MODE_DYNAMIC       4u
+#define DAGU_EPSS_MODE_MAX           DAGU_EPSS_MODE_DYNAMIC
 
 static inline BOOL daguEpssModeWrites(UINT32 mode)
 {
     return mode == DAGU_EPSS_MODE_CONSERVATIVE || mode == DAGU_EPSS_MODE_BALANCED ||
-           mode == DAGU_EPSS_MODE_FULL;
+           mode == DAGU_EPSS_MODE_FULL || mode == DAGU_EPSS_MODE_DYNAMIC;
 }
 
 static inline BOOL daguEpssModeCapMhz(UINT32 mode, UINT32 domain, UINT32 *outCapMhz)
@@ -709,6 +712,7 @@ static inline BOOL daguEpssModeCapMhz(UINT32 mode, UINT32 domain, UINT32 *outCap
     UINT32 cap;
     switch (mode) {
     case DAGU_EPSS_MODE_CONSERVATIVE:
+    case DAGU_EPSS_MODE_DYNAMIC:
         switch (domain) {
         case 0u: cap = 1517u; break;  // Silver: the 1.4784 GHz row or below
         case 1u: cap = 1805u; break;  // Gold:   the 1.8048 GHz row or below

@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SM8250-AC EPSS CPU-frequency driver for dagu (Xiaomi Pad 5 Pro 12.4).
 //
-// Three exports, all plain C so the archive can be linked into the kernel without C++ mangling:
+// The console/monitor exports, all plain C so the archive can be linked into the kernel without
+// C++ mangling:
 //
 //   dagu_epss_init()            maps the three EPSS windows, decodes the LUTs, records the boot
 //                               index/clock of every cluster, publishes the per-core frequency and
 //                               cluster nodes into HWMonitor, and -- only when `dagu-epss` asks for
-//                               it -- moves the clusters. It is idempotent and is called from
+//                               it -- moves the clusters. Mode 4 first writes the conservative
+//                               rows, then starts the thermal shell and the 50 ms governor
+//                               (dagu_thermal_init() + dagu_cpu_dvfs_init()). It is idempotent and
+//                               is called from
 //                               dagu_power_halt_restart_init() (package/Power/DaguPlatformReset.cpp),
 //                               the zero-constructor TU the board glue always runs.
 //
 //   dagu_epss_handle_command()  the `cpu.*` console family (cpu.help / cpu.freq / cpu.load /
-//                               cpu.lut), in the same shape as dagu_sensors_handle_command and
+//                               cpu.lut / cpu.thermal), in the same shape as dagu_sensors_handle_command and
 //                               dagu_audio_handle_command: the console in package/UsbDagu weak-imports
 //                               it, so a build without this archive still answers `help` unchanged.
 //
@@ -20,6 +24,21 @@
 //                               previous snapshot (DaguEpssCore.h's dagu_cpu_load_step), updates
 //                               `cpu.<0..7>.busy_pct` (DETAIL) and says whether this call produced
 //                               a valid sample (the first call only records the baseline).
+
+// The execution-layer thin interfaces DaguCpuDvfs.cpp drives. All plain C, all safe to call
+// before init: they answer 0/false rather than touching an unmapped window. They are declared here
+// (next to the driver that owns the mapping) so the governor's weak imports resolve to the exact
+// same signatures.
+//
+//   dagu_epss_is_ready()                  at least one cluster has a usable, enabled LUT
+//   dagu_epss_get_boot_mode()             the current `dagu-epss` mode (0..4)
+//   dagu_epss_get_current_mhz()           last known MHz of a cluster: REG_DOMAIN_STATE, or the
+//                                         row REG_PERF_STATE points at when the controller is silent
+//   dagu_epss_read_actual_mhz()           live REG_DOMAIN_STATE read: bits[7:0] LVAL x 19.2 MHz
+//                                         (the SM8250 kona row uses offset 0x020)
+//   dagu_epss_set_domain_mhz()            select only a usable row (cc == maxCores, never cc=3);
+//                                         no-op when the index is already locked; readback verify
+//                                         and republish cpu.<0..7>.freq_mhz after a write
 //
 // The decision half -- LUT decode, cap selection, the core_count reconcile, vote/restore -- lives in
 // DaguEpssCore.h, which has no IOKit in it and is covered by package/Performance/epss/tests. This
@@ -37,7 +56,8 @@
 // The boot argument, `dagu-epss` (board.toml pins it to 1 on this board). 0 = probe only: the three
 // LUTs are decoded, every cluster's boot state is read and one log line reports them, and
 // REG_PERF_STATE is never written. 1 = the conservative ceiling (the default), 2 = the balanced
-// ceiling, 3 = the whole table (DaguEpssCore.h's DAGU_EPSS_MODE_*). Any other value falls back to 0.
+// ceiling, 3 = the whole table, 4 = dynamic: the conservative rows first, then the external 50 ms
+// governor and 2 s thermal refresh (DaguEpssCore.h's DAGU_EPSS_MODE_*). Any other value falls back to 0.
 #define DAGU_EPSS_BOOTARG "dagu-epss"
 
 // SM8250 logical CPU count: the per-core monitor slots are cpu.0..cpu.7 whatever the cluster
@@ -64,6 +84,12 @@ extern "C" BOOL dagu_epss_handle_command(const CHAR8 *cmd,
 // also publishes `cpu.<0..7>.busy_pct`. Returns false only when `out` is null, another sampler is
 // in flight, or the core count is unusable -- `out` is cleared in that case. Never writes hardware.
 extern "C" BOOL dagu_epss_sample_cpu_load(DaguCpuLoadSample *out);
+
+extern "C" BOOL dagu_epss_is_ready(VOID);
+extern "C" UINT32 dagu_epss_get_boot_mode(VOID);
+extern "C" UINT32 dagu_epss_get_current_mhz(UINT32 domain);
+extern "C" UINT32 dagu_epss_read_actual_mhz(UINT32 domain);
+extern "C" BOOL dagu_epss_set_domain_mhz(UINT32 domain, UINT32 targetMhz, UINT32 *outAppliedMhz);
 
 // ---------------------------------------------------------------------------------------------
 // HWMonitor publication.
