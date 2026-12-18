@@ -138,11 +138,64 @@ VOID native_legacy_frame_observed(unsigned kind, UINT64 count, UINT64 minx, UINT
 	gFrameCalls++;
 }
 VOID native_legacy_frame_colors_observed(const UINT32 *, const UINT64 *, UINT64) {}
-static UINT32 gBootWidth, gBootHeight, gBootStride;
+
+/* DAGU-MODE: the single source of truth for the panel geometry this build scans out. It is
+ * populated once, from PE_Video, before the framebuffer node is published; every other function
+ * (surface validators, the paint and HUD paths, the swap diagnostics) reads it instead of
+ * re-parsing PE_Video or restating the numbers.
+ *
+ * Plain aggregate, no constructor: it is constant-initialised to zero in __bss, so the late
+ * staging keeps its guarantee that this TU contributes no static initialiser of its own.
+ */
+struct DaguDisplayMode {
+	UINT32 width;       /* active pixels per line (PE_Video v_width, 1600)         */
+	UINT32 height;      /* active lines (v_height, 2560)                          */
+	UINT32 bootStride;  /* console row bytes (v_rowBytes, 6400 = 1600 * 4)        */
+	UINT32 allocSize;   /* bootStride * height: the console frame's exact size    */
+	UINT32 panelSplitX; /* first pixel of the right-hand DPU pipe (width / 2)     */
+	BOOL   valid;       /* the fields above came from a checked console record    */
+};
+static DaguDisplayMode gMode;
+
+/* The ABI's own bound (NativeLegacyRequest.h), named once instead of restated per check. */
+#define DAGU_MAX_DIMENSION 16384u
+/* The widest row the ABI admits; the same bound the inline check used before the mode existed. */
+#define DAGU_MAX_STRIDE (DAGU_MAX_DIMENSION * 8u)
+/* A padded IOSurface row is programmed into the DPU's 16-bit source-stride field
+ * (dagu-display-scanout-kona.patch: `mdp[(kVig[i]+0x24)/4]=stride&0xffff`), so a wider row
+ * cannot be scanned out: it is refused by the descriptor accessor instead of being truncated
+ * on the panel. The real rows are 6400 (1600 px) and 10240 (1600 px padded to 2560 px worth
+ * of bytes), both far below this bound. */
+#define DAGU_MAX_SCANOUT_STRIDE 0xffffu
+
+/* The boot framebuffer mapping, kept apart from the geometry above: the console's device range
+ * and the kernel virtual address the HUD and the diagnostic paint write through. */
 static IOService *gBootProvider;
 static IOPhysicalAddress gBootPhysical;
 static IOPhysicalLength gBootLength;
 static VOID *gBootVirtual;
+
+/* Populate the mode once. False only when the values cannot describe a scanout frame; the first
+ * caller (PE_Video, in the late probe) wins and a later caller only cross-checks.
+ */
+static bool dagu_mode_set(UINT32 width, UINT32 height, UINT32 stride)
+{
+	if (!width || width > DAGU_MAX_DIMENSION || !height || height > DAGU_MAX_DIMENSION ||
+	    (UINT64)stride < (UINT64)width * 4u || stride > DAGU_MAX_STRIDE ||
+	    (UINT64)stride > (UINT64)0xffffffffu / height) {
+		return false;
+	}
+	if (gMode.valid) {
+		return gMode.width == width && gMode.height == height && gMode.bootStride == stride;
+	}
+	gMode.width = width;
+	gMode.height = height;
+	gMode.bootStride = stride;
+	gMode.allocSize = stride * height;
+	gMode.panelSplitX = width / 2u;
+	gMode.valid = TRUE;
+	return TRUE;
+}
 
 /* Qualified original request fields, same offsets as
  * build/native-legacy-display/OriginalLegacyFramebufferABI.h (kRequestRect0/Rect1/Masks/
@@ -154,6 +207,13 @@ static VOID *gBootVirtual;
 #define DAGU_REQ_OPTIONS   804u
 #define DAGU_REQ_DIMS      816u
 #define DAGU_REQ_SURFACES  2624u
+/* The word at +580 of the swap request. This board's ABI notes call it the rotation word; this
+ * file proves only that it is in bounds (the record is at least 2968 B, its `next`/`previous`
+ * links) and prints it verbatim, so a rotated request can be read against the panel without
+ * guessing. A non-zero value is treated as "the request is not the plain full-frame contract" by
+ * the geometry diagnostic below even when dimensions, rectangles and options all match.
+ */
+#define DAGU_REQ_ROTATION  580u
 
 static UINT32 dagu_req_word(const VOID *request, unsigned offset)
 {
@@ -195,7 +255,10 @@ static VOID dagu_dump_surface(const VOID *surface)
 	for (unsigned offset = 0; offset < sizeof(bytes); offset += 4) {
 		UINT32 value = 0;
 		memcpy(&value, bytes + offset, sizeof(value));
-		if (value == 0x640 || value == 0xa00 || value == 0x1900 || value == 0x42475241) {
+		/* The three geometry words the dump was written to find, taken from the recorded mode
+		 * instead of restated here (1600, 2560, 6400), plus the BGRA format. */
+		if (value == gMode.width || value == gMode.height || value == gMode.bootStride ||
+		    value == 0x42475241u) {
 			LOG_DEBUG(TAG_DISPLAY, DISP_SURF, "match +0x%03x=0x%x\n", offset, (unsigned)value);
 		}
 	}
@@ -203,47 +266,218 @@ static VOID dagu_dump_surface(const VOID *surface)
 
 static unsigned gValidationCalls;
 static unsigned gValidationRejected;
-static unsigned gLastRejectReason = 0xffffffffu;
+static unsigned gValidationLogged;
+static UINT32 gLastRejectSignature = 0xffffffffu;
+
+/* Defined with the other surface hooks below. The accept line reports the row the surface carries,
+ * which is the stride the direct-scanout flip programs into the DPU (6400 unpadded, 10240 padded). */
+UINT64 native_legacy_surface_stride(OSObject *surface);
+
+/* The validator's reason codes, named. The numbers are the component's, so a trace record
+ * (arg0 = reason) and the WARN line below can be read against each other.
+ */
+static const CHAR8 *dagu_swap_reason_name(unsigned reason)
+{
+	switch (reason) {
+	case 0: return "accepted";
+	case 1: return "no-request";
+	case 2: return "no-display/mapping";
+	case 3: return "request-geometry/options";
+	case 4: return "surface";
+	case 5: return "blank";
+	default: return "unknown";
+	}
+}
+
+/* Everything a landscape/rotated compositor changes, folded into one word so the log lines below
+ * can be rate limited per kind of request: a new kind is always printed while a loop of the same
+ * one is not.
+ */
+static UINT32 dagu_swap_words_signature(const VOID *request)
+{
+	static const unsigned offsets[] = {
+	    DAGU_REQ_DIMS, DAGU_REQ_DIMS + 4,
+	    DAGU_REQ_RECT0, DAGU_REQ_RECT0 + 4, DAGU_REQ_RECT0 + 8, DAGU_REQ_RECT0 + 12,
+	    DAGU_REQ_RECT1, DAGU_REQ_RECT1 + 4, DAGU_REQ_RECT1 + 8, DAGU_REQ_RECT1 + 12,
+	    DAGU_REQ_OPTIONS, DAGU_REQ_OPTIONS + 4, DAGU_REQ_OPTIONS + 8,
+	    DAGU_REQ_MASKS, DAGU_REQ_MASKS + 4, DAGU_REQ_MASKS + 8,
+	    DAGU_REQ_ROTATION,
+	};
+	UINT32 signature = 2166136261u;
+
+	for (UINTN index = 0; index < sizeof(offsets) / sizeof(offsets[0]); index++) {
+		signature = (signature ^ dagu_req_word(request, offsets[index])) * 16777619u;
+	}
+	return signature;
+}
+
+/* The same words plus the outcome, so "the request that was refused" and "the request that is now
+ * accepted" are different signatures and a transition is always printed once.
+ */
+static UINT32 dagu_reject_signature(unsigned reason, const VOID *request)
+{
+	return (dagu_swap_words_signature(request) ^ (UINT32)reason) * 16777619u;
+}
+
+/* DAGU-GEOM: the named, unmistakable line for a request that is not the plain full-frame
+ * contract: dimensions that are not the panel's, rectangles that are not the full frame,
+ * non-zero options, or the +580 word being set (the rotation word in this board's ABI notes).
+ * It is printed for a refusal AND for an acceptance, because a rotated request that still
+ * matches the panel's dimensions is accepted by validateSwap and then scanned out unrotated:
+ * that mis-blit used to happen with no line in the log at all. Rate limited with its own
+ * counter (first eight, then a changed signature after eight, one in 256 as a heartbeat) so a
+ * compositor in a rotated-reject loop cannot flood the serial console.
+ */
+static unsigned gGeometryReports;
+static unsigned gGeometryLoggedAt;
+static UINT32 gLastGeometrySignature = 0xffffffffu;
+
+static VOID dagu_swap_geometry_report(unsigned number, unsigned reason, const VOID *request)
+{
+	const BOOL accepted = reason == 0u;
+	UINT32 dimsW, dimsH, rotation, signature;
+	BOOL rotationWord, geometry = FALSE;
+	const CHAR8 *why = "rotation word";
+	unsigned reports;
+
+	/* Only a recorded panel and a real request can be compared; otherwise the long rejection
+	 * line already carries every readable field. */
+	if (!request || !gMode.valid) {
+		return;
+	}
+	dimsW = dagu_req_word(request, DAGU_REQ_DIMS);
+	dimsH = dagu_req_word(request, DAGU_REQ_DIMS + 4);
+	rotation = dagu_req_word(request, DAGU_REQ_ROTATION);
+	rotationWord = rotation != 0;
+	if (dimsW != gMode.width || dimsH != gMode.height) {
+		geometry = TRUE;
+		why = "request dims";
+	} else if (dagu_req_word(request, DAGU_REQ_RECT0) != 0 ||
+	           dagu_req_word(request, DAGU_REQ_RECT0 + 4) != 0 ||
+	           dagu_req_word(request, DAGU_REQ_RECT0 + 8) != gMode.width ||
+	           dagu_req_word(request, DAGU_REQ_RECT0 + 12) != gMode.height) {
+		geometry = TRUE;
+		why = "rect0";
+	} else if (dagu_req_word(request, DAGU_REQ_RECT1) != 0 ||
+	           dagu_req_word(request, DAGU_REQ_RECT1 + 4) != 0 ||
+	           dagu_req_word(request, DAGU_REQ_RECT1 + 8) != gMode.width ||
+	           dagu_req_word(request, DAGU_REQ_RECT1 + 12) != gMode.height) {
+		geometry = TRUE;
+		why = "rect1";
+	} else if (dagu_req_word(request, DAGU_REQ_OPTIONS) != 0 ||
+	           dagu_req_word(request, DAGU_REQ_OPTIONS + 4) != 0 ||
+	           dagu_req_word(request, DAGU_REQ_OPTIONS + 8) != 0) {
+		geometry = TRUE;
+		why = "non-zero options";
+	}
+	if (!geometry && !rotationWord) {
+		return;
+	}
+	signature = dagu_reject_signature(reason, request);
+	reports = gGeometryReports;
+	gGeometryReports = reports + 1u;
+	if (!(reports < 8u ||
+	      (signature != gLastGeometrySignature && reports - gGeometryLoggedAt >= 8u) ||
+	      (reports % 256u) == 0u)) {
+		return;
+	}
+	gLastGeometrySignature = signature;
+	gGeometryLoggedAt = reports + 1u;
+	LOG_WARN(TAG_DISPLAY, DISP_SWAP,
+	         "SWAP-GEOM: validate=%u %s (%s): display=%ux%u reqdims=%ux%u "
+	         "rect0=%u,%u,%u,%u rect1=%u,%u,%u,%u opts=0x%x,0x%x,0x%x rot+%u=0x%x\n",
+	         number, accepted ? "accepted" : "refused", why,
+	         (unsigned)gMode.width, (unsigned)gMode.height,
+	         (unsigned)dimsW, (unsigned)dimsH,
+	         (unsigned)dagu_req_word(request, DAGU_REQ_RECT0),
+	         (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 4),
+	         (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 8),
+	         (unsigned)dagu_req_word(request, DAGU_REQ_RECT0 + 12),
+	         (unsigned)dagu_req_word(request, DAGU_REQ_RECT1),
+	         (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 4),
+	         (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 8),
+	         (unsigned)dagu_req_word(request, DAGU_REQ_RECT1 + 12),
+	         (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS),
+	         (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 4),
+	         (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 8),
+	         (unsigned)DAGU_REQ_ROTATION, (unsigned)rotation);
+}
+
 VOID native_legacy_swap_validation_observed(bool accepted, unsigned reason, const VOID *request,
                                             const VOID *surface)
 {
+	const unsigned number = gValidationCalls + 1;
+
 	/* v2 trace：swap 是本模块最高频、也最贵的一条路径，先落机读事件再考虑日志掩码。
 	 * accepted → DISP_SWAP/0x01（arg0 = 第几次校验）；拒绝 → 0x02（arg0 = reason，
 	 * 与下面 WARN 行的 reason 同源：对着 trace 就能看出是哪一类拒绝在刷屏）。 */
 	if (accepted) {
-		TRACE_MARK(TAG_DISPLAY, DISP_SWAP, TraceEv_DISP_SWAP_Swap,
-		           static_cast<UINT64>(gValidationCalls) + 1u);
+		TRACE_MARK(TAG_DISPLAY, DISP_SWAP, TraceEv_DISP_SWAP_Swap, static_cast<UINT64>(number));
 	} else {
 		TRACE_MARK(TAG_DISPLAY, DISP_SWAP, TraceEv_DISP_SWAP_SwapReject,
 		           static_cast<UINT64>(reason));
 	}
-	const bool logReject = !accepted &&
-	    (gValidationRejected < 16 || reason != gLastRejectReason || (gValidationRejected % 64) == 0);
-	if (!accepted) {
-		gValidationRejected++;
-		gLastRejectReason = reason;
-	}
-	if (gValidationCalls < 6 || logReject) {
-		OSObject *slots[4] = {};
-		if (request) {
-			memcpy(slots, (const UINT8 *)request + DAGU_REQ_SURFACES, sizeof(slots));
-		}
-		/* One line per swap, the request fields included: per-frame, so VERBOSE. A rejected
-		 * swap is the interesting case and it goes to WARN (never silenced after the first 6).
+	if (accepted) {
+		/* One line per swap, the request fields included: per-frame, so VERBOSE for the first
+		 * few and DEBUG afterwards. A rejected swap is the interesting case and goes to WARN.
 		 */
-		if (accepted) {
+		if (number <= 6) {
 			LOG_VERBOSE(TAG_DISPLAY, DISP_SWAP,
-			            "validate=%u accepted=1 reason=0 request=%p display=%ux%u reqdims=%ux%u\n",
-			            gValidationCalls + 1, request, (unsigned)gBootWidth, (unsigned)gBootHeight,
+			            "validate=%u accepted=1 reason=0 request=%p display=%ux%u reqdims=%ux%u "
+			            "sstride=%llu\n",
+			            number, request, (unsigned)gMode.width, (unsigned)gMode.height,
 			            (unsigned)dagu_req_word(request, DAGU_REQ_DIMS),
-			            (unsigned)dagu_req_word(request, DAGU_REQ_DIMS + 4));
-		} else {
+			            (unsigned)dagu_req_word(request, DAGU_REQ_DIMS + 4),
+			            (unsigned long long)native_legacy_surface_stride((OSObject *)surface));
+		}
+		if (dagu_video_console_active) {
+			dagu_video_console_active = 0;
+			LOG_ALWAYS(TAG_DISPLAY, DISP_GOP, "console released to compositor\n");
+		}
+		/* An accepted request that is not the panel's plain full frame (a rotated one, or one
+		 * carrying the +580 word) is still scanned out as-is, so it must leave a line. */
+		dagu_swap_geometry_report(number, 0u, request);
+		/* sstride is the row the compositor's surface carries (6400, or 10240 when the GPU pads
+		 * the rows); it is what the direct-scanout flip programs into the DPU. */
+		LOG_DEBUG(TAG_DISPLAY, DISP_SWAP,
+		          "accept #%u surf=%p reqdims=%ux%u sstride=%llu "
+		          "masks=0x%x,0x%x,0x%x opts=0x%x,0x%x,0x%x\n",
+		          number, surface,
+		          (unsigned)dagu_req_word(request, DAGU_REQ_DIMS),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_DIMS + 4),
+		          (unsigned long long)native_legacy_surface_stride((OSObject *)surface),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_MASKS),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 4),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 8),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 4),
+		          (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 8));
+	} else {
+		OSObject *slots[4] = {};
+		const UINT32 signature = dagu_reject_signature(reason, request);
+		const unsigned rejected = gValidationRejected;
+		/* Rate limiting: the first eight rejections are printed in full, then only a different
+		 * signature (something else being refused), at most one line per eight rejections, plus
+		 * one in 256 as a heartbeat. A compositor stuck in a reject loop can therefore never
+		 * flood the serial console, and a new refusal is never silent.
+		 */
+		const BOOL printed = rejected < 8u ||
+		    (signature != gLastRejectSignature && rejected - gValidationLogged >= 8u) ||
+		    (rejected % 256u) == 0u;
+
+		gValidationRejected = rejected + 1u;
+		gLastRejectSignature = signature;
+		if (printed) {
+			gValidationLogged = rejected + 1u;
+			if (request) {
+				memcpy(slots, (const UINT8 *)request + DAGU_REQ_SURFACES, sizeof(slots));
+			}
 			LOG_WARN(TAG_DISPLAY, DISP_SWAP,
-			         "validate=%u rej=#%u reason=%u surface=%p display=%ux%u reqdims=%ux%u "
+			         "validate=%u rej=#%u reason=%u(%s) surface=%p display=%ux%u reqdims=%ux%u "
 			         "rect0=%u,%u,%u,%u rect1=%u,%u,%u,%u opts=0x%x,0x%x,0x%x "
-			         "masks=0x%x,0x%x,0x%x slots=%p,%p,%p,%p\n",
-			         gValidationCalls + 1, gValidationRejected, reason, surface,
-			         (unsigned)gBootWidth, (unsigned)gBootHeight,
+			         "masks=0x%x,0x%x,0x%x rot+%u=0x%x slots=%p,%p,%p,%p\n",
+			         number, rejected + 1u, reason, dagu_swap_reason_name(reason), surface,
+			         (unsigned)gMode.width, (unsigned)gMode.height,
 			         (unsigned)dagu_req_word(request, DAGU_REQ_DIMS),
 			         (unsigned)dagu_req_word(request, DAGU_REQ_DIMS + 4),
 			         (unsigned)dagu_req_word(request, DAGU_REQ_RECT0),
@@ -260,27 +494,18 @@ VOID native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
 			         (unsigned)dagu_req_word(request, DAGU_REQ_MASKS),
 			         (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 4),
 			         (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 8),
+			         (unsigned)DAGU_REQ_ROTATION,
+			         (unsigned)dagu_req_word(request, DAGU_REQ_ROTATION),
 			         slots[0], slots[1], slots[2], slots[3]);
 		}
-	}
-	if (accepted) {
-		if (dagu_video_console_active) {
-			dagu_video_console_active = 0;
-			LOG_ALWAYS(TAG_DISPLAY, DISP_GOP, "console released to compositor\n");
+		/* reason 3 is the request-geometry/options slab; reason 2 can carry the same request
+		 * without a display yet. The report is silent when the request is the panel's plain
+		 * full frame, and rate limits itself, so it is offered outside the line above. */
+		if (reason == 2u || reason == 3u) {
+			dagu_swap_geometry_report(number, reason, request);
 		}
-		LOG_DEBUG(TAG_DISPLAY, DISP_SWAP,
-		          "accept #%u surf=%p reqdims=%ux%u masks=0x%x,0x%x,0x%x opts=0x%x,0x%x,0x%x\n",
-		          gValidationCalls + 1, surface,
-		          (unsigned)dagu_req_word(request, DAGU_REQ_DIMS),
-		          (unsigned)dagu_req_word(request, DAGU_REQ_DIMS + 4),
-		          (unsigned)dagu_req_word(request, DAGU_REQ_MASKS),
-		          (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 4),
-		          (unsigned)dagu_req_word(request, DAGU_REQ_MASKS + 8),
-		          (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS),
-		          (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 4),
-		          (unsigned)dagu_req_word(request, DAGU_REQ_OPTIONS + 8));
 	}
-	gValidationCalls++;
+	gValidationCalls = number;
 	/* 显示路径也写 step：fl22/fl23 的日志都停在 DAGU-SURF dump 附近，而 GPU 侧的 step 早就不再更新，
 	 * 说明死点可能在这里。硬复位没有"之后"，只能在动手前落一步。
 	 * 0x03=swap 校验观测，0x04=surface dump 之后。 */
@@ -315,23 +540,50 @@ VOID native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
 	}
 }
 
-/* DAGU-SWAP: the surface the request named, exactly as the validator measured it
- * (the accessors are still zero stubs, so these stay 0 until they are implemented).
+/* DAGU-SWAP: the surface the request named, exactly as the validator measured it, plus which
+ * predicate refused it. A surface fails one of five checks (format, size against the panel, row
+ * width, allocation, descriptor length) and "surface checks" alone cannot tell them apart in a
+ * boot log.
  */
 static unsigned gSurfaceRejected;
 VOID native_legacy_surface_rejected(UINT64 width, UINT64 height, UINT32 format,
                                     UINT32 planes, UINT64 stride, UINT64 allocation,
                                     UINT64 memoryLength)
 {
-	if (gSurfaceRejected < 16 || (gSurfaceRejected % 64) == 0) {
+	const unsigned n = gSurfaceRejected;
+	const UINT64 frameWidth = gMode.valid ? (UINT64)gMode.width : width;
+	const UINT64 frameHeight = gMode.valid ? (UINT64)gMode.height : height;
+	const UINT64 frameBytes = (stride && frameHeight && stride <= UINT64_MAX / frameHeight)
+	    ? stride * frameHeight : 0;
+	const BOOL bgra = (format == 0x42475241u && planes == 0u) ||
+	    (format == 0x26424741u && planes <= 1u);
+	const CHAR8 *why = "geometry";
+
+	gSurfaceRejected = n + 1u;
+	if (!width || !height) {
+		why = "no surface geometry";
+	} else if (!bgra && format != 0x52476841u) {
+		why = "format";
+	} else if (!memoryLength) {
+		why = "no backing descriptor";
+	} else if (width < frameWidth || height < frameHeight) {
+		why = "smaller than the display";
+	} else if (stride < frameWidth * 4u) {
+		why = "row below display width";
+	} else if (allocation < frameBytes) {
+		why = "allocation below one frame";
+	} else if (memoryLength < allocation) {
+		why = "descriptor shorter than allocation";
+	}
+	if (n < 8u || (n % 128u) == 0u) {
 		LOG_WARN(TAG_DISPLAY, DISP_SWAP,
-		         "surface_rejected #%u w=%llu h=%llu fmt=0x%x planes=%u stride=%llu alloc=%llu memlen=%llu display=%ux%u\n",
-		         gSurfaceRejected + 1, (unsigned long long)width, (unsigned long long)height,
+		         "surface_rejected #%u why=%s w=%llu h=%llu fmt=0x%x planes=%u stride=%llu "
+		         "alloc=%llu memlen=%llu display=%ux%u\n",
+		         n + 1u, why, (unsigned long long)width, (unsigned long long)height,
 		         (unsigned)format, (unsigned)planes, (unsigned long long)stride,
 		         (unsigned long long)allocation, (unsigned long long)memoryLength,
-		         (unsigned)gBootWidth, (unsigned)gBootHeight);
+		         (unsigned)gMode.width, (unsigned)gMode.height);
 	}
-	gSurfaceRejected++;
 }
 // P5: one line per swap that reaches the scanout copy, plus its timing and the
 // retirement that follows it. Bounded so a failing loop cannot flood the log.
@@ -362,21 +614,21 @@ static bool gPainted;
 static VOID dagu_paint(void)
 {
 	volatile UINT8 *base = (volatile UINT8 *)gBootVirtual;
-	unsigned stride = gBootStride ? gBootStride : gBootWidth * 4;
-	unsigned height = gBootHeight;
-	unsigned band = height / 4;
+	const unsigned stride = gMode.bootStride;
+	const unsigned height = gMode.height;
+	const unsigned band = height / 4u;
 
 	for (unsigned y = 0; y < height; y++) {
 		UINT32 value = (y < band) ? 0x00FF0000u :
-		    (y < band * 2) ? 0x0000FF00u :
-		    (y < band * 3) ? 0x000000FFu : 0x00FFFFFFu;
+		    (y < band * 2u) ? 0x0000FF00u :
+		    (y < band * 3u) ? 0x000000FFu : 0x00FFFFFFu;
 		volatile UINT32 *row = (volatile UINT32 *)(base + (UINT64)y * stride);
-		for (unsigned x = 0; x < gBootWidth; x++) {
+		for (unsigned x = 0; x < gMode.width; x++) {
 			row[x] = value;
 		}
 	}
 	LOG_DEBUG(TAG_DISPLAY, DISP_PAINT, "wrote 4 bands base=%p stride=%u %ux%u len=%llu\n",
-	          gBootVirtual, stride, (unsigned)gBootWidth, (unsigned)height,
+	          gBootVirtual, stride, (unsigned)gMode.width, (unsigned)height,
 	          (unsigned long long)gBootLength);
 }
 
@@ -391,8 +643,8 @@ VOID native_legacy_transfer_observed(IOReturn status, const VOID *request, UINT6
 	/* Per-frame path: one line per transfer is only useful with dagu-log-display-v=1. */
 	if (n <= 8 || n == 16 || n == 32 || (n % 64u) == 0u) {
 		UINT32 p0 = 0, p1 = 0, p2 = 0, p3 = 0;
-		if (gBootVirtual && gBootWidth >= 4 && gBootHeight >= 4) {
-			const unsigned stride = gBootStride ? gBootStride : (unsigned)(gBootWidth * 4);
+		if (gBootVirtual && gMode.valid && gMode.width >= 4u && gMode.height >= 4u) {
+			const unsigned stride = gMode.bootStride;
 			const volatile UINT8 *base = (const volatile UINT8 *)gBootVirtual;
 			const auto sample = [&](unsigned x, unsigned y) -> UINT32 {
 				const UINT64 off = (UINT64)y * stride + (UINT64)x * 4u;
@@ -400,9 +652,9 @@ VOID native_legacy_transfer_observed(IOReturn status, const VOID *request, UINT6
 				return *(const volatile UINT32 *)(base + off);
 			};
 			p0 = sample(0, 0);
-			p1 = sample((unsigned)(gBootWidth / 4), (unsigned)(gBootHeight / 4));
-			p2 = sample((unsigned)(gBootWidth / 2), (unsigned)(gBootHeight / 2));
-			p3 = sample((unsigned)((gBootWidth * 3) / 4), (unsigned)((gBootHeight * 3) / 4));
+			p1 = sample(gMode.width / 4u, gMode.height / 4u);
+			p2 = sample(gMode.width / 2u, gMode.height / 2u);
+			p3 = sample((gMode.width * 3u) / 4u, (gMode.height * 3u) / 4u);
 		}
 		LOG_VERBOSE(TAG_DISPLAY, DISP_PAINT,
 		            "transfer=%u status=0x%x bytes=%llu px=%08x/%08x/%08x/%08x\n",
@@ -414,18 +666,18 @@ VOID native_legacy_transfer_observed(IOReturn status, const VOID *request, UINT6
 		dagu_video_console_active = 0;
 		LOG_ALWAYS(TAG_DISPLAY, DISP_GOP, "console released to compositor\n");
 	}
-	if (status == kIOReturnSuccess && gBootVirtual && gBootWidth && gBootHeight) {
+	if (status == kIOReturnSuccess && gBootVirtual && gMode.valid) {
 		if (!gHudFbRegistered) {
 			gHudFbRegistered = true;
 			if (dagu_hud_init) dagu_hud_init();
 			if (dagu_hud_register_fb) {
-				dagu_hud_register_fb((volatile UINT8 *)gBootVirtual, gBootWidth, gBootHeight,
-				                     gBootStride, gBootLength);
+				dagu_hud_register_fb((volatile UINT8 *)gBootVirtual, gMode.width, gMode.height,
+				                     gMode.bootStride, gBootLength);
 			}
 		}
 		if (dagu_hud_on_frame) {
-			dagu_hud_on_frame((volatile UINT8 *)gBootVirtual, gBootWidth, gBootHeight,
-			                  gBootStride, gBootLength);
+			dagu_hud_on_frame((volatile UINT8 *)gBootVirtual, gMode.width, gMode.height,
+			                  gMode.bootStride, gBootLength);
 		}
 	}
 	if (!gIosurfProbed) {
@@ -434,7 +686,7 @@ VOID native_legacy_transfer_observed(IOReturn status, const VOID *request, UINT6
 	}
 	unsigned paint = 0;
 	PE_parse_boot_argn("dagu-paint", &paint, sizeof(paint));
-	if (!gPainted && paint == 1 && gBootVirtual && gBootWidth && gBootHeight) {
+	if (!gPainted && paint == 1 && gBootVirtual && gMode.valid) {
 		gPainted = true;
 		dagu_paint();
 	}
@@ -621,39 +873,31 @@ void RegisterDisplayNodes()
 
 #pragma mark surfaces
 
-/* DAGU-SURFACE: the legacy contract describes the surface a swap names. This board has
- * no IOSurface introspection (the prelinked kext exports no IOSurface method), so the
- * description is the buffer the display actually scans out: the GOP framebuffer,
- * 1600x2560 BGRA with the stride the boot mapping implies, backed by the provider's
- * first device-memory range. NativeLegacyDisplay's transfer path copies into exactly
- * this buffer, so the validator's bounds check is meaningful rather than nominal.
+/* DAGU-SURFACE: the legacy contract describes the surface a swap names. This board has no
+ * IOSurface introspection (the prelinked kext exports no IOSurface method), so the description is
+ * read from the instance's own fields, at the offsets dumped from the surface the compositor
+ * submits (metaclass IOSurface, class size 0x3b8): +0x58 width, +0x60 height, +0x68 bytesPerRow,
+ * +0x80 pixelFormat ('ARGB'/BGRA) and +0x90 allocation. +0x30 is the IOBufferMemoryDescriptor the
+ * rows are in. Nothing else is described by the console: a surface whose fields cannot be read is
+ * refused (dagu_surface_refused), and the panel keeps its last frame.
  */
-/* DAGU-SURF field offsets, read from the dumped instance of the surface the compositor
- * submits (metaclass IOSurface, class size 0x3b8): +0x58 width 1600, +0x60 height 2560,
- * +0x68 bytesPerRow 6400, +0x80 pixelFormat 'ARGB'/BGRA, +0x90 allocation 16384000.
- * +0x48 and +0x50 hold objects; the backing memory descriptor is resolved by asking
- * each one whether it is an IOMemoryDescriptor.
- */
-#define DAGU_SURF_MEMORY_A    0x48u
-#define DAGU_SURF_MEMORY_B    0x50u
 #define DAGU_SURF_WIDTH       0x58u
 #define DAGU_SURF_HEIGHT      0x60u
 #define DAGU_SURF_STRIDE      0x68u
 #define DAGU_SURF_FORMAT      0x80u
 #define DAGU_SURF_ALLOCATION  0x90u
 
-static IOMemoryDescriptor *gBootDescriptor;
-static unsigned gSurfaceFallbacks;
-
-static VOID dagu_surface_fallback(const CHAR8 *what)
-{
-	/* A fallback is a real degradation of the scanout source, but it is expected when the
-	 * compositor's surface is briefly unusable, so WARN (bounded) rather than ERROR. */
-	if (gSurfaceFallbacks < 16 || (gSurfaceFallbacks % 64) == 0) {
-		LOG_WARN(TAG_DISPLAY, DISP_SURF, "fallback #%u reason=%s\n", gSurfaceFallbacks + 1, what);
-	}
-	gSurfaceFallbacks++;
-}
+/* One set of fields, read from the dumped layout. Every accessor and every validator in the
+ * component works from this record, so the board and the driver cannot disagree about a surface
+ * because they read different fields.
+ */
+struct DaguSurfaceFields {
+	UINT32 width;
+	UINT32 height;
+	UINT32 stride;
+	UINT32 format;
+	UINT64 allocation;
+};
 
 static UINT32 dagu_surface_u32(const OSObject *surface, unsigned offset)
 {
@@ -669,34 +913,74 @@ static UINT64 dagu_surface_u64(const OSObject *surface, unsigned offset)
 	return value;
 }
 
-/* Kernel pointer plus geometry that can be a frame: anything else falls back to the
- * scanout geometry, so a stale or foreign pointer cannot be turned into a copy that
- * runs off the end of a surface.
- */
-static bool dagu_surface_valid(const OSObject *surface)
-{
-	UINT32 width, height, stride;
+static unsigned gSurfaceInvalid;
 
-	if (!surface || (UINTPTR)surface < 0xffff000000000000ULL || ((UINTPTR)surface & 7)) {
+/* Kernel pointer plus geometry that can be a frame. `why`, when asked for, names the first check
+ * that failed, so a refusal can say which field was wrong instead of only that something was.
+ */
+static bool dagu_surface_read(const OSObject *surface, DaguSurfaceFields *fields, const CHAR8 **why)
+{
+	const UINTPTR address = (UINTPTR)surface;
+	DaguSurfaceFields read = {};
+
+	if (why) {
+		*why = "null surface";
+	}
+	if (!surface) {
 		return false;
 	}
-	width = dagu_surface_u32(surface, DAGU_SURF_WIDTH);
-	height = dagu_surface_u32(surface, DAGU_SURF_HEIGHT);
-	stride = dagu_surface_u32(surface, DAGU_SURF_STRIDE);
-	return width > 0 && width <= 16384 && height > 0 && height <= 16384 &&
-	    stride >= width * 4 && stride <= 16384 * 8;
+	if (address < 0xffff000000000000ULL || (address & 7)) {
+		if (why) {
+			*why = "surface pointer";
+		}
+		return false;
+	}
+	read.width = dagu_surface_u32(surface, DAGU_SURF_WIDTH);
+	read.height = dagu_surface_u32(surface, DAGU_SURF_HEIGHT);
+	read.stride = dagu_surface_u32(surface, DAGU_SURF_STRIDE);
+	if (!read.width || read.width > DAGU_MAX_DIMENSION ||
+	    !read.height || read.height > DAGU_MAX_DIMENSION) {
+		if (why) {
+			*why = "surface dimensions";
+		}
+		return false;
+	}
+	if ((UINT64)read.stride < (UINT64)read.width * 4u || read.stride > DAGU_MAX_STRIDE) {
+		if (why) {
+			*why = "surface stride";
+		}
+		return false;
+	}
+	read.format = dagu_surface_u32(surface, DAGU_SURF_FORMAT);
+	read.allocation = dagu_surface_u64(surface, DAGU_SURF_ALLOCATION);
+	if (fields) {
+		*fields = read;
+	}
+	return true;
 }
 
-static IOMemoryDescriptor *dagu_boot_descriptor(void)
+/* Report a surface that was refused, never something it was replaced with. This used to fall back
+ * to the boot framebuffer's descriptor and geometry, which made a malformed surface look like a
+ * valid console frame: the validator then accepted a scanout of stale boot memory. Bounded
+ * (eight, then one in 128) because it runs on the per-frame swap path.
+ */
+static VOID dagu_surface_refused(const CHAR8 *why, const OSObject *surface,
+                                 const DaguSurfaceFields *fields)
 {
-	/* getDeviceMemoryWithIndex(0) answered an object of length 0 (memlen=0 in the
-	 * swap report), so the fallback is built from the mapping physical range: its
-	 * length is exactly stride * height, the bound the validator checks.
-	 */
-	if (!gBootDescriptor && gBootPhysical && gBootLength) {
-		gBootDescriptor = IODeviceMemory::withRange(gBootPhysical, gBootLength);
+	const unsigned n = gSurfaceInvalid;
+
+	gSurfaceInvalid = n + 1u;
+	if (n >= 8u && (n % 128u) != 0u) {
+		return;
 	}
-	return gBootDescriptor;
+	LOG_WARN(TAG_DISPLAY, DISP_SURF,
+	         "surface refused #%u why=%s surface=%p w=%u h=%u stride=%u fmt=0x%x alloc=%llu "
+	         "display=%ux%u\n",
+	         n + 1u, why, surface,
+	         (unsigned)(fields ? fields->width : 0), (unsigned)(fields ? fields->height : 0),
+	         (unsigned)(fields ? fields->stride : 0), (unsigned)(fields ? fields->format : 0),
+	         (unsigned long long)(fields ? fields->allocation : 0),
+	         (unsigned)gMode.width, (unsigned)gMode.height);
 }
 
 /* DAGU-SURF: no method is called on a slot value here. A bare 64-bit word that merely
@@ -779,69 +1063,79 @@ static VOID dagu_probe_surface(const VOID *surface)
 }
 
 /* DAGU-SURF: the backing memory is the IOBufferMemoryDescriptor at +0x30, named by the
- * whitelisted probe. It is validated before the cast (vtable inside the kernel text and
- * the descriptor cast succeeds); anything else falls back to the boot descriptor so a
- * wrong slot cannot turn into a copy from foreign memory.
+ * whitelisted probe. It is validated before the cast (vtable inside the kernel text and the
+ * descriptor cast succeeds); anything else is refused so a wrong slot cannot turn into a copy
+ * from foreign memory.
  */
 #define DAGU_SURF_BUFFER 0x30u
 
 IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *surface)
 {
-	if (dagu_surface_valid(surface)) {
-		OSObject *buffer = nullptr;
-		UINTPTR meta = 0;
+	DaguSurfaceFields fields;
+	const CHAR8 *why = nullptr;
+	OSObject *buffer = nullptr;
+	UINTPTR meta = 0;
 
-		memcpy(&buffer, (const UINT8 *)surface + DAGU_SURF_BUFFER, sizeof(buffer));
-		if (buffer && (UINTPTR)buffer >= 0xffff000000000000ULL) {
-			memcpy(&meta, buffer, sizeof(meta));
-			if (meta >= DAGU_TEXT_MIN && meta < DAGU_TEXT_MAX &&
-			    (buffer->metaCast("IOBufferMemoryDescriptor") ||
-			     buffer->metaCast("IOMemoryDescriptor"))) {
-				return (IOMemoryDescriptor *)buffer;
-			}
-		}
-		dagu_surface_fallback("buffer");
-	} else {
-		dagu_surface_fallback("descriptor");
+	/* A surface is described by itself or it is refused. The blank/no-surface swaps the display
+	 * presents are filled from its own bootMapping and never ask for a descriptor, so the boot
+	 * framebuffer is not a substitute for a surface this board could not describe.
+	 */
+	if (!dagu_surface_read(surface, &fields, &why)) {
+		dagu_surface_refused(why, surface, nullptr);
+		return nullptr;
 	}
-	return dagu_boot_descriptor();
+	/* A row wider than the DPU's 16-bit source-stride field cannot be programmed and would be
+	 * scanned out with a truncated stride, so it is refused here rather than mis-blitted. */
+	if (fields.stride > DAGU_MAX_SCANOUT_STRIDE) {
+		dagu_surface_refused("stride beyond the DPU field", surface, &fields);
+		return nullptr;
+	}
+	memcpy(&buffer, (const UINT8 *)surface + DAGU_SURF_BUFFER, sizeof(buffer));
+	if (buffer && (UINTPTR)buffer >= 0xffff000000000000ULL) {
+		memcpy(&meta, buffer, sizeof(meta));
+		if (meta >= DAGU_TEXT_MIN && meta < DAGU_TEXT_MAX &&
+		    (buffer->metaCast("IOBufferMemoryDescriptor") ||
+		     buffer->metaCast("IOMemoryDescriptor"))) {
+			return (IOMemoryDescriptor *)buffer;
+		}
+	}
+	dagu_surface_refused("backing descriptor", surface, &fields);
+	return nullptr;
 }
+
+/* The accessors answer 0 for a surface this board cannot describe. Returning the console's
+ * geometry instead is what let the validator accept a malformed surface as a boot frame; a zero
+ * here makes the component's own checks refuse it, and the rejection line then shows the zeros
+ * next to the reason the descriptor was refused.
+ */
 
 UINT64 native_legacy_surface_width(OSObject *surface)
 {
-	if (dagu_surface_valid(surface)) {
-		return dagu_surface_u32(surface, DAGU_SURF_WIDTH);
-	}
-	dagu_surface_fallback("width");
-	return gBootWidth;
+	DaguSurfaceFields fields;
+
+	return dagu_surface_read(surface, &fields, nullptr) ? (UINT64)fields.width : 0ULL;
 }
 
 UINT64 native_legacy_surface_height(OSObject *surface)
 {
-	if (dagu_surface_valid(surface)) {
-		return dagu_surface_u32(surface, DAGU_SURF_HEIGHT);
-	}
-	dagu_surface_fallback("height");
-	return gBootHeight;
+	DaguSurfaceFields fields;
+
+	return dagu_surface_read(surface, &fields, nullptr) ? (UINT64)fields.height : 0ULL;
 }
 
 UINT64 native_legacy_surface_stride(OSObject *surface)
 {
-	if (dagu_surface_valid(surface)) {
-		return dagu_surface_u32(surface, DAGU_SURF_STRIDE);
-	}
-	dagu_surface_fallback("stride");
-	return gBootStride;
+	DaguSurfaceFields fields;
+
+	return dagu_surface_read(surface, &fields, nullptr) ? (UINT64)fields.stride : 0ULL;
 }
 
 /* 'ARGB' little-endian is the BGRA byte order nativeBgra() takes. */
 UINT32 native_legacy_surface_format(OSObject *surface)
 {
-	if (dagu_surface_valid(surface)) {
-		return dagu_surface_u32(surface, DAGU_SURF_FORMAT);
-	}
-	dagu_surface_fallback("format");
-	return 0x42475241u;
+	DaguSurfaceFields fields;
+
+	return dagu_surface_read(surface, &fields, nullptr) ? fields.format : 0u;
 }
 
 /* nativeBgra() accepts 'ARGB' only with planes == 0; the plane count is not a field
@@ -855,11 +1149,9 @@ UINT32 native_legacy_surface_planes(OSObject *surface)
 
 UINT64 native_legacy_surface_allocation(OSObject *surface)
 {
-	if (dagu_surface_valid(surface)) {
-		return dagu_surface_u64(surface, DAGU_SURF_ALLOCATION);
-	}
-	dagu_surface_fallback("allocation");
-	return (UINT64)gBootStride * gBootHeight;
+	DaguSurfaceFields fields;
+
+	return dagu_surface_read(surface, &fields, nullptr) ? fields.allocation : 0ULL;
 }
 
 #pragma mark gates (all off)
@@ -889,14 +1181,41 @@ bool native_legacy_gpu_offer(VOID *, IOMemoryDescriptor *, UINT64, UINT32, UINT3
 bool native_legacy_gop_mapping_observed(IOService *provider, IOMemoryMap *mapping,
                                         UINT32 width, UINT32 height)
 {
+	const UINT32 mappedStride = (mapping && height) ? (UINT32)(mapping->getLength() / height) : 0;
+
 	gObsGop++;
-	gBootWidth = width;
-	gBootHeight = height;
 	gBootProvider = provider;
-	gBootStride = (height && mapping) ? (UINT32)(mapping->getLength() / height) : 0;
 	gBootPhysical = mapping ? mapping->getPhysicalAddress() : 0;
 	gBootLength = mapping ? mapping->getLength() : 0;
 	gBootVirtual = mapping ? (VOID *)(UINTPTR)mapping->getVirtualAddress() : nullptr;
+	/* DAGU-MODE: the mode was recorded from PE_Video before this node was published, so this call
+	 * is the cross-check of that record against the range the display mapped (startHardware has
+	 * already proved the range is exactly one console frame). A disagreement cannot be scanned out
+	 * correctly: it is reported and the recorded geometry kept, never silently redefined from one
+	 * mapping -- that is how the swap validator ends up checking a frame nobody described.
+	 */
+	if (!gMode.valid) {
+		/* Only reachable if this hook runs before the late probe parsed PE_Video (the display's
+		 * own start does both today); deriving from the mapping keeps that order harmless, and a
+		 * failure here is the one case with no geometry to describe a frame with. */
+		if (dagu_mode_set(width, height, mappedStride)) {
+			LOG_WARN(TAG_DISPLAY, DISP_GOP,
+			         "gop_mapping_observed before PE_Video recorded the mode; derived %ux%u stride=%u\n",
+			         (unsigned)width, (unsigned)height, (unsigned)mappedStride);
+		} else {
+			LOG_ERROR(TAG_DISPLAY, DISP_GOP,
+			          "no usable panel mode: mapping %ux%u stride=%u rejected\n",
+			          (unsigned)width, (unsigned)height, (unsigned)mappedStride);
+		}
+	} else if (width != gMode.width || height != gMode.height ||
+	           (mapping && mappedStride != gMode.bootStride)) {
+		LOG_WARN(TAG_DISPLAY, DISP_GOP,
+		         "gop mapping disagrees with the recorded mode: mode=%ux%u stride=%u "
+		         "mapping=%ux%u stride=%u len=0x%llx\n",
+		         (unsigned)gMode.width, (unsigned)gMode.height, (unsigned)gMode.bootStride,
+		         (unsigned)width, (unsigned)height, (unsigned)mappedStride,
+		         (unsigned long long)(mapping ? mapping->getLength() : 0));
+	}
 	RegisterDisplayNodes();
 	if (gObsGop <= 3) {
 		LOG_DEBUG(TAG_DISPLAY, DISP_GOP, "gop_mapping_observed(provider=%p map=%p) "
@@ -1090,13 +1409,30 @@ static VOID daguDisplayLateProbeBody(void)
 		          (unsigned)video.v_depth, (unsigned)video.v_rotate);
 		return;
 	}
+	/* DAGU-MODE: the panel geometry, recorded once from the firmware console record before the
+	 * framebuffer node is published. Every later reader (the surface validators, the paint and
+	 * HUD paths, the swap diagnostics) reads gMode instead of PE_Video.
+	 */
+	if (!dagu_mode_set(videoWidth, videoHeight, videoStride)) {
+		LOG_ERROR(TAG_DISPLAY, DISP_SURF,
+		          "P2: console geometry not recordable (%ux%u stride=%u max=%u)\n",
+		          (unsigned)videoWidth, (unsigned)videoHeight, (unsigned)videoStride,
+		          (unsigned)DAGU_MAX_STRIDE);
+		return;
+	}
+	/* right= is the DPU's second pipe: 800 px into every row, the 3200 B offset the scanout patch
+	 * adds to VIG 1's source address. Logged so a live boot states the split it derived. */
+	LOG_DEBUG(TAG_DISPLAY, DISP_SURF, "P2: mode %ux%u stride=%u frame=%u right=%upx(+%uB)\n",
+	          (unsigned)gMode.width, (unsigned)gMode.height, (unsigned)gMode.bootStride,
+	          (unsigned)gMode.allocSize, (unsigned)gMode.panelSplitX,
+	          (unsigned)(gMode.panelSplitX * 4u));
 
 	// 3. The plain IOService node that describes the framebuffer range.
 	bool dtAttached = false;
 	IOService *parent = IOService::getResourceService();
 	IOService *nub = new IOService;
 	IODeviceMemory *memory = IODeviceMemory::withRange((IOPhysicalAddress)video.v_baseAddr,
-	                                                   (IOByteCount)bytes);
+	                                                   (IOByteCount)gMode.allocSize);
 	OSArray *ranges = OSArray::withCapacity(1);
 	if (!parent || !nub || !memory || !ranges || !nub->init()) {
 		LOG_ERROR(TAG_DISPLAY, DISP_SURF, "P2: framebuffer node allocation or init failed\n");
