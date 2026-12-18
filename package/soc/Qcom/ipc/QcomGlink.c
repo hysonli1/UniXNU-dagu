@@ -49,6 +49,17 @@ static VOID zero_bytes(VOID *p, UINTN bytes)
     for (i = 0; i < bytes; ++i) b[i] = 0;
 }
 
+/* TRUE when both NUL-terminated names are identical, bounded by QCOM_GLINK_NAME. */
+static UINT8 name_same(const CHAR8 *a, const CHAR8 *b)
+{
+    UINT32 i;
+    for (i = 0; i < QCOM_GLINK_NAME; ++i) {
+        if (a[i] != b[i]) return 0u;
+        if (a[i] == 0) return 1u;
+    }
+    return 1u;
+}
+
 static UINT32 name_length(const CHAR8 *s)
 {
     UINT32 n = 0;
@@ -216,6 +227,20 @@ QcomGlinkChannel *qcom_glink_channel(QcomGlink *g, const CHAR8 *name, UINT32 int
         c->intent_count = intent_count;
         c->initiator = open_now ? 1u : 0u;
         c->open_sent = open_now ? 0u : 2u; /* 2: wait for the remote's OPEN */
+        /* The peer opens its channels as soon as VERSION_ACK lands, which on this board is
+         * before the owner has registered them (SLPI broadcasts "IPCRTR" *and*
+         * "fastrpcglink-apps-dsp" in the same burst). Such an OPEN is parked in
+         * pending_remote[] with its rcid; claim it here so the channel becomes usable, and
+         * leave the OPEN_ACK for progress() -- this runs inside registration, not a poll. */
+        for (b = 0; b < QCOM_GLINK_MAX_PENDING_REMOTE; ++b) {
+            if (!g->pending_remote[b].valid) continue;
+            if (!name_same(g->pending_remote[b].name, c->name)) continue;
+            c->rcid = g->pending_remote[b].rcid;
+            c->remote_open = 1;
+            c->remote_ack_pending = 1;
+            g->pending_remote[b].valid = 0;
+            break;
+        }
         return c;
     }
     return 0;
@@ -274,6 +299,7 @@ static VOID reset_channel(QcomGlinkChannel *c)
     UINT32 i;
     c->open_acked = 0;
     c->remote_open = 0;
+    c->remote_ack_pending = 0;
     c->up = 0;
     c->intent_asked = 0;
     c->open_sent = c->initiator ? 0u : 2u;
@@ -298,10 +324,18 @@ static VOID progress(QcomGlink *g)
     for (i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
         QcomGlinkChannel *c = &g->channel[i];
         if (!c->used) continue;
+        /* A channel claimed from pending_remote[] owes the peer the OPEN_ACK it never sent
+         * (the OPEN was dropped while the channel did not exist). Retry next poll if the FIFO
+         * is full, and keep `up` closed until it landed. */
+        if (c->remote_ack_pending) {
+            if (command(g, (UINT16)QCOM_GLINK_OPEN_ACK, c->rcid, 0) != QcomGlinkOk) return;
+            c->remote_ack_pending = 0;
+        }
         if (c->open_sent == 0u || (c->open_sent == 2u && c->remote_open)) {
             if (send_open(g, c) != QcomGlinkOk) return;
         }
-        if (c->open_sent == 1u && c->open_acked && c->remote_open && !c->up) {
+        if (c->open_sent == 1u && c->open_acked && c->remote_open && !c->remote_ack_pending &&
+            !c->up) {
             for (k = 0; k < c->intent_count; ++k)
                 if (!c->local[k].advertised && advertise(g, c, k) != QcomGlinkOk) return;
             c->up = 1;
@@ -437,9 +471,28 @@ static INT32 receive_one(QcomGlink *g)
             if (same) c = k;
         }
         if (!c) {
+            UINT32 slot = QCOM_GLINK_MAX_PENDING_REMOTE;
             g->unknown_opens++;
             for (b = 0; b < QCOM_GLINK_NAME; ++b) g->last_unknown[b] = name[b];
             note_unknown(g, name);
+            /* Park the rcid. The peer sends its OPEN exactly once per channel -- a dropped one
+             * is never repeated -- so without this the channel could never come up later (that
+             * is what kept "fastrpcglink-apps-dsp" at up=0 and starved the sensor PD's
+             * listener). A repeat for the same name only refreshes the rcid. No OPEN_ACK here:
+             * the acknowledgement belongs to the moment the owner claims the channel, exactly
+             * like qcom_glink_rx_open() in drivers/rpmsg/qcom_glink_native.c. */
+            for (i = 0; i < QCOM_GLINK_MAX_PENDING_REMOTE; ++i) {
+                if (g->pending_remote[i].valid &&
+                    name_same(g->pending_remote[i].name, name)) { slot = i; break; }
+                if (!g->pending_remote[i].valid && slot == QCOM_GLINK_MAX_PENDING_REMOTE)
+                    slot = i;
+            }
+            if (slot < QCOM_GLINK_MAX_PENDING_REMOTE) {
+                for (b = 0; b < QCOM_GLINK_NAME; ++b)
+                    g->pending_remote[slot].name[b] = name[b];
+                g->pending_remote[slot].rcid = param1;
+                g->pending_remote[slot].valid = 1;
+            }
         } else {
             if (c->remote_open && c->up && c->client.state) c->client.state(c->context, c, 0);
             if (c->remote_open) reset_channel(c);
@@ -465,6 +518,13 @@ static INT32 receive_one(QcomGlink *g)
                 return 0;
             reset_channel(c);
             if (was && c->client.state) c->client.state(c->context, c, 0);
+        } else {
+            /* A parked OPEN the owner never claimed was withdrawn: retire it so a later
+             * registration cannot pick up a dead rcid. */
+            for (i = 0; i < QCOM_GLINK_MAX_PENDING_REMOTE; ++i)
+                if (g->pending_remote[i].valid &&
+                    (UINT32)g->pending_remote[i].rcid == param1)
+                    g->pending_remote[i].valid = 0;
         }
         break;
     case QCOM_GLINK_CLOSE_ACK:

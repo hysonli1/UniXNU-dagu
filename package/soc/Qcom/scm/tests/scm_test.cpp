@@ -67,6 +67,18 @@ void CheckEqI64(long long want, long long got, const char *what)
  * 1. QcomScm
  * ========================================================================================== */
 
+/* Byte-wise little-endian readers: the descriptor arrays are defined in bytes, so the test
+ * reads them in bytes and cannot accidentally agree with a struct padding the unit got wrong. */
+UINT32 Read32(const UINT8 *p)
+{
+    return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) | ((UINT32)p[3] << 24);
+}
+
+UINT64 Read64(const UINT8 *p)
+{
+    return (UINT64)Read32(p) | ((UINT64)Read32(p + 4) << 32);
+}
+
 struct ScmFake {
     /* Scripted x0 replies; the last entry repeats. */
     INT64 status[8];
@@ -172,6 +184,73 @@ void FakeIrqRestore(void *context, BOOL previous)
 {
     ScmFake *fake = static_cast<ScmFake *>(context);
     fake->irqDisabled = previous ? true : false;
+}
+
+/* ---- the x5-carrying MP-assign backend ------------------------------------------------ */
+struct ScmX5Fake {
+    INT64 status[4];
+    UINT64 value[4];
+    UINT32 scriptCount;
+    UINT32 scriptIndex;
+
+    UINT32 calls;
+    ScmFake *ops;        /* the table in force: shares its irq bookkeeping */
+    UINT64 firstFn;
+    UINT64 lastFn;
+    UINT64 lastArginfo;
+    UINT64 lastA0;
+    UINT64 lastA1;
+    UINT64 lastA2;
+    UINT64 lastA3X5;
+    UINT64 lastX6;
+    UINT64 lastX6Seen;
+    bool irqDisabled;
+    bool rawSawIrqOff;
+
+    void Reset()
+    {
+        memset(this, 0, sizeof(*this));
+        status[0] = 0;
+        scriptCount = 1;
+    }
+
+    INT64 Next(UINT64 *outValue)
+    {
+        const UINT32 at = scriptIndex < scriptCount ? scriptIndex : scriptCount - 1;
+        if (scriptIndex < scriptCount) {
+            ++scriptIndex;
+        }
+        *outValue = value[at];
+        return status[at];
+    }
+};
+
+INT64 FakeRawX5(void *context, UINT64 fn, UINT64 arginfo, UINT64 a0, UINT64 a1, UINT64 a2,
+                UINT64 a3_x5, UINT64 x6, UINT64 *x1Out, UINT64 *x6Out)
+{
+    ScmX5Fake *fake = static_cast<ScmX5Fake *>(context);
+    UINT64 value = 0;
+    const INT64 status = fake->Next(&value);
+
+    if (fake->calls == 0u) {
+        fake->firstFn = fn;
+    }
+    ++fake->calls;
+    fake->lastFn = fn;
+    fake->lastArginfo = arginfo;
+    fake->lastA0 = a0;
+    fake->lastA1 = a1;
+    fake->lastA2 = a2;
+    fake->lastA3X5 = a3_x5;
+    fake->lastX6 = x6;
+    fake->rawSawIrqOff = fake->ops ? fake->ops->irqDisabled : false;
+    if (x1Out) {
+        *x1Out = value;
+    }
+    if (x6Out) {
+        *x6Out = 0x7700u + fake->calls;
+    }
+    return status;
 }
 
 void InstallFakeScm(ScmFake *fake)
@@ -574,6 +653,169 @@ void FillPattern(UINT8 *p, UINT32 len, UINT8 seed)
     for (UINT32 i = 0; i < len; ++i) {
         p[i] = UINT8(seed + i);
     }
+}
+
+/* The MP assign is the call that decides whether the SLPI's Sensors PD can touch our pages at
+ * all: it is pinned here byte for byte so a wrong offset cannot reach a device. */
+void TestScmAssignMem()
+{
+    ScmFake fake;
+    ScmX5Fake x5;
+    alignas(4096) static UINT8 scratch[QCOM_SCM_ASSIGN_SCRATCH_BYTES];
+    UINT8 *base = scratch;
+    const UINT64 scratchPa = 0xd9000000ull;
+    const UINT64 memPa = 0xd9ca8000ull;
+    const UINT64 memSize = 86016ull;   /* the FastRPC DMA pool: 21 pages */
+    QcomScmVmPerm dest[8];
+    QcomScmResult result;
+    INT32 rc;
+
+    /* The encoding itself: seven slots, alternating address/value. */
+    CHECK_EQ(0x1117u, QcomScmArgs7(7u, QCOM_SCM_RO, QCOM_SCM_VAL, QCOM_SCM_RO, QCOM_SCM_VAL,
+                                   QCOM_SCM_RO, QCOM_SCM_VAL, QCOM_SCM_VAL));
+    CHECK_EQ(0x42000C16u, QcomScmFn(QCOM_SCM_SVC_MP, QCOM_SCM_MP_ASSIGN));
+
+    InstallFakeScm(&fake);
+    memset(&x5, 0, sizeof(x5));
+    x5.Reset();
+    x5.ops = &fake;
+    qcomScmSetRawX5ForTest(&FakeRawX5, &x5);
+
+    dest[0].vmid = QCOM_SCM_VMID_HLOS;
+    dest[0].perm = QCOM_SCM_PERM_RW;
+    dest[1].vmid = QCOM_SCM_VMID_SSC_Q6;
+    dest[1].perm = QCOM_SCM_PERM_RW;
+
+    rc = qcomScmAssignMem(memPa, memSize, scratchPa, base, QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                          QCOM_SCM_VMID_HLOS, dest, 2u, &result);
+    CHECK_EQI(0, rc);
+    CHECK_EQ(512u, QCOM_SCM_ASSIGN_SCRATCH_BYTES); /* 64 + 64 + 64 + 8 x 24 = 384 <= 512 */
+    CHECK_EQ(1u, x5.calls);
+    CHECK_EQ(0x42000C16ull, x5.lastFn);
+    CHECK_EQ(0x1117ull, x5.lastArginfo);
+    CHECK_EQ(scratchPa + 0x80u, x5.lastA0);   /* mem_map array (x2) */
+    CHECK_EQ(16ull, x5.lastA1);               /* its byte count (x3) */
+    CHECK_EQ(scratchPa + 0x40u, x5.lastA2);   /* the source VM list (x4) */
+    CHECK_EQ(scratchPa, x5.lastA3X5);         /* the extended argument block (x5) */
+    CHECK_EQ(0ull, x5.lastX6);
+    CHECK(x5.rawSawIrqOff);                   /* one instruction, interrupts masked */
+    CHECK_EQ(0u, fake.irqOffSleeps);
+
+    /* ext: { 4, the dest array address, dest bytes, 0 }. */
+    CHECK_EQ(4ull, Read64(base + 0x00u));
+    CHECK_EQ(scratchPa + 0xC0u, Read64(base + 0x08u));
+    CHECK_EQ(48ull, Read64(base + 0x10u));
+    CHECK_EQ(0ull, Read64(base + 0x18u));
+    /* src: the owner we are handing the pages over from. */
+    CHECK_EQ((unsigned long long)QCOM_SCM_VMID_HLOS, Read32(base + 0x40u));
+    /* mem_map: exactly the pool the engine allocated. */
+    CHECK_EQ(memPa, Read64(base + 0x80u));
+    CHECK_EQ(memSize, Read64(base + 0x88u));
+    /* dest[0] = HLOS RW, dest[1] = SSC_Q6 RW, both 24 bytes wide, ctx fields zero. */
+    CHECK_EQ((unsigned long long)QCOM_SCM_VMID_HLOS, Read32(base + 0xC0u));
+    CHECK_EQ((unsigned long long)QCOM_SCM_PERM_RW, Read32(base + 0xC4u));
+    CHECK_EQ(0ull, Read64(base + 0xC8u));
+    CHECK_EQ(0ull, Read32(base + 0xD0u));
+    CHECK_EQ(0ull, Read32(base + 0xD4u));
+    CHECK_EQ((unsigned long long)QCOM_SCM_VMID_SSC_Q6, Read32(base + 0xD8u));
+    CHECK_EQ((unsigned long long)QCOM_SCM_PERM_RW, Read32(base + 0xDCu));
+    CHECK_EQ(0ull, Read64(base + 0xE0u));
+    CHECK_EQ(0ull, Read32(base + 0xE8u));
+    CHECK_EQ(0ull, Read32(base + 0xECu));
+
+    /* An INTERRUPTED call is resumed with x0 = 1 and the x6 the monitor handed back. */
+    x5.Reset();
+    x5.status[0] = QCOM_SCM_INTERRUPTED;
+    x5.status[1] = 0;
+    x5.value[0] = 0x1234u;
+    x5.scriptCount = 2;
+    rc = qcomScmAssignMem(memPa, memSize, scratchPa, base, QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                          QCOM_SCM_VMID_HLOS, dest, 2u, &result);
+    CHECK_EQI(0, rc);
+    CHECK_EQ(2u, x5.calls);
+    CHECK_EQ(1u, result.resumes);
+    CHECK_EQ(0x7700ull + 1ull, x5.lastX6);            /* resumed with the returned x6 */
+    CHECK_EQ(0x1ull, x5.lastFn);                      /* ... as x0 = 1 */
+    CHECK_EQ(0x42000C16ull, x5.firstFn);              /* the first call used the real fn */
+
+    /* V2_EBUSY backs off 30 ms with interrupts ENABLED, then retries the real function id. */
+    x5.Reset();
+    x5.status[0] = QCOM_SCM_V2_EBUSY;
+    x5.status[1] = 0;
+    x5.scriptCount = 2;
+    fake.Reset();
+    rc = qcomScmAssignMem(memPa, memSize, scratchPa, base, QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                          QCOM_SCM_VMID_HLOS, dest, 2u, &result);
+    CHECK_EQI(0, rc);
+    CHECK_EQ(1u, fake.irqOnSleeps);
+    CHECK_EQ(30u, fake.lastSleepMs);
+    CHECK_EQI(1, static_cast<int>(result.busyRetries));
+    CHECK_EQ(2u, x5.calls);
+
+    /* A refused assign is EFAIL, and the raw status/value are kept for the log line. */
+    x5.Reset();
+    x5.status[0] = 2;
+    rc = qcomScmAssignMem(memPa, memSize, scratchPa, base, QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                          QCOM_SCM_VMID_HLOS, dest, 2u, &result);
+    CHECK_EQI(QCOM_SCM_EFAIL, rc);
+    CHECK_EQI(2, static_cast<int>(result.status));
+    x5.Reset();
+    x5.value[0] = 0x99u;   /* x0 == 0 but a non-zero x1 is still a failure */
+    rc = qcomScmAssignMem(memPa, memSize, scratchPa, base, QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                          QCOM_SCM_VMID_HLOS, dest, 2u, &result);
+    CHECK_EQI(QCOM_SCM_EFAIL, rc);
+    CHECK_EQ(0x99ull, result.value);
+
+    /* Every argument rule, and none of them may reach the monitor. */
+    x5.Reset();
+    CHECK_EQI(QCOM_SCM_EBADARG, qcomScmAssignMem(memPa, 0u, scratchPa, base,
+                                                 QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                                                 QCOM_SCM_VMID_HLOS, dest, 2u, &result));
+    CHECK_EQI(QCOM_SCM_EBADARG, qcomScmAssignMem(memPa + 4u, memSize, scratchPa, base,
+                                                 QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                                                 QCOM_SCM_VMID_HLOS, dest, 2u, &result));
+    CHECK_EQI(QCOM_SCM_EBADARG, qcomScmAssignMem(memPa, memSize + 1u, scratchPa, base,
+                                                 QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                                                 QCOM_SCM_VMID_HLOS, dest, 2u, &result));
+    CHECK_EQI(QCOM_SCM_EBADARG, qcomScmAssignMem(memPa, memSize, scratchPa, nullptr,
+                                                 QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                                                 QCOM_SCM_VMID_HLOS, dest, 2u, &result));
+    CHECK_EQI(QCOM_SCM_EBADARG, qcomScmAssignMem(memPa, memSize, scratchPa, base, 256u,
+                                                 QCOM_SCM_VMID_HLOS, dest, 2u, &result));
+    CHECK_EQI(QCOM_SCM_EBADARG, qcomScmAssignMem(memPa, memSize, scratchPa + 8u, base,
+                                                 QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                                                 QCOM_SCM_VMID_HLOS, dest, 2u, &result));
+    CHECK_EQI(QCOM_SCM_EBADARG, qcomScmAssignMem(memPa, memSize, scratchPa, base,
+                                                 QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                                                 QCOM_SCM_VMID_HLOS, nullptr, 2u, &result));
+    CHECK_EQI(QCOM_SCM_EBADARG, qcomScmAssignMem(memPa, memSize, scratchPa, base,
+                                                 QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                                                 QCOM_SCM_VMID_HLOS, dest, 0u, &result));
+    CHECK_EQI(QCOM_SCM_EBADARG, qcomScmAssignMem(memPa, memSize, scratchPa, base,
+                                                 QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                                                 QCOM_SCM_VMID_HLOS, dest, 9u, &result));
+    {
+        /* Unsorted and duplicate VM lists are argument errors, not something to sort for the
+         * caller: the monitor walks the table in order. */
+        QcomScmVmPerm bad[2];
+
+        bad[0].vmid = QCOM_SCM_VMID_SSC_Q6;
+        bad[0].perm = QCOM_SCM_PERM_RW;
+        bad[1].vmid = QCOM_SCM_VMID_HLOS;
+        bad[1].perm = QCOM_SCM_PERM_RW;
+        CHECK_EQI(QCOM_SCM_EBADARG, qcomScmAssignMem(memPa, memSize, scratchPa, base,
+                                                     QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                                                     QCOM_SCM_VMID_HLOS, bad, 2u, &result));
+        bad[0].vmid = QCOM_SCM_VMID_HLOS;
+        bad[1].vmid = QCOM_SCM_VMID_HLOS;
+        CHECK_EQI(QCOM_SCM_EBADARG, qcomScmAssignMem(memPa, memSize, scratchPa, base,
+                                                     QCOM_SCM_ASSIGN_SCRATCH_BYTES,
+                                                     QCOM_SCM_VMID_HLOS, bad, 2u, &result));
+    }
+    CHECK_EQ(0u, x5.calls);   /* not one rejected argument reached the secure monitor */
+
+    qcomScmSetRawX5ForTest(nullptr, nullptr);
+    CHECK_EQ(0, qcomScmSetOpsForTest(nullptr));
 }
 
 void TestMdtElf32Split()
@@ -1520,6 +1762,7 @@ int main()
     TestScmBusyBackoffKeepsInterruptsOn();
     TestScmSerialisesCallers();
     TestScmPasWrappers();
+    TestScmAssignMem();
 
     TestMdtElf32Split();
     TestMdtElf64();

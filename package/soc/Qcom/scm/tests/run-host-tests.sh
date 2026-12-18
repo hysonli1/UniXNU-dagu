@@ -199,6 +199,7 @@ if command -v nm >/dev/null 2>&1; then
     done
     for SYMBOL in _qcomScmCall _qcomScmBusyState _qcomScmPasInitImage _qcomScmPasMemSetup \
                   _qcomScmPasAuthAndReset _qcomScmPasShutdown _qcomScmPasIsSupported \
+                  _qcomScmCallX5 _qcomScmAssignMem _qcomScmSetRawX5ForTest \
                   _qcomPasLoad _qcomPasShutdown _qcomPasStatusName \
                   _qcom_mdt_parse _qcom_mdt_parse_buffer _qcom_mdt_metadata \
                   _qcom_mdt_metadata_buffer _qcom_mdt_piece_layout _qcom_mdt_check_carveout \

@@ -304,10 +304,21 @@ static INT32 fat_scan_chunk(DaguFatLfn *lfn, const UINT8 *buf, BYTES bytes,
     return DaguFatOk;
 }
 
+/* The directory walk's read window.
+ *
+ * This used to be DAGU_FAT_BLOCK_BYTES (4096), which put a 4 KiB buffer on the kernel stack of
+ * every firmware load: fat_scan_dir() -> fat_read_bytes() nested two of them for 8,592 B, and
+ * together with the PAS/GLINK frames that is what overflowed the 16 KiB XNU thread stack during
+ * `step 6: qcomPasLoad()`. 512 bytes is still 16 directory entries per read (a multiple of the
+ * 32-byte entry, so no entry ever straddles a window) and it leaves the nested pair at ~4.7 KiB.
+ * Nothing here is global or stateful: fat_scan_dir() stays a pure, reentrant function, which is
+ * what lets ADSP, SLPI and the UFS probe all share it. */
+#define DIR_SCAN_CHUNK_BYTES 512u
+
 static INT32 fat_scan_dir(const DaguFatVolume *vol, UINT8 is_root, UINT32 dir_cluster,
                           DaguFatEntryFn visit, void *context)
 {
-    UINT8 page[DAGU_FAT_BLOCK_BYTES];
+    UINT8 page[DIR_SCAN_CHUNK_BYTES];
     DaguFatLfn lfn;
     UINT8 stop = 0u, end = 0u;
 
@@ -317,7 +328,7 @@ static INT32 fat_scan_dir(const DaguFatVolume *vol, UINT8 is_root, UINT32 dir_cl
         UINT32 rem = vol->root_size_bytes;
 
         while (rem && !end && !stop) {
-            UINT32 take = (rem > DAGU_FAT_BLOCK_BYTES) ? DAGU_FAT_BLOCK_BYTES : rem;
+            UINT32 take = (rem > DIR_SCAN_CHUNK_BYTES) ? DIR_SCAN_CHUNK_BYTES : rem;
             INT32 rc = fat_read_bytes(vol, pos, page, take);
             if (rc != DaguFatOk) {
                 return rc;
@@ -345,7 +356,7 @@ static INT32 fat_scan_dir(const DaguFatVolume *vol, UINT8 is_root, UINT32 dir_cl
             pos = fat_cluster_offset(vol, cluster);
             rem = vol->cluster_bytes;
             while (rem && !end && !stop) {
-                UINT32 take = (rem > DAGU_FAT_BLOCK_BYTES) ? DAGU_FAT_BLOCK_BYTES : rem;
+                UINT32 take = (rem > DIR_SCAN_CHUNK_BYTES) ? DIR_SCAN_CHUNK_BYTES : rem;
                 INT32 rc = fat_read_bytes(vol, pos, page, take);
                 if (rc != DaguFatOk) {
                     return rc;

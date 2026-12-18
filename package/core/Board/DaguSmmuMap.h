@@ -111,6 +111,15 @@ extern "C" {
 #define DAGU_BOARD_SMMU_SID_VENUS_SEC_NON_PIXEL ((UINT16)0x2104u) /* fdt.dts:37638 VMID 0x0B */
 #define DAGU_BOARD_SMMU_MASK_VENUS_SEC_NON_PIXEL ((UINT16)0x0400u)
 
+/* SLPI FastRPC compute context banks: fdt.dts:7532-7557, compute-cb13/cb14/cb15 with label
+ * "sdsprpc-smd" and iommus = <0x47 0x541|0x542|0x543 0x00> (third cell = SMR mask 0).
+ * The sensor DSP's FastRPC sink addresses these banks itself, so XNU installs the shared
+ * bypass route only and never translates for them (QcomFastRpc.h is the wire format). */
+#define DAGU_BOARD_SMMU_SID_SLPI_FASTRPC_CB13   ((UINT16)0x0541u) /* fdt.dts:7532-7557 */
+#define DAGU_BOARD_SMMU_SID_SLPI_FASTRPC_CB14   ((UINT16)0x0542u)
+#define DAGU_BOARD_SMMU_SID_SLPI_FASTRPC_CB15   ((UINT16)0x0543u)
+#define DAGU_BOARD_SMMU_MASK_SLPI_FASTRPC       ((UINT16)0x0000u)
+
 /* Separate GPU SMMU Controller (NOT on Apps SMMU; fdt.dts:11810 kgsl-smmu@3da0000). */
 #define DAGU_BOARD_GPU_SMMU_BASE                0x03DA0000ULL
 #define DAGU_BOARD_GPU_SMMU_SIZE                ((UINT32)0x00010000u)
@@ -158,10 +167,10 @@ static inline BOOL daguBoardSmmuStreamsOverlap(UINT16 sidA, UINT16 maskA, UINT16
 }
 
 /* ============================================================================================
- * 3. Apps SMMU (0x15000000) Master Stream Truth Table (20 Disjoint Entries)
+ * 3. Apps SMMU (0x15000000) Master Stream Truth Table (23 Disjoint Entries)
  * ============================================================================================ */
 
-#define DAGU_BOARD_APPS_SMMU_STREAM_COUNT 20u
+#define DAGU_BOARD_APPS_SMMU_STREAM_COUNT 23u
 
 DAGU_BOARD_SMMU_CONSTEXPR DaguBoardSmmuStream
     kDaguAppsSmmuStreams[DAGU_BOARD_APPS_SMMU_STREAM_COUNT] = {
@@ -220,6 +229,19 @@ DAGU_BOARD_SMMU_CONSTEXPR DaguBoardSmmuStream
         { "venus_sec_non_pixel", "video-sec", DAGU_BOARD_SMMU_SID_VENUS_SEC_NON_PIXEL,
           DAGU_BOARD_SMMU_MASK_VENUS_SEC_NON_PIXEL, DAGU_BOARD_SMMU_PROTECTED,
           DAGU_BOARD_APPS_SMMU_ACTLR_DPU_VENUS, 36u, 0x01000000ULL, 0x25800000ULL, TRUE, TRUE },
+
+        /* SLPI FastRPC compute-cb13..15 (fdt.dts:7532-7557): bypass, mask 0, exactly as the DT
+         * declares them. Not protectedStream (the FastRPC sink owns them, but they are ordinary
+         * shared-bypass streams) and not immutable (not TZ/UEFI-owned firmware SIDs). */
+        { "slpi_fastrpc_cb13", "slpi-fastrpc", DAGU_BOARD_SMMU_SID_SLPI_FASTRPC_CB13,
+          DAGU_BOARD_SMMU_MASK_SLPI_FASTRPC, DAGU_BOARD_SMMU_BYPASS, 0u, 36u, 0ULL, 0ULL, FALSE,
+          FALSE },
+        { "slpi_fastrpc_cb14", "slpi-fastrpc", DAGU_BOARD_SMMU_SID_SLPI_FASTRPC_CB14,
+          DAGU_BOARD_SMMU_MASK_SLPI_FASTRPC, DAGU_BOARD_SMMU_BYPASS, 0u, 36u, 0ULL, 0ULL, FALSE,
+          FALSE },
+        { "slpi_fastrpc_cb15", "slpi-fastrpc", DAGU_BOARD_SMMU_SID_SLPI_FASTRPC_CB15,
+          DAGU_BOARD_SMMU_MASK_SLPI_FASTRPC, DAGU_BOARD_SMMU_BYPASS, 0u, 36u, 0ULL, 0ULL, FALSE,
+          FALSE },
     };
 
 /* Exact 17-entry firmware protection list mirrored by UsbDagu and Audio (DaguUsbCdc.cpp:816-821,

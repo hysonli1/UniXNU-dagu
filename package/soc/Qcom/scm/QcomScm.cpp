@@ -96,8 +96,40 @@ static void ScmKernelIrqRestore(void *context, BOOL previous)
     ml_set_interrupts_enabled((boolean_t)previous);
 }
 
+/* The MP-assign register move: identical to ScmKernelRawSmc except that x5 carries the extended
+ * argument page instead of zero (qcom_scm-smc.c: x2..x4 = args[0..2], x5 = ext_args_pa). One
+ * `smc #0`, same clobber list, same one-instruction interrupt window. */
+static INT64 ScmKernelRawSmcX5(void *context, UINT64 fn, UINT64 arginfo, UINT64 a0, UINT64 a1,
+                               UINT64 a2, UINT64 a3_x5, UINT64 x6, UINT64 *x1Out, UINT64 *x6Out)
+{
+    register UINT64 r0 __asm__("x0") = fn;
+    register UINT64 r1 __asm__("x1") = arginfo;
+    register UINT64 r2 __asm__("x2") = a0;
+    register UINT64 r3 __asm__("x3") = a1;
+    register UINT64 r4 __asm__("x4") = a2;
+    register UINT64 r5 __asm__("x5") = a3_x5;
+    register UINT64 r6 __asm__("x6") = x6;
+    register UINT64 r7 __asm__("x7") = 0u;
+
+    (void)context;
+    __asm__ volatile("smc #0"
+                     : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6),
+                       "+r"(r7)
+                     :
+                     : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+                       "memory");
+    if (x1Out) {
+        *x1Out = r1;
+    }
+    if (x6Out) {
+        *x6Out = r6;
+    }
+    return (INT64)r0;
+}
+
 static const QcomScmOps kScmDefaultOps = {&ScmKernelRawSmc, &ScmKernelSleep, &ScmKernelIrqDisable,
                                           &ScmKernelIrqRestore, nullptr};
+static const QcomScmRawX5Fn kScmDefaultRawX5 = &ScmKernelRawSmcX5;
 #else
 /* A host build has no secure monitor. Saying so is better than a silent zero that looks like a
  * successful call: every test injects its own table through qcomScmSetOpsForTest(). */
@@ -138,8 +170,29 @@ static void ScmHostIrqRestore(void *context, BOOL previous)
     (void)previous;
 }
 
+static INT64 ScmHostRawSmcX5(void *context, UINT64 fn, UINT64 arginfo, UINT64 a0, UINT64 a1,
+                             UINT64 a2, UINT64 a3_x5, UINT64 x6, UINT64 *x1Out, UINT64 *x6Out)
+{
+    (void)context;
+    (void)fn;
+    (void)arginfo;
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    (void)a3_x5;
+    (void)x6;
+    if (x1Out) {
+        *x1Out = 0u;
+    }
+    if (x6Out) {
+        *x6Out = 0u;
+    }
+    return (INT64)QCOM_SCM_ENODEV;
+}
+
 static const QcomScmOps kScmDefaultOps = {&ScmHostRawSmc, &ScmHostSleep, &ScmHostIrqDisable,
                                           &ScmHostIrqRestore, nullptr};
+static const QcomScmRawX5Fn kScmDefaultRawX5 = &ScmHostRawSmcX5;
 #endif
 
 static const QcomScmOps *ScmOps(void)
@@ -291,6 +344,228 @@ INT32 qcomScmCall(UINT32 svc, UINT32 cmd, UINT32 arginfo, const UINT64 *args, UI
 
     ScmUnlock();
     return 0;
+}
+
+/* ---- the x5 transport and the MP assign ---------------------------------------------------- */
+
+/* Injected backend for qcomScmCallX5() (test only; NULL means the build's default). */
+static QcomScmRawX5Fn g_scmRawX5;
+static void *g_scmRawX5Context;
+static volatile UINT32 g_scmRawX5Set;
+
+VOID qcomScmSetRawX5ForTest(QcomScmRawX5Fn fn, void *context)
+{
+    __atomic_store_n(&g_scmRawX5, fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_scmRawX5Context, context, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_scmRawX5Set, fn ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+static QcomScmRawX5Fn ScmRawX5(void **contextOut)
+{
+    if (__atomic_load_n(&g_scmRawX5Set, __ATOMIC_ACQUIRE) != 0u) {
+        *contextOut = __atomic_load_n(&g_scmRawX5Context, __ATOMIC_ACQUIRE);
+        return __atomic_load_n(&g_scmRawX5, __ATOMIC_ACQUIRE);
+    }
+    *contextOut = nullptr;
+    return kScmDefaultRawX5;
+}
+
+/* Byte-wise little-endian stores: the monitor reads these arrays through its own mapping on a
+ * little-endian ARM part, and writing them field by field keeps the layout independent of any
+ * struct padding this compiler might choose. */
+static void ScmPut32(UINT8 *p, UINT32 v)
+{
+    p[0] = (UINT8)(v & 0xffu);
+    p[1] = (UINT8)((v >> 8) & 0xffu);
+    p[2] = (UINT8)((v >> 16) & 0xffu);
+    p[3] = (UINT8)((v >> 24) & 0xffu);
+}
+
+static void ScmPut64(UINT8 *p, UINT64 v)
+{
+    ScmPut32(p, (UINT32)(v & 0xffffffffull));
+    ScmPut32(p + 4, (UINT32)((v >> 32) & 0xffffffffull));
+}
+
+static void ScmZero(UINT8 *p, UINT32 n)
+{
+    for (UINT32 i = 0u; i < n; ++i) {
+        p[i] = 0u;
+    }
+}
+
+INT32 qcomScmCallX5(UINT32 svc, UINT32 cmd, UINT32 arginfo, UINT64 a0, UINT64 a1, UINT64 a2,
+                    UINT64 a3_x5, QcomScmResult *result)
+{
+    const QcomScmOps *ops;
+    QcomScmResult local = {0, 0u, 0u, 0u};
+    const UINT64 fn = (UINT64)QcomScmFn(svc, cmd);
+    QcomScmRawX5Fn raw;
+    void *rawContext = nullptr;
+    UINT64 first = fn;
+    UINT64 x6 = 0u;
+    UINT32 busy = 0u;
+    INT32 rc;
+
+    if (!result) {
+        result = &local;
+    }
+    result->status = 0;
+    result->value = 0u;
+    result->resumes = 0u;
+    result->busyRetries = 0u;
+
+    ops = ScmOps();
+    rc = ScmLockAcquire(ops);
+    if (rc != 0) {
+        return rc;
+    }
+    raw = ScmRawX5(&rawContext);
+
+    for (;;) {
+        const BOOL wasEnabled = ops->irqDisable(ops->context);
+        INT64 status = (INT64)QCOM_SCM_ENODEV;
+        UINT64 value = 0u;
+        UINT32 resume = 0u;
+
+        for (;;) {
+            UINT64 x1Out = 0u;
+            UINT64 x6Out = 0u;
+
+            status = raw(rawContext, first, (UINT64)arginfo, a0, a1, a2, a3_x5, x6, &x1Out,
+                         &x6Out);
+            if (status == (INT64)QCOM_SCM_INTERRUPTED) {
+                if (++resume > QCOM_SCM_RESUME_LIMIT) {
+                    status = (INT64)QCOM_SCM_ETIMEDOUT;
+                    break;
+                }
+                first = (UINT64)QCOM_SCM_INTERRUPTED;
+                x6 = x6Out;
+                continue;
+            }
+            value = x1Out;
+            break;
+        }
+        ops->irqRestore(ops->context, wasEnabled);
+
+        result->resumes += resume;
+        if (status == (INT64)QCOM_SCM_V2_EBUSY && busy < QCOM_SCM_BUSY_LIMIT) {
+            ++busy;
+            first = fn;
+            x6 = 0u;
+            ops->sleepMs(ops->context, QCOM_SCM_BUSY_DELAY_MS); /* interrupts are back on */
+            continue;
+        }
+        result->status = status;
+        result->value = value;
+        result->busyRetries = busy;
+        break;
+    }
+
+    ScmUnlock();
+    return 0;
+}
+
+#ifdef DAGU_QCOM_SCM_KERNEL
+/* Push the scratch page to the point of coherency: EL2/EL3 read it through its physical
+ * address, so a dirty line still sitting in this core's cache would be read as stale zeros and
+ * the monitor would assign the wrong pages (or refuse). CTR_EL0 gives the line size. */
+static void ScmCleanToPoc(const void *va, UINT32 bytes)
+{
+    UINT64 ctr = 0u;
+    UINTN line;
+    ADDRESS start;
+    ADDRESS end;
+    ADDRESS at;
+
+    if (!va || bytes == 0u) {
+        return;
+    }
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    line = (UINTN)(4u) << ((UINT32)(ctr >> 16) & 15u);
+    start = PTR_TO_ADDR(va) & ~(ADDRESS)(line - 1u);
+    end = PTR_TO_ADDR(va) + bytes;
+    for (at = start; at < end; at += line) {
+        __asm__ volatile("dc cvac, %0" ::"r"(at) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+#endif
+
+INT32 qcomScmAssignMem(UINT64 memPa, UINT64 memSize, UINT64 scratchPa, VOID *scratchVa,
+                       UINT32 scratchSize, UINT32 srcVmid, const QcomScmVmPerm *destVms,
+                       UINT32 destCount, QcomScmResult *result)
+{
+    QcomScmResult local = {0, 0u, 0u, 0u};
+    UINT8 *base = (UINT8 *)scratchVa;
+    const UINT64 extPa = scratchPa;
+    const UINT64 srcPa = scratchPa + 0x40u;
+    const UINT64 memMapPa = scratchPa + 0x80u;
+    const UINT64 destPa = scratchPa + 0xC0u;
+    const UINT32 kDestBytes = 24u;   /* { u32 vmid, u32 perm, u64 ctx, u32 ctxSize, u32 pad } */
+    UINT32 i;
+
+    if (!result) {
+        result = &local;
+    }
+    result->status = 0;
+    result->value = 0u;
+    result->resumes = 0u;
+    result->busyRetries = 0u;
+
+    /* Everything the monitor dereferences must be a full page, page aligned, and the
+     * descriptor page itself 64-byte aligned (the monitor's own cache maintenance assumes it). */
+    if (memSize == 0u) return QCOM_SCM_EBADARG;
+    if ((memPa & 0xfffull) != 0ull || (memSize & 0xfffull) != 0ull) return QCOM_SCM_EBADARG;
+    if (scratchVa == nullptr) return QCOM_SCM_EBADARG;
+    if (scratchSize < QCOM_SCM_ASSIGN_SCRATCH_BYTES) return QCOM_SCM_EBADARG;
+    if ((scratchPa & 0x3full) != 0ull) return QCOM_SCM_EBADARG;
+    if (destVms == nullptr || destCount == 0u || destCount > 8u) return QCOM_SCM_EBADARG;
+    /* The monitor walks dest[] as a table: an unsorted or duplicate list is an argument error,
+     * not something to "fix up" silently (Linux rejects it the same way). */
+    for (i = 1u; i < destCount; ++i) {
+        if (destVms[i - 1u].vmid >= destVms[i].vmid) return QCOM_SCM_EBADARG;
+    }
+
+    ScmZero(base, QCOM_SCM_ASSIGN_SCRATCH_BYTES);
+
+    /* +0x000: the extended-argument block: { count, dest array address, dest array bytes, 0 } */
+    ScmPut64(base + 0x00u, 4ull);
+    ScmPut64(base + 0x08u, destPa);
+    ScmPut64(base + 0x10u, (UINT64)destCount * (UINT64)kDestBytes);
+    ScmPut64(base + 0x18u, 0ull);
+    /* +0x040: the source VM list (one entry, 4 bytes). */
+    ScmPut32(base + 0x40u, srcVmid);
+    /* +0x080: the memory being shared: { address, size }. */
+    ScmPut64(base + 0x80u, memPa);
+    ScmPut64(base + 0x88u, memSize);
+    /* +0x0C0: the destination table, 24 bytes per entry. */
+    for (i = 0u; i < destCount; ++i) {
+        UINT8 *d = base + 0xC0u + (UINTN)i * (UINTN)kDestBytes;
+        ScmPut32(d + 0x00u, destVms[i].vmid);
+        ScmPut32(d + 0x04u, destVms[i].perm);
+        ScmPut64(d + 0x08u, 0ull); /* ctx: unused by this monitor */
+        ScmPut32(d + 0x10u, 0u);   /* ctxSize */
+        ScmPut32(d + 0x14u, 0u);   /* unused */
+    }
+
+#ifdef DAGU_QCOM_SCM_KERNEL
+    /* One clean after the whole descriptor page is written, before the monitor reads it. */
+    ScmCleanToPoc(base, QCOM_SCM_ASSIGN_SCRATCH_BYTES);
+#endif
+
+    {
+        const INT32 rc = qcomScmCallX5(
+            QCOM_SCM_SVC_MP, QCOM_SCM_MP_ASSIGN,
+            QcomScmArgs7(7u, QCOM_SCM_RO, QCOM_SCM_VAL, QCOM_SCM_RO, QCOM_SCM_VAL, QCOM_SCM_RO,
+                         QCOM_SCM_VAL, QCOM_SCM_VAL),
+            memMapPa, 16ull, srcPa, extPa, result);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    /* Same success rule as the PAS wrappers: x0 and x1 both zero. */
+    return (result->status == 0 && result->value == 0u) ? 0 : QCOM_SCM_EFAIL;
 }
 
 /* ---- PAS wrappers -------------------------------------------------------------------------- */

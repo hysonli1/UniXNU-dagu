@@ -9,13 +9,15 @@
  *        - LPASS LPI TLMM pins (3 active SWR pins): zero collisions, OE==FALSE, disjoint from DMIC
  *        - Active QUPv3 SEs (8 SEs): zero overlapping MMIO windows, unique GCC vote bits & SPIs
  *        - I2C slave devices (8 devices): valid 7-bit addresses, zero duplicate (seBase, addr7)
- *        - Apps SMMU streams (20 entries): zero ((a.sid ^ b.sid) & ~(a.mask | b.mask)) overlaps,
+ *        - Apps SMMU streams (23 entries): zero ((a.sid ^ b.sid) & ~(a.mask | b.mask)) overlaps,
  *          all 17 firmware-protected SIDs covered, ADSP mask==0, UFS 0x00E0 bypass, PCIe0 0x1C01
- *          translate, DPU/Venus ACTLR==0x103; GPU SMMU (4 entries) separate at 0x03DA0000
+ *          translate, DPU/Venus ACTLR==0x103, SLPI FastRPC 0x0541/0x0542/0x0543 bypass with
+ *          mask==0 and neither protectedStream nor immutable; GPU SMMU (4 entries) separate at
+ *          0x03DA0000
  *        - PAS regions (3 loaders): unique PAS IDs, disjoint carveouts below Bank 1 DRAM,
  *          bit-for-bit policy match with package/soc/Qcom/scm/QcomPas.cpp
  *        - SPMI peripherals (9 entries): valid PPID formula/range, zero duplicates
- *        - RPMh rails (16 entries): valid <=8-byte names, unique (client, rail), disjoint VRM rails
+ *        - RPMh rails (18 entries): valid <=8-byte names, unique (client, rail), disjoint VRM rails
  *        - Reserved memory (9 regions): 4 KiB-aligned, strictly sorted, disjoint, < 0xC0000000
  *
  * Compiled under -std=c++20 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fsanitize=address,undefined.
@@ -651,7 +653,7 @@ void TestSmmuMap()
           "overlap predicate detects Venus NS covering 0x2500");
 
     const UINT32 nApps = (UINT32)ARRAY_SIZE(kDaguAppsSmmuStreams);
-    CheckU32(nApps, DAGU_BOARD_APPS_SMMU_STREAM_COUNT, "kDaguAppsSmmuStreams count == 20");
+    CheckU32(nApps, DAGU_BOARD_APPS_SMMU_STREAM_COUNT, "kDaguAppsSmmuStreams count == 23");
     Check(nApps <= DAGU_BOARD_APPS_SMMU_NUM_SMRG, "Apps SMMU streams fit inside 87 SMR groups");
 
     for (UINT32 i = 0u; i < nApps; ++i) {
@@ -721,6 +723,45 @@ void TestSmmuMap()
     Check(venus != nullptr && venus->sid == 0x2100u && venus->mask == 0x0400u &&
               venus->mode == DAGU_BOARD_SMMU_TRANSLATE && venus->actlr == 0x0103u,
           "Venus NS is 0x2100 mask 0x0400 Translate ACTLR=0x103");
+
+    /* SLPI FastRPC compute-cb13..15 (fdt.dts:7532-7557, label "sdsprpc-smd", iommus mask 00):
+     * bypass with an exact (mask 0) match, neither protectedStream nor immutable, and each SID
+     * owns exactly one table row so no other stream can double-match it. */
+    CheckU32(DAGU_BOARD_SMMU_SID_SLPI_FASTRPC_CB13, 0x0541u, "SLPI FastRPC cb13 SID macro 0x541");
+    CheckU32(DAGU_BOARD_SMMU_SID_SLPI_FASTRPC_CB14, 0x0542u, "SLPI FastRPC cb14 SID macro 0x542");
+    CheckU32(DAGU_BOARD_SMMU_SID_SLPI_FASTRPC_CB15, 0x0543u, "SLPI FastRPC cb15 SID macro 0x543");
+    CheckU32(DAGU_BOARD_SMMU_MASK_SLPI_FASTRPC, 0u, "SLPI FastRPC SMR mask macro is 0");
+
+    const CHAR8 *const kSlpiNames[3] = { "slpi_fastrpc_cb13", "slpi_fastrpc_cb14",
+                                         "slpi_fastrpc_cb15" };
+    const UINT16 kSlpiSids[3] = { 0x0541u, 0x0542u, 0x0543u };
+    for (UINT32 i = 0u; i < 3u; ++i) {
+        const DaguBoardSmmuStream *slpi = FindAppsSmmuByName(kSlpiNames[i]);
+        Check(slpi != nullptr, "SLPI FastRPC compute-cb stream present in kDaguAppsSmmuStreams");
+        if (slpi != nullptr) {
+            CheckU32(slpi->sid, kSlpiSids[i], "SLPI FastRPC SID matches fdt.dts:7532-7557");
+            CheckU32(slpi->mask, 0u, "SLPI FastRPC SMR mask == 0 (exact stream match)");
+            CheckU32((UINT32)slpi->mode, (UINT32)DAGU_BOARD_SMMU_BYPASS,
+                     "SLPI FastRPC stream is Bypass");
+            CheckU32(slpi->actlr, 0u, "SLPI FastRPC stream needs no CBn_ACTLR");
+            CheckU32(slpi->oasBits, 36u, "SLPI FastRPC stream OAS == 36 bits");
+            CheckU64(slpi->iovaBase, 0ULL, "SLPI FastRPC stream has no Stage-1 IOVA base");
+            CheckU64(slpi->iovaLimit, 0ULL, "SLPI FastRPC stream has no Stage-1 IOVA limit");
+            Check(slpi->protectedStream == FALSE, "SLPI FastRPC stream is not protectedStream");
+            Check(slpi->immutable == FALSE, "SLPI FastRPC stream is not immutable/TZ-owned");
+        }
+        /* Each SID must match exactly one row -- its own -- and no protected row at all. */
+        UINT32 slpiHits = 0u;
+        for (UINT32 j = 0u; j < nApps; ++j) {
+            if (daguBoardSmmuStreamsOverlap(kSlpiSids[i], 0u, kDaguAppsSmmuStreams[j].sid,
+                                            kDaguAppsSmmuStreams[j].mask)) {
+                slpiHits++;
+                Check(kDaguAppsSmmuStreams[j].protectedStream == FALSE,
+                      "SLPI FastRPC SID is never claimed by a protectedStream row");
+            }
+        }
+        CheckU32(slpiHits, 1u, "SLPI FastRPC SID matches exactly one Apps SMMU table entry");
+    }
 
     /* Every one of the 17 firmware-protected SIDs must match exactly 1 protectedStream==TRUE row. */
     for (UINT32 p = 0u; p < ARRAY_SIZE(kDaguAppsSmmuProtectedSids); ++p) {
@@ -871,7 +912,8 @@ void TestPowerMap()
 
     /* ---- 5b. RPMh Rails & Clients ---- */
     const UINT32 nRails = (UINT32)ARRAY_SIZE(kDaguRpmhRails);
-    CheckU32(nRails, DAGU_BOARD_RPMH_RAIL_COUNT, "kDaguRpmhRails count == 16");
+    CheckU32(nRails, DAGU_BOARD_RPMH_RAIL_COUNT, "kDaguRpmhRails count == 18");
+    CheckU32(DAGU_BOARD_RPMH_CLIENT_COUNT, 7u, "RPMh client columns == 7 (USB..SLPI)");
     for (UINT32 i = 0u; i < nRails; ++i) {
         const DaguBoardRpmhRail &r = kDaguRpmhRails[i];
         Check(r.resourceName != nullptr, "RPMh rail name non-null");
@@ -922,6 +964,21 @@ void TestPowerMap()
     Check(lmx != nullptr && lmx->minValue == DAGU_AUDIO_TURBO_LEVEL &&
               lmx->maxValue == DAGU_AUDIO_TURBO_LEVEL,
           "ADSP lmx.lvl == DAGU_AUDIO_TURBO_LEVEL (384)");
+
+    /* S3-1: the sensor DSP (PAS 12) votes the same two rails TURBO on its own client column,
+     * so ClearClientVotes(kSlpi) cannot lower the ADSP's standing request. */
+    const DaguBoardRpmhRail *slpiLcx = FindRpmhRail(DAGU_BOARD_RPMH_CLIENT_SLPI, "lcx.lvl");
+    const DaguBoardRpmhRail *slpiLmx = FindRpmhRail(DAGU_BOARD_RPMH_CLIENT_SLPI, "lmx.lvl");
+    Check(slpiLcx != nullptr && slpiLcx->kind == DAGU_BOARD_RPMH_RAIL_ARC &&
+              slpiLcx->minValue == 384u && slpiLcx->maxValue == 384u,
+          "SSC lcx.lvl is an ARC row fixed at TURBO 384");
+    Check(slpiLmx != nullptr && slpiLmx->kind == DAGU_BOARD_RPMH_RAIL_ARC &&
+              slpiLmx->minValue == 384u && slpiLmx->maxValue == 384u,
+          "SSC lmx.lvl is an ARC row fixed at TURBO 384");
+    Check(slpiLcx != nullptr && lcx != nullptr && slpiLcx->client != lcx->client,
+          "SSC lcx.lvl shares the rail with the ADSP on a distinct client column");
+    Check(slpiLmx != nullptr && lmx != nullptr && slpiLmx->client != lmx->client,
+          "SSC lmx.lvl shares the rail with the ADSP on a distinct client column");
 
     /* Cross-check Video IRIS2 mmcx.lvl & mx.lvl bounds against Iris2Power.h kIris2OppTable[]. */
     UINT32 mmcxMin = 0xFFFFFFFFu, mmcxMax = 0u;

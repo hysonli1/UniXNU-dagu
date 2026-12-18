@@ -6,15 +6,17 @@
 #
 # Five gates, in the order a mistake should be caught:
 #
-#   1. the four headers compile and link as plain C11 -- they are included from `.c` units
-#      as much as from the kernel C++, so a C++-only construct in QcomSmem.h /
-#      QcomSmp2p.h / QcomGlink.h / QcomQmp.h would only show up after the kernel build
+#   1. the headers compile and link as plain C11 -- they are included from `.c` units as
+#      much as from the kernel C++, so a C++-only construct in QcomSmem.h / QcomSmp2p.h /
+#      QcomGlink.h / QcomQmp.h / QcomFastRpc.h would only show up after the kernel build
 #      started;
 #   2. tests/ipc_test.cpp linked against the real QcomSmem.c + QcomSmp2p.c + QcomGlink.c +
 #      QcomQmp.c with -fsanitize=address,undefined: the SMEM TOC/partition/item walks,
 #      the SMP2P item layout and bit protocol, the GLINK loopback (VERSION, OPEN under a
 #      generic channel name, intent exchange, multi-chunk assembly, backpressure, FIFO
-#      wrap, corrupt stream) and the QMP probe/handshake/message paths;
+#      wrap, corrupt stream) and the QMP probe/handshake/message paths; tests/fastrpc_test.cpp
+#      pins the FastRPC wire format byte for byte (40-byte smq_msg golden frames, the
+#      12/16/24-byte reply family, the metadata triple block and the packed sc word);
 #   3. no object carries a static constructor -- these units are called from probe threads
 #      that run before any IOKit class is registered, so a __mod_init_func slot (or a
 #      __GLOBAL__sub_I_*) would be a boot-order bug, not a style issue -- and every C ABI
@@ -82,6 +84,7 @@ cat > "$OUT/c11_probe.c" <<'PROBE'
 #include "QcomSmp2p.h"
 #include "QcomGlink.h"
 #include "QcomQmp.h"
+#include "QcomFastRpc.h"
 
 /* Every unit is linked in and every public entry point is referenced by name, so this
  * probe is also the link-time statement that the headers and the objects agree. */
@@ -145,6 +148,15 @@ int main(void)
     if (QCOM_GLINK_DESC_BYTES != 16u) return 23;
     if (QCOM_QMP_MESSAGE != 100u) return 24;
     if (QcomGlinkAgain != -1 || QcomSmp2pMissing != -5 || QcomSmemMissing != -7) return 25;
+
+    /* QcomFastRpc.h is C11 too: its error enum, its constants and its static inlines. */
+    if (QCOM_FASTRPC_MSG_BYTES != 40u || QCOM_FASTRPC_RSP_V1_BYTES != 12u) return 26;
+    if (QCOM_FASTRPC_INTENT_BYTES != 0x64u || QCOM_FASTRPC_INTENT_COUNT != 0x40u) return 27;
+    if (QCOM_FASTRPC_SC_INIT_ATTACH_SNS != 0x00010000u) return 28;
+    if (QCOM_FASTRPC_SC_REMOTECTL_OPEN != 0x00020100u) return 29;
+    if (QcomFastRpcArgument != -1 || QcomFastRpcNoSpace != -2) return 30;
+    if (qcom_fastrpc_meta_bytes(3u) != 120u) return 31;
+    if (qcom_fastrpc_pa_in_iova_pool(0x80000000ULL, 0x1000ULL) != TRUE) return 32;
     return 0;
 }
 PROBE
@@ -170,6 +182,25 @@ cat "$OUT/suite.log"
 CHECKS=$(grep -o '[0-9][0-9]* checks' "$OUT/suite.log" | tail -n 1 | cut -d' ' -f1)
 if [ -z "$CHECKS" ]; then
     echo "ipc: ipc_test printed no check count" >&2
+    exit 1
+fi
+
+echo "== ipc: FastRPC wire format ($HERE/fastrpc_test.cpp)"
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $CXX_FLAGS $INCLUDES \
+    -fsanitize=address,undefined -fno-omit-frame-pointer \
+    "$HERE/fastrpc_test.cpp" $CODESIGN_FLAG -o "$OUT/fastrpc-test"
+
+if ! "$OUT/fastrpc-test" > "$OUT/fastrpc.log" 2>&1; then
+    cat "$OUT/fastrpc.log"
+    echo "ipc: $OUT/fastrpc-test FAILED" >&2
+    exit 1
+fi
+cat "$OUT/fastrpc.log"
+
+FASTRPC_CHECKS=$(grep -o '[0-9][0-9]* checks' "$OUT/fastrpc.log" | tail -n 1 | cut -d' ' -f1)
+if [ -z "$FASTRPC_CHECKS" ]; then
+    echo "ipc: fastrpc_test printed no check count" >&2
     exit 1
 fi
 
@@ -394,7 +425,7 @@ elif [ -n "$CC_JSON" ]; then
 fi
 echo "   kernel headers: $KERNEL_RESULT"
 
-echo "== ipc: all host test suites PASS ($CHECKS checks)"
+echo "== ipc: all host test suites PASS (ipc_test=$CHECKS + fastrpc_test=$FASTRPC_CHECKS checks)"
 echo "   static constructors: 0 (nm/otool gate)"
 echo "   kernel dialect:      PASS"
 echo "   kernel headers:      $KERNEL_RESULT"

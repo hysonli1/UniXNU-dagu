@@ -49,9 +49,22 @@ extern "C" {
 
 #define QCOM_GLINK_MAX_CHANNELS        6u
 #define QCOM_GLINK_MAX_REMOTE_INTENTS  48u  /* per channel; the smallest fit is chosen */
-#define QCOM_GLINK_MAX_LOCAL_INTENTS   24u
+/* 72 = 64 (SLPI's "fastrpcglink-apps-dsp" declares qcom,intents = <0x64 0x40>, fdt.dts:7147)
+ * plus one slot of slack, rounded up to a multiple of 8. Each slot is an 8-byte receive-intent
+ * descriptor, not the buffer itself (the caller owns the storage), so the extra 48 slots cost
+ * 384 bytes per channel and let the FastRPC channel keep all 64 intent requests in flight
+ * instead of the engine refusing the 25th and stalling the sensor PD attach. */
+#define QCOM_GLINK_MAX_LOCAL_INTENTS   72u
 #define QCOM_GLINK_NAME                32u
 #define QCOM_GLINK_UNKNOWN_NAMES       96u
+/* Ramotely-initiated OPENs that arrived before the owner registered the channel. The sensor
+ * DSP broadcasts its whole channel table the moment VERSION_ACK lands, so the second channel
+ * ("fastrpcglink-apps-dsp") is opened by the peer while only "IPCRTR" exists locally. Linux'
+ * qcom_glink_native keeps the same memory (its rx_open finds the channel in a list); here the
+ * name/rcid pair is parked until qcom_glink_channel() claims it. 24 covers the largest channel
+ * table seen on this SoC (14 on ADSP) with room to spare, and costs 864 bytes of .bss at the
+ * 36-byte stored stride (name[32] + rcid + valid). */
+#define QCOM_GLINK_MAX_PENDING_REMOTE  24u
 #define QCOM_GLINK_FEATURE_INTENT_REUSE 1u
 #define QCOM_GLINK_VERSION_1           1u
 
@@ -100,6 +113,10 @@ struct QcomGlinkChannel {
     CHAR8   name[QCOM_GLINK_NAME];
     UINT16  lcid, rcid;
     UINT8   used, initiator, open_sent, open_acked, remote_open, up, intent_asked;
+    /* The remote OPEN was claimed from the pending table: its OPEN_ACK still has to go out on
+     * the next progress() pass (it could not be sent from the claim, which runs inside
+     * qcom_glink_channel() rather than on a poll). */
+    UINT8   remote_ack_pending;
     QcomGlinkClient client;
     VOID   *context;
     /* Our receive intents: intent_count buffers of intent_size bytes in storage. */
@@ -129,6 +146,14 @@ typedef struct {
     UINT32 last_intent_req_size;   /* the size of the last request we refused (0 = none yet) */
     CHAR8  last_unknown[QCOM_GLINK_NAME];
     CHAR8  unknown_names[QCOM_GLINK_UNKNOWN_NAMES];
+    /* Remote OPENs nobody served yet, in arrival order. Claimed by qcom_glink_channel(); a
+     * CLOSE for the same rcid drops the entry. Every QcomGlink in this kernel is a .bss
+     * object (the probe's gLink, the ADSP's, the test's loopback pair), never a stack one. */
+    struct {
+        CHAR8  name[QCOM_GLINK_NAME];
+        UINT16 rcid;
+        UINT8  valid;
+    } pending_remote[QCOM_GLINK_MAX_PENDING_REMOTE];
 } QcomGlink;
 
 /* A snapshot of the link/channel state machine, so the owner can print one line

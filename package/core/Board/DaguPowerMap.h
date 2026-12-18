@@ -7,7 +7,7 @@
  *      PM8150B SMB5 (SID 2) peripheral PPID touched or explicitly guarded by dagu drivers.
  *   2. RPMh APPS RSC DRV-2 / cmd-db / AOSS QMP / EPSS / IMEM windows + every VRM/ARC rail voted
  *      through package/soc/Qcom/rpmh/DaguRpmh (Bluetooth 5 VRM, USB 5 VRM + xo.lvl + cx.lvl, Audio 2
- *      ARC, Video 2 ARC).
+ *      ARC, Video 2 ARC, SLPI/SSC 2 ARC on its own client column).
  *   3. Reserved physical memory regions below XNU Bank 1 DRAM (0xC0000000), proving zero overlap
  *      across cmd-db, XBL/UEFI log, SMEM, PAS carveouts, cont_splash, dfps_data and disp_rdump.
  *
@@ -160,7 +160,8 @@ typedef enum DaguBoardRpmhClient {
     DAGU_BOARD_RPMH_CLIENT_DISPLAY = 3u,
     DAGU_BOARD_RPMH_CLIENT_GPU = 4u,
     DAGU_BOARD_RPMH_CLIENT_BLUETOOTH = 5u,
-    DAGU_BOARD_RPMH_CLIENT_COUNT = 6u,
+    DAGU_BOARD_RPMH_CLIENT_SLPI = 6u, /* sensor DSP (PAS 12): own vote column, see below */
+    DAGU_BOARD_RPMH_CLIENT_COUNT = 7u,
 } DaguBoardRpmhClient;
 
 typedef enum DaguBoardRpmhRailKind {
@@ -179,7 +180,7 @@ typedef struct DaguBoardRpmhRail {
     const CHAR8         *dtSupply;     /* DT phandle / rail provenance */
 } DaguBoardRpmhRail;
 
-#define DAGU_BOARD_RPMH_RAIL_COUNT 16u
+#define DAGU_BOARD_RPMH_RAIL_COUNT 18u
 
 DAGU_BOARD_POWER_CONSTEXPR DaguBoardRpmhRail kDaguRpmhRails[DAGU_BOARD_RPMH_RAIL_COUNT] = {
     /* Bluetooth: QCA6390 5 VRM rails (DaguBtCore.h:678-709) */
@@ -215,6 +216,14 @@ DAGU_BOARD_POWER_CONSTEXPR DaguBoardRpmhRail kDaguRpmhRails[DAGU_BOARD_RPMH_RAIL
       "lcx.lvl TURBO (384)" },
     { "lmx.lvl", DAGU_BOARD_RPMH_CLIENT_AUDIO, DAGU_BOARD_RPMH_RAIL_ARC, 384u, 384u, 0u,
       "lmx.lvl TURBO (384)" },
+
+    /* SLPI / SSC (PAS 12): the same two ARC rails, but voted on their own client column so
+     * ClearClientVotes(kSlpi) drops only the SSC's request and leaves the ADSP's TURBO vote
+     * standing (DaguRpmh.h kSlpi note; DaguSlpiCore.h:108, DaguSlpiProbe.cpp:1725). */
+    { "lcx.lvl", DAGU_BOARD_RPMH_CLIENT_SLPI, DAGU_BOARD_RPMH_RAIL_ARC, 384u, 384u, 0u,
+      "lcx.lvl TURBO (384, SSC column)" },
+    { "lmx.lvl", DAGU_BOARD_RPMH_CLIENT_SLPI, DAGU_BOARD_RPMH_RAIL_ARC, 384u, 384u, 0u,
+      "lmx.lvl TURBO (384, SSC column)" },
 
     /* Video / IRIS2: 2 ARC OPP-tracked rails (Iris2Power.h:61-66, Iris2Power.cpp:94-101) */
     { "mmcx.lvl", DAGU_BOARD_RPMH_CLIENT_VIDEO, DAGU_BOARD_RPMH_RAIL_ARC, 64u, 256u, 0u,
@@ -276,6 +285,8 @@ static_assert(DAGU_BOARD_RPMH_CLIENT_GPU == (UINT32)dagu_qcom::RpmhClient::kGpu,
               "RpmhClient::kGpu mismatch");
 static_assert(DAGU_BOARD_RPMH_CLIENT_BLUETOOTH == (UINT32)dagu_qcom::RpmhClient::kBluetooth,
               "RpmhClient::kBluetooth mismatch");
+static_assert(DAGU_BOARD_RPMH_CLIENT_SLPI == (UINT32)dagu_qcom::RpmhClient::kSlpi,
+              "RpmhClient::kSlpi mismatch");
 static_assert(DAGU_BOARD_RPMH_CLIENT_COUNT == (UINT32)dagu_qcom::RpmhClient::kCount,
               "RpmhClient::kCount mismatch");
 #endif

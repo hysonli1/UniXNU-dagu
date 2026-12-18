@@ -468,6 +468,10 @@ static QcomGlink g_svc;
 static QcomGlink g_peer;
 static UINT8 g_svc_intent[QCOM_GLINK_MAX_LOCAL_INTENTS * 256u];
 static UINT8 g_peer_intent[QCOM_GLINK_MAX_LOCAL_INTENTS * 256u];
+/* The FastRPC geometry (qcom,intents = <0x64 0x40>): 64 intents of 100 bytes, the pool the
+ * SLPI channel really declares. Separate storage so the 256-byte fixture stays untouched. */
+static UINT8 g_svc_fr_intent[64u * 100u];
+static UINT8 g_peer_fr_intent[64u * 100u];
 
 typedef struct {
     UINT32 packets;
@@ -613,6 +617,98 @@ static BOOL wait_up(QcomGlinkChannel *svc_ch, QcomGlinkChannel *peer_ch)
         }
     }
     return 0;
+}
+
+/* S3-FastRPC v2, the field failure this section exists for: the sensor DSP broadcasts its
+ * ENTIRE channel table as soon as VERSION_ACK lands, so "fastrpcglink-apps-dsp" is opened while
+ * the application processor has only registered "IPCRTR". A dropped OPEN is never re-sent by
+ * the peer -- Linux keeps it in its channel list (qcom_glink_native.c qcom_glink_rx_open), and
+ * this engine now parks (name, rcid) until the owner claims it. */
+static void test_glink_pending_open(void)
+{
+    QcomGlinkClient client = {on_state, on_receive};
+    QcomGlinkChannel *peer_ipc;
+    QcomGlinkChannel *peer_fr;
+    QcomGlinkChannel *svc_ipc;
+    QcomGlinkChannel *svc_fr;
+    QcomGlinkStats stats;
+    UINT8 packet[16];
+
+    SECTION("GLINK: a remote OPEN that beats local registration is claimed and acked");
+    build_loopback();
+    /* The peer opens both channels immediately, exactly like the SLPI does. */
+    peer_ipc = qcom_glink_channel(&g_peer, "IPCRTR", 256u, 8u, g_peer_intent, &client,
+                                  &g_peer_side, 1u);
+    peer_fr = qcom_glink_channel(&g_peer, "fastrpcglink-apps-dsp", 100u, 64u, g_peer_fr_intent,
+                                 &client, &g_peer_side, 1u);
+    CHECK(peer_ipc != 0 && peer_fr != 0);
+    /* Nobody on our side serves either name yet: both OPENs are parked, and the audit trail
+     * the console prints still records them. */
+    drain_link();
+    drain_link();
+    CHECK(g_svc.unknown_opens >= 1u);
+    CHECK(std::strstr(g_svc.unknown_names, "IPCRTR") != 0);
+    CHECK(std::strstr(g_svc.unknown_names, "fastrpcglink-apps-dsp") != 0);
+
+    /* Only now do the channels exist locally. The claim has to hand back the rcid, queue the
+     * OPEN_ACK the peer never received, and let progress() finish the bring-up. */
+    svc_ipc = qcom_glink_channel(&g_svc, "IPCRTR", 256u, 8u, g_svc_intent, &client, &g_svc_side,
+                                 1u);
+    svc_fr = qcom_glink_channel(&g_svc, "fastrpcglink-apps-dsp", 100u, 64u, g_svc_fr_intent,
+                                &client, &g_svc_side, 1u);
+    CHECK(svc_ipc != 0 && svc_fr != 0);
+    /* Claimed at registration, before a single poll. */
+    CHECK(svc_ipc->remote_open == 1u && svc_fr->remote_open == 1u);
+    CHECK(svc_ipc->rcid == 1u && svc_fr->rcid == 2u);
+    CHECK(svc_ipc->remote_ack_pending == 1u && svc_fr->remote_ack_pending == 1u);
+    {
+        INT32 round;
+
+        for (round = 0; round < 400; ++round) {
+            qcom_glink_stats(&g_svc, svc_fr, &stats);
+            if (g_svc_up && svc_fr->up && stats.remote_intents != 0u) {
+                break;
+            }
+            (void)qcom_glink_poll(&g_svc);
+            (void)qcom_glink_poll(&g_peer);
+        }
+    }
+    CHECK(svc_fr->up == 1u && svc_ipc->up == 1u);
+    CHECK(svc_fr->remote_ack_pending == 0u && svc_ipc->remote_ack_pending == 0u);
+    qcom_glink_stats(&g_svc, svc_fr, &stats);
+    CHECK(stats.remote_open == 1u && stats.up == 1u && stats.open_acked == 1u);
+    /* All 64 of our intents were advertised on the 100-byte channel. */
+    CHECK(stats.local_intents == 64u && stats.local_intent_bytes == 100u);
+    /* And the peer can reach us on it, which is the whole point. */
+    CHECK(g_svc_log.packets == 0u);
+    fill_pattern(packet, sizeof(packet), 3u);
+    CHECK(qcom_glink_send(&g_peer, peer_fr, packet, sizeof(packet)) == QcomGlinkOk);
+    drain_link();
+    CHECK(g_svc_log.packets == 1u && g_svc_log.last_length == sizeof(packet));
+    CHECK(std::memcmp(g_svc_log.last, packet, sizeof(packet)) == 0);
+
+    SECTION("GLINK: a parked OPEN the peer withdraws is never claimed afterwards");
+    build_loopback();
+    peer_ipc = qcom_glink_channel(&g_peer, "IPCRTR", 256u, 8u, g_peer_intent, &client,
+                                  &g_peer_side, 1u);
+    CHECK(peer_ipc != 0);
+    drain_link();
+    drain_link();
+    CHECK(g_svc.unknown_opens >= 1u);
+    {
+        /* CLOSE for the rcid the peer announced, written straight into its TX FIFO. */
+        UINT8 m[8];
+
+        put_cmd(m, QCOM_GLINK_CLOSE, (UINT32)peer_ipc->lcid, 0u);
+        CHECK(peer_push(&g_peer, m, 8u) == 0);
+        CHECK(qcom_glink_poll(&g_svc) >= 0);
+    }
+    svc_ipc = qcom_glink_channel(&g_svc, "IPCRTR", 256u, 8u, g_svc_intent, &client, &g_svc_side,
+                                 1u);
+    CHECK(svc_ipc != 0);
+    /* The stale rcid is gone: nothing to claim, so the channel waits for a fresh OPEN. */
+    CHECK(svc_ipc->remote_open == 0u && svc_ipc->rcid == 0u);
+    CHECK(svc_ipc->remote_ack_pending == 0u);
 }
 
 static void test_glink(void)
@@ -1191,6 +1287,7 @@ int main(void)
     test_smem();
     test_smp2p();
     test_glink();
+    test_glink_pending_open();
     test_qmp();
 
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
