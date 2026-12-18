@@ -20,6 +20,12 @@
  *   - the 100k NTC channels (0x4D/0x4E/0x4F/0x52) use the 34-point table below, descending in
  *     microvolts, with linear interpolation between points and clamping at both ends.
  *
+ * The published slots (Wave 2-r3): skin, quiet, pmic_die, chg_temp and wifi. PM8150L 0x4D is the
+ * DT's `wifi_therm` -- the one the thermal zones read as thermal-sensors = <adc-tm5 0x4D> (the
+ * zone name wins over the vADC label `camera_flash_therm`) -- and is the only channel with role
+ * DAGU_ADC5_ROLE_WIFI; the other four roles are unchanged. The channels with ROLE_NONE are still
+ * polled and still counted in the summary, they are just published nowhere on their own.
+ *
  * Nothing here writes a register: the collector passes these numbers to DaguAdc5.cpp, which is
  * the only place that talks to the arbiter, and it holds one driver-level lock across the whole
  * conversion (see DaguAdc5.h). A code of 0x8000 is an error, never "0 uV": decoding it would
@@ -234,14 +240,15 @@ typedef enum DaguAdc5Kind {
     DAGU_ADC5_KIND_NTC = 2  /* 100k NTC, table lookup */
 } DaguAdc5Kind;
 
-/* The four HWMonitor slots the collector owns. A channel with no role is read and kept in the
+/* The five HWMonitor slots the collector owns. A channel with no role is read and kept in the
  * summary but published nowhere on its own. */
 typedef enum DaguAdc5Role {
     DAGU_ADC5_ROLE_NONE = 0,
     DAGU_ADC5_ROLE_SKIN = 1, /* sensor.adc.skin  */
     DAGU_ADC5_ROLE_QUIET = 2, /* sensor.adc.quiet */
     DAGU_ADC5_ROLE_DIE = 3,  /* sensor.adc.pmic_die (maximum of the three dies) */
-    DAGU_ADC5_ROLE_CHG = 4   /* sensor.adc.chg_temp */
+    DAGU_ADC5_ROLE_CHG = 4,  /* sensor.adc.chg_temp */
+    DAGU_ADC5_ROLE_WIFI = 5  /* sensor.adc.wifi: PM8150L 0x4D, the DT's `wifi_therm` */
 } DaguAdc5Role;
 
 typedef struct DaguAdc5ChannelDesc {
@@ -266,7 +273,10 @@ static const DaguAdc5ChannelDesc gDaguAdc5Channels[DAGU_ADC5_CHANNEL_COUNT] = {
     { DAGU_ADC5_PMIC_8150B, 0x09u, DAGU_ADC5_KIND_CHG, DAGU_ADC5_ROLE_CHG, "chg_temp" },
     { DAGU_ADC5_PMIC_8150B, 0x4Fu, DAGU_ADC5_KIND_NTC, DAGU_ADC5_ROLE_NONE, "conn_therm" },
     { DAGU_ADC5_PMIC_8150L, 0x06u, DAGU_ADC5_KIND_DIE, DAGU_ADC5_ROLE_DIE, "pm8150l_die" },
-    { DAGU_ADC5_PMIC_8150L, 0x4Du, DAGU_ADC5_KIND_NTC, DAGU_ADC5_ROLE_NONE, "pm8150l_4d_therm" },
+    /* PM8150L 0x4D is the DT's `wifi_therm` (thermal-sensors = <adc-tm5 0x4d>, io-channels
+     * <vadc 0x4d>): Android's VIRTUAL-SENSOR `wifi_therm`, weight 245. It was already polled
+     * every round; the role only decides that its value is published as sensor.adc.wifi. */
+    { DAGU_ADC5_PMIC_8150L, 0x4Du, DAGU_ADC5_KIND_NTC, DAGU_ADC5_ROLE_WIFI, "pm8150l_4d_therm" },
     { DAGU_ADC5_PMIC_8150L, 0x52u, DAGU_ADC5_KIND_NTC, DAGU_ADC5_ROLE_NONE, "pm8150l_52_therm" },
 };
 
@@ -336,10 +346,12 @@ typedef struct DaguAdc5Summary {
     BOOL hasQuiet;
     BOOL hasDie;
     BOOL hasChgTemp;
+    BOOL hasWifi;
     INT32 skinMilliC;
     INT32 quietMilliC;
     INT32 dieMilliC; /* maximum of the three die channels */
     INT32 chgTempMilliC;
+    INT32 wifiMilliC; /* PM8150L 0x4D, the DT's `wifi_therm` */
     INT32 channelMilliC[DAGU_ADC5_CHANNEL_COUNT];
     BOOL channelValid[DAGU_ADC5_CHANNEL_COUNT];
 } DaguAdc5Summary;
@@ -358,17 +370,19 @@ static inline VOID dagu_adc5_summary_reset(DaguAdc5Summary *out)
     out->hasQuiet = FALSE;
     out->hasDie = FALSE;
     out->hasChgTemp = FALSE;
+    out->hasWifi = FALSE;
     out->skinMilliC = 0;
     out->quietMilliC = 0;
     out->dieMilliC = 0;
     out->chgTempMilliC = 0;
+    out->wifiMilliC = 0;
     for (UINT32 index = 0u; index < DAGU_ADC5_CHANNEL_COUNT; ++index) {
         out->channelMilliC[index] = 0;
         out->channelValid[index] = FALSE;
     }
 }
 
-/* Fold one round's per-channel results into the summary and the four roles. Channels that are
+/* Fold one round's per-channel results into the summary and the five roles. Channels that are
  * invalid or outside the plausibility window are dropped here -- this is the last gate before a
  * monitor sees a number. A NULL `milliC`/`valid` zeroes the result (and still advances `round`);
  * a NULL `out` is ignored. */
@@ -411,6 +425,10 @@ static inline VOID dagu_adc5_summarize(const INT32 *milliC, const BOOL *valid, D
             case DAGU_ADC5_ROLE_CHG:
                 out->chgTempMilliC = value;
                 out->hasChgTemp = TRUE;
+                break;
+            case DAGU_ADC5_ROLE_WIFI:
+                out->wifiMilliC = value;
+                out->hasWifi = TRUE;
                 break;
             case DAGU_ADC5_ROLE_DIE:
                 /* A PMIC die zone is the hottest of its three dies: publishing the cold one

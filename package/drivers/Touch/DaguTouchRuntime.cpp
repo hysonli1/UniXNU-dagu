@@ -28,10 +28,12 @@
 // wire protocol in Hx83121.h. Nothing here hardcodes a pin, a vote bit or a controller command.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "types.h"
 #include "debug/DebugUtil.h"
+#include "hwmonitor/HWMonitor.h"
 #include "soc/Qcom/clk/QcomClk.h"
 #include "soc/Qcom/geni/QcomGeniSpi.h"
 #include "soc/Qcom/pinctrl/QcomTlmm.h"
@@ -51,6 +53,49 @@ constexpr UINT32 kResetHighMs = 60u;
 constexpr UINT32 kLoggedFrames = 5u;
 /* Consecutive SPI failures that end the loop, so a dead bus does not spin a core for the whole boot. */
 constexpr UINT32 kMaxReadErrors = 50u;
+constexpr UINT64 kTouchActivePublishStepMs = 20u;
+constexpr const CHAR8 *kTouchGroup = "touch";
+constexpr const CHAR8 *kTouchLastActivePath = "touch.last_active_ms";
+
+HwMonHandle gTouchActiveHandle = HW_MON_INVALID_HANDLE;
+UINT64 gLastTouchActivePubMs = 0u;
+
+UINT64 touchNowMs(VOID)
+{
+    UINT64 ns = 0u;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ull;
+}
+
+VOID initTouchActivityMonitor(VOID)
+{
+    /* Consumer modules (CPU DVFS, GPU DCVS) read touch.last_active_ms via HWMonitor;
+     * open the touch group's DETAIL mask (OR) so publishes are never silently dropped. */
+    const UINT32 mask = hw_mon_get_mask(kTouchGroup);
+    (VOID)hw_mon_set_mask(kTouchGroup, mask | HW_MON_LVL_DETAIL);
+
+    HwMonValueDesc desc = {};
+    desc.path = kTouchLastActivePath;
+    desc.group = kTouchGroup;
+    desc.unit = "ms";
+    desc.kind = HW_MON_U64;
+    desc.level = HW_MON_LVL_DETAIL;
+    desc.multi_writer = FALSE;
+    gTouchActiveHandle = hw_mon_register_value(&desc);
+    gLastTouchActivePubMs = 0u;
+}
+
+VOID publishTouchActive(VOID)
+{
+    if (gTouchActiveHandle == HW_MON_INVALID_HANDLE) return;
+    const UINT64 nowMs = touchNowMs();
+    if (nowMs >= gLastTouchActivePubMs &&
+        (nowMs - gLastTouchActivePubMs) < kTouchActivePublishStepMs) {
+        return;
+    }
+    gLastTouchActivePubMs = nowMs;
+    (VOID)hw_mon_publish_u64(gTouchActiveHandle, nowMs);
+}
 
 /* One physical window, uncached: reads and writes go straight to the device. */
 struct Window {
@@ -257,6 +302,7 @@ VOID poll(Session &session)
             continue;
         }
         frames++;
+        if (frame.count > 0u) publishTouchActive();
         const INT32 sent = dagu_hid_touch_send(&frame);
         if (frames <= kLoggedFrames) {
             UINT32 x = 0, y = 0;
@@ -282,6 +328,7 @@ VOID run(VOID *, wait_result_t)
     }
     if (!enableClocks(*session) || !preparePins(*session)) return;
     if (!initEngine(*session)) return;
+    initTouchActivityMonitor();
 
     INT32 result = probe(*session);
     if (result != 0) {

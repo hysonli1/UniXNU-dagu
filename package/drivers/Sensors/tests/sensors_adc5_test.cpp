@@ -8,10 +8,11 @@
  *   3. 64-bit code -> microvolt conversion, including the 0x8000/over-full-scale paths;
  *   4. the die (1:1) and charger (inverted 1:4) gains;
  *   5. the 34-point 100k NTC table: every point, every midpoint, both clamps and monotonicity;
- *   6. the 9-channel table: identity by (pmic, reg), the skipped 0x4A, and the four roles;
+ *   6. the 9-channel table: identity by (pmic, reg), the skipped 0x4A, and the five roles;
  *   7. decode dispatch (error code, unknown kind, NULL out);
  *   8. the plausibility window and the summary fold (die = hottest of three, independent flags,
- *      round counter, NULL inputs).
+ *      round counter, NULL inputs) -- including the Wave 2-r3 role DAGU_ADC5_ROLE_WIFI: PM8150L
+ *      0x4D, the DT's `wifi_therm`, published as sensor.adc.wifi (hasWifi/wifiMilliC).
  *
  * Build (host):
  *   clang++ -std=c++17 -Wall -Wextra -Werror \
@@ -210,7 +211,7 @@ static void test_ntc(VOID)
     }
 }
 
-/* 6. The 9 thermal channels: identity by (pmic, reg), 0x4A absent, four roles. */
+/* 6. The 9 thermal channels: identity by (pmic, reg), 0x4A absent, five roles. */
 static void test_channels(VOID)
 {
     CHECK(DAGU_ADC5_CHANNEL_COUNT == 9u);
@@ -221,6 +222,7 @@ static void test_channels(VOID)
     UINT32 quiet = 0u;
     UINT32 die = 0u;
     UINT32 chg = 0u;
+    UINT32 wifi = 0u;
     UINT32 none = 0u;
 
     for (UINT32 index = 0u; index < DAGU_ADC5_CHANNEL_COUNT; ++index) {
@@ -240,6 +242,7 @@ static void test_channels(VOID)
             case DAGU_ADC5_ROLE_QUIET: ++quiet; break;
             case DAGU_ADC5_ROLE_DIE: ++die; break;
             case DAGU_ADC5_ROLE_CHG: ++chg; break;
+            case DAGU_ADC5_ROLE_WIFI: ++wifi; break;
             default: ++none; break;
         }
 
@@ -252,7 +255,7 @@ static void test_channels(VOID)
     }
 
     CHECK(perPmic[0] == 3u && perPmic[1] == 3u && perPmic[2] == 3u);
-    CHECK(skin == 1u && quiet == 1u && die == 3u && chg == 1u && none == 3u);
+    CHECK(skin == 1u && quiet == 1u && die == 3u && chg == 1u && wifi == 1u && none == 2u);
 
     /* The exact layout, PM8150 then PM8150B then PM8150L, by register address. */
     const UINT32 expectedPmic[9] = { 0u, 0u, 0u, 1u, 1u, 1u, 2u, 2u, 2u };
@@ -263,6 +266,30 @@ static void test_channels(VOID)
         CHECK(desc.pmic == expectedPmic[index]);
         CHECK(desc.reg == expectedReg[index]);
     }
+
+    /* Wave 2-r3: the one WIFI role is channel 7 -- PM8150L 0x4D `pm8150l_4d_therm`, the DT's
+     * `wifi_therm` (thermal-sensors = <adc-tm5 0x4D>). It is an NTC like before; only the role
+     * changed, and no other channel may carry WIFI. */
+    CHECK(DAGU_ADC5_ROLE_WIFI == 5);
+    CHECK(DAGU_ADC5_ROLE_WIFI != DAGU_ADC5_ROLE_NONE);
+    DaguAdc5ChannelDesc wifiDesc{};
+    CHECK(dagu_adc5_channel_at(7u, &wifiDesc));
+    CHECK(wifiDesc.pmic == DAGU_ADC5_PMIC_8150L);
+    CHECK(wifiDesc.reg == 0x4Du);
+    CHECK(wifiDesc.kind == DAGU_ADC5_KIND_NTC);
+    CHECK(wifiDesc.role == DAGU_ADC5_ROLE_WIFI);
+    CHECK(wifiDesc.name != nullptr && wifiDesc.name[0] == 'p');
+    for (UINT32 index = 0u; index < DAGU_ADC5_CHANNEL_COUNT; ++index) {
+        DaguAdc5ChannelDesc desc{};
+        CHECK(dagu_adc5_channel_at(index, &desc));
+        CHECK(index == 7u ? (desc.role == DAGU_ADC5_ROLE_WIFI)
+                          : (desc.role != DAGU_ADC5_ROLE_WIFI));
+    }
+    /* PM8150L 0x52 keeps the name `wifi_therm` in the vADC DT label but is NOT the role: the
+     * thermal zone `wifi_therm` is wired to 0x4D, so the role follows the zone. */
+    DaguAdc5ChannelDesc peer52{};
+    CHECK(dagu_adc5_channel_at(8u, &peer52));
+    CHECK(peer52.role == DAGU_ADC5_ROLE_NONE);
 }
 
 /* 7. Decode dispatch: error code first, then the kind's gain. */
@@ -335,6 +362,7 @@ static void test_summary(VOID)
     CHECK(sum.hasSkin && sum.skinMilliC == 32000);
     CHECK(sum.hasQuiet && sum.quietMilliC == 31000);
     CHECK(sum.hasChgTemp && sum.chgTempMilliC == 37000);
+    CHECK(sum.hasWifi && sum.wifiMilliC == 34000); /* channel 7: PM8150L 0x4D */
     CHECK(sum.hasDie && sum.dieMilliC == 44000); /* hottest of 40000/44000/42000 */
     for (UINT32 index = 0u; index < DAGU_ADC5_CHANNEL_COUNT; ++index) {
         CHECK(sum.channelValid[index]);
@@ -351,10 +379,43 @@ static void test_summary(VOID)
     CHECK(sum.round == 2u);
     CHECK(sum.valid && sum.validCount == 1u);
     CHECK(sum.hasQuiet && sum.quietMilliC == 33500);
-    CHECK(!sum.hasSkin && !sum.hasDie && !sum.hasChgTemp);
-    CHECK(sum.skinMilliC == 0 && sum.dieMilliC == 0 && sum.chgTempMilliC == 0);
+    CHECK(!sum.hasSkin && !sum.hasDie && !sum.hasChgTemp && !sum.hasWifi);
+    CHECK(sum.skinMilliC == 0 && sum.dieMilliC == 0 && sum.chgTempMilliC == 0 &&
+          sum.wifiMilliC == 0);
+
+    /* WIFI role alone: channel 7 is folded, channel 8 (PM8150L 0x52, ROLE_NONE) is not -- the
+     * role, not the PMIC, decides what is published. */
+    for (UINT32 index = 0u; index < DAGU_ADC5_CHANNEL_COUNT; ++index) {
+        valid[index] = FALSE;
+    }
+    valid[7] = TRUE;
+    milliC[7] = 27500;
+    valid[8] = TRUE;
+    milliC[8] = 55500;
+    dagu_adc5_summarize(milliC, valid, &sum);
+    CHECK(sum.round == 3u);
+    CHECK(sum.valid && sum.validCount == 2u);
+    CHECK(sum.hasWifi && sum.wifiMilliC == 27500);
+    CHECK(!sum.hasSkin && !sum.hasQuiet && !sum.hasDie && !sum.hasChgTemp);
+    CHECK(sum.skinMilliC == 0 && sum.quietMilliC == 0 && sum.dieMilliC == 0 &&
+          sum.chgTempMilliC == 0);
+
+    /* An implausible WIFI reading is dropped like every other role: no flag, no value. */
+    milliC[7] = 130000; /* 130 C, one degree past the window */
+    dagu_adc5_summarize(milliC, valid, &sum);
+    CHECK(!sum.hasWifi && sum.wifiMilliC == 0);
+    CHECK(sum.valid && sum.validCount == 1u); /* channel 8 still counted, still unpublished */
+    milliC[7] = 125000; /* the inclusive hot edge is accepted */
+    dagu_adc5_summarize(milliC, valid, &sum);
+    CHECK(sum.hasWifi && sum.wifiMilliC == 125000);
+    /* WIFI is independent of the die maximum: a hot WIFI channel never becomes dieMilliC. */
+    CHECK(!sum.hasDie && sum.dieMilliC == 0);
 
     /* An out-of-window value is dropped, and dropping the only channel makes the round invalid. */
+    for (UINT32 index = 0u; index < DAGU_ADC5_CHANNEL_COUNT; ++index) {
+        valid[index] = FALSE;
+    }
+    valid[2] = TRUE;
     milliC[2] = 200000; /* ~200 C: a bus/decode fault, not a temperature */
     dagu_adc5_summarize(milliC, valid, &sum);
     CHECK(!sum.valid && sum.validCount == 0u && !sum.hasQuiet);
@@ -375,6 +436,11 @@ static void test_summary(VOID)
     dagu_adc5_summary_reset(&sum);
     CHECK(sum.round == 0u && !sum.valid && sum.validCount == 0u);
     CHECK(sum.channelMilliC[0] == 0 && !sum.channelValid[0]);
+    CHECK(!sum.hasWifi && sum.wifiMilliC == 0);
+
+    /* A zeroed summary (the collector's .bss instance) is already the reset state. */
+    DaguAdc5Summary zero{};
+    CHECK(!zero.hasWifi && zero.wifiMilliC == 0);
 }
 
 int main(VOID)

@@ -3,8 +3,9 @@
 //
 // What it does, once per poll: for every channel in DaguAdc5Core.h's table whose PMIC resolved to
 // an EE-0-owned APID, run one complete ADC5 conversion under the driver's TAS lock, decode the
-// code, fold the round into the summary, republish the four DETAIL HWMonitor slots and log the
-// round at VERBOSE.
+// code, fold the round into the summary, republish the five DETAIL HWMonitor slots and log the
+// round at VERBOSE. The fifth slot, sensor.adc.wifi, is the PM8150L 0x4D channel DAGU_ADC5_ROLE_WIFI
+// -- the device tree's `wifi_therm` zone; it was already polled, the role only publishes it.
 //
 // What it must never do: write a register on a PMIC whose PPID did not resolve or whose ownership
 // word is not EE 0 (the arbiter's write gate would refuse, and probing anyway is how a foreign EE's
@@ -61,7 +62,7 @@ constexpr UINT32 kBringUpReady = 2u;
  * which is what a dead PMIC deserves. */
 constexpr UINT32 kRewarnFails = 600u;
 
-/* HWMonitor node paths. All four are DETAIL, so a default `hwmon.read` stays as quiet as before
+/* HWMonitor node paths. All five are DETAIL, so a default `hwmon.read` stays as quiet as before
  * this collector existed; `hwmon.mask sensor 3` opens them. */
 const CHAR8 kGroupSensor[] = "sensor";
 const CHAR8 kUnitMilliC[] = "mC";
@@ -69,6 +70,7 @@ const CHAR8 kNodeSkin[] = "sensor.adc.skin";
 const CHAR8 kNodeQuiet[] = "sensor.adc.quiet";
 const CHAR8 kNodePmicDie[] = "sensor.adc.pmic_die";
 const CHAR8 kNodeChgTemp[] = "sensor.adc.chg_temp";
+const CHAR8 kNodeWifi[] = "sensor.adc.wifi";
 
 /* One PMIC's ADC5 answer. `usable` is the only field a poll may branch on: it is TRUE only when
  * the PPID resolved AND the ownership word says EE 0, i.e. when both a read and a write are legal. */
@@ -101,6 +103,7 @@ HwMonHandle gSkinNode = HW_MON_INVALID_HANDLE;
 HwMonHandle gQuietNode = HW_MON_INVALID_HANDLE;
 HwMonHandle gPmicDieNode = HW_MON_INVALID_HANDLE;
 HwMonHandle gChgTempNode = HW_MON_INVALID_HANDLE;
+HwMonHandle gWifiNode = HW_MON_INVALID_HANDLE;
 
 /* Bench counters, not policy: they only decide when a WARN is worth a line. */
 UINT32 gReadFails = 0u;
@@ -288,7 +291,7 @@ VOID summaryWriteEnd(VOID)
 /* ---- bring-up ------------------------------------------------------------ */
 
 /* Resolves the three PPIDs, marks a PMIC usable only when it is mapped AND owned by EE 0, then
- * registers the four slots. Returns one of the kBringUp* values: the caller owns gState. */
+ * registers the five slots. Returns one of the kBringUp* values: the caller owns gState. */
 UINT32 bringUp(VOID)
 {
     enableLogMask();
@@ -341,8 +344,10 @@ UINT32 bringUp(VOID)
     gQuietNode = registerNode(kNodeQuiet);
     gPmicDieNode = registerNode(kNodePmicDie);
     gChgTempNode = registerNode(kNodeChgTemp);
+    gWifiNode = registerNode(kNodeWifi);
     if ((gSkinNode == HW_MON_INVALID_HANDLE) || (gQuietNode == HW_MON_INVALID_HANDLE) ||
-        (gPmicDieNode == HW_MON_INVALID_HANDLE) || (gChgTempNode == HW_MON_INVALID_HANDLE)) {
+        (gPmicDieNode == HW_MON_INVALID_HANDLE) || (gChgTempNode == HW_MON_INVALID_HANDLE) ||
+        (gWifiNode == HW_MON_INVALID_HANDLE)) {
         LOG_WARN(TAG_SENSOR, SENSOR_TEMP, "HWMonitor slots unavailable (registry full?)\n");
     }
 
@@ -441,10 +446,10 @@ VOID dagu_adc5_poll(VOID)
     summaryWriteEnd();
 
     LOG_VERBOSE(TAG_SENSOR, SENSOR_TEMP,
-                "adc5 %u/%u valid skin=%d quiet=%d die=%d chg=%d (last st 0x%02x)\n",
+                "adc5 %u/%u valid skin=%d quiet=%d die=%d chg=%d wifi=%d (last st 0x%02x)\n",
                 (unsigned)gSummary.validCount, (unsigned)DAGU_ADC5_CHANNEL_COUNT,
                 (int)gSummary.skinMilliC, (int)gSummary.quietMilliC, (int)gSummary.dieMilliC,
-                (int)gSummary.chgTempMilliC, (unsigned)gLastStatus);
+                (int)gSummary.chgTempMilliC, (int)gSummary.wifiMilliC, (unsigned)gLastStatus);
 
     if (gSummary.valid == FALSE) {
         return;
@@ -454,14 +459,15 @@ VOID dagu_adc5_poll(VOID)
     publishNode(gQuietNode, gSummary.hasQuiet, gSummary.quietMilliC);
     publishNode(gPmicDieNode, gSummary.hasDie, gSummary.dieMilliC);
     publishNode(gChgTempNode, gSummary.hasChgTemp, gSummary.chgTempMilliC);
+    publishNode(gWifiNode, gSummary.hasWifi, gSummary.wifiMilliC);
 
     if (gFirstValidLogged == FALSE) {
         gFirstValidLogged = TRUE;
         LOG_DEBUG(TAG_SENSOR, SENSOR_TEMP,
-                  "first round: skin=%d quiet=%d die=%d chg=%d mC, %u/%u channels\n",
+                  "first round: skin=%d quiet=%d die=%d chg=%d wifi=%d mC, %u/%u channels\n",
                   (int)gSummary.skinMilliC, (int)gSummary.quietMilliC, (int)gSummary.dieMilliC,
-                  (int)gSummary.chgTempMilliC, (unsigned)gSummary.validCount,
-                  (unsigned)DAGU_ADC5_CHANNEL_COUNT);
+                  (int)gSummary.chgTempMilliC, (int)gSummary.wifiMilliC,
+                  (unsigned)gSummary.validCount, (unsigned)DAGU_ADC5_CHANNEL_COUNT);
     }
 }
 
