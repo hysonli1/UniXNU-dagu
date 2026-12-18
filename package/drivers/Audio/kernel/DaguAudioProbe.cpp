@@ -38,7 +38,8 @@
 #include "soc/Qcom/ipc/QcomSmem.h"     /* package/soc/Qcom/ipc: SMEM TOC/partition/item reader */
 #include "soc/Qcom/ipc/QcomSmp2p.h"    /* package/soc/Qcom/ipc: the SMP2P item layout */
 #include "soc/Qcom/ipc/QcomQmp.h"      /* package/soc/Qcom/ipc: the AOSS QMP mailbox */
-#include "core/Common/fs/DaguFatFs.h"   /* package/core/Common/fs: the FAT32/FAT16 reader */
+#include "core/Common/fs/DaguFirmware.h" /* package/core/Common/fs: FAT32/FAT16 + split-image reader */
+#include "core/Common/mmio/DaguMmio.h"   /* package/core/Common/mmio: windows and register access */
 #include "../dsp/DaguAudioLink.h"
 #include "debug/DebugUtil.h"
 
@@ -47,15 +48,6 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
-
-/* package/NativeUfs-dagu/NativeUfs.cpp:1750 and :1790 spell these `int`; INT32 is the same
- * arm64 type and the linkage is C, so the declaration is the same ABI (D-019: no bare int).
- * Weak: a kernel built without the UFS carrier still links and the survey reports ufsSymbols
- * = FALSE instead of stealing the boot. */
-extern "C" INT32 native_ufs_part_find(const CHAR8 *name, UINT32 *lun, UINT64 *first,
-                                      UINT64 *blocks) __attribute__((weak_import));
-extern "C" INT32 native_ufs_part_read(UINT32 lun, UINT64 lba, UINT32 blocks, VOID *dst)
-    __attribute__((weak_import));
 
 /* package/Audio/hal/DaguAudioService.cpp (libDaguAudioHal.a, force-loaded): registers the
  * `DaguAudio` IOService the AudioServerPlugIn matches. Weak, so a kernel built without the HAL
@@ -74,8 +66,9 @@ constexpr UINT32 kSmemHostApps = DAGU_SMEM_HOST_APPS; /* 0 */
 constexpr UINT32 kSmemHostAdsp = DAGU_SMEM_HOST_ADSP; /* 2 */
 
 /* TCSR mutex geometry: register = base + 0x1000 * index, bit 0 = owned. Index 3 is the
- * SMEM lock of the DT (hwlock id 3); we take it, read, and release it. */
-constexpr UINT32 kMutexBit = 1u;
+ * SMEM lock of the DT (hwlock id 3); we take it, read, and release it. The survey keeps its own
+ * bounded budget (200 tries) because Phase A must never hang on a lock the ADSP forgot; that is
+ * deliberately shorter than the boot's QCOM_TCSR_MUTEX_TRIES. */
 constexpr UINT32 kMutexTries = 200u;
 constexpr UINT32 kMutexDelayUs = 20u;
 
@@ -83,63 +76,6 @@ constexpr UINT32 kMutexDelayUs = 20u;
  * much larger hash table without a runtime allocation. BSS, not stack. */
 constexpr UINT32 kMdtBufferBytes = 0x8000u;
 constexpr UINT32 kSegmentFilesMax = 0x30u;   /* adsp.b00 .. adsp.b2F is more than b00..b18 */
-constexpr UINT32 kCrashReadBytes = DAGU_AUDIO_CRASH_TEXT;
-
-struct Window {
-    IOMemoryMap *map;
-    volatile UINT8 *va;
-};
-
-/* One physical window, uncached: the survey reads device registers and SMEM directly. */
-BOOL mapWindow(Window *window, UINT64 base, UINT64 size)
-{
-    /* IOKit signature: IOPhysicalAddress / IOByteCount are iokit types, not project ones. */
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
-        (IOPhysicalAddress)base, (IOByteCount)size, kIODirectionNone);
-    if (!memory) return false;
-    window->map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
-    memory->release();
-    window->va = window->map
-                     ? reinterpret_cast<volatile UINT8 *>(window->map->getVirtualAddress())
-                     : nullptr;
-    return window->va != nullptr;
-}
-
-VOID unmapWindow(Window *window)
-{
-    if (window->map) window->map->release();
-    window->map = nullptr;
-    window->va = nullptr;
-}
-
-/* ---- SMEM hardware mutex ------------------------------------------------------- */
-
-/* Takes the TCSR mutex of `index`, polled with a bounded budget: Phase A must never hang on a
- * lock another processor forgot to release, so a failure is reported and the walk continues
- * (the ADSP may not even be running). */
-BOOL mutexAcquire(volatile UINT8 *tcsr, UINT32 *waits)
-{
-    volatile UINT32 *reg = (volatile UINT32 *)(tcsr + DAGU_TCSR_MUTEX_STRIDE * DAGU_TCSR_MUTEX_SMEM_INDEX);
-    for (UINT32 spin = 0; spin < kMutexTries; ++spin) {
-        if ((*reg & kMutexBit) == 0u) {
-            *reg = *reg | kMutexBit;
-            __asm__ volatile("dsb sy" ::: "memory");
-            if ((*reg & kMutexBit) != 0u) {
-                *waits = spin;
-                return true;
-            }
-        }
-        IODelay(kMutexDelayUs);
-    }
-    return false;
-}
-
-VOID mutexRelease(volatile UINT8 *tcsr)
-{
-    volatile UINT32 *reg = (volatile UINT32 *)(tcsr + DAGU_TCSR_MUTEX_STRIDE * DAGU_TCSR_MUTEX_SMEM_INDEX);
-    *reg = *reg & ~kMutexBit;
-    __asm__ volatile("dsb sy" ::: "memory");
-}
 
 /* ---- RPMh command DB ----------------------------------------------------------- */
 
@@ -167,17 +103,6 @@ VOID probeCmdDb(DaguAudioSurvey *survey)
 
 /* ---- firmware ------------------------------------------------------------------ */
 
-struct FatContext {
-    UINT32 lun;
-};
-
-INT32 fatReadBlocks(void *context, UINT64 lba4k, UINT32 count4k, UINT8 *dst)
-{
-    const FatContext *fat = static_cast<const FatContext *>(context);
-    if (!native_ufs_part_read || !fat) return DaguFatIoError;
-    return native_ufs_part_read(fat->lun, lba4k, count4k, dst) ? 0 : DaguFatIoError;
-}
-
 struct MdtContext {
     const UINT8 *data;
     UINT32 size;
@@ -191,42 +116,6 @@ INT32 mdtRead(void *context, UINT64 offset, void *to, BYTES length)
     if ((UINT64)length > (UINT64)mdt->size - offset) return QcomMdtReadError;
     memcpy(to, mdt->data + (UINT32)offset, length);
     return 0;
-}
-
-/* "image/adsp.bXY": the two digits are the DECIMAL program-header index, matching what the
- * firmware ships on the FAT volume (image/adsp.b00..adsp.b18 on this board) and the split-image
- * convention qcom_mdt_load uses (mdt_loader.c sprintf(fw_name + len - 3, "b%02d", i)). Hex
- * nibbles here asked for image/adsp.b0a at index 10 and the read failed as "missing"; keep this
- * in step with DaguAdspLoad.cpp, which performs the real load. */
-BOOL segmentPath(UINT32 index, CHAR8 *path)
-{
-    const CHAR8 prefix[] = "image/adsp.b00";
-    if (index >= 100u) return false; /* only two digits fit; never truncate to a wrong file */
-    for (UINT32 i = 0; i < (UINT32)sizeof(prefix); ++i) path[i] = prefix[i];
-    path[12] = (CHAR8)('0' + (index / 10u) % 10u);
-    path[13] = (CHAR8)('0' + index % 10u);
-    return true;
-}
-
-/* One partition: mount it, find the index file, parse it and count the pieces next to it. */
-BOOL firmwareOnPartition(const CHAR8 *name, DaguFatVolume *volume, DaguFatFile *file)
-{
-    UINT32 lun = 0u;
-    UINT64 first = 0u;
-    UINT64 blocks = 0u;
-    if (!native_ufs_part_find(name, &lun, &first, &blocks) || blocks == 0u) return false;
-
-    FatContext context = {lun};
-    if (dagu_fat_mount(volume, fatReadBlocks, &context, first, blocks) != DaguFatOk) {
-        LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP, "%s: not a mountable FAT volume (lun=%u first=%llu)\n",
-                  name, (unsigned)lun, (unsigned long long)first);
-        return false;
-    }
-    if (dagu_fat_find_path(volume, "image/adsp.mdt", file) != DaguFatOk) {
-        LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP, "%s: image/adsp.mdt not found\n", name);
-        return false;
-    }
-    return true;
 }
 
 /* Reads the .mdt, parses the ELF32 program headers and enumerates adsp.b00..bNN. Only reads:
@@ -245,17 +134,15 @@ VOID probeFirmware(DaguAudioSurvey *survey)
     static UINT8 mdtBuffer[kMdtBufferBytes];
 
     /* modem_a is the A slot the boot loader uses; `modem` is the GPT name of the same region
-     * on some flashes and modem_b is the fallback slot (s0-facts.md 1.1). */
+     * on some flashes and modem_b is the fallback slot (s0-facts.md 1.1). The shared helper walks
+     * the candidates, mounts the first FAT32 volume holding image/adsp.mdt and reports which
+     * partition answered. */
     static const CHAR8 *const kPartitions[] = {"modem_a", "modem", "modem_b"};
-    BOOL mounted = false;
+    static DaguUfsFatCtx fatCtx;
     const CHAR8 *chosen = nullptr;
-    for (UINT32 index = 0; index < 3u && !mounted; ++index) {
-        if (firmwareOnPartition(kPartitions[index], &volume, &file)) {
-            mounted = true;
-            chosen = kPartitions[index];
-        }
-    }
-    if (!mounted || !chosen) {
+    if (!daguFirmwareUfsMountAndFind(&volume, &fatCtx, kPartitions, 3u, "image/adsp.mdt", &file,
+                                     &chosen) ||
+        chosen == nullptr) {
         LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "no FAT32 image/adsp.mdt on modem_a/modem/modem_b\n");
         return;
     }
@@ -293,7 +180,9 @@ VOID probeFirmware(DaguAudioSurvey *survey)
     for (UINT32 index = 0; index < kSegmentFilesMax; ++index) {
         CHAR8 path[20];
         DaguFatFile segment;
-        if (!segmentPath(index, path)) continue;
+        if (!daguFirmwareFormatSegmentPath("image/adsp", index, path, (UINT32)sizeof(path))) {
+            continue;
+        }
         if (dagu_fat_find_path(&volume, path, &segment) == DaguFatOk) {
             survey->segmentFiles++;
             survey->segmentBytes += segment.size;
@@ -333,8 +222,9 @@ VOID probePas(DaguAudioSurvey *survey)
 
 VOID probeQmp(DaguAudioSurvey *survey)
 {
-    Window window = {nullptr, nullptr};
-    if (!mapWindow(&window, DAGU_AOSS_QMP_PHYS, DAGU_AOSS_QMP_SIZE)) {
+    DaguMmioWindow window = DAGU_MMIO_WINDOW_INIT;
+    if (!daguMmioMapOnce(&window, DAGU_AOSS_QMP_PHYS, (UINT32)DAGU_AOSS_QMP_SIZE,
+                         DAGU_MMIO_CACHE_INHIBIT)) {
         LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "AOSS QMP window 0x%llx map failed\n",
                  (unsigned long long)DAGU_AOSS_QMP_PHYS);
         return;
@@ -351,25 +241,29 @@ VOID probeQmp(DaguAudioSurvey *survey)
         LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP, "QMP descriptor not usable rc=%d magic=0x%x\n",
                   (int)survey->qmpRc, (unsigned)probe.magic);
     }
-    unmapWindow(&window);
+    daguMmioUnmap(&window);
 }
 
 /* The SMEM half: partition, items, SMP2P inbound bits and the crash reason. Runs under the
  * TCSR SMEM mutex; a mutex that cannot be taken downgrades to a best-effort read (reported). */
 VOID probeSmem(DaguAudioSurvey *survey)
 {
-    Window smemWindow = {nullptr, nullptr};
-    if (!mapWindow(&smemWindow, DAGU_SMEM_PHYS, DAGU_SMEM_SIZE)) {
+    DaguMmioWindow smemWindow = DAGU_MMIO_WINDOW_INIT;
+    if (!daguMmioMapOnce(&smemWindow, DAGU_SMEM_PHYS, (UINT32)DAGU_SMEM_SIZE,
+                         DAGU_MMIO_CACHE_INHIBIT)) {
         LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "SMEM window 0x%llx+0x%llx map failed\n",
                  (unsigned long long)DAGU_SMEM_PHYS, (unsigned long long)DAGU_SMEM_SIZE);
         return;
     }
     survey->smemMapped = true;
 
-    Window tcsrWindow = {nullptr, nullptr};
+    DaguMmioWindow tcsrWindow = DAGU_MMIO_WINDOW_INIT;
     BOOL locked = false;
-    if (mapWindow(&tcsrWindow, DAGU_TCSR_MUTEX_BASE, kTcsrWindow)) {
-        locked = mutexAcquire(tcsrWindow.va, &survey->mutexWaits);
+    if (daguMmioMapOnce(&tcsrWindow, DAGU_TCSR_MUTEX_BASE, (UINT32)kTcsrWindow,
+                        DAGU_MMIO_CACHE_INHIBIT)) {
+        locked = qcom_smem_hw_lock(tcsrWindow.va, (UINT32)DAGU_TCSR_MUTEX_STRIDE,
+                                   DAGU_TCSR_MUTEX_SMEM_INDEX, kMutexTries, kMutexDelayUs,
+                                   IODelay, &survey->mutexWaits) != 0;
         survey->mutexTaken = locked;
     }
     if (!locked) {
@@ -405,19 +299,19 @@ VOID probeSmem(DaguAudioSurvey *survey)
                 smp2pOffset = offset;
                 smp2pSize = size;
             }
-            if (kItems[index] == (UINT16)DAGU_SMEM_ITEM_ADSP_CRASH) {
-                survey->crashPresent = true;
-                survey->crashSize = size;
-                const UINT32 bytes = size < kCrashReadBytes ? size : kCrashReadBytes;
-                for (UINT32 byte = 0; byte < bytes; ++byte) {
-                    const UINT8 value = view.base[offset + byte];
-                    /* Printable ASCII only: a crash reason from an unknown build must not put
-                     * control bytes into the console. */
-                    survey->crashText[byte] =
-                        (value >= 0x20u && value <= 0x7eu) ? (CHAR8)value : '.';
-                }
-                survey->crashText[bytes] = 0;
-            }
+        }
+
+        /* Item 423 (ADSP crash reason) lives in the GLOBAL SMEM partition, not in the
+         * APPS<->ADSP one the loop above walks, so it is read through the shared helper: that
+         * also gives the survey the same 0x20..0x7e sanitising the boot uses. */
+        {
+            UINT32 crashRaw = 0u;
+
+            (VOID)qcom_smem_crash_reason(&view, (UINT16)DAGU_SMEM_ITEM_ADSP_CRASH,
+                                         survey->crashText,
+                                         (UINT32)sizeof(survey->crashText), &crashRaw);
+            survey->crashPresent = (crashRaw != 0u);
+            survey->crashSize = crashRaw;
         }
 
         if (smp2pOffset != 0u && smp2pSize >= QCOM_SMP2P_ITEM_BYTES) {
@@ -439,9 +333,12 @@ VOID probeSmem(DaguAudioSurvey *survey)
                   (int)survey->partitionRc);
     }
 
-    if (locked) mutexRelease(tcsrWindow.va);
-    unmapWindow(&tcsrWindow);
-    unmapWindow(&smemWindow);
+    if (locked) {
+        qcom_smem_hw_unlock(tcsrWindow.va, (UINT32)DAGU_TCSR_MUTEX_STRIDE,
+                            DAGU_TCSR_MUTEX_SMEM_INDEX);
+    }
+    daguMmioUnmap(&tcsrWindow);
+    daguMmioUnmap(&smemWindow);
 }
 
 VOID surveyAdsp(DaguAudioSurvey *survey)

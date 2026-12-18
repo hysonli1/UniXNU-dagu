@@ -30,15 +30,14 @@
 #include "soc/Qcom/scm/QcomScm.h"          /* package/soc/Qcom/scm: SMC ids, IPCC doorbells */
 #include "soc/Qcom/ipc/QcomSmem.h"
 #include "soc/Qcom/ipc/QcomSmp2p.h"
+#include "core/Common/mmio/DaguMmio.h"   /* package/core/Common/mmio: the window + accessors */
+#include "core/Common/time/DaguTime.h"   /* package/core/Common/time: the shared ms clock */
 #include "debug/DebugUtil.h"
 
 #if defined(DAGU_AUDIO_KERNEL)
 
 #include <IOKit/IOLib.h>
-#include <IOKit/IOMemoryDescriptor.h>
-#include <kern/clock.h>
 #include <kern/thread.h>
-#include <mach/mach_time.h>
 #include <string.h>
 
 namespace {
@@ -46,44 +45,9 @@ namespace {
 /* ---------------------------------------------------------------------------------------------
  * Windows and little helpers
  * ------------------------------------------------------------------------------------------- */
-struct Window {
-    IOMemoryMap *map;
-    volatile UINT8 *va;
-};
-
 /* The TCSR block is the only window Phase B has to map itself: the SMEM and IPCC windows stay
  * mapped by the boot and are reached through dagu_audio_adsp_{smem,ipcc}_window(). */
-Window gTcsr = {};
-
-BOOL mapWindow(Window *window, UINT64 base, UINT64 bytes)
-{
-    if (!window) return false;
-    if (window->map) {
-        window->map->release();
-        window->map = nullptr;
-    }
-    window->va = nullptr;
-    /* IOKit signature: IOPhysicalAddress / IOByteCount / IOOptionBits are IOKit's own types. */
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
-        (IOPhysicalAddress)base, (IOByteCount)bytes, kIODirectionNone);
-    if (!memory) return false;
-    window->map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
-    memory->release();
-    window->va = window->map
-                     ? reinterpret_cast<volatile UINT8 *>(window->map->getVirtualAddress())
-                     : nullptr;
-    return window->va != nullptr;
-}
-
-UINT32 rd32(volatile UINT8 *base, UINT32 offset)
-{
-    return *reinterpret_cast<volatile UINT32 *>(base + offset);
-}
-
-VOID wr32(volatile UINT8 *base, UINT32 offset, UINT32 value)
-{
-    *reinterpret_cast<volatile UINT32 *>(base + offset) = value;
-}
+DaguMmioWindow gTcsr = DAGU_MMIO_WINDOW_INIT;
 
 /* Wire fields are little-endian regardless of what the host happens to be: every payload this
  * unit decodes byte by byte (DaguQ6Apr does the same) so an arm64 host is never assumed. */
@@ -91,13 +55,6 @@ UINT32 le32(const UINT8 *base, UINT32 offset)
 {
     return (UINT32)base[offset] | ((UINT32)base[offset + 1u] << 8) |
            ((UINT32)base[offset + 2u] << 16) | ((UINT32)base[offset + 3u] << 24);
-}
-
-UINT32 nowMs(VOID)
-{
-    UINT64 nanoseconds = 0u;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
-    return (UINT32)(nanoseconds / 1000000ull);
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -197,9 +154,6 @@ UINT32 gReadDoneHead = 0u;
 UINT32 gReadDoneTail = 0u;
 volatile UINT32 gReadDoneCount = 0u;
 
-constexpr UINT32 kMutexBit = 1u;
-constexpr UINT32 kMutexTries = 1000u;
-constexpr UINT32 kMutexDelayUs = 20u;
 constexpr UINT64 kTcsrWindow = 0x4000ull;
 
 /* Allocates gLinkLock exactly once. The losing racer waits for the winner's IOLockAlloc()
@@ -266,31 +220,6 @@ VOID markFatal(UINT32 bits)
 /* ---------------------------------------------------------------------------------------------
  * SMEM: the APPS <-> ADSP partition, the item table and the allocation of 478/479
  * ------------------------------------------------------------------------------------------- */
-BOOL lockSmem(VOID)
-{
-    if (!gTcsr.va) return false;
-    volatile UINT32 *registerValue = reinterpret_cast<volatile UINT32 *>(
-        gTcsr.va + DAGU_TCSR_MUTEX_STRIDE * DAGU_TCSR_MUTEX_SMEM_INDEX);
-    for (UINT32 spin = 0; spin < kMutexTries; ++spin) {
-        if ((*registerValue & kMutexBit) == 0u) {
-            *registerValue = *registerValue | kMutexBit;
-            __asm__ volatile("dsb sy" ::: "memory");
-            if ((*registerValue & kMutexBit) != 0u) return true;
-        }
-        IODelay(kMutexDelayUs);
-    }
-    return false;
-}
-
-VOID unlockSmem(VOID)
-{
-    if (!gTcsr.va) return;
-    volatile UINT32 *registerValue = reinterpret_cast<volatile UINT32 *>(
-        gTcsr.va + DAGU_TCSR_MUTEX_STRIDE * DAGU_TCSR_MUTEX_SMEM_INDEX);
-    *registerValue = *registerValue & ~kMutexBit;
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
 INT32 smemItem(UINT16 item, UINT32 *offset, UINT32 *size)
 {
     if (!gSmemBase) return QcomSmemMissing;
@@ -301,9 +230,13 @@ INT32 smemItem(UINT16 item, UINT32 *offset, UINT32 *size)
  * and qcom_smem_alloc reports QcomSmemExists for exactly that case. */
 INT32 allocItem(UINT16 item, UINT32 bytes)
 {
-    if (!lockSmem()) return -16;
+    if (!qcom_smem_hw_lock(gTcsr.va, (UINT32)DAGU_TCSR_MUTEX_STRIDE,
+                           DAGU_TCSR_MUTEX_SMEM_INDEX, QCOM_TCSR_MUTEX_TRIES,
+                           QCOM_TCSR_MUTEX_DELAY_US, IODelay, nullptr)) {
+        return -16;
+    }
     const INT32 rc = qcom_smem_alloc(&gSmemView, &gPart, item, bytes);
-    unlockSmem();
+    qcom_smem_hw_unlock(gTcsr.va, (UINT32)DAGU_TCSR_MUTEX_STRIDE, DAGU_TCSR_MUTEX_SMEM_INDEX);
     return rc == QcomSmemExists ? QcomSmemOk : rc;
 }
 
@@ -315,9 +248,9 @@ UINT32 drainIpcc(VOID)
     UINT32 events = 0u;
     if (!gIpccBase) return 0u;
     for (UINT32 guard = 0; guard < 32u; ++guard) {
-        const UINT32 id = rd32(gIpccBase, QCOM_IPCC_RECV_ID);
+        const UINT32 id = daguMmioVaRd32(gIpccBase, QCOM_IPCC_RECV_ID);
         if (id == QCOM_IPCC_NONE) break;
-        wr32(gIpccBase, QCOM_IPCC_RECV_CLEAR, id);
+        daguMmioVaWr32(gIpccBase, QCOM_IPCC_RECV_CLEAR, id);
         if (id == QcomIpccId(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) {
             events |= 1u << 0;
         } else if (id == QcomIpccId(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) {
@@ -592,9 +525,9 @@ INT32 sendProbe(UINT32 token)
         (UINT16)DAGU_AUDIO_APR_PROBE_PARAM);
     if (bytes == 0u) return DaguAudioLinkSendFailed;
 
-    const UINT32 start = nowMs();
+    const UINT32 start = daguMs();
     INT32 rc = QcomGlinkAgain;
-    while ((UINT32)(nowMs() - start) < DAGU_AUDIO_APR_PING_MS) {
+    while ((UINT32)(daguMs() - start) < DAGU_AUDIO_APR_PING_MS) {
         lockLink();
         rc = qcom_glink_send(&gLink, gAprChannel, packet, bytes);
         unlockLink();
@@ -613,10 +546,10 @@ BOOL waitReply(UINT32 start, UINT32 *milliseconds)
 {
     for (;;) {
         if (__atomic_load_n(&gPingDone, __ATOMIC_ACQUIRE) != 0u) {
-            if (milliseconds) *milliseconds = nowMs() - start;
+            if (milliseconds) *milliseconds = daguMs() - start;
             return true;
         }
-        if ((UINT32)(nowMs() - start) >= DAGU_AUDIO_APR_PING_MS) return false;
+        if ((UINT32)(daguMs() - start) >= DAGU_AUDIO_APR_PING_MS) return false;
         if (__atomic_load_n(&gPollerRunning, __ATOMIC_ACQUIRE) == 0u) (VOID)serviceLink();
         IOSleep(DAGU_AUDIO_LINK_POLL_MS);
     }
@@ -631,9 +564,9 @@ INT32 pingLocked(DaguAudioPhaseBState *state)
      * (QcomGlinkAgain from qcom_glink_send). Wait for the grant here too, so `audio.ping` right
      * after `audio.boot` is not the one call that has to race the grant. */
     if (gPhaseB.remoteIntents == 0u) {
-        const UINT32 intentStart = nowMs();
+        const UINT32 intentStart = daguMs();
         while (gPhaseB.remoteIntents == 0u &&
-               (UINT32)(nowMs() - intentStart) < DAGU_AUDIO_INTENT_WAIT_MS) {
+               (UINT32)(daguMs() - intentStart) < DAGU_AUDIO_INTENT_WAIT_MS) {
             (VOID)serviceLink();
             if (gPhaseB.remoteIntents == 0u) IOSleep(DAGU_AUDIO_LINK_POLL_MS);
         }
@@ -653,7 +586,7 @@ INT32 pingLocked(DaguAudioPhaseBState *state)
     gPhaseB.pingMs = 0u;
     gPhaseB.stage = DaguAudioPhaseBPing;
 
-    const UINT32 start = nowMs();
+    const UINT32 start = daguMs();
     const INT32 sent = sendProbe(token);
     if (sent != DaguAudioLinkOk) {
         gPhaseB.rc = sent;
@@ -665,7 +598,7 @@ INT32 pingLocked(DaguAudioPhaseBState *state)
     UINT32 milliseconds = 0u;
     if (!waitReply(start, &milliseconds)) {
         gPhaseB.rc = DaguAudioLinkTimeout;
-        gPhaseB.pingMs = nowMs() - start;
+        gPhaseB.pingMs = daguMs() - start;
         LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "apr probe token=%u: no reply in %u ms\n", (unsigned)token,
                  (unsigned)DAGU_AUDIO_APR_PING_MS);
         return DaguAudioLinkTimeout;
@@ -714,7 +647,9 @@ INT32 prepareLinkLocked(DaguAudioPhaseBState *state)
         LOG_ERROR(TAG_AUDIO, AUDIO_ADSP, "phase B: SMEM APPS<->ADSP partition missing\n");
         return DaguAudioLinkNoSmem;
     }
-    if (!gTcsr.va && !mapWindow(&gTcsr, DAGU_TCSR_MUTEX_BASE, kTcsrWindow)) {
+    /* Idempotent: a second open keeps the window the first one mapped. */
+    if (!daguMmioMapOnce(&gTcsr, DAGU_TCSR_MUTEX_BASE, (UINT32)kTcsrWindow,
+                         DAGU_MMIO_CACHE_INHIBIT)) {
         LOG_ERROR(TAG_AUDIO, AUDIO_ADSP, "phase B: TCSR mutex window 0x%llx map failed\n",
                   (unsigned long long)DAGU_TCSR_MUTEX_BASE);
         return DaguAudioLinkNoSmem;
@@ -790,14 +725,14 @@ INT32 prepareLink(DaguAudioPhaseBState *state)
 
 INT32 bootAndPingLocked(DaguAudioPhaseBState *state)
 {
-    const UINT32 start = nowMs();
+    const UINT32 start = daguMs();
 
     /* ---- 1. PAS boot (idempotent: an ADSP already up is reused) ---- */
     INT32 rc = dagu_audio_adsp_boot(&state->boot);
     if (rc != 0) {
         state->stage = -DaguAudioPhaseBBooted;
         state->rc = rc;
-        state->elapsedMs = nowMs() - start;
+        state->elapsedMs = daguMs() - start;
         LOG_ERROR(TAG_AUDIO, AUDIO_ADSP, "phase B: adsp boot rc=%d stage=%d\n", (int)rc,
                   (int)state->boot.stage);
         return rc;
@@ -821,13 +756,13 @@ INT32 bootAndPingLocked(DaguAudioPhaseBState *state)
     if (rc != DaguAudioLinkOk) {
         state->stage = -DaguAudioPhaseBSmem;
         state->rc = rc;
-        state->elapsedMs = nowMs() - start;
+        state->elapsedMs = daguMs() - start;
         return rc;
     }
 
-    const UINT32 linkStart = nowMs();
+    const UINT32 linkStart = daguMs();
     BOOL opened = false;
-    while ((UINT32)(nowMs() - linkStart) < DAGU_AUDIO_GLINK_OPEN_MS) {
+    while ((UINT32)(daguMs() - linkStart) < DAGU_AUDIO_GLINK_OPEN_MS) {
         (VOID)drainIpcc();
         UINT32 bits = 0u;
         if (slaveBits(&bits)) {
@@ -850,7 +785,7 @@ INT32 bootAndPingLocked(DaguAudioPhaseBState *state)
         }
         IOSleep(DAGU_AUDIO_LINK_POLL_MS);
     }
-    state->openMs = nowMs() - linkStart;
+    state->openMs = daguMs() - linkStart;
 
     if (!opened) {
         (VOID)readCrash();
@@ -858,7 +793,7 @@ INT32 bootAndPingLocked(DaguAudioPhaseBState *state)
         memcpy(state->crashReason, gPhaseB.crashReason, sizeof(state->crashReason));
         state->stage = -DaguAudioPhaseBOpen;
         state->rc = DaguAudioLinkTimeout;
-        state->elapsedMs = nowMs() - start;
+        state->elapsedMs = daguMs() - start;
         LOG_ERROR(TAG_AUDIO, AUDIO_ADSP,
                   "phase B: '%s' not open in %u ms (ver=%u local=%u remote=%u rx=0x%x)\n",
                   QCOM_GLINK_APR_CHANNEL, (unsigned)DAGU_AUDIO_GLINK_OPEN_MS,
@@ -879,21 +814,21 @@ INT32 bootAndPingLocked(DaguAudioPhaseBState *state)
      * next probe 6 ms after that succeeded. boot_and_ping() therefore waits for the grant before
      * it returns, so the first packet of a caller (audio.boot, the Phase C tone) goes straight
      * out. A link that never grants one still returns: the probe below then reports the truth. */
-    const UINT32 intentStart = nowMs();
+    const UINT32 intentStart = daguMs();
     while (state->remoteIntents == 0u &&
-           (UINT32)(nowMs() - intentStart) < DAGU_AUDIO_INTENT_WAIT_MS) {
+           (UINT32)(daguMs() - intentStart) < DAGU_AUDIO_INTENT_WAIT_MS) {
         (VOID)serviceLink();
         if (state->remoteIntents == 0u) IOSleep(DAGU_AUDIO_LINK_POLL_MS);
     }
     LOG_DEBUG(TAG_AUDIO, AUDIO_ADSP, "phase B: remote intents=%u after %u ms\n",
-              (unsigned)state->remoteIntents, (unsigned)(nowMs() - intentStart));
+              (unsigned)state->remoteIntents, (unsigned)(daguMs() - intentStart));
 
     /* From here on the background poll thread owns the periodic work. */
     (VOID)startPoller();
 
     /* ---- 4. the read-only Q6AFE probe ---- */
     rc = pingLocked(state);
-    state->elapsedMs = nowMs() - start;
+    state->elapsedMs = daguMs() - start;
     LOG_INFO(TAG_AUDIO, AUDIO_ADSP,
              "phase B: rc=%d stage=%d elapsed=%u ms ping=%u alive=%u opcode=0x%x status=%d\n",
              (int)state->rc, (int)state->stage, (unsigned)state->elapsedMs,
@@ -1034,9 +969,9 @@ static INT32 sendWithRetry(const UINT8 *packet, UINT32 length, UINT32 timeout_ms
 {
     if (dagu_audio_link_fatal()) return QcomGlinkNotOpen;
 
-    const UINT32 start = nowMs();
+    const UINT32 start = daguMs();
     INT32 rc = QcomGlinkAgain;
-    while ((UINT32)(nowMs() - start) < timeout_ms) {
+    while ((UINT32)(daguMs() - start) < timeout_ms) {
         lockLink();
         if (!gAprChannel) {
             /* Rebuild in progress (dagu_audio_boot_and_ping dropped the channel): tell the
@@ -1153,9 +1088,9 @@ INT32 dagu_audio_link_send_apr(const UINT8 *packet, UINTN length, UINT32 token,
     if (sent != QcomGlinkOk) {
         result = linkCodeToDagu(sent);
     } else {
-        const UINT32 start = nowMs();
+        const UINT32 start = daguMs();
         while (__atomic_load_n(&gSyncDone, __ATOMIC_ACQUIRE) == 0u &&
-               (UINT32)(nowMs() - start) < budget) {
+               (UINT32)(daguMs() - start) < budget) {
             (VOID)drainIpcc();
             (VOID)serviceLink();
             if (__atomic_load_n(&gSyncDone, __ATOMIC_ACQUIRE) != 0u) break;

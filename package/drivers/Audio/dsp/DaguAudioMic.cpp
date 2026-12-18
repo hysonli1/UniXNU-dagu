@@ -46,6 +46,8 @@
  * no static constructor -- every file-scope object below is a zero-initialised POD. */
 #include "types.h"
 #include "DaguAudioMic.h"
+#include "mmio/DaguMmio.h"   /* package/core/Common/mmio: the one register/cache primitive */
+#include "time/DaguTime.h"   /* package/core/Common/time: the shared millisecond clock */
 
 /* ---------------------------------------------------------------------------------------------
  * Pure register arithmetic. No IOKit, no APR, no globals: the host test links this half of the
@@ -298,24 +300,24 @@ BOOL mapWindow(Window *window, UINT64 base, UINT64 bytes)
     return window->va != nullptr;
 }
 
+/* The shared raw-VA accessor is the one store; the barrier is this block's existing ordering
+ * contract (the next register write must not pass this one) and is applied here for every caller. */
 UINT32 rd32(volatile UINT8 *base, UINT32 offset)
 {
-    return *reinterpret_cast<volatile UINT32 *>(base + offset);
+    return daguMmioVaRd32(base, offset);
 }
 
 VOID wr32(volatile UINT8 *base, UINT32 offset, UINT32 value)
 {
-    *reinterpret_cast<volatile UINT32 *>(base + offset) = value;
+    daguMmioVaWr32(base, offset, value);
     /* The macro must not see the next register write before this one lands (same barrier the
      * reference and DaguAudioTone.cpp use). */
-    __asm__ volatile("dsb sy" ::: "memory");
+    daguMmioBarrierFull();
 }
 
 UINT32 nowMs(VOID)
 {
-    UINT64 nanoseconds = 0u;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
-    return (UINT32)(nanoseconds / 1000000ull);
+    return daguMs();
 }
 
 /* The capture buffer is cacheable and the ADSP writes it, so each slot needs `dc civac` before
@@ -326,6 +328,12 @@ constexpr UINT32 kCacheInvalidate = 2u;
 VOID cacheRange(const VOID *p, UINTN len, UINT32 op)
 {
     if (!p || !len) return;
+    /* Clean+invalidate before handing a slot to the ADSP is the shared clean-to-PoC
+     * (dc civac + dsb sy); invalidate-only before the CPU reads back is dc ivac and stays here. */
+    if (op == kCacheCleanInvalidate) {
+        daguMmioCleanToPoc(p, len);
+        return;
+    }
     UINT64 ctr = 0u;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     const UINTN line = (UINTN)4u << ((ctr >> 16) & 15u);
@@ -335,8 +343,6 @@ VOID cacheRange(const VOID *p, UINTN len, UINT32 op)
     for (; at < end; at += line) {
         if (op == kCacheInvalidate) {
             __asm__ volatile("dc ivac, %0" ::"r"(at) : "memory");
-        } else if (op == kCacheCleanInvalidate) {
-            __asm__ volatile("dc civac, %0" ::"r"(at) : "memory");
         } else {
             __asm__ volatile("dc cvac, %0" ::"r"(at) : "memory");
         }

@@ -21,7 +21,9 @@
 #include "soc/Qcom/ipc/QcomSmem.h"     /* package/soc/Qcom/ipc: SMEM TOC/partition/item reader */
 #include "soc/Qcom/ipc/QcomSmp2p.h"    /* package/soc/Qcom/ipc: the SMP2P item layout */
 #include "soc/Qcom/ipc/QcomQmp.h"      /* package/soc/Qcom/ipc: the AOSS QMP mailbox */
-#include "core/Common/fs/DaguFatFs.h"   /* package/core/Common/fs: the FAT32/FAT16 reader */
+#include "core/Common/fs/DaguFirmware.h" /* package/core/Common/fs: FAT32/FAT16 + split-image reader */
+#include "core/Common/mmio/DaguMmio.h"   /* package/core/Common/mmio: the one register accessor */
+#include "core/Common/time/DaguTime.h"   /* package/core/Common/time: the shared millisecond clock */
 #include "DaguRpmhVote.h"
 #include "debug/DebugUtil.h"
 
@@ -30,8 +32,6 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
-#include <kern/clock.h>
-#include <mach/mach_time.h>
 #include <string.h>
 
 /* The GIC SPI hook the UFS driver also uses (package/NativeUfs-dagu/NativeUfs.cpp:1043). Its
@@ -42,131 +42,25 @@ extern "C" IOReturn armcpu_spi_attach(UINT32 intid, bool enable, VOID (*handler)
                                      VOID *context, UINT32 *a, UINT64 *b)
     __attribute__((weak_import));
 
-/* package/NativeUfs-dagu/NativeUfs.cpp:1750 and :1790 spell these `int`; INT32 is the same arm64
- * type and the linkage is C, so the declaration is the same ABI. Weak for the same reason. */
-extern "C" INT32 native_ufs_part_find(const CHAR8 *name, UINT32 *lun, UINT64 *first,
-                                     UINT64 *blocks) __attribute__((weak_import));
-extern "C" INT32 native_ufs_part_read(UINT32 lun, UINT64 lba, UINT32 blocks, VOID *dst)
-    __attribute__((weak_import));
-
 namespace {
 
 /* ---------------------------------------------------------------------------------------------
  * Windows
  * ------------------------------------------------------------------------------------------- */
-struct Window {
-    IOMemoryMap *map;
-    volatile UINT8 *va;
-};
-
 /* SMEM and IPCC stay mapped for the life of the kernel: the console, the doorbell helper and
  * wave 2's GLINK poll all work on these two. The rest are released as soon as their step ends. */
-Window gSmemWindow = {};
-Window gIpccWindow = {};
-Window gQmpWindow = {};
-Window gTcsrWindow = {};
-Window gCarveoutWindow = {};
-
-BOOL mapWindow(Window *window, UINT64 base, UINT64 bytes, IOOptionBits options)
-{
-    /* A retried boot (or a second survey) must not leak the previous mapping. */
-    if (window->map) {
-        window->map->release();
-        window->map = nullptr;
-    }
-    window->va = nullptr;
-    /* IOKit signature: IOPhysicalAddress / IOByteCount / IOOptionBits are IOKit's own types. */
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(
-        (IOPhysicalAddress)base, (IOByteCount)bytes, kIODirectionNone);
-    if (!memory) return false;
-    window->map = memory->map(options);
-    memory->release();
-    window->va = window->map
-                     ? reinterpret_cast<volatile UINT8 *>(window->map->getVirtualAddress())
-                     : nullptr;
-    return window->va != nullptr;
-}
-
-VOID unmapWindow(Window *window)
-{
-    if (window->map) window->map->release();
-    window->map = nullptr;
-    window->va = nullptr;
-}
-
-UINT32 rd32(volatile UINT8 *base, UINT32 offset)
-{
-    return *reinterpret_cast<volatile UINT32 *>(base + offset);
-}
-
-VOID wr32(volatile UINT8 *base, UINT32 offset, UINT32 value)
-{
-    *reinterpret_cast<volatile UINT32 *>(base + offset) = value;
-}
-
-UINT32 nowMs(VOID)
-{
-    UINT64 nanoseconds = 0u;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
-    return (UINT32)(nanoseconds / 1000000ull);
-}
-
-/* Clean and invalidate [p, p + bytes) to the point of coherency, then a full barrier. This is
- * what the secure world sees: it reads the metadata and the carveout through its own mapping, so
- * the bytes must have left this core's caches first. Line size comes from CTR_EL0, as in
- * A650Zap.cpp's CleanToPoc. */
-VOID cleanToPoc(const VOID *p, UINTN bytes)
-{
-    if (!p || !bytes) return;
-    UINT64 ctr = 0u;
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    const UINTN line = (UINTN)(4u) << ((UINT32)(ctr >> 16) & 15u);
-    const ADDRESS start = PTR_TO_ADDR(p) & ~(ADDRESS)(line - 1u);
-    const ADDRESS end = PTR_TO_ADDR(p) + bytes;
-    for (ADDRESS at = start; at < end; at += line) {
-        __asm__ volatile("dc civac, %0" ::"r"(at) : "memory");
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-}
+DaguMmioWindow gSmemWindow = DAGU_MMIO_WINDOW_INIT;
+DaguMmioWindow gIpccWindow = DAGU_MMIO_WINDOW_INIT;
+DaguMmioWindow gQmpWindow = DAGU_MMIO_WINDOW_INIT;
+DaguMmioWindow gTcsrWindow = DAGU_MMIO_WINDOW_INIT;
+DaguMmioWindow gCarveoutWindow = DAGU_MMIO_WINDOW_INIT;
 
 /* ---------------------------------------------------------------------------------------------
  * SMEM: the APPS <-> ADSP partition (host 0 <-> host 2) under the TCSR hardware mutex.
  * ------------------------------------------------------------------------------------------- */
-constexpr UINT32 kMutexBit = 1u;
-constexpr UINT32 kMutexTries = 1000u;
-constexpr UINT32 kMutexDelayUs = 20u;
-
 QcomSmem gSmem = {};             /* base = the SMEM window, size = DAGU_SMEM_SIZE */
 QcomSmemPartition gPart = {};    /* the APPS <-> ADSP partition */
 QcomSmp2p gSmp2p = {};           /* outbound item 429 ("master-kernel") */
-
-BOOL lockSmem(UINT32 *waits)
-{
-    if (!gTcsrWindow.va) return false;
-    volatile UINT32 *registerValue = reinterpret_cast<volatile UINT32 *>(
-        gTcsrWindow.va + DAGU_TCSR_MUTEX_STRIDE * DAGU_TCSR_MUTEX_SMEM_INDEX);
-    for (UINT32 spin = 0; spin < kMutexTries; ++spin) {
-        if ((*registerValue & kMutexBit) == 0u) {
-            *registerValue = *registerValue | kMutexBit;
-            __asm__ volatile("dsb sy" ::: "memory");
-            if ((*registerValue & kMutexBit) != 0u) {
-                if (waits) *waits = spin;
-                return true;
-            }
-        }
-        IODelay(kMutexDelayUs);
-    }
-    return false;
-}
-
-VOID unlockSmem(VOID)
-{
-    if (!gTcsrWindow.va) return;
-    volatile UINT32 *registerValue = reinterpret_cast<volatile UINT32 *>(
-        gTcsrWindow.va + DAGU_TCSR_MUTEX_STRIDE * DAGU_TCSR_MUTEX_SMEM_INDEX);
-    *registerValue = *registerValue & ~kMutexBit;
-    __asm__ volatile("dsb sy" ::: "memory");
-}
 
 /* Offset and size of an SMEM item of the ADSP partition, in image bytes. Read-only: the item
  * table is walked without the mutex, which is what the reference does for its find helper. */
@@ -193,9 +87,9 @@ UINT32 ipccDrain(VOID)
     UINT32 events = 0u;
     if (!gIpccWindow.va) return 0u;
     for (UINT32 guard = 0; guard < kIpccDrainGuard; ++guard) {
-        const UINT32 id = rd32(gIpccWindow.va, QCOM_IPCC_RECV_ID);
+        const UINT32 id = daguMmioVaRd32(gIpccWindow.va, QCOM_IPCC_RECV_ID);
         if (id == QCOM_IPCC_NONE) break;
-        wr32(gIpccWindow.va, QCOM_IPCC_RECV_CLEAR, id);
+        daguMmioVaWr32(gIpccWindow.va, QCOM_IPCC_RECV_CLEAR, id);
         if (id == QcomIpccId(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) {
             events |= kEventSmp2p;
         } else if (id == QcomIpccId(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) {
@@ -219,22 +113,12 @@ VOID ipccInterrupt(VOID *context)
 /* ---------------------------------------------------------------------------------------------
  * Firmware: modem_a / modem / modem_b -> FAT32 -> image/adsp.mdt + image/adsp.bNN
  * ------------------------------------------------------------------------------------------- */
-struct FatContext {
-    UINT32 lun;
-};
-
 DaguFatVolume gVolume = {};
 DaguFatFile gMdtFile = {};
+DaguUfsFatCtx gFatCtx = {};   /* the LUN the mounted volume reads through */
 QcomMdtImage gMdt = {};
 UINT8 gMdtBuffer[DAGU_ADSP_MDT_BYTES] = {};
 UINT8 gChunk[DAGU_ADSP_CHUNK_BYTES] = {};
-
-INT32 fatReadBlocks(void *context, UINT64 lba4k, UINT32 count4k, UINT8 *dst)
-{
-    const FatContext *fat = static_cast<const FatContext *>(context);
-    if (!native_ufs_part_read || !fat || !dst) return DaguFatIoError;
-    return native_ufs_part_read(fat->lun, lba4k, count4k, dst) ? 0 : DaguFatIoError;
-}
 
 INT32 mdtRead(void *context, UINT64 offset, void *to, BYTES length)
 {
@@ -245,51 +129,18 @@ INT32 mdtRead(void *context, UINT64 offset, void *to, BYTES length)
     return 0;
 }
 
-/* "image/adsp.bXY": the two digits are the DECIMAL program-header index, matching what the
- * firmware actually ships on the FAT volume (image/adsp.b00..adsp.b18 on this board) and the
- * split-image convention qcom_mdt_load uses (mdt_loader.c:174 sprintf(fw_name + len - 3,
- * "b%02d", i) - %02d, not %02x). Hex nibbles here asked for image/adsp.b0a at index 10 and the
- * read failed with "missing". */
-BOOL segmentPath(UINT32 index, CHAR8 *path)
-{
-    const CHAR8 prefix[] = "image/adsp.b00";
-    if (index >= 100u) return false; /* only two digits fit; never truncate to a wrong file */
-    for (UINT32 i = 0; i < (UINT32)sizeof(prefix); ++i) path[i] = prefix[i];
-    path[12] = (CHAR8)('0' + (index / 10u) % 10u);
-    path[13] = (CHAR8)('0' + index % 10u);
-    return true;
-}
-
-/* Mounts one candidate partition and locates image/adsp.mdt in it. */
-BOOL firmwareOnPartition(const CHAR8 *name, FatContext *context)
-{
-    UINT32 lun = 0u;
-    UINT64 first = 0u;
-    UINT64 blocks = 0u;
-    if (!native_ufs_part_find || !native_ufs_part_find(name, &lun, &first, &blocks) || !blocks) {
-        return false;
-    }
-    context->lun = lun;
-    if (dagu_fat_mount(&gVolume, fatReadBlocks, context, first, blocks) != DaguFatOk) {
-        return false;
-    }
-    return dagu_fat_find_path(&gVolume, "image/adsp.mdt", &gMdtFile) == DaguFatOk;
-}
-
 /* Reads image/adsp.mdt and parses its ELF32 program headers. */
-INT32 loadFirmwareHeaders(DaguAdspBootState *out, FatContext *context)
+INT32 loadFirmwareHeaders(DaguAdspBootState *out)
 {
     static const CHAR8 *const kPartitions[] = {"modem_a", "modem", "modem_b"};
-    BOOL mounted = false;
     const CHAR8 *chosen = nullptr;
 
-    for (UINT32 index = 0; index < ARRAY_SIZE(kPartitions) && !mounted; ++index) {
-        if (firmwareOnPartition(kPartitions[index], context)) {
-            mounted = true;
-            chosen = kPartitions[index];
-        }
-    }
-    if (!mounted || !chosen) {
+    /* modem_a is the A slot the boot loader uses; `modem` is the GPT name of the same region on
+     * some flashes and modem_b is the fallback slot. The shared helper mounts the first candidate
+     * whose FAT32 volume holds image/adsp.mdt. */
+    if (!daguFirmwareUfsMountAndFind(&gVolume, &gFatCtx, kPartitions, ARRAY_SIZE(kPartitions),
+                                     "image/adsp.mdt", &gMdtFile, &chosen) ||
+        chosen == nullptr) {
         LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "no FAT32 image/adsp.mdt on modem_a/modem/modem_b\n");
         return DaguFatNotFound;
     }
@@ -348,22 +199,13 @@ INT32 smp2pSlaveBits(UINT32 *bits)
 {
     UINT32 offset = 0u;
     UINT32 size = 0u;
-    if (smemItem((UINT16)DAGU_SMP2P_ITEM_IN, &offset, &size) != QcomSmemOk) return 0;
-    if (size < QCOM_SMP2P_ITEM_BYTES) return 0;
-    gSlaveInOffset = offset;
-    gSlaveInSize = size;
-    volatile UINT32 *in = reinterpret_cast<volatile UINT32 *>(gSmemWindow.va + offset);
-    if (qcom_smp2p_check_in(in, (UINT16)DAGU_SMEM_HOST_APPS, (UINT16)DAGU_SMEM_HOST_ADSP) !=
-        QcomSmp2pOk) {
+    if (!qcom_smp2p_read_smem_entry(&gSmem, &gPart, (UINT16)DAGU_SMP2P_ITEM_IN,
+                                   (UINT16)DAGU_SMEM_HOST_APPS, (UINT16)DAGU_SMEM_HOST_ADSP,
+                                   DAGU_SMP2P_ENTRY_IN, bits, &offset, &size)) {
         return 0;
     }
-    QcomSmp2p view = {};
-    view.in = in;
-    view.local_pid = (UINT16)DAGU_SMEM_HOST_APPS;
-    view.remote_pid = (UINT16)DAGU_SMEM_HOST_ADSP;
-    const INT32 entry = qcom_smp2p_find_in(&view, DAGU_SMP2P_ENTRY_IN);
-    if (entry < 0) return 0;
-    *bits = qcom_smp2p_in_value(&view, entry);
+    gSlaveInOffset = offset;
+    gSlaveInSize = size;
     return 1;
 }
 
@@ -371,29 +213,13 @@ INT32 smp2pSlaveBits(UINT32 *bits)
  * Returns TRUE when the item holds something, so the poll can stop on the first crash. */
 BOOL readCrashReason(DaguAdspBootState *out)
 {
-    QcomSmemPartition global = {};
-    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) !=
-        QcomSmemOk) {
-        return false;
-    }
-    UINT32 offset = 0u;
-    UINT32 size = 0u;
-    if (qcom_smem_find(&gSmem, &global, (UINT16)DAGU_SMEM_ITEM_ADSP_CRASH, &offset, &size) !=
-            QcomSmemOk ||
-        size == 0u) {
-        return false;
-    }
-    out->crashPresent = true;
-    out->crashSize = size;
-    UINT32 n = 0u;
-    for (; n < DAGU_ADSP_CRASH_TEXT && n < size; ++n) {
-        const UINT8 value = gSmemWindow.va[offset + n];
-        if (value == 0u) break;
-        /* Printable ASCII only: an unknown build must not put control bytes on the console. */
-        out->crashReason[n] = (value >= 0x20u && value <= 0x7eu) ? (CHAR8)value : '.';
-    }
-    out->crashReason[n] = 0;
-    return n != 0u;
+    UINT32 raw = 0u;
+    const BOOL found = qcom_smem_crash_reason(
+        &gSmem, (UINT16)DAGU_SMEM_ITEM_ADSP_CRASH, out->crashReason,
+        (UINT32)sizeof(out->crashReason), &raw);
+    out->crashPresent = (raw != 0u);
+    out->crashSize = raw;
+    return found;
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -430,57 +256,49 @@ volatile UINT32 gBusy = 0u;
  * ------------------------------------------------------------------------------------------- */
 constexpr CHAR8 kQmpLoadState[] = "{class: image, res: load_state, name: adsp, val: on}";
 
+/* The three callbacks qcom_qmp_send_blocking() drives the mailbox with: the same IPCC drain and
+ * the same 2 ms slice the hand-written loop used, plus the shared monotonic clock. */
+VOID ipccDrainPoll(VOID *context)
+{
+    (VOID)context;
+    (VOID)ipccDrain();
+}
+
+UINT32 qmpNowMs(VOID *context)
+{
+    (VOID)context;
+    return daguMs();
+}
+
+VOID qmpSleepMs(VOID *context, UINT32 ms)
+{
+    (VOID)context;
+    IOSleep(ms);
+}
+
 INT32 qmpLoadState(DaguAdspBootState *out)
 {
     if (!gQmpWindow.va) return -12;
 
-    QcomQmp qmp = {};
-    qcom_qmp_init(&qmp, reinterpret_cast<volatile UINT32 *>(gQmpWindow.va), DAGU_AOSS_QMP_SIZE,
-                  qmpKick, nullptr);
+    QcomQmpSendOpts opts = {};
+    opts.kick = qmpKick;
+    opts.poll = ipccDrainPoll;
+    opts.now_ms = qmpNowMs;
+    opts.sleep_ms = qmpSleepMs;
+    opts.context = nullptr;
+    opts.open_timeout_ms = DAGU_ADSP_QMP_OPEN_MS;
+    opts.send_timeout_ms = DAGU_ADSP_QMP_SEND_MS;
+    /* The boot always re-states load_state: an already-open channel is still sent on. */
+    opts.skip_if_open = false;
 
-    const UINT32 openStart = nowMs();
-    for (;;) {
-        (VOID)ipccDrain();
-        const INT32 state = qcom_qmp_step(&qmp);
-        if (state == QcomQmpOpen) break;
-        if (state < 0) {
-            out->qmpRc = state;
-            return state;
-        }
-        if ((UINT32)(nowMs() - openStart) >= DAGU_ADSP_QMP_OPEN_MS) {
-            out->qmpRc = -110;
-            return -110;
-        }
-        IOSleep(2);
-    }
-    out->qmpMagic = rd32(gQmpWindow.va, 0u);
-
-    const INT32 sendRc = qcom_qmp_send(&qmp, kQmpLoadState);
-    if (sendRc != QcomQmpSending) {
-        out->qmpRc = sendRc;
-        return sendRc;
-    }
-
-    const UINT32 sendStart = nowMs();
-    for (;;) {
-        (VOID)ipccDrain();
-        const INT32 state = qcom_qmp_step(&qmp);
-        if (state == QcomQmpOpen) {
-            out->qmpOk = true;
-            out->qmpRc = 0;
-            return 0;
-        }
-        if (state < 0) {
-            out->qmpRc = state;
-            return state;
-        }
-        if ((UINT32)(nowMs() - sendStart) >= DAGU_ADSP_QMP_SEND_MS) {
-            qcom_qmp_abandon(&qmp);
-            out->qmpRc = -110;
-            return -110;
-        }
-        IOSleep(2);
-    }
+    BOOL wasOpen = false;
+    const INT32 rc = qcom_qmp_send_blocking(reinterpret_cast<volatile UINT32 *>(gQmpWindow.va),
+                                            DAGU_AOSS_QMP_SIZE, kQmpLoadState, &opts, &wasOpen,
+                                            &out->qmpMagic);
+    (VOID)wasOpen;
+    out->qmpRc = rc;
+    if (rc == 0) out->qmpOk = true;
+    return rc;
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -518,7 +336,10 @@ VOID releaseMetadata(VOID)
 VOID *pasMapCarveout(VOID *context, UINT64 pa, UINT64 size)
 {
     (VOID)context;
-    if (!mapWindow(&gCarveoutWindow, pa, size, kIOMapAnywhere | kIOMapWriteCombineCache)) {
+    /* A retried load must not keep the previous range mapped: unmap first, then take the window
+     * (the map is one range per lifetime, and the loader maps the carveout once per attempt). */
+    daguMmioUnmap(&gCarveoutWindow);
+    if (!daguMmioMapOnce(&gCarveoutWindow, pa, (UINT32)size, DAGU_MMIO_CACHE_WC)) {
         return nullptr;
     }
     return const_cast<UINT8 *>(gCarveoutWindow.va);
@@ -528,7 +349,7 @@ VOID pasUnmapCarveout(VOID *context, VOID *va)
 {
     (VOID)context;
     (VOID)va;
-    unmapWindow(&gCarveoutWindow);
+    daguMmioUnmap(&gCarveoutWindow);
 }
 
 INT32 pasAllocMeta(VOID *context, UINT64 bytes, UINT64 *paOut, VOID **vaOut)
@@ -573,17 +394,17 @@ VOID pasCleanDcache(VOID *context, const VOID *va, UINT64 pa, UINT64 bytes)
     (VOID)context;
     (VOID)pa;
     if (va) {
-        cleanToPoc(va, (UINTN)bytes);
+        daguMmioCleanToPoc(va, (UINTN)bytes);
     } else {
         /* dc civac requires a virtual address; never pass a physical address to it. */
-        __asm__ volatile("dsb sy" ::: "memory");
+        daguMmioBarrierFull();
     }
 }
 
 VOID pasBarrier(VOID *context)
 {
     (VOID)context;
-    __asm__ volatile("dsb sy" ::: "memory");
+    daguMmioBarrierFull();
 }
 
 /* One PT_LOAD piece: the file must hold it (a larger file is read up to p_filesz only, the
@@ -600,7 +421,7 @@ INT32 pasCopySegment(VOID *context, UINT32 index, UINT64 offset, UINT8 *dst, UIN
     if (piece.file_size == 0u || offset > piece.file_size || len > piece.file_size - offset) {
         return -1;
     }
-    if (!segmentPath(index, path)) {
+    if (!daguFirmwareFormatSegmentPath("image/adsp", index, path, (UINT32)sizeof(path))) {
         LOG_ERROR(TAG_AUDIO, AUDIO_ADSP, "segment %u: no b%02u file name\n", (unsigned)index,
                   (unsigned)index);
         return -1;
@@ -615,15 +436,9 @@ INT32 pasCopySegment(VOID *context, UINT32 index, UINT64 offset, UINT8 *dst, UIN
                   (unsigned)segment.size, (unsigned)piece.file_size);
         return -1;
     }
-    UINT64 done = 0u;
-    while (done < len) {
-        UINT32 take = (UINT32)(len - done);
-        if (take > DAGU_ADSP_CHUNK_BYTES) take = DAGU_ADSP_CHUNK_BYTES;
-        if (dagu_fat_read_file(&gVolume, &segment, offset + done, gChunk, take) != DaguFatOk) {
-            return -1;
-        }
-        memcpy(dst + done, gChunk, take);
-        done += take;
+    if (daguFirmwareCopyFileChunked(&gVolume, &segment, offset, dst, len, gChunk,
+                                    DAGU_ADSP_CHUNK_BYTES) != DAGU_FW_OK) {
+        return -1;
     }
     if (out) out->segmentBytes += len;
     return 0;
@@ -781,7 +596,7 @@ INT32 waitForSlave(DaguAdspBootState *out, UINT32 startedMs)
             if ((bits & DAGU_SMP2P_BIT_READY) != 0u) {
                 if (!out->smp2pReady) {
                     out->smp2pReady = true;
-                    out->bootMs = (UINT32)(nowMs() - startedMs);
+                    out->bootMs = (UINT32)(daguMs() - startedMs);
                 }
                 if ((bits & DAGU_SMP2P_BIT_HANDOVER) != 0u) {
                     out->smp2pHandover = true;
@@ -796,7 +611,7 @@ INT32 waitForSlave(DaguAdspBootState *out, UINT32 startedMs)
             return -5;
         }
 
-        if ((UINT32)(nowMs() - startedMs) >= DAGU_ADSP_BOOT_TIMEOUT_MS) break;
+        if ((UINT32)(daguMs() - startedMs) >= DAGU_ADSP_BOOT_TIMEOUT_MS) break;
         IOSleep(DAGU_ADSP_POLL_MS);
     }
 
@@ -825,10 +640,8 @@ INT32 failAt(DaguAdspBootState *out, INT32 stage, INT32 rc)
 
 VOID dagu_audio_ipcc_ring(UINT32 client, UINT32 signal)
 {
-    if (!gIpccWindow.va) return;
-    __asm__ volatile("dsb sy" ::: "memory");
-    wr32(gIpccWindow.va, QCOM_IPCC_SEND, QcomIpccId(client, signal));
-    __asm__ volatile("dsb sy" ::: "memory");
+    /* package/soc/Qcom/scm: the one doorbell write, with its barriers and its NULL check. */
+    qcom_ipcc_ring(gIpccWindow.va, client, signal);
 }
 
 volatile UINT8 *dagu_audio_adsp_smem_window(VOID)
@@ -863,8 +676,8 @@ INT32 bootLocked(DaguAdspBootState *out)
     INT32 rc = 0;
 
     /* ---- 1. windows ---- */
-    if (!mapWindow(&gSmemWindow, DAGU_SMEM_PHYS, DAGU_SMEM_SIZE,
-                   kIOMapAnywhere | kIOMapInhibitCache)) {
+    if (!daguMmioMapOnce(&gSmemWindow, DAGU_SMEM_PHYS, (UINT32)DAGU_SMEM_SIZE,
+                         DAGU_MMIO_CACHE_INHIBIT)) {
         return failAt(out, DaguAdspStageMapped, -12);
     }
     out->smemMapped = true;
@@ -874,16 +687,16 @@ INT32 bootLocked(DaguAdspBootState *out)
     /* The TCSR mutex is required to allocate an SMEM item; without the window this cannot be
      * done safely, so it is a hard requirement here (unlike the read-only survey, which
      * downgrades to a best-effort walk). */
-    out->tcsrMapped =
-        mapWindow(&gTcsrWindow, DAGU_TCSR_MUTEX_BASE, 0x4000u, kIOMapAnywhere | kIOMapInhibitCache);
+    out->tcsrMapped = daguMmioMapOnce(&gTcsrWindow, DAGU_TCSR_MUTEX_BASE, 0x4000u,
+                                      DAGU_MMIO_CACHE_INHIBIT);
     if (!out->tcsrMapped) return failAt(out, DaguAdspStageMapped, -12);
-    if (!mapWindow(&gIpccWindow, DAGU_IPCC_PHYS, DAGU_IPCC_SIZE,
-                   kIOMapAnywhere | kIOMapInhibitCache)) {
+    if (!daguMmioMapOnce(&gIpccWindow, DAGU_IPCC_PHYS, (UINT32)DAGU_IPCC_SIZE,
+                         DAGU_MMIO_CACHE_INHIBIT)) {
         return failAt(out, DaguAdspStageMapped, -12);
     }
     out->ipccMapped = true;
-    out->qmpMapped = mapWindow(&gQmpWindow, DAGU_AOSS_QMP_PHYS, DAGU_AOSS_QMP_SIZE,
-                               kIOMapAnywhere | kIOMapInhibitCache);
+    out->qmpMapped = daguMmioMapOnce(&gQmpWindow, DAGU_AOSS_QMP_PHYS, (UINT32)DAGU_AOSS_QMP_SIZE,
+                                     DAGU_MMIO_CACHE_INHIBIT);
     out->stage = DaguAdspStageMapped;
 
     /* ---- 2. firmware ---- */
@@ -892,8 +705,7 @@ INT32 bootLocked(DaguAdspBootState *out)
         LOG_WARN(TAG_AUDIO, AUDIO_ADSP, "UFS partition reader not linked\n");
         return failAt(out, DaguAdspStageFirmware, -38);
     }
-    FatContext fat = {};
-    rc = loadFirmwareHeaders(out, &fat);
+    rc = loadFirmwareHeaders(out);
     if (rc != 0) return failAt(out, DaguAdspStageFirmware, rc);
     out->stage = DaguAdspStageFirmware;
 
@@ -902,11 +714,16 @@ INT32 bootLocked(DaguAdspBootState *out)
                                        (UINT16)DAGU_SMEM_HOST_ADSP, &gPart);
     if (out->smp2pRc != QcomSmemOk) return failAt(out, DaguAdspStageSmp2p, out->smp2pRc);
 
-    if (!lockSmem(&out->smemMutexWaits)) return failAt(out, DaguAdspStageSmp2p, -16);
+    if (!qcom_smem_hw_lock(gTcsrWindow.va, (UINT32)DAGU_TCSR_MUTEX_STRIDE,
+                           DAGU_TCSR_MUTEX_SMEM_INDEX, QCOM_TCSR_MUTEX_TRIES,
+                           QCOM_TCSR_MUTEX_DELAY_US, IODelay, &out->smemMutexWaits)) {
+        return failAt(out, DaguAdspStageSmp2p, -16);
+    }
     out->smemMutexTaken = true;
     const INT32 allocRc = qcom_smem_alloc(&gSmem, &gPart, (UINT16)DAGU_SMP2P_ITEM_OUT,
                                           QCOM_SMP2P_ITEM_BYTES);
-    unlockSmem();
+    qcom_smem_hw_unlock(gTcsrWindow.va, (UINT32)DAGU_TCSR_MUTEX_STRIDE,
+                        DAGU_TCSR_MUTEX_SMEM_INDEX);
     if (allocRc != QcomSmemOk && allocRc != QcomSmemExists) {
         return failAt(out, DaguAdspStageSmp2p, allocRc);
     }
@@ -929,13 +746,13 @@ INT32 bootLocked(DaguAdspBootState *out)
     out->stage = DaguAdspStageSmp2p;
 
     /* ---- 4. doorbells ---- */
-    wr32(gIpccWindow.va, QCOM_IPCC_RECV_ENABLE,
-         QcomIpccId(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP));
-    wr32(gIpccWindow.va, QCOM_IPCC_RECV_ENABLE,
-         QcomIpccId(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P));
-    wr32(gIpccWindow.va, QCOM_IPCC_RECV_ENABLE,
-         QcomIpccId(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP));
-    __asm__ volatile("dsb sy" ::: "memory");
+    daguMmioVaWr32(gIpccWindow.va, QCOM_IPCC_RECV_ENABLE,
+                   QcomIpccId(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP));
+    daguMmioVaWr32(gIpccWindow.va, QCOM_IPCC_RECV_ENABLE,
+                   QcomIpccId(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P));
+    daguMmioVaWr32(gIpccWindow.va, QCOM_IPCC_RECV_ENABLE,
+                   QcomIpccId(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP));
+    daguMmioBarrierFull();
     out->ipccArmed = true;
 
     /* GIC SPI 229 (INTID 261). Without the armcpu carrier the boot still works: every loop here
@@ -980,7 +797,7 @@ INT32 bootLocked(DaguAdspBootState *out)
     /* ---- 7-10. metadata, PAS_INIT_IMAGE, PAS_MEM_SETUP, the carveout and PAS_AUTH_AND_RESET:
      * one qcomPasLoad() with kQcomPasAdspPolicy. The mapping is released inside the loader, before
      * the AUTH call, and the metadata (retainMeta) is released by loadImage() when it returns. ---- */
-    const UINT32 startedMs = nowMs();
+    const UINT32 startedMs = daguMs();
     rc = loadImage(out);
     if (rc != 0) return failAt(out, pasStageFor(rc), rc);
     out->stage = DaguAdspStageStarted;

@@ -38,6 +38,8 @@
  * translation unit directly with no IOKit at all. */
 #include "types.h"
 #include "DaguAudioStream.h"
+#include "mmio/DaguMmio.h"   /* package/core/Common/mmio: the one register/cache primitive */
+#include "time/DaguTime.h"   /* package/core/Common/time: the shared millisecond clock */
 
 namespace {
 
@@ -425,9 +427,7 @@ volatile INT32 gStatInLastStage = 0;
 /* ---- small platform helpers ----------------------------------------------------------------- */
 UINT32 nowMs(VOID)
 {
-    UINT64 nanoseconds = 0u;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
-    return (UINT32)(nanoseconds / 1000000ULL);
+    return daguMs();
 }
 
 /* The DMA buffer is a cacheable allocation the ADSP both reads (playback) and writes (capture),
@@ -441,6 +441,13 @@ constexpr UINT32 kCacheInvalidate = 2u;
 VOID cacheOp(const VOID *p, UINTN len, UINT32 op)
 {
     if (!p || !len) return;
+    /* Clean+invalidate is exactly the shared "hand this buffer to a remote processor" primitive
+     * (dc civac + dsb sy). The clean-only and invalidate-only arms are different instructions
+     * (dc cvac / dc ivac) with different semantics and stay here. */
+    if (op == kCacheCleanInvalidate) {
+        daguMmioCleanToPoc(p, len);
+        return;
+    }
     UINT64 ctr = 0u;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     const UINTN line = (UINTN)4u << ((ctr >> 16) & 15u);
@@ -450,8 +457,6 @@ VOID cacheOp(const VOID *p, UINTN len, UINT32 op)
     for (; at < end; at += line) {
         if (op == kCacheInvalidate) {
             __asm__ volatile("dc ivac, %0" ::"r"(at) : "memory");
-        } else if (op == kCacheCleanInvalidate) {
-            __asm__ volatile("dc civac, %0" ::"r"(at) : "memory");
         } else {
             __asm__ volatile("dc cvac, %0" ::"r"(at) : "memory");
         }
@@ -565,15 +570,18 @@ VOID unmapWindow(TlmmWindow *window)
     window->va = nullptr;
 }
 
+/* The shared raw-VA accessor is the one store/load; the barrier after every write is this
+ * block's ordering contract (a posted register write must land before the next access) and is
+ * kept here so the call sites do not each have to remember it. */
 UINT32 rd32(volatile UINT8 *base, UINT32 offset)
 {
-    return *reinterpret_cast<volatile UINT32 *>(base + offset);
+    return daguMmioVaRd32(base, offset);
 }
 
 VOID wr32(volatile UINT8 *base, UINT32 offset, UINT32 value)
 {
-    *reinterpret_cast<volatile UINT32 *>(base + offset) = value;
-    __asm__ volatile("dsb sy" ::: "memory");
+    daguMmioVaWr32(base, offset, value);
+    daguMmioBarrierFull();
 }
 
 /* Frames since the one-time host-time epoch, i.e. the same timeline GetZeroTimeStamp/WriteMix

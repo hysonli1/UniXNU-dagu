@@ -28,6 +28,8 @@
  * object below is a zero-initialised POD. */
 #include "types.h"
 #include "DaguAudioTone.h"
+#include "mmio/DaguMmio.h"   /* package/core/Common/mmio: the one register/cache primitive */
+#include "time/DaguTime.h"   /* package/core/Common/time: the shared millisecond clock */
 #include "../board/DaguAudioBoard.h"
 #include "../ipc/DaguQ6Apr.h"
 #include "DaguAudioLink.h"
@@ -85,22 +87,22 @@ VOID unmapWindow(Window *window)
     window->va = nullptr;
 }
 
+/* The shared raw-VA accessor is the one store; the barrier after every write is this block's
+ * ordering contract and stays with the helper so no call site can forget it. */
 UINT32 rd32(volatile UINT8 *base, UINT32 offset)
 {
-    return *reinterpret_cast<volatile UINT32 *>(base + offset);
+    return daguMmioVaRd32(base, offset);
 }
 
 VOID wr32(volatile UINT8 *base, UINT32 offset, UINT32 value)
 {
-    *reinterpret_cast<volatile UINT32 *>(base + offset) = value;
-    __asm__ volatile("dsb sy" ::: "memory");
+    daguMmioVaWr32(base, offset, value);
+    daguMmioBarrierFull();
 }
 
 UINT32 nowMs(VOID)
 {
-    UINT64 nanoseconds = 0u;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
-    return (UINT32)(nanoseconds / 1000000ull);
+    return daguMs();
 }
 
 /* The DMA buffer is a normal cacheable allocation that the ADSP reads, so every period has to

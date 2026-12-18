@@ -3,6 +3,7 @@
  * See DaguSwrWcd.h for the register provenance and the ownership rules. D-019: "types.h"
  * spellings only, DebugUtil v2 only, no static constructor. */
 #include "DaguSwrWcd.h"
+#include "mmio/DaguMmio.h"   /* package/core/Common/mmio: the one register accessor */
 
 /* ============================================================================================
  * Pure register arithmetic (compiled on the host and in the kernel; pinned by audio_wcd_test.cpp)
@@ -332,16 +333,17 @@ BOOL mapWindow(Window *window, UINT64 base, UINT64 bytes)
     return window->va != nullptr;
 }
 
+/* The shared raw-VA accessor is the one store; the barrier after it is kept because this block
+ * must not reorder the next access (the same contract DaguAudioMic.cpp documents). */
 UINT32 rd32(volatile UINT8 *base, UINT32 offset)
 {
-    return *reinterpret_cast<volatile UINT32 *>(base + offset);
+    return daguMmioVaRd32(base, offset);
 }
 
 VOID wr32(volatile UINT8 *base, UINT32 offset, UINT32 value)
 {
-    *reinterpret_cast<volatile UINT32 *>(base + offset) = value;
-    /* Same barrier as DaguAudioMic.cpp: the block must not reorder the next access. */
-    __asm__ volatile("dsb sy" ::: "memory");
+    daguMmioVaWr32(base, offset, value);
+    daguMmioBarrierFull();
 }
 
 /* swr_master_bulk_write() spaces master writes by ~50 us so the block never sees back-to-back
