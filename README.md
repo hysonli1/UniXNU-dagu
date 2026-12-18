@@ -2,7 +2,7 @@
 
 [UniXNU](https://github.com/UniXNU/UniXNU)（将 XNU 内核移植到非 Apple ARM64 硬件）在 **小米平板 5 Pro 12.4**（`dagu`，22081281AC，Qualcomm SM8250-AC / Adreno 650 / QCA6390，8+128，6 GiB XNU）上的设备仓库：在裸机上运行原生 **iPadOS 17.7.11（21H461，`iPad7,1`）**，并与 Android 双系统共存（`boot_a`/`boot_b`，`userdata` 缩容切出 48 GiB 作为 `unixnu` 系统分区）。
 
-> 最新状态：**2026-12-17** — 全机核心硬件外设、音视频硬件编解码、无线网络、**Wave 2 单 47 GiB 动态 APFS 整盘容器（`UfsDisk` + 原生 `SystemAppMigrator` 预装应用永久安装 + SM8250 19.2 MHz `rtclock` 微秒时钟修复）**、**`package/` 四层目录重组（`core / soc / drivers / _NO_USE`）**、`HWMonitor` v3、`SysHook` Phase 1–3、`DaguBoardInit` 统一早启与 GNU Make（`dagu.mk` / 19 模块 = 19 `.a`）构建体系均已实机验收通过；官方框架仓 `../UniXNU/` 保持**零修改**。
+> 最新状态：**2026-12-18** — 全机核心硬件外设、音视频硬件编解码、无线网络、**Sensors 全栈 S1–S3-2（SM8250 SLPI PAS-12 / FastRPC 反向 `apps_std` / Qualcomm SEE 持续流开机自启，5 颗物理传感器 + AP 温感/霍尔直喂 HID/`CoreBrightness`/`HWMonitor` 22 节点）**、**Wave 2 单 47 GiB 动态 APFS 整盘容器（`UfsDisk` + 原生 `SystemAppMigrator` + 19.2 MHz `rtclock` 修复）**、**`package/` 四层目录重组（`core / soc / drivers / _NO_USE`）**、`HWMonitor` v3、`SysHook` Phase 1–3、`DaguBoardInit` 统一早启与 GNU Make（`dagu.mk` / 19 模块 = 19 `.a`）构建体系均已实机验收通过；官方框架仓 `../UniXNU/` 保持**零修改**。
 
 ## 硬件与功能支持现状
 
@@ -12,13 +12,14 @@
 | **显示 & 背光** | ✅ | DPU 零拷贝直扫（60 / 120 Hz，`dpu-scanout=2`）+ 双 KTZ8866 I2C 背光（`0..2047`） |
 | **GPU（Adreno 650）** | ✅ | 全彩 Metal 桌面、SPI 300 真中断、异步 Submit、每进程 SMMU 页表、`CP_SMMU_TABLE_UPDATE(0x53)` 硬件切表、CacheMaint 收底 |
 | **CPU 调频（EPSS）** | ✅ | SM8250-AC 8 核三簇厂家 LUT 真调频（`1517 / 1766 / 1978 MHz` 等多档可热调） |
-| **触摸 / 按键 / 传感器** | ✅ | HX83121A SPI 触控（~110 Hz + 全面屏边缘手势）、PM8150 SPMI 实体按键、翻盖霍尔 + 姿态拟合 |
+| **触摸 / 按键 / 传感器** | ✅ | HX83121A SPI 触控（~110 Hz + 边缘手势）、PM8150 实体按键；TSENS0/1 + PM8150x ADC5 温感、4 路霍尔；SLPI FastRPC+SEE 开机自启（LSM6DSO 加速度/陀螺仪 25 Hz + 硬件自动旋转迟滞、AK0991x 磁力计 10 Hz、TCS3701 前置光感直通 CoreBrightness、BU27030 后置光感，22 个 `HWMonitor` 节点） |
 | **电源 / 充电 / RTC** | ✅ | 双 BQ27Z561 1S2P 电量计、PM8150B SMB5 2.5A 提流 + SW JEITA 温控、PM8150 硬件只读 RTC、PSCI 关机/重启 |
 | **音频（Audio）** | ✅ | ADSP PAS 1 + 4×CS35L41 功放 + 4×WCD938x 模拟麦全双工 + CoreAudio HAL 插件（`Audio/userland/`） |
 | **视频（Video IRIS2）** | ✅ | `AppleD5500` H.264/HEVC 4K60 零拷贝硬解 + 动态 4 档 OPP；`VtParavirt`（`,ver=3`）H.264/HEVC 硬件编码（WebCodecs / MediaRecorder） |
 | **Wi-Fi / 蓝牙（QCA6390）** | ✅ | `ath11k` PCIe/MSI `en0` 5 GHz 联网（`unixnu-wpa_supplicant`）；SE6 UART + Skywalk 蓝牙全栈（真实设备配对连接） |
 | **USB / 调试 / 观测** | ✅ | Apple 复合身份（CDC 控制台 + 原生 `usbmux` + `lockdownd` 自动配对信任、`pymobiledevice3` 全通）、`HWMonitor` v3 + `dagu-diagd` + `DebugTrace v2` |
-| **顺延 / 未立项** | ⏳ | 90°/270° 横屏 `AdrenoMetal` 旋转渲染、Camera（暂未立项） |
+| **未点亮外围器件** | ⬜ | 磁吸键盘（`nanosic,803`）、主动触控笔 + 侧边无线充笔（`HX83121A` 笔模式 / `idt,p9418`）、线性马达（`aw8697`）、双电荷泵 67W 快充 & USB-PD（`bq2597x` / `usbpd-pm`）、USB Host (OTG) & DP 输出（`ps5169` / `sde-dp`）、前后摄与闪光灯（Spectra 480，未立项）、GNSS（`bcm4775`，未立项）、SLPI SAR 人体电容感应（`SX932x ×2`，暂不做） |
+| **已知尾项 / 顺延** | ⏳ | 90°/270° 横屏 `AdrenoMetal` 旋转渲染（传感器方向已正常，卡 GPU 旋转纹理）、电源键长按/设置滑动关机与深睡（S2R）、CoreBrightness 自动亮度下限微调 |
 
 ## 仓库架构与目录布局
 
@@ -31,7 +32,7 @@
 - **`package/soc/`（SM8250 SoC 单一主权层，1 个模块）**：
   - `Qcom/`（`clk/`、`pinctrl/`、`geni/`、`spmi/`、`rpmh/`、`scm/`、`ipc/`、`smmu/`）
 - **`package/drivers/`（功能与外设驱动，15 个模块）**：
-  - `Adreno650/`、`Audio/`（内核 `kernel/` + 纯用户态 `userland/`）、`Backlight/`、`Bluetooth/`、`Buttons/`、`Display/`、`KeyStore/`、`Performance/`（`epss/`）、`Power/`（`platform/battery/charging/rtc`）、`Sensors/`（`qcom/dagu/simulated/hub`）、`Touch/`、`UfsDisk/`、`Usb/`（`libUsb.a`）、`Video/`、`Wifi/`
+  - `Adreno650/`、`Audio/`（内核 `kernel/` + 纯用户态 `userland/`）、`Backlight/`、`Bluetooth/`、`Buttons/`、`Display/`、`KeyStore/`、`Performance/`（`epss/`）、`Power/`（`platform/battery/charging/rtc`）、`Sensors/`（`qcom/{hall,tsens,adc,slpi/fastrpc}` + `sink/` + `simulated/` + `hub/`）、`Touch/`、`UfsDisk/`、`Usb/`（`libUsb.a`）、`Video/`、`Wifi/`
 - **`package/_NO_USE/`（归档区，不参与构建与门禁）**：存放已退役的旧三容器 `NativeUfs` 与旧脚本。
 - **配置 / 补丁 / 构建**：
   - `board.toml`、`configs/dagu_defconfig`、`dts/dagu.dts`（仅内存节点）
