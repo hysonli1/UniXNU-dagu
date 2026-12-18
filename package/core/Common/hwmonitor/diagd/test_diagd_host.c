@@ -490,6 +490,499 @@ static void test_header_get(void)
           "header_get too-small buffer");
 }
 
+/* ================================================================ Plan-2 App 安装 / 信任账本 */
+static const char *const kHashA = "0123456789abcdef0123456789abcdef01234567";
+static const char *const kHashB = "fedcba9876543210fedcba9876543210fedcba98";
+static const char *const kHashC = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static const char *const kAppPathA =
+    "/private/var/containers/Bundle/Application/"
+    "11111111-1111-1111-1111-111111111111/DaguDiag.app";
+static const char *const kAppPathB =
+    "/private/var/containers/Bundle/Application/"
+    "22222222-2222-2222-2222-222222222222/Other.app";
+
+static void make_trusted_line(char *buf, size_t cap, const char *id, const char *hash,
+                              const char *cat, const char *flags, const char *tc,
+                              const char *path)
+{
+    snprintf(buf, cap, "%s\t%s\t%s\t%s\t%s\t%s\n", id, hash, cat, flags, tc, path);
+}
+
+static void test_app_identifiers(void)
+{
+    char big[600];
+    char name[DIAGD_MAX_APP_NAME + 8];
+
+    check(diagd_valid_bundle_id("com.dagu.diag") == 1, "bundle_id normal");
+    check(diagd_valid_bundle_id("A_b-c.d") == 1, "bundle_id charset");
+    check(diagd_valid_bundle_id("a") == 1, "bundle_id one char");
+    check(diagd_valid_bundle_id(NULL) == 0, "bundle_id NULL");
+    check(diagd_valid_bundle_id("") == 0, "bundle_id empty");
+    check(diagd_valid_bundle_id("a/b") == 0, "bundle_id slash");
+    check(diagd_valid_bundle_id("..") == 0, "bundle_id dots");
+    check(diagd_valid_bundle_id("a..b") == 0, "bundle_id embedded dots");
+    check(diagd_valid_bundle_id("a b") == 0, "bundle_id space");
+    check(diagd_valid_bundle_id("a\tb") == 0, "bundle_id tab");
+    check(diagd_valid_bundle_id("a:b") == 0, "bundle_id colon");
+    check(diagd_valid_bundle_id("a\\b") == 0, "bundle_id backslash");
+    check(diagd_valid_bundle_id("a\xc3\xbc") == 0, "bundle_id non-ascii");
+    memset(big, 'a', 128);
+    big[128] = '\0';
+    check(diagd_valid_bundle_id(big) == 1, "bundle_id 128 chars");
+    memset(big, 'a', 129);
+    big[129] = '\0';
+    check(diagd_valid_bundle_id(big) == 0, "bundle_id 129 chars");
+
+    check(diagd_valid_stage_rel("diag/_stage/com.dagu.diag") == 1, "stage normal");
+    check(diagd_valid_stage_rel("diag/_stage/a/b-c_d.e") == 1, "stage nested");
+    check(diagd_valid_stage_rel(NULL) == 0, "stage NULL");
+    check(diagd_valid_stage_rel("") == 0, "stage empty");
+    check(diagd_valid_stage_rel("diag/_stage/") == 0, "stage bare prefix");
+    check(diagd_valid_stage_rel("diag/_stage") == 0, "stage prefix without slash");
+    check(diagd_valid_stage_rel("/diag/_stage/x") == 0, "stage absolute");
+    check(diagd_valid_stage_rel("diag/stage/x") == 0, "stage wrong prefix");
+    check(diagd_valid_stage_rel("diag/_stage/..") == 0, "stage dotdot");
+    check(diagd_valid_stage_rel("diag/_stage/a/../b") == 0, "stage traversal");
+    check(diagd_valid_stage_rel("diag/_stage/a b") == 0, "stage space");
+    check(diagd_valid_stage_rel("diag/_stage/a\\b") == 0, "stage backslash");
+    check(diagd_valid_stage_rel("diag/_stage//x") == 0, "stage double slash");
+    check(diagd_valid_stage_rel("diag/_stage/./x") == 0, "stage dot component");
+    check(diagd_valid_stage_rel("diag/_stage/x/") == 0, "stage trailing slash");
+    check(diagd_valid_stage_rel("diag/_stage/x?") == 0, "stage query char");
+    memset(big, 'a', 513);
+    big[513] = '\0';
+    check(diagd_valid_stage_rel(big) == 0, "stage too long");
+
+    check(diagd_valid_cdhash40(kHashA) == 1, "cdhash lower hex");
+    check(diagd_valid_cdhash40("0123456789ABCDEF0123456789ABCDEF01234567") == 1,
+          "cdhash upper hex");
+    check(diagd_valid_cdhash40(NULL) == 0, "cdhash NULL");
+    check(diagd_valid_cdhash40("") == 0, "cdhash empty");
+    check(diagd_valid_cdhash40("0123456789abcdef0123456789abcdef0123456") == 0,
+          "cdhash 39 chars");
+    check(diagd_valid_cdhash40("0123456789abcdef0123456789abcdef012345678") == 0,
+          "cdhash 41 chars");
+    check(diagd_valid_cdhash40("0123456789abcdef0123456789abcdef0123456g") == 0,
+          "cdhash non-hex");
+
+    check(diagd_valid_hex64(
+              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == 1,
+          "hex64 valid");
+    check(diagd_valid_hex64(NULL) == 0, "hex64 NULL");
+    check(diagd_valid_hex64(
+              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde") == 0,
+          "hex64 63 chars");
+    check(diagd_valid_hex64(
+              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0") == 0,
+          "hex64 65 chars");
+    check(diagd_valid_hex64(
+              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg") == 0,
+          "hex64 non-hex");
+
+    check(diagd_valid_bundle_rel("Info.plist") == 1, "bundle_rel simple");
+    check(diagd_valid_bundle_rel("DaguDiag") == 1, "bundle_rel executable");
+    check(diagd_valid_bundle_rel("_CodeSignature/CodeResources") == 1, "bundle_rel nested");
+    check(diagd_valid_bundle_rel("Resources/zh-Hans.lproj/Localizable.strings") == 1,
+          "bundle_rel localized");
+    check(diagd_valid_bundle_rel("a b.txt") == 1, "bundle_rel space");
+    check(diagd_valid_bundle_rel("data/\xe6\xb8\xa9.bin") == 1, "bundle_rel UTF-8");
+    check(diagd_valid_bundle_rel(NULL) == 0, "bundle_rel NULL");
+    check(diagd_valid_bundle_rel("") == 0, "bundle_rel empty");
+    check(diagd_valid_bundle_rel("/abs") == 0, "bundle_rel absolute");
+    check(diagd_valid_bundle_rel("a/../b") == 0, "bundle_rel dotdot");
+    check(diagd_valid_bundle_rel("..") == 0, "bundle_rel dots");
+    check(diagd_valid_bundle_rel("a//b") == 0, "bundle_rel double slash");
+    check(diagd_valid_bundle_rel("a/") == 0, "bundle_rel trailing slash");
+    check(diagd_valid_bundle_rel("a\\b") == 0, "bundle_rel backslash");
+    check(diagd_valid_bundle_rel("a:b") == 0, "bundle_rel colon");
+    check(diagd_valid_bundle_rel("a/./b") == 0, "bundle_rel dot component");
+    check(diagd_valid_bundle_rel("a\nb") == 0, "bundle_rel newline");
+    check(diagd_valid_bundle_rel("a\x01b") == 0, "bundle_rel control");
+    memset(big, 'a', 513);
+    big[513] = '\0';
+    check(diagd_valid_bundle_rel(big) == 0, "bundle_rel too long");
+
+    check(diagd_valid_app_path(kAppPathA) == 1, "app_path valid A");
+    check(diagd_valid_app_path(kAppPathB) == 1, "app_path valid B");
+    check(diagd_valid_app_path(NULL) == 0, "app_path NULL");
+    check(diagd_valid_app_path("") == 0, "app_path empty");
+    check(diagd_valid_app_path("/private/var/db/dagu/trusted.tsv") == 0, "app_path wrong prefix");
+    check(diagd_valid_app_path(
+              "/private/var/containers/Bundle/Application/x/App") == 0,
+          "app_path no .app suffix");
+    check(diagd_valid_app_path(
+              "/private/var/containers/Bundle/Application/x/App.app/") == 0,
+          "app_path trailing slash");
+    check(diagd_valid_app_path(
+              "/private/var/containers/Bundle/Application/x/y/App.app") == 0,
+          "app_path extra component");
+    check(diagd_valid_app_path(
+              "/private/var/containers/Bundle/Application/x/../App.app") == 0,
+          "app_path traversal");
+    check(diagd_valid_app_path(
+              "/private/var/containers/Bundle/Application/x/App.app!") == 0,
+          "app_path bad char");
+    check(diagd_valid_app_path(
+              "/private/var/containers/Bundle/Application/x/.app") == 0,
+          "app_path bare .app");
+    check(diagd_valid_app_path("/private/var/containers/Bundle/Application/") == 0,
+          "app_path root only");
+
+    check(diagd_normalize_app_name("DaguDiag", name, sizeof(name)) == 1 &&
+          strcmp(name, "DaguDiag.app") == 0, "app_name adds .app");
+    check(diagd_normalize_app_name("DaguDiag.app", name, sizeof(name)) == 1 &&
+          strcmp(name, "DaguDiag.app") == 0, "app_name keeps .app");
+    check(diagd_normalize_app_name("A.B", name, sizeof(name)) == 1 &&
+          strcmp(name, "A.B.app") == 0, "app_name dotted stem");
+    check(diagd_normalize_app_name("A.APP", name, sizeof(name)) == 1 &&
+          strcmp(name, "A.APP.app") == 0, "app_name appends after .APP");
+    check(diagd_normalize_app_name(NULL, name, sizeof(name)) == 0, "app_name NULL");
+    check(diagd_normalize_app_name("X", NULL, 8) == 0, "app_name NULL out");
+    check(diagd_normalize_app_name("X", name, 0) == 0, "app_name zero cap");
+    check(diagd_normalize_app_name("", name, sizeof(name)) == 0, "app_name empty");
+    check(diagd_normalize_app_name(".", name, sizeof(name)) == 0, "app_name dot");
+    check(diagd_normalize_app_name("..", name, sizeof(name)) == 0, "app_name dotdot");
+    check(diagd_normalize_app_name(".app", name, sizeof(name)) == 0, "app_name leading dot");
+    check(diagd_normalize_app_name("a..b", name, sizeof(name)) == 0, "app_name double dot");
+    check(diagd_normalize_app_name("a/b", name, sizeof(name)) == 0, "app_name slash");
+    check(diagd_normalize_app_name("a b", name, sizeof(name)) == 0, "app_name space");
+    check(diagd_normalize_app_name("X", name, 5) == 0, "app_name too small buffer");
+    memset(big, 'a', 129);
+    big[129] = '\0';
+    check(diagd_normalize_app_name(big, name, sizeof(name)) == 0, "app_name too long");
+
+    check(diagd_valid_tc_type(0x04u) == 1, "tc_type min");
+    check(diagd_valid_tc_type(0x10u) == 1, "tc_type default");
+    check(diagd_valid_tc_type(0x17u) == 1, "tc_type max");
+    check(diagd_valid_tc_type(0x03u) == 0, "tc_type below");
+    check(diagd_valid_tc_type(0x18u) == 0, "tc_type above");
+    check(diagd_valid_tc_type(0u) == 0, "tc_type zero");
+}
+
+static void test_trusted_lines(void)
+{
+    char line[DIAGD_MAX_TRUSTED_LINE + 64];
+    char longline[DIAGD_MAX_TRUSTED_LINE + 128];
+    char out[DIAGD_MAX_TRUSTED_LINE + 64];
+    char expected[DIAGD_MAX_TRUSTED_LINE + 64];
+    diagd_trusted_entry entry;
+    diagd_trusted_entry bad;
+    size_t n;
+
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "0", "16", kAppPathA);
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 1, "parse line LF");
+    check(strcmp(entry.bundle_id, "com.dagu.a") == 0, "parse bundle_id");
+    check(strcmp(entry.cdhash, kHashA) == 0, "parse cdhash");
+    check(entry.category == 0u && entry.flags == 0u && entry.tc_type == 16u, "parse numbers");
+    check(strcmp(entry.app_path, kAppPathA) == 0, "parse app_path");
+
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "7", "1", "0x10", kAppPathA);
+    n = strlen(line);
+    line[n - 1u] = '\r';
+    line[n] = '\n';
+    line[n + 1u] = '\0';
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 1, "parse line CRLF");
+    check(entry.category == 7u && entry.flags == 1u && entry.tc_type == 16u,
+          "parse category/flags/hex tc_type");
+
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "0", "0X10", kAppPathA);
+    n = strlen(line);
+    check(diagd_trusted_parse_line(line, n - 1u, &entry) == 1, "parse line without newline");
+    check(diagd_trusted_parse_line(NULL, n, &entry) == 0, "parse line NULL");
+    check(diagd_trusted_parse_line(line, n, NULL) == 0, "parse line NULL out");
+    check(diagd_trusted_parse_line("\n", 1, &entry) == 0, "parse line blank");
+    check(diagd_trusted_parse_line("\r\n", 2, &entry) == 0, "parse line blank CRLF");
+
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "0", "16", kAppPathA);
+    {
+        char *tab = strchr(line, '\t');
+        if (tab != NULL) *tab = '\0';   /* 用 NUL 代替字段分隔符 */
+        check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+              "parse line missing tab rejected");
+    }
+
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "0", "16", kAppPathA);
+    {
+        char *last = strrchr(line, '\t');
+        if (last != NULL) *last = '\0';
+        check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+              "parse line missing field");
+    }
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "0", "16", kAppPathA);
+    {
+        char extra[DIAGD_MAX_TRUSTED_LINE];
+        snprintf(extra, sizeof(extra), "%sextra\n", line);
+        check(diagd_trusted_parse_line(extra, strlen(extra), &entry) == 0,
+              "parse line extra field");
+    }
+    make_trusted_line(line, sizeof(line), "a/b", kHashA, "0", "0", "16", kAppPathA);
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+          "parse line bad bundle_id");
+    make_trusted_line(line, sizeof(line), "com.dagu.a", "short", "0", "0", "16", kAppPathA);
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+          "parse line bad cdhash");
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "256", "0", "16", kAppPathA);
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+          "parse line category > 255");
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "x", "0", "16", kAppPathA);
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+          "parse line category non-digit");
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "1000", "16", kAppPathA);
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+          "parse line flags > 255");
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "", "16", kAppPathA);
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+          "parse line empty flags");
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "0", "0x03", kAppPathA);
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+          "parse line non-loadable tc_type");
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "0", "0x100", kAppPathA);
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+          "parse line tc_type too long");
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "0", "0x1g", kAppPathA);
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+          "parse line tc_type bad hex");
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "0", "", kAppPathA);
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+          "parse line empty tc_type");
+    make_trusted_line(line, sizeof(line), "com.dagu.a", kHashA, "0", "0", "16",
+                      "/private/var/db/dagu/trusted.tsv");
+    check(diagd_trusted_parse_line(line, strlen(line), &entry) == 0,
+          "parse line app_path wrong prefix");
+    memset(longline, 'a', sizeof(longline) - 1u);
+    longline[sizeof(longline) - 1u] = '\0';
+    check(diagd_trusted_parse_line(longline, strlen(longline), &entry) == 0,
+          "parse line over max length");
+
+    {
+        diagd_trusted_entry good;
+        memset(&good, 0, sizeof(good));
+        snprintf(good.bundle_id, sizeof(good.bundle_id), "com.dagu.a");
+        snprintf(good.cdhash, sizeof(good.cdhash), "%s", kHashA);
+        good.category = 0u;
+        good.flags = 0u;
+        good.tc_type = 16u;
+        snprintf(good.app_path, sizeof(good.app_path), "%s", kAppPathA);
+        n = diagd_trusted_format_line(&good, out, sizeof(out));
+        snprintf(expected, sizeof(expected), "com.dagu.a\t%s\t0\t0\t16\t%s\n", kHashA,
+                 kAppPathA);
+        check(n == strlen(expected) && strcmp(out, expected) == 0, "format line");
+        check(diagd_trusted_format_line(&good, out, n) == 0, "format line exact cap too small");
+        check(diagd_trusted_format_line(&good, out, n + 1u) == n,
+              "format line cap n+1 works");
+        check(diagd_trusted_format_line(NULL, out, sizeof(out)) == 0, "format line NULL entry");
+        check(diagd_trusted_format_line(&good, NULL, sizeof(out)) == 0,
+              "format line NULL out");
+        check(diagd_trusted_format_line(&good, out, 0) == 0, "format line zero cap");
+        bad = good;
+        snprintf(bad.bundle_id, sizeof(bad.bundle_id), "a/b");
+        check(diagd_trusted_format_line(&bad, out, sizeof(out)) == 0,
+              "format line bad bundle_id");
+        bad = good;
+        snprintf(bad.cdhash, sizeof(bad.cdhash), "zz");
+        check(diagd_trusted_format_line(&bad, out, sizeof(out)) == 0,
+              "format line bad cdhash");
+        bad = good;
+        bad.category = 256u;
+        check(diagd_trusted_format_line(&bad, out, sizeof(out)) == 0,
+              "format line bad category");
+        bad = good;
+        bad.flags = 256u;
+        check(diagd_trusted_format_line(&bad, out, sizeof(out)) == 0,
+              "format line bad flags");
+        bad = good;
+        bad.tc_type = 3u;
+        check(diagd_trusted_format_line(&bad, out, sizeof(out)) == 0,
+              "format line bad tc_type");
+        bad = good;
+        snprintf(bad.app_path, sizeof(bad.app_path), "/tmp/App.app");
+        check(diagd_trusted_format_line(&bad, out, sizeof(out)) == 0,
+              "format line bad app_path");
+    }
+}
+
+static void test_trusted_ledger(void)
+{
+    char line_a[DIAGD_MAX_TRUSTED_LINE], line_b[DIAGD_MAX_TRUSTED_LINE];
+    char line_c[DIAGD_MAX_TRUSTED_LINE];
+    char line_b_canon[DIAGD_MAX_TRUSTED_LINE];
+    char tsv[4 * DIAGD_MAX_TRUSTED_LINE];
+    char out[4 * DIAGD_MAX_TRUSTED_LINE];
+    char expected[4 * DIAGD_MAX_TRUSTED_LINE];
+    diagd_trusted_entry entry_a, entry_b, entry_c;
+    char small[64];
+    size_t len, n;
+
+    make_trusted_line(line_a, sizeof(line_a), "com.dagu.a", kHashA, "0", "0", "16", kAppPathA);
+    make_trusted_line(line_b, sizeof(line_b), "com.dagu.a", kHashB, "7", "1", "0x10", kAppPathA);
+    make_trusted_line(line_c, sizeof(line_c), "com.dagu.b", kHashC, "0", "0", "16", kAppPathB);
+    make_trusted_line(line_b_canon, sizeof(line_b_canon), "com.dagu.a", kHashB, "7", "1", "16",
+                      kAppPathA);
+    snprintf(tsv, sizeof(tsv), "%s%s%s", line_a, line_b, line_c);
+    len = strlen(tsv);
+
+    check(diagd_trusted_parse_line(line_a, strlen(line_a), &entry_a) == 1,
+          "ledger parse entry A");
+    check(diagd_trusted_parse_line(line_b, strlen(line_b), &entry_b) == 1,
+          "ledger parse entry B");
+    check(diagd_trusted_parse_line(line_c, strlen(line_c), &entry_c) == 1,
+          "ledger parse entry C");
+
+    n = diagd_trusted_remove(tsv, len, "com.dagu.a", out, sizeof(out));
+    snprintf(expected, sizeof(expected), "com.dagu.b\t%s\t0\t0\t16\t%s\n", kHashC, kAppPathB);
+    check(n == strlen(expected) && strcmp(out, expected) == 0, "remove com.dagu.a");
+    n = diagd_trusted_remove(tsv, len, "com.dagu.b", out, sizeof(out));
+    snprintf(expected, sizeof(expected), "%s%s", line_a, line_b_canon);
+    check(n == strlen(expected) && strcmp(out, expected) == 0, "remove com.dagu.b");
+    n = diagd_trusted_remove(tsv, len, "com.dagu.missing", out, sizeof(out));
+    snprintf(expected, sizeof(expected), "%s%s%s", line_a, line_b_canon, line_c);
+    check(n == strlen(expected) && strcmp(out, expected) == 0, "remove missing keeps all");
+    check(diagd_trusted_remove(tsv, len, "a/b", out, sizeof(out)) == DIAGD_LEDGER_ERROR,
+          "remove bad bundle id");
+    check(diagd_trusted_remove(tsv, len, "com.dagu.a", out, 4) == DIAGD_LEDGER_ERROR,
+          "remove overflow");
+    check(diagd_trusted_remove(tsv, len, "com.dagu.a", NULL, sizeof(out)) ==
+              DIAGD_LEDGER_ERROR,
+          "remove NULL out");
+    check(diagd_trusted_remove(NULL, 0, "com.dagu.a", out, sizeof(out)) == 0,
+          "remove empty tsv");
+    {
+        char with_junk[4 * DIAGD_MAX_TRUSTED_LINE];
+        snprintf(with_junk, sizeof(with_junk), "junk line\n%s%s", line_b, line_c);
+        n = diagd_trusted_remove(with_junk, strlen(with_junk), "com.dagu.a", out,
+                                 sizeof(out));
+        snprintf(expected, sizeof(expected), "%s", line_c);
+        check(n == strlen(expected) && strcmp(out, expected) == 0,
+              "remove drops malformed lines");
+    }
+    {
+        /* 规范化：tc_type 0x10 落盘成十进制 16，坏行/空行丢弃。 */
+        char hexline[DIAGD_MAX_TRUSTED_LINE];
+        char input[2 * DIAGD_MAX_TRUSTED_LINE];
+        make_trusted_line(hexline, sizeof(hexline), "com.dagu.a", kHashA, "0", "0", "0x10",
+                          kAppPathA);
+        snprintf(input, sizeof(input), "\n%s\r\n%s", hexline, line_c);
+        n = diagd_trusted_filter(input, strlen(input), NULL, out, sizeof(out));
+        snprintf(expected, sizeof(expected), "%s%s", line_a, line_c);
+        check(n == strlen(expected) && strcmp(out, expected) == 0,
+              "filter NULL canonicalizes valid lines");
+    }
+
+    n = diagd_trusted_filter(tsv, len, "com.dagu.a", out, sizeof(out));
+    snprintf(expected, sizeof(expected), "%s%s", line_a, line_b_canon);
+    check(n == strlen(expected) && strcmp(out, expected) == 0, "filter matching bundle");
+    n = diagd_trusted_filter(tsv, len, "com.dagu.missing", out, sizeof(out));
+    check(n == 0u && out[0] == '\0', "filter missing bundle empty");
+    check(diagd_trusted_filter(tsv, len, "a/b", out, sizeof(out)) == DIAGD_LEDGER_ERROR,
+          "filter bad bundle id");
+    check(diagd_trusted_filter(tsv, len, "com.dagu.a", small, sizeof(small)) ==
+              DIAGD_LEDGER_ERROR,
+          "filter overflow");
+    check(diagd_trusted_filter(NULL, 0, NULL, out, sizeof(out)) == 0,
+          "filter empty tsv all");
+    check(diagd_trusted_filter(tsv, len, "com.dagu.a", NULL, sizeof(out)) ==
+              DIAGD_LEDGER_ERROR,
+          "filter NULL out");
+
+    n = diagd_trusted_add(NULL, 0, &entry_a, out, sizeof(out));
+    check(n == strlen(line_a) && strcmp(out, line_a) == 0, "add to empty");
+    n = diagd_trusted_add(line_a, strlen(line_a), &entry_c, out, sizeof(out));
+    snprintf(expected, sizeof(expected), "%s%s", line_a, line_c);
+    check(n == strlen(expected) && strcmp(out, expected) == 0, "add after newline");
+    n = diagd_trusted_add("junk-without-newline", 20, &entry_c, out, sizeof(out));
+    snprintf(expected, sizeof(expected), "junk-without-newline\n%s", line_c);
+    check(n == strlen(expected) && strcmp(out, expected) == 0,
+          "add adds missing separator newline");
+    check(diagd_trusted_add(line_a, strlen(line_a), NULL, out, sizeof(out)) ==
+              DIAGD_LEDGER_ERROR,
+          "add NULL entry");
+    check(diagd_trusted_add(line_a, strlen(line_a), &entry_a, NULL, sizeof(out)) ==
+              DIAGD_LEDGER_ERROR,
+          "add NULL out");
+    {
+        diagd_trusted_entry bad = entry_a;
+        snprintf(bad.bundle_id, sizeof(bad.bundle_id), "a/b");
+        check(diagd_trusted_add(NULL, 0, &bad, out, sizeof(out)) == DIAGD_LEDGER_ERROR,
+              "add invalid entry");
+    }
+    check(diagd_trusted_add(line_a, strlen(line_a), &entry_c, small, sizeof(small)) ==
+              DIAGD_LEDGER_ERROR,
+          "add overflow");
+    {
+        /* out == tsv 原地追加。 */
+        char inplace[2 * DIAGD_MAX_TRUSTED_LINE];
+        snprintf(inplace, sizeof(inplace), "%s", line_a);
+        n = diagd_trusted_add(inplace, strlen(inplace), &entry_c, inplace, sizeof(inplace));
+        snprintf(expected, sizeof(expected), "%s%s", line_a, line_c);
+        check(n == strlen(expected) && strcmp(inplace, expected) == 0,
+              "add in-place out == tsv");
+    }
+    {
+        char near_full[DIAGD_MAX_TRUSTED_LINE];
+        size_t cap_len = strlen(line_c);
+        memset(near_full, 'x', sizeof(near_full));
+        check(diagd_trusted_add(near_full, 0, &entry_c, out, cap_len) == DIAGD_LEDGER_ERROR,
+              "add exactly cap too small");
+        check(diagd_trusted_add(near_full, 0, &entry_c, out, cap_len + 1u) == cap_len,
+              "add cap n+1 works");
+    }
+
+    /* JSON 列表：分组、顺序、去重、坏行忽略、转义与错误。 */
+    check(diagd_trusted_json(NULL, 0, out, sizeof(out)) != DIAGD_LEDGER_ERROR &&
+              strcmp(out, "{\"ok\":true,\"apps\":[]}") == 0,
+          "json empty");
+    snprintf(tsv, sizeof(tsv), "%s%s%s%s%s", line_a, line_b, line_b,
+             line_c, "bad line\n");
+    len = strlen(tsv);
+    n = diagd_trusted_json(tsv, len, out, sizeof(out));
+    snprintf(expected, sizeof(expected),
+             "{\"ok\":true,\"apps\":[{\"bundle_id\":\"com.dagu.a\",\"path\":\"%s\","
+             "\"cdhashes\":[\"%s\",\"%s\"]},{\"bundle_id\":\"com.dagu.b\",\"path\":\"%s\","
+             "\"cdhashes\":[\"%s\"]}]}",
+             kAppPathA, kHashA, kHashB, kAppPathB, kHashC);
+    check(n == strlen(expected) && strcmp(out, expected) == 0, "json grouping and dedupe");
+    check(diagd_trusted_json(tsv, len, small, sizeof(small)) == DIAGD_LEDGER_ERROR,
+          "json overflow");
+    check(diagd_trusted_json(tsv, len, NULL, sizeof(out)) == DIAGD_LEDGER_ERROR,
+          "json NULL out");
+    check(diagd_trusted_json(tsv, len, out, 0) == DIAGD_LEDGER_ERROR, "json zero cap");
+    {
+        /* 129 个不同 bundle -> 超过 128 组上限。 */
+        static char many[400 * 1024];
+        static char bigout[600 * 1024];
+        size_t used = 0;
+        int i;
+        for (i = 0; i < (int)DIAGD_MAX_TRUSTED_ENTRIES + 1; ++i) {
+            char l[DIAGD_MAX_TRUSTED_LINE];
+            make_trusted_line(l, sizeof(l), "com.dagu.app", kHashA, "0", "0", "16",
+                              kAppPathA);
+            {
+                char id[64];
+                snprintf(id, sizeof(id), "com.dagu.app%d", i);
+                snprintf(l, sizeof(l), "%s\t%s\t0\t0\t16\t%s\n", id, kHashA, kAppPathA);
+            }
+            used += (size_t)snprintf(many + used, sizeof(many) - used, "%s", l);
+        }
+        check(diagd_trusted_json(many, used, bigout, sizeof(bigout)) ==
+                  DIAGD_LEDGER_ERROR,
+              "json more than 128 unique bundles");
+        /* 128 个不同 bundle 仍能输出。 */
+        {
+            size_t used2 = 0;
+            for (i = 0; i < (int)DIAGD_MAX_TRUSTED_ENTRIES; ++i) {
+                char l[DIAGD_MAX_TRUSTED_LINE];
+                char id[64];
+                snprintf(id, sizeof(id), "com.dagu.app%d", i);
+                snprintf(l, sizeof(l), "%s\t%s\t0\t0\t16\t%s\n", id, kHashA, kAppPathA);
+                used2 += (size_t)snprintf(many + used2, sizeof(many) - used2, "%s", l);
+            }
+            check(diagd_trusted_json(many, used2, bigout, sizeof(bigout)) !=
+                      DIAGD_LEDGER_ERROR,
+                  "json exactly 128 unique bundles");
+        }
+    }
+}
+
 int main(void)
 {
     test_headers_end();
@@ -505,6 +998,9 @@ int main(void)
     test_masks_json();
     test_json_body();
     test_header_get();
+    test_app_identifiers();
+    test_trusted_lines();
+    test_trusted_ledger();
 
     if (g_failed != 0) {
         fprintf(stderr, "test_diagd_host: %d of %d checks FAILED\n", g_failed, g_checks);

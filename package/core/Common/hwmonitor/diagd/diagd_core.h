@@ -117,6 +117,64 @@ size_t diagd_masks_json(const char *text, size_t len, char *out, size_t cap);
  * 且以 `.ips` 或 `.ips.synced` 结尾。1=安全。 */
 int diagd_safe_ips_name(const char *name);
 
+/* ================================================================ App 安装 / 信任账本 */
+/* Plan-2 的纯逻辑层：bundle/stage/cdhash 校验、manifest 相对路径校验、app 名归一化、
+ * 以及 /private/var/db/dagu/trusted.tsv 的解析/增删/过滤/JSON 输出。
+ * 全部不依赖 Foundation / CommonCrypto，host 单测与设备同一份代码。 */
+#define DIAGD_MAX_BUNDLE_ID     128u
+#define DIAGD_MAX_APP_NAME      128u
+#define DIAGD_MAX_STAGE_REL     512u
+#define DIAGD_MAX_APP_PATH      512u
+#define DIAGD_MAX_TRUSTED_LINE  1024u
+#define DIAGD_MAX_TRUSTED_ENTRIES 128u  /* 与 DaguTrustCache 的 128 条硬上限一致 */
+#define DIAGD_MAX_CDHASHES      128u
+
+/* 失败返回值：TSV 函数在参数非法/缓冲区不足时返回它（成功时返回写出字节数，可为 0）。 */
+#define DIAGD_LEDGER_ERROR      ((size_t)-1)
+
+/* trusted.tsv 一行：`<bundle_id>\t<cdhash40>\t<category>\t<flags>\t<tc_type>\t<app_path>`。 */
+typedef struct diagd_trusted_entry {
+    char bundle_id[DIAGD_MAX_BUNDLE_ID + 1u];
+    char cdhash[41];
+    unsigned category;
+    unsigned flags;
+    unsigned tc_type;
+    char app_path[DIAGD_MAX_APP_PATH];
+} diagd_trusted_entry;
+
+/* 仅 `[A-Za-z0-9._-]`，禁 `..`、`/`、空串，长度 <= 128。1=合法。 */
+int diagd_valid_bundle_id(const char *text);
+/* 必须以 `diag/_stage/` 开头，禁 `..`，字符集 `[A-Za-z0-9._/-]`，长度 <= 512。1=合法。 */
+int diagd_valid_stage_rel(const char *text);
+/* 恰好 40 位 hex。1=合法。 */
+int diagd_valid_cdhash40(const char *text);
+/* 恰好 64 位 hex（manifest 的 sha256）。1=合法。 */
+int diagd_valid_hex64(const char *text);
+/* manifest 内的相对文件路径：非空、非绝对、无 `..` 组件、无控制字符/反斜杠、长度 <= 512。 */
+int diagd_valid_bundle_rel(const char *text);
+/* 账本 app_path 白名单：/private/var/containers/Bundle/Application/<UUID>/<Name>.app。 */
+int diagd_valid_app_path(const char *path);
+/* manifest 的 app_name（可带或不带 .app）-> `<stem>.app`；非法或放不下返回 0。 */
+int diagd_normalize_app_name(const char *app_name, char *out, size_t cap);
+/* 动态 trust cache 只接受 loadable 类型（0x04..0x17）。1=合法。 */
+int diagd_valid_tc_type(uint64_t tc_type);
+
+/* 解析单行（可带结尾 `\n` / `\r\n`）。1=合法并填 out，0=格式错/字段非法。 */
+int diagd_trusted_parse_line(const char *line, size_t len, diagd_trusted_entry *out);
+/* 规范化一行（含结尾 `\n`）。返回长度；条目非法或放不下返回 0。 */
+size_t diagd_trusted_format_line(const diagd_trusted_entry *entry, char *out, size_t cap);
+/* 删除所有 bundle_id 匹配的行（坏行也一并丢弃）。返回新长度或 DIAGD_LEDGER_ERROR。 */
+size_t diagd_trusted_remove(const char *tsv, size_t len, const char *bundle_id,
+                            char *out, size_t cap);
+/* 追加一行（不查重；保证换行分隔）。返回新长度或 DIAGD_LEDGER_ERROR。 */
+size_t diagd_trusted_add(const char *tsv, size_t len, const diagd_trusted_entry *entry,
+                         char *out, size_t cap);
+/* 只保留 bundle_id 匹配的合法行；bundle_id==NULL 时保留全部合法行。 */
+size_t diagd_trusted_filter(const char *tsv, size_t len, const char *bundle_id,
+                            char *out, size_t cap);
+/* `{"ok":true,"apps":[{"bundle_id":…,"path":…,"cdhashes":[…]}]}`（按 bundle_id 分组）。 */
+size_t diagd_trusted_json(const char *tsv, size_t len, char *out, size_t cap);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

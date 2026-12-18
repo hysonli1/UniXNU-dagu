@@ -16,6 +16,7 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 CC=${CC:-clang}
 CFLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror"
 OBJCFLAGS="-target arm64-apple-ios17.0 -O2 -g0 -Wall -Wextra -Werror -fobjc-arc -Wno-incompatible-sysroot"
+IOSSFLAGS="-target arm64-apple-ios17.0 -O2 -g0 -Wall -Wextra -Werror -Wno-incompatible-sysroot"
 OUT=${TMPDIR:-/tmp}/dagu-diagd-host-tests.$$
 rm -rf "$OUT"
 mkdir -p "$OUT"
@@ -33,6 +34,12 @@ note() {
 [ -f "$HERE/diagd_core.c" ] || fail "missing diagd_core.c"
 [ -f "$HERE/diagd_core.h" ] || fail "missing diagd_core.h"
 [ -f "$HERE/test_diagd_host.c" ] || fail "missing test_diagd_host.c"
+[ -f "$HERE/dagu_tcrestore.c" ] || fail "missing dagu_tcrestore.c"
+[ -f "$HERE/dagu-tcrestore-entitlements.plist" ] ||
+    fail "missing dagu-tcrestore-entitlements.plist"
+grep -q 'com.apple.private.security.no-container' \
+    "$HERE/dagu-tcrestore-entitlements.plist" ||
+    fail "dagu-tcrestore entitlements lack com.apple.private.security.no-container"
 
 note "dir=$HERE"
 note "cc=$CC ($CFLAGS)"
@@ -42,6 +49,13 @@ note "cc=$CC ($CFLAGS)"
 # ---------------------------------------------------------------------------
 $CC $CFLAGS -c "$HERE/diagd_core.c" -o "$OUT/diagd_core.o" || fail "compile failed: diagd_core.c"
 note "core: diagd_core.c clean (-Wall -Wextra -Werror)"
+
+# ---------------------------------------------------------------------------
+# 1a. 开机恢复进程：host 侧 strict 编译（设备侧语法门禁见第 3 节）
+# ---------------------------------------------------------------------------
+$CC $CFLAGS -c "$HERE/dagu_tcrestore.c" -o "$OUT/dagu_tcrestore.o" ||
+    fail "compile failed: dagu_tcrestore.c"
+note "core: dagu_tcrestore.c clean (-Wall -Wextra -Werror)"
 
 # ---------------------------------------------------------------------------
 # 1b. 出口契约：守护进程只认新名字 kern.hw_mon_*，不保留旧别名
@@ -78,6 +92,9 @@ if [ -n "$SDK" ] && [ -d "$SDK" ]; then
     $CC $OBJCFLAGS $order -fsyntax-only "$HERE/dagu_diagd.mm" ||
         fail "syntax check failed: dagu_diagd.mm (iphoneos $SDK)"
     note "daemon: dagu_diagd.mm clean (-fobjc-arc, $SDK)"
+    $CC $IOSSFLAGS $order -fsyntax-only "$HERE/dagu_tcrestore.c" ||
+        fail "syntax check failed: dagu_tcrestore.c (iphoneos $SDK)"
+    note "daemon: dagu_tcrestore.c clean ($SDK)"
 else
     note "daemon: skipped dagu_diagd.mm syntax gate (no iphoneos SDK)"
 fi

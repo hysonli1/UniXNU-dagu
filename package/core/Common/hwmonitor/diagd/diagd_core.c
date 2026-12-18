@@ -6,6 +6,7 @@
  */
 #include "diagd_core.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* ================================================================ 有界拼接 */
@@ -1020,4 +1021,457 @@ int diagd_safe_ips_name(const char *name)
         if (n > suffix_len && strcmp(name + n - suffix_len, kSuffixes[s]) == 0) return 1;
     }
     return 0;
+}
+
+/* ================================================================ App 安装 / 信任账本 */
+static int is_hex_string(const char *text, size_t want)
+{
+    size_t i;
+
+    if (text == NULL || strlen(text) != want) return 0;
+    for (i = 0; i < want; ++i) {
+        if (hex_digit(text[i]) < 0) return 0;
+    }
+    return 1;
+}
+
+int diagd_valid_bundle_id(const char *text)
+{
+    size_t i, n;
+
+    if (text == NULL) return 0;
+    n = strlen(text);
+    if (n == 0u || n > DIAGD_MAX_BUNDLE_ID) return 0;
+    for (i = 0; i < n; ++i) {
+        const unsigned char c = (unsigned char)text[i];
+        const int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return 0;
+    }
+    if (strstr(text, "..") != NULL) return 0;
+    return 1;
+}
+
+int diagd_valid_stage_rel(const char *text)
+{
+    static const char kPrefix[] = "diag/_stage/";
+    const size_t prefix_len = sizeof(kPrefix) - 1u;
+    size_t i, n;
+
+    if (text == NULL) return 0;
+    n = strlen(text);
+    if (n <= prefix_len || n > DIAGD_MAX_STAGE_REL) return 0;
+    if (memcmp(text, kPrefix, prefix_len) != 0) return 0;
+    if (strstr(text, "..") != NULL) return 0;
+    if (text[n - 1u] == '/') return 0;
+    for (i = 0; i < n; ++i) {
+        const unsigned char c = (unsigned char)text[i];
+        const int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '/' ||
+                       c == '-';
+        if (!ok) return 0;
+    }
+    /* 拒绝空组件与 "." 组件（"//" 或 "/./"）；尾斜杠已在上面的长度检查里拒绝。 */
+    for (i = prefix_len; i < n;) {
+        size_t start = i;
+        while (i < n && text[i] != '/') ++i;
+        if (i == start) return 0;
+        if (i - start == 1u && text[start] == '.') return 0;
+        if (i < n) ++i;
+    }
+    return 1;
+}
+
+int diagd_valid_cdhash40(const char *text)
+{
+    return is_hex_string(text, 40u);
+}
+
+int diagd_valid_hex64(const char *text)
+{
+    return is_hex_string(text, 64u);
+}
+
+int diagd_valid_bundle_rel(const char *text)
+{
+    size_t i, n, start;
+
+    if (text == NULL) return 0;
+    n = strlen(text);
+    if (n == 0u || n > DIAGD_MAX_STAGE_REL) return 0;
+    if (text[0] == '/' || text[n - 1u] == '/') return 0;
+    if (strstr(text, "..") != NULL) return 0;
+    for (i = 0; i < n; ++i) {
+        const unsigned char c = (unsigned char)text[i];
+        if (c < 0x20u || c == 0x7fu || c == '\\' || c == ':') return 0;
+    }
+    start = 0;
+    while (start < n) {
+        size_t end = start;
+        while (end < n && text[end] != '/') ++end;
+        if (end == start) return 0;                        /* 空组件 "//" */
+        if (end - start == 1u && text[start] == '.') return 0;
+        if (end < n) {
+            start = end + 1u;
+            if (start == n) return 0;                      /* 尾斜杠 */
+        } else {
+            start = end;
+        }
+    }
+    return 1;
+}
+
+int diagd_valid_app_path(const char *path)
+{
+    static const char kPrefix[] = "/private/var/containers/Bundle/Application/";
+    const size_t prefix_len = sizeof(kPrefix) - 1u;
+    size_t i, n, pos, components = 0, slash = 0;
+
+    if (path == NULL) return 0;
+    n = strlen(path);
+    if (n <= prefix_len || n >= DIAGD_MAX_APP_PATH) return 0;
+    if (memcmp(path, kPrefix, prefix_len) != 0) return 0;
+    if (strstr(path, "..") != NULL) return 0;
+    pos = prefix_len;
+    while (pos < n) {
+        const size_t start = pos;
+        while (pos < n && path[pos] != '/') ++pos;
+        if (pos == start) return 0;
+        ++components;
+        for (i = start; i < pos; ++i) {
+            const unsigned char c = (unsigned char)path[i];
+            const int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                           (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            if (!ok) return 0;
+        }
+        if (pos < n) {
+            slash = pos;
+            if (pos + 1u >= n) return 0;
+            ++pos;
+        }
+    }
+    if (components != 2u || slash == 0u) return 0;
+    if (n - (slash + 1u) <= 4u) return 0;
+    if (memcmp(path + n - 4u, ".app", 4u) != 0) return 0;
+    return 1;
+}
+
+int diagd_normalize_app_name(const char *app_name, char *out, size_t cap)
+{
+    size_t i, n, stem_len;
+
+    if (app_name == NULL || out == NULL || cap == 0u) return 0;
+    n = strlen(app_name);
+    if (n == 0u || n > DIAGD_MAX_APP_NAME) return 0;
+    if (strstr(app_name, "..") != NULL) return 0;
+    if (app_name[0] == '.') return 0;   /* 不以点开头：避免隐藏目录 / "." / ".app" */
+    for (i = 0; i < n; ++i) {
+        const unsigned char c = (unsigned char)app_name[i];
+        const int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return 0;
+    }
+    stem_len = n;
+    if (n > 4u && memcmp(app_name + n - 4u, ".app", 4u) == 0) stem_len = n - 4u;
+    if (stem_len == 0u || stem_len + 4u > DIAGD_MAX_APP_NAME) return 0;
+    if (stem_len + 4u + 1u > cap) return 0;
+    memcpy(out, app_name, stem_len);
+    memcpy(out + stem_len, ".app", 4u);
+    out[stem_len + 4u] = '\0';
+    return 1;
+}
+
+int diagd_valid_tc_type(uint64_t tc_type)
+{
+    return tc_type >= 0x04u && tc_type <= 0x17u;
+}
+
+static int parse_dec_u8_field(const char *text, size_t len, unsigned *out)
+{
+    size_t i;
+    unsigned value = 0;
+
+    if (text == NULL || out == NULL || len == 0u || len > 3u) return 0;
+    for (i = 0; i < len; ++i) {
+        if (text[i] < '0' || text[i] > '9') return 0;
+        value = value * 10u + (unsigned)(text[i] - '0');
+    }
+    if (value > 255u) return 0;
+    *out = value;
+    return 1;
+}
+
+static int parse_tc_type_field(const char *text, size_t len, unsigned *out)
+{
+    size_t i;
+    unsigned value = 0;
+
+    if (text == NULL || out == NULL || len == 0u) return 0;
+    if (len >= 2u && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        if (len < 3u || len > 4u) return 0;
+        for (i = 2u; i < len; ++i) {
+            const int nibble = hex_digit(text[i]);
+            if (nibble < 0) return 0;
+            value = (value << 4) | (unsigned)nibble;
+        }
+        if (value > 255u) return 0;
+        *out = value;
+        return 1;
+    }
+    return parse_dec_u8_field(text, len, out);
+}
+
+int diagd_trusted_parse_line(const char *line, size_t len, diagd_trusted_entry *out)
+{
+    const char *start;
+    const char *fields[6];
+    size_t lens[6];
+    size_t i, end = len;
+    int nf = 0;
+
+    if (line == NULL || out == NULL) return 0;
+    if (end > 0u && line[end - 1u] == '\n') --end;
+    if (end > 0u && line[end - 1u] == '\r') --end;
+    if (end == 0u || end > DIAGD_MAX_TRUSTED_LINE) return 0;
+    start = line;
+    for (i = 0; i <= end; ++i) {
+        if (i == end || line[i] == '\t') {
+            if (nf >= 6) return 0;
+            fields[nf] = start;
+            lens[nf] = (size_t)((line + i) - start);
+            ++nf;
+            start = line + i + 1u;
+        }
+    }
+    if (nf != 6) return 0;
+    if (lens[0] == 0u || lens[0] > DIAGD_MAX_BUNDLE_ID) return 0;
+    if (lens[1] != 40u) return 0;
+    if (lens[5] == 0u || lens[5] >= DIAGD_MAX_APP_PATH) return 0;
+    memset(out, 0, sizeof(*out));
+    memcpy(out->bundle_id, fields[0], lens[0]);
+    out->bundle_id[lens[0]] = '\0';
+    memcpy(out->cdhash, fields[1], 40u);
+    out->cdhash[40] = '\0';
+    if (!diagd_valid_bundle_id(out->bundle_id)) return 0;
+    if (!diagd_valid_cdhash40(out->cdhash)) return 0;
+    if (!parse_dec_u8_field(fields[2], lens[2], &out->category)) return 0;
+    if (!parse_dec_u8_field(fields[3], lens[3], &out->flags)) return 0;
+    if (!parse_tc_type_field(fields[4], lens[4], &out->tc_type)) return 0;
+    if (!diagd_valid_tc_type((uint64_t)out->tc_type)) return 0;
+    memcpy(out->app_path, fields[5], lens[5]);
+    out->app_path[lens[5]] = '\0';
+    if (!diagd_valid_app_path(out->app_path)) return 0;
+    return 1;
+}
+
+size_t diagd_trusted_format_line(const diagd_trusted_entry *entry, char *out, size_t cap)
+{
+    char line[DIAGD_MAX_TRUSTED_LINE];
+    int n;
+
+    if (entry == NULL || out == NULL || cap == 0u) return 0;
+    if (!diagd_valid_bundle_id(entry->bundle_id)) return 0;
+    if (!diagd_valid_cdhash40(entry->cdhash)) return 0;
+    if (entry->category > 255u || entry->flags > 255u) return 0;
+    if (!diagd_valid_tc_type((uint64_t)entry->tc_type)) return 0;
+    if (!diagd_valid_app_path(entry->app_path)) return 0;
+    n = snprintf(line, sizeof(line), "%s\t%s\t%u\t%u\t%u\t%s\n", entry->bundle_id,
+                 entry->cdhash, entry->category, entry->flags, entry->tc_type,
+                 entry->app_path);
+    if (n <= 0 || (size_t)n >= sizeof(line)) return 0;
+    if ((size_t)n + 1u > cap) return 0;
+    memcpy(out, line, (size_t)n + 1u);
+    return (size_t)n;
+}
+
+/* keep_all 时保留全部合法行；否则按 bundle_id 匹配（keep_matching=1 保留匹配，
+ * keep_matching=0 丢弃匹配）。坏行一律丢弃，输出重新规范化为标准格式。 */
+static size_t trusted_copy_impl(const char *tsv, size_t len, const char *bundle_id,
+                                int keep_matching, int keep_all, char *out, size_t cap)
+{
+    size_t pos = 0, olen = 0;
+
+    if (out == NULL || cap == 0u) return DIAGD_LEDGER_ERROR;
+    out[0] = '\0';
+    if (!keep_all && (bundle_id == NULL || !diagd_valid_bundle_id(bundle_id))) {
+        return DIAGD_LEDGER_ERROR;
+    }
+    if (tsv == NULL) {
+        tsv = "";
+        len = 0;
+    }
+    while (pos < len) {
+        size_t end = pos;
+        size_t line_len, with_nl;
+        diagd_trusted_entry entry;
+
+        while (end < len && tsv[end] != '\n') ++end;
+        line_len = end - pos;
+        with_nl = (end < len) ? line_len + 1u : line_len;
+        if (diagd_trusted_parse_line(tsv + pos, with_nl, &entry)) {
+            int include = keep_all;
+            if (!keep_all) {
+                const int match = strcmp(entry.bundle_id, bundle_id) == 0;
+                include = keep_matching ? match : !match;
+            }
+            if (include) {
+                char line[DIAGD_MAX_TRUSTED_LINE];
+                const size_t n = diagd_trusted_format_line(&entry, line, sizeof(line));
+                if (n == 0u) return DIAGD_LEDGER_ERROR;
+                if (olen + n + 1u > cap) return DIAGD_LEDGER_ERROR;
+                memcpy(out + olen, line, n);
+                olen += n;
+                out[olen] = '\0';
+            }
+        }
+        pos = (end < len) ? end + 1u : end;
+    }
+    return olen;
+}
+
+size_t diagd_trusted_remove(const char *tsv, size_t len, const char *bundle_id,
+                            char *out, size_t cap)
+{
+    return trusted_copy_impl(tsv, len, bundle_id, 0, 0, out, cap);
+}
+
+size_t diagd_trusted_filter(const char *tsv, size_t len, const char *bundle_id,
+                            char *out, size_t cap)
+{
+    if (bundle_id == NULL) return trusted_copy_impl(tsv, len, NULL, 0, 1, out, cap);
+    return trusted_copy_impl(tsv, len, bundle_id, 1, 0, out, cap);
+}
+
+size_t diagd_trusted_add(const char *tsv, size_t len, const diagd_trusted_entry *entry,
+                         char *out, size_t cap)
+{
+    char line[DIAGD_MAX_TRUSTED_LINE];
+    size_t n, olen;
+
+    if (out == NULL || cap == 0u || entry == NULL) return DIAGD_LEDGER_ERROR;
+    /* 不先清 out[0]：允许 out == tsv 的原地追加（先清会把输入首字节抹成 NUL）。 */
+    n = diagd_trusted_format_line(entry, line, sizeof(line));
+    if (n == 0u) return DIAGD_LEDGER_ERROR;
+    if (tsv == NULL) {
+        tsv = "";
+        len = 0;
+    }
+    if (len + 1u > cap) return DIAGD_LEDGER_ERROR;
+    if (len > 0u) memmove(out, tsv, len);   /* 允许 out == tsv 的原地追加 */
+    olen = len;
+    if (olen > 0u && out[olen - 1u] != '\n') {
+        if (olen + 2u > cap) return DIAGD_LEDGER_ERROR;
+        out[olen++] = '\n';
+    }
+    if (olen + n + 1u > cap) return DIAGD_LEDGER_ERROR;
+    memcpy(out + olen, line, n);
+    olen += n;
+    out[olen] = '\0';
+    return olen;
+}
+
+size_t diagd_trusted_json(const char *tsv, size_t len, char *out, size_t cap)
+{
+    diagd_sb sb;
+    char seen[DIAGD_MAX_TRUSTED_ENTRIES][DIAGD_MAX_BUNDLE_ID + 1u];
+    size_t nseen = 0, pos, i;
+    int first_group = 1;
+
+    if (out == NULL || cap == 0u) return DIAGD_LEDGER_ERROR;
+    diagd_sb_init(&sb, out, cap);
+    if (tsv == NULL) {
+        tsv = "";
+        len = 0;
+    }
+    diagd_sb_puts(&sb, "{\"ok\":true,\"apps\":[");
+    pos = 0;
+    while (pos < len) {
+        size_t end = pos;
+        size_t line_len, with_nl;
+        diagd_trusted_entry entry;
+
+        while (end < len && tsv[end] != '\n') ++end;
+        line_len = end - pos;
+        with_nl = (end < len) ? line_len + 1u : line_len;
+        if (diagd_trusted_parse_line(tsv + pos, with_nl, &entry)) {
+            int found = 0;
+            for (i = 0; i < nseen; ++i) {
+                if (strcmp(seen[i], entry.bundle_id) == 0) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                if (nseen >= DIAGD_MAX_TRUSTED_ENTRIES) return DIAGD_LEDGER_ERROR;
+                memcpy(seen[nseen], entry.bundle_id, strlen(entry.bundle_id) + 1u);
+                ++nseen;
+            }
+        }
+        pos = (end < len) ? end + 1u : end;
+    }
+    for (i = 0; i < nseen; ++i) {
+        char path[DIAGD_MAX_APP_PATH];
+        char hashes[DIAGD_MAX_TRUSTED_ENTRIES][41];
+        size_t nh = 0;
+        int first_hash = 1;
+        size_t p = 0;
+
+        path[0] = '\0';
+        while (p < len) {
+            size_t end = p;
+            size_t line_len, with_nl;
+            diagd_trusted_entry entry;
+            while (end < len && tsv[end] != '\n') ++end;
+            line_len = end - p;
+            with_nl = (end < len) ? line_len + 1u : line_len;
+            if (diagd_trusted_parse_line(tsv + p, with_nl, &entry) &&
+                strcmp(entry.bundle_id, seen[i]) == 0) {
+                snprintf(path, sizeof(path), "%s", entry.app_path);
+                break;
+            }
+            p = (end < len) ? end + 1u : end;
+        }
+        p = 0;
+        while (p < len) {
+            size_t end = p;
+            size_t line_len, with_nl;
+            diagd_trusted_entry entry;
+            int dup = 0;
+            size_t h;
+
+            while (end < len && tsv[end] != '\n') ++end;
+            line_len = end - p;
+            with_nl = (end < len) ? line_len + 1u : line_len;
+            if (diagd_trusted_parse_line(tsv + p, with_nl, &entry) &&
+                strcmp(entry.bundle_id, seen[i]) == 0) {
+                for (h = 0; h < nh; ++h) {
+                    if (strcmp(hashes[h], entry.cdhash) == 0) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (!dup && nh < DIAGD_MAX_TRUSTED_ENTRIES) {
+                    memcpy(hashes[nh], entry.cdhash, 41u);
+                    ++nh;
+                }
+            }
+            p = (end < len) ? end + 1u : end;
+        }
+        if (!first_group) diagd_sb_addc(&sb, ',');
+        first_group = 0;
+        diagd_sb_puts(&sb, "{\"bundle_id\":");
+        put_quoted(&sb, seen[i]);
+        diagd_sb_puts(&sb, ",\"path\":");
+        put_quoted(&sb, path);
+        diagd_sb_puts(&sb, ",\"cdhashes\":[");
+        for (size_t h = 0; h < nh; ++h) {
+            if (!first_hash) diagd_sb_addc(&sb, ',');
+            first_hash = 0;
+            put_quoted(&sb, hashes[h]);
+        }
+        diagd_sb_puts(&sb, "]}");
+    }
+    diagd_sb_puts(&sb, "]}");
+    if (sb.overflow) return DIAGD_LEDGER_ERROR;
+    return sb.len;
 }
