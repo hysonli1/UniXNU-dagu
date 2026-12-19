@@ -146,8 +146,9 @@ INT32 hx83121_read_frame(QcomGeniSpi *spi, HxTouchFrame *frame)
 
     frame->count = 0;
     frame->rawSel = (UINT8)((buf[HX_EVENT_COUNT_OFF] >> 4) & 0x0Fu);
+    frame->overEdge = 0;
     for (i = 0; i < HX83121_MAX_POINTS; ++i) {
-        frame->points[i].id = (UINT8)i;
+        frame->points[i].id = 0;                      /* 0 is reserved for an empty slot */
         frame->points[i].down = 0;
         frame->points[i].x = 0;
         frame->points[i].y = 0;
@@ -164,16 +165,20 @@ INT32 hx83121_read_frame(QcomGeniSpi *spi, HxTouchFrame *frame)
     if (!any) return 0;                              /* a silent bus is not an empty frame */
     if (sum != HX_EVENT_SUM_BYTES) return 0;
 
-    /* Byte 52 holds the finger count; 0xFF marks the all-up (release) packet. */
+    /* Byte 52 holds the finger count; 0xFF, or a zero low nibble, is the all-up (release) packet. Both are
+     * taken before any coordinate is looked at, so a release carrying stale slot bytes still lifts every finger. */
     UINT8 count = buf[HX_EVENT_COUNT_OFF];
-    if (count == HX_EVENT_RELEASE) return 1;
+    if (count == HX_EVENT_RELEASE || (count & HX_EVENT_COUNT_LOW) == 0u) return 1;
     frame->count = (UINT8)(count & HX_EVENT_COUNT_LOW);
 
     for (i = 0; i < HX83121_MAX_POINTS; ++i) {
         UINT16 x = (UINT16)(((UINT16)buf[HX_EVENT_POINT_BASE + 4u * i] << 8) | buf[HX_EVENT_POINT_BASE + 4u * i + 1u]);
         UINT16 y = (UINT16)(((UINT16)buf[HX_EVENT_POINT_BASE + 4u * i + 2u] << 8) | buf[HX_EVENT_POINT_BASE + 4u * i + 3u]);
-        if (x < (UINT16)DAGU_TOUCH_MAX_X && y < (UINT16)DAGU_TOUCH_MAX_Y) {
-            frame->points[i].id = (UINT8)i;
+        /* The vendor driver (himax_common.c:2581-2584) accepts up to panel_max + 7: a finger at the very bottom
+         * edge can read 12800..12807 / 20480..20487 for a frame and must not be mistaken for a lift. */
+        if (x <= (UINT16)(DAGU_TOUCH_MAX_X + 7u) && y <= (UINT16)(DAGU_TOUCH_MAX_Y + 7u)) {
+            if (x >= (UINT16)DAGU_TOUCH_MAX_X || y >= (UINT16)DAGU_TOUCH_MAX_Y) frame->overEdge++;
+            frame->points[i].id = (UINT8)(i + 1u);    /* 1..10, never 0 */
             frame->points[i].down = 1;
             frame->points[i].x = x;
             frame->points[i].y = y;

@@ -18,6 +18,7 @@
 // the protocol layer and the engine, so what this suite clocks on the wire is what a boot clocks.
 #include "../Hx83121.h"
 #include "../DaguTouchBoard.h"
+#include "../DaguHidReport.h"
 #include "soc/Qcom/geni/QcomGeniSpi.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -326,6 +327,13 @@ static void buildPacket(UINT8 *pkt, UINT32 points, UINT32 baseX, UINT32 baseY)
     pkt[67] = (UINT8)(0u - sum);                 // sum(packet) & 0xFF == 0
 }
 
+static void fixPacketSum(UINT8 *pkt)
+{
+    UINT8 sum = 0;
+    for (UINT32 i = 0; i < 67u; ++i) sum = (UINT8)(sum + pkt[i]);
+    pkt[67] = (UINT8)(0u - sum);
+}
+
 /* ---------------------------------------------------------------------------------------------
  * Tests
  * ------------------------------------------------------------------------------------------- */
@@ -394,10 +402,14 @@ static void testFrameDecode(void)
     CHECK(frame.rawSel == 0u);
     CHECK(frame.points[0].down == 1u);
     CHECK(frame.points[0].x == 1000u && frame.points[0].y == 2000u && frame.points[0].w == 10u);
-    CHECK(frame.points[0].id == 0u);
+    CHECK(frame.points[0].id == 1u);                   // slot 0 is contact id 1, never 0
     CHECK(frame.points[1].down == 1u);
     CHECK(frame.points[1].x == 1100u && frame.points[1].y == 2050u && frame.points[1].w == 11u);
-    for (UINT32 i = 2; i < HX83121_MAX_POINTS; ++i) CHECK(frame.points[i].down == 0u);
+    CHECK(frame.points[1].id == 2u);
+    for (UINT32 i = 2; i < HX83121_MAX_POINTS; ++i) {
+        CHECK(frame.points[i].down == 0u);
+        CHECK(frame.points[i].id == 0u);               // empty slots keep the reserved id 0
+    }
     // The fetch is one F3 30 00 frame plus the 68 payload bytes.
     CHECK(gSim.lastLen == 3u + HX83121_EVENT_LEN);
     CHECK(gSim.frame[0] == 0xF3u && gSim.frame[1] == 0x30u && gSim.frame[2] == 0x00u);
@@ -470,22 +482,19 @@ static void testFrameDecode(void)
     CHECK(hx83121_read_frame(&gEngine, &frame) == 1);
     CHECK(frame.rawSel == 5u && frame.count == 1u);
 
-    // The driver's existing quirk, pinned so a future change is a deliberate one: a slot that
-    // reads 0,0 is inside the panel, so it is reported as a finger even when the count says
-    // otherwise. Callers use frame.count; this is why the packets above fill unused slots 0xFFFF.
+    // A count byte of 0x00 (low nibble zero) is an all-up frame even when stale slot bytes are
+    // present: no residual coordinate may be decoded as a finger.
     engineUp();
-    memset(gSim.chip.eventPacket, 0, 68);
-    gSim.chip.eventPacket[50] = 0x01u;                 // a real packet is never all zero
-    gSim.chip.eventPacket[52] = 0x00u;                 // no fingers reported
-    {
-        UINT8 sum = 0;
-        for (UINT32 i = 0; i < 67u; ++i) sum = (UINT8)(sum + gSim.chip.eventPacket[i]);
-        gSim.chip.eventPacket[67] = (UINT8)(0u - sum);
-    }
+    buildPacket(gSim.chip.eventPacket, 2u, 1000u, 2000u);
+    gSim.chip.eventPacket[52] = 0x00u;
+    fixPacketSum(gSim.chip.eventPacket);
     CHECK(hx83121_read_frame(&gEngine, &frame) == 1);
     CHECK(frame.count == 0u);
-    CHECK(frame.points[0].down == 1u);                 // 0,0 passes the bounds check
-    CHECK(frame.points[0].x == 0u && frame.points[0].y == 0u);
+    for (UINT32 i = 0; i < HX83121_MAX_POINTS; ++i) {
+        CHECK(frame.points[i].down == 0u);
+        CHECK(frame.points[i].x == 0u && frame.points[i].y == 0u);
+        CHECK(frame.points[i].id == 0u);
+    }
 
     // Argument guards.
     engineUp();
@@ -503,10 +512,324 @@ static void testFrameDecode(void)
     CHECK(hx83121_read_frame(&gEngine, &frame) == 0);   // an all-zero packet: valid bus, no frame
 }
 
+/* Models IOHIDEventDriver's contact state keyed by Contact Identifier for an HID Report ID 3 payload. Every
+ * report carries all ten finger records (active, tip-up and idle); the walk covers all ten slots, not only
+ * the first `entries` of them, because the driver sees every record. A down entry for an identifier not
+ * previously down begins a contact, and a tip-up entry (or an identifier previously down and now absent)
+ * lifts it. All ten identifiers must be distinct and in 1..10; 0 must never appear in any slot. */
+static void dispatchHidReport(const UINT8 *report, BOOL down[DAGU_TOUCH_HID_FINGERS + 1u], UINT32 *begins,
+                              UINT32 *lifts)
+{
+    BOOL current[DAGU_TOUCH_HID_FINGERS + 1u] = {false};
+    BOOL seen[DAGU_TOUCH_HID_FINGERS + 1u] = {false};
+    for (UINT32 e = 0u; e < DAGU_TOUCH_HID_FINGERS; e++) {
+        const UINT8 *finger = report + 1u + e * 6u;
+        const UINT32 id = finger[1];
+        CHECK(id >= 1u && id <= DAGU_TOUCH_HID_FINGERS);
+        CHECK(!seen[id]);                             // ten slots, ten distinct identifiers (a permutation)
+        seen[id] = true;
+        if (finger[0] & 0x01u) {
+            if (!down[id]) (*begins)++;
+            current[id] = true;
+        }
+    }
+    for (UINT32 id = 1u; id <= DAGU_TOUCH_HID_FINGERS; id++) {
+        if (down[id] && !current[id]) (*lifts)++;
+        down[id] = current[id];
+    }
+}
+
+/* P0-1: active slots carry Contact Identifier slot + 1 (1..10), and the idle slots carry the identifiers
+ * that report has not used yet, so all ten slots are a permutation of 1..10. Apple's IOHIDEventDriver keys
+ * its per-contact state by that identifier, so with the old 0-based ids (or 0 in every idle slot) the first
+ * report began and instantly lifted the same contact. */
+static void testContactIds(void)
+{
+    HxTouchFrame frame;
+    DaguHidTouchState state = {};
+    DaguHidTouchState next = {};
+    UINT8 report[DAGU_TOUCH_HID_REPORT_BYTES];
+    UINT32 tips = 0;
+    BOOL down[DAGU_TOUCH_HID_FINGERS + 1u] = {false};
+    UINT32 begins = 0;
+    UINT32 lifts = 0;
+
+    // First report, one finger: slot 0 is id 1 at (1000, 2000) and slots 1..9 are idle (up, origin)
+    // carrying the remaining identifiers 2..10, in order.
+    engineUp();
+    buildPacket(gSim.chip.eventPacket, 1u, 1000u, 2000u);
+    CHECK(hx83121_read_frame(&gEngine, &frame) == 1);
+    CHECK(frame.count == 1u);
+    CHECK(frame.points[0].down == 1u && frame.points[0].id == 1u);
+    for (UINT32 i = 1u; i < HX83121_MAX_POINTS; i++) {
+        CHECK(frame.points[i].down == 0u);
+        CHECK(frame.points[i].id == 0u);
+    }
+    BOOL active[HX83121_MAX_POINTS + 1u] = {false};
+    for (UINT32 i = 0u; i < HX83121_MAX_POINTS; i++) {
+        if (!frame.points[i].down) continue;
+        const UINT32 id = frame.points[i].id;
+        CHECK(id >= 1u && id <= HX83121_MAX_POINTS);
+        CHECK(!active[id]);                          // unique contact ids inside one report
+        active[id] = true;
+    }
+
+    // Pack and feed the ID-keyed state machine: exactly one begin, zero lifts.
+    memset(report, 0, sizeof report);
+    CHECK(dagu_hid_touch_pack(&state, &frame, report, sizeof report, &next, &tips) == 1u);
+    CHECK(report[1] == 0x03u && report[2] == 1u);
+    {
+        BOOL seenId[DAGU_TOUCH_HID_FINGERS + 1u] = {false};
+        for (UINT32 e = 0u; e < DAGU_TOUCH_HID_FINGERS; e++) {
+            const UINT8 *finger = report + 1u + e * 6u;
+            const UINT32 id = finger[1];
+            CHECK(id >= 1u && id <= DAGU_TOUCH_HID_FINGERS);
+            CHECK(!seenId[id]);                       // all ten slots are a permutation of 1..10
+            seenId[id] = true;
+            if (e > 0u) {
+                CHECK(finger[0] == 0x00u);            // idle: TipSwitch=0, TouchValid=0
+                CHECK(finger[1] == (UINT8)(e + 1u));  // the unused identifiers in order
+                CHECK(finger[2] == 0u && finger[3] == 0u && finger[4] == 0u && finger[5] == 0u);
+            }
+        }
+    }
+    dispatchHidReport(report, down, &begins, &lifts);
+    // The 10-slot walk still sees only the one down record: one begin, no lift.
+    CHECK(begins == 1u && lifts == 0u);
+    CHECK(down[1] && !down[0]);
+    state = next;
+
+    // Two fingers: ids 1 and 2, one more begin, still no lift.
+    engineUp();
+    buildPacket(gSim.chip.eventPacket, 2u, 1000u, 2000u);
+    CHECK(hx83121_read_frame(&gEngine, &frame) == 1);
+    CHECK(frame.points[0].id == 1u && frame.points[1].id == 2u);
+    memset(report, 0, sizeof report);
+    CHECK(dagu_hid_touch_pack(&state, &frame, report, sizeof report, &next, &tips) == 2u);
+    CHECK(tips == 0u);
+    dispatchHidReport(report, down, &begins, &lifts);
+    CHECK(begins == 2u && lifts == 0u);
+    state = next;
+
+    // Release frame (count 0xFF): the packer emits one explicit tip-up per identifier and the ID-keyed state
+    // machine lifts both contacts, with no new begin.
+    engineUp();
+    buildPacket(gSim.chip.eventPacket, 2u, 1000u, 2000u);
+    gSim.chip.eventPacket[52] = 0xFFu;
+    fixPacketSum(gSim.chip.eventPacket);
+    CHECK(hx83121_read_frame(&gEngine, &frame) == 1);
+    CHECK(frame.count == 0u);
+    memset(report, 0, sizeof report);
+    CHECK(dagu_hid_touch_pack(&state, &frame, report, sizeof report, &next, &tips) == 2u);
+    CHECK(tips == 2u);
+    CHECK((report[1] & 0x01u) == 0u && report[2] == 1u);
+    CHECK((report[1 + 6] & 0x01u) == 0u && report[2 + 6] == 2u);
+    dispatchHidReport(report, down, &begins, &lifts);
+    CHECK(begins == 2u && lifts == 2u);
+    CHECK(!down[1] && !down[2]);
+    CHECK(next.count == 0u);
+}
+
+/* P0-2: the vendor coordinate window is panel max + 7 (12807 / 20487), and normalise() clamps the slack region
+ * to the HID logical maximum instead of overflowing. 12808 / 20488 are outside the window and drop that slot. */
+static void testEdgeCoordinates(void)
+{
+    HxTouchFrame frame;
+
+    // 12807 / 20487: accepted, flagged as an over-edge hit, and clamped to 32767 in the report.
+    engineUp();
+    buildPacket(gSim.chip.eventPacket, 1u, 0u, 0u);
+    gSim.chip.eventPacket[0] = (UINT8)(12807u >> 8);
+    gSim.chip.eventPacket[1] = (UINT8)(12807u & 0xffu);
+    gSim.chip.eventPacket[2] = (UINT8)(20487u >> 8);
+    gSim.chip.eventPacket[3] = (UINT8)(20487u & 0xffu);
+    fixPacketSum(gSim.chip.eventPacket);
+    memset(&frame, 0xff, sizeof frame);
+    CHECK(hx83121_read_frame(&gEngine, &frame) == 1);
+    CHECK(frame.count == 1u);
+    CHECK(frame.points[0].down == 1u && frame.points[0].id == 1u);
+    CHECK(frame.points[0].x == 12807u && frame.points[0].y == 20487u);
+    CHECK(frame.overEdge == 1u);
+    CHECK(dagu_hid_normalise(12807u, DAGU_TOUCH_MAX_X) == 32767u);
+    CHECK(dagu_hid_normalise(20487u, DAGU_TOUCH_MAX_Y) == 32767u);
+    CHECK(dagu_hid_normalise(12800u, DAGU_TOUCH_MAX_X) == 32767u);
+    CHECK(dagu_hid_normalise(20480u, DAGU_TOUCH_MAX_Y) == 32767u);
+    CHECK(dagu_hid_normalise(0u, DAGU_TOUCH_MAX_X) == 0u);
+    {
+        DaguHidTouchState state = {};
+        DaguHidTouchState next = {};
+        UINT8 report[DAGU_TOUCH_HID_REPORT_BYTES];
+        UINT32 tips = 0;
+        memset(report, 0, sizeof report);
+        CHECK(dagu_hid_touch_pack(&state, &frame, report, sizeof report, &next, &tips) == 1u);
+        CHECK(report[3] == 0xffu && report[4] == 0x7fu);   // x = 32767 little endian
+        CHECK(report[5] == 0xffu && report[6] == 0x7fu);   // y = 32767
+    }
+
+    // 12800 / 20480 exactly is inside the slack region and still an active finger.
+    engineUp();
+    buildPacket(gSim.chip.eventPacket, 1u, 0u, 0u);
+    gSim.chip.eventPacket[0] = (UINT8)(12800u >> 8);
+    gSim.chip.eventPacket[1] = (UINT8)(12800u & 0xffu);
+    gSim.chip.eventPacket[2] = (UINT8)(20480u >> 8);
+    gSim.chip.eventPacket[3] = (UINT8)(20480u & 0xffu);
+    fixPacketSum(gSim.chip.eventPacket);
+    CHECK(hx83121_read_frame(&gEngine, &frame) == 1);
+    CHECK(frame.points[0].down == 1u && frame.overEdge == 1u);
+
+    // 12808 is outside the window: the slot is dropped, the frame itself is still valid.
+    engineUp();
+    buildPacket(gSim.chip.eventPacket, 1u, 0u, 0u);
+    gSim.chip.eventPacket[0] = (UINT8)(12808u >> 8);
+    gSim.chip.eventPacket[1] = (UINT8)(12808u & 0xffu);
+    gSim.chip.eventPacket[2] = (UINT8)(20480u >> 8);
+    gSim.chip.eventPacket[3] = (UINT8)(20480u & 0xffu);
+    fixPacketSum(gSim.chip.eventPacket);
+    CHECK(hx83121_read_frame(&gEngine, &frame) == 1);
+    CHECK(frame.count == 1u);
+    CHECK(frame.points[0].down == 0u && frame.points[0].id == 0u);
+    CHECK(frame.points[0].x == 0u && frame.points[0].y == 0u);
+    CHECK(frame.overEdge == 0u);
+
+    // 20488 is outside the window as well.
+    engineUp();
+    buildPacket(gSim.chip.eventPacket, 1u, 0u, 0u);
+    gSim.chip.eventPacket[0] = (UINT8)(12800u >> 8);
+    gSim.chip.eventPacket[1] = (UINT8)(12800u & 0xffu);
+    gSim.chip.eventPacket[2] = (UINT8)(20488u >> 8);
+    gSim.chip.eventPacket[3] = (UINT8)(20488u & 0xffu);
+    fixPacketSum(gSim.chip.eventPacket);
+    CHECK(hx83121_read_frame(&gEngine, &frame) == 1);
+    CHECK(frame.points[0].down == 0u && frame.overEdge == 0u);
+}
+
+/* P0-2: a count byte whose low nibble is zero is an all-up frame even when stale coordinates remain in the
+ * slot bytes (0x00 is not 0xFF, but it must not decode a residual finger). */
+static void testCountZeroRelease(void)
+{
+    HxTouchFrame frame;
+
+    engineUp();
+    buildPacket(gSim.chip.eventPacket, 2u, 1000u, 2000u);
+    gSim.chip.eventPacket[52] = 0x00u;               // count 0 with residual coordinates in slots 0 and 1
+    fixPacketSum(gSim.chip.eventPacket);
+    memset(&frame, 0xff, sizeof frame);
+    CHECK(hx83121_read_frame(&gEngine, &frame) == 1);
+    CHECK(frame.count == 0u);
+    for (UINT32 i = 0u; i < HX83121_MAX_POINTS; i++) {
+        CHECK(frame.points[i].down == 0u);
+        CHECK(frame.points[i].id == 0u);
+        CHECK(frame.points[i].x == 0u && frame.points[i].y == 0u);
+    }
+
+    // High nibble (rawSel) is preserved when the low nibble is zero: 0x10 -> rawSel 1, count 0, all up.
+    engineUp();
+    buildPacket(gSim.chip.eventPacket, 2u, 1000u, 2000u);
+    gSim.chip.eventPacket[52] = 0x10u;
+    fixPacketSum(gSim.chip.eventPacket);
+    CHECK(hx83121_read_frame(&gEngine, &frame) == 1);
+    CHECK(frame.rawSel == 1u && frame.count == 0u);
+    for (UINT32 i = 0u; i < HX83121_MAX_POINTS; i++) CHECK(frame.points[i].down == 0u);
+}
+
+/* P0-3: the pure report packer only changes the committed state when the caller copies `next` (i.e. after
+ * submitReport succeeded), and an empty frame (dagu_hid_touch_release_all) lifts every finger at its last
+ * reported position. */
+static void testHidPackAndLift(void)
+{
+    HxTouchFrame frame = {};
+    DaguHidTouchState state = {};
+    DaguHidTouchState next = {};
+    UINT8 report[DAGU_TOUCH_HID_REPORT_BYTES];
+    UINT32 tips = 0;
+
+    // First finger id 1.
+    frame.count = 1u;
+    frame.points[0].down = 1u;
+    frame.points[0].id = 1u;
+    frame.points[0].x = 6400u;
+    frame.points[0].y = 10240u;
+    memset(report, 0, sizeof report);
+    UINT32 slot = dagu_hid_touch_pack(&state, &frame, report, sizeof report, &next, &tips);
+    CHECK(slot == 1u && tips == 0u);
+    CHECK(next.count == 1u && next.id[0] == 1);
+    CHECK(next.x[0] == dagu_hid_normalise(6400u, DAGU_TOUCH_MAX_X));
+    CHECK(state.count == 0u && state.id[0] == 0);     // pure: `prev` untouched, so a failed submit keeps it
+
+    // A failed submit does not commit: retrying from the same state rebuilds the identical report.
+    UINT8 retry[DAGU_TOUCH_HID_REPORT_BYTES];
+    DaguHidTouchState retryNext = {};
+    UINT32 retryTips = 0;
+    memset(retry, 0, sizeof retry);
+    CHECK(dagu_hid_touch_pack(&state, &frame, retry, sizeof retry, &retryNext, &retryTips) == 1u);
+    CHECK(memcmp(report, retry, sizeof report) == 0);
+    CHECK(memcmp(&next, &retryNext, sizeof next) == 0);
+    state = next;                                     // only a successful submit commits
+
+    // Add a second finger id 2 (x 12800 clamps to 32767): two down entries, no tip-ups.
+    frame.count = 2u;
+    frame.points[1].down = 1u;
+    frame.points[1].id = 2u;
+    frame.points[1].x = 12800u;
+    frame.points[1].y = 0u;
+    memset(report, 0, sizeof report);
+    slot = dagu_hid_touch_pack(&state, &frame, report, sizeof report, &next, &tips);
+    CHECK(slot == 2u && tips == 0u);
+    CHECK(report[7] == 0x03u && report[8] == 2u);      // second entry id 2
+    CHECK(report[9] == 0xffu && report[10] == 0x7fu);  // x = 32767
+    state = next;
+
+    // Finger 1 lifts while finger 2 sits in slot 0: matched by identifier, entry 0 is finger 2 down and entry
+    // 1 is an explicit tip-up for id 1 at its last reported position.
+    frame = {};
+    frame.count = 1u;
+    frame.points[0].down = 1u;
+    frame.points[0].id = 2u;
+    frame.points[0].x = 6400u;
+    frame.points[0].y = 10240u;
+    DaguHidTouchState before = state;
+    memset(report, 0, sizeof report);
+    slot = dagu_hid_touch_pack(&state, &frame, report, sizeof report, &next, &tips);
+    CHECK(slot == 2u && tips == 1u);
+    CHECK(report[1] == 0x03u && report[2] == 2u);      // finger 2 down
+    CHECK(report[7] == 0x02u && report[8] == 1u);      // tip-up for finger 1
+    CHECK(report[9] == (UINT8)(before.x[0] & 0xffu) && report[10] == (UINT8)(before.x[0] >> 8));
+    CHECK(report[1u + DAGU_TOUCH_HID_FINGERS * 6u] == 2u);
+    CHECK(memcmp(&state, &before, sizeof before) == 0); // still uncommitted
+    state = next;
+
+    // release_all: an empty frame (all slots down 0) lifts the remaining finger and clears the state.
+    frame = {};
+    memset(report, 0, sizeof report);
+    slot = dagu_hid_touch_pack(&state, &frame, report, sizeof report, &next, &tips);
+    CHECK(slot == 1u && tips == 1u);
+    CHECK(report[1] == 0x02u && report[2] == 2u);
+    CHECK(next.count == 0u);
+    for (UINT32 i = 0u; i < DAGU_TOUCH_HID_FINGERS; i++) CHECK(next.id[i] == 0 && next.x[i] == 0u && next.y[i] == 0u);
+    state = next;
+    // With nothing down a second empty frame is a no-op (no report to send).
+    memset(report, 0, sizeof report);
+    CHECK(dagu_hid_touch_pack(&state, &frame, report, sizeof report, &next, &tips) == 0u);
+
+    // An active slot carrying the reserved id 0 is dropped, and duplicate ids collapse to one entry.
+    frame = {};
+    frame.points[0].down = 1u; frame.points[0].id = 0u; frame.points[0].x = 100u; frame.points[0].y = 100u;
+    frame.points[1].down = 1u; frame.points[1].id = 5u; frame.points[1].x = 200u; frame.points[1].y = 200u;
+    frame.points[2].down = 1u; frame.points[2].id = 5u; frame.points[2].x = 300u; frame.points[2].y = 300u;
+    memset(report, 0, sizeof report);
+    slot = dagu_hid_touch_pack(&state, &frame, report, sizeof report, &next, &tips);
+    CHECK(slot == 1u && tips == 0u && next.count == 1u && next.id[0] == 5);
+    CHECK(report[1] == 0x03u && report[2] == 5u);
+}
+
 int main(void)
 {
     testProbe();
     testFrameDecode();
+    testContactIds();
+    testEdgeCoordinates();
+    testCountZeroRelease();
+    testHidPackAndLift();
     printf("PASS: Hx83121A probe (awake, sleeping, wrong ID, dead bus) and the 68-byte event "
            "packet over the GENI SPI register model (%u checks)\n", gChecks);
     return 0;

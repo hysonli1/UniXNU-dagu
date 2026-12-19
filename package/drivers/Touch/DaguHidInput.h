@@ -31,6 +31,16 @@ BOOL dagu_hid_input_start(IOService *provider);
  * poll thread calls it only. Returns the IOReturn of the transfer (kIOReturnSuccess when a report went out). */
 INT32 dagu_hid_touch_send(const HxTouchFrame *frame);
 
+/* Lifts every finger the last submitted report left down with one explicit all-up report (each at its last
+ * reported position) and clears the committed state. A no-op when nothing is down. Used by the runtime when
+ * the read path faults or the controller is reset, so a lost release packet cannot leave a finger stuck.
+ * Must not be called from an interrupt. Returns the IOReturn of the transfer (kIOReturnSuccess when no
+ * finger was down or the all-up report went out; on failure the old state is kept for a later retry). */
+INT32 dagu_hid_touch_release_all(void);
+
+/* Reports whose submitReport() failed since boot; published by the runtime as touch.report_err. */
+UINT32 dagu_hid_touch_report_errors(void);
+
 /* True once the event driver under the digitizer has matched, so reports reach backboardd and are worth sending. */
 BOOL dagu_hid_ready(void);
 

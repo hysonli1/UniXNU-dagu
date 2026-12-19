@@ -30,14 +30,14 @@
 #include "DaguTouchBoard.h"
 #include "Hx83121.h"
 #include "DaguHidInput.h"
+#include "DaguHidReport.h"
 #include "DaguButtonsCore.h"
 #include "Display/DaguHidStage.h"
 
 namespace {
 
-constexpr UINT32 kFingers = HX83121_MAX_POINTS;   // 10: the controller never reports more
-constexpr UINT32 kReportId = 3u;                  // input reports: 10 fingers + contact count
-constexpr UINT32 kAxisMax = 32767u;               // HID logical maximum of both axes
+constexpr UINT32 kFingers = DAGU_TOUCH_HID_FINGERS;   // 10: the controller never reports more
+constexpr UINT32 kReportId = DAGU_TOUCH_HID_REPORT_ID;  // input reports: 10 fingers + contact count
 /* Report 2: the Consumer collection's four one-bit buttons (Menu, Power, Volume+, Volume-). */
 constexpr UINT32 kConsumerReportId = 2u;
 
@@ -86,19 +86,12 @@ const UINT8 kTouchDescriptor[] = {
 };
 
 /* 1 + 10 * 6 + 1 bytes: per finger tip/valid (1), identifier (1), X lo/hi, Y lo/hi (4); count (1). */
-constexpr UINT32 kReportBytes = 1u + kFingers * 6u + 1u;
+constexpr UINT32 kReportBytes = DAGU_TOUCH_HID_REPORT_BYTES;
 
-/* Raw controller units -> the descriptor's 0..32767 logical range. */
-UINT16 normalise(UINT32 value, UINT32 maximum)
-{
-    if (value >= maximum) value = maximum - 1u;
-    return (UINT16)((value * kAxisMax) / (maximum - 1u));
-}
-
-/* Fingers sent as down in the previous report. A vanished identifier gets one explicit tip-up report. */
-INT32 gPrevId[kFingers] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-UINT16 gPrevX[kFingers];
-UINT16 gPrevY[kFingers];
+/* Last COMMITTED report state (zero init: id 0 = no finger). A failed submit leaves it untouched so the next
+ * frame regenerates the same tip-ups instead of silently losing them. Slots are indexed by report slot; the
+ * contact identifiers themselves (1..10) only travel as byte values, and 0 is reserved for empty slots. */
+DaguHidTouchState gTouchState;
 volatile UINT32 gReports;
 volatile UINT32 gReportErrors;
 volatile UINT32 gTipUps;
@@ -238,6 +231,8 @@ VOID install(IORegistryEntry *driver)
 /* The digitizer service and its entry points. Declared before the class because the global functions call
  * back into it (the class names them as friends). */
 extern "C" INT32 dagu_hid_touch_send(const HxTouchFrame *frame);
+extern "C" INT32 dagu_hid_touch_release_all(void);
+extern "C" UINT32 dagu_hid_touch_report_errors(void);
 extern "C" INT32 dagu_hid_button_send(UINT32 mask);
 extern "C" BOOL dagu_hid_ready(void);
 extern "C" IOService *dagu_hid_device(void);
@@ -269,84 +264,79 @@ private:
                                            const_cast<HxTouchFrame *>(frame));
     }
 
-    /* Runs on inputLoop's gate (matching NativeHidInput.cpp). */
+    /* Runs on inputLoop's gate (matching NativeHidInput.cpp). The report is built and submitted first; the
+     * committed state only moves when submitReport() succeeded. On failure the old state survives, so the
+     * next frame (or dagu_hid_touch_release_all) regenerates the very same tip-ups. */
     INT32 touchSendLocked(const HxTouchFrame *frame)
     {
+        if (frame == nullptr) return kIOReturnBadArgument;
         /* Reports written before the event driver matched never reach backboardd; skip them instead of
          * queueing a stale finger set behind the driver. */
         if (!hasEventDriver()) return kIOReturnNotReady;
 
         UINT8 report[kReportBytes] = {0};
-        UINT8 *entries = report + 1;
-        UINT32 slot = 0;
-        INT32 nextId[kFingers];
-        UINT16 nextX[kFingers];
-        UINT16 nextY[kFingers];
-
-        for (UINT32 index = 0; index < kFingers && slot < kFingers; index++) {
-            const HxTouchPoint &point = frame->points[index];
-            /* The frame carries only fingers that are down; an entry that reports itself lifted is skipped
-             * and its identifier then disappears, which the tip-up pass below reports. */
-            if (point.down == 0) continue;
-            const UINT16 x = normalise(point.x, DAGU_TOUCH_MAX_X);
-            const UINT16 y = normalise(point.y, DAGU_TOUCH_MAX_Y);
-            UINT8 *finger = entries + slot * 6;
-            finger[0] = 0x03;   // tip switch 1, touch valid 1
-            finger[1] = point.id;
-            finger[2] = (UINT8)(x & 0xffu);
-            finger[3] = (UINT8)(x >> 8);
-            finger[4] = (UINT8)(y & 0xffu);
-            finger[5] = (UINT8)(y >> 8);
-            nextId[slot] = point.id;
-            nextX[slot] = x;
-            nextY[slot] = y;
-            slot++;
+        DaguHidTouchState next;
+        UINT32 tipUps = 0;
+        const UINT32 slot = dagu_hid_touch_pack(&gTouchState, frame, report, sizeof report, &next, &tipUps);
+        if (slot == 0u) {                       // nothing to say and nothing to lift
+            gTouchState = next;
+            return kIOReturnSuccess;
         }
-        const UINT32 down = slot;
-
-        /* Identifiers that were down and are gone: tip up at their last known position. They are matched by
-         * identifier, not by slot, because the controller packs its fingers: when one lifts the others move
-         * down a slot, and a slot match would lift a finger still down and leave the lifted one stuck. */
-        for (UINT32 previous = 0; previous < kFingers; previous++) {
-            const INT32 id = gPrevId[previous];
-            if (id < 0 || slot >= kFingers) continue;
-            BOOL kept = false;
-            for (UINT32 index = 0; index < down && !kept; index++) kept = nextId[index] == id;
-            if (kept) continue;
-            UINT8 *finger = entries + slot * 6;
-            finger[0] = 0x02;   // tip switch 0, touch valid 1
-            finger[1] = (UINT8)(id & 0xff);
-            finger[2] = (UINT8)(gPrevX[previous] & 0xffu);
-            finger[3] = (UINT8)(gPrevX[previous] >> 8);
-            finger[4] = (UINT8)(gPrevY[previous] & 0xffu);
-            finger[5] = (UINT8)(gPrevY[previous] >> 8);
-            slot++;
-            gTipUps = gTipUps + 1u;
-        }
-
-        for (UINT32 index = 0; index < kFingers; index++) {
-            if (index < down) {
-                gPrevId[index] = nextId[index];
-                gPrevX[index] = nextX[index];
-                gPrevY[index] = nextY[index];
-            } else {
-                gPrevId[index] = -1;
-            }
-        }
-        if (slot == 0) return kIOReturnSuccess;   // nothing to say and nothing to lift
-
-        report[0] = (UINT8)kReportId;
-        report[1 + kFingers * 6] = (UINT8)slot;
         IOBufferMemoryDescriptor *buffer =
             IOBufferMemoryDescriptor::withBytes(report, sizeof report, kIODirectionNone);
         const IOReturn result = buffer ? submitReport(buffer) : kIOReturnNoMemory;
         OSSafeReleaseNULL(buffer);
         if (result == kIOReturnSuccess) {
+            gTouchState = next;
+            gTipUps = gTipUps + tipUps;
             gReports = gReports + 1u;
         } else {
             gReportErrors = gReportErrors + 1u;
         }
         return (INT32)result;
+    }
+
+    /* Runs on inputLoop's gate. Lift every finger the event driver last saw down with one explicit all-up
+     * report (each at its last reported position), then clear the committed state. A failure keeps the state
+     * so the caller may retry, which is what stops a read fault from leaving a finger stuck down. */
+    INT32 releaseLocked()
+    {
+        if (!hasEventDriver()) return kIOReturnNotReady;
+        if (gTouchState.count == 0u) return kIOReturnSuccess;
+        HxTouchFrame empty = {};                // count 0, every slot down 0
+        UINT8 report[kReportBytes] = {0};
+        DaguHidTouchState next;
+        UINT32 tipUps = 0;
+        const UINT32 slot = dagu_hid_touch_pack(&gTouchState, &empty, report, sizeof report, &next, &tipUps);
+        if (slot == 0u) {
+            gTouchState = next;
+            return kIOReturnSuccess;
+        }
+        IOBufferMemoryDescriptor *buffer =
+            IOBufferMemoryDescriptor::withBytes(report, sizeof report, kIODirectionNone);
+        const IOReturn result = buffer ? submitReport(buffer) : kIOReturnNoMemory;
+        OSSafeReleaseNULL(buffer);
+        if (result == kIOReturnSuccess) {
+            gTouchState = next;
+            gTipUps = gTipUps + tipUps;
+            gReports = gReports + 1u;
+        } else {
+            gReportErrors = gReportErrors + 1u;
+        }
+        return (INT32)result;
+    }
+
+    static IOReturn releaseAction(OSObject *owner, VOID *, VOID *, VOID *, VOID *)
+    {
+        DaguHidInput *self = OSDynamicCast(DaguHidInput, owner);
+        if (self == nullptr) return kIOReturnBadArgument;
+        return (IOReturn)self->releaseLocked();
+    }
+
+    INT32 releaseAll()
+    {
+        if (inputLoop == nullptr) return kIOReturnNotReady;
+        return (INT32)inputLoop->runAction(&DaguHidInput::releaseAction, this);
     }
 
     /* The button driver's thread (DaguButtonsRuntime.cpp) calls buttonSend on every change of the pressed set.
@@ -391,6 +381,8 @@ private:
     }
 
     friend INT32 dagu_hid_touch_send(const HxTouchFrame *frame);
+    friend INT32 dagu_hid_touch_release_all(void);
+    friend UINT32 dagu_hid_touch_report_errors(void);
     friend INT32 dagu_hid_button_send(UINT32 mask);
     friend BOOL dagu_hid_ready(void);
     friend IOService *dagu_hid_device(void);
@@ -464,6 +456,20 @@ extern "C" INT32 dagu_hid_touch_send(const HxTouchFrame *frame)
     DaguHidInput *device = gDevice;
     if (frame == nullptr || device == nullptr) return kIOReturnNotReady;
     return device->touchSend(frame);
+}
+
+/* Lift every finger last reported down, regardless of whether a new frame arrived. Called by the runtime when
+ * the SPI path faults or resets, so a lost release packet cannot leave a finger stuck down in backboardd. */
+extern "C" INT32 dagu_hid_touch_release_all(void)
+{
+    DaguHidInput *device = gDevice;
+    if (device == nullptr) return kIOReturnNotReady;
+    return device->releaseAll();
+}
+
+extern "C" UINT32 dagu_hid_touch_report_errors(void)
+{
+    return gReportErrors;
 }
 
 extern "C" BOOL dagu_hid_ready(void)

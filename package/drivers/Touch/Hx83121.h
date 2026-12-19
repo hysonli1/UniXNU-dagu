@@ -29,16 +29,17 @@ extern "C" {
 #define HX83121_EVENT_LEN  68u
 
 typedef struct {
-    UINT8  id;      /* 0..9 */
+    UINT8  id;      /* active finger: 1..10 (slot index + 1); empty slot: 0 */
     UINT8  down;    /* 1 = active touch, 0 = up */
-    UINT16 x;       /* raw 0..12799 */
-    UINT16 y;       /* raw 0..20479 */
+    UINT16 x;       /* raw 0..12807 (panel max 12800 plus the 7-unit edge slack) */
+    UINT16 y;       /* raw 0..20487 (panel max 20480 plus the 7-unit edge slack) */
     UINT8  w;       /* width/pressure */
 } HxTouchPoint;
 
 typedef struct {
     UINT8        count;
     UINT8        rawSel;
+    UINT32       overEdge;  /* active slots accepted only through the +7 slack (x>=12800 || y>=20480) */
     HxTouchPoint points[HX83121_MAX_POINTS];
 } HxTouchFrame;
 
@@ -50,7 +51,12 @@ typedef struct {
 INT32 hx83121_probe(QcomGeniSpi *spi, UINT8 outId[4]);
 
 /* Read one 68-byte event packet (F3 30 00 + 68B), check sum(68B)&0xFF==0 and that it is not all zero, then decode the
- * 10 point slots into frame.
+ * 10 point slots into frame. Active slots carry id = slot + 1 (1..10); id 0 is reserved for empty slots so a
+ * controller report can never alias an active finger with an empty one.
+ * A count byte of 0xFF, or whose low nibble is 0, is an all-up release frame: frame->count = 0, every slot down = 0,
+ * and no residual coordinate is decoded. Otherwise an active slot is accepted when
+ * x <= DAGU_TOUCH_MAX_X + 7 && y <= DAGU_TOUCH_MAX_Y + 7 (12807 / 20487, the same window as the vendor driver);
+ * frame->overEdge counts slots accepted only through that slack.
  * Returns 1 = valid frame (including a 0-point release frame), 0 = invalid / all zero / checksum mismatch, negative =
  * SPI transfer error. */
 INT32 hx83121_read_frame(QcomGeniSpi *spi, HxTouchFrame *frame);

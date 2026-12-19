@@ -5,14 +5,17 @@
 //
 // Sequence, once, at the thread's start:
 //   clocks   vote every wrap-0 QUP branch on through the one GCC register and wait until they run;
-//   pins     GPIO 8..11 -> qup4 (function 1, 6 mA, no pull), GPIO 39 -> input (the controller's attention
-//            line), GPIO 100 -> output (reset, active low, left as the boot loader left it);
+//   pins     GPIO 8..11 -> qup4 (function 1, 6 mA, no pull), GPIO 39 -> input with pull-up (the controller's
+//            open-drain attention line; fdt.dts ts_active is bias-pull-up), GPIO 100 -> output (reset, active
+//            low, left as the boot loader left it);
 //   engine   map the QUP wrapper and SE4, program FIFO mode, 4 MHz from the 19.2 MHz GPLL0 reference, SPI mode 3;
 //   probe    hx83121_probe() against the running controller. Only when that fails is the reset line pulsed
 //            (low 5 ms, high 60 ms) and the probe retried once: the boot loader (or Android) may already have
 //            loaded the controller, and resetting it unconditionally would throw that state away.
-// Then it polls: every 2 ms it reads GPIO 39; while the line is low the controller has a packet, so one 68-byte
-// event packet is read and, when valid, sent on. The interrupt line is polled, not routed to a GIC interrupt:
+// Then it polls: every 2 ms it reads GPIO 39; while the line is low the controller has a packet, so up to four
+// 68-byte event packets are drained per assertion and, when valid, sent on. A failed SPI read is retried a few
+// times, consecutive faults lift the fingers explicitly, and a dead bus resets and re-probes the controller
+// instead of ending the thread. The interrupt line is polled, not routed to a GIC interrupt:
 // this kernel does not own the controller's GPIO interrupt, and a poll every 2 ms costs less than a spurious
 // interrupt storm through a pin whose function nobody has claimed.
 //
@@ -51,14 +54,36 @@ constexpr UINT32 kResetLowMs = 5u;
 constexpr UINT32 kResetHighMs = 60u;
 /* The first frames of a touching session are logged for the bench; after that only errors are. */
 constexpr UINT32 kLoggedFrames = 5u;
-/* Consecutive SPI failures that end the loop, so a dead bus does not spin a core for the whole boot. */
+/* Consecutive SPI failures that trigger a controller reset + re-probe (the thread never exits; the reset
+ * path has its own backoff so a dead bus cannot spin the core). */
 constexpr UINT32 kMaxReadErrors = 50u;
+/* Transient read retries per event fetch (the vendor platform layer retries the SPI read a few times). */
+constexpr UINT32 kReadRetries = 3u;
+constexpr UINT32 kReadRetryDelayUs = 200u;
+/* Consecutive fault frames after which every finger is explicitly lifted (stops a stuck contact). */
+constexpr UINT32 kReleaseAfterFaults = 5u;
+/* Consecutive all-zero / checksum-bad frames that trigger a controller reset. */
+constexpr UINT32 kMaxInvalidFrames = 10u;
+/* Frames drained per attention assertion: the 2 ms poll floor is the CPU guarantee, this covers a line that
+ * stays low across packets (and a level-stuck line). */
+constexpr UINT32 kMaxFramesPerWake = 4u;
+/* Backoff after a failed re-probe, growing per consecutive failure up to the cap. */
+constexpr UINT32 kRecoverBackoffMs = 150u;
+constexpr UINT32 kRecoverBackoffCapMs = 2000u;
+constexpr UINT32 kLoggedRecoveries = 5u;
 constexpr UINT64 kTouchActivePublishStepMs = 20u;
 constexpr const CHAR8 *kTouchGroup = "touch";
 constexpr const CHAR8 *kTouchLastActivePath = "touch.last_active_ms";
 
 HwMonHandle gTouchActiveHandle = HW_MON_INVALID_HANDLE;
+HwMonHandle gTouchFramesHandle = HW_MON_INVALID_HANDLE;
+HwMonHandle gTouchInvalidHandle = HW_MON_INVALID_HANDLE;
+HwMonHandle gTouchErrorsHandle = HW_MON_INVALID_HANDLE;
+HwMonHandle gTouchResetsHandle = HW_MON_INVALID_HANDLE;
+HwMonHandle gTouchOverEdgeHandle = HW_MON_INVALID_HANDLE;
+HwMonHandle gTouchReportErrHandle = HW_MON_INVALID_HANDLE;
 UINT64 gLastTouchActivePubMs = 0u;
+UINT64 gTouchOverEdge = 0u;
 
 UINT64 touchNowMs(VOID)
 {
@@ -83,6 +108,26 @@ VOID initTouchActivityMonitor(VOID)
     desc.multi_writer = FALSE;
     gTouchActiveHandle = hw_mon_register_value(&desc);
     gLastTouchActivePubMs = 0u;
+
+    /* Lightweight read-only counters for the bench: `hwmon.read touch.` shows them next to last_active_ms. */
+    static const CHAR8 *const kCounterPaths[] = {
+        "touch.frames",  "touch.invalid", "touch.errors", "touch.resets", "touch.over_edge", "touch.report_err",
+    };
+    HwMonHandle *const handles[] = {
+        &gTouchFramesHandle, &gTouchInvalidHandle, &gTouchErrorsHandle,
+        &gTouchResetsHandle, &gTouchOverEdgeHandle, &gTouchReportErrHandle,
+    };
+    for (UINTN index = 0; index < sizeof handles / sizeof handles[0]; index++) {
+        HwMonValueDesc counter = {};
+        counter.path = kCounterPaths[index];
+        counter.group = kTouchGroup;
+        counter.unit = "";
+        counter.kind = HW_MON_U64;
+        counter.level = HW_MON_LVL_DETAIL;
+        counter.multi_writer = FALSE;
+        *handles[index] = hw_mon_register_value(&counter);
+    }
+    gTouchOverEdge = 0u;
 }
 
 VOID publishTouchActive(VOID)
@@ -95,6 +140,17 @@ VOID publishTouchActive(VOID)
     }
     gLastTouchActivePubMs = nowMs;
     (VOID)hw_mon_publish_u64(gTouchActiveHandle, nowMs);
+}
+
+/* Publishes the poll-thread counters (plus the HID report-error count and the accepted-with-slack points). */
+VOID publishTouchCounters(UINT32 frames, UINT32 invalid, UINT32 errors, UINT32 resets)
+{
+    (VOID)hw_mon_publish_u64(gTouchFramesHandle, frames);
+    (VOID)hw_mon_publish_u64(gTouchInvalidHandle, invalid);
+    (VOID)hw_mon_publish_u64(gTouchErrorsHandle, errors);
+    (VOID)hw_mon_publish_u64(gTouchResetsHandle, resets);
+    (VOID)hw_mon_publish_u64(gTouchOverEdgeHandle, gTouchOverEdge);
+    (VOID)hw_mon_publish_u64(gTouchReportErrHandle, dagu_hid_touch_report_errors());
 }
 
 /* One physical window, uncached: reads and writes go straight to the device. */
@@ -188,8 +244,9 @@ BOOL preparePins(Session &)
             return false;
         }
     }
-    /* The controller's attention line: a plain GPIO input. */
-    if (!configurePin(DAGU_TOUCH_IRQ_TILE, DAGU_TOUCH_IRQ_GPIO, DAGU_TOUCH_GPIO_FUNC_GPIO, DAGU_TOUCH_PULL_NONE,
+    /* The controller's attention line: a plain GPIO input with its pull-up enabled (the line is open-drain
+     * active low; fdt.dts ts_active has bias-pull-up, so an undriven line must read high, not float). */
+    if (!configurePin(DAGU_TOUCH_IRQ_TILE, DAGU_TOUCH_IRQ_GPIO, DAGU_TOUCH_GPIO_FUNC_GPIO, DAGU_TOUCH_PULL_UP,
                       DAGU_TOUCH_DRIVE_6MA, false)) {
         return false;
     }
@@ -271,50 +328,124 @@ BOOL attention(VOID)
     return !high;
 }
 
+/* One event fetch with up to kReadRetries short retries (the vendor platform layer retries its SPI read a few
+ * times before declaring a bus failure). */
+INT32 readFrameWithRetry(Session &session, HxTouchFrame &frame)
+{
+    INT32 result = hx83121_read_frame(&session.spi, &frame);
+    for (UINT32 attempt = 0u; result < 0 && attempt < kReadRetries; attempt++) {
+        IODelay(kReadRetryDelayUs);
+        result = hx83121_read_frame(&session.spi, &frame);
+    }
+    return result;
+}
+
+/* Lift every finger, reset the controller and re-probe until it answers. Never returns the thread: a failed
+ * probe backs off (growing, capped) and retries, so a dead bus cannot spin a core or flood the log. */
+VOID recover(Session &session, UINT32 &resets, UINT32 &failedRecoveries)
+{
+    (void)dagu_hid_touch_release_all();
+    for (;;) {
+        resets++;
+        pulseReset(0);
+        IOSleep(200u);
+        const INT32 result = probe(session);
+        if (result == 0) {
+            if (failedRecoveries != 0u || resets <= kLoggedRecoveries || (resets % 10u) == 0u) {
+                LOG_INFO(TAG_TOUCH, TOUCH_RT, "HX83121A re-probed after reset #%u id=%02x%02x%02x%02x\n", resets,
+                         session.idValue & 0xffu, (session.idValue >> 8) & 0xffu,
+                         (session.idValue >> 16) & 0xffu, (session.idValue >> 24) & 0xffu);
+            }
+            failedRecoveries = 0u;
+            return;
+        }
+        failedRecoveries++;
+        UINT32 backoff = kRecoverBackoffMs * failedRecoveries;
+        if (backoff > kRecoverBackoffCapMs) backoff = kRecoverBackoffCapMs;
+        if (failedRecoveries <= kLoggedRecoveries || (failedRecoveries % 10u) == 0u) {
+            LOG_WARN(TAG_TOUCH, TOUCH_RT, "reset #%u re-probe failed rc=%d (consecutive=%u); backing off %u ms\n",
+                     resets, result, failedRecoveries, backoff);
+        }
+        IOSleep(backoff);
+    }
+}
+
 VOID poll(Session &session)
 {
     UINT32 reads = 0;
     UINT32 frames = 0;
     UINT32 invalid = 0;
     UINT32 errors = 0;
+    UINT32 resets = 0;
+    UINT32 consecutiveErrors = 0;
+    UINT32 consecutiveInvalid = 0;
+    UINT32 failedRecoveries = 0;
     for (;;) {
         IOSleep(kPollMs);
         if (!attention()) continue;
-        HxTouchFrame frame = {};
-        const INT32 result = hx83121_read_frame(&session.spi, &frame);
-        if (result < 0) {
-            errors++;
-            if (errors == 1 || (errors % 100u) == 0) {
-                LOG_ERROR(TAG_TOUCH, TOUCH_RT, "read failed rc=%d errors=%u irq=%08x status=%08x\n", result,
-                          errors, session.spi.snapIrq, session.spi.snapStatus);
-            }
-            if (errors >= kMaxReadErrors) {
-                LOG_ERROR(TAG_TOUCH, TOUCH_RT, "bus dead after %u errors; runtime stopped\n", errors);
-                return;
-            }
-            continue;
-        }
-        errors = 0;
-        reads++;
-        if (result == 0) {
-            /* Checksum mismatch or an all-zero packet: the controller has not finished writing it. */
-            invalid++;
-            continue;
-        }
-        frames++;
-        if (frame.count > 0u) publishTouchActive();
-        const INT32 sent = dagu_hid_touch_send(&frame);
-        if (frames <= kLoggedFrames) {
-            UINT32 x = 0, y = 0;
-            for (UINT32 index = 0; index < HX83121_MAX_POINTS; index++) {
-                if (frame.points[index].down) {
-                    x = frame.points[index].x;
-                    y = frame.points[index].y;
-                    break;
+        /* One assertion drains at most kMaxFramesPerWake frames; a line that stays low is bounded by that
+         * cap and by the 2 ms poll floor above, so it can never starve the CPU. */
+        for (UINT32 burst = 0u; burst < kMaxFramesPerWake; burst++) {
+            HxTouchFrame frame = {};
+            const INT32 result = readFrameWithRetry(session, frame);
+            if (result < 0) {
+                errors++;
+                consecutiveErrors++;
+                if (consecutiveErrors == 1u || (errors % 100u) == 0u) {
+                    LOG_ERROR(TAG_TOUCH, TOUCH_RT, "read failed rc=%d errors=%u irq=%08x status=%08x\n", result,
+                              errors, session.spi.snapIrq, session.spi.snapStatus);
                 }
+                /* After a few consecutive faults, lift what the event driver still believes is down. */
+                if (consecutiveErrors >= kReleaseAfterFaults) (void)dagu_hid_touch_release_all();
+                if (consecutiveErrors >= kMaxReadErrors) {
+                    if (resets < kLoggedRecoveries || (resets % 10u) == 0u) {
+                        LOG_ERROR(TAG_TOUCH, TOUCH_RT, "bus dead after %u consecutive errors; resetting\n",
+                                  consecutiveErrors);
+                    }
+                    recover(session, resets, failedRecoveries);
+                    consecutiveErrors = 0u;
+                    consecutiveInvalid = 0u;
+                }
+                publishTouchCounters(frames, invalid, errors, resets);
+                break;
             }
-            LOG_VERBOSE(TAG_TOUCH, TOUCH_HID, "frame #%u count=%u sel=%u first=(%u,%u) hid rc=%d reads=%u bad=%u\n",
-                        frames, frame.count, frame.rawSel, x, y, sent, reads, invalid);
+            consecutiveErrors = 0u;
+            reads++;
+            if (result == 0) {
+                /* Checksum mismatch or an all-zero packet: the controller has not finished writing it. */
+                invalid++;
+                consecutiveInvalid++;
+                if (consecutiveInvalid >= kReleaseAfterFaults) (void)dagu_hid_touch_release_all();
+                if (consecutiveInvalid > kMaxInvalidFrames) {
+                    if (resets < kLoggedRecoveries || (resets % 10u) == 0u) {
+                        LOG_ERROR(TAG_TOUCH, TOUCH_RT, "%u consecutive invalid frames; resetting controller\n",
+                                  consecutiveInvalid);
+                    }
+                    recover(session, resets, failedRecoveries);
+                    consecutiveInvalid = 0u;
+                }
+                publishTouchCounters(frames, invalid, errors, resets);
+                break;
+            }
+            consecutiveInvalid = 0u;
+            frames++;
+            if (frame.count > 0u) publishTouchActive();
+            if (frame.overEdge != 0u) gTouchOverEdge += frame.overEdge;
+            const INT32 sent = dagu_hid_touch_send(&frame);
+            if (frames <= kLoggedFrames) {
+                UINT32 x = 0, y = 0;
+                for (UINT32 index = 0; index < HX83121_MAX_POINTS; index++) {
+                    if (frame.points[index].down) {
+                        x = frame.points[index].x;
+                        y = frame.points[index].y;
+                        break;
+                    }
+                }
+                LOG_VERBOSE(TAG_TOUCH, TOUCH_HID, "frame #%u count=%u sel=%u first=(%u,%u) hid rc=%d reads=%u bad=%u\n",
+                            frames, frame.count, frame.rawSel, x, y, sent, reads, invalid);
+            }
+            publishTouchCounters(frames, invalid, errors, resets);
+            if (burst + 1u >= kMaxFramesPerWake || !attention()) break;
         }
     }
 }
