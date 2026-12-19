@@ -149,6 +149,9 @@ private:
     IOTimerEventSource *fadeTimer = nullptr;
 
     UINT32 currentLevel = kMaxLevel / 2;
+    /* Last level that was actually written to the panel (or remembered while the
+     * lid was shut), used to bring the panel back after a level-0 screen-off. */
+    UINT32 lastNonZeroLevel = kMaxLevel / 2;
     UINT32 fadeFrom = kMaxLevel / 2;
     UINT32 fadeTo = kMaxLevel / 2;
     UINT32 fadeElapsedMs = 0;
@@ -229,9 +232,13 @@ private:
         if (lvl > kMaxLevel) lvl = kMaxLevel;
         if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) {
             currentLevel = lvl;
+            if (lvl > 0) __atomic_store_n(&lastNonZeroLevel, lvl, __ATOMIC_RELEASE);
             return;
         }
-        if (program(lvl)) currentLevel = lvl;
+        if (program(lvl)) {
+            currentLevel = lvl;
+            if (lvl > 0) __atomic_store_n(&lastNonZeroLevel, lvl, __ATOMIC_RELEASE);
+        }
     }
 
     static void requestFired(OSObject *owner, IOTimerEventSource *) {
@@ -257,6 +264,7 @@ private:
             /* The panel is dark behind a shut lid: remember the newest system
              * level, touch no hardware, and let the open transition restore it. */
             currentLevel = goal;
+            if (goal > 0) __atomic_store_n(&lastNonZeroLevel, goal, __ATOMIC_RELEASE);
             return;
         }
         if (ms < kFadeStepMs || goal == currentLevel) {
@@ -274,6 +282,7 @@ private:
         if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) {
             /* The lid shut mid-fade: the fade target is the level to restore. */
             currentLevel = fadeTo;
+            if (fadeTo > 0) __atomic_store_n(&lastNonZeroLevel, fadeTo, __ATOMIC_RELEASE);
             return;
         }
         fadeElapsedMs += kFadeStepMs;
@@ -288,6 +297,23 @@ private:
     }
 
 public:
+    /* Called from the display driver (slot 344 / slot 306 / setPowerState, any
+     * thread): if the panel is blanked (level 0) and the lid is open, queue the
+     * last non-zero level on this service's workLoop. No I2C here; the KTZ8866
+     * write still happens in handleRequest() on the workLoop. Idempotent: a
+     * currentLevel above 0, or a shut lid, makes it a no-op. */
+    void postDisplayRestore() {
+        if (requestTimer == nullptr) return;
+        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) return;
+        if (__atomic_load_n(&currentLevel, __ATOMIC_ACQUIRE) != 0u) return;
+        const UINT32 restore = __atomic_load_n(&lastNonZeroLevel, __ATOMIC_ACQUIRE);
+        if (restore == 0u || restore > kMaxLevel) return;
+        __atomic_store_n(&pendingRequest,
+                         kRequestValid | ((UINT64)restore << 16),
+                         __ATOMIC_RELEASE);
+        requestTimer->setTimeoutUS(1);
+    }
+
     /* Posts a lid change to the workLoop. Called from the hall poller's thread;
      * the KTZ8866 transfer itself only ever happens on the workLoop. */
     void postLid(bool closed) {
@@ -308,6 +334,7 @@ public:
             LOG_DEBUG(TAG_DISPLAY, DISP_BL, "lid closed: panel off, level kept %u\n", currentLevel);
         } else {
             program(currentLevel);
+            if (currentLevel > 0) __atomic_store_n(&lastNonZeroLevel, currentLevel, __ATOMIC_RELEASE);
             LOG_DEBUG(TAG_DISPLAY, DISP_BL, "lid open: level restored %u\n", currentLevel);
         }
     }
@@ -322,6 +349,7 @@ public:
         UINT32 initLevel = dagu_bl_get_brightness();
         if (initLevel == 0 || initLevel > kMaxLevel) initLevel = kMaxLevel / 2;
         currentLevel = fadeFrom = fadeTo = initLevel;
+        lastNonZeroLevel = initLevel;
 
         UINT32 control = 1;
         PE_parse_boot_argn("backlight-control", &control, sizeof control);
@@ -392,6 +420,16 @@ OSDefineDefaultStructors(DaguBacklight, IOService)
 #else
 OSDefineMetaClassAndStructors(DaguBacklight, IOService)
 #endif
+
+/* Display power/enable hook for NativeLegacyDisplay (slot 344, slot 306 enable,
+ * and setPowerState power-up): bring the panel back after a level-0 screen-off
+ * by queueing the last non-zero level on DaguBacklight's workLoop. Safe to call
+ * from any thread and before the backlight service exists (no-op). */
+extern "C" void dagu_backlight_display_restore(void)
+{
+    DaguBacklight *service = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
+    if (service != nullptr) service->postDisplayRestore();
+}
 
 /* Lid hook for the sensors hub (package/Sensors/hub/DaguLidClamshell.cpp).
  * Called from the hall poller's thread: only a flag and a one-shot workLoop wake

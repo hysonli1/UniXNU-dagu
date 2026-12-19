@@ -373,6 +373,14 @@ def roster_header(abstract):
         306: 'virtual IOReturn opaque306(void *,bool);',
         301: 'virtual bool getRefreshAttributes(uint64_t *,bool);',
         337: 'virtual IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0;',
+        # Slot 344: (this, unsigned long powerState, IOService *), IOReturn. 21H461
+        # 0xfffffff005797224 stores x1 to this+0x16dc (w9) and never reads x2's value;
+        # the audit's request_power_change alias, not the IOService setPowerState slot.
+        344: 'virtual IOReturn request_power_change(unsigned long,IOService *);',
+        345: 'virtual bool isTimingEnabled()=0;',
+        # Slot 346: void (this), no arguments, void result. 21H461 0xfffffff00578a428
+        # is called from swap_wait_gated (0xfffffff00578c2b0) with x0 only.
+        346: 'virtual void clearUpSwapQueueGated();',
         354: 'virtual int applyStateRequest(OriginalLegacyStateRequest *,bool);',
     }
     text = [
@@ -410,6 +418,18 @@ def roster_header(abstract):
         '  const OriginalLegacySwapRequest *next=nullptr;',
         '  if(request)memcpy(&next,reinterpret_cast<const unsigned char *>(request)+2960,sizeof(next));',
         '  return next;',
+        ' }',
+        ' // Base current swap (fPendingSwap, +5472) and the second TAILQ head (+5496)',
+        ' // that clear_up_swap_queue_gated reads: +0x1560, +0x1568 and +0x1578 in slot 346.',
+        ' const OriginalLegacySwapRequest *currentSwapRequest() const {',
+        '  const OriginalLegacySwapRequest *request=nullptr;',
+        '  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+5472,sizeof(request));',
+        '  return request;',
+        ' }',
+        ' const OriginalLegacySwapRequest *secondarySwapQueueHead() const {',
+        '  const OriginalLegacySwapRequest *request=nullptr;',
+        '  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+5496,sizeof(request));',
+        '  return request;',
         ' }',
         ' // The pending head moves to the current slot only when it really is the head',
         ' // (head at +5480, tail pointer at +5488, next at +2960, previous link at +2968).',

@@ -1,8 +1,134 @@
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -901,6 +901,37 @@
+@@ -25,6 +25,9 @@
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <pexpert/pexpert.h>
++// dagu: board-side hooks, weak so the component archive still links alone.
++extern "C" void dagu_backlight_display_restore(void) __attribute__((weak_import));
++extern "C" const char *dagu_display_sandbox_clients(void) __attribute__((weak_import));
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-     bool consoleReleased=false;
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <libkern/OSKextLib.h>
+@@ -1244,12 +1247,22 @@
+         stat(10);note(5,shownSlot,latchRequest);
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+         const uint64_t confirmedTime=pending?0:latchNow;
++        // dagu P0: a request the family already dropped must never be handed back
++        // to retireSwap, and a failed retire while transferred stays set must not
++        // silently park the queue. Reset and ask for one bounded re-kick.
++        if(!isRequestInBaseQueue(request)) {
++            recoverStuckTransfer("latchTick");
++            return;
++        }
+         if(snapshotPin.active()) {
+             const uint64_t seq=seqOf(request);
+             const void *wouldReturn=seq?scanReturn.peekRetired(seq):nullptr;
+             if(snapshotPin.deferRetireIfNeeded(request,confirmedTime,prevShown,shownSlot,wouldReturn))return;
+         }
+-        if(!retireSwap(request,true,confirmedTime))return;
++        if(!retireSwap(request,true,confirmedTime)) {
++            recoverStuckTransfer("latchTick");
++            return;
++        }
+         if(stagedRequest) {
+             if(stagedReady) {
+                 flipStagedNow();
+@@ -1459,15 +1472,35 @@
+         return true;
+     }
+     IOReturn setPowerState(unsigned long ordinal,IOService *device) override {
+-        if(!logicalPM)return IOMobileFramebufferLegacy::setPowerState(ordinal,device);
++        if(!logicalPM) {
++            IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
++            if(ordinal!=0 && &dagu_backlight_display_restore)dagu_backlight_display_restore();
++            return status;
++        }
+         if(ordinal>1 || !bootMapping){native_legacy_pm_observed(3,kIOReturnUnsupported,ordinal);return kIOReturnUnsupported;}
+         native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
+         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
++        if(status==kIOReturnSuccess) {
++            if(ordinal==0) {
++                healStaleInFlightSerialized("setPowerState down",true);
++            } else {
++                // dagu P2: the panel comes back up; if DaguBacklight's level is 0
++                // (screen-off), restore the last non-zero level asynchronously.
++                healStaleInFlightSerialized("setPowerState up",true);
++                if(&dagu_backlight_display_restore)dagu_backlight_display_restore();
++            }
++        }
+         native_legacy_pm_observed(4,status,ordinal);return status;
+     }
+     // The explicit offline system-client experiment publishes only the real
+     // GOP mode. Unknown backend calls retain their stop-with-caller guards.
+     void registerService(IOOptionBits options=0) override {
++        // dagu: backboardd may set IOMFBBrightnessLevel on this service; publish the
++        // same OS-profile client list DaguBacklight uses for AppleARMBacklight.
++        if(&dagu_display_sandbox_clients) {
++            const char *clients=dagu_display_sandbox_clients();
++            if(clients)setProperty("NativeSandboxGrantProcess",clients);
++        }
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
+         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
+         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
+@@ -1514,11 +1547,30 @@
+         stat(1);
+         if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
+         if(transferred) {
+-            if(gopDirectPipeline && directOn && latchRequest && !stagedRequest) {
+-                tryStageNext();
+-                return;
++            // dagu P0: address-level queue self-heal. If the family released the
++            // in-flight swap (client death, timeout) every tracked request is now
++            // absent from its queue: forget that state and fall through so the
++            // newly queued swap can go out in this kick instead of waiting 5 s.
++            if(inFlightTrackedStale()) {
++                static unsigned staleLogs;
++                if(staleLogs<8)IOLog("DAGU-DISPLAY: stale in-flight state auto-reset (transferred=1, latch=%p, staged=%p, fence=%p, gpu=%p)\n",
++                                      (void *)latchRequest,(void *)stagedRequest,(void *)fenceFor,(void *)gpuRequest);
++                ++staleLogs;
++                resetInFlightStateKeepQueued();
++            } else {
++                if(stagedRequest && !isRequestInBaseQueue(stagedRequest)) {
++                    static unsigned stagedLogs;
++                    if(stagedLogs<8)IOLog("DAGU-DISPLAY: staged request left base queue; clearing staged only (latch=%p staged=%p)\n",
++                                           (void *)latchRequest,(void *)stagedRequest);
++                    ++stagedLogs;
++                    clearStaged();
++                }
++                if(gopDirectPipeline && directOn && latchRequest && !stagedRequest) {
++                    tryStageNext();
++                    return;
++                }
++                stat(2);return;
+             }
+-            stat(2);return;
+         }
+         const OriginalLegacySwapRequest *request=pendingSwapRequest();
+         if(!request || !isValidated(request)){stat(4);return;}
+@@ -1772,7 +1824,18 @@
+     void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false,uint64_t confirmedTime=0) {
+         // Only after the real copy and store barrier: select the actual pending head and let the unchanged family release it and wake
+         // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.
+-        if(!retireSwap(request,force,confirmedTime))return;
++        // dagu P0: never strand transferred=true behind a failed retire. If the
++        // request is gone from the base queue, or retirement is enabled and still
++        // fails, reset and re-kick (bounded by kickSwapQueue's rekick loop).
++        if(!isRequestInBaseQueue(request)) {
++            recoverStuckTransfer("finishTransfer");
++            return;
++        }
++        if(!retireSwap(request,force,confirmedTime)) {
++            if(!legacyRetirementEnabled(force))return;
++            recoverStuckTransfer("finishTransfer");
++            return;
++        }
+         // The unchanged family has retired this generation and released its current reference. Permit the next independently validated
+         // single pending frame. Keep the latch set while completion can reenter this method, and whenever retirement remains disabled.
+         transferred=false;
+@@ -1934,6 +1997,222 @@
+         PE_initialize_console(nullptr,kPEDisableScreen);
+     }
  #endif
 +    // Soft-guards for the two slots the 21H461 record says the walk reaches and answers,
 +    // once each:
@@ -33,7 +159,192 @@
 +        if(calls<4)IOLog("DAGU-SLOT: 306 arg=%p enable=%u -> Success (soft-guard)\n",
 +                         argument,(unsigned)enable);
 +        calls++;
++        if(!enable) {
++            // dagu P0: the old display client closed and the family released its
++            // swap. If that left transferred=true pointing at a request the base
++            // queue no longer holds, drop it now on the family work loop (this
++            // slot runs on the caller's thread, not the work loop).
++            healStaleInFlightSerialized("slot 306 disable",false);
++        } else if(&dagu_backlight_display_restore) {
++            // dagu P2: display enable is a power-up for this panel; restore the
++            // backlight only when DaguBacklight's level is 0 (idempotent).
++            dagu_backlight_display_restore();
++        }
 +        return kIOReturnSuccess;
++    }
++    // ---- dagu P0: in-flight self-heal ----------------------------------------
++    // Pure address check against the base's own swap queue. The prelinked slot
++    // 346 function reads the base current swap at this+0x1560 (5472), the pending
++    // TAILQ head at +0x1568 (5480) and a second TAILQ head at +0x1578 (5496);
++    // nodes link through next at request+2960. Only nodes reached from those
++    // heads are followed; a pointer outside the queue is never dereferenced.
++    bool isRequestInBaseQueue(const OriginalLegacySwapRequest *request) const {
++        if(!request)return false;
++        if(currentSwapRequest()==request)return true;
++        const OriginalLegacySwapRequest *chain[2]={pendingSwapRequest(),secondarySwapQueueHead()};
++        for(unsigned c=0;c<2;++c) {
++            const OriginalLegacySwapRequest *node=chain[c];
++            for(unsigned steps=0;node && steps<64;++steps) {
++                if(node==request)return true;
++                node=queuedAfter(node);
++            }
++        }
++        return false;
++    }
++    // True only when transferred is set and every non-null tracked request is
++    // absent from the base queue (or nothing is tracked at all) - the residue
++    // left when a dead client's swap was released by the base.
++    bool inFlightTrackedStale() const {
++        if(latchRequest && isRequestInBaseQueue(latchRequest))return false;
++        if(stagedRequest && isRequestInBaseQueue(stagedRequest))return false;
++        if(fenceFor && isRequestInBaseQueue(fenceFor))return false;
++        // early-retire: the GPU copy's request is retired before the copy ends,
++        // so it is legitimately absent from the base queue until finishGpuSwap.
++        if(gpuRequest && (gpuRetired || isRequestInBaseQueue(gpuRequest)))return false;
++        return true;
++    }
++    static bool legacyRetirementEnabled(bool force) {
++        if(force)return true;
++        unsigned retire=0,cpuPresent=0;
++        PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
++        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
++        return retire==1 || cpuPresent==1;
++    }
++    // Drop every piece of in-flight state that points into the base swap queue.
++    // Deliberately no directToBoot() and fenceWakeSource stays registered.
++    void resetInFlightState(bool clearQueued) {
++        disarmFenceWatch();
++        if(fenceTimer)fenceTimer->cancelTimeout();
++        if(latchTimer)latchTimer->cancelTimeout();
++        if(latchRequest && phase1){Phase1Write update;obsInc(4);}
++        latchRequest=nullptr;pendingSlot=-1;pendingE1={};
++        vsyncPllAnchor=0;latchCoarseWake=false;
++        clearStaged();
++        for(auto &tk:takenSwaps)tk={};
++        scanReturn.reset();
++        snapshotPin.cancelPendingWork();
++        fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
++        gpuRequest=nullptr;gpuRetired=false;transferred=false;
++        pendingSwapTime=0;timedKickDeferred=false;
++        if(clearQueued)
++            for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
++    }
++    // kickOnce/latchTick/finishTransfer can run while a fresh swap is already
++    // queued and validated by the family (validateSwap records it before the
++    // kick). Keep the entries still in the base queue across the reset so the
++    // new request is not lost.
++    void resetInFlightStateKeepQueued() {
++        const OriginalLegacySwapRequest *keep[8]={};
++        uint64_t keepAt[8]={},keepMach[8]={},keepTrace[8]={};
++        unsigned n=0;
++        for(unsigned i=0;i<8;++i) {
++            const OriginalLegacySwapRequest *r=validated[i];
++            if(r && isRequestInBaseQueue(r) && n<8) {
++                keep[n]=r;keepAt[n]=validatedAt[i];keepMach[n]=validatedAtMach[i];keepTrace[n]=traceRequestIds[i];
++                ++n;
++            }
++        }
++        resetInFlightState(true);
++        for(unsigned k=0;k<n;++k) {
++            for(unsigned i=0;i<8;++i) {
++                if(!validated[i]) {
++                    validated[i]=keep[k];validatedAt[i]=keepAt[k];validatedAtMach[i]=keepMach[k];traceRequestIds[i]=keepTrace[k];
++                    break;
++                }
++            }
++        }
++    }
++    // A retire failed with transferred still set. Reset first, then ask for one
++    // more kick: inside a running kickSwapQueue this only sets rekick (the
++    // caller's bounded loop re-runs kickOnce); outside it starts one kick.
++    void recoverStuckTransfer(const char *where) {
++        static unsigned logs;
++        if(logs<8)IOLog("DAGU-DISPLAY: %s retire failed; reset in-flight (transferred=%d latch=%p staged=%p fence=%p gpu=%p)\n",
++                         where,(int)transferred,(void *)latchRequest,(void *)stagedRequest,(void *)fenceFor,(void *)gpuRequest);
++        ++logs;
++        resetInFlightStateKeepQueued();
++        rekick=true;
++        if(!kicking)kickSwapQueue();
++    }
++    // Reset stale state after a power transition or slot 306 disable. Both
++    // run on the family work loop: setPowerState is on the PM thread and slot
++    // 306 on the caller's thread, so they must not touch transferred/queued
++    // state directly while latchTick/fenceTick/kickOnce own it. Like stop()
++    // and gpuComplete(), runAction on the family loop; it is reentrant when the
++    // caller is already on that loop.
++    IOReturn healStaleInFlightSerialized(const char *where,bool keepQueued) {
++        struct Args {NativeLegacyDisplay *display;const char *where;bool keepQueued;} args={this,where,keepQueued};
++        auto action=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
++            Args *a=static_cast<Args *>(a0);
++            NativeLegacyDisplay *d=a->display;
++            if(!d->transferred || !d->inFlightTrackedStale())return kIOReturnSuccess;
++            static unsigned logs;
++            if(logs<8)IOLog("DAGU-DISPLAY: %s stale in-flight state auto-reset (transferred=1, latch=%p, staged=%p, fence=%p, gpu=%p)\n",
++                             a->where,(void *)d->latchRequest,(void *)d->stagedRequest,(void *)d->fenceFor,(void *)d->gpuRequest);
++            ++logs;
++            if(a->keepQueued)d->resetInFlightStateKeepQueued();
++            else d->resetInFlightState(true);
++            return kIOReturnSuccess;
++        };
++        if(IOWorkLoop *loop=getWorkLoop())loop->runAction(action,this,&args);
++        else action(this,&args,nullptr,nullptr,nullptr);
++        return kIOReturnSuccess;
++    }
++    // Slot 344 (0x5797224): (this, unsigned long powerState, IOService *),
++    // IOReturn. Confirmed in the 21H461 candidate: x1 is stored to this+0x16dc
++    // as w9, x2 is saved but never read, w0 is the result. The method name is
++    // the audit's alias; offset/8 == slot index.
++    IOReturn request_power_change(unsigned long powerState,IOService *device) override {
++        IOReturn status=IOMobileFramebufferLegacy::request_power_change(powerState,device);
++        static unsigned calls;
++        if(calls<8)IOLog("DAGU-DISPLAY: slot 344 request_power_change(%lu) -> 0x%x\n",
++                         powerState,(unsigned)status);
++        ++calls;
++        if(powerState!=0 && &dagu_backlight_display_restore)dagu_backlight_display_restore();
++        return status;
++    }
++    // Slot 346 (0x578a428): void (this), no arguments, void result (the caller
++    // at 0x578c2b0 loads only x0 and loads slot 346 via vtable+0xad0). The base
++    // calls it from swap_wait_gated, which is gated on the family work loop, the
++    // same loop that runs this class's latch/fence timer actions; the reset
++    // therefore stays on that loop and needs no extra lock.
++    void clearUpSwapQueueGated() override {
++        resetInFlightState(true);
++        IOMobileFramebufferLegacy::clearUpSwapQueueGated();
++        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
++        static unsigned calls;
++        if(calls<8)IOLog("DAGU-DISPLAY: slot 346 clearUpSwapQueueGated reset in-flight (timeouts=%llu)\n",
++                         (unsigned long long)native_legacy_swap_timeouts);
++        ++calls;
++    }
++    // IOMFBBrightnessLevel arrives as a property dictionary entry. On 21H461 the
++    // legacy class only carries its property-name table (0x579af58..0x579c268)
++    // and the per-index setter (slot 317) is a stub returning kIOReturnUnsupported,
++    // so the value's unit is not established here. Log the raw value for
++    // observation only; restore is driven by dagu_backlight_display_restore().
++    IOReturn setProperties(OSObject *properties) override {
++        OSDictionary *dictionary=OSDynamicCast(OSDictionary,properties);
++        if(dictionary) {
++            OSObject *value=dictionary->getObject("IOMFBBrightnessLevel");
++            if(value) {
++                OSNumber *number=OSDynamicCast(OSNumber,value);
++                static unsigned calls;
++                if(calls<8)IOLog("DAGU-DISPLAY: IOMFBBrightnessLevel raw=%u (0x%x) type=%s (unit not established; observing only)\n",
++                                 number?number->unsigned32BitValue():0u,number?number->unsigned32BitValue():0u,
++                                 number?"OSNumber":"other");
++                ++calls;
++            }
++        }
++        return IOMobileFramebufferLegacy::setProperties(properties);
++    }
++    // Slot 345 is a pure virtual timing query the original class leaves to its subclass:
++    // answer from the display's own boot state instead of tripping the backend panic guard.
++    bool isTimingEnabled() override {
++        static unsigned calls;
++        const bool enabled=(primary && bootMapping!=nullptr);
++        if(calls<4)IOLog("DAGU-SLOT: 345 isTimingEnabled -> %d (no panic)\n",(int)enabled);
++        calls++;
++        return enabled;
 +    }
      bool validateSwap(const OriginalLegacySwapRequest *request) override {
          // Qualified original request fields are packed; use memcpy for each

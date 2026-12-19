@@ -59,6 +59,8 @@
 #include "hwmonitor/HWMonitor.h"
 /* Layer-2 board boot manifest (Wave 4 W4-2 / D8-4): owns L0..L6 peripheral and late-GPU hooks. */
 #include "core/Board/DaguBoardInit.h"
+/* OS-profile sandbox client list (same helper DaguBacklight uses for AppleARMBacklight). */
+#include "core/SysHook/SysHook.h"
 
 /* dagu-display-video-physical: the scanout switch that stops the kernel console drawing into
  * the frame buffer once the compositor owns the panel. Serial and msgbuf are unaffected.
@@ -90,6 +92,14 @@ extern "C" VOID native_gop_presenter_set_source(IOService *presenter, IOService 
 static IOService *daguPendingDisplay;
 
 extern "C" {
+
+/* Board helper for NativeLegacyDisplay: the OS-profile client list that may set
+ * properties on the display (backboardd sets IOMFBBrightnessLevel). Reuses the
+ * backlight role so both services publish the same NativeSandboxGrantProcess. */
+const CHAR8 *dagu_display_sandbox_clients(void)
+{
+	return dagu_syshook_sandbox_clients(SYSHOOK_ROLE_BACKLIGHT);
+}
 
 #pragma mark observation hooks
 
