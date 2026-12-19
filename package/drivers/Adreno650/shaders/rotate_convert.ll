@@ -341,6 +341,247 @@ done:
 }
 
 
+; Tiled LDS transpose `rotate_out` (W4-T2): the store direction reads the logical shadow in
+; coherent 16x16 tiles into a bank-conflict-free `[16 x [17 x i32]]` threadgroup array (1088 B
+; of LDS, 16x16 threads per group), synchronizes with `air.wg.barrier`, and then each thread
+; writes one packed 32-bit texel to the physical plane in sx order. Consecutive lx threads
+; write consecutive sx words of the same plane row, so a warp's stores cover full 128 B cache
+; lines (the old physical-scan kernel sampled the shadow at a transposed coordinate, whose
+; 2D texture reads stride across rows and lose TPL1 locality). The shadow is only READ
+; (`air.read_texture_2d`), so the unorm F32 shadow keeps its `RENDER_TARGET | SHADER_READ`
+; usage and A650 Turnip keeps its UBWC compression.
+;
+; Each threadgroup covers physical tile (gx, gy) = gpos * 16; thread `lid` has physical
+; (sx, sy) = (gx*16 + lx, gy*16 + ly). Rotations 1/4 and 3 transpose the shadow tile, rotation
+; 2 keeps it upright; the three formula cases below are the exact inverses of the forward
+; store map this file states (`store inverse` above), verified by `verify_rotation_oracle.py`.
+; Out-of-bounds physical threads write nothing; out-of-bounds source threads put 0 in the tile
+; (they never feed an in-bounds physical texel). The grid is dispatched with
+; `dispatch_threadgroups` of ceil(plane_w/16) x ceil(plane_h/16), so every thread of every
+; group runs and reaches the barrier (no partial threadgroup).
+
+@rotate_out_lds_f32_tile = internal addrspace(3) global [16 x [17 x i32]] undef, align 4
+
+define void @rotate_out_lds_f32(ptr addrspace(1) noundef "air-buffer-no-alias" %plane, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p0, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p1, %struct._texture_2d_t addrspace(1)* nocapture %tex, <2 x i32> noundef %lid, <2 x i32> noundef %gpos) local_unnamed_addr #0 {
+entry:
+  %w = load i32, ptr addrspace(2) %p0, align 4
+  %h1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 1
+  %h = load i32, ptr addrspace(2) %h1, align 4
+  %pw1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 2
+  %pw = load i32, ptr addrspace(2) %pw1, align 4
+  %ph1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 3
+  %ph = load i32, ptr addrspace(2) %ph1, align 4
+  %rw1 = load i32, ptr addrspace(2) %p1, align 4
+  %bw1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i64 1
+  %bw = load i32, ptr addrspace(2) %bw1, align 4
+  %ro1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i64 2
+  %rot = load i32, ptr addrspace(2) %ro1, align 4
+  %fl1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i64 3
+  %flags = load i32, ptr addrspace(2) %fl1, align 4
+  %lx = extractelement <2 x i32> %lid, i64 0
+  %ly = extractelement <2 x i32> %lid, i64 1
+  %gx = extractelement <2 x i32> %gpos, i64 0
+  %gy = extractelement <2 x i32> %gpos, i64 1
+  %gx16 = shl i32 %gx, 4
+  %gy16 = shl i32 %gy, 4
+  %sx = add i32 %gx16, %lx
+  %sy = add i32 %gy16, %ly
+  %is2 = icmp eq i32 %rot, 2
+  %is3 = icmp eq i32 %rot, 3
+  %w1 = sub i32 %w, 1
+  %h1v = sub i32 %h, 1
+  ; phase 1 load coordinate of the transposed source tile
+  %x_r14 = add i32 %gy16, %lx
+  %x_r2a = sub i32 %w1, %gx16
+  %x_r2 = sub i32 %x_r2a, %lx
+  %x_r3a = sub i32 %w1, %gy16
+  %x_r3 = sub i32 %x_r3a, %lx
+  %x_23 = select i1 %is3, i32 %x_r3, i32 %x_r14
+  %src_x = select i1 %is2, i32 %x_r2, i32 %x_23
+  %y_r14a = sub i32 %h1v, %gx16
+  %y_r14 = sub i32 %y_r14a, %ly
+  %y_r2a = sub i32 %h1v, %gy16
+  %y_r2 = sub i32 %y_r2a, %ly
+  %y_r3 = add i32 %gx16, %ly
+  %y_23 = select i1 %is3, i32 %y_r3, i32 %y_r14
+  %src_y = select i1 %is2, i32 %y_r2, i32 %y_23
+  %psx = icmp ult i32 %sx, %pw
+  %psy = icmp ult i32 %sy, %ph
+  %pin = and i1 %psx, %psy
+  ; rotation 2 loads exactly its own physical position; the transposed tiles validate the
+  ; swapped pair (gx*16 + ly, gy*16 + lx)
+  %ca = add i32 %gx16, %ly
+  %cb = add i32 %gy16, %lx
+  %caok = icmp ult i32 %ca, %pw
+  %cbok = icmp ult i32 %cb, %ph
+  %cok = and i1 %caok, %cbok
+  %load_ok = select i1 %is2, i1 %pin, i1 %cok
+  br i1 %load_ok, label %load, label %loaded
+
+load:
+  %c0 = insertelement <2 x i32> undef, i32 %src_x, i64 0
+  %coord = insertelement <2 x i32> %c0, i32 %src_y, i64 1
+  %smp = tail call ptr addrspace(2) @air.get_read_sampler()
+  %rd = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* nocapture %tex, ptr addrspace(2) %smp, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1) #3
+  %v = extractvalue { <4 x float>, i8 } %rd, 0
+  %rf = extractelement <4 x float> %v, i64 0
+  %gf = extractelement <4 x float> %v, i64 1
+  %bf = extractelement <4 x float> %v, i64 2
+  %af = extractelement <4 x float> %v, i64 3
+  %rm = fmul float %rf, 2.5500000000000000e+02
+  %gm = fmul float %gf, 2.5500000000000000e+02
+  %bm = fmul float %bf, 2.5500000000000000e+02
+  %am = fmul float %af, 2.5500000000000000e+02
+  %rh = fadd float %rm, 5.0000000000000000e-01
+  %gh = fadd float %gm, 5.0000000000000000e-01
+  %bh = fadd float %bm, 5.0000000000000000e-01
+  %ah = fadd float %am, 5.0000000000000000e-01
+  %ru = fptoui float %rh to i32
+  %gu = fptoui float %gh to i32
+  %bu = fptoui float %bh to i32
+  %au = fptoui float %ah to i32
+  %rc = tail call i32 @llvm.umin.i32(i32 %ru, i32 255)
+  %gc = tail call i32 @llvm.umin.i32(i32 %gu, i32 255)
+  %bc = tail call i32 @llvm.umin.i32(i32 %bu, i32 255)
+  %ac = tail call i32 @llvm.umin.i32(i32 %au, i32 255)
+  %bgra = and i32 %flags, 1
+  %swap = icmp ne i32 %bgra, 0
+  %rsh = select i1 %swap, i32 16, i32 0
+  %bsh = select i1 %swap, i32 0, i32 16
+  %r16 = shl i32 %rc, %rsh
+  %g8 = shl i32 %gc, 8
+  %b16 = shl i32 %bc, %bsh
+  %a24 = shl i32 %ac, 24
+  %t0 = or i32 %a24, %r16
+  %t1 = or i32 %t0, %g8
+  %px = or i32 %t1, %b16
+  br label %loaded
+
+loaded:
+  %packed = phi i32 [ %px, %load ], [ 0, %entry ]
+  %lyi = zext i32 %ly to i64
+  %lxi = zext i32 %lx to i64
+  %tilep = getelementptr inbounds [16 x [17 x i32]], ptr addrspace(3) @rotate_out_lds_f32_tile, i64 0, i64 %lyi, i64 %lxi
+  store i32 %packed, ptr addrspace(3) %tilep, align 4
+  call void @air.wg.barrier(i32 2, i32 1) #4
+  ; phase 3: read the transposed tile (rotation 2 stays upright) and store coalesced sx words
+  %row = select i1 %is2, i32 %ly, i32 %lx
+  %col = select i1 %is2, i32 %lx, i32 %ly
+  %rowi = zext i32 %row to i64
+  %coli = zext i32 %col to i64
+  %srcp = getelementptr inbounds [16 x [17 x i32]], ptr addrspace(3) @rotate_out_lds_f32_tile, i64 0, i64 %rowi, i64 %coli
+  %value = load i32, ptr addrspace(3) %srcp, align 4
+  br i1 %pin, label %store, label %done
+
+store:
+  %sx64 = zext i32 %sx to i64
+  %sy64 = zext i32 %sy to i64
+  %rw64 = zext i32 %rw1 to i64
+  %bw64 = zext i32 %bw to i64
+  %rowp = mul i64 %sy64, %rw64
+  %i0 = add i64 %rowp, %sx64
+  %i1 = add i64 %i0, %bw64
+  %at = getelementptr inbounds i32, ptr addrspace(1) %plane, i64 %i1
+  store i32 %value, ptr addrspace(1) %at, align 4
+  br label %done
+
+done:
+  ret void
+}
+
+@rotate_out_lds_u32_tile = internal addrspace(3) global [16 x [17 x i32]] undef, align 4
+
+define void @rotate_out_lds_u32(ptr addrspace(1) noundef "air-buffer-no-alias" %plane, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p0, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p1, %struct._texture_2d_t addrspace(1)* nocapture %tex, <2 x i32> noundef %lid, <2 x i32> noundef %gpos) local_unnamed_addr #0 {
+entry:
+  %w = load i32, ptr addrspace(2) %p0, align 4
+  %h1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 1
+  %h = load i32, ptr addrspace(2) %h1, align 4
+  %pw1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 2
+  %pw = load i32, ptr addrspace(2) %pw1, align 4
+  %ph1 = getelementptr inbounds i32, ptr addrspace(2) %p0, i64 3
+  %ph = load i32, ptr addrspace(2) %ph1, align 4
+  %rw1 = load i32, ptr addrspace(2) %p1, align 4
+  %bw1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i64 1
+  %bw = load i32, ptr addrspace(2) %bw1, align 4
+  %ro1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i64 2
+  %rot = load i32, ptr addrspace(2) %ro1, align 4
+  %lx = extractelement <2 x i32> %lid, i64 0
+  %ly = extractelement <2 x i32> %lid, i64 1
+  %gx = extractelement <2 x i32> %gpos, i64 0
+  %gy = extractelement <2 x i32> %gpos, i64 1
+  %gx16 = shl i32 %gx, 4
+  %gy16 = shl i32 %gy, 4
+  %sx = add i32 %gx16, %lx
+  %sy = add i32 %gy16, %ly
+  %is2 = icmp eq i32 %rot, 2
+  %is3 = icmp eq i32 %rot, 3
+  %w1 = sub i32 %w, 1
+  %h1v = sub i32 %h, 1
+  %x_r14 = add i32 %gy16, %lx
+  %x_r2a = sub i32 %w1, %gx16
+  %x_r2 = sub i32 %x_r2a, %lx
+  %x_r3a = sub i32 %w1, %gy16
+  %x_r3 = sub i32 %x_r3a, %lx
+  %x_23 = select i1 %is3, i32 %x_r3, i32 %x_r14
+  %src_x = select i1 %is2, i32 %x_r2, i32 %x_23
+  %y_r14a = sub i32 %h1v, %gx16
+  %y_r14 = sub i32 %y_r14a, %ly
+  %y_r2a = sub i32 %h1v, %gy16
+  %y_r2 = sub i32 %y_r2a, %ly
+  %y_r3 = add i32 %gx16, %ly
+  %y_23 = select i1 %is3, i32 %y_r3, i32 %y_r14
+  %src_y = select i1 %is2, i32 %y_r2, i32 %y_23
+  %psx = icmp ult i32 %sx, %pw
+  %psy = icmp ult i32 %sy, %ph
+  %pin = and i1 %psx, %psy
+  %ca = add i32 %gx16, %ly
+  %cb = add i32 %gy16, %lx
+  %caok = icmp ult i32 %ca, %pw
+  %cbok = icmp ult i32 %cb, %ph
+  %cok = and i1 %caok, %cbok
+  %load_ok = select i1 %is2, i1 %pin, i1 %cok
+  br i1 %load_ok, label %load, label %loaded
+
+load:
+  %c0 = insertelement <2 x i32> undef, i32 %src_x, i64 0
+  %coord = insertelement <2 x i32> %c0, i32 %src_y, i64 1
+  %smp = tail call ptr addrspace(2) @air.get_read_sampler()
+  %rd = tail call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(%struct._texture_2d_t addrspace(1)* nocapture %tex, ptr addrspace(2) %smp, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1) #3
+  %v = extractvalue { <4 x i32>, i8 } %rd, 0
+  %px = extractelement <4 x i32> %v, i64 0
+  br label %loaded
+
+loaded:
+  %packed = phi i32 [ %px, %load ], [ 0, %entry ]
+  %lyi = zext i32 %ly to i64
+  %lxi = zext i32 %lx to i64
+  %tilep = getelementptr inbounds [16 x [17 x i32]], ptr addrspace(3) @rotate_out_lds_u32_tile, i64 0, i64 %lyi, i64 %lxi
+  store i32 %packed, ptr addrspace(3) %tilep, align 4
+  call void @air.wg.barrier(i32 2, i32 1) #4
+  %row = select i1 %is2, i32 %ly, i32 %lx
+  %col = select i1 %is2, i32 %lx, i32 %ly
+  %rowi = zext i32 %row to i64
+  %coli = zext i32 %col to i64
+  %srcp = getelementptr inbounds [16 x [17 x i32]], ptr addrspace(3) @rotate_out_lds_u32_tile, i64 0, i64 %rowi, i64 %coli
+  %value = load i32, ptr addrspace(3) %srcp, align 4
+  br i1 %pin, label %store, label %done
+
+store:
+  %sx64 = zext i32 %sx to i64
+  %sy64 = zext i32 %sy to i64
+  %rw64 = zext i32 %rw1 to i64
+  %bw64 = zext i32 %bw to i64
+  %rowp = mul i64 %sy64, %rw64
+  %i0 = add i64 %rowp, %sx64
+  %i1 = add i64 %i0, %bw64
+  %at = getelementptr inbounds i32, ptr addrspace(1) %plane, i64 %i1
+  store i32 %value, ptr addrspace(1) %at, align 4
+  br label %done
+
+done:
+  ret void
+}
+
 ; Graphics `rotate_in` for the common unorm F32 path: instead of a compute kernel writing the
 ; shadow through a storage image (`SHADER_WRITE`, which disables A650 UBWC), a full-screen
 ; triangle rasterizes the shadow as a render target. The vertex function covers the whole
@@ -453,7 +694,9 @@ done:
   ret <4 x float> zeroinitializer
 }
 
-; Function Attrs: mustprogress nounwind willreturn
+; Function Attrs: convergent nounwind willreturn
+declare void @air.wg.barrier(i32, i32) local_unnamed_addr #5
+
 declare ptr addrspace(2) @air.get_read_sampler() local_unnamed_addr #1
 
 ; Function Attrs: argmemonly mustprogress nounwind willreturn
@@ -475,9 +718,11 @@ attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn "fram
 attributes #1 = { mustprogress nofree nosync nounwind readnone willreturn }
 attributes #2 = { argmemonly mustprogress nounwind willreturn }
 attributes #3 = { argmemonly nounwind willreturn }
+attributes #4 = { convergent nounwind willreturn }
+attributes #5 = { convergent nounwind willreturn }
 
 !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
-!air.kernel = !{!9, !19, !29, !39}
+!air.kernel = !{!9, !19, !29, !39, !63, !65}
 !air.vertex = !{!42}
 !air.fragment = !{!50, !58}
 !air.compile_options = !{!17, !18}
@@ -505,6 +750,7 @@ attributes #3 = { argmemonly nounwind willreturn }
 !10 = !{}
 !11 = !{!12, !13, !20, !21, !22}
 !12 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"plane"}
+!67 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"plane"}
 !13 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"p0"}
 !20 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"p1"}
 !21 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"tex"}
@@ -537,3 +783,9 @@ attributes #3 = { argmemonly nounwind willreturn }
 !58 = !{ptr @rotate_out_fragment_f32, !51, !59}
 !59 = !{!54, !60, !56, !57}
 !60 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, read>", !"air.arg_name", !"shadow_tex"}
+!61 = !{i32 4, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint2", !"air.arg_name", !"lid"}
+!62 = !{i32 5, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gpos"}
+!63 = !{ptr @rotate_out_lds_f32, !10, !64}
+!64 = !{!67, !13, !20, !24, !61, !62}
+!65 = !{ptr @rotate_out_lds_u32, !10, !66}
+!66 = !{!67, !13, !20, !41, !61, !62}

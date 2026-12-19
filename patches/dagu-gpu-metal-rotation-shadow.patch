@@ -13,7 +13,7 @@ index 4cb9537..0ee9b8d 100644
  pub mod resources;
  
 diff --git a/NativeMetalObjects.rs b/NativeMetalObjects.rs
-index 7a2ac80..c25af2d 100644
+index 7a2ac80..69c68ea 100644
 --- a/NativeMetalObjects.rs
 +++ b/NativeMetalObjects.rs
 @@ -1296,6 +1296,14 @@ pub extern "C" fn nmb_texture_new_on_buffer(buffer: *mut NmbBuffer, descriptor:
@@ -60,6 +60,42 @@ index 7a2ac80..c25af2d 100644
          texture.refresh_ycbcr_for_use(0)?;
          texture.get_bytes(bytes, bytes_per_row, bytes_per_image, region(region_words)?, narrow(level)?, narrow(slice)?)
              .map_err(e("get bytes"))?;
+@@ -2118,7 +2132,7 @@ pub unsafe extern "C" fn nmb_tile_pipeline_new(device: *mut NmbDevice, descripto
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_tile_size(encoder: *mut NmbEncoder, out: *mut u64) -> bool {
+     guard(false, || {
+-        render(encoder)?;
++        check_tag(encoder, EncoderTag::Render, "not a render encoder")?;
+         if out.is_null() { return Err("null tile size".into()); }
+         Err("upstream runtime-v2 does not implement tile render encoders".into())
+     })
+@@ -2128,7 +2142,7 @@ pub extern "C" fn nmb_render_tile_size(encoder: *mut NmbEncoder, out: *mut u64)
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_dispatch_threads_per_tile(encoder: *mut NmbEncoder, threads: *const u64) -> bool {
+     guard(false, || {
+-        render(encoder)?; triple(threads)?;
++        check_tag(encoder, EncoderTag::Render, "not a render encoder")?; triple(threads)?;
+         Err("upstream runtime-v2 does not implement tile dispatch".into())
+     })
+ }
+@@ -2138,7 +2152,7 @@ pub extern "C" fn nmb_render_dispatch_threads_per_tile(encoder: *mut NmbEncoder,
+ pub extern "C" fn nmb_render_dispatch_threads_per_tile_in_region(encoder: *mut NmbEncoder, threads: *const u64, region_words: *const u64)
+                                                                  -> bool {
+     guard(false, || {
+-        render(encoder)?; triple(threads)?; region(region_words)?;
++        check_tag(encoder, EncoderTag::Render, "not a render encoder")?; triple(threads)?; region(region_words)?;
+         Err("upstream runtime-v2 does not implement regional tile dispatch".into())
+     })
+ }
+@@ -2147,7 +2161,7 @@ pub extern "C" fn nmb_render_dispatch_threads_per_tile_in_region(encoder: *mut N
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_threadgroup_memory_length(encoder: *mut NmbEncoder, length: u64, offset: u64, index: u32) -> bool {
+     guard(false, || {
+-        render(encoder)?;
++        check_tag(encoder, EncoderTag::Render, "not a render encoder")?;
+         Err(format!("upstream runtime-v2 does not implement tile threadgroup memory: length={length} offset={offset} index={index}"))
+     })
+ }
 @@ -2517,7 +2531,8 @@ pub extern "C" fn nmb_depth_stencil_release(state: *mut NmbDepthStencil) {
  // ---- queues and command buffers ----
  
@@ -80,7 +116,7 @@ index 7a2ac80..c25af2d 100644
      })
  }
  
-@@ -2631,6 +2647,15 @@ pub extern "C" fn nmb_command_buffer_commit(command_buffer: *mut NmbCommandBuffe
+@@ -2631,6 +2647,14 @@ pub extern "C" fn nmb_command_buffer_commit(command_buffer: *mut NmbCommandBuffe
          let buffer = get(command_buffer)?;
          crate::trace::mark(buffer.2, 1, 0);
          crate::trace::mark(buffer.2, 3, 0);
@@ -89,185 +125,1231 @@ index 7a2ac80..c25af2d 100644
 +        {
 +            let stores = buffer.6.lock().unwrap_or_else(|error| error.into_inner()).take_stores();
 +            for plane in &stores {
-+                crate::rotation::encode(&buffer.1, &buffer.0, plane, crate::rotation::Direction::Store).map_err(e("rotation store"))?;
-+                crate::rotation::keep(plane, &buffer.3);
++                crate::rotation::encode_store(&buffer.1, &buffer.0, plane, &buffer.3).map_err(e("rotation store"))?;
 +            }
 +        }
          let mut completion = buffer.5.lock().unwrap_or_else(|e| e.into_inner());
          if completion.is_none() { *completion = Some(crate::completion::Completion::attach(&buffer.0).map_err(e("completion handler"))?); }
          drop(completion);
-@@ -2889,6 +2914,13 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
+@@ -2831,42 +2855,73 @@ pub extern "C" fn nmb_fence_release(fence: *mut NmbFence) {
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_encoder_update_fence(encoder: *mut NmbEncoder, fence: *mut NmbFence, stages: u64) -> bool {
+     guard(false, || {
+-        let fence = &get(fence)?.0;
+-        match &mut get_mut(encoder)?.kind {
+-            NmbEncoderKind::Compute(c) => c.update_fence(fence),
+-            NmbEncoderKind::Blit(b) => b.update_fence(fence),
+-            NmbEncoderKind::Render(r) => {
++        let fence = get(fence)?.0.clone();
++        match encoder_tag(encoder)? {
++            EncoderTag::Compute => compute_op(encoder, move |c| c.update_fence(&fence).map_err(e("update fence"))),
++            EncoderTag::Blit => blit_op(encoder, move |b| b.update_fence(&fence).map_err(e("update fence"))),
++            EncoderTag::Render => {
+                 raw::<RenderStages>(stages, "render stages")?;
+-                r.update_fence(fence)
++                render_op(encoder, move |r| r.update_fence(&fence).map_err(e("update fence")))
+             },
+         }
+-        .map_err(e("update fence"))?;
+-        Ok(true)
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut NmbFence, stages: u64) -> bool {
+     guard(false, || {
+-        let fence = &get(fence)?.0;
+-        match &mut get_mut(encoder)?.kind {
+-            NmbEncoderKind::Compute(c) => c.wait_for_fence(fence),
+-            NmbEncoderKind::Blit(b) => b.wait_for_fence(fence),
+-            NmbEncoderKind::Render(r) => {
++        let fence = get(fence)?.0.clone();
++        match encoder_tag(encoder)? {
++            EncoderTag::Compute => compute_op(encoder, move |c| c.wait_for_fence(&fence).map_err(e("wait for fence"))),
++            EncoderTag::Blit => blit_op(encoder, move |b| b.wait_for_fence(&fence).map_err(e("wait for fence"))),
++            EncoderTag::Render => {
+                 raw::<RenderStages>(stages, "render stages")?;
+-                r.wait_for_fence(fence)
++                render_op(encoder, move |r| r.wait_for_fence(&fence).map_err(e("wait for fence")))
+             },
+         }
+-        .map_err(e("wait for fence"))?;
+-        Ok(true)
+     })
+ }
+ 
+ // ---- encoders ----
+ 
++/// What a live encoder holds until the GPU retires the command buffer, so a deferred encoder can
++/// flush dirty rotated planes and replay its queued operations later on the same command buffer.
++struct EncoderContext {
++    command_buffer: CommandBuffer,
++    device: Device,
++    owners: Arc<Mutex<Vec<Owner>>>,
++    rotation: Arc<Mutex<crate::rotation::CommandState>>,
++}
++
++impl EncoderContext {
++    fn of(cb: &NmbCommandBuffer) -> Self {
++        EncoderContext {
++            command_buffer: cb.0.clone(),
++            device: cb.1.clone(),
++            owners: Arc::clone(&cb.3),
++            rotation: Arc::clone(&cb.6),
++        }
++    }
++
++    fn open(&self, start: EncoderStart) -> Result<NmbEncoderKind, String> {
++        match start {
++            EncoderStart::Compute(dispatch) => Ok(NmbEncoderKind::Compute(
++                self.command_buffer.compute_command_encoder(dispatch).map_err(e("compute encoder"))?)),
++            EncoderStart::Render(pass) => Ok(NmbEncoderKind::Render(
++                self.command_buffer.render_command_encoder(&pass).map_err(e("render encoder"))?)),
++            EncoderStart::Blit => Ok(NmbEncoderKind::Blit(
++                self.command_buffer.blit_command_encoder().map_err(e("blit encoder"))?)),
++        }
++    }
++}
++
+ pub struct NmbEncoder {
+     command_buffer_id: u64,
+-    kind: NmbEncoderKind,
++    context: EncoderContext,
++    /// The rotated planes this render pass owns as colour attachments; binding one of them as a
++    /// shader resource does not flush its own shadow.
++    pass_keys: Vec<crate::rotation::PlaneKey>,
++    state: EncoderState,
+ }
+ 
+ enum NmbEncoderKind {
+@@ -2875,6 +2930,109 @@ enum NmbEncoderKind {
+     Blit(BlitCommandEncoder),
+ }
+ 
++impl NmbEncoderKind {
++    fn end(self) {
++        match self {
++            NmbEncoderKind::Compute(c) => c.end_encoding(),
++            NmbEncoderKind::Render(r) => r.end_encoding(),
++            NmbEncoderKind::Blit(b) => b.end_encoding(),
++        }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum EncoderTag {
++    Compute,
++    Render,
++    Blit,
++}
++
++enum EncoderStart {
++    Compute(metal2vulkan_runtime::DispatchType),
++    Render(RenderPassDescriptor),
++    Blit,
++}
++
++type PendingOp = Box<dyn FnOnce(&mut NmbEncoderKind) -> Result<(), String>>;
++
++/// An encoder opens immediately when no write-back could be needed (no rotated plane is dirty
++/// outside its own attachments), so every FFI call behaves as before. When another rotated plane
++/// is dirty, its operations are queued until `end`: only then are the rotated textures the pass
++/// actually binds known, and only their pending `rotate_out` flushes run before the pass opens.
++/// A pass that never binds a rotated texture (an offscreen mask/shadow/group pass) therefore
++/// opens with zero write-backs.
++enum EncoderState {
++    Open(NmbEncoderKind),
++    Pending {
++        start: EncoderStart,
++        ops: Vec<PendingOp>,
++        /// Rotated planes bound as shader resources (excluding `pass_keys`), in bind order, with
++        /// their `Arc` held so their shadow/view leases outlive a frontend release before `end`.
++        bound: Vec<(crate::rotation::PlaneKey, Arc<crate::rotation::PlaneBinding>)>,
++    },
++    Closed,
++}
++
++impl NmbEncoder {
++    fn tag(&self) -> EncoderTag {
++        match &self.state {
++            EncoderState::Open(NmbEncoderKind::Compute(_)) => EncoderTag::Compute,
++            EncoderState::Open(NmbEncoderKind::Render(_)) => EncoderTag::Render,
++            EncoderState::Open(NmbEncoderKind::Blit(_)) => EncoderTag::Blit,
++            EncoderState::Pending { start: EncoderStart::Compute(_), .. } => EncoderTag::Compute,
++            EncoderState::Pending { start: EncoderStart::Render(_), .. } => EncoderTag::Render,
++            EncoderState::Pending { start: EncoderStart::Blit, .. } => EncoderTag::Blit,
++            EncoderState::Closed => EncoderTag::Blit,
++        }
++    }
++
++    fn apply(&mut self, op: PendingOp) -> Result<(), String> {
++        match &mut self.state {
++            EncoderState::Open(kind) => op(kind),
++            EncoderState::Pending { ops, .. } => { ops.push(op); Ok(()) }
++            EncoderState::Closed => Err("encoder is closed".into()),
++        }
++    }
++
++    /// Notes that this pass binds the rotated plane `key` as a shader resource. Only a deferred
++    /// encoder needs to remember it; an eagerly opened encoder was opened when no plane outside
++    /// its attachments was dirty, so no write-back could be pending for it.
++    fn bind_plane(&mut self, plane: &Arc<crate::rotation::PlaneBinding>) {
++        if let EncoderState::Pending { bound, .. } = &mut self.state {
++            if !self.pass_keys.contains(&plane.key) && !bound.iter().any(|(key, _)| *key == plane.key) {
++                bound.push((plane.key, Arc::clone(plane)));
++            }
++        }
++    }
++
++    fn finish(self) -> Result<(), String> {
++        match self.state {
++            EncoderState::Open(kind) => { kind.end(); Ok(()) }
++            EncoderState::Closed => Ok(()),
++            EncoderState::Pending { start, ops, bound } => {
++                let keys: Vec<crate::rotation::PlaneKey> = bound.iter().map(|(key, _)| *key).collect();
++                let planes = {
++                    let mut state = self.context.rotation.lock().unwrap_or_else(|e| e.into_inner());
++                    state.take_dirty_among(&keys)
++                };
++                for plane in &planes {
++                    crate::rotation::encode_store(&self.context.device, &self.context.command_buffer, plane, &self.context.owners)?;
++                }
++                let mut kind = self.context.open(start)?;
++                let replayed = (|| -> Result<(), String> {
++                    for op in ops { op(&mut kind)?; }
++                    Ok(())
++                })();
++                kind.end();
++                // `bound` (and `planes`) stay alive through the replay above.
++                drop(bound);
++                drop(planes);
++                replayed
++            }
++        }
++    }
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_compute_encoder_new(command_buffer: *mut NmbCommandBuffer) -> *mut NmbEncoder {
+     nmb_compute_encoder_with_dispatch(command_buffer, 0)
+@@ -2889,10 +3047,15 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
              _ => return Err("invalid compute dispatch type".into()),
          };
          let cb = get(command_buffer)?;
-+        {
-+            let flushes = cb.6.lock().unwrap_or_else(|error| error.into_inner()).take_dirty_except(&[]);
-+            for plane in &flushes {
-+                crate::rotation::encode(&cb.1, &cb.0, plane, crate::rotation::Direction::Store).map_err(e("rotation store"))?;
-+                crate::rotation::keep(plane, &cb.3);
-+            }
-+        }
-         Ok(boxed(NmbEncoder {
-             command_buffer_id: cb.2,
-             kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
-@@ -2900,6 +2932,13 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
+-        Ok(boxed(NmbEncoder {
+-            command_buffer_id: cb.2,
+-            kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
+-        }))
++        let context = EncoderContext::of(cb);
++        let dirty = cb.6.lock().unwrap_or_else(|error| error.into_inner()).has_dirty_except(&[]);
++        let start = EncoderStart::Compute(dispatch);
++        let state = if dirty {
++            EncoderState::Pending { start, ops: Vec::new(), bound: Vec::new() }
++        } else {
++            EncoderState::Open(context.open(start)?)
++        };
++        Ok(boxed(NmbEncoder { command_buffer_id: cb.2, context, pass_keys: Vec::new(), state }))
+     })
+ }
+ 
+@@ -2900,10 +3063,14 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
  pub extern "C" fn nmb_blit_encoder_new(command_buffer: *mut NmbCommandBuffer) -> *mut NmbEncoder {
      guard(std::ptr::null_mut(), || {
          let cb = get(command_buffer)?;
-+        {
-+            let flushes = cb.6.lock().unwrap_or_else(|error| error.into_inner()).take_dirty_except(&[]);
-+            for plane in &flushes {
-+                crate::rotation::encode(&cb.1, &cb.0, plane, crate::rotation::Direction::Store).map_err(e("rotation store"))?;
-+                crate::rotation::keep(plane, &cb.3);
-+            }
-+        }
-         Ok(boxed(NmbEncoder {
-             command_buffer_id: cb.2,
-             kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
-@@ -3000,6 +3039,50 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer,
+-        Ok(boxed(NmbEncoder {
+-            command_buffer_id: cb.2,
+-            kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
+-        }))
++        let context = EncoderContext::of(cb);
++        let dirty = cb.6.lock().unwrap_or_else(|error| error.into_inner()).has_dirty_except(&[]);
++        let state = if dirty {
++            EncoderState::Pending { start: EncoderStart::Blit, ops: Vec::new(), bound: Vec::new() }
++        } else {
++            EncoderState::Open(context.open(EncoderStart::Blit)?)
++        };
++        Ok(boxed(NmbEncoder { command_buffer_id: cb.2, context, pass_keys: Vec::new(), state }))
+     })
+ }
+ 
+@@ -3000,11 +3167,55 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer,
              pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
          }
          let cb = get(command_buffer)?;
+-        let encoder = cb.0.render_command_encoder(&pass).map_err(e("render encoder"))?;
+-        Ok(boxed(NmbEncoder {
+-            command_buffer_id: cb.2,
+-            kind: NmbEncoderKind::Render(encoder),
+-        }))
++        let context = EncoderContext::of(cb);
 +        // A rotated framebuffer-only attachment's image is its logical shadow; the pass's load
 +        // action says whether the surface's plane still has to be read into that shadow first
-+        // (NativeMetalRotation.rs). Any *other* rotated plane that an earlier pass stored is
-+        // flushed to its physical surface plane before this pass begins so intermediate passes
-+        // (such as QuartzCore's `CA::OGL::capture_backdrop`) sample up-to-date physical texels.
-+        {
-+            let mut pass_keys = Vec::new();
-+            let mut attachments = Vec::new();
-+            for attachment in d.colors.iter() {
-+                if attachment.texture.is_null() {
-+                    continue;
-+                }
-+                if !attachment.resolve_texture.is_null()
-+                    && get(attachment.resolve_texture)?.0.live()?.plane().is_some() {
-+                    // A resolve writes the plane from the multisample attachment, which no
-+                    // rotation shadow here covers (a rotated surface is single-sampled).
-+                    return Err("rotation: a rotated texture cannot be a resolve attachment".into());
-+                }
-+                let Some(plane) = get(attachment.texture)?.0.live()?.plane().cloned() else { continue };
-+                let load = LoadAction::from_raw(attachment.load).map_err(e("load action"))?;
-+                let store = StoreAction::from_raw(attachment.store).map_err(e("store action"))?;
-+                pass_keys.push(plane.key);
-+                attachments.push((plane, load, store));
++        // (NativeMetalRotation.rs). Other rotated planes an earlier pass stored are NOT flushed
++        // here: an encoder that binds one of them flushes it when it opens (see `finish`), and a
++        // pass that binds none runs no write-back. A `R(写) -> offscreen(不读 R) -> R(Load)` chain
++        // therefore leaves R's dirty shadow alone and writes it back once at commit.
++        let mut pass_keys = Vec::new();
++        let mut attachments = Vec::new();
++        for attachment in d.colors.iter() {
++            if attachment.texture.is_null() {
++                continue;
 +            }
-+            let (flushes, loads) = {
-+                let mut state = cb.6.lock().unwrap_or_else(|error| error.into_inner());
-+                let flushes = state.take_dirty_except(&pass_keys);
-+                let mut loads = Vec::new();
-+                for (plane, load, store) in attachments {
-+                    if state.note(&plane, load, store) {
-+                        loads.push(plane);
-+                    }
-+                }
-+                (flushes, loads)
-+            };
-+            for plane in &flushes {
-+                crate::rotation::encode(&cb.1, &cb.0, plane, crate::rotation::Direction::Store).map_err(e("rotation store"))?;
-+                crate::rotation::keep(plane, &cb.3);
++            if !attachment.resolve_texture.is_null()
++                && get(attachment.resolve_texture)?.0.live()?.plane().is_some() {
++                // A resolve writes the plane from the multisample attachment, which no
++                // rotation shadow here covers (a rotated surface is single-sampled).
++                return Err("rotation: a rotated texture cannot be a resolve attachment".into());
 +            }
-+            for plane in &loads {
-+                crate::rotation::encode(&cb.1, &cb.0, plane, crate::rotation::Direction::Load).map_err(e("rotation load"))?;
-+                crate::rotation::keep(plane, &cb.3);
-+            }
++            let Some(plane) = get(attachment.texture)?.0.live()?.plane().cloned() else { continue };
++            let load = LoadAction::from_raw(attachment.load).map_err(e("load action"))?;
++            let store = StoreAction::from_raw(attachment.store).map_err(e("store action"))?;
++            pass_keys.push(plane.key);
++            attachments.push((plane, load, store));
 +        }
-         let encoder = cb.0.render_command_encoder(&pass).map_err(e("render encoder"))?;
-         Ok(boxed(NmbEncoder {
-             command_buffer_id: cb.2,
-@@ -3089,9 +3172,17 @@ pub extern "C" fn nmb_encoder_use_resource(encoder: *mut NmbEncoder, buffer: *co
++        let loads = {
++            let mut state = cb.6.lock().unwrap_or_else(|error| error.into_inner());
++            let mut loads = Vec::new();
++            for (plane, load, store) in attachments {
++                if state.note(&plane, load, store) {
++                    loads.push(plane);
++                }
++            }
++            loads
++        };
++        for plane in &loads {
++            crate::rotation::encode(&cb.1, &cb.0, plane, crate::rotation::Direction::Load).map_err(e("rotation load"))?;
++            crate::rotation::keep(plane, &cb.3);
++        }
++        // Open eagerly only when no other rotated plane is dirty; otherwise defer until `end` so
++        // only the bindings the pass actually makes can trigger a flush.
++        let lazy = cb.6.lock().unwrap_or_else(|error| error.into_inner()).has_dirty_except(&pass_keys);
++        let start = EncoderStart::Render(pass);
++        let state = if lazy {
++            EncoderState::Pending { start, ops: Vec::new(), bound: Vec::new() }
++        } else {
++            EncoderState::Open(context.open(start)?)
++        };
++        Ok(boxed(NmbEncoder { command_buffer_id: cb.2, context, pass_keys, state }))
+     })
+ }
+ 
+@@ -3016,11 +3227,7 @@ pub extern "C" fn nmb_encoder_end(encoder: *mut NmbEncoder) -> bool {
+         }
+         // SAFETY: from `boxed`; ending releases it.
+         let encoder = unsafe { Box::from_raw(encoder) };
+-        match encoder.kind {
+-            NmbEncoderKind::Compute(c) => c.end_encoding(),
+-            NmbEncoderKind::Render(r) => r.end_encoding(),
+-            NmbEncoderKind::Blit(b) => b.end_encoding(),
+-        };
++        encoder.finish()?;
+         Ok(true)
+     })
+ }
+@@ -3030,25 +3237,54 @@ pub extern "C" fn nmb_encoder_discard(encoder: *mut NmbEncoder) {
+     release(encoder)
+ }
+ 
+-fn compute<'a>(encoder: *mut NmbEncoder) -> Result<&'a mut ComputeCommandEncoder, String> {
+-    match &mut get_mut(encoder)?.kind {
+-        NmbEncoderKind::Compute(c) => Ok(c),
+-        _ => Err("not a compute encoder".into()),
+-    }
++fn encoder_tag(encoder: *mut NmbEncoder) -> Result<EncoderTag, String> {
++    Ok(get_mut(encoder)?.tag())
++}
++
++fn check_tag(encoder: *mut NmbEncoder, tag: EncoderTag, what: &str) -> Result<(), String> {
++    if get_mut(encoder)?.tag() == tag { Ok(()) } else { Err(what.into()) }
+ }
+ 
+-fn render<'a>(encoder: *mut NmbEncoder) -> Result<&'a mut RenderCommandEncoder, String> {
+-    match &mut get_mut(encoder)?.kind {
+-        NmbEncoderKind::Render(r) => Ok(r),
++fn render_op<F>(encoder: *mut NmbEncoder, op: F) -> Result<bool, String>
++where
++    F: FnOnce(&mut RenderCommandEncoder) -> Result<(), String> + 'static,
++{
++    let enc = get_mut(encoder)?;
++    if enc.tag() != EncoderTag::Render {
++        return Err("not a render encoder".into());
++    }
++    enc.apply(Box::new(move |kind| match kind {
++        NmbEncoderKind::Render(r) => op(r),
+         _ => Err("not a render encoder".into()),
++    })).map(|_| true)
++}
++
++fn compute_op<F>(encoder: *mut NmbEncoder, op: F) -> Result<bool, String>
++where
++    F: FnOnce(&mut ComputeCommandEncoder) -> Result<(), String> + 'static,
++{
++    let enc = get_mut(encoder)?;
++    if enc.tag() != EncoderTag::Compute {
++        return Err("not a compute encoder".into());
+     }
++    enc.apply(Box::new(move |kind| match kind {
++        NmbEncoderKind::Compute(c) => op(c),
++        _ => Err("not a compute encoder".into()),
++    })).map(|_| true)
+ }
+ 
+-fn blit<'a>(encoder: *mut NmbEncoder) -> Result<&'a mut BlitCommandEncoder, String> {
+-    match &mut get_mut(encoder)?.kind {
+-        NmbEncoderKind::Blit(b) => Ok(b),
+-        _ => Err("not a blit encoder".into()),
++fn blit_op<F>(encoder: *mut NmbEncoder, op: F) -> Result<bool, String>
++where
++    F: FnOnce(&mut BlitCommandEncoder) -> Result<(), String> + 'static,
++{
++    let enc = get_mut(encoder)?;
++    if enc.tag() != EncoderTag::Blit {
++        return Err("not a blit encoder".into());
+     }
++    enc.apply(Box::new(move |kind| match kind {
++        NmbEncoderKind::Blit(b) => op(b),
++        _ => Err("not a blit encoder".into()),
++    })).map(|_| true)
+ }
+ 
+ fn optional<'a, T>(handle: *const T) -> Result<Option<&'a T>, String> {
+@@ -3078,34 +3314,59 @@ mod indirect_resource_usage_tests {
+     }
+ }
+ 
++/// A runtime resource the deferred encoder owns a handle of (so replaying later does not depend
++/// on the frontend's handle still being alive).
++enum OwnedResource {
++    Buffer(metal2vulkan_runtime::Buffer),
++    Texture(metal2vulkan_runtime::Texture),
++}
++
+ /// Declare indirect resources through the runtime's hazard tracking and retirement ownership.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_encoder_use_resource(encoder: *mut NmbEncoder, buffer: *const NmbBuffer,
+                                            texture: *const NmbTexture, usage: u64, stages: u64) -> bool {
+     guard(false, || {
+         let enc = get_mut(encoder)?;
++        let tag = enc.tag();
++        if !matches!(tag, EncoderTag::Compute | EncoderTag::Render) {
++            return Err("indirect resources require a compute or render encoder".into());
++        }
++        if tag == EncoderTag::Render {
++            raw::<RenderStages>(stages, "render stages")?;
++        }
+         let buffer = optional(buffer)?.map(|b| b.0.live()).transpose()?;
+         let texture = optional(texture)?.map(|t| t.0.live()).transpose()?;
          if let Some(ref tex) = texture {
              tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
          }
 -        let resource = match (buffer.as_deref(), texture.as_deref()) {
 -            (Some(b), None) => RuntimeResource::Buffer(b),
 -            (None, Some(t)) => RuntimeResource::Texture(t),
-+        let physical_holder: Option<metal2vulkan_runtime::Texture> = match texture.as_deref() {
-+            Some(tex) => match tex.plane() {
-+                Some(plane) => Some(plane.physical_texture().map_err(e("rotation physical texture"))?),
-+                None => None,
++        let (resource, plane) = match (buffer.as_deref(), texture.as_deref()) {
++            (Some(b), None) => (OwnedResource::Buffer((**b).clone()), None),
++            (None, Some(t)) => match t.plane() {
++                Some(plane) => (OwnedResource::Texture(plane.physical_texture().map_err(e("rotation physical texture"))?), Some(Arc::clone(plane))),
++                None => (OwnedResource::Texture((**t).clone()), None),
 +            },
-+            None => None,
-+        };
-+        let resource = match (buffer.as_deref(), physical_holder.as_ref(), texture.as_deref()) {
-+            (Some(b), _, None) => RuntimeResource::Buffer(b),
-+            (None, Some(phys), _) => RuntimeResource::Texture(phys),
-+            (None, None, Some(t)) => RuntimeResource::Texture(t),
              _ => return Err("expected one indirect resource".into()),
          };
-         let usage = resource_usage(usage)?;
-@@ -3217,7 +3308,22 @@ pub extern "C" fn nmb_encoder_set_texture(encoder: *mut NmbEncoder, stage: u32,
+-        let usage = resource_usage(usage)?;
+-        match &mut enc.kind {
+-            NmbEncoderKind::Compute(c) => {
+-                if let Some(usage) = usage { c.use_resource(resource, usage).map_err(e("use resource"))?; }
+-            },
+-            NmbEncoderKind::Render(r) => {
+-                raw::<RenderStages>(stages, "render stages")?;
+-                if let Some(usage) = usage { r.use_resource(resource, usage).map_err(e("use resource"))?; }
+-            },
+-            _ => return Err("indirect resources require a compute or render encoder".into()),
++        if let Some(plane) = plane {
++            enc.bind_plane(&plane);
+         }
+-        Ok(true)
++        let usage = resource_usage(usage)?;
++        enc.apply(Box::new(move |kind| {
++            let resource = match &resource {
++                OwnedResource::Buffer(b) => RuntimeResource::Buffer(b),
++                OwnedResource::Texture(t) => RuntimeResource::Texture(t),
++            };
++            match kind {
++                NmbEncoderKind::Compute(c) => {
++                    if let Some(usage) = usage { c.use_resource(resource, usage).map_err(e("use resource"))?; }
++                },
++                NmbEncoderKind::Render(r) => {
++                    if let Some(usage) = usage { r.use_resource(resource, usage).map_err(e("use resource"))?; }
++                },
++                _ => return Err("indirect resources require a compute or render encoder".into()),
++            }
++            Ok(())
++        })).map(|_| true)
+     })
+ }
+ 
+@@ -3115,15 +3376,19 @@ pub extern "C" fn nmb_encoder_use_heap(encoder: *mut NmbEncoder, command: *const
+     guard(false, || {
+         let heap = get(heap)?.0.live()?;
+         let block = heap.block_id_on(&get(command)?.1)?;
+-        match &mut get_mut(encoder)?.kind {
++        let tag = encoder_tag(encoder)?;
++        if tag == EncoderTag::Render {
++            raw::<RenderStages>(stages, "render stages")?;
++        }
++        if !matches!(tag, EncoderTag::Compute | EncoderTag::Render) {
++            return Err("heap declarations require a compute or render encoder".into());
++        }
++        let enc = get_mut(encoder)?;
++        enc.apply(Box::new(move |kind| match kind {
+             NmbEncoderKind::Compute(c) => c.use_heap(block),
+-            NmbEncoderKind::Render(r) => {
+-                raw::<RenderStages>(stages, "render stages")?;
+-                r.use_heap(block)
+-            },
++            NmbEncoderKind::Render(r) => r.use_heap(block),
+             _ => return Err("heap declarations require a compute or render encoder".into()),
+-        }.map_err(e("use heap"))?;
+-        Ok(true)
++        }.map_err(e("use heap")))).map(|_| true)
+     })
+ }
+ 
+@@ -3131,16 +3396,16 @@ pub extern "C" fn nmb_encoder_use_heap(encoder: *mut NmbEncoder, command: *const
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_encoder_memory_barrier(encoder: *mut NmbEncoder, after: u64, before: u64) -> bool {
+     guard(false, || {
+-        match &mut get_mut(encoder)?.kind {
+-            NmbEncoderKind::Compute(c) => c.memory_barrier(),
+-            NmbEncoderKind::Render(r) => {
++        let tag = encoder_tag(encoder)?;
++        match tag {
++            EncoderTag::Compute => compute_op(encoder, move |c| { c.memory_barrier(); Ok(()) }),
++            EncoderTag::Render => {
+                 raw::<RenderStages>(after, "render stages")?;
+                 raw::<RenderStages>(before, "render stages")?;
+-                r.memory_barrier().map_err(e("memory barrier"))?;
++                render_op(encoder, move |r| r.memory_barrier().map_err(e("memory barrier")))
+             },
+-            _ => return Err("memory barriers require a compute or render encoder".into()),
++            EncoderTag::Blit => Err("memory barriers require a compute or render encoder".into()),
+         }
+-        Ok(true)
+     })
+ }
+ 
+@@ -3154,35 +3419,46 @@ fn bad_stage(stage: u32) -> String {
+     format!("stage {stage} does not fit this encoder")
+ }
+ 
++fn check_stage(tag: EncoderTag, stage: u32) -> Result<(), String> {
++    match (tag, stage) {
++        (EncoderTag::Compute, COMPUTE) | (EncoderTag::Render, VERTEX) | (EncoderTag::Render, FRAGMENT) => Ok(()),
++        (EncoderTag::Render, TILE) => Err("upstream runtime does not implement tile shaders".into()),
++        _ => Err(bad_stage(stage)),
++    }
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_encoder_set_buffer(encoder: *mut NmbEncoder, stage: u32, buffer: *mut NmbBuffer, offset: u64, index: u32) -> bool {
+     guard(false, || {
++        let tag = encoder_tag(encoder)?;
++        check_stage(tag, stage)?;
+         let buffer = optional(buffer)?.map(|b| b.0.live()).transpose()?;
+-        let buffer = buffer.as_deref().map(|buffer| &**buffer);
+-        match (&mut get_mut(encoder)?.kind, stage) {
+-            (NmbEncoderKind::Compute(c), COMPUTE) => c.set_buffer(buffer, offset, index),
+-            (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_buffer(buffer, offset, index),
+-            (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_buffer(buffer, offset, index),
+-            (NmbEncoderKind::Render(_), TILE) => return Err("upstream runtime does not implement tile shaders".into()),
+-            _ => return Err(bad_stage(stage)),
+-        }
+-        .map_err(e("set buffer"))?;
+-        Ok(true)
++        let owned: Option<metal2vulkan_runtime::Buffer> = buffer.as_deref().map(|b| (**b).clone());
++        let enc = get_mut(encoder)?;
++        enc.apply(Box::new(move |kind| {
++            let buffer = owned.as_ref();
++            match (kind, stage) {
++                (NmbEncoderKind::Compute(c), COMPUTE) => c.set_buffer(buffer, offset, index),
++                (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_buffer(buffer, offset, index),
++                (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_buffer(buffer, offset, index),
++                _ => return Err(bad_stage(stage)),
++            }.map_err(e("set buffer"))
++        })).map(|_| true)
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_encoder_set_buffer_offset(encoder: *mut NmbEncoder, stage: u32, offset: u64, index: u32) -> bool {
+     guard(false, || {
+-        match (&mut get_mut(encoder)?.kind, stage) {
++        let tag = encoder_tag(encoder)?;
++        check_stage(tag, stage)?;
++        let enc = get_mut(encoder)?;
++        enc.apply(Box::new(move |kind| match (kind, stage) {
+             (NmbEncoderKind::Compute(c), COMPUTE) => c.set_buffer_offset(offset, index),
+             (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_buffer_offset(offset, index),
+             (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_buffer_offset(offset, index),
+-            (NmbEncoderKind::Render(_), TILE) => return Err("upstream runtime does not implement tile shaders".into()),
+             _ => return Err(bad_stage(stage)),
+-        }
+-        .map_err(e("set buffer offset"))?;
+-        Ok(true)
++        }.map_err(e("set buffer offset")))).map(|_| true)
+     })
+ }
+ 
+@@ -3195,17 +3471,17 @@ pub unsafe extern "C" fn nmb_encoder_set_bytes(encoder: *mut NmbEncoder, stage:
+         if bytes.is_null() {
+             return Err("null bytes".into());
+         }
++        let tag = encoder_tag(encoder)?;
++        check_stage(tag, stage)?;
+         // SAFETY: the caller's contract.
+-        let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) };
+-        match (&mut get_mut(encoder)?.kind, stage) {
+-            (NmbEncoderKind::Compute(c), COMPUTE) => c.set_bytes(bytes, index),
+-            (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_bytes(bytes, index),
+-            (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_bytes(bytes, index),
+-            (NmbEncoderKind::Render(_), TILE) => return Err("upstream runtime does not implement tile shaders".into()),
++        let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) }.to_vec();
++        let enc = get_mut(encoder)?;
++        enc.apply(Box::new(move |kind| match (kind, stage) {
++            (NmbEncoderKind::Compute(c), COMPUTE) => c.set_bytes(&bytes, index),
++            (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_bytes(&bytes, index),
++            (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_bytes(&bytes, index),
+             _ => return Err(bad_stage(stage)),
+-        }
+-        .map_err(e("set bytes"))?;
+-        Ok(true)
++        }.map_err(e("set bytes")))).map(|_| true)
+     })
+ }
+ 
+@@ -3213,62 +3489,78 @@ pub unsafe extern "C" fn nmb_encoder_set_bytes(encoder: *mut NmbEncoder, stage:
+ pub extern "C" fn nmb_encoder_set_texture(encoder: *mut NmbEncoder, stage: u32, texture: *mut NmbTexture, index: u32) -> bool {
+     guard(false, || {
+         let enc = get_mut(encoder)?;
++        let tag = enc.tag();
++        check_stage(tag, stage)?;
+         let texture = optional(texture)?.map(|t| t.0.slot()).transpose()?;
          if let Some(ref tex) = texture {
              tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
          }
 -        let texture = texture.as_deref().map(|texture| &**texture);
-+        // When a rotated `framebufferOnly` texture is sampled by a shader (e.g. QuartzCore's
-+        // `CA::OGL::capture_backdrop` with physical-portrait UVs `(x/PW, y/PH)`), bind the
+-        match (&mut enc.kind, stage) {
+-            (NmbEncoderKind::Compute(c), COMPUTE) => c.set_texture(texture, index),
+-            (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_texture(texture, index),
+-            (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_texture(texture, index),
+-            (NmbEncoderKind::Render(_), TILE) => return Err("upstream runtime does not implement tile shaders".into()),
+-            _ => return Err(bad_stage(stage)),
++        // A rotated `framebufferOnly` texture sampled by a shader (e.g. QuartzCore's
++        // `CA::OGL::capture_backdrop` with physical-portrait UVs `(x/PW, y/PH)`) binds the
 +        // physical-orientation `(plane_w x plane_h)` view over its IOSurface rather than the
-+        // axis-swapped logical render shadow.
-+        let physical_holder: Option<metal2vulkan_runtime::Texture> = match texture.as_deref() {
++        // axis-swapped logical render shadow. Binding it also tells a deferred encoder which
++        // pending write-back (if any) must flush before the pass opens.
++        let (raw, plane): (Option<metal2vulkan_runtime::Texture>, Option<Arc<crate::rotation::PlaneBinding>>) = match texture.as_deref() {
 +            Some(tex) => match tex.plane() {
-+                Some(plane) => Some(plane.physical_texture().map_err(e("rotation physical texture"))?),
-+                None => None,
++                Some(plane) => (
++                    Some(plane.physical_texture().map_err(e("rotation physical texture"))?),
++                    Some(Arc::clone(plane)),
++                ),
++                None => (Some((**tex).clone()), None),
 +            },
-+            None => None,
++            None => (None, None),
 +        };
-+        let texture = match (&physical_holder, texture.as_deref()) {
-+            (Some(phys), _) => Some(phys),
-+            (None, Some(tex)) => Some(&**tex),
-+            (None, None) => None,
-+        };
-         match (&mut enc.kind, stage) {
-             (NmbEncoderKind::Compute(c), COMPUTE) => c.set_texture(texture, index),
-             (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_texture(texture, index),
-@@ -3560,8 +3666,10 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
++        if let Some(plane) = plane {
++            enc.bind_plane(&plane);
+         }
+-        .map_err(e("set texture"))?;
+-        Ok(true)
++        enc.apply(Box::new(move |kind| {
++            let texture = raw.as_ref();
++            match (kind, stage) {
++                (NmbEncoderKind::Compute(c), COMPUTE) => c.set_texture(texture, index),
++                (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_texture(texture, index),
++                (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_texture(texture, index),
++                _ => return Err(bad_stage(stage)),
++            }.map_err(e("set texture"))
++        })).map(|_| true)
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_encoder_set_sampler(encoder: *mut NmbEncoder, stage: u32, sampler: *mut NmbSampler, index: u32) -> bool {
+     guard(false, || {
+-        let sampler = optional(sampler)?.map(|s| &s.0);
+-        match (&mut get_mut(encoder)?.kind, stage) {
+-            (NmbEncoderKind::Compute(c), COMPUTE) => c.set_sampler_state(sampler, index),
+-            (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_sampler_state(sampler, index),
+-            (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_sampler_state(sampler, index),
+-            (NmbEncoderKind::Render(_), TILE) => return Err("upstream runtime does not implement tile shaders".into()),
++        let tag = encoder_tag(encoder)?;
++        check_stage(tag, stage)?;
++        let sampler = optional(sampler)?.map(|s| s.0.clone());
++        let enc = get_mut(encoder)?;
++        enc.apply(Box::new(move |kind| match (kind, stage) {
++            (NmbEncoderKind::Compute(c), COMPUTE) => c.set_sampler_state(sampler.as_ref(), index),
++            (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_sampler_state(sampler.as_ref(), index),
++            (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_sampler_state(sampler.as_ref(), index),
+             _ => return Err(bad_stage(stage)),
+-        }
+-        .map_err(e("set sampler"))?;
+-        Ok(true)
++        }.map_err(e("set sampler")))).map(|_| true)
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_compute_set_pipeline(encoder: *mut NmbEncoder, pipeline: *mut NmbComputePipeline) -> bool {
+     guard(false, || {
+-        compute(encoder)?.set_compute_pipeline_state(&get(pipeline)?.0).map_err(e("compute pipeline"))?;
+-        Ok(true)
++        let pipeline = get(pipeline)?.0.clone();
++        compute_op(encoder, move |c| c.set_compute_pipeline_state(&pipeline).map_err(e("compute pipeline")))
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_compute_set_threadgroup_memory(encoder: *mut NmbEncoder, length: u32, index: u32) -> bool {
+-    guard(false, || {
+-        compute(encoder)?.set_threadgroup_memory_length(length, index).map_err(e("threadgroup memory"))?;
+-        Ok(true)
+-    })
++    guard(false, || compute_op(encoder, move |c| c.set_threadgroup_memory_length(length, index).map_err(e("threadgroup memory"))))
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_compute_dispatch(encoder: *mut NmbEncoder, size: *const u64, per_group: *const u64, threads: bool) -> bool {
+     guard(false, || {
+         let (s, g) = (triple(size)?, triple(per_group)?);
+-        let c = compute(encoder)?;
+-        if threads { c.dispatch_threads(s, g) } else { c.dispatch_threadgroups(s, g) }.map_err(e("dispatch"))?;
+-        Ok(true)
++        compute_op(encoder, move |c| {
++            if threads { c.dispatch_threads(s, g) } else { c.dispatch_threadgroups(s, g) }.map_err(e("dispatch"))
++        })
+     })
+ }
+ 
+@@ -3276,25 +3568,24 @@ pub extern "C" fn nmb_compute_dispatch(encoder: *mut NmbEncoder, size: *const u6
+ pub extern "C" fn nmb_compute_dispatch_indirect(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, offset: u64, per_group: *const u64) -> bool {
+     guard(false, || {
+         let g = triple(per_group)?;
+-        compute(encoder)?.dispatch_threadgroups_with_indirect_buffer(&*get(buffer)?.0.live()?, offset, g)
+-            .map_err(e("indirect dispatch"))?;
+-        Ok(true)
++        let buffer = (**get(buffer)?.0.live()?).clone();
++        compute_op(encoder, move |c| c.dispatch_threadgroups_with_indirect_buffer(&buffer, offset, g).map_err(e("indirect dispatch")))
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_pipeline(encoder: *mut NmbEncoder, pipeline: *mut NmbRenderPipeline) -> bool {
+     guard(false, || {
+-        render(encoder)?.set_render_pipeline_state(&get(pipeline)?.0).map_err(e("render pipeline"))?;
+-        Ok(true)
++        let pipeline = get(pipeline)?.0.clone();
++        render_op(encoder, move |r| r.set_render_pipeline_state(&pipeline).map_err(e("render pipeline")))
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_depth_stencil(encoder: *mut NmbEncoder, state: *mut NmbDepthStencil) -> bool {
+     guard(false, || {
+-        render(encoder)?.set_depth_stencil_state(optional(state)?.map(|s| &s.0)).map_err(e("depth/stencil state"))?;
+-        Ok(true)
++        let state = optional(state)?.map(|s| s.0.clone());
++        render_op(encoder, move |r| r.set_depth_stencil_state(state.as_ref()).map_err(e("depth/stencil state")))
+     })
+ }
+ 
+@@ -3306,8 +3597,8 @@ pub extern "C" fn nmb_render_set_viewport(encoder: *mut NmbEncoder, viewport: *c
+         }
+         // SAFETY: the header's six values.
+         let v = unsafe { std::slice::from_raw_parts(viewport, 6) };
+-        render(encoder)?.set_viewport(Viewport { origin_x: v[0], origin_y: v[1], width: v[2], height: v[3], znear: v[4], zfar: v[5] }).map_err(e("viewport"))?;
+-        Ok(true)
++        let viewport = Viewport { origin_x: v[0], origin_y: v[1], width: v[2], height: v[3], znear: v[4], zfar: v[5] };
++        render_op(encoder, move |r| r.set_viewport(viewport).map_err(e("viewport")))
+     })
+ }
+ 
+@@ -3319,63 +3610,63 @@ pub extern "C" fn nmb_render_set_scissor(encoder: *mut NmbEncoder, rect: *const
+         }
+         // SAFETY: the header's four values.
+         let r = unsafe { std::slice::from_raw_parts(rect, 4) };
+-        render(encoder)?.set_scissor_rect(scissor(r)?);
+-        Ok(true)
++        let rect = scissor(r)?;
++        render_op(encoder, move |r| { r.set_scissor_rect(rect); Ok(()) })
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_raster(encoder: *mut NmbEncoder, cull_mode: u64, winding: u64, fill_mode: u64) -> bool {
+     guard(false, || {
+-        let r = render(encoder)?;
+-        r.set_cull_mode(raw::<CullMode>(cull_mode, "cull mode")?);
+-        r.set_front_facing_winding(raw::<Winding>(winding, "winding")?);
+-        r.set_triangle_fill_mode(raw::<TriangleFillMode>(fill_mode, "fill mode")?).map_err(e("fill mode"))?;
+-        Ok(true)
++        let cull = raw::<CullMode>(cull_mode, "cull mode")?;
++        let winding = raw::<Winding>(winding, "winding")?;
++        let fill = raw::<TriangleFillMode>(fill_mode, "fill mode")?;
++        render_op(encoder, move |r| {
++            r.set_cull_mode(cull);
++            r.set_front_facing_winding(winding);
++            r.set_triangle_fill_mode(fill).map_err(e("fill mode"))
++        })
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_stencil_reference(encoder: *mut NmbEncoder, front: u32, back: u32) -> bool {
+-    guard(false, || {
+-        render(encoder)?.set_stencil_front_back_reference_value(front, back);
+-        Ok(true)
+-    })
++    guard(false, || render_op(encoder, move |r| {
++        r.set_stencil_front_back_reference_value(front, back);
++        Ok(())
++    }))
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_depth_bias(encoder: *mut NmbEncoder, bias: f32, slope_scale: f32, clamp: f32) -> bool {
+-    guard(false, || {
+-        render(encoder)?.set_depth_bias(bias, slope_scale, clamp);
+-        Ok(true)
+-    })
++    guard(false, || render_op(encoder, move |r| {
++        r.set_depth_bias(bias, slope_scale, clamp);
++        Ok(())
++    }))
+ }
+ 
+ /// SPI `setLineWidth:`: the runtime accepts Metal's default width of 1 and refuses any other (Apple's wide-line rule is unmeasured).
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_line_width(encoder: *mut NmbEncoder, width: f32) -> bool {
+-    guard(false, || {
+-        render(encoder)?.set_line_width(width);
+-        Ok(true)
+-    })
++    guard(false, || render_op(encoder, move |r| {
++        r.set_line_width(width);
++        Ok(())
++    }))
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_visibility_mode(encoder: *mut NmbEncoder, mode: u64, offset: u64) -> bool {
+     guard(false, || {
+         let mode = VisibilityResultMode::from_raw(mode).map_err(e("visibility result mode"))?;
+-        render(encoder)?.set_visibility_result_mode(mode, offset).map_err(e("visibility result mode"))?;
+-        Ok(true)
++        render_op(encoder, move |r| r.set_visibility_result_mode(mode, offset).map_err(e("visibility result mode")))
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_depth_clip_mode(encoder: *mut NmbEncoder, mode: u64) -> bool {
+     guard(false, || {
+-        render(encoder)?
+-            .set_depth_clip_mode(raw::<DepthClipMode>(mode, "depth clip mode")?)
+-            .map_err(e("depth clip mode"))?;
+-        Ok(true)
++        let mode = raw::<DepthClipMode>(mode, "depth clip mode")?;
++        render_op(encoder, move |r| r.set_depth_clip_mode(mode).map_err(e("depth clip mode")))
+     })
+ }
+ 
+@@ -3383,10 +3674,7 @@ pub extern "C" fn nmb_render_set_depth_clip_mode(encoder: *mut NmbEncoder, mode:
+ pub extern "C" fn nmb_render_set_color_store_action(encoder: *mut NmbEncoder, action: u64, index: u32) -> bool {
+     guard(false, || {
+         let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+-        render(encoder)?
+-            .set_color_store_action(action, index as usize)
+-            .map_err(e("color store action"))?;
+-        Ok(true)
++        render_op(encoder, move |r| r.set_color_store_action(action, index as usize).map_err(e("color store action")))
+     })
+ }
+ 
+@@ -3394,10 +3682,7 @@ pub extern "C" fn nmb_render_set_color_store_action(encoder: *mut NmbEncoder, ac
+ pub extern "C" fn nmb_render_set_depth_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
+     guard(false, || {
+         let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+-        render(encoder)?
+-            .set_depth_store_action(action)
+-            .map_err(e("depth store action"))?;
+-        Ok(true)
++        render_op(encoder, move |r| r.set_depth_store_action(action).map_err(e("depth store action")))
+     })
+ }
+ 
+@@ -3405,10 +3690,7 @@ pub extern "C" fn nmb_render_set_depth_store_action(encoder: *mut NmbEncoder, ac
+ pub extern "C" fn nmb_render_set_stencil_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
+     guard(false, || {
+         let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+-        render(encoder)?
+-            .set_stencil_store_action(action)
+-            .map_err(e("stencil store action"))?;
+-        Ok(true)
++        render_op(encoder, move |r| r.set_stencil_store_action(action).map_err(e("stencil store action")))
+     })
+ }
+ 
+@@ -3420,8 +3702,11 @@ pub extern "C" fn nmb_render_set_blend_color(encoder: *mut NmbEncoder, color: *c
+         }
+         // SAFETY: the header's four values.
+         let c = unsafe { std::slice::from_raw_parts(color, 4) };
+-        render(encoder)?.set_blend_color(c[0], c[1], c[2], c[3]);
+-        Ok(true)
++        let c = [c[0], c[1], c[2], c[3]];
++        render_op(encoder, move |r| {
++            r.set_blend_color(c[0], c[1], c[2], c[3]);
++            Ok(())
++        })
+     })
+ }
+ 
+@@ -3429,9 +3714,8 @@ pub extern "C" fn nmb_render_set_blend_color(encoder: *mut NmbEncoder, color: *c
+ pub extern "C" fn nmb_render_draw(encoder: *mut NmbEncoder, primitive: u64, start: u32, count: u32, instances: u32, base_instance: u32)
+                                   -> bool {
+     guard(false, || {
+-        render(encoder)?.draw_primitives(raw::<PrimitiveType>(primitive, "primitive")?, start, count, instances, base_instance)
+-            .map_err(e("draw"))?;
+-        Ok(true)
++        let primitive = raw::<PrimitiveType>(primitive, "primitive")?;
++        render_op(encoder, move |r| r.draw_primitives(primitive, start, count, instances, base_instance).map_err(e("draw")))
+     })
+ }
+ 
+@@ -3440,10 +3724,14 @@ pub extern "C" fn nmb_render_draw(encoder: *mut NmbEncoder, primitive: u64, star
+ pub extern "C" fn nmb_render_draw_indexed(encoder: *mut NmbEncoder, primitive: u64, count: u32, index_type: u64, indices: *mut NmbBuffer,
+                                           offset: u64, instances: u32, base_vertex: i32, base_instance: u32) -> bool {
+     guard(false, || {
+-        render(encoder)?.draw_indexed_primitives(raw::<PrimitiveType>(primitive, "primitive")?, count,
+-                                                 metal2vulkan_runtime::IndexBuffer { index_type: raw::<IndexType>(index_type, "index type")?, buffer: &*get(indices)?.0.live()?, offset }, instances,
+-                                                 base_vertex, base_instance).map_err(e("indexed draw"))?;
+-        Ok(true)
++        let primitive = raw::<PrimitiveType>(primitive, "primitive")?;
++        let index_type = raw::<IndexType>(index_type, "index type")?;
++        let buffer = (**get(indices)?.0.live()?).clone();
++        render_op(encoder, move |r| {
++            r.draw_indexed_primitives(primitive, count,
++                                      metal2vulkan_runtime::IndexBuffer { index_type, buffer: &buffer, offset }, instances,
++                                      base_vertex, base_instance).map_err(e("indexed draw"))
++        })
+     })
+ }
+ 
+@@ -3451,10 +3739,9 @@ pub extern "C" fn nmb_render_draw_indexed(encoder: *mut NmbEncoder, primitive: u
+ pub extern "C" fn nmb_render_draw_indirect(encoder: *mut NmbEncoder, primitive: u64, indirect: *mut NmbBuffer, indirect_offset: u64)
+                                            -> bool {
+     guard(false, || {
+-        render(encoder)?.draw_primitives_indirect(raw::<PrimitiveType>(primitive, "primitive")?,
+-                                                  &*get(indirect)?.0.live()?, indirect_offset)
+-            .map_err(e("indirect draw"))?;
+-        Ok(true)
++        let primitive = raw::<PrimitiveType>(primitive, "primitive")?;
++        let indirect = (**get(indirect)?.0.live()?).clone();
++        render_op(encoder, move |r| r.draw_primitives_indirect(primitive, &indirect, indirect_offset).map_err(e("indirect draw")))
+     })
+ }
+ 
+@@ -3463,19 +3750,18 @@ pub extern "C" fn nmb_render_draw_indirect(encoder: *mut NmbEncoder, primitive:
+ pub extern "C" fn nmb_render_draw_indexed_indirect(encoder: *mut NmbEncoder, primitive: u64, index_type: u64, indices: *mut NmbBuffer,
+                                                    index_offset: u64, indirect: *mut NmbBuffer, indirect_offset: u64) -> bool {
+     guard(false, || {
+-        let idx = get(indices)?.0.live()?;
+-        let ind = get(indirect)?.0.live()?;
+-        render(encoder)?.draw_indexed_primitives_indirect(
+-            raw::<PrimitiveType>(primitive, "primitive")?,
+-            metal2vulkan_runtime::IndexBuffer {
+-                index_type: raw::<IndexType>(index_type, "index type")?,
+-                buffer: &*idx,
+-                offset: index_offset,
+-            },
+-            &*ind,
+-            indirect_offset,
+-        ).map_err(e("indexed indirect draw"))?;
+-        Ok(true)
++        let primitive = raw::<PrimitiveType>(primitive, "primitive")?;
++        let index_type = raw::<IndexType>(index_type, "index type")?;
++        let idx = (**get(indices)?.0.live()?).clone();
++        let ind = (**get(indirect)?.0.live()?).clone();
++        render_op(encoder, move |r| {
++            r.draw_indexed_primitives_indirect(
++                primitive,
++                metal2vulkan_runtime::IndexBuffer { index_type, buffer: &idx, offset: index_offset },
++                &ind,
++                indirect_offset,
++            ).map_err(e("indexed indirect draw"))
++        })
+     })
+ }
+ 
+@@ -3484,16 +3770,16 @@ pub extern "C" fn nmb_render_draw_indexed_indirect(encoder: *mut NmbEncoder, pri
+ pub extern "C" fn nmb_render_set_tessellation_factor_buffer(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, offset: u64, instance_stride: u64)
+                                                             -> bool {
+     guard(false, || {
+-        let buffer = optional_buffer(buffer)?;
+-        render(encoder)?.set_tessellation_factor_buffer(buffer.as_deref().map(|buffer| &**buffer), offset, instance_stride).map_err(e("tessellation factor buffer"))?;
+-        Ok(true)
++        let buffer = optional_buffer(buffer)?.as_deref().map(|b| (**b).clone());
++        render_op(encoder, move |r| r.set_tessellation_factor_buffer(buffer.as_ref(), offset, instance_stride)
++            .map_err(e("tessellation factor buffer")))
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_tessellation_factor_scale(encoder: *mut NmbEncoder, scale: f32) -> bool {
+     guard(false, || {
+-        render(encoder)?;
++        encoder_tag(encoder)?;
+         Err(format!("upstream runtime does not implement tessellation factor scale ({scale})"))
+     })
+ }
+@@ -3511,18 +3797,20 @@ pub extern "C" fn nmb_render_draw_patches(encoder: *mut NmbEncoder, control_poin
+                                           _control_point_index_offset: u64, instances: u32, base_instance: u32, indirect: *mut NmbBuffer,
+                                           indirect_offset: u64) -> bool {
+     guard(false, || {
+-        let r = render(encoder)?;
+         let (patch_index, points, indirect) = (optional_buffer(patch_index)?, optional_buffer(control_point_index)?, optional_buffer(indirect)?);
+         if points.is_some() {
+             return Err("upstream runtime does not implement indexed control-point patch draws".into());
+         }
+-        let patch_index = patch_index.as_deref().map(|buffer| (&**buffer, patch_index_offset));
+-        let result = match indirect.as_deref() {
+-            None => r.draw_patches(control_points, patch_start, patch_count, patch_index, instances, base_instance),
+-            Some(indirect) => r.draw_patches_indirect(control_points, patch_index, indirect, indirect_offset),
+-        };
+-        result.map_err(e("patch draw"))?;
+-        Ok(true)
++        let patch_index = patch_index.as_deref().map(|b| ((**b).clone(), patch_index_offset));
++        let indirect = indirect.as_deref().map(|b| (**b).clone());
++        render_op(encoder, move |r| {
++            let patch_index = patch_index.as_ref().map(|(b, offset)| (b, *offset));
++            let result = match indirect.as_ref() {
++                None => r.draw_patches(control_points, patch_start, patch_count, patch_index, instances, base_instance),
++                Some(indirect) => r.draw_patches_indirect(control_points, patch_index, indirect, indirect_offset),
++            };
++            result.map_err(e("patch draw"))
++        })
+     })
+ }
+ 
+@@ -3530,17 +3818,18 @@ pub extern "C" fn nmb_render_draw_patches(encoder: *mut NmbEncoder, control_poin
+ pub extern "C" fn nmb_blit_copy_buffer(encoder: *mut NmbEncoder, source: *mut NmbBuffer, source_offset: u64, destination: *mut NmbBuffer,
+                                        destination_offset: u64, size: u64) -> bool {
+     guard(false, || {
+-        blit(encoder)?.copy_from_buffer_to_buffer(&*get(source)?.0.live()?, source_offset, &*get(destination)?.0.live()?, destination_offset, size)
+-            .map_err(e("buffer copy"))?;
+-        Ok(true)
++        let source = (**get(source)?.0.live()?).clone();
++        let destination = (**get(destination)?.0.live()?).clone();
++        blit_op(encoder, move |b| b.copy_from_buffer_to_buffer(&source, source_offset, &destination, destination_offset, size)
++            .map_err(e("buffer copy")))
+     })
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_blit_fill_buffer(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, start: u64, end: u64, value: u8) -> bool {
+     guard(false, || {
+-        blit(encoder)?.fill_buffer(&*get(buffer)?.0.live()?, start..end, value).map_err(e("fill"))?;
+-        Ok(true)
++        let buffer = (**get(buffer)?.0.live()?).clone();
++        blit_op(encoder, move |b| b.fill_buffer(&buffer, start..end, value).map_err(e("fill")))
+     })
+ }
+ 
+@@ -3560,14 +3849,16 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
      guard(false, || {
          let use_tag = get(encoder)?.command_buffer_id;
          let src = get(source)?.0.live()?;
 +        crate::rotation::refuse_direct(&src, "a blit copy of")?;
          src.refresh_ycbcr_for_use(use_tag)?;
          let dst = get(destination)?.0.live()?;
+-        blit(encoder)?.copy_from_texture(&*src,
+-            metal2vulkan_runtime::TexturePlace { slice: narrow(source_slice)?, level: narrow(source_level)?, origin: origin(source_origin)? },
+-            size(extent)?, &*dst,
+-            metal2vulkan_runtime::TexturePlace { slice: narrow(destination_slice)?, level: narrow(destination_level)?, origin: origin(destination_origin)? })
+-            .map_err(e("texture copy"))?;
+-        Ok(true)
 +        crate::rotation::refuse_direct(&dst, "a blit copy into")?;
-         blit(encoder)?.copy_from_texture(&*src,
-             metal2vulkan_runtime::TexturePlace { slice: narrow(source_slice)?, level: narrow(source_level)?, origin: origin(source_origin)? },
-             size(extent)?, &*dst,
-@@ -3587,8 +3695,10 @@ pub extern "C" fn nmb_blit_buffer_to_texture_options(encoder: *mut NmbEncoder, s
++        let src = (**src).clone();
++        let dst = (**dst).clone();
++        let source_place = metal2vulkan_runtime::TexturePlace { slice: narrow(source_slice)?, level: narrow(source_level)?, origin: origin(source_origin)? };
++        let destination_place = metal2vulkan_runtime::TexturePlace { slice: narrow(destination_slice)?, level: narrow(destination_level)?, origin: origin(destination_origin)? };
++        let extent = size(extent)?;
++        blit_op(encoder, move |b| b.copy_from_texture(&src, source_place, extent, &dst, destination_place).map_err(e("texture copy")))
+     })
+ }
+ 
+@@ -3587,12 +3878,15 @@ pub extern "C" fn nmb_blit_buffer_to_texture_options(encoder: *mut NmbEncoder, s
                                                       level: u64, destination_origin: *const u64, options: u64) -> bool {
      guard(false, || {
          let option = blit_option(options)?;
+-        blit(encoder)?.copy_from_buffer_with_options(&*get(source)?.0.live()?,
+-            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*get(destination)?.0.live()?,
+-            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? },
+-            option)
+-            .map_err(e("buffer to texture"))?;
+-        Ok(true)
 +        let target = get(destination)?.0.live()?;
 +        crate::rotation::refuse_direct(&target, "a blit into")?;
-         blit(encoder)?.copy_from_buffer_with_options(&*get(source)?.0.live()?,
--            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*get(destination)?.0.live()?,
-+            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*target,
-             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? },
-             option)
-             .map_err(e("buffer to texture"))?;
-@@ -3613,6 +3723,7 @@ pub extern "C" fn nmb_blit_texture_to_buffer_options(encoder: *mut NmbEncoder, s
++        let source = (**get(source)?.0.live()?).clone();
++        let target = (**target).clone();
++        let layout = metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image };
++        let extent = size(extent)?;
++        let place = metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? };
++        blit_op(encoder, move |b| b.copy_from_buffer_with_options(&source, layout, extent, &target, place, option)
++            .map_err(e("buffer to texture")))
+     })
+ }
+ 
+@@ -3613,13 +3907,15 @@ pub extern "C" fn nmb_blit_texture_to_buffer_options(encoder: *mut NmbEncoder, s
          let option = blit_option(options)?;
          let use_tag = get(encoder)?.command_buffer_id;
          let src = get(source)?.0.live()?;
 +        crate::rotation::refuse_direct(&src, "a blit out of")?;
          src.refresh_ycbcr_for_use(use_tag)?;
-         blit(encoder)?.copy_from_texture_to_buffer_with_options(&*src,
-             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
-@@ -3634,7 +3745,9 @@ pub extern "C" fn nmb_blit_texture_to_buffer(encoder: *mut NmbEncoder, source: *
+-        blit(encoder)?.copy_from_texture_to_buffer_with_options(&*src,
+-            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
+-            size(extent)?, &*get(destination)?.0.live()?, metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image },
+-            option)
+-            .map_err(e("texture to buffer"))?;
+-        Ok(true)
++        let src = (**src).clone();
++        let destination = (**get(destination)?.0.live()?).clone();
++        let place = metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? };
++        let extent = size(extent)?;
++        let layout = metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image };
++        blit_op(encoder, move |b| b.copy_from_texture_to_buffer_with_options(&src, place, extent, &destination, layout, option)
++            .map_err(e("texture to buffer")))
+     })
+ }
+ 
+@@ -3634,8 +3930,10 @@ pub extern "C" fn nmb_blit_texture_to_buffer(encoder: *mut NmbEncoder, source: *
  #[unsafe(no_mangle)]
  pub extern "C" fn nmb_blit_generate_mipmaps(encoder: *mut NmbEncoder, texture: *mut NmbTexture) -> bool {
      guard(false, || {
 -        blit(encoder)?.generate_mipmaps(&*get(texture)?.0.live()?).map_err(e("mipmaps"))?;
+-        Ok(true)
 +        let texture = get(texture)?.0.live()?;
 +        crate::rotation::refuse_direct(&texture, "mipmap generation on")?;
-+        blit(encoder)?.generate_mipmaps(&*texture).map_err(e("mipmaps"))?;
-         Ok(true)
++        let texture = (**texture).clone();
++        blit_op(encoder, move |b| b.generate_mipmaps(&texture).map_err(e("mipmaps")))
      })
  }
+ 
+@@ -3727,8 +4025,8 @@ pub extern "C" fn nmb_render_set_viewports(encoder: *mut NmbEncoder, values: *co
+         for (dst, chunk) in viewports[..count].iter_mut().zip(v.chunks_exact(6)) {
+             *dst = Viewport { origin_x: chunk[0], origin_y: chunk[1], width: chunk[2], height: chunk[3], znear: chunk[4], zfar: chunk[5] };
+         }
+-        render(encoder)?.set_viewports(&viewports[..count]).map_err(e("viewports"))?;
+-        Ok(true)
++        let viewports = viewports[..count].to_vec();
++        render_op(encoder, move |r| r.set_viewports(&viewports).map_err(e("viewports")))
+     })
+ }
+ #[unsafe(no_mangle)]
+@@ -3740,8 +4038,8 @@ pub extern "C" fn nmb_render_set_scissors(encoder: *mut NmbEncoder, values: *con
+         for (dst, chunk) in rects[..count].iter_mut().zip(v.chunks_exact(4)) {
+             *dst = scissor(chunk)?;
+         }
+-        render(encoder)?.set_scissor_rects(&rects[..count]).map_err(e("scissor rectangles"))?;
+-        Ok(true)
++        let rects = rects[..count].to_vec();
++        render_op(encoder, move |r| r.set_scissor_rects(&rects).map_err(e("scissor rectangles")))
+     })
+ }
+ 
+diff --git a/NativeMetalResources.rs b/NativeMetalResources.rs
+index 946a277..7a01173 100644
+--- a/NativeMetalResources.rs
++++ b/NativeMetalResources.rs
+@@ -67,6 +67,16 @@ impl PurgeableState {
+     }
+ }
+ 
++/// A live surface generation source `nmb_buffer_set_surface_seed_source` registered (e.g.
++/// `IOSurfaceGetSeed` with its `IOSurfaceRef`), kept so the rotation shadow can ask whether the
++/// plane was touched from outside between two command buffers. The context is an integer to keep
++/// the buffer `Send`; the frontend's contract keeps it valid until the import is released.
++#[derive(Clone, Copy)]
++struct SurfaceSeedSource {
++    seed: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
++    context: usize,
++}
++
+ #[derive(Clone)]
+ pub struct Buffer {
+     raw: rt::Buffer,
+@@ -78,6 +88,7 @@ pub struct Buffer {
+     imported_pointer: Option<usize>,
+     lease: Option<Arc<crate::heap::Lease>>,
+     pub(crate) ownership: Arc<crate::ownership::Ownership>,
++    surface_seed: Arc<Mutex<Option<SurfaceSeedSource>>>,
+ }
+ 
+ impl Deref for Buffer {
+@@ -103,6 +114,7 @@ impl Buffer {
+             imported_pointer: None,
+             ownership: crate::ownership::Ownership::new(vec![lease.clone()]),
+             lease: Some(lease),
++            surface_seed: Arc::new(Mutex::new(None)),
+         }
+     }
+     pub fn make_aliasable(&self) -> Result<(), String> {
+@@ -165,6 +177,7 @@ impl Buffer {
+             imported_pointer: None,
+             ownership: crate::ownership::Ownership::new(placements.into_iter().map(|p| p as crate::ownership::Owner).collect()),
+             lease: None,
++            surface_seed: Arc::new(Mutex::new(None)),
+         };
+         if let Some(bytes) = bytes {
+             if options.storage_mode() == StorageMode::Private {
+@@ -352,6 +365,7 @@ impl Buffer {
+             imported_pointer: Some(pointer.as_ptr() as usize),
+             ownership: crate::ownership::Ownership::new(vec![]),
+             lease: None,
++            surface_seed: Arc::new(Mutex::new(None)),
+         })
+     }
+ 
+@@ -372,10 +386,24 @@ impl Buffer {
+         seed_fn: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
+         context: *const std::ffi::c_void,
+     ) {
++        *self.surface_seed.lock().unwrap_or_else(|e| e.into_inner()) =
++            Some(SurfaceSeedSource { seed: seed_fn, context: context as usize });
+         // SAFETY: forwarded to runtime with the same contract.
+         unsafe { self.raw.set_surface_seed_source(seed_fn, context) }
+     }
+ 
++    /// The current live surface seed (`IOSurfaceGetSeed`), or `None` where no seed source was
++    /// registered or the surface reports 0 (no reliable generation). The rotation shadow treats
++    /// `None` as "cannot prove the plane is unchanged" and never skips a load on it.
++    pub fn surface_seed(&self) -> Option<u32> {
++        let source = *self.surface_seed.lock().unwrap_or_else(|e| e.into_inner());
++        let source = source?;
++        // SAFETY: the frontend guarantees `context` outlives the import's release callback, which
++        // is the last time this buffer (and its clones) can be used.
++        let seed = unsafe { (source.seed)(source.context as *const std::ffi::c_void) };
++        (seed != 0).then_some(seed)
++    }
++
+     pub fn resource_options(&self) -> ResourceOptions {
+         self.options
+     }
 diff --git a/NativeMetalRotation.rs b/NativeMetalRotation.rs
 new file mode 100644
-index 0000000..aa685a4
+index 0000000..fafc551
 --- /dev/null
 +++ b/NativeMetalRotation.rs
-@@ -0,0 +1,1204 @@
+@@ -0,0 +1,1460 @@
 +// SPDX-License-Identifier: MIT
 +//! Rotated `framebufferOnly` IOSurface textures: the plane a turn stores, over a logical shadow.
 +//!
@@ -286,10 +1368,10 @@ index 0000000..aa685a4
 +//! - `rotate_in` runs on the command buffer before a pass that loads the attachment;
 +//! - `rotate_out` runs after the last pass that stores it, before the commit.
 +//!
-+//! The compute kernels dispatch `rotate_in` over the logical shadow `(width, height)` and gather
-+//! the plane; `rotate_out` is dispatched over the physical plane `(plane_w, plane_h)` and samples
-+//! the shadow at the inverse-mapped logical `(x, y)`, so its plane writes are contiguous along
-+//! `sx` (100% coalesced) instead of strided by the row pitch.
++//! The F32 graphics passes cover the logical shadow `(width, height)` for `rotate_in` and the
++//! physical plane `(plane_w, plane_h)` for `rotate_out`; `rotate_out` samples the shadow at the
++//! inverse-mapped logical `(x, y)` in 64 px scissored strips. The word (`U32`) compute kernels
++//! dispatch over the same grids and write the plane buffer in contiguous `sx` words.
 +//!
 +//! Both directions use the coordinate rule Apple's own Metal was measured to use, which the
 +//! conformance recordings `rotated-planes-*` fix texel for texel (`_work/modules/gpu/scripts/
@@ -323,18 +1405,24 @@ index 0000000..aa685a4
 +//! `PIXEL_FORMAT_VIEW` (`texture::view_formats`): the image then lists every 4-byte format of its
 +//! class. Formats for which neither path is exact are refused with the reason.
 +//!
-+//! The common unorm F32 path is entirely graphics: both transfers are full-screen **graphics**
-+//! passes (`rotate_in_vertex` with `rotate_in_fragment_f32` or `rotate_out_fragment_f32`) that
-+//! sample a 2D `texture2d<float, read>` through TPL1 and let the RB write the render target.
-+//! `rotate_in` samples the physical plane texture over the IOSurface and writes the logical
-+//! shadow; `rotate_out` samples the shadow and renders into the physical plane texture, so the
-+//! IOSurface is written by the RB with no compute dispatch and no 3D<->compute pipeline drain.
-+//! The shadow stays a pure `RenderTarget | ShaderRead` image: A650 Turnip disables UBWC for
-+//! `VK_IMAGE_USAGE_STORAGE_BIT` images (`ubwc_possible`), so this is what lets a Clear/DontCare
-+//! frame's shadow stay UBWC-compressed. The word (`u32`) path is only for sRGB and 10-bit
-+//! formats, whose `PIXEL_FORMAT_VIEW` mutable-format list already disables UBWC on A650; it keeps
-+//! the compute transfer (and its `SHADER_WRITE` shadow) unchanged. `BGRA8Unorm` therefore
-+//! deliberately stays on the F32 path rather than an `R32Uint` view.
++//! The common unorm F32 path moves both ways through the **graphics** pipeline: `rotate_in`
++//! (`rotate_in_vertex` with `rotate_in_fragment_f32`) samples the physical plane texture over the
++//! IOSurface through TPL1 and writes the logical shadow render target, and `rotate_out`
++//! (`rotate_in_vertex` with `rotate_out_fragment_f32`) samples the logical shadow and renders
++//! into the physical plane texture over the IOSurface. The `rotate_out` draw is split into 64 px
++//! vertical strips (`STORE_STRIP_W`): 1600 px gives 25 draws, which clears Turnip's
++//! `drawcall_count < 5` SYSMEM fallback and lets the driver keep GMEM tile writes, while each
++//! 64 px strip only touches four UBWC macrotiles (16 KiB) of the shadow, so it stays inside the
++//! Adreno 650 TPL1 L1 instead of streaming 100 macrotiles (400 KiB) per scan. Both ends keep the
++//! shadow a pure `RenderTarget | ShaderRead` image: no compute, no LDS, no barrier, and no
++//! `SHADER_WRITE`/`PIXEL_FORMAT_VIEW`; A650 Turnip disables UBWC for
++//! `VK_IMAGE_USAGE_STORAGE_BIT` images (`ubwc_possible`), so a Clear/DontCare frame's shadow stays
++//! UBWC-compressed. The word (`u32`) path is only for sRGB and 10-bit formats, whose
++//! `PIXEL_FORMAT_VIEW` mutable-format list already disables UBWC on A650; its `rotate_in_u32` is
++//! a compute write through the `R32Uint` view, and its `rotate_out_u32` is the physical-scan
++//! compute kernel. `BGRA8Unorm` therefore deliberately stays on the F32 path rather than an
++//! `R32Uint` view. The `rotate_out_lds_*` kernels remain in `rotate_convert.ll` only for future
++//! research; the display chain never touches LDS/barrier compute.
 +//!
 +//! A rotated texture refuses what would bypass the shadow: `getBytes:`, `replaceRegion:`, blit
 +//! copies and views of another pixel format or range (NativeMetalObjects refuses those at the
@@ -381,6 +1469,11 @@ index 0000000..aa685a4
 +
 +/// Threads a dispatch covers, a tile of the dispatched frame (logical for load, physical for store).
 +const THREADS: [u32; 3] = [16, 16, 1];
++
++/// The width of one vertical strip of the F32 `rotate_out` draw. 1600 px is 25 draws (>= Turnip's
++/// GMEM threshold of 5 draws), and each 64 px strip spans only four UBWC macrotiles of the shadow
++/// (16 KiB), so the TPL1 L1 stays warm across the strip instead of scanning 100 macrotiles.
++const STORE_STRIP_W: u32 = 64;
 +
 +/// The direction of a transfer: the pass is about to load the plane, or has just stored it.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -477,9 +1570,36 @@ index 0000000..aa685a4
 +        self.shadow.descriptor().pixel_format
 +    }
 +
-+    /// The physical-orientation `(plane_w x plane_h)` texture over `self.buffer`. On the unorm F32
-+    /// path `rotate_in` samples it and `rotate_out` renders into it (`RENDER_TARGET | SHADER_READ`);
-+    /// the word path only samples it and keeps its compute transfer (`SHADER_READ`). Because
++    /// The live surface seed of this plane's IOSurface, or `None` when the frontend registered no
++    /// seed callback or the surface reports 0.
++    pub fn surface_seed(&self) -> Option<u32> {
++        self.buffer.surface_seed()
++    }
++
++    /// Whether the shadow mirrors the plane at the surface's current seed, so a `Load` can skip
++    /// `rotate_in`. A stale or unreadable seed clears the cross-CB proof and answers false.
++    pub fn may_skip_load(&self) -> bool {
++        let seed = self.surface_seed();
++        self.sync.lock().unwrap_or_else(|e| e.into_inner()).may_skip(seed)
++    }
++
++    /// Any pass touching the shadow (or a load about to run) ends the proof until the next
++    /// `rotate_out` writes the shadow back.
++    pub fn invalidate_sync(&self) {
++        self.sync.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
++    }
++
++    /// Records the shadow as equal to the plane after `rotate_out` was encoded, under the live
++    /// surface seed. A missing or zero seed leaves the proof cleared.
++    pub fn record_store(&self) {
++        let seed = self.surface_seed();
++        self.sync.lock().unwrap_or_else(|e| e.into_inner()).record_store(seed);
++    }
++
++    /// The physical-orientation `(plane_w x plane_h)` texture over `self.buffer`. On the F32 path
++    /// `rotate_in` samples it and `rotate_out` renders into it (`RENDER_TARGET | SHADER_READ`); on
++    /// the word path `rotate_in` only samples it (`SHADER_READ`) and `rotate_out_u32` writes the
++    /// plane buffer directly. Because
 +    /// `bytes_per_row >= plane_w * 4`, runtime v2's `Buffer::new_texture` accepts it directly
 +    /// (`Form::InPlace` zero-copy linear 2D image, or `Form::Copied` which synchronizes both ways).
 +    pub fn physical_texture(&self) -> Result<rt::Texture, String> {
@@ -571,6 +1691,57 @@ index 0000000..aa685a4
 +    /// lazily on first transfer or shader bind so textures that are only rendered into allocate
 +    /// nothing extra.
 +    physical: Mutex<Option<(rt::Texture, Owner)>>,
++    /// Cross-command-buffer mirror state: whether the logical shadow still holds the plane's
++    /// current texels, and the surface seed it was last written back under. Protected because a
++    /// plane binding is shared through the cache and may move between threads; see `ShadowSync`.
++    sync: Mutex<ShadowSync>,
++}
++
++/// Whether a `rotate_out` made the logical shadow equal to the surface plane, and under which
++/// live surface seed (`IOSurfaceGetSeed`). Set only after a successful `rotate_out` with a
++/// reliable nonzero seed, cleared whenever a pass touches the shadow or a load runs. `may_skip`
++/// proves a `LoadAction::Load` needs no `rotate_in`: the shadow already mirrors the plane and the
++/// plane's seed is unchanged (no CPU or other process touched the IOSurface since).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct ShadowSync {
++    valid: bool,
++    synced_seed: Option<u32>,
++}
++
++impl ShadowSync {
++    /// The shadow now mirrors the plane, written back under `seed`; a missing or zero seed is
++    /// not a proof and clears the flag (conservative: the next load runs `rotate_in`).
++    pub fn record_store(&mut self, seed: Option<u32>) {
++        match seed {
++            Some(seed) if seed != 0 => { self.valid = true; self.synced_seed = Some(seed); }
++            _ => self.invalidate(),
++        }
++    }
++
++    /// No longer proof that shadow and plane agree (a pass wrote the shadow, or a load is about
++    /// to run), so the next command buffer's `Load` must call `rotate_in`.
++    pub fn invalidate(&mut self) {
++        self.valid = false;
++        self.synced_seed = None;
++    }
++
++    /// Whether a cross-command-buffer `Load` may skip `rotate_in`: the last `rotate_out` left the
++    /// shadow mirroring the plane and the live seed is still the one recorded then. A mismatch
++    /// clears the flag, because the plane was changed from outside the bridge and `rotate_in`
++    /// must read it again.
++    pub fn may_skip(&mut self, seed: Option<u32>) -> bool {
++        if self.valid && seed.is_some() && seed == self.synced_seed && seed != Some(0) {
++            true
++        } else {
++            self.invalidate();
++            false
++        }
++    }
++
++    #[cfg(test)]
++    pub(crate) fn is_valid(&self) -> bool {
++        self.valid
++    }
 +}
 +
 +/// The shadows this process keeps, most recently used last. The strong table is a bounded LRU
@@ -676,10 +1847,11 @@ index 0000000..aa685a4
 +    load_f32_render_bgra: RenderPipelineState,
 +    load_f32_render_rgba: RenderPipelineState,
 +    /// `rotate_out` for the unorm F32 path: a graphics pass sampling the shadow and rendering
-+    /// into the physical plane texture over the IOSurface.
++    /// into the physical plane texture over the IOSurface, split into 64 px scissored strips.
 +    store_f32_render_bgra: RenderPipelineState,
 +    store_f32_render_rgba: RenderPipelineState,
 +    load_u32: ComputePipelineState,
++    /// `rotate_out` for the word path: the physical-scan compute kernel moving raw 32-bit words.
 +    store_u32: ComputePipelineState,
 +}
 +
@@ -747,9 +1919,16 @@ index 0000000..aa685a4
 +}
 +
 +/// One command buffer's rotated attachments: which planes it loaded, and which it stores.
-+#[derive(Default)]
-+pub struct CommandState {
-+    spans: Vec<(PlaneKey, Arc<PlaneBinding>, Span)>,
++/// Generic over the handle kept per span so the flush state machine can be tested without a
++/// Vulkan device (the bridge holds `Arc<PlaneBinding>`).
++pub struct CommandState<B = Arc<PlaneBinding>> {
++    spans: Vec<(PlaneKey, B, Span)>,
++}
++
++impl<B> Default for CommandState<B> {
++    fn default() -> Self {
++        CommandState { spans: Vec::new() }
++    }
 +}
 +
 +#[derive(Clone, Copy, Default)]
@@ -760,19 +1939,26 @@ index 0000000..aa685a4
 +    dirty_plane: bool,
 +}
 +
-+impl CommandState {
-+    /// Notes that `binding` is a colour attachment of a pass that loads (`load`) and stores
-+    /// (`store`) it, and answers whether the plane has to be read into the shadow first.
-+    pub fn note(&mut self, binding: &Arc<PlaneBinding>, load: rt::LoadAction, store: rt::StoreAction) -> bool {
-+        let at = match self.spans.iter().position(|(key, _, _)| *key == binding.key) {
++impl<B: Clone> CommandState<B> {
++    fn span_mut(&mut self, key: PlaneKey, binding: B) -> &mut Span {
++        let at = match self.spans.iter().position(|(known, _, _)| *known == key) {
 +            Some(at) => at,
 +            None => {
-+                self.spans.push((binding.key, Arc::clone(binding), Span::default()));
++                self.spans.push((key, binding, Span::default()));
 +                self.spans.len() - 1
 +            }
 +        };
-+        let span = &mut self.spans[at].2;
-+        let read_in = load == rt::LoadAction::Load && !span.loaded;
++        &mut self.spans[at].2
++    }
++
++    /// Notes that `key` is a colour attachment of a pass that loads (`load`) and stores
++    /// (`store`) it, and answers whether the plane has to be read into the shadow first.
++    /// `skip_load` is the cross-command-buffer proof (shadow mirrors plane at the current seed):
++    /// it only suppresses the read when this command buffer has not loaded the shadow yet.
++    pub fn note_with(&mut self, key: PlaneKey, binding: B, load: rt::LoadAction, store: rt::StoreAction,
++                     skip_load: bool) -> bool {
++        let span = self.span_mut(key, binding);
++        let read_in = load == rt::LoadAction::Load && !span.loaded && !skip_load;
 +        // A clear or a don't-care starts the shadow from nothing the plane holds, so the plane is
 +        // not read; either way the shadow is what the pass then reads and writes.
 +        span.loaded = true;
@@ -782,23 +1968,27 @@ index 0000000..aa685a4
 +        read_in
 +    }
 +
++    /// Whether any plane outside `exclude` has a write-back pending. The encoder layer asks this
++    /// when opening an encoder: with no such plane nothing can need a flush, so the encoder opens
++    /// eagerly as before; with one, the encoder defers opening until it knows which rotated
++    /// textures the pass actually binds.
++    pub fn has_dirty_except(&self, exclude: &[PlaneKey]) -> bool {
++        self.spans.iter().any(|(key, _, span)| span.dirty_plane && !exclude.contains(key))
++    }
++
 +    /// Flushes every plane whose shadow was written by an earlier pass in this command buffer and
-+    /// is NOT a colour attachment of the pass about to begin (`exclude`). Keeps `span.loaded` true
-+    /// because the logical shadow itself stays intact for any later pass on the same attachment.
-+    /// This guarantees that an intermediate pass (such as QuartzCore's `CA::OGL::capture_backdrop`
-+    /// sampling `physical_texture()`) sees up-to-date physical-plane texels without adding extra
-+    /// flushes to consecutive passes on the same rotated target.
-+    /// This flush stays at the pass boundary on purpose. Metal binds samplers only after the
-+    /// render encoder is open (`setFragmentTexture:` / `useResource:`), and the runtime refuses a
-+    /// compute encoder while a render pass is open, so a flush cannot be deferred to the bind; and
-+    /// nothing in a pass descriptor says whether its shaders will sample the plane. Skipping the
-+    /// flush would let `CA::OGL::capture_backdrop` read the previous frame's physical texels.
-+    pub fn take_dirty_except(&mut self, exclude: &[PlaneKey]) -> Vec<Arc<PlaneBinding>> {
++    /// is among `bound` (the rotated textures the encoder actually binds as shader resources).
++    /// Keeps `span.loaded` true because the logical shadow itself stays intact for any later pass
++    /// on the same attachment. This is what makes an intermediate pass (such as QuartzCore's
++    /// `CA::OGL::capture_backdrop` sampling `physical_texture()`) see up-to-date physical-plane
++    /// texels without flushing for a pass that never binds the rotated texture: an offscreen
++    /// mask/shadow/group pass runs no `rotate_out` at all.
++    pub fn take_dirty_among(&mut self, bound: &[PlaneKey]) -> Vec<B> {
 +        let mut flushed = Vec::new();
 +        for (key, binding, span) in &mut self.spans {
-+            if span.dirty_plane && !exclude.contains(key) {
++            if span.dirty_plane && bound.contains(key) {
 +                span.dirty_plane = false;
-+                flushed.push(Arc::clone(binding));
++                flushed.push(binding.clone());
 +            }
 +        }
 +        flushed
@@ -806,9 +1996,25 @@ index 0000000..aa685a4
 +
 +    /// The planes still dirty at commit time, whose texels are written back before submission, and
 +    /// this command buffer's record of them.
-+    pub fn take_stores(&mut self) -> Vec<Arc<PlaneBinding>> {
++    pub fn take_stores(&mut self) -> Vec<B> {
 +        let spans = std::mem::take(&mut self.spans);
 +        spans.into_iter().filter(|(_, _, span)| span.dirty_plane).map(|(_, binding, _)| binding).collect()
++    }
++}
++
++impl CommandState<Arc<PlaneBinding>> {
++    /// Notes that `binding` is a colour attachment of a pass that loads (`load`) and stores
++    /// (`store`) it, and answers whether the plane has to be read into the shadow first. A
++    /// `Load` may skip `rotate_in` across command buffers when the last `rotate_out` left the
++    /// shadow mirroring the plane and the surface seed is unchanged (`may_skip_load`); a stale
++    /// seed or an unreadable one clears that proof and answers false. Any pass touching the
++    /// shadow ends the proof until the next `rotate_out` writes it back.
++    pub fn note(&mut self, binding: &Arc<PlaneBinding>, load: rt::LoadAction, store: rt::StoreAction) -> bool {
++        let key = binding.key;
++        let loaded = self.spans.iter().find(|(known, _, _)| *known == key).is_some_and(|(_, _, span)| span.loaded);
++        let skip = load == rt::LoadAction::Load && !loaded && binding.may_skip_load();
++        binding.invalidate_sync();
++        self.note_with(key, Arc::clone(binding), load, store, skip)
 +    }
 +}
 +
@@ -937,10 +2143,11 @@ index 0000000..aa685a4
 +    drop(evicted);
 +}
 +
-+/// The shadow's usage. The common unorm F32 path needs no `SHADER_WRITE`: its `rotate_in` is a
-+/// graphics pass, so A650 Turnip can keep the shadow UBWC-compressed. The word path still moves
-+/// texels through its `R32Uint` view with a compute kernel, and its mutable format list already
-+/// rules UBWC out on A650.
++/// The shadow's usage. The common unorm F32 path needs no `SHADER_WRITE`: its `rotate_in` and
++/// `rotate_out` are graphics passes (the store samples the shadow read-only through TPL1), so A650
++/// Turnip can keep the shadow UBWC-compressed. The word path still moves texels into the shadow
++/// through its `R32Uint` view with the `rotate_in_u32` compute kernel, and its mutable format
++/// list already rules UBWC out on A650.
 +fn shadow_usage(path: Path) -> TextureUsage {
 +    let mut usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
 +    if path == Path::U32 {
@@ -950,8 +2157,9 @@ index 0000000..aa685a4
 +}
 +
 +/// The physical plane texture's usage. The common unorm F32 path samples it in `rotate_in` and
-+/// renders `rotate_out` into it, so it takes `RENDER_TARGET | SHADER_READ`. The word path keeps
-+/// `SHADER_READ`: its formats are the sRGB/10-bit spellings and its transfer stays compute.
++/// renders `rotate_out` into it (64 px strips), so it takes `RENDER_TARGET | SHADER_READ`. The
++/// word path keeps `SHADER_READ`: its formats are the sRGB/10-bit spellings and its transfer
++/// stays compute.
 +fn physical_usage(path: Path) -> TextureUsage {
 +    match path {
 +        Path::F32 { .. } => TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ,
@@ -1003,6 +2211,7 @@ index 0000000..aa685a4
 +        key, layout, buffer: buffer.clone(), shadow, bound, backing_size,
 +        ownership: Ownership::new(owners), path,
 +        physical: Mutex::new(None),
++        sync: Mutex::new(ShadowSync::default()),
 +    })
 +}
 +
@@ -1034,6 +2243,20 @@ index 0000000..aa685a4
 +    }
 +}
 +
++/// The vertical strips of the F32 `rotate_out` draw: `(x, width)` pairs that partition
++/// `[0, plane_w)` into `STORE_STRIP_W` (64 px) columns with no gap and no overlap; only the last
++/// strip may be narrower. A 1600 px plane is 25 draws.
++pub fn store_strips(plane_w: u32) -> Vec<(u32, u32)> {
++    let mut strips = Vec::new();
++    let mut x = 0u32;
++    while x < plane_w {
++        let w = (plane_w - x).min(STORE_STRIP_W);
++        strips.push((x, w));
++        x += w;
++    }
++    strips
++}
++
 +/// Encodes one transfer of `binding` on `command_buffer`: `rotate_in` before a loading pass, or
 +/// `rotate_out` after the last storing one.
 +pub fn encode(device: &rt::Device, command_buffer: &rt::CommandBuffer, binding: &Arc<PlaneBinding>,
@@ -1047,7 +2270,8 @@ index 0000000..aa685a4
 +        };
 +    }
 +    // The word path keeps its compute transfer: its `rotate_in` writes the shadow's `R32Uint`
-+    // view and its `rotate_out` reads that view and writes the plane buffer.
++    // view and its `rotate_out` reads that view and writes the plane buffer (physical-scan
++    // `rotate_out_u32`, never the LDS/barrier kernels).
 +    let pipeline = kernels.compute(direction, binding.path);
 +    let mut encoder = command_buffer.compute_command_encoder(rt::DispatchType::Serial)
 +        .map_err(|e| format!("rotation compute encoder: {e:?}"))?;
@@ -1059,6 +2283,19 @@ index 0000000..aa685a4
 +    encoder.dispatch_threads(dispatch_grid(direction, &binding.layout), THREADS)
 +        .map_err(|e| format!("rotation dispatch: {e:?}"))?;
 +    encoder.end_encoding();
++    Ok(())
++}
++
++/// Encodes a shadow-to-plane `rotate_out` and then records the cross-command-buffer proof that
++/// the shadow mirrors the plane at the surface's current seed (so a later command buffer's
++/// `Load` may skip `rotate_in`). The proof is recorded at encode time; external writers bump
++/// `IOSurfaceGetSeed` and invalidate it before the next load, and a missing/zero seed never
++/// records one.
++pub fn encode_store(device: &rt::Device, command_buffer: &rt::CommandBuffer, binding: &Arc<PlaneBinding>,
++                    owners: &Mutex<Vec<Owner>>) -> Result<(), String> {
++    encode(device, command_buffer, binding, Direction::Store)?;
++    binding.record_store();
++    keep(binding, owners);
 +    Ok(())
 +}
 +
@@ -1091,10 +2328,12 @@ index 0000000..aa685a4
 +    Ok(())
 +}
 +
-+/// `rotate_out` for the unorm F32 path as a full-screen graphics pass into the physical plane
-+/// texture over the IOSurface. The fragment shader samples the logical shadow through TPL1 at
-+/// the inverse-mapped coordinate and the RB writes the linear surface directly: no
-+/// compute dispatch, so no 3D<->compute pipeline drain between render passes.
++/// `rotate_out` for the unorm F32 path as a 64 px striped graphics pass into the physical plane
++/// texture over the IOSurface. Each strip sets a scissor on `[x, x + w) x [0, plane_h)` and draws
++/// the same full-screen triangle: 25 draws for 1600 px clears Turnip's `drawcall_count < 5`
++/// SYSMEM fallback (GMEM tile writes stay on), while each strip samples only four UBWC macrotiles
++/// of the logical shadow (16 KiB), which stays in the Adreno 650 TPL1 L1. No compute, no LDS, no
++/// barrier; the shadow stays `RENDER_TARGET | SHADER_READ` (UBWC-compressed).
 +fn encode_store_render(command_buffer: &rt::CommandBuffer, pipeline: &RenderPipelineState,
 +                       binding: &Arc<PlaneBinding>, physical: &rt::Texture) -> Result<(), String> {
 +    let mut pass = rt::RenderPassDescriptor::default();
@@ -1115,8 +2354,16 @@ index 0000000..aa685a4
 +        width: f64::from(binding.layout.plane_w), height: f64::from(binding.layout.plane_h),
 +        znear: 0.0, zfar: 1.0,
 +    }).map_err(|e| format!("rotation store viewport: {e:?}"))?;
-+    encoder.draw_primitives(rt::PrimitiveType::Triangle, 0, 3, 1, 0)
-+        .map_err(|e| format!("rotation store draw: {e:?}"))?;
++    for (x, w) in store_strips(binding.layout.plane_w) {
++        encoder.set_scissor_rect(rt::ScissorRect {
++            x: u64::from(x),
++            y: 0,
++            width: u64::from(w),
++            height: u64::from(binding.layout.plane_h),
++        });
++        encoder.draw_primitives(rt::PrimitiveType::Triangle, 0, 3, 1, 0)
++            .map_err(|e| format!("rotation store draw: {e:?}"))?;
++    }
 +    encoder.end_encoding();
 +    Ok(())
 +}
@@ -1179,8 +2426,8 @@ index 0000000..aa685a4
 +
 +    #[test]
 +    fn store_dispatches_the_physical_plane_and_load_the_logical_frame() {
-+        // `rotate_out` must scan the plane so its plane writes coalesce along sx; `rotate_in`
-+        // keeps the logical grid (rot 4's transpose load relies on it).
++        // `rotate_in` keeps the logical grid (rot 4's transpose load relies on it); `rotate_out`
++        // scans the physical plane so the word path's compute kernel writes coalesced sx words.
 +        for (rotation, plane) in [(1, (2048, 2732)), (2, (2732, 2048)), (3, (2048, 2732)), (4, (2048, 2732))] {
 +            let layout = PlaneLayout { width: 2732, height: 2048, plane_w: plane.0, plane_h: plane.1,
 +                                       row_words: 1600, base_word: 3, rotation, flags: 1 };
@@ -1191,6 +2438,42 @@ index 0000000..aa685a4
 +                           "rotation {rotation} store is the physical plane, not the logical frame");
 +            }
 +        }
++    }
++
++    #[test]
++    fn store_strips_cover_the_plane_without_gaps_or_overlap() {
++        // 1600 = 25 x 64 exactly (25 draws clears Turnip's `drawcall_count < 5` SYSMEM fallback).
++        let wide = store_strips(1600);
++        assert_eq!(wide.len(), 25, "1600 px is 25 draws");
++        assert_eq!(wide.first(), Some(&(0, 64)));
++        assert_eq!(wide.last(), Some(&(1536, 64)));
++        // Non-multiple of 64: 42 full 64 px strips plus a 44 px tail (2732 = 42*64 + 44).
++        let tail = store_strips(2732);
++        assert_eq!(tail.len(), 43);
++        assert_eq!(tail.last(), Some(&(2688, 44)));
++        assert_eq!(*tail.last().unwrap(), (2688u32, 44u32));
++        for strips in [&wide, &tail, &store_strips(1600), &store_strips(1), &store_strips(63),
++                       &store_strips(64), &store_strips(65), &store_strips(0)] {
++            let mut next = 0u32;
++            for &(x, w) in strips.iter() {
++                assert_eq!(x, next, "strips must be contiguous from 0");
++                assert!(w >= 1 && w <= STORE_STRIP_W, "strip width {w} out of range");
++                if x + w < strips.last().map_or(0, |&(lx, lw)| lx + lw) {
++                    assert_eq!(w, STORE_STRIP_W, "only the last strip may be short");
++                }
++                next += w;
++            }
++            let plane_w = strips.last().map_or(0, |&(x, w)| x + w);
++            assert_eq!(next, plane_w, "strips must cover [0, plane_w) with no gap");
++            assert_eq!(strips.len() as u32, plane_w.div_ceil(STORE_STRIP_W),
++                       "one strip per 64 px column");
++        }
++        // 1 px width: exactly one strip covering that pixel.
++        assert_eq!(store_strips(1), vec![(0, 1)]);
++        // A 64 px exact multiple ends on a full strip, never an empty tail.
++        assert_eq!(store_strips(64), vec![(0, 64)]);
++        assert_eq!(store_strips(65), vec![(0, 64), (64, 1)]);
++        assert!(store_strips(0).is_empty());
 +    }
 +
 +    #[test]
@@ -1269,7 +2552,7 @@ index 0000000..aa685a4
 +    }
 +
 +    #[test]
-+    fn f32_transfers_are_graphics_both_ways_and_u32_keeps_its_compute_path() {
++    fn f32_load_and_store_are_graphics_and_the_word_path_stays_compute() {
 +        for path in [Path::F32 { bgra: true }, Path::F32 { bgra: false }] {
 +            assert!(uses_graphics(Direction::Load, path), "{path:?}: rotate_in samples the physical plane texture");
 +            assert!(uses_graphics(Direction::Store, path), "{path:?}: rotate_out renders the physical plane texture");
@@ -1279,17 +2562,19 @@ index 0000000..aa685a4
 +    }
 +
 +    #[test]
-+    fn physical_plane_is_a_render_target_only_for_f32() {
++    fn physical_plane_is_a_render_target_for_f32_and_sampled_for_u32() {
 +        for path in [Path::F32 { bgra: true }, Path::F32 { bgra: false }] {
 +            let usage = physical_usage(path);
-+            assert!(usage.contains(TextureUsage::RENDER_TARGET), "{path:?}: rotate_out is a graphics pass");
 +            assert!(usage.contains(TextureUsage::SHADER_READ), "{path:?}: rotate_in samples the plane");
-+            assert!(!usage.contains(TextureUsage::SHADER_WRITE), "{path:?}: no compute touches the plane");
++            assert!(usage.contains(TextureUsage::RENDER_TARGET), "{path:?}: rotate_out renders the plane");
++            assert!(!usage.contains(TextureUsage::SHADER_WRITE), "{path:?}: no compute writes the plane image");
 +            assert!(!usage.contains(TextureUsage::PIXEL_FORMAT_VIEW), "{path:?}");
 +        }
 +        let word = physical_usage(Path::U32);
 +        assert!(word.contains(TextureUsage::SHADER_READ));
-+        assert!(!word.contains(TextureUsage::RENDER_TARGET));
++        assert!(!word.contains(TextureUsage::RENDER_TARGET), "the word path writes the plane buffer directly");
++        assert!(!word.contains(TextureUsage::SHADER_WRITE));
++        assert!(!word.contains(TextureUsage::PIXEL_FORMAT_VIEW));
 +    }
 +
 +    /// A value that counts its drops: what the strong pool must release, and *when*, for the
@@ -1449,27 +2734,80 @@ index 0000000..aa685a4
 +        drop(live);
 +    }
 +
++    fn test_key(id: u8) -> PlaneKey {
++        PlaneKey { device: 1, buffer: 2, offset: u64::from(id), row_bytes: 4, width: 16, height: 16,
++                   format: 0, rotation: 1 }
++    }
++
 +    #[test]
-+    fn dirty_flush_state_machine_coalesces_passes_and_flushes_before_backdrop() {
-+        let mut span = Span::default();
-+        // Pass 1 (Clear + Store on rotated target): no rotate_in, marks loaded + dirty_plane.
-+        let load1 = rt::LoadAction::Clear == rt::LoadAction::Load && !span.loaded;
-+        span.loaded = true;
-+        span.dirty_plane = true;
-+        assert!(!load1);
-+        assert!(span.dirty_plane);
-+        // Pass 2 (backdrop pass targeting another texture): flushes plane, keeps shadow loaded.
-+        assert!(span.dirty_plane);
-+        span.dirty_plane = false;
-+        assert!(span.loaded);
-+        // Pass 3 (second backdrop pass): dirty_plane is already false -> no redundant flush.
-+        assert!(!span.dirty_plane);
-+        // Pass 4 (Load + Store back onto rotated target): shadow still loaded -> no rotate_in!
-+        let load4 = rt::LoadAction::Load == rt::LoadAction::Load && !span.loaded;
-+        assert!(!load4);
-+        span.dirty_plane = true;
-+        // Commit sees dirty_plane == true -> flushes once.
-+        assert!(span.dirty_plane);
++    fn lazy_flush_skips_offscreen_passes_and_writes_back_once() {
++        // R (Clear+Store) -> offscreen (not reading R) -> R (Load+Store) -> commit must run exactly
++        // one rotate_out, and offscreen passes that bind no rotated texture flush nothing.
++        let mut state: CommandState<u32> = CommandState::default();
++        let (r, other) = (test_key(1), test_key(2));
++        assert!(!state.has_dirty_except(&[]));
++        // Pass 1: R as Clear+Store attachment; not dirty before, so the encoder opens eagerly.
++        assert!(!state.note_with(r, 1, rt::LoadAction::Clear, rt::StoreAction::Store, false));
++        assert!(state.has_dirty_except(&[]));
++        assert!(!state.has_dirty_except(&[r]), "the pass's own attachment is excluded");
++        // Offscreen pass on a plain (non-rotated) target binds no rotated texture: its encoder
++        // deferral queries see R dirty, but it never binds R, so nothing flushes and R stays dirty.
++        assert!(state.has_dirty_except(&[]));
++        assert!(state.take_dirty_among(&[]).is_empty(), "offscreen pass binding no rotated texture flushes nothing");
++        assert!(state.take_dirty_among(&[other]).is_empty(), "binding another plane does not flush R");
++        assert!(state.has_dirty_except(&[][..]), "R is still pending");
++        // Pass 3: R Load+Store again: shadow still loaded -> no rotate_in.
++        assert!(!state.note_with(r, 1, rt::LoadAction::Load, rt::StoreAction::Store, false));
++        // Commit: R is the only dirty plane, flushed once.
++        assert_eq!(state.take_stores(), vec![1]);
++        assert!(!state.has_dirty_except(&[]));
++
++        // A backdrop-style pass that binds R flushes exactly R and keeps it loaded for a later
++        // pass on R; another dirty rotated plane (if any) stays pending for its own pass/commit.
++        let mut state: CommandState<u32> = CommandState::default();
++        state.note_with(r, 1, rt::LoadAction::Clear, rt::StoreAction::Store, false);
++        state.note_with(other, 2, rt::LoadAction::Clear, rt::StoreAction::Store, false);
++        assert_eq!(state.take_dirty_among(&[r]), vec![1]);
++        assert!(state.has_dirty_except(&[]), "other is still pending");
++        assert!(!state.has_dirty_except(&[other]));
++        assert!(!state.has_dirty_except(&[r, other]));
++        assert!(!state.note_with(r, 1, rt::LoadAction::Load, rt::StoreAction::Store, false),
++                "the shadow stays loaded after a mid-pass flush");
++        assert_eq!(state.take_stores(), vec![1, 2]);
++    }
++
++    #[test]
++    fn cross_command_buffer_shadow_valid_skips_load_until_the_seed_changes() {
++        // Command buffer 1: clear+store, then rotate_out records the shadow/plane mirror under
++        // seed 7. Command buffer 2's Load may skip rotate_in while the seed is still 7.
++        let mut sync = ShadowSync::default();
++        assert!(!sync.may_skip(Some(7)), "a fresh shadow has no proof");
++        sync.record_store(Some(7));
++        assert!(sync.is_valid());
++        assert!(sync.may_skip(Some(7)), "unchanged seed proves the shadow mirrors the plane");
++        // Command buffer 2's pass touches the shadow, so the proof ends until its rotate_out.
++        sync.invalidate();
++        assert!(!sync.may_skip(Some(7)));
++        // Command buffer 3: another rotate_out under seed 7, then the IOSurface is changed
++        // externally (seed 8): the next Load must not skip and clears the proof.
++        sync.record_store(Some(7));
++        assert!(sync.is_valid());
++        assert!(!sync.may_skip(Some(8)), "a changed seed invalidates the proof");
++        assert!(!sync.is_valid());
++        assert!(!sync.may_skip(Some(7)), "invalidated proof cannot be reused");
++        // No reliable seed: never record a proof and never skip.
++        sync.record_store(None);
++        assert!(!sync.is_valid());
++        assert!(!sync.may_skip(None));
++        assert!(!sync.may_skip(Some(7)));
++        sync.record_store(Some(0));
++        assert!(!sync.is_valid());
++        assert!(!sync.may_skip(Some(0)));
++        // A skipped load within a command buffer is conveyed through note_with: the cross-CB
++        // proof suppresses read_in even though the span is not loaded yet.
++        let mut state: CommandState<u32> = CommandState::default();
++        let r = test_key(1);
++        assert!(!state.note_with(r, 1, rt::LoadAction::Load, rt::StoreAction::Store, true));
 +    }
 +}
 diff --git a/NativeMetalTexture.rs b/NativeMetalTexture.rs
