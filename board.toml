@@ -158,6 +158,18 @@ patch_series = [
   "device:patches/xnu/series",
 ]
 
+# Override the upstream ipados-17.7.11-21H461 profile's payload.text_fixups:
+# keep the 3 dyld_shared_cache fixups, drop "BTAudioHALPlugin,38bec,..." which
+# stubs _AudioServerPlugIn_Create to `mov x0, #0; ret` (return NULL).
+# dagu runs a live bluetoothd with QCA WCN6855 over UART.SK, so BTAudioHALPlugin
+# must load normally to connect to com.apple.BTAudioHALPlugin.xpc and publish A2DP.
+[os_overrides."ipados-17.7.11-21H461".payload]
+text_fixups = [
+  "dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9",
+  "dyld_shared_cache_arm64.13,1b05bec,44008052,24008052",
+  "dyld_shared_cache_arm64.13,1b05b08,44008052,24008052",
+]
+
 [os_overrides."ipados-17.7.11-21H461".hooks]
 profile_dir = "package/core/SysHook/hooks/ipados-17.7.11-21H461"
 enabled = [

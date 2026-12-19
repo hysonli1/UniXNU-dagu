@@ -1,0 +1,45 @@
+# dagu: backport xnu-12377 native-union-readdir-eof.patch to xnu-10063.141.1
+#
+# getdirentries_common() only traverses a MNT_UNION directory to its covered lower
+# directory on the call that returns 0 entries (bufsize == uio_resid(auio)).
+# However, when the upper bindfs directory fits in one buffer (e.g. /private/var/ngpu/audio
+# mounted over /System/Library/Audio/Plug-Ins/HAL containing only DaguAudio.driver),
+# the first call returns bytesread > 0 with *eofflag == 1 from the upper filesystem.
+# getdirentries64() then copies GETDIRENTRIES64_EOF into the userspace trailer, causing
+# libc opendir()/readdir_r() to set __DTF_ATEND and stop immediately without issuing the
+# follow-up call that traverses into the lower directory.
+#
+# As a result, CoreAudio HALS_PlugInManager::LoadPlugIns (which uses opendir/readdir_r)
+# never sees Apple's stock lower-layer HAL drivers including BTAudioHALPlugin.driver,
+# leaving bluetoothd with 0 XPC clients on com.apple.BTAudioHALPlugin.xpc and audiomxd
+# reporting "A2DP is not published".
+#
+# Clear *eofflag at unionread entry and whenever an upper MNT_UNION directory returned
+# entries (matching getdirentriesattr() and upstream xnu-12377 native-union-readdir-eof).
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -10425,6 +10425,7 @@ getdirentries_common(int fd, user_addr_t bufp, user_size_t bufsize, ssize_t *byt
+ 	loff = fp->fp_glob->fg_offset;
+ 	auio = uio_createwithbuffer(1, loff, spacetype, UIO_READ, &uio_buf[0], sizeof(uio_buf));
+ 	uio_addiov(auio, bufp, bufsize);
++	*eofflag = 0;
+ 
+ 	if (flags & VNODE_READDIR_EXTENDED) {
+ 		error = vnode_readdir64(vp, auio, flags, eofflag, &numdirent, &context);
+@@ -10457,6 +10458,15 @@ getdirentries_common(int fd, user_addr_t bufp, user_size_t bufsize, ssize_t *byt
+ 			}
+ 		}
+ 	}
++	/*
++	 * A union directory ends only after the covered directory below it is read.
++	 * Clearing *eofflag when the upper layer returned entries prevents getdirentries64()
++	 * from emitting GETDIRENTRIES64_EOF prematurely before the follow-up unionread call.
++	 */
++	if (*eofflag && (vp->v_mount->mnt_flag & MNT_UNION) &&
++	    (user_ssize_t)bufsize != uio_resid(auio)) {
++		*eofflag = 0;
++	}
+ #endif /* CONFIG_UNION_MOUNTS */
+ 
+ 	vnode_put(vp);

@@ -22,6 +22,7 @@ usb-console/dagu-filecat-export.patch
 dagu-premodload-lock-order.patch
 dagu-single-apfs-mount.patch
 dagu-rtclock-microtime-19m2.patch
+dagu-union-readdir-eof.patch
 
 # ---- 生效条目说明 ----
 #
@@ -193,3 +194,12 @@ dagu-rtclock-microtime-19m2.patch
 #     `microuptime()` 每秒固定回退 -10,526 us，诱发 APFS `attrlistbulk_iterator` 15s 误超时
 #     (`Spent too much time (18446744073709)s`, 返回 -1 截断目录遍历) 与 `tx_flush` 异常微秒数。
 #     改为与同文件 `nanotime` 一致的有理式 `(abstime * USEC_PER_SEC) / rtclock_sec_divisor`。
+
+# dagu-union-readdir-eof.patch (10 行修改, 动 bsd/vfs/vfs_syscalls.c)
+#     移植上游 UniXNU/patches/xnu-12377/native-union-readdir-eof.patch 到 xnu-10063.141.1：
+#     getdirentries_common() 仅在返回 0 字节时切到 MNT_UNION 下层目录，但首次读完较小的上层
+#     bindfs 目录（如 /private/var/ngpu/audio 叠挂 /System/Library/Audio/Plug-Ins/HAL）时，
+#     *eofflag=1 会被 getdirentries64() 直接透传为 GETDIRENTRIES64_EOF，导致 libc opendir/readdir_r
+#     在首次调用后立刻置 __DTF_ATEND 停止，永不触发第二次 unionread 遍历下层，从而隐藏系统原厂
+#     BTAudioHALPlugin.driver 等全部下层条目。在 unionread 入口清 *eofflag，且上层 MNT_UNION 返回
+#     非空数据时清 *eofflag=0（与同文件 getdirentriesattr 逻辑一致）。
