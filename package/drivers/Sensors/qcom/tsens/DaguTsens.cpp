@@ -3,8 +3,8 @@
 //
 // What it does, once per poll: gate on TRDY, read every declared channel three times, collapse
 // the three words with DaguTsensCore.h's rules, fold the channels into the CPU/GPU/DDR/WLAN
-// zones, republish the four DETAIL HWMonitor slots and hand the SoC maximum to the hub's temp
-// `hw` slot.
+// zones, republish the DETAIL HWMonitor slots (four zone maxima, CPU0..7 per-core and video) and
+// hand the SoC maximum to the hub's temp `hw` slot.
 //
 // What it must never do (design 1.2, S0-C frozen): write `SROT + 0x04`, write any TM register,
 // or issue the SCM reinit `0x02001E05`. ABL enabled both blocks; this module is a witness that
@@ -55,7 +55,7 @@ constexpr UINT32 kInstanceCount = 2u;
 constexpr UINT32 kBlindWarnRounds = 60u;
 constexpr UINT32 kBlindRewarnRounds = 600u;
 
-/* HWMonitor node paths. All four are DETAIL, so a default `hwmon.read` stays exactly as quiet
+/* HWMonitor node paths. All are DETAIL, so a default `hwmon.read` stays exactly as quiet
  * as before this collector existed; `hwmon.mask sensor 3` opens them. */
 const CHAR8 kGroupSensor[] = "sensor";
 const CHAR8 kUnitMilliC[] = "mC";
@@ -63,6 +63,15 @@ const CHAR8 kNodeCpu[] = "sensor.tsens.cpu";
 const CHAR8 kNodeGpu[] = "sensor.tsens.gpu";
 const CHAR8 kNodeDdr[] = "sensor.tsens.ddr";
 const CHAR8 kNodeWlan[] = "sensor.tsens.wlan";
+const CHAR8 kNodeVideo[] = "sensor.tsens.video";
+
+/* CPU0..7 per logical core. The mapping from the TSENS0 channels is in
+ * DaguTsensCore.h (dagu_tsens_cpu_core_of_sid), grounded in the FDT step-zone cooling maps. */
+constexpr UINT32 kCpuCoreCount = DAGU_TSENS_CPU_CORE_COUNT;
+const CHAR8 *const kNodeCpuCore[kCpuCoreCount] = {
+    "sensor.tsens.cpu0", "sensor.tsens.cpu1", "sensor.tsens.cpu2", "sensor.tsens.cpu3",
+    "sensor.tsens.cpu4", "sensor.tsens.cpu5", "sensor.tsens.cpu6", "sensor.tsens.cpu7",
+};
 
 /* One instance's two windows. `srot` is mapped so the enable-bit read has a home and so the
  * "read it once, never write it" rule is visible in the structure; it is not touched again. */
@@ -99,6 +108,8 @@ HwMonHandle gCpuNode = HW_MON_INVALID_HANDLE;
 HwMonHandle gGpuNode = HW_MON_INVALID_HANDLE;
 HwMonHandle gDdrNode = HW_MON_INVALID_HANDLE;
 HwMonHandle gWlanNode = HW_MON_INVALID_HANDLE;
+HwMonHandle gCpuCoreNode[kCpuCoreCount];
+HwMonHandle gVideoNode = HW_MON_INVALID_HANDLE;
 
 /* Bench counters, not policy: they only decide when a WARN is worth a line. */
 UINT32 gHubRejects = 0u;
@@ -206,8 +217,19 @@ BOOL bringUp(VOID)
     gGpuNode = registerNode(kNodeGpu);
     gDdrNode = registerNode(kNodeDdr);
     gWlanNode = registerNode(kNodeWlan);
-    if ((gCpuNode == HW_MON_INVALID_HANDLE) || (gGpuNode == HW_MON_INVALID_HANDLE) ||
-        (gDdrNode == HW_MON_INVALID_HANDLE) || (gWlanNode == HW_MON_INVALID_HANDLE)) {
+    gVideoNode = registerNode(kNodeVideo);
+    for (UINT32 core = 0u; core < kCpuCoreCount; ++core) {
+        gCpuCoreNode[core] = registerNode(kNodeCpuCore[core]);
+    }
+    BOOL slotsOk = (gCpuNode != HW_MON_INVALID_HANDLE) && (gGpuNode != HW_MON_INVALID_HANDLE) &&
+                   (gDdrNode != HW_MON_INVALID_HANDLE) && (gWlanNode != HW_MON_INVALID_HANDLE) &&
+                   (gVideoNode != HW_MON_INVALID_HANDLE);
+    for (UINT32 core = 0u; core < kCpuCoreCount; ++core) {
+        if (gCpuCoreNode[core] == HW_MON_INVALID_HANDLE) {
+            slotsOk = FALSE;
+        }
+    }
+    if (slotsOk == FALSE) {
         LOG_WARN(TAG_SENSOR, SENSOR_TEMP, "HWMonitor slots unavailable (registry full?)\n");
     }
 
@@ -356,6 +378,10 @@ VOID dagu_tsens_poll(VOID)
     publishNode(gGpuNode, gSummary.hasGpu, gSummary.gpuMaxMilliC);
     publishNode(gDdrNode, gSummary.hasDdr, gSummary.ddrMilliC);
     publishNode(gWlanNode, gSummary.hasWlan, gSummary.wlanMilliC);
+    publishNode(gVideoNode, gSummary.hasVideo, gSummary.videoMilliC);
+    for (UINT32 core = 0u; core < kCpuCoreCount; ++core) {
+        publishNode(gCpuCoreNode[core], gSummary.hasCpuCore[core], gSummary.cpuCoreMilliC[core]);
+    }
 
     if (dagu_tsens_hub_in_range(gSummary.socMaxMilliC) == FALSE) {
         ++gHubRejects;

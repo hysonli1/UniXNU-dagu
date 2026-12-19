@@ -11,7 +11,8 @@
  *   5. the plausibility windows (12-bit encoding range and the narrower hub range);
  *   6. channel identity/index mapping;
  *   7. zone aggregation, independent has* flags, out-of-range channels rejected, NULL inputs
- *      and the monotonic round counter.
+ *      and the monotonic round counter;
+ *   8. logical CPU0..7 mapping (two big-core probes take max) and the TSENS1 video channel.
  *
  * Build (host):
  *   clang++ -std=c++17 -Wall -Wextra -Werror \
@@ -244,6 +245,102 @@ static void test_channels(VOID)
     CHECK(std::string_view(dagu_tsens_sensor_name(0u, 16u)) == "?");
     CHECK(std::string_view(dagu_tsens_sensor_name(1u, 9u)) == "?");
     CHECK(std::string_view(dagu_tsens_sensor_name(9u, 0u)) == "?");
+
+    /* Logical CPU mapping (FDT step-zone cooling maps): CPU0..3 are the four cpu-0-* probes;
+     * CPU4..7 each have two probes, cpu-1-N and cpu-1-(N+4). */
+    CHECK(DAGU_TSENS_CPU_CORE_COUNT == 8u);
+    CHECK(dagu_tsens_cpu_core_of_sid(0u, 1u) == 0u);
+    CHECK(dagu_tsens_cpu_core_of_sid(0u, 2u) == 1u);
+    CHECK(dagu_tsens_cpu_core_of_sid(0u, 3u) == 2u);
+    CHECK(dagu_tsens_cpu_core_of_sid(0u, 4u) == 3u);
+    for (UINT32 core = 4u; core < 8u; ++core) {
+        const UINT32 first = 3u + core; /* cpu-1-0 at sid 7 for CPU4 */
+        CHECK(dagu_tsens_cpu_core_of_sid(0u, first) == core);
+        CHECK(dagu_tsens_cpu_core_of_sid(0u, first + 4u) == core);
+    }
+    CHECK(dagu_tsens_cpu_core_of_sid(0u, 0u) == DAGU_TSENS_CPU_CORE_COUNT);
+    CHECK(dagu_tsens_cpu_core_of_sid(0u, 5u) == DAGU_TSENS_CPU_CORE_COUNT);
+    CHECK(dagu_tsens_cpu_core_of_sid(0u, 6u) == DAGU_TSENS_CPU_CORE_COUNT);
+    CHECK(dagu_tsens_cpu_core_of_sid(0u, 15u) == DAGU_TSENS_CPU_CORE_COUNT);
+    CHECK(dagu_tsens_cpu_core_of_sid(1u, 2u) == DAGU_TSENS_CPU_CORE_COUNT); /* video is not a CPU */
+    CHECK(dagu_tsens_cpu_core_of_sid(9u, 1u) == DAGU_TSENS_CPU_CORE_COUNT);
+}
+
+/* 8. Per-logical-core CPU0..7 and video temperature, independent of the zone maxima. */
+static void test_cpuCoresAndVideo(VOID)
+{
+    DaguTsensSummary sum{};
+    DaguTsensRound round{};
+    round.ready0 = true;
+    round.ready1 = true;
+
+    /* CPU0 gets its single probe; CPU4's two probes collapse to the maximum. */
+    round.milliC0[1] = 50000;
+    round.valid0[1] = true; /* cpu-0-0 -> CPU0 */
+    round.milliC0[7] = 55000;
+    round.valid0[7] = true;  /* cpu-1-0 -> CPU4 */
+    round.milliC0[11] = 60000;
+    round.valid0[11] = true; /* cpu-1-4 -> CPU4 (hotter probe wins) */
+    /* CPU5: the lower of its two probes must not become the result. */
+    round.milliC0[8] = 57000;
+    round.valid0[8] = true;
+    round.milliC0[12] = 52000;
+    round.valid0[12] = true;
+    /* CPU7: one probe valid, the other absent. */
+    round.milliC0[10] = 61000;
+    round.valid0[10] = true;
+    /* video: TSENS1 sid 2. */
+    round.milliC1[2] = 47000;
+    round.valid1[2] = true;
+
+    dagu_tsens_summarize(&round, &sum);
+    CHECK(sum.valid);
+    CHECK(sum.hasCpuCore[0] && sum.cpuCoreMilliC[0] == 50000);
+    CHECK(!sum.hasCpuCore[1]);
+    CHECK(sum.hasCpuCore[4] && sum.cpuCoreMilliC[4] == 60000);
+    CHECK(sum.hasCpuCore[5] && sum.cpuCoreMilliC[5] == 57000);
+    CHECK(!sum.hasCpuCore[6]);
+    CHECK(sum.hasCpuCore[7] && sum.cpuCoreMilliC[7] == 61000);
+    CHECK(!sum.hasCpuCore[2] && sum.cpuCoreMilliC[2] == 0);
+    CHECK(sum.hasVideo && sum.videoMilliC == 47000);
+
+    /* Video and CPU cores are independent of their parent zones: the zone CPU max still folds
+     * cpuss-* and every core probe, and video does not disturb GPU/DDR/WLAN. */
+    CHECK(sum.hasCpu && sum.cpuMaxMilliC == 61000);
+    CHECK(!sum.hasGpu && !sum.hasDdr && !sum.hasWlan);
+
+    /* An invalid probe is dropped, including the hotter twin: CPU4 falls back to its survivor. */
+    round.valid0[11] = false;
+    round.milliC0[11] = 99000;
+    round.valid0[1] = false; /* CPU0's only probe is gone in this round */
+    dagu_tsens_summarize(&round, &sum);
+    CHECK(sum.hasCpuCore[4] && sum.cpuCoreMilliC[4] == 55000);
+    CHECK(sum.hasCpuCore[5] && sum.cpuCoreMilliC[5] == 57000);
+    CHECK(!sum.hasCpuCore[0]); /* the whole round replaced, not accumulated */
+
+    /* Video absent: hasVideo clear and the value is not a stale 0. */
+    DaguTsensRound noVideo{};
+    DaguTsensSummary noVideoSum{};
+    dagu_tsens_summarize(&noVideo, &noVideoSum);
+    CHECK(!noVideoSum.hasVideo && noVideoSum.videoMilliC == 0);
+    CHECK(!noVideoSum.hasCpuCore[0] && noVideoSum.cpuCoreMilliC[0] == 0);
+
+    /* Negative (cold) per-core readings keep their sign through the max. */
+    DaguTsensRound cold{};
+    cold.ready0 = true;
+    cold.milliC0[7] = -12000;
+    cold.valid0[7] = true;
+    cold.milliC0[11] = -9000;
+    cold.valid0[11] = true;
+    DaguTsensSummary coldSum{};
+    dagu_tsens_summarize(&cold, &coldSum);
+    CHECK(coldSum.hasCpuCore[4] && coldSum.cpuCoreMilliC[4] == -9000);
+
+    /* reset clears the new arrays too. */
+    dagu_tsens_summary_reset(&sum);
+    CHECK(!sum.hasCpuCore[0] && sum.cpuCoreMilliC[0] == 0);
+    CHECK(!sum.hasCpuCore[4] && sum.cpuCoreMilliC[4] == 0);
+    CHECK(!sum.hasVideo && sum.videoMilliC == 0);
 }
 
 /* 7. Zone aggregation. */
@@ -368,6 +465,7 @@ int main(VOID)
     test_ranges();
     test_channels();
     test_summary();
+    test_cpuCoresAndVideo();
     std::printf("sensors_tsens_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

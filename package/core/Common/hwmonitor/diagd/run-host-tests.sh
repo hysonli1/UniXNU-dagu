@@ -68,6 +68,16 @@ if grep -q 'kern\.dagu_mon' "$HERE/dagu_diagd.mm" "$HERE/diagd_core.c" "$HERE/di
 fi
 note "daemon: uses kern.hw_mon_{list,read,log,write,mask}; no legacy aliases"
 
+# /api/ui/config 路由契约：GET 路由必须在表里，按固定路径读取 128 KiB 上限的 JSON。
+grep -q '"/api/ui/config", handle_ui_config, kGet' "$HERE/dagu_diagd.mm" ||
+    fail "dagu_diagd.mm is missing the GET /api/ui/config route"
+grep -q 'kUiConfigPath = "/private/var/db/dagu/ui-config.json"' "$HERE/dagu_diagd.mm" ||
+    fail "dagu_diagd.mm does not read /private/var/db/dagu/ui-config.json"
+grep -q 'diagd_read_ui_config(kUiConfigPath, content, DIAGD_UI_CONFIG_MAX, &len)' \
+    "$HERE/dagu_diagd.mm" ||
+    fail "handle_ui_config does not use the bounded diagd_read_ui_config helper"
+note "daemon: GET /api/ui/config route + bounded ui-config.json reader present"
+
 # ---------------------------------------------------------------------------
 # 2. 单测：编译 + 链接 + 运行
 # ---------------------------------------------------------------------------

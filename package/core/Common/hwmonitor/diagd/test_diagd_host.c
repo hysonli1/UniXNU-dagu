@@ -5,8 +5,10 @@
  */
 #include "diagd_core.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static int g_checks;
 static int g_failed;
@@ -373,6 +375,88 @@ static void test_list_json(void)
         check_contains(out, "\"path\":\"x.2\"", "list_json keeps later rows");
         check_contains(out, "\"enabled\":false", "list_json enabled 0");
     }
+}
+
+/* ================================================================ DaguDiag v2 /api/ui/config */
+static void test_ui_config(void)
+{
+    char path[] = "/tmp/dagu-ui-config-host.XXXXXX";
+    char bigpath[] = "/tmp/dagu-ui-config-big.XXXXXX";
+    char buf[512];
+    static char big[DIAGD_UI_CONFIG_MAX + 1];
+    const char *body = "{\"schema\":\"dagu.app/2\",\"pages\":[{\"id\":\"home\"}]}\n";
+    size_t len = 123u;
+    int fd;
+    int bfd;
+    diagd_request req;
+    const char *route = "GET /api/ui/config HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+
+    /* The request parser keeps the path intact (the daemon's route table matches it). */
+    check(diagd_parse_request(route, strlen(route), &req) == 0, "ui config request parses");
+    check(strcmp(req.method, "GET") == 0, "ui config request method GET");
+    check(strcmp(req.path, "/api/ui/config") == 0, "ui config request path");
+    check(strcmp(req.query, "") == 0, "ui config request has no query");
+
+    /* Existing file: bytes come back verbatim with their exact length. */
+    fd = mkstemp(path);
+    check(fd >= 0, "ui config mkstemp");
+    if (fd >= 0) {
+        check(write(fd, body, strlen(body)) == (ssize_t)strlen(body), "ui config write");
+        check(close(fd) == 0, "ui config close");
+        check(diagd_read_ui_config(path, buf, sizeof(buf), &len) == 1, "ui config read 1");
+        check(len == strlen(body), "ui config length");
+        check(memcmp(buf, body, len) == 0, "ui config bytes verbatim");
+        /* A caller buffer smaller than the file is refused, not truncated. */
+        len = 999u;
+        check(diagd_read_ui_config(path, buf, 8u, &len) == -1, "ui config small cap refused");
+        check(len == 0u, "ui config small cap clears length");
+        /* Missing file: 0 (the daemon answers 404). */
+        check(unlink(path) == 0, "ui config unlink");
+        len = 123u;
+        check(diagd_read_ui_config(path, buf, sizeof(buf), &len) == 0, "ui config missing -> 0");
+        check(len == 0u, "ui config missing clears length");
+    }
+
+    /* Exactly the limit is accepted; one byte more is refused. */
+    bfd = mkstemp(bigpath);
+    check(bfd >= 0, "ui config big mkstemp");
+    if (bfd >= 0) {
+        memset(big, 'x', sizeof(big));
+        {
+            const size_t atLimit = DIAGD_UI_CONFIG_MAX;
+            size_t sent = 0u;
+            int ok = 1;
+            while (sent < atLimit) {
+                const ssize_t n = write(bfd, big + sent, atLimit - sent);
+                if (n <= 0) { ok = 0; break; }
+                sent += (size_t)n;
+            }
+            check(ok, "ui config limit write");
+        }
+        check(close(bfd) == 0, "ui config big close");
+        len = 0u;
+        check(diagd_read_ui_config(bigpath, big, sizeof(big), &len) == 1, "ui config 128 KiB ok");
+        check(len == DIAGD_UI_CONFIG_MAX, "ui config 128 KiB length");
+
+        bfd = open(bigpath, O_WRONLY | O_TRUNC);
+        check(bfd >= 0, "ui config big reopen");
+        if (bfd >= 0) {
+            check(write(bfd, big, sizeof(big)) == (ssize_t)sizeof(big), "ui config over-limit write");
+            check(close(bfd) == 0, "ui config over-limit close");
+            len = 999u;
+            check(diagd_read_ui_config(bigpath, big, sizeof(big), &len) == -1,
+                  "ui config 128 KiB + 1 refused");
+            check(len == 0u, "ui config over-limit clears length");
+        }
+        check(unlink(bigpath) == 0, "ui config big unlink");
+    }
+
+    /* Directories and NULL arguments are refused. */
+    len = 999u;
+    check(diagd_read_ui_config("/", buf, sizeof(buf), &len) == -1, "ui config directory refused");
+    check(diagd_read_ui_config(NULL, buf, sizeof(buf), &len) == -1, "ui config NULL path");
+    check(diagd_read_ui_config(path, NULL, sizeof(buf), &len) == -1, "ui config NULL buf");
+    check(diagd_read_ui_config(path, buf, sizeof(buf), NULL) == -1, "ui config NULL out_len");
 }
 
 /* ================================================================ v2.1 /api/mask */
@@ -995,6 +1079,7 @@ int main(void)
     test_ips_names();
     test_error_json();
     test_list_json();
+    test_ui_config();
     test_masks_json();
     test_json_body();
     test_header_get();

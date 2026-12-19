@@ -112,6 +112,15 @@ size_t diagd_list_json(const char *tsv, size_t len, char *out, size_t cap);
  * -> {"ok":true,"masks":{"cpu":1,…}}。 */
 size_t diagd_masks_json(const char *text, size_t len, char *out, size_t cap);
 
+/* ------------------------------------------------------------------ /api/ui/config */
+/* GET /api/ui/config 的上限：随 boot.img 配套的 dagu.app/2 精选布局 JSON。 */
+#define DIAGD_UI_CONFIG_MAX (128u * 1024u)
+
+/* 读取可选的 ui-config.json（有界、只读常规文件、不跟随符号链接）。成功把原始字节写进
+ * buf 并置 *out_len，返回 1（调用方原样 200 返回）；文件不存在返回 0（调用方 404）；
+ * 过大/不是常规文件/读失败返回 -1。buf 容量至少为 DIAGD_UI_CONFIG_MAX。 */
+int diagd_read_ui_config(const char *path, char *buf, size_t cap, size_t *out_len);
+
 /* ------------------------------------------------------------------ 崩溃报告文件名 */
 /* 只接受常规文件名：非空、无 `/`、无 `..`、无控制字符、非 `.` 开头，
  * 且以 `.ips` 或 `.ips.synced` 结尾。1=安全。 */

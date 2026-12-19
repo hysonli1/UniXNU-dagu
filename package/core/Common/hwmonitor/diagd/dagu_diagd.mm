@@ -9,8 +9,8 @@
  * 只绑 127.0.0.1:8766（--port / DAGU_DIAGD_PORT 可覆写），每个响应都带 CORS + Private
  * Network Access 头，方便 Mac 侧通过 `iproxy 8766 8766` 用浏览器或 curl 直接调试。
  *
- * 路由见 kRoutes：/api/health、/api/list、/api/nodes、/api/node（写）、/api/mask、
- * /api/logs/{kernel,crashes}、/api/stop。
+ * 路由见 kRoutes：/api/health、/api/list、/api/nodes、/api/node（写）、/api/ui/config、
+ * /api/mask、/api/logs/{kernel,crashes}、/api/stop。
  * 内核侧出口（kern.hw_mon_read / kern.hw_mon_log）的文本转换全部在 diagd_core.c 里，
  * 那部分可以在 macOS host 上直接跑单测；本文件只做 socket / sysctl 与崩溃日志 JSON 转义。
  *
@@ -56,6 +56,8 @@ const char *const kMediaRoot = "/var/mobile/Media";
 const char *const kStageRoot = "/var/mobile/Media/diag/_stage";
 const char *const kTrustedDir = "/private/var/db/dagu";
 const char *const kTrustedPath = "/private/var/db/dagu/trusted.tsv";
+/* 随 boot.img 配套的 DaguDiag v2 精选首页布局；不存在时 App 静默回退内置默认配置。 */
+const char *const kUiConfigPath = "/private/var/db/dagu/ui-config.json";
 const char *const kContainerRoot = "/private/var/containers/Bundle/Application";
 const char *const kContainerMeta = ".com.apple.mobile_container_manager.metadata.plist";
 const char *const kCoreServicesDylib =
@@ -1282,6 +1284,34 @@ void handle_list(int fd, const diagd_request *req, const char *req_body, size_t 
     free(json);
 }
 
+/* ------------------------------------------------------------------ /api/ui/config */
+void handle_ui_config(int fd, const diagd_request *req, const char *req_body,
+                      size_t req_body_len)
+{
+    char *content;
+    size_t len = 0u;
+    int rc;
+    (void)req;
+    (void)req_body;
+    (void)req_body_len;
+
+    content = static_cast<char *>(malloc(DIAGD_UI_CONFIG_MAX));
+    if (content == nullptr) {
+        send_error(fd, 500, "out of memory");
+        return;
+    }
+    rc = diagd_read_ui_config(kUiConfigPath, content, DIAGD_UI_CONFIG_MAX, &len);
+    if (rc == 0) {
+        send_error(fd, 404, "ui-config.json not present");
+    } else if (rc < 0) {
+        send_error(fd, 500, "ui-config.json is not a readable regular file <= 128 KiB");
+    } else {
+        /* The file is already the dagu.app/2 layout JSON: return the bytes untouched. */
+        send_json(fd, 200, content, len);
+    }
+    free(content);
+}
+
 /* ------------------------------------------------------------------ /api/node（写） */
 void handle_node_write(int fd, const diagd_request *req, const char *req_body,
                        size_t req_body_len)
@@ -2084,6 +2114,7 @@ const Route kRoutes[] = {
     { "/api/health", handle_health, kGet },
     { "/api/nodes", handle_nodes, kGet },
     { "/api/list", handle_list, kGet },
+    { "/api/ui/config", handle_ui_config, kGet },
     { "/api/node", handle_node_write, kPost },
     { "/api/mask", handle_mask, kGet | kPost },
     { "/api/logs/kernel", handle_logs_kernel, kGet },

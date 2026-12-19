@@ -49,15 +49,16 @@ extern "C" {
  * usable, in which case a later call retries the mapping (a probe that ran before the
  * device tree or the clock was ready must not poison the collector for the whole boot).
  *
- * A read-only bring-up: the only side effects are the four IOMemoryMaps, the four HWMonitor
- * DETAIL slots (`sensor.tsens.{cpu,gpu,ddr,wlan}`, group "sensor", unit mC -- silent by
- * default because the group's DETAIL level starts closed) and one INFO line. It never
- * touches SROT/TM beyond those reads and never calls SCM. */
+ * A read-only bring-up: the only side effects are the four IOMemoryMaps, the HWMonitor
+ * DETAIL slots (`sensor.tsens.{cpu,cpu0..cpu7,gpu,video,ddr,wlan}`, group "sensor", unit mC
+ * -- silent by default because the group's DETAIL level starts closed) and one INFO line. It
+ * never touches SROT/TM beyond those reads and never calls SCM. */
 BOOL dagu_tsens_init(VOID);
 
 /* One sampling round: TRDY gate, three reads per declared channel, median/mean collapse,
  * zone summary, then
- *   - the four HWMonitor slots are republished for the zones that produced a value, and
+ *   - the HWMonitor slots (zone maxima, per-logical-core CPU0..7 and video) are republished
+ *     for the values that produced a reading, and
  *   - the SoC maximum is pushed into the hub's temp `hw` slot via
  *     dagu_sensor_hub_update_temp_hw(), but only inside [-40000, 125000] mC.
  * Never blocks, never allocates, callable from the probe's poll thread at

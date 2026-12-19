@@ -37,6 +37,16 @@
 // 内核构建可见（host 单测直接 #include 本文件，链接器不接受无定义的 weak 引用）。
 #if defined(KERNEL)
 #include "hwmonitor/HWMonitor.h"
+
+/* HWMonitor `video.*` BASIC value slots (group "video"). They are pushed event-style from the
+ * places that already own the state: bring-up, OPP changes, and the session open/close hooks
+ * below. The last published active count skips redundant publishes on the per-frame path. */
+static HwMonHandle gVideoFreqNode = HW_MON_INVALID_HANDLE;
+static HwMonHandle gVideoActiveNode = HW_MON_INVALID_HANDLE;
+static UINT32 gVideoPublishedActive = 0xFFFFFFFFu;
+static VOID DaguVideoPublishMonitorFreq(VOID);
+static VOID DaguVideoPublishMonitorActive(VOID);
+static VOID DaguVideoPublishMonitorState(VOID);
 #endif
 
 #if defined(DAGU_VIDEO_HOST_TEST)
@@ -356,6 +366,9 @@ INT32 BringUp() {
     Iris2Power::Iris2ClockSnapshot snap;
     g_opp_applied = g_device.ReadClockSnapshot(&snap) ? snap.opp : g_device.target_opp;
   }
+#if defined(KERNEL)
+  DaguVideoPublishMonitorState();
+#endif
   return rc;
 }
 
@@ -513,6 +526,9 @@ BOOL AutoOppRaise(UINT32 want, UINT32 width, UINT32 height, UINT32 fps, UINT32 f
   // A refused vote is logged and ignored: the session keeps running on the current corner.
   const INT32 rc = d->SetOppLevel(want);
   if (rc == 0) g_opp_applied = want;
+#if defined(KERNEL)
+  DaguVideoPublishMonitorFreq();
+#endif
   d->Log("[vid] opp auto up %u (%s %uMHz) for %ux%u@%ufps b=%u rc=%d", (unsigned)want,
          kIris2OppTable[want].name, (unsigned)(kVpuRatesHz[want] / 1000000ull), (unsigned)width,
          (unsigned)height, (unsigned)fps, (unsigned)frame_bytes, (int)rc);
@@ -541,9 +557,17 @@ VOID AutoOppOnSessionOpen(UINT32 width, UINT32 height, UINT32 initial_fps) {
   // No frame size exists yet, so this is the header-only estimate; the per-frame calls refine it.
   (void)AutoOppRaise(CalcKonaDecoderOppLevel(width, height, initial_fps, 0u), width, height,
                      initial_fps, 0u);
+#if defined(KERNEL)
+  DaguVideoPublishMonitorActive();
+#endif
 }
 
 VOID AutoOppOnDecodeFrame(UINT32 width, UINT32 height, UINT32 fps, UINT32 frame_bytes) {
+#if defined(KERNEL)
+  /* The encoder opens its hardware slot after AutoOppOnSessionOpen(); the first frame is the
+   * earliest point this TU sees the new count, so refresh here (no-op when unchanged). */
+  DaguVideoPublishMonitorActive();
+#endif
   if (g_opp_manual_lock) return;          // pinned: one compare, no MMIO, no vote
   if (g_opp_applied >= kKonaVpuRateCount - 1u) return;  // already at NOM: cannot go higher
   const UINT32 want = CalcKonaDecoderOppLevel(width, height, fps, frame_bytes);
@@ -551,6 +575,9 @@ VOID AutoOppOnDecodeFrame(UINT32 width, UINT32 height, UINT32 fps, UINT32 frame_
 }
 
 VOID AutoOppOnSessionClose(UINT32 remaining_active_sessions) {
+#if defined(KERNEL)
+  DaguVideoPublishMonitorActive(); /* the caller already closed the slot */
+#endif
   if (remaining_active_sessions != 0u) return;  // another session still runs: hold the corner
   g_auto_high_sessions = 0u;                    // last session gone -> no high-res session left
   if (g_opp_manual_lock) return;
@@ -562,6 +589,9 @@ VOID AutoOppOnSessionClose(UINT32 remaining_active_sessions) {
     g_opp_applied = 0u;
     g_opp = 0u;  // automatic mode: the boot target is the low corner again
   }
+#if defined(KERNEL)
+  DaguVideoPublishMonitorFreq(); /* corner may have dropped */
+#endif
   d->Log("[vid] opp auto idle -> 0 (LOW_SVS 240MHz) rc=%d", (int)rc);
 }
 
@@ -611,6 +641,7 @@ extern "C" void dagu_video_module_init(void) {
   // It still matters for the standalone path (no board archive): fall back to hw_mon_init().
   if (dagu_board_init_run_early) dagu_board_init_run_early(); else hw_mon_init();
   RegisterVideoMonitorNodes();
+  DaguVideoPublishMonitorState();
 #endif
 
   UINT32 mask = g_mask;
@@ -1119,6 +1150,9 @@ void SwitchOpp(void (*out)(VOID*, const char*), VOID* ctx, UINT32 level) {
     // v151: a latched manual corner also becomes the target a later `video.bringup` boots to.
     g_opp = level;
     g_opp_applied = level;
+#if defined(KERNEL)
+    DaguVideoPublishMonitorFreq();
+#endif
     Emit(out, ctx, "[vid] opp rc=0 latched\r\n");
   }
   PrintOppSnapshot(out, ctx);
@@ -1139,6 +1173,9 @@ void UseAutoOpp(void (*out)(VOID*, const char*), VOID* ctx) {
       g_opp = 0u;
       g_opp_applied = 0u;
     }
+#if defined(KERNEL)
+    DaguVideoPublishMonitorFreq();
+#endif
     Emit(out, ctx, "[vid] opp mode=auto idle -> 0 (LOW_SVS 240MHz) rc=%d\r\n", (int)rc);
     PrintOppSnapshot(out, ctx);
     PrintRpmhRails(out, ctx);
@@ -1430,6 +1467,9 @@ extern "C" BOOL dagu_video_handle_command(const char* cmd, void (*out)(VOID*, co
   }
   if (Is(sub, "shutdown")) {
     const INT32 rc = Device()->Shutdown();
+#if defined(KERNEL)
+    DaguVideoPublishMonitorState();
+#endif
     Emit(out, ctx, "[vid] shutdown rc=%d booted=%u\r\n", (int)rc,
          (unsigned)(Device()->booted() ? 1u : 0u));
     return true;
@@ -1585,9 +1625,62 @@ void RegisterNodes()
     desc.level = HW_MON_LVL_DEBUG;
     desc.read_fn = &VideoNodeStatus;
     (void)hw_mon_register(&desc);
+
+    /* DaguDiag v2 `video` group: BASIC push slots. `video.active` is the live hardware
+     * session count (decode + encode share the six-slot table) and `video.freq_mhz` is the
+     * current VPU corner in MHz. Both are 0 before bring-up. multi_writer is set because the
+     * session hooks (hardware lock) and the `video.opp` console run on different threads. */
+    HwMonValueDesc vdesc{};
+    vdesc.group = "video";
+    vdesc.kind = HW_MON_U64;
+    vdesc.level = HW_MON_LVL_BASIC;
+    vdesc.perms = HW_MON_PERM_R;
+    vdesc.multi_writer = 1u;
+    vdesc.path = "video.freq_mhz";
+    vdesc.unit = "MHz";
+    gVideoFreqNode = hw_mon_register_value(&vdesc);
+    vdesc.path = "video.active";
+    vdesc.unit = "";
+    gVideoActiveNode = hw_mon_register_value(&vdesc);
 }
 
 }  // namespace
+
+/* ---- `video.*` value slot pump ------------------------------------------- */
+
+/* Current VPU frequency: the live videocc snapshot is the truth; fall back to the target
+ * corner if the transport cannot answer. Not booted -> 0 (no rail voted, no clock running). */
+static VOID DaguVideoPublishMonitorFreq(VOID)
+{
+  if (gVideoFreqNode == HW_MON_INVALID_HANDLE) return;
+  Iris2Device* const d = dagu_video::Device();
+  UINT32 mhz = 0u;
+  if (d->booted()) {
+    Iris2Power::Iris2ClockSnapshot snap;
+    const UINT32 opp = d->ReadClockSnapshot(&snap) ? snap.opp : dagu_video::TargetOpp();
+    mhz = (opp < dagu_video::kIris2OppCount) ? dagu_video::kIris2OppTable[opp].vpu_mhz : 0u;
+  }
+  (void)hw_mon_publish_u64(gVideoFreqNode, (UINT64)mhz);
+}
+
+/* Active hardware sessions (decode + encode share Iris2Device's slot table). The cached value
+ * makes the per-frame refresh a single compare when nothing changed. */
+static VOID DaguVideoPublishMonitorActive(VOID)
+{
+  if (gVideoActiveNode == HW_MON_INVALID_HANDLE) return;
+  Iris2Device* const d = dagu_video::Device();
+  const UINT32 active = d->booted() ? d->ActiveSessionCount() : 0u;
+  if (active == gVideoPublishedActive) return;
+  gVideoPublishedActive = active;
+  (void)hw_mon_publish_u64(gVideoActiveNode, (UINT64)active);
+}
+
+static VOID DaguVideoPublishMonitorState(VOID)
+{
+  DaguVideoPublishMonitorFreq();
+  gVideoPublishedActive = 0xFFFFFFFFu; /* force the active slot through even if it is 0 */
+  DaguVideoPublishMonitorActive();
+}
 
 static VOID RegisterVideoMonitorNodes(VOID) { RegisterNodes(); }
 #endif  // KERNEL

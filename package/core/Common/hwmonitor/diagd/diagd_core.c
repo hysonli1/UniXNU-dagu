@@ -6,8 +6,12 @@
  */
 #include "diagd_core.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* ================================================================ 有界拼接 */
 void diagd_sb_init(diagd_sb *sb, char *buf, size_t cap)
@@ -1474,4 +1478,45 @@ size_t diagd_trusted_json(const char *tsv, size_t len, char *out, size_t cap)
     diagd_sb_puts(&sb, "]}");
     if (sb.overflow) return DIAGD_LEDGER_ERROR;
     return sb.len;
+}
+
+/* ================================================================ /api/ui/config */
+int diagd_read_ui_config(const char *path, char *buf, size_t cap, size_t *out_len)
+{
+    struct stat st;
+    size_t want, got;
+    int fd;
+
+    if (out_len != NULL) *out_len = 0u;
+    if (path == NULL || buf == NULL || out_len == NULL || cap == 0u) return -1;
+    fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        return (errno == ENOENT) ? 0 : -1;
+    }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        (void)close(fd);
+        return -1;
+    }
+    if ((uint64_t)st.st_size > (uint64_t)DIAGD_UI_CONFIG_MAX || (uint64_t)st.st_size > (uint64_t)cap) {
+        (void)close(fd);
+        return -1;
+    }
+    want = (size_t)st.st_size;
+    got = 0u;
+    while (got < want) {
+        const ssize_t n = read(fd, buf + got, want - got);
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            (void)close(fd);
+            return -1;
+        }
+        break; /* EOF before st_size: return what actually arrived */
+    }
+    (void)close(fd);
+    *out_len = got;
+    return 1;
 }

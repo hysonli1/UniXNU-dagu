@@ -242,6 +242,43 @@ static inline const CHAR8 *dagu_tsens_sensor_name(UINT32 instance, UINT32 sid)
     return "?";
 }
 
+/* Per-logical-core CPU temperatures. SM8250 has 8 logical CPUs; the FDT names the TSENS0
+ * sensors cpu-0-0..3 (CPU0..3, one sensor each) and cpu-1-0..7 (CPU4..7, two sensors each).
+ *
+ * The pairing is frozen from the FDT's own cooling maps (fdt.dts thermal-zones, not a guess):
+ *   cpu-1-0-step and cpu-1-4-step both cool with cpu4-isolate;
+ *   cpu-1-1-step and cpu-1-5-step both cool with cpu5-isolate;
+ *   cpu-1-2-step and cpu-1-6-step both cool with cpu6-isolate;
+ *   cpu-1-3-step and cpu-1-7-step both cool with cpu7-isolate.
+ * (Each big-core step zone also lists the shared cpu7_notify cooling device; the per-core
+ * isolate is the discriminator.) A core with two probes reports the maximum of the two, so a
+ * hot spot cannot hide behind its twin. */
+#define DAGU_TSENS_CPU_CORE_COUNT ((UINT32)8u)
+
+/* Logical core (0..7) that a (instance, sid) probe belongs to, or DAGU_TSENS_CPU_CORE_COUNT
+ * for a non-CPU channel. Only TSENS0 carries CPU probes. */
+static inline UINT32 dagu_tsens_cpu_core_of_sid(UINT32 instance, UINT32 sid)
+{
+    if (instance != 0u) {
+        return DAGU_TSENS_CPU_CORE_COUNT;
+    }
+    switch (sid) {
+        case 1u: return 0u; /* cpu-0-0 -> CPU0 */
+        case 2u: return 1u; /* cpu-0-1 -> CPU1 */
+        case 3u: return 2u; /* cpu-0-2 -> CPU2 */
+        case 4u: return 3u; /* cpu-0-3 -> CPU3 */
+        case 7u:
+        case 11u: return 4u; /* cpu-1-0 / cpu-1-4 -> CPU4 */
+        case 8u:
+        case 12u: return 5u; /* cpu-1-1 / cpu-1-5 -> CPU5 */
+        case 9u:
+        case 13u: return 6u; /* cpu-1-2 / cpu-1-6 -> CPU6 */
+        case 10u:
+        case 14u: return 7u; /* cpu-1-3 / cpu-1-7 -> CPU7 */
+        default: return DAGU_TSENS_CPU_CORE_COUNT;
+    }
+}
+
 /* One round's per-channel result, as the collector fills it. Index 0..15 is TSENS0,
  * 16..24 is TSENS1 in the summary below. */
 struct DaguTsensRound {
@@ -269,6 +306,10 @@ struct DaguTsensSummary {
     BOOL hasDdr;
     BOOL hasWlan;
     INT32 cpuMaxMilliC; /* TSENS0 1..14 maximum (the cluster cores) */
+    BOOL hasCpuCore[DAGU_TSENS_CPU_CORE_COUNT];
+    INT32 cpuCoreMilliC[DAGU_TSENS_CPU_CORE_COUNT]; /* logical CPU0..7, max of a core's probes */
+    BOOL hasVideo;
+    INT32 videoMilliC;  /* TSENS1 2 */
     INT32 gpuMaxMilliC; /* max(TSENS0 15, TSENS1 8) */
     INT32 ddrMilliC;    /* TSENS1 3 */
     INT32 wlanMilliC;   /* TSENS1 1 */
@@ -295,7 +336,13 @@ static inline VOID dagu_tsens_summary_reset(DaguTsensSummary *out)
     out->hasGpu = false;
     out->hasDdr = false;
     out->hasWlan = false;
+    out->hasVideo = false;
     out->cpuMaxMilliC = 0;
+    for (UINT32 core = 0u; core < DAGU_TSENS_CPU_CORE_COUNT; ++core) {
+        out->hasCpuCore[core] = false;
+        out->cpuCoreMilliC[core] = 0;
+    }
+    out->videoMilliC = 0;
     out->gpuMaxMilliC = 0;
     out->ddrMilliC = 0;
     out->wlanMilliC = 0;
@@ -346,11 +393,19 @@ static inline VOID dagu_tsens_summarize(const DaguTsensRound *round, DaguTsensSu
     INT32 gpuMax = 0;
     INT32 ddrMilliC = 0;
     INT32 wlanMilliC = 0;
+    INT32 videoMilliC = 0;
+    INT32 cpuCoreMax[DAGU_TSENS_CPU_CORE_COUNT];
+    BOOL haveCpuCore[DAGU_TSENS_CPU_CORE_COUNT];
     BOOL haveSoc = false;
     BOOL haveCpu = false;
     BOOL haveGpu = false;
     BOOL haveDdr = false;
     BOOL haveWlan = false;
+    BOOL haveVideo = false;
+    for (UINT32 core = 0u; core < DAGU_TSENS_CPU_CORE_COUNT; ++core) {
+        cpuCoreMax[core] = 0;
+        haveCpuCore[core] = false;
+    }
 
     for (UINT32 sid = 0u; sid < DAGU_TSENS0_CHANNELS; ++sid) {
         if (round->valid0[sid] == false) {
@@ -383,6 +438,15 @@ static inline VOID dagu_tsens_summarize(const DaguTsensRound *round, DaguTsensSu
                 haveGpu = true;
             }
         }
+
+        /* Per-logical-core view: one probe for CPU0..3, the max of two for CPU4..7. */
+        const UINT32 core = dagu_tsens_cpu_core_of_sid(0u, sid);
+        if (core < DAGU_TSENS_CPU_CORE_COUNT) {
+            if ((haveCpuCore[core] == false) || (value > cpuCoreMax[core])) {
+                cpuCoreMax[core] = value;
+                haveCpuCore[core] = true;
+            }
+        }
     }
 
     for (UINT32 sid = 0u; sid < DAGU_TSENS1_CHANNELS; ++sid) {
@@ -408,6 +472,10 @@ static inline VOID dagu_tsens_summarize(const DaguTsensRound *round, DaguTsensSu
                 wlanMilliC = value;
                 haveWlan = true;
                 break;
+            case 2u: /* video */
+                videoMilliC = value;
+                haveVideo = true;
+                break;
             case 3u: /* ddr */
                 ddrMilliC = value;
                 haveDdr = true;
@@ -428,6 +496,12 @@ static inline VOID dagu_tsens_summarize(const DaguTsensRound *round, DaguTsensSu
     out->hasGpu = haveGpu;
     out->hasDdr = haveDdr;
     out->hasWlan = haveWlan;
+    out->hasVideo = haveVideo;
+    for (UINT32 core = 0u; core < DAGU_TSENS_CPU_CORE_COUNT; ++core) {
+        out->hasCpuCore[core] = haveCpuCore[core];
+        out->cpuCoreMilliC[core] = haveCpuCore[core] ? cpuCoreMax[core] : 0;
+    }
+    out->videoMilliC = haveVideo ? videoMilliC : 0;
     out->cpuMaxMilliC = haveCpu ? cpuMax : 0;
     out->gpuMaxMilliC = haveGpu ? gpuMax : 0;
     out->ddrMilliC = haveDdr ? ddrMilliC : 0;
