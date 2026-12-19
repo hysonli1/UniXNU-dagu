@@ -1201,9 +1201,18 @@ static BOOL PagesUncachedMixedHook(UINT64 pa, UINT64 bytes, UINT32 *attr_out)
  * 的 retire->lock，连带拖慢同一把锁下的 BoAlloc。BoFree 现在只做零阻塞判定：
  *   - 从未映射（darwin_map_failure）→ 直接放行；
  *   - 映射过且 retired < need → 首次锁存 free_fence=clientLastFence，返回 Busy；
- *   - 后续帧抬高 clientLastFence 不得饿死已锁存的 BO（retired >= free_fence 即放行）；
- *   - free_fence 锁存后 Map / CpuMap(Lease) 必须拒绝（Busy），防止重新映进 GPU；
- *   - 连接断开清理（ReleaseAllFor）不受 free_fence 阻挡。 */
+ *   - 后续帧抬高 clientLastFence 不得饿死**仍待释放**的 BO（retired >= free_fence 即放行）；
+ *   - 连接断开清理（ReleaseAllFor）不受 free_fence 阻挡；
+ *   - 没有任何后台 reaper 因 free_fence != 0 自动销毁未再次 Free 的 BO。
+ *
+ * v121 合同修正：BoFree 返回 Busy 只表示"这一轮围栏未退休"，BO 仍是活对象、所有权
+ * 未交出。Turnip 的 darwin_cache_evict 按 "VK_NOT_READY keeps it" 保留缓存项并继续
+ * 复用，因此客户端随后合法复用（Map / Lease / DescriptorForToken / Lookup(Many) /
+ * HandleForToken / CpuToken / ...）时必须在同一把锁内撤销 free_fence（revive），
+ * 不能拒成 Busy —— 否则 tu_bo_map 得到 VK_ERROR_MEMORY_MAP_FAILED，而 Mesa release
+ * （-Db_ndebug=true）丢弃 tu_cs_reserve 的返回值，随后写 cs->cur == NULL 导致
+ * backboardd SIGSEGV（实机 t=633.599s："BoCpuMap deferred (BO pending free)" 后
+ * 紧接 "Corpse allowed 1 of 5"）。 */
 static VOID A650BoArenaFreeFenceStateMachine()
 {
     static int owner;
@@ -1255,7 +1264,8 @@ static VOID A650BoArenaFreeFenceStateMachine()
           "free-fence: BO frees once retired reaches free_fence");
     Check(arena.Live() == 0, "free-fence: arena empty after the first state machine");
 
-    /* 4) free_fence 锁存后，Map / CpuMap(Lease) 必须被拒为 Busy。 */
+    /* 4) v121：free_fence 锁存后，Map / CpuMap(Lease) / token 门禁 / 查询必须 revive
+     *    （清标记）并成功，而不是 v120 那样拒成 Busy。 */
     UINT64 gpu = 0;
     Check(arena.SeedHostTestEntry(0x2000, &owner, &gpu, &fakeDescriptor) == Result::Ok,
           "free-fence: seed a BO with an owning descriptor");
@@ -1264,23 +1274,79 @@ static VOID A650BoArenaFreeFenceStateMachine()
     Check(arena.CheckOrLatchFree(gpu, &owner, 200, true, 150, &need) == Result::Busy,
           "free-fence: retired 150 < lastFence 200 latches free_fence=200");
     Check(need == 200u, "free-fence: need is 200 after latching");
+    Check(arena.FreeFenceForTest(gpu) == 200u,
+          "free-fence: pending-free marker is observable on the live BO");
+    /* 没有后台 reaper 会因 free_fence 自动销毁活 BO（ReapOrphans 只收 orphaned）。 */
+    Check(arena.ReapOrphans() == 0 && arena.Live() == 1,
+          "free-fence: no background reaper destroys a pending-free BO");
+    /* 4a) Map 复用：先 Unmap 摘掉旧映射（Unmap 不清 free_fence），再 Map 新地址。 */
+    Check(arena.Unmap(gpu, &owner) == Result::Ok,
+          "free-fence: pending-free BO can still be unmapped");
+    Check(arena.FreeFenceForTest(gpu) == 200u,
+          "free-fence: Unmap does not clear the pending-free marker");
     const UINT32 mapsBefore = smmu.maps;
-    Check(arena.Map(gpu, va + 0x20000, 1, 1, 3, &owner) == Result::Busy,
-          "free-fence: Map is refused with Busy for a BO pending free");
-    Check(arena.Lease(gpu, &tok, &owner) == Result::Busy,
-          "free-fence: CpuMap/Lease is refused with Busy for a BO pending free");
-    Check(smmu.maps == mapsBefore, "free-fence: refused Map never reaches the SMMU");
+    Check(arena.Map(gpu, va + 0x20000, 1, 1, 3, &owner) == Result::Ok,
+          "free-fence: Map revives a pending-free BO instead of returning Busy");
+    Check(arena.FreeFenceForTest(gpu) == 0u,
+          "free-fence: successful Map clears the pending-free marker");
+    Check(smmu.maps == mapsBefore + 1,
+          "free-fence: revived Map really reaches the SMMU");
+    /* 4b) Lease 复用：成功 + 清零。 */
+    Check(arena.CheckOrLatchFree(gpu, &owner, 210, true, 150, &need) == Result::Busy,
+          "free-fence: re-latch after Map revival");
+    Check(arena.FreeFenceForTest(gpu) == 210u, "free-fence: marker latched again");
+    Check(arena.Lease(gpu, &tok, &owner) == Result::Ok,
+          "free-fence: Lease revives a pending-free BO instead of returning Busy");
+    Check(arena.FreeFenceForTest(gpu) == 0u,
+          "free-fence: successful Lease clears the pending-free marker");
+    /* 4c) DescriptorForToken 门禁（与 kernel 共用的 TokenGateLocked）：别的 owner 失败
+     *     且不得 revive；合法持有者成功并 revive。 */
+    Check(arena.CheckOrLatchFree(gpu, &owner, 220, true, 150, &need) == Result::Busy &&
+              arena.FreeFenceForTest(gpu) == 220u,
+          "free-fence: re-latch before the token-gate checks");
+    Check(!arena.TokenGateForTest(tok, &other),
+          "free-fence: token gate refuses another connection owner");
+    Check(arena.FreeFenceForTest(gpu) == 220u,
+          "free-fence: a refused token gate does not revive the BO");
+    Check(arena.TokenGateForTest(tok, &owner),
+          "free-fence: DescriptorForToken gate accepts the leased BO");
+    Check(arena.FreeFenceForTest(gpu) == 0u,
+          "free-fence: the token gate revives the BO it hands out");
+    Check(arena.Unlease(gpu, tok, &owner) == Result::Ok,
+          "free-fence: the token-gate check releases its CPU lease");
+    /* 4d) 查询 / 提交引用（Lookup / LookupMany）同样 revive。 */
+    Check(arena.CheckOrLatchFree(gpu, &owner, 230, true, 150, &need) == Result::Busy,
+          "free-fence: re-latch before query revival");
+    UINT64 q_iova = 0;
+    Check(arena.Lookup(gpu, &q_iova, nullptr, &owner) == Result::Ok,
+          "free-fence: Lookup succeeds on a pending-free BO");
+    Check(arena.FreeFenceForTest(gpu) == 0u,
+          "free-fence: Lookup revives the pending-free BO");
+    Check(arena.CheckOrLatchFree(gpu, &owner, 240, true, 150, &need) == Result::Busy,
+          "free-fence: re-latch before Submit-reference revival");
+    abi::SubmitBuffer ib[1] = {};
+    ib[0].handle = gpu;
+    ib[0].iova = va + 0x20000;
+    ib[0].bytes = 0x100u;
+    UINT64 out_iova = 0;
+    UINT32 out_len = 0;
+    Check(arena.LookupMany(ib, 1, &owner, 0, &out_iova, &out_len) == Result::Ok,
+          "free-fence: Submit validation succeeds on a pending-free BO");
+    Check(arena.FreeFenceForTest(gpu) == 0u,
+          "free-fence: Submit reference revives the pending-free BO");
 
-    /* 5) retired < free_fence 时重复 BoFree：新 clientLastFence 不得覆盖 free_fence，
-     *    仍持续 Busy；直到 retired >= free_fence 才放行（此时 clientLastFence 远高于 free_fence）。 */
+    /* 5) 仍未复用（free_fence 保持锁存）时重复 BoFree：新 clientLastFence 不得覆盖
+     *    free_fence，仍持续 Busy；直到 retired >= free_fence 才放行。 */
+    Check(arena.CheckOrLatchFree(gpu, &owner, 400, true, 150, &need) == Result::Busy,
+          "free-fence: re-latch for the no-reuse starvation check");
     need = 0;
     Check(arena.CheckOrLatchFree(gpu, &owner, 500, true, 199, &need) == Result::Busy,
           "free-fence: repeated BoFree below free_fence stays Busy");
-    Check(need == 200u, "free-fence: free_fence is not overwritten by a newer clientLastFence");
+    Check(need == 400u, "free-fence: free_fence is not overwritten by a newer clientLastFence");
     need = 0;
-    Check(arena.CheckOrLatchFree(gpu, &owner, 500, true, 200, &need) == Result::Ok,
+    Check(arena.CheckOrLatchFree(gpu, &owner, 500, true, 400, &need) == Result::Ok,
           "free-fence: retired == free_fence releases even while retired < clientLastFence");
-    Check(need == 200u, "free-fence: need is still the latched 200");
+    Check(need == 400u, "free-fence: need is still the latched 400");
     Check(arena.Free(gpu, &owner) == Result::Ok,
           "free-fence: BO frees after the repeated-deferral case");
     Check(arena.Live() == 0, "free-fence: arena empty after the guard checks");
@@ -1296,6 +1362,90 @@ static VOID A650BoArenaFreeFenceStateMachine()
     Check(arena.ReleaseAllFor(&owner, 58) == 1,
           "free-fence: ReleaseAllFor reclaims a pending-free BO on client close");
     Check(arena.Live() == 0, "free-fence: arena empty after the close path");
+}
+
+/* ---- 组：v121 Turnip darwin_cache_evict → BoFree Busy → 合法复用 revive ----
+ * 实机路径（UniXNU/.cache/mesa-work/src/freedreno/vulkan/tu_knl_darwin.cc:782-789，
+ * 1 秒定时器 darwin_cache_trim → darwin_cache_evict）：
+ *   1. darwin_release_native 先 BoCpuUnmap（Unlease）再 BoFree；
+ *   2. BoFree 因 retired < clientLastFence 返回 Busy，内核锁存 free_fence；Turnip
+ *      按 "VK_NOT_READY keeps it" 把 BO 留在 retire->cache[]；
+ *   3. 客户端复用该缓存 BO：BoCpuMap（Lease）、BoMap、提交引用（LookupMany）都必须
+ *      成功并清除 free_fence（revive）；否则 Lease 返回 Busy → BoCpuMap 返回
+ *      kIOReturnBusy → tu_bo_map 返回 VK_ERROR_MEMORY_MAP_FAILED（-5），而 Mesa
+ *      release（-Db_ndebug=true）丢弃 tu_cs_reserve 的返回值，随后向 cs->cur == NULL
+ *      写命令 → backboardd SIGSEGV（实机 t=633.599s："BoCpuMap deferred (BO pending
+ *      free): handle=0x40000002b" 后紧接 "Corpse allowed 1 of 5"）；
+ *   4. 之后再次 BoFree 必须锁存**新的** clientLastFence（不是旧的），围栏退休后才释放。 */
+static VOID A650BoArenaTurnipCacheEvictRevive()
+{
+    static int owner;
+    static int fakeDescriptor;
+    ReentrantSmmu smmu;
+    A650BoArena arena;
+    Check(arena.Init(&smmu) == Result::Ok, "turnip-evict: arena ready");
+    const UINT64 va = A650BoArena::kBoWindowIova + 0x40000;
+    UINT64 h = 0;
+    Check(arena.SeedHostTestEntry(0x4000, &owner, &h, &fakeDescriptor) == Result::Ok,
+          "turnip-evict: seed the cached BO");
+    Check(arena.Map(h, va, 3, 1, 3, &owner) == Result::Ok,
+          "turnip-evict: BO is GPU-mapped for the old frame");
+    UINT32 tok = 0;
+    Check(arena.Lease(h, &tok, &owner) == Result::Ok,
+          "turnip-evict: BoCpuMap leases the BO");
+    Check(arena.Unlease(h, tok, &owner) == Result::Ok,
+          "turnip-evict: BoCpuUnmap releases the CPU lease before BoFree");
+    /* BoCpuUnmap 之后 BoFree：retired=250 < clientLastFence=300 → Busy + 锁存。 */
+    UINT32 need = 0;
+    Check(arena.CheckOrLatchFree(h, &owner, 300, true, 250, &need) == Result::Busy,
+          "turnip-evict: BoFree returns Busy and keeps the BO alive");
+    Check(need == 300u && arena.FreeFenceForTest(h) == 300u && arena.Live() == 1,
+          "turnip-evict: Busy latches free_fence=300 without freeing the BO");
+    /* 复用①：BoCpuMap（Lease）→ 必须 revive，而不是 BoCpuMap deferred/Busy。 */
+    Check(arena.Lease(h, &tok, &owner) == Result::Ok,
+          "turnip-evict: reusing the cached BO via BoCpuMap succeeds");
+    Check(arena.FreeFenceForTest(h) == 0u,
+          "turnip-evict: Lease clears free_fence (revive)");
+    Check(arena.TokenGateForTest(tok, &owner),
+          "turnip-evict: DescriptorForToken gate accepts the revived leased BO");
+    Check(arena.Unlease(h, tok, &owner) == Result::Ok,
+          "turnip-evict: CPU lease released again");
+    /* 复用②：GPU 侧 Unmap + 再 Map（BoMap）→ 同样 revive。 */
+    Check(arena.Unmap(h, &owner) == Result::Ok, "turnip-evict: GPU unmap before re-map");
+    Check(arena.CheckOrLatchFree(h, &owner, 400, true, 250, &need) == Result::Busy &&
+              arena.FreeFenceForTest(h) == 400u,
+          "turnip-evict: second BoFree latches free_fence=400");
+    Check(arena.Map(h, va + 0x10000, 3, 1, 3, &owner) == Result::Ok,
+          "turnip-evict: reusing the cached BO via BoMap succeeds");
+    Check(arena.FreeFenceForTest(h) == 0u,
+          "turnip-evict: Map clears free_fence (revive)");
+    /* 复用③：提交引用（LookupMany）→ 同样 revive。 */
+    Check(arena.CheckOrLatchFree(h, &owner, 450, true, 250, &need) == Result::Busy &&
+              arena.FreeFenceForTest(h) == 450u,
+          "turnip-evict: third BoFree latches free_fence=450");
+    abi::SubmitBuffer ib[1] = {};
+    ib[0].handle = h;
+    ib[0].iova = va + 0x10000;
+    ib[0].bytes = 0x100u;
+    UINT64 out_iova = 0;
+    UINT32 out_len = 0;
+    Check(arena.LookupMany(ib, 1, &owner, 0, &out_iova, &out_len) == Result::Ok,
+          "turnip-evict: a new Submit referencing the cached BO succeeds");
+    Check(arena.FreeFenceForTest(h) == 0u,
+          "turnip-evict: Submit reference revives the BO");
+    /* 后续 BoFree：锁存新的 clientLastFence=500（旧 300/400/450 不得残留）。 */
+    need = 0;
+    Check(arena.CheckOrLatchFree(h, &owner, 500, true, 450, &need) == Result::Busy,
+          "turnip-evict: next BoFree defers with the new last fence");
+    Check(need == 500u && arena.FreeFenceForTest(h) == 500u,
+          "turnip-evict: the new clientLastFence (500) is latched, not a stale one");
+    need = 0;
+    Check(arena.CheckOrLatchFree(h, &owner, 500, true, 500, &need) == Result::Ok &&
+              need == 500u,
+          "turnip-evict: once retired >= new free_fence the release is allowed");
+    Check(arena.Free(h, &owner) == Result::Ok,
+          "turnip-evict: the BO frees after the fence retires");
+    Check(arena.Live() == 0, "turnip-evict: arena empty at the end");
 }
 
 static VOID V119OwnerUncachedGate()
@@ -1475,4 +1625,5 @@ VOID RunBoTests()
     V119OwnerUncachedGate();
 
     A650BoArenaFreeFenceStateMachine();
+    A650BoArenaTurnipCacheEvictRevive();
 }

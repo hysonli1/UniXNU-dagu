@@ -275,6 +275,126 @@ static VOID A650CpAsyncStallTripsBreaker()
     Check(cp2.IsPoisoned(), "stall: poll-only wait trips the breaker");
 }
 
+/* ---- 回归：空闲时间绝不能被当成 GPU 卡死时间（真机 100% 实证的假熔断）----------
+ * 真机现场：Submit #5 退休后 GPU 空闲 1.48 s（无提交）；随后 WidgetRenderer_D 发出
+ * Submit #6（issued=6），在同一笔提交里 CheckAsyncStall(5) 拿 1.48 s 前的旧时间戳
+ * 算出 gap > kAsyncStallNs，瞬间锁死 poisoned_，之后 backboardd 的所有提交全被
+ * "CP poisoned" 拒绝，永远进不去桌面（cb0_fsr=0/rbbm_status 显示 Submit #6 在正常跑）。
+ *
+ * 契约：
+ *   A) 空闲态（retired >= issued）调用 CheckAsyncStall 必须把计时起点清零；
+ *      之后空闲 5 * kAsyncStallNs 再提交，新提交绝不能误判；
+ *   B) 空闲期间没人调用 CheckAsyncStall，新提交入环时也要在锁内刷新起点；
+ *   C) 真实挂死（新提交入环后 retired 一直不动 > kAsyncStallNs）仍必须熔断。 */
+static VOID A650CpAsyncIdleGapNoFalseStall()
+{
+    const UINT64 stall_ns = A650Cp::kAsyncStallNs;
+    const UINT64 iova = 0x70001000ull;
+    const UINT32 bytes = 64u;
+
+    /* ---- 场景 A：Submit #1 退休 → 调 CheckAsyncStall(1)（空闲分支）→ 空闲 5x 门限
+     * → Submit #2 入环 → CheckAsyncStall(1) 必须返回 false；再超时才是真挂死。 ---- */
+    {
+        ProgressCpIo io;
+        MockSmmu smmu;
+        GpuPlatformData data = CpTestData();
+        A650Cp cp(io, smmu, data);
+        GpuCp &iface = cp;
+        Check(cp.Init() == Result::Ok, "idle-gap A: A650Cp::Init succeeds");
+        cp.SetAsyncForTest(true);
+        const UINT32 diag_after_init = io.diag_reads;
+        cp.HostSetNowNsForTest(1ull * stall_ns);
+
+        UINT32 fence = 0;
+        Check(iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence) == Result::Ok,
+              "idle-gap A: submit #1 succeeds");
+        Check(fence != 0u, "idle-gap A: submit #1 gets a fence number");
+        const UINT32 fence1 = fence;
+        cp.HostWriteFenceForTest(fence1);   /* Submit #1 退休（retired=fence1） */
+
+        /* 模拟真机上"退休后有人在纯轮询路径调过一次 CheckAsyncStall(1)"：
+         * WaitFenceTimeout(fence1 + 1, 0) 看到 fence(fence1) < fence1+1 →
+         * 走 CheckAsyncStall(fence1)。此刻 GPU 空闲（retired >= issued）→ 必须
+         * 返回 false（Timeout、不中毒）
+         * 并清零 last_progress_ns_。旧代码在这里把空闲时间写进起点，埋下假 gap。 */
+        Check(iface.WaitFenceTimeout(fence1 + 1u, 0ull) == Result::Timeout,
+              "idle-gap A: CheckAsyncStall(1) while idle returns false (Timeout)");
+        Check(!cp.IsPoisoned(), "idle-gap A: idle CheckAsyncStall never poisons the CP");
+        Check(io.diag_reads == diag_after_init, "idle-gap A: no diag while idle");
+
+        /* 空闲 5 * kAsyncStallNs（期间无提交、也无人调用 CheckAsyncStall）。 */
+        cp.HostSetNowNsForTest(1ull * stall_ns + 5ull * stall_ns);
+
+        /* Submit #2 入环（prev_issued=1, retired=1 → 空闲→忙碌，起点刷新到本笔入环）：
+         * 异步路径入环后立刻 CheckAsyncStall(1)，旧代码在此瞬间误判 Timeout+中毒。 */
+        Check(iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence) == Result::Ok,
+              "idle-gap A: submit #2 after a 5x idle gap succeeds (no false stall)");
+        Check(fence > fence1, "idle-gap A: submit #2 advances the fence number");
+        const UINT32 fence2 = fence;
+        Check(!cp.IsPoisoned(), "idle-gap A: a submit after idle does not poison the CP");
+        Check(io.diag_reads == diag_after_init,
+              "idle-gap A: the idle gap never triggers RingTimeoutDiag");
+        UINT32 issued = 0, retired = 0;
+        Check(cp.FenceProgress(&issued, &retired) && issued == fence2 && retired == fence1,
+              "idle-gap A: FenceProgress shows issued=fence2 retired=fence1 after submit #2");
+        Check(iface.WaitFenceTimeout(fence2, 0ull) == Result::Timeout,
+              "idle-gap A: CheckAsyncStall(1) right after submit #2 returns false (Timeout)");
+        Check(!cp.IsPoisoned(), "idle-gap A: still unpoisoned right after submit #2");
+
+        /* 真实挂死：新提交入环后 retired 仍停在 1，再超过门限就必须熔断。 */
+        cp.HostSetNowNsForTest(1ull * stall_ns + 5ull * stall_ns + 2ull * stall_ns);
+        Check(iface.WaitFenceTimeout(fence2, 0ull) == Result::Fault,
+              "idle-gap A: a real stall after the new submit still trips the breaker");
+        Check(cp.IsPoisoned(), "idle-gap A: a real stall latches poisoned_");
+        Check(io.diag_reads == diag_after_init + 1u,
+              "idle-gap A: a real stall runs RingTimeoutDiag exactly once");
+    }
+
+    /* ---- 场景 B：#1 退休后**不调用** CheckAsyncStall 直接空闲 5x 门限 → Submit #2。
+     * 入环时必须在锁内把起点刷新到"本笔入环时刻"（NoteIssuedLocked 空闲→忙碌分支）。 */
+    {
+        ProgressCpIo io;
+        MockSmmu smmu;
+        GpuPlatformData data = CpTestData();
+        A650Cp cp(io, smmu, data);
+        GpuCp &iface = cp;
+        Check(cp.Init() == Result::Ok, "idle-gap B: A650Cp::Init succeeds");
+        cp.SetAsyncForTest(true);
+        const UINT32 diag_after_init = io.diag_reads;
+        cp.HostSetNowNsForTest(1ull * stall_ns);
+
+        UINT32 fence = 0;
+        Check(iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence) == Result::Ok,
+              "idle-gap B: submit #1 succeeds");
+        Check(fence != 0u, "idle-gap B: submit #1 gets a fence number");
+        const UINT32 fence1 = fence;
+        cp.HostWriteFenceForTest(fence1);   /* Submit #1 退休 */
+
+        /* 关键：期间完全不调用 CheckAsyncStall，直接空闲 5 倍门限。 */
+        cp.HostSetNowNsForTest(1ull * stall_ns + 5ull * stall_ns);
+        Check(iface.SubmitIbs(&iova, &bytes, 1, 0u, &fence) == Result::Ok,
+              "idle-gap B: submit #2 after an unobserved 5x idle gap succeeds");
+        Check(fence > fence1, "idle-gap B: submit #2 advances the fence number");
+        const UINT32 fence2 = fence;
+        Check(!cp.IsPoisoned(), "idle-gap B: no false stall without a prior idle check");
+        Check(io.diag_reads == diag_after_init,
+              "idle-gap B: no RingTimeoutDiag on an idle gap");
+        /* 显式再确认一次 CheckAsyncStall(fence1) 不会误判：fence(fence1) < fence2
+         * 触发 CheckAsyncStall(fence1)，必须返回 false（Timeout）而不是 Fault。 */
+        Check(iface.WaitFenceTimeout(fence2, 0ull) == Result::Timeout,
+              "idle-gap B: CheckAsyncStall(1) after submit #2 returns false (Timeout)");
+        Check(!cp.IsPoisoned(), "idle-gap B: still unpoisoned after the explicit check");
+
+        /* 真实挂死仍必须熔断。 */
+        cp.HostSetNowNsForTest(1ull * stall_ns + 5ull * stall_ns + 2ull * stall_ns);
+        Check(iface.WaitFenceTimeout(fence2, 0ull) == Result::Fault,
+              "idle-gap B: a real stall still trips the breaker");
+        Check(cp.IsPoisoned(), "idle-gap B: a real stall latches poisoned_");
+        Check(io.diag_reads == diag_after_init + 1u,
+              "idle-gap B: a real stall runs RingTimeoutDiag exactly once");
+    }
+}
+
 /* ---- 组 2a：rptr 越界 fail-closed --------------------------------------------------
  * 越界 rptr 不是"环空"。旧代码按 in_ring = 0 处理，接着就会把新包写进 CP 还没读的
  * 槽里（环内容被踩坏 = 不可恢复的 CP hang）。契约：返回 Fault、锁存 poisoned_、
@@ -1039,6 +1159,7 @@ VOID RunCpTests()
     A650CpAsyncSubmitReturnsImmediately();
     A650CpAsyncRingBusyDoesNotBurnSeq();
     A650CpAsyncStallTripsBreaker();
+    A650CpAsyncIdleGapNoFalseStall();
     A650CpRptrOutOfRangeFailsClosed();
     A650CpWptrFencedFailsInsteadOfOk();
     A650CpWaitFenceTimeoutUnready();

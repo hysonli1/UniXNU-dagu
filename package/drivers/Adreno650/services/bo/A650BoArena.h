@@ -293,7 +293,14 @@ public:
      *     retiredFence >= need → 允许释放；
      *   - 否则：首次遇到时把 clientLastFence 锁存进 free_fence（防止后续新帧把
      *     clientLastFence 推高而饿死这笔 BO），返回 Busy，调用方必须立刻重试而非阻塞。
-     * 成功返回时 `*outNeedFence` 写入本 BO 所需的退休 fence（无 fence 需求时为 0）。 */
+     * 成功返回时 `*outNeedFence` 写入本 BO 所需的退休 fence（无 fence 需求时为 0）。
+     * v121 合同修正：这里的 Busy 只表示"这一轮还不能拆表"，**不**表示 BO 已归内核
+     * 所有 —— BO 仍是活对象、所有权未交出。客户端随后通过 Map / Lease /
+     * DescriptorForToken / Lookup(Many) / HandleForToken / CpuToken / Mapping /
+     * Descriptor 合法复用它时，这些路径在**同一把锁内**清除 free_fence（revive），
+     * 之后再次 BoFree 会按新的 clientLastFence 重新锁存。free_fence 只是 BoFree
+     * 重试闸门：没有任何后台 reaper 因它自动销毁未再次 Free 的 BO（Free /
+     * ReleaseAllFor / ReapOrphans 都不读它；后两者只处理关闭/孤立的 BO）。 */
     Result CheckOrLatchFree(UINT64 handle, const VOID *owner, UINT32 clientLastFence,
                             BOOL fenceKnown, UINT32 retiredFence, UINT32 *outNeedFence);
 
@@ -479,6 +486,31 @@ public:
         }
         return Result::Argument;
     }
+    /* ---- v121：free_fence 可观测面 + DescriptorForToken 门禁（host 单测专用）----
+     * host 没有 IOKit，DescriptorForToken 整段在 #ifdef DAGU_GPU_KERNEL 里；但它的
+     * 元数据门禁 TokenGateLocked 是纯逻辑，两种构建共用同一份实现。这里直接调用
+     * 那份实现，确保"复用后 free_fence 清零 ⇒ token 门禁放行"在 host 上也能被钉住。
+     * 产品代码不得调用。 */
+    UINT32 FreeFenceForTest(UINT64 handle) const
+    {
+        for (UINT32 i = 0; i < kMaxBo; ++i) {
+            if (entries_[i].handle == handle) return entries_[i].free_fence;
+        }
+        return 0;
+    }
+    BOOL TokenGateForTest(UINT32 token, const VOID *owner)
+    {
+        UINT32 slot = 0;
+        BOOL denied = false;
+        const VOID *holder = nullptr;
+        LockAcquire();
+        const BOOL ok = TokenGateLocked(token, owner, &slot, &denied, &holder);
+        LockRelease();
+        (void)slot;
+        (void)denied;
+        (void)holder;
+        return ok;
+    }
 #endif
 
 private:
@@ -497,7 +529,9 @@ private:
         bool   mapped = false;
         /* v120：首次 BoFree 判定需要等待时锁存的 retirement fence（0 = 未锁存）。
          * 锁存后不再被新的 clientLastFence 覆盖，保证这笔 BO 不会因后续帧推进
-         * clientLastFence 而永远等不到 retired >= need。 */
+         * clientLastFence 而永远等不到 retired >= need。
+         * v121：它只是 BoFree 重试闸门，不是销毁标记；BO 被客户端合法复用
+         * （Map / Lease / token 门禁 / Lookup(Many) / ...）时在锁内清零（revive）。 */
         UINT32 free_fence = 0;
         /* GAP-22 Phase 2：这笔 BO 映射在哪个 VM 的地址空间里（默认 kKernelVm =
          * 无 VM 语义的后端/内核窗）。Unmap 必须带着它走 UnmapVm，否则会去拆
@@ -612,6 +646,12 @@ private:
      *   条目有主但不等                             → 拒绝并记 LOG_ERROR(TAG_GPU, GPU_BO)（F2）；
      *   相等或 owner==nullptr                      → 放行。 */
     static BOOL OwnedByLocked(const Entry &e, const void *owner);
+
+    /* v121：DescriptorForToken 的纯元数据门禁（token→slot、归属、租约、unreleasable）。
+     * 调用方须持锁；成功时 revive（清 free_fence）并把 token-1 写进 `*outSlot`。
+     * 与 host 单测的 TokenGateForTest 共用同一份实现，避免测试与产品路径分叉。 */
+    BOOL TokenGateLocked(UINT32 token, const VOID *owner, UINT32 *outSlot,
+                         BOOL *outDenied, const VOID **outHolder);
 
     /* CPU D-cache 物理页维护（dc civac via phystokv + dsb sy）；host 构建为空操作。 */
     static VOID MaintainSpans(const Extent *segs, UINT32 seg_count, UINT64 pa, BYTES bytes);

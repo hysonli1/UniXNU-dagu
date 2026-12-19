@@ -203,11 +203,17 @@ private:
     /* 单调纳秒时钟：内核 mach_absolute_time → absolutetime_to_nanoseconds（与 fence 等待
      * 同一口径），host 是 steady_clock 纳秒（并支持 HostSetNowNsForTest 拨表）。 */
     UINT64 NowNs() const;
-    /* 异步停滞检查/熔断（**只在锁外调用**）：retired = CP 已写回的 fence。
+    /* 异步停滞检查/熔断：retired = CP 已写回的 fence。
+     * 内部用 RingLock 保护记账状态；**调用方不得持 RingLock**（IOLock 非递归），
+     * 且 LOG_ERROR/RingTimeoutDiag 的 MMIO 诊断在锁外执行。
      * 返回 true = 已停滞（本次已锁存 poisoned_），调用方必须立刻失败返回：
      * SubmitIbs 的 async_ 分支 → Timeout（**绝不 Busy**），WaitFenceTimeout 的
      * 0 超时轮询 → Fault。 */
     BOOL CheckAsyncStall(UINT32 retired);
+    /* 持 RingLock 调用：推进 issued 水位（prev_issued → seq）。若本笔提交之前 GPU
+     * 处于空闲态（retired >= prev_issued），立刻把异步停滞的计时起点钉在本次入环
+     * 时刻 —— 否则两次提交之间空闲多久，新提交一入环就会用旧时间戳误判停滞。 */
+    VOID NoteIssuedLocked(UINT32 seq);
     /* 带锁跑一次“入环 → kick → 等完成”，超时诊断在释放锁之后。 */
     Result SubmitGate(const UINT32 *pkt, UINT32 dwords,
                       UINT32 seq = 0, UINT32 ib_count = 0,
@@ -232,8 +238,11 @@ private:
     UINT32 issued_seq_ = 0;
     BOOL async_ = false;
     /* 异步停滞诊断（M5 补强）：最后一次观测到 retired 前进的纳秒时间戳、那一次的 retired
-     * 水位，以及"诊断只打一次"的闩。last_progress_ns_ == 0 = 还没有"未退休提交"的起点：
-     * 首次必须先落时间戳，绝不能一上来就判超时（否则第一帧就熔断）。 */
+     * 水位，以及"诊断只打一次"的闩。last_progress_ns_ == 0 = 当前没有计时起点（GPU
+     * 空闲，或刚出现第一笔未退休提交）：必须先落时间戳，绝不能一上来就判超时。
+     * 空闲（issued == 0 || retired >= issued）时**必须**清零 —— 空闲时间不是 GPU 卡死
+     * 时间，否则空闲 1.48 s 后新提交一入环就被误判停滞（真机假熔断根因）。
+     * 只经 RingLock 访问。 */
     UINT64 last_progress_ns_ = 0;
     UINT32 last_retire_seen_ = 0;
     bool stall_diag_done_ = false;

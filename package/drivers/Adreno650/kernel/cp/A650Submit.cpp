@@ -419,54 +419,104 @@ UINT64 A650Cp::NowNs() const
 #endif
 }
 
-/* 异步停滞检查与熔断（M5 补强）。**只在锁外调用**（它可能跑 RingTimeoutDiag 读 MMIO）。
+/* 异步停滞检查与熔断（M5 补强）。**调用方不得持 RingLock**：本函数内部用 RingLock
+ * 保护记账状态，并在读 MMIO 的 LOG_ERROR/RingTimeoutDiag 之前释放。
  *
  * 事实基础：issued_seq_ 只在包真的进环后抬高，memptrs.fence 只由 CP 写。
  * 于是"issued 在前进、retired 一动不动"就是异步挂死唯一可靠的信号：同步路径上有人在
  * WaitFence 里等到超时并锁 poisoned_，异步路径**根本没人等**，没有这个检查就永远没人
  * 上报（客户端用 0 超时轮询也不会报）。
  *
- * 判据（只做记账，不做任何 I/O）：
- *   ① retired 变了 = CP 有进展：记下新水位与时间戳，立即返回 false；
- *   ② retired 没变、但还有未退休提交（retired < issued_seq_）：
+ * 判据（只做记账，不做任何 I/O；诊断在锁外）：
+ *   ① 空闲（issued == 0 || retired >= issued = 没有任何未退休提交）：更新
+ *      last_retire_seen_ = retired、**清零** last_progress_ns_ = 0，返回 false。
+ *      空闲时间绝不能记成"进度时间戳"——否则空闲多久，下一笔新提交一入环就会拿旧
+ *      时间戳算出假 gap，把正在正常跑的 CP 误判成停滞（真机 1.48 s 空闲 → Submit #6
+ *      刚入环 < 0.1 ms 就被锁死 poisoned_ 的 100% 实证假熔断根因）。
+ *   ② 有未退休提交时 retired 前进 = CP 有进展：记下新水位，并把计时起点重置到
+ *      现在（last_progress_ns_ = NowNs()），返回 false；
+ *   ③ retired 没变、但还有未退休提交（retired < issued_seq_）：
  *      - last_progress_ns_ == 0 说明"刚出现第一笔未退休提交"，先落时间戳，
  *        **绝不**首次就判超时（否则第一帧就熔断）；
  *      - 超过 kAsyncStallNs 仍无进展 = 停滞：置 stall_diag_done_，在锁外跑一次
- *        RingTimeoutDiag + 报错，然后锁存 poisoned_。
+ *        LOG_ERROR + RingTimeoutDiag，然后回到锁内锁存 poisoned_。
  * 返回 true = 已停滞/已熔断，调用方必须立刻失败返回，不得再当正常提交。
  *
- * 并发：本函数只用普通读写。两个提交者同时进入极端情况下最多重跑一次诊断，
- * 不影响正确性（poisoned_ 的锁存与检查都在 RingLock 内）。 */
+ * 并发：记账状态的读写与判断都在 RingLock 内；两个提交者同时进入极端情况下最多
+ * 重跑一次诊断（stall_diag_done_ 只让一个赢家诊断），不影响正确性。 */
 BOOL A650Cp::CheckAsyncStall(UINT32 retired)
 {
+    UINT32 diag_wptr = 0;
+    bool run_diag = false;
+
+    RingLock();
     const UINT32 issued = __atomic_load_n(&issued_seq_, __ATOMIC_ACQUIRE);
+    /* ① 空闲：没有任何未退休提交。清掉计时起点并返回 —— 空闲时间不是卡死时间。 */
+    if (issued == 0u || retired >= issued) {
+        last_retire_seen_ = retired;
+        last_progress_ns_ = 0u;
+        RingUnlock();
+        return false;
+    }
+    /* ② 有未退休提交，且 retired 前进了：CP 有进展，从现在重新计时。 */
     if (retired != last_retire_seen_) {
         last_retire_seen_ = retired;
         last_progress_ns_ = NowNs();
+        RingUnlock();
         return false;
     }
-    if (issued == 0u || retired >= issued) return false;   /* 没有未退休的提交 */
     if (last_progress_ns_ == 0u) {
         last_progress_ns_ = NowNs();
+        RingUnlock();
         return false;
     }
     const UINT64 now_ns = NowNs();
-    if (now_ns <= last_progress_ns_) return false;   /* 时钟没动/回绕：不判超时 */
+    if (now_ns <= last_progress_ns_) {   /* 时钟没动/回绕：不判超时 */
+        RingUnlock();
+        return false;
+    }
     const UINT64 gap_ns = now_ns - last_progress_ns_;
-    if (gap_ns <= kAsyncStallNs) return false;
+    if (gap_ns <= kAsyncStallNs) {
+        RingUnlock();
+        return false;
+    }
     if (!stall_diag_done_) {
         stall_diag_done_ = true;
+        run_diag = true;
+        diag_wptr = wptr_;   /* wptr_ 由 RingLock 保护，锁内取快照后再带出去 */
+    }
+    RingUnlock();
+
+    if (run_diag) {
         /* 先打日志再读寄存器：诊断有可能在总线上挂死，日志不能再排在它后面。
-         * 这里已经在锁外（调用点都在 RingUnlock 之后），卡住也不会拖死别的提交者。 */
+         * 两步都在锁外（RingUnlock 之后），卡住也不会拖死别的提交者。 */
         LOG_ERROR(TAG_GPU, GPU_CP,
                   "async stall: issued=%u retired=%u wptr_=%u gap=%llu us\n",
-                  issued, retired, wptr_, (unsigned long long)(gap_ns / 1000ull));
-        RingTimeoutDiag(wptr_);
+                  issued, retired, diag_wptr, (unsigned long long)(gap_ns / 1000ull));
+        RingTimeoutDiag(diag_wptr);
     }
+    /* 诊断结束（锁外）后再锁存熔断位：与检查都在 RingLock 内。 */
     RingLock();
     __atomic_store_n(&poisoned_, true, __ATOMIC_RELEASE);
     RingUnlock();
     return true;
+}
+
+/* 持 RingLock 调用：推进 issued 水位。空闲 → 忙碌的跳变点（本笔提交前
+ * retired >= prev_issued）必须立刻刷新异步停滞的计时起点，这样即使两次提交之间
+ * 经历了任意长空闲（且期间没人调用过 CheckAsyncStall），新提交的超时计时也严格从
+ * "本笔新提交入环时刻"起算。 */
+VOID A650Cp::NoteIssuedLocked(UINT32 seq)
+{
+    const UINT32 prev_issued = __atomic_load_n(&issued_seq_, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&issued_seq_, seq, __ATOMIC_RELEASE);
+    if (!memptrs_.cpu) return;
+    const UINT32 retired =
+        static_cast<const volatile UINT32 *>(memptrs_.cpu)[kFenceOffset / 4];
+    if (retired >= prev_issued) {
+        last_retire_seen_ = retired;
+        last_progress_ns_ = NowNs();
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -677,8 +727,10 @@ Result A650Cp::SubmitIbsVm(UINT32 vm, const UINT64 *iovas, const UINT32 *bytes, 
              * ring_vm_ 记成新的目标 VM（失败则保持旧值，下一笔会重发前导）。 */
             CommitCpTableUpdateLocked();
             /* 只有包**真的进了环、WPTR 也推出去**之后，才抬 issued 水位（release）。
-             * 读者看到 issued 即代表“这个 seq 的包一定在环里且已交给 CP”。 */
-            __atomic_store_n(&issued_seq_, seq, __ATOMIC_RELEASE);
+             * 读者看到 issued 即代表“这个 seq 的包一定在环里且已交给 CP”。
+             * NoteIssuedLocked：若本笔之前 GPU 空闲（retired >= prev_issued），
+             * 在锁内把异步停滞计时起点刷新到本笔入环时刻 —— 空闲多久都不误判。 */
+            NoteIssuedLocked(seq);
         } else {
             /* 没进环：前导还留在本地 pkt 里，硬件没有任何变化 —— 撤销 pending 即可。 */
             cp_switch_pending_ = false;
@@ -771,8 +823,11 @@ Result A650Cp::SubmitIbsVm(UINT32 vm, const UINT64 *iovas, const UINT32 *bytes, 
         return r;
     }
     /* 降级路径没有中断，但 issued 水位同样只反映“已入环”：SubmitGate 返回 Ok 之前
-     * 它已经等到 CP 消费（rptr 追上 wptr），所以这一步是安全的。 */
-    __atomic_store_n(&issued_seq_, seq, __ATOMIC_RELEASE);
+     * 它已经等到 CP 消费（rptr 追上 wptr），所以这一步是安全的。
+     * 与中断路径同样在 RingLock 内推进，并在空闲→忙碌时刷新停滞计时起点。 */
+    RingLock();
+    NoteIssuedLocked(seq);
+    RingUnlock();
     if (fence_out) *fence_out = seq;
     /* 降级路径同样在 DispatchUnlock 之后：只写时间戳+唤醒，不碰 HFI。 */
     DcvsNoteSubmit(NowNs());

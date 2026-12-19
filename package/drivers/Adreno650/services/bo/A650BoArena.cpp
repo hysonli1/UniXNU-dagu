@@ -935,7 +935,10 @@ Result A650BoArena::HandleForToken(UINT32 token, UINT64 *handle, const VOID *own
     LockAcquire();
     for (UINT32 i = 0; i < kMaxBo; i++) {
         if (entries_[i].token != token || entries_[i].handle == 0) continue;
-        if (OwnedByLocked(entries_[i], owner)) found = entries_[i].handle;
+        if (OwnedByLocked(entries_[i], owner)) {
+            entries_[i].free_fence = 0u;   /* v121：合法 token 查询即 revive */
+            found = entries_[i].handle;
+        }
         found_owner = entries_[i].owner_client;
         break;
     }
@@ -1018,16 +1021,13 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
                     (unsigned long long)handle, holder, owner);
         return Result::Argument;
     }
-    /* v120：已进入待释放态（free_fence 已锁存）的 BO 不允许再次映射 —— 否则用户态
-     * 可以在 GPU 还没退休到 free_fence 时把同一笔 BO 重新映进 GPU，破坏释放守卫。 */
-    if (me.free_fence != 0u) {
-        const UINT32 latch = me.free_fence;
-        LockRelease();
-        LOG_DEBUG(TAG_GPU, GPU_BO,
-                  "map refused (BO pending free fence=%u): handle=0x%llx iova=0x%llx\n",
-                  latch, (unsigned long long)handle, (unsigned long long)iova);
-        return Result::Busy;
-    }
+    /* v121：free_fence != 0 只说明此前一次 BoFree 还没等到围栏，BO 仍是活对象、并未
+     * 释放（Turnip 的 darwin_cache_evict 收到 Busy 后按 "VK_NOT_READY keeps it"
+     * 把它留在 retire->cache[] 里继续复用）。客户端此时重新 BoMap 就是合法复用：
+     * 必须放行并在 Map 成功提交时清掉 free_fence（revive），绝不能拒成 Busy ——
+     * 否则 tu_bo_map 得到 VK_ERROR_MEMORY_MAP_FAILED，release 构建随后写
+     * cs->cur == NULL → backboardd SIGSEGV（实机 t=633.599s）。
+     * 这里只放行；清零放在第三段成功提交时（Map 失败不能撤销 pending-free）。 */
 
     if (me.busy) { LockRelease(); DAGU_MAP_REFUSE("concurrent map in flight"); }
     if (me.iova) {
@@ -1273,6 +1273,7 @@ Result A650BoArena::Map(UINT64 handle, UINT64 iova, UINT32 permissions, UINT32 w
         me.iova = iova;
 
         me.mapped = true;   /* v120：一旦成功映射过，之后释放必须等本 BO 的 free_fence */
+        me.free_fence = 0u; /* v121：成功复用即 revive（撤销之前 BoFree 锁存的待释放标记） */
         /* P0：映射成功且需要 cache 维护 ⇒ 登记进 care 索引（AcquireImportedWritesFor
          * 之后只扫这几个槽，不再 O(kMaxBo) 扫全表）。busy 在锁内置位期间 Free 一律
          * 返回 Busy，所以这里 me 一定还是同一个 BO。 */
@@ -1419,7 +1420,10 @@ UINT32 A650BoArena::VmOf(UINT64 handle, const VOID *owner)
     UINT32 vm = kKernelVm;
     LockAcquire();
     if (Entry *ep = SlotLocked(handle)) {
-        if (OwnedByLocked(*ep, owner)) vm = ep->vm_id;
+        if (OwnedByLocked(*ep, owner)) {
+            ep->free_fence = 0u;   /* v121：客户端查询即 revive */
+            vm = ep->vm_id;
+        }
     }
     LockRelease();
     return vm;
@@ -1432,6 +1436,7 @@ Result A650BoArena::PaOf(UINT64 handle, UINT64 *pa, const VOID *owner)
     LockAcquire();
     if (Entry *ep = SlotLocked(handle)) {
         if (OwnedByLocked(*ep, owner)) {
+            ep->free_fence = 0u;   /* v121：客户端查询即 revive */
             /* 多段 BO 取第一段：只给"整块连续"的内核缓冲（AllocMapped）用，
              * 那些条目 extents == nullptr、pa 就是整块基址。 */
             *pa = (ep->extents && ep->extent_count) ? ep->extents[0].pa : ep->pa;
@@ -1784,6 +1789,7 @@ Result A650BoArena::Lookup(UINT64 handle, UINT64 *iova, BYTES *bytes, const VOID
     LockAcquire();
     if (Entry *ep = SlotLocked(handle)) {
         if (OwnedByLocked(*ep, owner)) {
+            ep->free_fence = 0u;   /* v121：查询即 revive（BO 仍是活对象） */
             got_iova = ep->iova;
             got_bytes = ep->bytes;
             r = Result::Ok;
@@ -1866,6 +1872,12 @@ Result A650BoArena::LookupMany(const abi::SubmitBuffer *bufs, UINT32 count, cons
         out_iovas[i] = start;              /* CP 真正要取的 IOVA（基址 + 块内偏移） */
         out_lens[i] = (UINT32)len;
     }
+    /* v121：整批校验通过才 revive（失败的 Submit 不算合法复用）。 */
+    if (r == Result::Ok) {
+        for (UINT32 i = 0; i < count; ++i) {
+            if (Entry *ep = SlotLocked(bufs[i].handle)) ep->free_fence = 0u;
+        }
+    }
     LockRelease();
     /* 日志一律在锁外打：LOG_ERROR 要拿控制台缓冲，不该出现在提交热路径的临界区里。 */
     if (r != Result::Ok && owner) {
@@ -1882,7 +1894,10 @@ BOOL A650BoArena::IsImported(UINT64 handle, const VOID *owner)
     BOOL imported = false;
     LockAcquire();
     if (Entry *ep = SlotLocked(handle)) {
-        if (OwnedByLocked(*ep, owner)) imported = ep->imported;
+        if (OwnedByLocked(*ep, owner)) {
+            ep->free_fence = 0u;   /* v121：客户端查询即 revive */
+            imported = ep->imported;
+        }
     }
     LockRelease();
     return imported;
@@ -1894,7 +1909,10 @@ BOOL A650BoArena::IsReadOnly(UINT64 handle, const VOID *owner)
     BOOL ro = false;
     LockAcquire();
     if (Entry *ep = SlotLocked(handle)) {
-        if (OwnedByLocked(*ep, owner)) ro = ep->read_only;
+        if (OwnedByLocked(*ep, owner)) {
+            ep->free_fence = 0u;   /* v121：客户端查询即 revive */
+            ro = ep->read_only;
+        }
     }
     LockRelease();
     return ro;
@@ -1910,7 +1928,11 @@ Result A650BoArena::CpuToken(UINT64 handle, UINT32 *token, const VOID *owner)
     if (Entry *ep = SlotLocked(handle)) {
         if (OwnedByLocked(*ep, owner)) {
             if (ep->imported || !ep->token) is_imported = true;
-            else { got = ep->token; ok = true; }
+            else {
+                ep->free_fence = 0u;   /* v121：合法查询即 revive */
+                got = ep->token;
+                ok = true;
+            }
         }
     }
     LockRelease();
@@ -1947,6 +1969,8 @@ Result A650BoArena::Mapping(UINT64 handle, void **cpu, BYTES *bytes, const VOID 
                 IOBufferMemoryDescriptor *bmd =
                     reinterpret_cast<IOBufferMemoryDescriptor *>(ep->descriptor);
                 va = bmd->getBytesNoCopy();
+                /* v121：成功取到内核 CPU 视图也算合法复用 → revive（仅在 va 非空时）。 */
+                if (va) ep->free_fence = 0u;
             }
         }
     }
@@ -1987,8 +2011,6 @@ Result A650BoArena::Lease(UINT64 handle, UINT32 *outToken, const VOID *owner)
     } else if (!OwnedByLocked(*ep, owner)) {
         holder = ep->owner_client;
         r = Result::Argument;
-    } else if (ep->free_fence != 0u) {
-        r = Result::Busy;             /* v120：已进入待释放态，拒绝新的 CPU 映射租约 */
     } else if (ep->imported) {
         r = Result::Unsupported;      /* 导入 BO 的页归调用方任务，禁止再映一遍 */
     } else if (!ep->descriptor) {
@@ -1998,6 +2020,10 @@ Result A650BoArena::Lease(UINT64 handle, UINT32 *outToken, const VOID *owner)
     } else if (ep->leases == 0xFFFFFFFFu) {
         r = Result::MemoryFailed;     /* 上游返回 kIOReturnNoResources */
     } else {
+        /* v121：pending-free（free_fence != 0）的 BO 仍是活对象；BoCpuMap 成功即
+         * 说明客户端在合法复用，撤销待释放标记，不能拒成 Busy（否则 Turnip
+         * tu_bo_map 拿 VK_ERROR_MEMORY_MAP_FAILED → backboardd SIGSEGV）。 */
+        ep->free_fence = 0u;
         ++ep->leases;
         token = ep->token ? ep->token : ((UINT32)(ep - entries_) + 1);
     }
@@ -2042,6 +2068,30 @@ Result A650BoArena::Unlease(UINT64 handle, UINT32 token, const VOID *owner)
     return r;
 }
 
+/* v121：DescriptorForToken 的纯元数据门禁（归属 / token / 租约 / unreleasable）。
+ * 调用方须持锁。成功时 revive（清 free_fence），把 slot 写进 `*outSlot`；调用方再
+ * 在锁内取 descriptor 并 retain。v120 把 free_fence != 0 拒成 Busy 的语义已撤销：
+ * pending-free 的 BO 仍是活对象，持有租约的合法复用必须放行。 */
+BOOL A650BoArena::TokenGateLocked(UINT32 token, const VOID *owner, UINT32 *outSlot,
+                                  BOOL *outDenied, const VOID **outHolder)
+{
+    if (outSlot) *outSlot = 0;
+    if (outDenied) *outDenied = false;
+    if (outHolder) *outHolder = nullptr;
+    if (!token || token > kMaxBo) return false;
+    Entry &ep = entries_[token - 1];
+    if (!ep.handle || ep.token != token) return false;
+    if (!OwnedByLocked(ep, owner)) {
+        if (outDenied) *outDenied = true;
+        if (outHolder) *outHolder = ep.owner_client;
+        return false;
+    }
+    if (ep.unreleasable || ep.leases == 0 || !ep.descriptor) return false;
+    ep.free_fence = 0u;   /* v121：合法拿到映射 = 仍在复用这笔活 BO → revive */
+    if (outSlot) *outSlot = token - 1;
+    return true;
+}
+
 #ifdef DAGU_GPU_KERNEL
 /* 诊断/兼容入口：返回该 BO 的 owning descriptor（**不** retain；调用方只用它看长度/
  * 打印）。clientMemoryForType 必须走 `DescriptorForToken`（那里锁内 retain）。 */
@@ -2055,7 +2105,11 @@ Result A650BoArena::Descriptor(UINT64 handle, IOMemoryDescriptor **md, const VOI
     if (Entry *ep = SlotLocked(handle)) {
         if (!OwnedByLocked(*ep, owner)) { denied = true; holder = ep->owner_client; }
         else if (ep->imported) is_imported = true;   /* 导入 BO 禁止走 clientMemoryForType */
-        else ready = reinterpret_cast<IOMemoryDescriptor *>(ep->descriptor);
+        else {
+            ready = reinterpret_cast<IOMemoryDescriptor *>(ep->descriptor);
+            /* v121：成功取到 descriptor 也算合法复用 → revive（仅 ready 非空时）。 */
+            if (ready) ep->free_fence = 0u;
+        }
     }
     LockRelease();
     if (is_imported) return Result::Unsupported;
@@ -2088,22 +2142,16 @@ Result A650BoArena::DescriptorForToken(UINT32 token, IOMemoryDescriptor **outMd,
     const VOID *holder = nullptr;
     BOOL denied = false;
 
-    BOOL busy = false;   /* v120：BO 已进入待释放态（free_fence 已锁存） */
+    UINT32 slot = 0;
+
     LockAcquire();
-    if (token <= kMaxBo) {
-        Entry &ep = entries_[token - 1];
-        if (ep.handle && ep.token == token) {
-            if (!OwnedByLocked(ep, owner)) {
-                denied = true;
-                holder = ep.owner_client;
-            } else if (ep.free_fence != 0u) {
-                busy = true;   /* v120：已进入待释放态，拒绝新的用户映射 */
-            } else if (!ep.unreleasable && ep.leases > 0 && ep.descriptor) {
-                md = reinterpret_cast<IOMemoryDescriptor *>(ep.descriptor);
-                md->retain();
-                wc = ep.write_combined;
-            }
-        }
+    /* v121：门禁与 host 单测共用 TokenGateLocked；free_fence != 0 不再拒成 Busy，
+     * 成功通过（归属 / 租约 / descriptor）即 revive。 */
+    if (TokenGateLocked(token, owner, &slot, &denied, &holder)) {
+        Entry &ep = entries_[slot];
+        md = reinterpret_cast<IOMemoryDescriptor *>(ep.descriptor);
+        md->retain();
+        wc = ep.write_combined;
     }
     LockRelease();
     if (denied && holder) {
@@ -2111,8 +2159,6 @@ Result A650BoArena::DescriptorForToken(UINT32 token, IOMemoryDescriptor **outMd,
                   "descriptor refused (F2: token=%u belongs to another connection owner=%p caller=%p)\n",
                   token, holder, owner);
     }
-    if (busy) return Result::Busy;
-
     if (!md) return Result::Argument;
     *outMd = md;
     if (outWriteCombined) *outWriteCombined = wc;
@@ -2152,6 +2198,7 @@ Result A650BoArena::SetMetadata(UINT64 handle, const char *text, UINT32 bytes, c
     LockAcquire();
     if (Entry *ep = SlotLocked(handle)) {
         if (OwnedByLocked(*ep, owner)) {
+            ep->free_fence = 0u;   /* v121：客户端元数据写入即 revive */
             for (UINT32 n = 0; n < bytes; n++) ep->metadata[n] = text[n];
             ep->metadata_bytes = bytes;
             ok = true;
@@ -2177,6 +2224,7 @@ Result A650BoArena::GetMetadata(UINT64 handle, char *text, UINT32 capacity, UINT
     LockAcquire();
     if (Entry *ep = SlotLocked(handle)) {
         if (OwnedByLocked(*ep, owner)) {
+            ep->free_fence = 0u;   /* v121：客户端元数据查询即 revive */
             n = capacity < ep->metadata_bytes ? capacity : ep->metadata_bytes;
             for (UINT32 k = 0; k < n; k++) text[k] = ep->metadata[k];
             ok = true;

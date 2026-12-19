@@ -269,6 +269,7 @@ Result A650BoArena::MaintainCache(UINT64 handle, const VOID *owner)
     LockAcquire();
     if (Entry *ep = SlotLocked(handle)) {
         if (OwnedByLocked(*ep, owner)) {
+            ep->free_fence = 0u;   /* v121：显式维护/复用即 revive */
             MaintainEntryCache(*ep);
             r = Result::Ok;
         }
@@ -516,6 +517,10 @@ VOID A650BoArena::PublishImportedScoped(const VOID *owner, const ScopedAccess *a
                 ++skipped;
                 continue;
             }
+            /* v121：manifest 明确说这笔提交要访问该 BO ⇒ 客户端在合法复用它。
+             * 撤销之前 BoFree 锁存的 free_fence；否则渲染目标（不在 IB 清单里）
+             * 复用后旧 free_fence 仍可能让下一次 BoFree 过早放行。 */
+            e.free_fence = 0u;
             const BOOL gpu_writes = (m.acc & 2u) != 0;
             /* Seed-Skip：同 tag + 这次要刷的页区间已被上次清理过的区间完全覆盖 ⇒
              * 这批字节自上次清完至今没人改过（cpu_tag 是"CPU 改过这批字节"的唯一
@@ -675,6 +680,8 @@ VOID A650BoArena::AcquireImportedScoped(const VOID *owner, const ScopedAccess *a
                 ++skipped;
                 continue;
             }
+            /* v121：退休清单命中 = 这笔 GPU 工作访问过该 BO ⇒ revive。 */
+            e.free_fence = 0u;
             ++e.maint_pins;
             batch[n].pa           = e.pa;
             batch[n].bytes        = (UINT64)e.bytes;
@@ -760,7 +767,10 @@ Result A650BoArena::SurfaceGen(const VOID *owner, UINT64 handle, UINT64 *gen_out
     UINT64 gen = 0;
     LockAcquire();
     if (Entry *ep = SlotLocked(handle)) {
-        if (OwnedByLocked(*ep, owner)) gen = ep->surface_gen;
+        if (OwnedByLocked(*ep, owner)) {
+            ep->free_fence = 0u;   /* v121：客户端查询 SurfaceGen 也是合法复用 */
+            gen = ep->surface_gen;
+        }
     }
     LockRelease();
     *gen_out = gen;

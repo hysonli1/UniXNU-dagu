@@ -1069,6 +1069,10 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
          * 由 CheckOrLatchFree 锁存 per-BO free_fence 并立刻返回 kIOReturnBusy；
          * Turnip 的 darwin_release_native 明确把 Busy 处理为 VK_NOT_READY，保留
          * BO 记录与 IOVA 到下一轮 sweep 重试。绝不在这里等待、绝不拆表。 */
+        /* v121：Busy 只表示"这一轮围栏未退休"，BO 仍是活对象、所有权未交出。
+         * Turnip 的 darwin_cache_evict 按 "VK_NOT_READY keeps it" 保留缓存项并继续
+         * 复用；随后 BoCpuMap(Lease)/BoMap/Lookup(Many)/DescriptorForToken 等合法
+         * 复用会在 arena 锁内 revive（清 free_fence），因此不会把复用误拒成 Busy。 */
         GpuCp *const cp = ServiceCp();
         if (cp && cp->IsPoisoned()) {
             /* 组 4：CP 已中毒（异步停滞熔断 / 环判据故障 / WPTR fenced 打不出去）
@@ -1314,8 +1318,10 @@ IOReturn AGXDeviceUserClient::runInner(UINT32 method, IOExternalMethodArguments 
         const Result lease = gArena.Lease(in->handle, &token, this);
         if (lease != Result::Ok) {
             if (lease == Result::Busy) {
-                /* v120：BO 已进入待释放态（free_fence 已锁存）→ 拒绝再次映射。 */
-                LOG_DEBUG(TAG_GPU, GPU_BO,
+                /* v121：Lease 对 pending-free 的活 BO 现在会 revive，不再返回 Busy；
+                 * 这个分支只作防御（当前 Lease 的失败码是 Argument/Unsupported/
+                 * MemoryFailed），保留 LOG_ERROR 便于未来观测真正的并发冲突。 */
+                LOG_ERROR(TAG_GPU, GPU_BO,
                     "BoCpuMap deferred (BO pending free): handle=0x%llx owner=%p\n",
                     (unsigned long long)in->handle, (const void *)this);
                 return kIOReturnBusy;
