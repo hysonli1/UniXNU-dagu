@@ -91,6 +91,11 @@ UINT32 gSlotsBusy;
 UINT32 gSlotsPeak;
 UINT64 gSlotWaits;
 UINT32 gSlotWaitersNow;
+/* Dedicated panic-slot (slot gSlotCount - 1) serialization: normal APFS I/O on other live CPUs
+ * stays on the locked pool (slots 0..gSlotCount - 2), while panic-path flushes serialize on the
+ * reserved last slot without touching gHost.lock or gSlotFree. */
+volatile UINT32 gPanicSlotBusy;
+thread_t gPanicOwner;
 
 struct SlotWaiter {
     SlotWaiter *next;
@@ -325,9 +330,21 @@ UINT32 completionCount(UINT32 slot)
     return __atomic_load_n(&gSlotGen[slot], __ATOMIC_ACQUIRE);
 }
 
+BOOL isPanicSlot(UINT32 slot)
+{
+    return gSlotCount > 1U && slot == gSlotCount - 1U;
+}
+
+BOOL usePanicSlotPath(VOID)
+{
+    if (!__atomic_load_n(&gHost.panic, __ATOMIC_ACQUIRE)) return FALSE;
+    if (!preemption_enabled()) return TRUE;
+    return current_thread() == __atomic_load_n(&gPanicOwner, __ATOMIC_ACQUIRE);
+}
+
 BOOL interruptMode(VOID)
 {
-    return gIrqMode && !gHost.panic;
+    return gIrqMode;
 }
 
 /* Between two polls of a command:
@@ -348,7 +365,7 @@ VOID waitCompletion(UINT32 slot, UINT32 seen, UINT64 started)
     }
     /* Without the interrupt, with interrupts masked or with preemption disabled the wait cannot
      * sleep; IODelay spins in exactly those contexts. Mode 0 (paced) never spins either. */
-    if (!interruptMode() || !canBlock || gWaitMode == kWaitPaced) {
+    if (!interruptMode() || !canBlock || isPanicSlot(slot) || gWaitMode == kWaitPaced) {
         IODelay(2);
         __atomic_fetch_add(&gWaitPauses, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&gWaitPauseTicks, mach_absolute_time() - started, __ATOMIC_RELAXED);
@@ -617,8 +634,9 @@ INT32 issueCommand(const CommandSlot &slot, UINT32 direction, UINT32 dataBytes, 
     for (UINT32 index = 0; index < kUfsUtrdDwords; ++index) words[index] = 0;
     /* The interrupt bit is only set when the handler will actually run: a command that
      * raises IS while IE is 0 would leave the status latched for the next caller. */
+    const BOOL useIrq = interruptMode() && !isPanicSlot(slot.index);
     words[0] = kUfsUtrdDword0Fixed | (direction << kUfsUtrdDword0DirShift) |
-               (interruptMode() ? kUfsUtrdDword0Irq : 0U);
+               (useIrq ? kUfsUtrdDword0Irq : 0U);
     words[2] = kUfsUtrdDword2OcsInvalid;
     words[kUfsUtrdDword4UcdLo] = static_cast<UINT32>(slot.ucdPhys);
     words[kUfsUtrdDword5UcdHi] = static_cast<UINT32>(slot.ucdPhys >> 32);
@@ -1164,12 +1182,13 @@ BOOL controllerPoisoned(VOID)
 
 BOOL controllerPanicMode(VOID)
 {
-    return gHost.panic;
+    return __atomic_load_n(&gHost.panic, __ATOMIC_ACQUIRE);
 }
 
 VOID controllerEnterPanicMode(VOID)
 {
-    gHost.panic = TRUE;
+    __atomic_store_n(&gPanicOwner, current_thread(), __ATOMIC_RELEASE);
+    __atomic_store_n(&gHost.panic, TRUE, __ATOMIC_RELEASE);
 }
 
 UINT64 controllerDmaLimit(VOID)
@@ -1180,24 +1199,35 @@ UINT64 controllerDmaLimit(VOID)
 BOOL slotTake(CommandSlot *outSlot)
 {
     if (!outSlot || !gHost.lock) return FALSE;
-    if (gHost.panic) {
-        /* The CPUs that still run may hold a slot forever: take the one reserved for the panic
-         * path, and with a single slot try the pool briefly and then use it anyway. */
+    if (usePanicSlotPath()) {
+        /* Other CPUs may be halted while holding gHost.lock, or still running normal APFS I/O
+         * if cross-call halt failed: take the reserved last slot without gHost.lock, serialized
+         * atomically by gPanicSlotBusy so no two callers can ever collide on slot 31 and poison
+         * the controller. Normal threads on other CPUs stay on slots 0..gSlotCount-2. */
         if (gSlotCount > 1U) {
-            *outSlot = gSlotGeom[gSlotCount - 1U];
-            return TRUE;
+            for (UINT32 tries = 0; tries < 5000000U; ++tries) {
+                if (__atomic_exchange_n(&gPanicSlotBusy, 1U, __ATOMIC_ACQ_REL) == 0U) {
+                    *outSlot = gSlotGeom[gSlotCount - 1U];
+                    return TRUE;
+                }
+                IODelay(1);
+            }
+            return FALSE;
         }
         for (UINT32 tries = 0; tries < 200000U; ++tries) {
             if (IOLockTryLock(gHost.lock)) {
                 const BOOL free = (gSlotFree & 1U) != 0U;
                 if (free) gSlotFree &= ~1U;
                 IOLockUnlock(gHost.lock);
-                if (free) break;
+                if (free) {
+                    __atomic_store_n(&gPanicSlotBusy, 1U, __ATOMIC_RELEASE);
+                    *outSlot = gSlotGeom[0];
+                    return TRUE;
+                }
             }
             IODelay(1);
         }
-        *outSlot = gSlotGeom[0];
-        return TRUE;
+        return FALSE;
     }
     IOLockLock(gHost.lock);
     UINT32 index = 0;
@@ -1230,8 +1260,16 @@ BOOL slotTake(CommandSlot *outSlot)
 VOID slotGive(const CommandSlot &slot)
 {
     if (!gHost.lock) return;
-    if (gHost.panic) {
-        gSlotFree |= 1U << slot.index;
+    if (isPanicSlot(slot.index)) {
+        __atomic_store_n(&gPanicSlotBusy, 0U, __ATOMIC_RELEASE);
+        return;
+    }
+    if (gSlotCount == 1U && usePanicSlotPath()) {
+        if (IOLockTryLock(gHost.lock)) {
+            gSlotFree |= 1U;
+            IOLockUnlock(gHost.lock);
+        }
+        __atomic_store_n(&gPanicSlotBusy, 0U, __ATOMIC_RELEASE);
         return;
     }
     IOLockLock(gHost.lock);
