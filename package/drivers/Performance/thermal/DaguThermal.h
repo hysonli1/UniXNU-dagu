@@ -53,7 +53,7 @@
 #include "DaguThermalCore.h"
 #include "hwmonitor/HWMonitor.h"
 
-// Compile-time switch for the GPU trigger set: 0 = default 38/42/46 C (avoids a cold-boot
+// Compile-time switch for the GPU trigger set: 0 = default 42/46/50 C (avoids a cold-boot
 // throttle at ~35 C), 1 = exact vendor 35/40/45 C (the core's strictStock switch).
 #ifndef DAGU_THERMAL_STRICT_STOCK
 #define DAGU_THERMAL_STRICT_STOCK 0

@@ -29,10 +29,12 @@
 //      and is deliberately not a rung here either.
 //
 //      The vendor GPU monitor uses 35/40/45 C. That trips on the first poll after a cold boot
-//      (the tablet idles around 35 C), so the default policy shifts only the GPU triggers by
-//      +3 C (38/42/46) while keeping the same three frequency caps. Setting
-//      `strictStock` (or DAGU_THERMAL_STRICT_STOCK=1) restores the exact vendor 35/40/45
-//      triggers.
+//      (the tablet idles around 35 C), and Wave 3 on-device testing showed a 38 C vskin on a
+//      cold charging pack still cut the GPU from 670 to 525 MHz while the battery sat at 31.3 C.
+//      The default policy therefore shifts only the GPU triggers to 42/46/50 C (clears 39/43/47)
+//      while keeping the same three frequency caps (525/442/305 MHz). Setting `strictStock`
+//      (or DAGU_THERMAL_STRICT_STOCK=1) restores the exact vendor 35/40/45 triggers. The CPU
+//      Gold/Prime ladders and the TSENS chip hard ceilings below are unchanged.
 //
 //   3. Below the vendor config we add the chip-hard-ceiling "double insurance" on the raw
 //      TSENS readings, applied as an independent min() over the vskin ladder:
@@ -141,7 +143,7 @@ typedef struct DaguThermalCaps {
 
 // Hysteresis state. POD, zero-initialisable: `goldLevel`/`primeLevel`/`gpuLevel` are the
 // vskin rung (0..8 / 0..3), the tsens levels are the chip-ceiling rung (0..3), and strictStock
-// selects the vendor 35/40/45 GPU triggers instead of the default 38/42/46.
+// selects the vendor 35/40/45 GPU triggers instead of the default 42/46/50.
 typedef struct DaguThermalState {
     UINT8 goldLevel;
     UINT8 primeLevel;
@@ -175,10 +177,11 @@ static const UINT32 kDaguThermalPrimeCaps[DAGU_THERMAL_STEP_MAX + 1u] = {
     2842u, 2458u, 2170u, 1862u, 1632u, 1402u, 1075u, 960u, 845u
 };
 
-// Default GPU policy: vendor targets, triggers shifted +3 C (38/42/46 vs 35/40/45).
-static const INT32 kDaguThermalGpuTrig[DAGU_THERMAL_GPU_STEP_MAX] = { 38000, 42000, 46000 };
-static const INT32 kDaguThermalGpuClr[DAGU_THERMAL_GPU_STEP_MAX] = { 35000, 39000, 43000 };
-// strictStock: the exact vendor MONITOR-GPU 35/40/45 C triggers.
+// Default GPU policy: same 525/442/305 MHz caps, triggers 42/46/50 C and clears 39/43/47 C
+// (vendor 35/40/45 with 33/37/43 clears); a cold 38 C vskin must not drop the GPU.
+static const INT32 kDaguThermalGpuTrig[DAGU_THERMAL_GPU_STEP_MAX] = { 42000, 46000, 50000 };
+static const INT32 kDaguThermalGpuClr[DAGU_THERMAL_GPU_STEP_MAX] = { 39000, 43000, 47000 };
+// strictStock: the exact vendor MONITOR-GPU 35/40/45 C triggers (and 33/37/43 clears).
 static const INT32 kDaguThermalGpuStockTrig[DAGU_THERMAL_GPU_STEP_MAX] = { 35000, 40000, 45000 };
 static const INT32 kDaguThermalGpuStockClr[DAGU_THERMAL_GPU_STEP_MAX] = { 33000, 37000, 43000 };
 static const UINT32 kDaguThermalGpuCaps[DAGU_THERMAL_GPU_STEP_MAX + 1u] = {

@@ -1,6 +1,62 @@
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -536,11 +536,14 @@
+@@ -19,6 +19,7 @@
+ #include <IOKit/IOInterruptEventSource.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <kern/clock.h>
++#include <kern/thread_call.h>
+ #include <IOKit/pwr_mgt/IOPM.h>
+ #include <IOKit/pwr_mgt/IOPMpowerState.h>
+ #include <libkern/c++/OSData.h>
+@@ -437,6 +438,47 @@
+ static constexpr unsigned kIOAVElementID=16,kIOAVElementScore=24;
+ static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
+ #endif
++// dagu: exact wakeups for the display timers. IOTimerEventSource::wakeAtTime enters its callout's thread_call with no
++// urgency class, so timer_call_slop() adds min((deadline-now)>>3, 1 ms) of coalescing slop to every wakeup, and
++// timers span 5-8 ms frames with 0.7-1.0 ms of slop. The leeway option does not remove it: thread_call.c takes the
++// supplied leeway only when it is larger than the computed slop (if (leeway > slop) slop = leeway), so
++// kIOTimeOptionsWithLeeway with 0 or 50 us still pays the full 12.5% / 1 ms. The only zero-slop class is
++// THREAD_CALL_DELAY_SYS_CRITICAL: timer_call_slop() returns 0 when the urgency is TIMER_CALL_SYS_CRITICAL. This
++// subclass repeats IOTimerEventSource::wakeAtTime's own entry (same calloutEntry, generation and retain bookkeeping)
++// with that urgency, so latchTimer and vsyncTimer fire at the requested deadline instead of up to 1 ms late.
++class NativeDisplayTimer : public IOTimerEventSource {
++    OSDeclareDefaultStructors(NativeDisplayTimer)
++public:
++    using IOTimerEventSource::wakeAtTime;
++    static NativeDisplayTimer *timerEventSource(OSObject *inOwner,Action inAction) {
++        NativeDisplayTimer *me=new NativeDisplayTimer;
++        if(me && !me->init(inOwner,inAction)){me->release();return nullptr;}
++        return me;
++    }
++    IOReturn wakeAtTime(uint32_t options,AbsoluteTime at,AbsoluteTime slack) override {
++        if(!action)return kIOReturnNoResources;
++        abstime=at;
++        if(enabled && AbsoluteTime_to_scalar(&at) && AbsoluteTime_to_scalar(&abstime) && workLoop) {
++            uint32_t tcoptions=THREAD_CALL_DELAY_SYS_CRITICAL;
++            if(kIOTimeOptionsWithLeeway & options)tcoptions|=THREAD_CALL_DELAY_LEEWAY;
++            if(kIOTimeOptionsContinuous & options)tcoptions|=THREAD_CALL_CONTINUOUS;
++            if(reserved) {
++                if(kPassive & flags){retain();workLoop->retain();}
++                reserved->workLoop=workLoop;
++                reserved->calloutGeneration++;
++                if(thread_call_enter_delayed_with_leeway((thread_call_t)calloutEntry,
++                    (void *)(uintptr_t) reserved->calloutGeneration,at,slack,tcoptions)
++                    && (kPassive & flags)) {
++                    release();workLoop->release();
++                }
++            } else {
++                thread_call_enter_delayed_with_leeway((thread_call_t)calloutEntry,NULL,at,slack,tcoptions);
++            }
++        }
++        return kIOReturnSuccess;
++    }
++};
++OSDefineMetaClassAndStructors(NativeDisplayTimer,IOTimerEventSource)
+ class NativeLegacyDisplay;
+ static NativeLegacyDisplay *gDirectDisplay=nullptr;
+ static IOLock *gSnapshotLock=nullptr;
+@@ -536,11 +578,14 @@
      // The refresh tick runs on the family's work loop, the loop of the command gate that registers and removes the vsync clients, so the
      // client queue (kLegacyVsyncClients) never changes while the sender walks it.
      IOTimerEventSource *vsyncTimer=nullptr;
@@ -17,7 +73,27 @@
      // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
      // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
      // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
-@@ -1275,10 +1278,20 @@
+@@ -722,7 +767,7 @@
+         if(memory)memory->release();
+         directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));
+         IOWorkLoop *loop=getWorkLoop();
+-        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
++        latchTimer=loop?NativeDisplayTimer::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
+         fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
+         if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
+             OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
+@@ -994,7 +1039,9 @@
+             const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));
+             fenceWatchArmed=true;
+             native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
+-            fenceTimer->setTimeoutUS(2000);
++            // dagu: 16 ms fallback only. The real GPU IRQ (fenceWakeCallback -> fenceTick(true)) cancels this timer; the
++            // old 2 ms timeout fired every 2.28 ms with slop, disarming the IRQ watch and kicking the work loop for nothing.
++            fenceTimer->setTimeoutUS(16000);
+         } else {
+             fenceTimer->setTimeoutUS(200);
+         }
+@@ -1275,10 +1322,20 @@
      bool vsyncWanted() const {
          const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacyVsyncClients,sizeof(head));return head;
      }
@@ -41,7 +117,7 @@
          vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
          vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);
      }
-@@ -1286,8 +1299,15 @@
+@@ -1286,8 +1343,15 @@
      void vsyncTick() {
          vsyncArmed=false;
          if(!vsyncTimer)return;
@@ -58,15 +134,26 @@
          native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
          native_legacy_vsync_observed(1,vsyncHz);
          vsyncNext+=vsyncInterval;
-@@ -1325,6 +1345,7 @@
+@@ -1318,13 +1382,16 @@
+         if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;
+         IOWorkLoop *loop=getWorkLoop();
+         if(!loop)return;
+-        IOTimerEventSource *timer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::vsyncFired);
++        IOTimerEventSource *timer=NativeDisplayTimer::timerEventSource(this,&NativeLegacyDisplay::vsyncFired);
+         if(!timer)return;
+         if(loop->addEventSource(timer)!=kIOReturnSuccess){timer->release();return;}
+         nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);
          nanoseconds_to_absolutetime(500000ull,&vsyncPllMaxSlew);
-         nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);
+-        nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);
++        // dagu: timer_call_slop is gone for latchTimer (NativeDisplayTimer), so the lead is the real coarse-wake offset.
++        // 400 us keeps the coarse wake well before VBLANK even when the PLL anchor was confirmed by a late 150 us poll.
++        nanoseconds_to_absolutetime(400000ull,&latchLeadAbs);
          nanoseconds_to_absolutetime(150000ull,&latchPollAbs);
 +        nanoseconds_to_absolutetime(250000000ull,&vsyncWatchInterval);
          if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
          vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
          // A client may already have registered: arm under the gate, like the registration does.
-@@ -1338,7 +1359,7 @@
+@@ -1338,7 +1405,7 @@
          if(!vsyncTimer)return;
          vsyncTimer->cancelTimeout();
          if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);
@@ -75,7 +162,7 @@
      }
  public:
      // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
-@@ -1471,9 +1492,11 @@
+@@ -1471,9 +1538,11 @@
          unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
          if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
          // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
@@ -89,7 +176,7 @@
          IOService::registerService(options);native_legacy_registration_observed(this);
      }
      bool isMainDisplay() override {return primary;}
-@@ -1485,7 +1508,9 @@
+@@ -1485,7 +1554,9 @@
      bool getRefreshAttributes(uint64_t *words,bool fixed) override {
          if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
          unsigned hz=native_legacy_refresh_hz();

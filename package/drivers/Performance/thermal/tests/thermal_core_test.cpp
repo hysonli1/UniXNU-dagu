@@ -79,8 +79,8 @@ static const INT32 kPrimeTrig[8] = { 38000, 39000, 40000, 41000, 43000, 44000, 4
 static const INT32 kPrimeClr[8] = { 36000, 38000, 39000, 40000, 41000, 43000, 44000, 47000 };
 static const UINT32 kPrimeCaps[9] = { 2842, 2458, 2170, 1862, 1632, 1402, 1075, 960, 845 };
 
-static const INT32 kGpuTrig[3] = { 38000, 42000, 46000 };
-static const INT32 kGpuClr[3] = { 35000, 39000, 43000 };
+static const INT32 kGpuTrig[3] = { 42000, 46000, 50000 };
+static const INT32 kGpuClr[3] = { 39000, 43000, 47000 };
 static const INT32 kGpuStockTrig[3] = { 35000, 40000, 45000 };
 static const INT32 kGpuStockClr[3] = { 33000, 37000, 43000 };
 static const UINT32 kGpuCaps[4] = { 670, 525, 442, 305 };
@@ -398,19 +398,20 @@ static VOID TestCpuLadders(VOID)
     RunBattLadder(0u, false, kGoldTrig, kGoldClr, kGoldCaps, 8u, "gold ladder");
     RunBattLadder(1u, false, kPrimeTrig, kPrimeClr, kPrimeCaps, 8u, "prime ladder");
 
-    /* A direct jump to 48 C selects the top rung on all three clusters at once. */
+    /* A direct jump to 50 C selects the top rung on all three clusters at once (the default
+     * GPU L1/L2/L3 triggers are 42/46/50 C). */
     DaguThermalState state;
     dagu_thermal_state_init(&state, false);
     DaguThermalCaps caps;
-    Check(StepBatt(&state, 48000, &caps), "jump to 48 C");
-    CheckEqU32(caps.goldCapMhz, 710, "48 C gold top rung");
-    CheckEqU32(caps.goldLevel, 8, "48 C gold level 8");
-    CheckEqU32(caps.primeCapMhz, 845, "48 C prime top rung");
-    CheckEqU32(caps.primeLevel, 8, "48 C prime level 8");
-    CheckEqU32(caps.gpuCapMhz, 305, "48 C gpu top rung");
-    CheckEqU32(caps.gpuLevel, 3, "48 C gpu level 3");
-    Check(!caps.tsensFallback, "48 C not fallback");
-    Check(!caps.tsensClamped, "48 C not clamped");
+    Check(StepBatt(&state, 50000, &caps), "jump to 50 C");
+    CheckEqU32(caps.goldCapMhz, 710, "50 C gold top rung");
+    CheckEqU32(caps.goldLevel, 8, "50 C gold level 8");
+    CheckEqU32(caps.primeCapMhz, 845, "50 C prime top rung");
+    CheckEqU32(caps.primeLevel, 8, "50 C prime level 8");
+    CheckEqU32(caps.gpuCapMhz, 305, "50 C gpu top rung");
+    CheckEqU32(caps.gpuLevel, 3, "50 C gpu level 3");
+    Check(!caps.tsensFallback, "50 C not fallback");
+    Check(!caps.tsensClamped, "50 C not clamped");
 
     /* Prime's 3187 MHz (cc=3) row must never appear as a cap at any temperature. */
     dagu_thermal_state_init(&state, false);
@@ -421,7 +422,7 @@ static VOID TestCpuLadders(VOID)
 }
 
 /* ---------------------------------------------------------------------------------------------
- * 5. GPU ladder (default 38/42/46 and strictStock 35/40/45). */
+ * 5. GPU ladder (default 42/46/50 and strictStock 35/40/45). */
 
 static VOID TestGpuLadder(VOID)
 {
@@ -438,10 +439,28 @@ static VOID TestGpuLadder(VOID)
     Check(StepBatt(&state, 36000, &caps), "36 C strict");
     CheckEqU32(caps.gpuCapMhz, 525, "36 C strict gpu drops to 525");
 
-    /* 41 C: default still level 1 (525), strict has entered level 2 (442). */
+    /* Wave 3 regression: a cold 38 C vskin must NOT trigger the default GPU L1; 42 C enters
+     * 525 MHz, 39 C (equal to the clear) holds it, and only below 39 C releases back to 670. */
+    dagu_thermal_state_init(&state, false);
+    Check(StepBatt(&state, 38000, &caps), "38 C default");
+    CheckEqU32(caps.gpuCapMhz, 670, "38 C default gpu stays 670");
+    CheckEqU32(caps.gpuLevel, 0, "38 C default gpu level 0");
+    Check(StepBatt(&state, 41999, &caps), "41.999 C default");
+    CheckEqU32(caps.gpuCapMhz, 670, "41.999 C default gpu stays 670");
+    Check(StepBatt(&state, 42000, &caps), "42 C default");
+    CheckEqU32(caps.gpuCapMhz, 525, "42 C default gpu 525");
+    CheckEqU32(caps.gpuLevel, 1, "42 C default gpu level 1");
+    Check(StepBatt(&state, 39000, &caps), "39 C default deadband");
+    CheckEqU32(caps.gpuCapMhz, 525, "39 C default holds 525");
+    CheckEqU32(caps.gpuLevel, 1, "39 C default gpu level 1");
+    Check(StepBatt(&state, 38999, &caps), "38.999 C default step");
+    CheckEqU32(caps.gpuCapMhz, 670, "below 39 C default releases to 670");
+    CheckEqU32(caps.gpuLevel, 0, "below 39 C default gpu level 0");
+
+    /* 41 C: default stays at 670 (below the 42 C trigger), strict has entered level 2 (442). */
     dagu_thermal_state_init(&state, false);
     Check(StepBatt(&state, 41000, &caps), "41 C default");
-    CheckEqU32(caps.gpuCapMhz, 525, "41 C default gpu 525");
+    CheckEqU32(caps.gpuCapMhz, 670, "41 C default gpu 670");
     dagu_thermal_state_init(&state, true);
     Check(StepBatt(&state, 41000, &caps), "41 C strict");
     CheckEqU32(caps.gpuCapMhz, 442, "41 C strict gpu 442");
@@ -467,7 +486,7 @@ static VOID TestFallback(VOID)
     dagu_thermal_state_init(&state, false);
 
     /* Start hot (all clusters at their top rung). */
-    Check(StepBatt(&state, 48000, &caps), "hot before fallback");
+    Check(StepBatt(&state, 50000, &caps), "hot before fallback");
     CheckEqU32(caps.goldCapMhz, 710, "hot gold 710");
     CheckEqU32(caps.primeCapMhz, 845, "hot prime 845");
     CheckEqU32(caps.gpuCapMhz, 305, "hot gpu 305");
@@ -501,19 +520,20 @@ static VOID TestFallback(VOID)
     CheckEqU32(caps.gpuCapMhz, 670, "weight 444 gpu fallback");
     Check(caps.tsensFallback, "weight 444 fallback flag");
 
-    /* Recovery: fresh vskin 38 C starts from the base rung (1), not a stale hot rung. */
+    /* Recovery: fresh vskin 38 C starts from the base rung (1), not a stale hot rung. Gold and
+     * Prime enter rung 1 at 38 C; the default GPU ladder stays at rung 0 (38 < 42 C). */
     Check(StepBatt(&state, 38000, &caps), "recover at 38 C");
     Check(!caps.tsensFallback, "recovered fallback flag clear");
     CheckEqU32(caps.goldCapMhz, 2246, "recovered gold 38 C rung");
     CheckEqU32(caps.goldLevel, 1, "recovered gold level 1");
     CheckEqU32(caps.primeCapMhz, 2458, "recovered prime 38 C rung");
     CheckEqU32(caps.primeLevel, 1, "recovered prime level 1");
-    CheckEqU32(caps.gpuCapMhz, 525, "recovered gpu 38 C rung");
-    CheckEqU32(caps.gpuLevel, 1, "recovered gpu level 1");
+    CheckEqU32(caps.gpuCapMhz, 670, "recovered gpu 38 C stays 670");
+    CheckEqU32(caps.gpuLevel, 0, "recovered gpu level 0");
 
     /* And a hot vskin immediately climbs back to the top rung after fallback. */
     Check(dagu_thermal_step(&state, &empty, &caps), "fallback again");
-    Check(StepBatt(&state, 48000, &caps), "hot after fallback");
+    Check(StepBatt(&state, 50000, &caps), "hot after fallback");
     CheckEqU32(caps.goldCapMhz, 710, "post-fallback hot gold");
     CheckEqU32(caps.primeCapMhz, 845, "post-fallback hot prime");
     CheckEqU32(caps.gpuCapMhz, 305, "post-fallback hot gpu");
@@ -540,19 +560,21 @@ static VOID TestTsensLatchAndMin(VOID)
     dagu_thermal_state_init(&state, false);
 
     /* vskin hot (710/845/305) but TSENS ceilings are higher: min() keeps the vskin rungs. */
-    Check(StepTsens(&state, 48000, true, 78000, true, 82000, &caps), "vskin hot + TSENS level 1");
+    Check(StepTsens(&state, 50000, true, 78000, true, 82000, &caps), "vskin hot + TSENS level 1");
     CheckEqU32(caps.goldCapMhz, 710, "min keeps vskin gold 710");
     CheckEqU32(caps.primeCapMhz, 845, "min keeps vskin prime 845");
     CheckEqU32(caps.gpuCapMhz, 305, "min keeps vskin gpu 305");
     Check(!caps.tsensClamped, "TSENS ceiling above vskin rung is not clamping");
     Check(!caps.tsensFallback, "not fallback");
 
-    /* vskin 38 C (2246/2458/525) + TSENS CPU 78 C: CPU clusters clamped, GPU tied at 525. */
+    /* vskin 38 C (2246/2458/670) + TSENS CPU 78 C / GPU 82 C: CPU clusters clamped by TSENS,
+     * and the GPU is clamped to 525 by the TSENS hard ceiling (the default vskin GPU rung
+     * stays 0 at 38 C). */
     dagu_thermal_state_init(&state, false);
     Check(StepTsens(&state, 38000, true, 78000, true, 82000, &caps), "vskin 38 + TSENS 78/82");
     CheckEqU32(caps.goldCapMhz, 1958, "TSENS 78 clamps gold to 1958");
     CheckEqU32(caps.primeCapMhz, 2170, "TSENS 78 clamps prime to 2170");
-    CheckEqU32(caps.gpuCapMhz, 525, "TSENS 82 ties gpu at 525");
+    CheckEqU32(caps.gpuCapMhz, 525, "TSENS 82 clamps gpu to 525");
     CheckEqU32(caps.goldLevel, 2, "tsens-clamped gold effective level 2");
     CheckEqU32(caps.primeLevel, 2, "tsens-clamped prime effective level 2");
     Check(caps.tsensClamped, "tsensClamped set");
@@ -773,7 +795,8 @@ static VOID TestHwMonitorShell(VOID)
     Check(std::strstr(list, "perf.cap.gold_mhz\tperf\tMHz\tu64\tr\t2\t1\n") != nullptr,
           "perf.cap.gold_mhz enabled after mask raise");
 
-    /* All five at 40.00 C: vskin = 994*40000/1000 + 21 = 39781 (not 40021). */
+    /* All five at 40.00 C: vskin = 994*40000/1000 + 21 = 39781 (not 40021). Gold/Prime enter
+     * rung 2; the default GPU ladder stays at rung 0 because 39.781 C < its 42 C L1 trigger. */
     PublishBoardNtc(skin, wifi, quiet, chg, batt, 40000, 40000, 40000, 40000, 400);
     PublishDieZones(tsensCpu, tsensGpu, 40000, 40000);
     Check(dagu_thermal_poll_once(&caps), "poll_once at 40 C");
@@ -782,18 +805,19 @@ static VOID TestHwMonitorShell(VOID)
     CheckEqU32(caps.goldLevel, 2, "40 C gold level 2");
     CheckEqU32(caps.primeCapMhz, 2170, "40 C prime 2170");
     CheckEqU32(caps.primeLevel, 2, "40 C prime level 2");
-    CheckEqU32(caps.gpuCapMhz, 525, "40 C gpu 525");
-    CheckEqU32(caps.gpuLevel, 1, "40 C gpu level 1");
+    CheckEqU32(caps.gpuCapMhz, 670, "40 C gpu 670");
+    CheckEqU32(caps.gpuLevel, 0, "40 C gpu level 0");
     Check(hw_mon_read_u64(DAGU_THERMAL_NODE_GOLD_CAP, &u64), "perf.cap.gold_mhz readable");
     CheckEqU64(u64, 1958, "perf.cap.gold_mhz 1958");
     Check(hw_mon_read_u64(DAGU_THERMAL_NODE_PRIME_CAP, &u64), "perf.cap.prime_mhz readable");
     CheckEqU64(u64, 2170, "perf.cap.prime_mhz 2170");
     Check(hw_mon_read_u64(DAGU_THERMAL_NODE_GPU_CAP, &u64), "perf.cap.gpu_mhz readable");
-    CheckEqU64(u64, 525, "perf.cap.gpu_mhz 525");
+    CheckEqU64(u64, 670, "perf.cap.gpu_mhz 670");
     Check(hw_mon_read_i64(DAGU_THERMAL_NODE_VSKIN, &vskinRead), "vskin readable at 40 C");
     CheckEqU64((UINT64)vskinRead, 39781u, "perf.vskin_mc 39781");
 
-    /* All five at 47.00 C: vskin = 46739 -> gold rung 6 (941), prime rung 7 (960), gpu 305. */
+    /* All five at 47.00 C: vskin = 46739 -> gold rung 6 (941), prime rung 7 (960), gpu rung 2
+     * (442, since 46.739 C is past the 46 C L2 trigger but below the 50 C L3 trigger). */
     PublishBoardNtc(skin, wifi, quiet, chg, batt, 47000, 47000, 47000, 47000, 470);
     PublishDieZones(tsensCpu, tsensGpu, 47000, 47000);
     Check(dagu_thermal_poll_once(&caps), "poll_once at 47 C");
@@ -802,14 +826,14 @@ static VOID TestHwMonitorShell(VOID)
     CheckEqU32(caps.goldLevel, 6, "47 C gold level 6");
     CheckEqU32(caps.primeCapMhz, 960, "47 C prime 960");
     CheckEqU32(caps.primeLevel, 7, "47 C prime level 7");
-    CheckEqU32(caps.gpuCapMhz, 305, "47 C gpu 305");
-    CheckEqU32(caps.gpuLevel, 3, "47 C gpu level 3");
+    CheckEqU32(caps.gpuCapMhz, 442, "47 C gpu 442");
+    CheckEqU32(caps.gpuLevel, 2, "47 C gpu level 2");
     Check(hw_mon_read_u64(DAGU_THERMAL_NODE_GOLD_CAP, &u64), "gold cap readable at 47 C");
     CheckEqU64(u64, 941, "perf.cap.gold_mhz 941");
     Check(hw_mon_read_u64(DAGU_THERMAL_NODE_PRIME_CAP, &u64), "prime cap readable at 47 C");
     CheckEqU64(u64, 960, "perf.cap.prime_mhz 960");
     Check(hw_mon_read_u64(DAGU_THERMAL_NODE_GPU_CAP, &u64), "gpu cap readable at 47 C");
-    CheckEqU64(u64, 305, "perf.cap.gpu_mhz 305");
+    CheckEqU64(u64, 442, "perf.cap.gpu_mhz 442");
 
     /* Cool vskin (30 C) but sensor.tsens.gpu at 88 C: TSENS clamps GPU to 442 only. */
     PublishBoardNtc(skin, wifi, quiet, chg, batt, 30000, 30000, 30000, 30000, 300);
