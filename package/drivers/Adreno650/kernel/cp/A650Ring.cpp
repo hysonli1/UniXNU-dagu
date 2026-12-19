@@ -291,6 +291,18 @@ VOID A650Cp::RingTimeoutDiag(UINT32 want)
     const UINT32 rptr_reg = io_.Read(Window::Gpu, kCpRbRptr * 4);
     const UINT32 rbbm_st = io_.Read(Window::Gpu, kRbbmInt0Status * 4);
     const UINT32 rbbm_status = io_.Read(Window::Gpu, kRbbmStatus * 4);
+    /* ISR 在 CP_HW_ERROR 时抓的原子快照：超时后 0x823/0x821/0x824 已被 ISR 清零，
+     * 瞬时读全 0，硬件错误分类只能看这份快照；计数用于对齐 ISR 是否曾进入。 */
+    const UINT32 irq_seen = __atomic_load_n(&irq::gIrqSeen, __ATOMIC_RELAXED);
+    const UINT32 irq_errs = __atomic_load_n(&irq::gIrqCpHwErrors, __ATOMIC_RELAXED);
+    const UINT32 irq_hangs = __atomic_load_n(&irq::gIrqHangs, __ATOMIC_RELAXED);
+    const UINT32 irq_cp_int = __atomic_load_n(&irq::gIrqCpInt, __ATOMIC_RELAXED);
+    const UINT32 irq_cp_fault = __atomic_load_n(&irq::gIrqCpHwFault, __ATOMIC_RELAXED);
+    const UINT32 irq_cp_protect = __atomic_load_n(&irq::gIrqCpProtect, __ATOMIC_RELAXED);
+    LOG_ERROR(TAG_GPU, GPU_CP,
+              "ring timeout: irq_snap seen=0x%x errs=%u hangs=%u "
+              "cp_int=0x%x cp_fault=0x%x cp_protect=0x%x\n",
+              irq_seen, irq_errs, irq_hangs, irq_cp_int, irq_cp_fault, irq_cp_protect);
 
     /* CP_SCRATCH(2) 是 fence 包前面那条 TYPE4 写的 seq：它等于本次 seq 说明 CP
      * 已经走过 IB 段、停在 fence 上（多半是 CACHE_FLUSH_TS 等内存写没回来）；
