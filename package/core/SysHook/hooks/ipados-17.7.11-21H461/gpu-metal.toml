@@ -1,12 +1,12 @@
-# 单元 1：GPU / Metal 基座（原 agx-gpuaddon-fl43.bin 的 10 条，逐字节保持）。
+# 单元 1：GPU / Metal 基座（原 agx-gpuaddon-fl43.bin 的 10 条，去掉废弃的 com.apple.bluetoothd.plist，余 9 条逐字节保持）。
 #
 # upstream_mounted = true：上游 zzy-native-gpu-addon-mount.patch 已经在 bsd_init 里固定挂
 #   /private/var/ngpu/addons  -> /System/Library/Extensions
 #   /private/var/ngpu/daemons -> /System/Library/LaunchDaemons
-# 所以**不写进 hooks.manifest**（写了就是重复挂载同一对目录）；但 10 条文件仍然要进 addon。
+# 所以**不写进 hooks.manifest**（写了就是重复挂载同一对目录）；但 9 条文件仍然要进 addon。
 #
 # 来源是 ../UniXNU/build/adreno-metal-plugin/ 的真实产物，不是旧的 .bin（Phase 3 会删旧脚本和
-# 旧 .bin，声明必须指向 source of truth）。顺序与 mode 逐条对齐黄金基线前 10 条。
+# 旧 .bin，声明必须指向 source of truth）。顺序与 mode 逐条对齐黄金基线（去掉 bluetoothd 后的 9 条）。
 [unit]
 id = "gpu-metal"
 priority = 10
@@ -48,11 +48,8 @@ dst = "bin/adrenoprobed"
 src = "{unixnu}/build/adreno-metal-plugin/adrenoprobed"
 mode = 0o755
 
-[[files]]
-dst = "daemons/com.apple.bluetoothd.plist"
-src = "{unixnu}/build/adreno-metal-plugin/com.apple.bluetoothd.plist"
-mode = 0o644
-
+# com.apple.bluetoothd.plist 不再打包：这个旧 GPU 基线产物会覆盖真正的蓝牙守护进程，
+# 且没有检查脚本依赖它（构建脚本仍在 UniXNU 的 build 产物里生成，这里只是不挂载）。
 [[files]]
 dst = "daemons/com.apple.iomfb_fdr_loader.plist"
 src = "{unixnu}/build/adreno-metal-plugin/com.apple.iomfb_fdr_loader.plist"
