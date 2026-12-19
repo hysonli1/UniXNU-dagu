@@ -49,6 +49,7 @@ TRANSLATOR = FRAMEWORK / '.cache/gpu-reference/metal2vulkan'
 BRIDGE_PATCH = ROOT / 'patches/dagu-gpu-metal-rotation-shadow.patch'
 ROTATE_SHADER = ROOT / 'package/drivers/Adreno650/shaders/rotate_convert.ll'
 PATCH = ROOT / 'patches/dagu-gpu-metal2vulkan-floor-a6xx.patch'
+M1_PATCH = ROOT / 'patches/dagu-gpu-metal-rotation-m1.patch'
 STAGE = ROOT / 'build/dagu-bridge/src'
 BRIDGE = FRAMEWORK / 'drivers/AdrenoMetal/bridge'
 BRIDGE_STAGE = ROOT / 'build/dagu-bridge/bridge-src'
@@ -96,6 +97,11 @@ def stage_source(force: bool) -> None:
         if status != 0:
             raise SystemExit(f'{PATCH.name} does not apply to the staged translator: {STAGE}')
         print('applied', PATCH.name)
+    # The M1 rotation-lowering compiler patch goes over the floor patch, idempotently.
+    if not M1_PATCH.is_file():
+        raise SystemExit(f'M1 compiler patch missing: {M1_PATCH}')
+    if apply_patch(M1_PATCH, STAGE):
+        print('applied', M1_PATCH.name)
 
 
 def apply_patch(patch: Path, where: Path) -> bool:
@@ -257,13 +263,15 @@ def main() -> int:
     component = subprocess.check_output(
         ['git', '-C', str(FRAMEWORK / 'drivers/AdrenoMetal'), 'rev-parse', 'HEAD'], text=True).strip()
     patch_digest = hashlib.sha256(PATCH.read_bytes()).hexdigest()[:32]
+    m1_digest = hashlib.sha256(M1_PATCH.read_bytes()).hexdigest()[:32]
     # The bridge's own patch travels with the artifact too: the plugin script checks both, so an
     # artifact cannot be mistaken for one built from the framework's bridge.
     bridge_patch_digest = hashlib.sha256(BRIDGE_PATCH.read_bytes()).hexdigest()[:32] if BRIDGE_PATCH.is_file() else ''
     applied = BRIDGE_PATCH.is_file() and git_apply(['--reverse', '--check', str(BRIDGE_PATCH)], BRIDGE_STAGE) == 0
-    runtime = hashlib.sha256((component + '\n' + patch_digest + '\n' + bridge_patch_digest).encode()).hexdigest()[:32]
+    runtime = hashlib.sha256((component + '\n' + patch_digest + '\n' + m1_digest + '\n' + bridge_patch_digest).encode()).hexdigest()[:32]
     record = {'identity': {'target': args.target, 'component': component, 'runtime': runtime,
                            'device_patch': PATCH.name, 'device_patch_sha256': patch_digest,
+                           'm1_patch': M1_PATCH.name, 'm1_patch_sha256': m1_digest,
                            'bridge_patch': BRIDGE_PATCH.name if applied else '',
                            'bridge_patch_sha256': bridge_patch_digest if applied else ''},
               'artifact_sha256': hashlib.sha256(final.read_bytes()).hexdigest()}

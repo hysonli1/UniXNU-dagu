@@ -1,0 +1,2103 @@
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/lib.rs b/crates/metal2vulkan/src/lib.rs
+--- a/crates/metal2vulkan/src/lib.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/lib.rs	2026-12-19 17:40:09
+@@ -25,6 +25,7 @@
+ // The compile budget every entry point takes is public at the crate root; `budget` itself is
+ // internal.
+ pub use metal2vulkan_air::budget::{Budget, CancelToken};
++pub use pipeline::TextureRotation;
+ pub mod cache;
+ pub mod device;
+ pub mod error;
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/lower/sampler/emit.rs b/crates/metal2vulkan/src/lower/sampler/emit.rs
+--- a/crates/metal2vulkan/src/lower/sampler/emit.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/lower/sampler/emit.rs	2026-12-19 17:40:09
+@@ -19,7 +19,7 @@
+ use crate::lower::texture::TexelClass;
+ use crate::memory::handles::{entry_field, EntryField};
+ use crate::metal::sampler::{SamplerUse, SamplerWord};
+-use crate::pipeline::sym::{CombinedSampler, SamplerRef};
++use crate::pipeline::sym::{CombinedSampler, SamplerRef, TextureRotation};
+ 
+ use super::{
+     BiasReach, Binding, CombinedImage, CubeFootprint, Hoist, Lod, MinLevel, Offset, Pixel,
+@@ -1282,7 +1282,42 @@
+     fb: &mut FunctionBuilder<'_>,
+     s: &Sampling,
+ ) -> BResult<SValue> {
+-    cx.operand(fb, s.coord)
++    let coord = cx.operand(fb, s.coord)?;
++    match s.rotation {
++        Some(rotation) => rotated_coordinate(fb, coord, rotation),
++        None => Ok(coord),
++    }
++}
++
++/// Normalized 2D coordinate `coord` inverse-rotated from the physical plane's orientation to the
++/// logical frame's (`TextureRotation`): the inverse of `NativeMetalRotation.rs`'s store map,
++/// `(u, v)` physical to `(u', v')` logical. The derivative of the expression is the rotated
++/// derivative, so an implicit-LOD sample needs no separate gradient transform.
++fn rotated_coordinate(
++    fb: &mut FunctionBuilder<'_>,
++    coord: SValue,
++    rotation: TextureRotation,
++) -> BResult<SValue> {
++    let u = fb.composite_extract(coord, &[0])?;
++    let v = fb.composite_extract(coord, &[1])?;
++    let one = f32_const(fb, 1.0f32.to_bits())?;
++    let (x, y) = match rotation {
++        // (u', v') = (v, 1 - u)
++        TextureRotation::Rot90 | TextureRotation::Rot90Transpose => {
++            (v, fb.binary(BinOp::FSub, one, u)?)
++        }
++        // (u', v') = (1 - u, 1 - v)
++        TextureRotation::Rot180 => {
++            let x = fb.binary(BinOp::FSub, one, u)?;
++            let y = fb.binary(BinOp::FSub, one, v)?;
++            (x, y)
++        }
++        // (u', v') = (1 - v, u)
++        TextureRotation::Rot270 => (fb.binary(BinOp::FSub, one, v)?, u),
++    };
++    let f = f32_ty(fb)?;
++    let ty = vec(fb, f, 2)?;
++    fb.composite_construct(ty, &[x, y])
+ }
+ 
+ /// The plane coordinate of `s` and its explicit gradients, read from the AIR operands: a cube's
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/lower/sampler/mod.rs b/crates/metal2vulkan/src/lower/sampler/mod.rs
+--- a/crates/metal2vulkan/src/lower/sampler/mod.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/lower/sampler/mod.rs	2026-12-19 17:40:09
+@@ -723,6 +723,12 @@
+     /// reference is clamped to `[0, 1]`, a NaN taken as 0, before every comparison
+     /// ([`emit::reference`]).
+     pub clamp_reference: bool,
++    /// The texture slot is bound rotated (`LoweringInputs::rotated_textures`): the sampling's
++    /// normalized coordinate, a constant texel offset included, is inverse-rotated onto the
++    /// logical frame in [`emit::plane_coord`]. Only a fragment function's static, isotropic,
++    /// normalized 2D color sample is lowered rotated (`select::select_one`); every other access
++    /// of a rotated slot is refused.
++    pub rotation: Option<crate::pipeline::sym::TextureRotation>,
+ }
+ 
+ /// The declared result of a sampling whose slot's variant binds a texture of another numeric
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/lower/sampler/select.rs b/crates/metal2vulkan/src/lower/sampler/select.rs
+--- a/crates/metal2vulkan/src/lower/sampler/select.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/lower/sampler/select.rs	2026-12-19 17:40:09
+@@ -18,7 +18,7 @@
+ use crate::memory::handles::Candidate;
+ use crate::metal::sampler::{SamplerUse, SamplerWord};
+ use crate::pipeline::artifact::PrecisionNote;
+-use crate::pipeline::sym::{ImageAccess, SamplerRef, SlotClass, SlotRef, Stage};
++use crate::pipeline::sym::{ImageAccess, SamplerRef, SlotClass, SlotRef, Stage, TextureRotation};
+ 
+ use super::{
+     BiasReach, BindingKey, CubeFootprint, HeapKey, HeapSamplerKey, Lod, MinLevel, Offset, Pixel,
+@@ -1176,6 +1176,31 @@
+     })
+ }
+ 
++/// Constant texel offset `k` (`[ox, oy]`) rotated from the physical plane's axes to the logical
++/// frame's: the inverse of the store map, as the normalized coordinate's transform is.
++fn rotate_offset(rotation: TextureRotation, k: &[i32]) -> Vec<i32> {
++    let mut out = k.to_vec();
++    if out.len() < 2 {
++        return out;
++    }
++    let (ox, oy) = (k[0], k[1]);
++    match rotation {
++        TextureRotation::Rot90 | TextureRotation::Rot90Transpose => {
++            out[0] = oy;
++            out[1] = ox.wrapping_neg();
++        }
++        TextureRotation::Rot180 => {
++            out[0] = ox.wrapping_neg();
++            out[1] = oy.wrapping_neg();
++        }
++        TextureRotation::Rot270 => {
++            out[0] = oy.wrapping_neg();
++            out[1] = ox;
++        }
++    }
++    out
++}
++
+ /// The offset Metal applies for constant offset `v` of `lanes` components
+ /// ([`super::metal_offset`] per component), or `None` when the IR does not state each lane
+ /// constant ([`offset_lanes`]).
+@@ -1300,7 +1325,18 @@
+         }
+         _ => sampler,
+     };
++    let rotated = cx
++        .inputs
++        .rotated_textures
++        .contains_key(&SlotRef {
++            stage: cx.stage,
++            class: SlotClass::Texture,
++            index,
++        });
+     match crate::lower::texture::extended_range(cx, ImageRef::Slot(index))? {
++        // A rotated slot's extended-range sample would have to rotate its own emulated taps,
++        // which is not built; refuse it before `select_one`'s whitelist could see it.
++        Some(_) if rotated => Err(refuse()),
+         Some(form) => select_extended(cx, call, (index, form), sampler, m),
+         None => select_one(cx, call, ImageRef::Slot(index), sampler, arm, m)
+             .map(|x| TextureStrategy::Sampling(Box::new(x))),
+@@ -1721,6 +1757,50 @@
+         SamplerArg::Static(r, c) => Some((r, c)),
+         SamplerArg::Heap(_) => None,
+     };
++    // A rotated texture slot (`LoweringInputs::rotated_textures`): only a fragment function's
++    // static, normalized, 2D color sample is built, with the coordinate inverse-rotated in
++    // `emit::plane_coord`. A constexpr sampler is checked here (isotropic, and symmetric address
++    // when the rotation swaps axes); a runtime sampler (`SamplerRef::Slot`) is admitted because
++    // the bridge validates its `NmbSampler` safety (normalized, isotropic, symmetric address when
++    // needed, no compare) at draw planning and falls back to the physical plane otherwise.
++    // Every other access of a rotated slot is refused: a pixel sampler's coordinates are in the
++    // physical plane's pixels, an emulated filter or gather would have to carry the rotation
++    // through its own taps, and a non-fragment stage is refused as well.
++    let rotation = match image {
++        ImageRef::Slot(index) => cx
++            .inputs
++            .rotated_textures
++            .get(&SlotRef {
++                stage: cx.stage,
++                class: SlotClass::Texture,
++                index,
++            })
++            .copied(),
++        ImageRef::Heap { .. } => None,
++    };
++    if let Some(rot) = rotation {
++        if cx.stage != Stage::Fragment || arm.is_some() {
++            return Err(refuse());
++        }
++        if shape.dim != ImageDim::D2 || shape.array || shape.ms || shape.depth {
++            return Err(refuse());
++        }
++        match stat {
++            Some((SamplerRef::Constexpr(words), Coordinates::Normalized)) => {
++                let s = super::state_of(words)?;
++                if s.max_anisotropy > 1 || (rot.swaps_axes() && s.address_s != s.address_t) {
++                    return Err(refuse());
++                }
++            }
++            // The bridge's `NmbSampler` safety is checked at draw planning (`allows_rotation`),
++            // and a sampler that fails it makes the draw fall back to the physical plane.
++            Some((SamplerRef::Slot(_), Coordinates::Normalized)) => {}
++            _ => return Err(refuse()),
++        }
++        if !matches!(t.op, TexOp::Sample { compare: false, .. }) {
++            return Err(refuse());
++        }
++    }
+     if let Some(w) = ops.get(TexRole::DepthWord) {
+         // The depth word's only observed value is 1; any other is not modelled.
+         if !matches!(konst(cx, w), Some(Const::Int(1))) {
+@@ -1742,6 +1822,9 @@
+     // fetches): that of the texture of another class the slot's variant binds, whose texels the
+     // sampling takes in its own class (`texel_in`).
+     let cross = crate::lower::texture::cross_class(cx, image)?;
++    if rotation.is_some() && cross.is_some() {
++        return Err(refuse());
++    }
+     let integer = texel(t, 4).is_ok_and(|(_, class)| cross.unwrap_or(class) != TexelClass::Float);
+     // Metal's bicubic filter: every operation through such a sampler passes its checks. A runtime
+     // sampler's is its slot's under the cubic-sampler variant.
+@@ -1750,6 +1833,9 @@
+         Some((r, _)) => super::bicubic::state(r)?,
+         None => None,
+     };
++    if rotation.is_some() && bicubic.is_some() {
++        return Err(refuse());
++    }
+     if let Some(b) = &bicubic {
+         let sample = matches!(
+             t.op,
+@@ -1773,6 +1859,9 @@
+             Some((SamplerRef::Constexpr(words), _)) => unnormalized(words, shape)?,
+             _ => false,
+         };
++    if rotation.is_some() && (fetch || native) {
++        return Err(refuse());
++    }
+     let (op, form, class, tangled) = match t.op {
+         // A bicubic sample is fetches of the base level: its level, bias, gradients, and fragment
+         // derivatives select nothing, so it is not tangled. A `min_lod_clamp` has no Metal
+@@ -2027,6 +2116,21 @@
+         _ => return Err(cx.invariant("a non-sampling texture operation routed to sampling")),
+     };
+     let mut op = op;
++    // A rotated slot's constant texel offset is rotated from the physical plane's axes to the
++    // logical frame's, as the coordinate is; a dynamic offset (an `Offset` operand or its arms)
++    // is refused. `select_one`'s guard admitted only `TexOp::Sample`, so `op` is a sample here.
++    if let Some(rot) = rotation {
++        match &mut op {
++            SampleOp::Sample { offset, .. } => {
++                *offset = match offset.take() {
++                    Some(Offset::Const(k)) => Some(Offset::Const(rotate_offset(rot, &k))),
++                    Some(Offset::Dynamic(..)) => return Err(refuse()),
++                    None => None,
++                };
++            }
++            _ => return Err(refuse()),
++        }
++    }
+     let coord = ops
+         .get(TexRole::Coord)
+         .ok_or_else(|| cx.invariant("a sampling call without a coordinate"))?;
+@@ -2154,6 +2258,9 @@
+     // none, and an LOD query has no status word.
+     let observed = !matches!(op, SampleOp::Lod { .. } | SampleOp::QueryLevel { .. })
+         && crate::lower::texture::residency(cx, at, image)?;
++    if rotation.is_some() && observed {
++        return Err(refuse());
++    }
+     let fetches = matches!(op, SampleOp::Bicubic(_));
+     let sparse_images = cx
+         .profile
+@@ -2420,6 +2527,7 @@
+         anisotropic,
+         raw,
+         clamp_reference,
++        rotation,
+     };
+     Ok(sampling)
+ }
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/lower/texture/emit.rs b/crates/metal2vulkan/src/lower/texture/emit.rs
+--- a/crates/metal2vulkan/src/lower/texture/emit.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/lower/texture/emit.rs	2026-12-19 17:40:09
+@@ -6,7 +6,7 @@
+ use crate::lower::emit::EmitCx;
+ use crate::lower::sync::barrier::{memory_model, BarrierModel};
+ use crate::pipeline::lower_inputs::StorageImageClass;
+-use crate::pipeline::sym::Stage;
++use crate::pipeline::sym::{Stage, TextureRotation};
+ use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec, Merged};
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+@@ -2388,6 +2388,42 @@
+ }
+ 
+ /// [`read`]'s texel ([`ReadTexel`]).
++/// Integer 2D read coordinate `coord` `(px, py)` inverse-rotated from the physical plane's pixels
++/// onto the logical frame of size `size` `(W, H)` (`TextureRotation`): the integer form of the
++/// normalized transform. The subtractions are unsigned wrapping: an out-of-range physical pixel
++/// becomes a huge unsigned value and is caught by the read's unsigned bounds check.
++fn rotated_read_coord(
++    fb: &mut FunctionBuilder<'_>,
++    coord: SValue,
++    size: SValue,
++    rotation: TextureRotation,
++) -> BResult<SValue> {
++    let x = fb.composite_extract(coord, &[0])?;
++    let y = fb.composite_extract(coord, &[1])?;
++    let w = fb.composite_extract(size, &[0])?;
++    let h = fb.composite_extract(size, &[1])?;
++    let one = u32s(fb, 1, 1)?;
++    let w1 = fb.binary(BinOp::ISub, w, one)?;
++    let h1 = fb.binary(BinOp::ISub, h, one)?;
++    let (rx, ry) = match rotation {
++        // (x, y) = (py, H - 1 - px)
++        TextureRotation::Rot90 | TextureRotation::Rot90Transpose => {
++            (y, fb.binary(BinOp::ISub, h1, x)?)
++        }
++        // (x, y) = (W - 1 - px, H - 1 - py)
++        TextureRotation::Rot180 => {
++            let rx = fb.binary(BinOp::ISub, w1, x)?;
++            let ry = fb.binary(BinOp::ISub, h1, y)?;
++            (rx, ry)
++        }
++        // (x, y) = (W - 1 - py, px)
++        TextureRotation::Rot270 => (fb.binary(BinOp::ISub, w1, y)?, x),
++    };
++    let u = u32_ty(fb)?;
++    let ty = fb.module().ty(SType::Vector { elem: u, len: 2 })?;
++    fb.composite_construct(ty, &[rx, ry])
++}
++
+ fn read_texel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<ReadTexel> {
+     // A two-plane 3D texture's read takes its first texel ([`planes_volume`]).
+     let volume = decl_of(cx, &r.image).is_some_and(|d| planes_volume(&d));
+@@ -2460,6 +2496,13 @@
+             }
+             (None, _) => texel_width(fb, &decl, img)?,
+         };
++        // A rotated slot's integer coordinate is in the physical plane's pixels: inverse-rotate it
++        // onto the logical frame, whose size `size` is, before the bounds check. The subtraction
++        // is unsigned and wraps: an out-of-range physical component becomes a huge unsigned one
++        // and fails the unsigned `ULessThan` below, never a valid texel.
++        if let Some(rotation) = r.rotation {
++            coord = rotated_read_coord(fb, coord, size, rotation)?;
++        }
+         let n = coord_len(&decl);
+         let lt = fb.binary(BinOp::ULessThan, coord, size)?;
+         let ok = if n == 1 { lt } else { fb.unary(UnOp::All, lt)? };
+@@ -3444,6 +3487,12 @@
+             }
+         }
+         QueryKind::Size { component: c } => {
++            // A rotation that exchanges the axes answers width from the logical height component
++            // and height from the logical width component.
++            let c = match q.rotation {
++                Some(r) if r.swaps_axes() => 1 - c,
++                _ => c,
++            };
+             let s = size(fb)?;
+             let e = component(fb, s, c)?;
+             match level {
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/lower/texture/mod.rs b/crates/metal2vulkan/src/lower/texture/mod.rs
+--- a/crates/metal2vulkan/src/lower/texture/mod.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/lower/texture/mod.rs	2026-12-19 17:40:09
+@@ -214,7 +214,7 @@
+ use crate::lower::select::{FamilyPlans, NoteClause, NoteOn, NoteTest, Plan, SelectCx};
+ use crate::lower::strategy::FamilyStrategy;
+ use crate::pipeline::artifact::PrecisionNote;
+-use crate::pipeline::sym::{SampledType, SlotClass, SlotRef};
++use crate::pipeline::sym::{SampledType, SlotClass, SlotRef, Stage, TextureRotation};
+ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::{DemoteTy, FuncId, GlobalId, TypeId, Value as SValue};
+@@ -224,6 +224,22 @@
+     Unsupported::not_implemented(Feature::Lowering(LowerFamily::Texture)).into()
+ }
+ 
++/// The rotation `LoweringInputs::rotated_textures` states for texture slot `image` of the
++/// function's stage; `None` for an unmarked slot and for a heap element.
++fn texture_rotation(cx: &SelectCx<'_>, image: ImageRef) -> Option<TextureRotation> {
++    let ImageRef::Slot(index) = image else {
++        return None;
++    };
++    cx.inputs
++        .rotated_textures
++        .get(&SlotRef {
++            stage: cx.stage,
++            class: SlotClass::Texture,
++            index,
++        })
++        .copied()
++}
++
+ /// How a texel moves between the image's 32-bit `vec4` and AIR's held value.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum TexelConv {
+@@ -389,6 +405,10 @@
+     /// read per other class, the read itself for every other member. A `half` read's arms merge
+     /// the texel's `half` bits, widened once after the merge (`emit::read_crossed`).
+     pub heap_cross: Vec<Read>,
++    /// The slot's bound texture is rotated (`LoweringInputs::rotated_textures`): the read's
++    /// integer coordinate is inverse-rotated onto the logical frame before its bounds check
++    /// (`emit::read_texel`). `None` for every unmarked slot.
++    pub rotation: Option<TextureRotation>,
+ }
+ 
+ /// The estimated words of a storage heap read's unreadable guard ([`Read::heap_unreadable`]): the
+@@ -640,6 +660,9 @@
+     /// The query is of a slot whose variant binds a two-plane extended-range 3D texture, whose
+     /// depth and level count Metal answers otherwise (`emit::planes_volume`).
+     pub volume: bool,
++    /// The slot's bound texture is rotated (`LoweringInputs::rotated_textures`): a width or height
++    /// query swaps components 0 and 1 for a rotation that exchanges the axes (`emit::query_value`).
++    pub rotation: Option<TextureRotation>,
+ }
+ 
+ /// The texture strategies.
+@@ -2618,6 +2641,17 @@
+     m: &mut Meter,
+ ) -> Result<TextureStrategy, Error> {
+     let shape = t.image;
++    // A marked rotated slot is only read, or queried for width or height, in a fragment function;
++    // every other texture operation on it is refused rather than lowered without its transform.
++    // `select_read_as` and `select_query` hold the rest of each whitelist.
++    if texture_rotation(cx, image).is_some()
++        && !matches!(
++            t.op,
++            TexOp::Read | TexOp::Query(Query::Width) | TexOp::Query(Query::Height)
++        )
++    {
++        return Err(refuse());
++    }
+     if let ImageRef::Slot(index) = image {
+         // A texture buffer's parts read, write and update a texel by its index, and answer the
+         // width, the presence and a fence; nothing else.
+@@ -2813,6 +2847,33 @@
+             return Err(refuse());
+         }
+     }
++    // A marked rotated slot: only a fragment function's plain read of a 2D, single-sampled,
++    // non-array, non-depth sampled color slot is lowered, with the integer coordinate
++    // inverse-rotated before its bounds check (`emit::read_texel`). Storage reads, sparse
++    // residency, a read through a sampler, and the variant encodings (extended range, cross class,
++    // sRGB twin, packed swizzle) are refused.
++    let rotation = texture_rotation(cx, image);
++    if rotation.is_some() {
++        if cx.stage != Stage::Fragment
++            || shape.dim != ImageDim::D2
++            || shape.array
++            || shape.ms
++            || shape.depth
++            || as_class.is_some()
++        {
++            return Err(refuse());
++        }
++        if let ImageRef::Slot(index) = image {
++            let slot = slot_of(cx, index)?.slot;
++            if cx.inputs.extended_range.contains_key(&slot)
++                || cx.inputs.cross_class.contains_key(&slot)
++                || cx.inputs.srgb_textures.contains(&slot)
++                || cx.inputs.swizzled_storage.contains(&slot)
++            {
++                return Err(refuse());
++            }
++        }
++    }
+     // A texture of another class, read in its own class, its words handed back as declared.
+     mark_result(cx, image, texel);
+     let bound = match as_class {
+@@ -2827,6 +2888,9 @@
+         None => (texel, None),
+     };
+     let through = read_through(cx, ops, m)?;
++    if rotation.is_some() && through.is_some() {
++        return Err(refuse());
++    }
+     // A cube's read through a sampler clamps nothing: the M3 reads zero at a coordinate past the
+     // face's extent at the read's level, and the base level's texel at one within it. That read
+     // is not built, so it is refused.
+@@ -2851,6 +2915,9 @@
+     if write_only {
+         return Err(refuse());
+     }
++    if rotation.is_some() && (storage || residency) {
++        return Err(refuse());
++    }
+     let level = if shape.ms || shape.dim == ImageDim::Buffer {
+         level_zero(cx, ops)?;
+         None
+@@ -2871,11 +2938,14 @@
+     // An extended-range texel is decoded from its raw code, so the device's out-of-bounds texel
+     // (raw zero) is not Metal's (zero, measured): the shader selects it.
+     let extended = extended_range(cx, image)?;
++    if rotation.is_some() && extended.is_some() {
++        return Err(refuse());
++    }
+     if extended.is_some() && residency {
+         return Err(Unsupported::not_implemented(Feature::Format).into());
+     }
+     let check = match slot::read_check(cx, shape.dim == ImageDim::Buffer) {
+-        ReadCheck::Device if extended.is_some() => ReadCheck::Shader,
++        ReadCheck::Device if extended.is_some() || rotation.is_some() => ReadCheck::Shader,
+         c => c,
+     };
+     // A storage read at a level reads the slot's level views, and past the bound level count
+@@ -3057,6 +3127,7 @@
+         declared,
+         heap_class: as_class,
+         heap_cross: Vec::new(),
++        rotation,
+     })
+ }
+ 
+@@ -3369,6 +3440,23 @@
+     q: Query,
+ ) -> Result<TextureStrategy, Error> {
+     let storage = image_access(cx, image)?.0;
++    // A marked rotated slot answers only a fragment function's width or height of a 2D,
++    // single-sampled, non-array, non-depth sampled texture; the rotation swaps the two components
++    // when it exchanges the axes. Every other query is refused.
++    let rotation = texture_rotation(cx, image);
++    if rotation.is_some() {
++        if cx.stage != Stage::Fragment
++            || shape.dim != ImageDim::D2
++            || shape.array
++            || shape.ms
++            || shape.depth
++            || storage
++            || !matches!(q, Query::Width | Query::Height)
++            || extended_range(cx, image)?.is_some()
++        {
++            return Err(refuse());
++        }
++    }
+     let kind = match q {
+         Query::Width => QueryKind::Size { component: 0 },
+         Query::Height => QueryKind::Size { component: 1 },
+@@ -3455,5 +3543,6 @@
+         heap_raw,
+         heap_cross,
+         volume,
++        rotation,
+     }))
+ }
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+--- a/crates/metal2vulkan/src/pipeline/compile/api.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/pipeline/compile/api.rs	2026-12-19 18:46:51
+@@ -37,7 +37,9 @@
+     ComputePipeline, ComputePipelineMetalInfo, PrecisionNote, RenderPipeline, RuntimeDependency,
+     StageModule,
+ };
+-use crate::pipeline::compile::key::{function_key, pipeline_key, queried_render_descriptor_key};
++use crate::pipeline::compile::key::{
++    function_key, pipeline_key, queried_render_descriptor_key, rotated_textures_fields,
++};
+ use crate::pipeline::compile::{
+     compile_stage, compile_stage_from, dynamic_order, guarded, kernel_observes_partition,
+     linked_keys, primitive_id_varying_on, reads_primitive_id_varying, stage_inputs,
+@@ -340,6 +342,7 @@
+             let d = operated.as_ref();
+             let zeroed = with_zeroed_colors(d, v)?;
+             let d = zeroed.as_ref();
++            check_rotated_stages(d)?;
+             // The vertex function writes the primitive ID a fragment function reads from its
+             // varying, on a device without a fragment `PrimitiveId`.
+             let primitive_id = match primitive_id_varying_on(p) {
+@@ -358,6 +361,7 @@
+                     d.max_vertex_call_stack_depth,
+                     primitive_id,
+                     d.support_indirect_command_buffers,
++                    &d.rotated_textures,
+                 )
+             };
+             let (vertex, vertex_inputs, written, varyings, uniform, push_end) = match &d.vertex {
+@@ -752,6 +756,11 @@
+         let d = operated.as_ref();
+         let zeroed = with_zeroed_colors(d, v)?;
+         let d = zeroed.as_ref();
++        // `metal2vulkan-runtime`'s `lower_stages`/`recorded` lower each stage under the
++        // `render_variant_key` inputs (which already carry `rotated_textures`) and hand the
++        // result here as `StageSource::Compiled`; its `FunctionCompileKey` and the pipeline key
++        // hold the rotation. `render_variant_key` refuses a caller-supplied `Compiled` stage
++        // under a marked slot, where its key could not carry the rotation.
+         let pass = || FragmentPass::from(d);
+         // On a device without a fragment `PrimitiveId`, whether the vertex function writes the
+         // primitive ID's varying: the fragment entry specialized for that is the one its compile
+@@ -774,6 +783,7 @@
+                 d.max_vertex_call_stack_depth,
+                 primitive_id,
+                 d.support_indirect_command_buffers,
++                &d.rotated_textures,
+             ),
+             m,
+         )?;
+@@ -1095,6 +1105,28 @@
+     Ok(std::borrow::Cow::Owned(out))
+ }
+ 
++/// The rotated-texture map cannot key a stage the caller compiled on its own: a `Compiled`
++/// stage's key and module were fixed without the rotation, so `render_variant_key` refuses it
++/// rather than key it unrotated. Only the pipeline's `Function` stages are keyed and compiled
++/// under the map; a stage the runtime lowered under those keys is accepted by `render_pipeline`
++/// as `Compiled`.
++fn check_rotated_stages(d: &RenderPipelineDescriptor) -> Result<(), Error> {
++    if d.rotated_textures.is_empty() {
++        return Ok(());
++    }
++    let marked = |stage: Stage| d.rotated_textures.keys().any(|s| s.stage == stage);
++    let vertex = marked(Stage::Vertex) && matches!(d.vertex, StageSource::Compiled(_));
++    let fragment =
++        marked(Stage::Fragment) && matches!(d.fragment, Some(StageSource::Compiled(_)));
++    if vertex || fragment {
++        return Err(Unsupported::not_implemented(Feature::Lowering(
++            crate::error::LowerFamily::Texture,
++        ))
++        .into());
++    }
++    Ok(())
++}
++
+ fn invariant(detail: &str) -> Error {
+     Error::Internal(InternalError::new(
+         InternalKind::Invariant,
+@@ -1482,7 +1514,11 @@
+         (v, f) => format!("{fields} max_call_stack_depths {v} {f}"),
+     };
+     // The private state the artifact depends on, likewise only past Metal's defaults.
+-    fields + &crate::pipeline::private_state::render_key_fields(d)
++    let fields = fields + &crate::pipeline::private_state::render_key_fields(d);
++    // Appended only when rotated texture slots are named, so a descriptor without them keeps its
++    // key: the stage keys carry the same map, and this keeps a compiled stage's pipeline key
++    // distinct as well.
++    fields + &rotated_textures_fields(&d.rotated_textures)
+ }
+ 
+ /// Stage `i` of a linked pipeline as its final module.
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/pipeline/compile/entry.rs b/crates/metal2vulkan/src/pipeline/compile/entry.rs
+--- a/crates/metal2vulkan/src/pipeline/compile/entry.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/pipeline/compile/entry.rs	2026-12-19 17:40:09
+@@ -20,7 +20,7 @@
+ use crate::pipeline::compile::api::CompileReport;
+ use crate::pipeline::compile::{
+     census, compile_one, guarded, lower_inputs, ordered_entry, plan_one, specialize_one, EntryRef,
+-    InputsFrom, LinkedSource, Request,
++    InputsFrom, LinkedSource, Request, NO_ROTATED_TEXTURES,
+ };
+ use crate::pipeline::descriptor::VertexDescriptor;
+ use crate::pipeline::layout::PipelineLayout;
+@@ -158,7 +158,14 @@
+         let mut m = Meter::new(budget);
+         let variant = VariantKey::new();
+         guarded(|| {
+-            let r = d.request(InputsFrom::Vertex(vertex, &variant, 1, false, false));
++            let r = d.request(InputsFrom::Vertex(
++                vertex,
++                &variant,
++                1,
++                false,
++                false,
++                &NO_ROTATED_TEXTURES,
++            ));
+             let spec = specialize_one(&r, &mut m)?.spec;
+             lower_inputs(&spec, r.inputs, self, &mut m)
+         })
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs	2026-12-19 17:40:09
+@@ -19,6 +19,8 @@
+ //!   in stage order, and every descriptor field the artifact depends on (its fixed-function
+ //!   state included, since the artifact carries it).
+ 
++use std::collections::BTreeMap;
++
+ use sha2::{Digest, Sha256};
+ 
+ use crate::cache::{Hash256, PipelineKey, SEMANTICS_VERSION};
+@@ -29,7 +31,40 @@
+     StageInputDescriptor, StageSource, TessellationDescriptor, VertexAttributeDescriptor,
+     VertexBufferLayoutDescriptor, VertexDescriptor,
+ };
++use crate::pipeline::sym::{SlotClass, SlotRef, Stage, TextureRotation};
+ 
++/// The canonical descriptor text of a rotated-texture map: empty for an empty map (so every
++/// existing key is unchanged), else ` rot_tex:<stage><index>=<rotation>` entries in the map's
++/// order, comma separated. A texture-class entry has no class letter; buffer and sampler entries
++/// carry `b` or `s` after the stage letter.
++pub(crate) fn rotated_textures_fields(
++    textures: &BTreeMap<SlotRef, TextureRotation>,
++) -> String {
++    if textures.is_empty() {
++        return String::new();
++    }
++    let mut out = String::from(" rot_tex:");
++    for (i, (slot, rotation)) in textures.iter().enumerate() {
++        if i > 0 {
++            out.push(',');
++        }
++        out.push(match slot.stage {
++            Stage::Vertex => 'v',
++            Stage::Fragment => 'f',
++            Stage::Kernel => 'k',
++            Stage::Object => 'o',
++            Stage::Mesh => 'm',
++        });
++        match slot.class {
++            SlotClass::Texture => {}
++            SlotClass::Buffer => out.push('b'),
++            SlotClass::Sampler => out.push('s'),
++        }
++        out.push_str(&format!("{}={}", slot.index, rotation.as_u8()));
++    }
++    out
++}
++
+ /// What a compile key records of one linked function: the list it is in, its name, the
+ /// specialized name it was made under, whether it was made specialized, its AIR hash, and the
+ /// constant values it was specialized with.
+@@ -469,6 +504,11 @@
+     if inputs.push_base != 0 {
+         h.bytes(b"push-base").u64(u64::from(inputs.push_base));
+     }
++    // Appended only when set: a function no rotated texture is bound to keeps its key.
++    if !inputs.rotated_textures.is_empty() {
++        h.bytes(b"rotated-textures")
++            .bytes(rotated_textures_fields(&inputs.rotated_textures).as_bytes());
++    }
+     // Appended only when present, so a stage that links nothing keeps its key: the tag's length
+     // prefix keeps the encoding unambiguous.
+     if !linked.is_empty() {
+@@ -556,6 +596,7 @@
+         fragment_buffers,
+         texture_write_rounding_mode,
+         private,
++        rotated_textures,
+     } = d;
+     let PrivateRenderState {
+         sample_mask,
+@@ -733,6 +774,11 @@
+         .u32(*explicit_visibility_group_id)
+         .flag(*open_gl_mode_enabled);
+     h.bytes(&w.0);
++    // Appended only when set, so a descriptor with no rotation keeps its key.
++    if !rotated_textures.is_empty() {
++        h.bytes(b"rotated-textures")
++            .bytes(rotated_textures_fields(rotated_textures).as_bytes());
++    }
+     PipelineKey::new(h.finish())
+ }
+ 
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs	2026-12-19 17:40:09
+@@ -699,7 +699,8 @@
+                 .replace(", tessellation: None", "")
+                 .replace(", region_viewports: false", "")
+                 .replace(", unit_axes: 0", "")
+-                .replace(", push_base: 0", ""),
++                .replace(", push_base: 0", "")
++                .replace(", rotated_textures: {}", ""),
+             "{derived}"
+         );
+     }
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+--- a/crates/metal2vulkan/src/pipeline/compile.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/pipeline/compile.rs	2026-12-19 17:40:09
+@@ -59,7 +59,7 @@
+     VertexDescriptor,
+ };
+ use crate::pipeline::interface::{SlotInterface, StageInterface};
+-use crate::pipeline::sym::{SlotClass, SlotRef, Stage, VaryingKey};
++use crate::pipeline::sym::{SlotClass, SlotRef, Stage, TextureRotation, VaryingKey};
+ use crate::reflection;
+ use crate::spirv::ir::TypedModule;
+ 
+@@ -92,13 +92,16 @@
+     /// the device cannot declare a fragment `PrimitiveId` (`LoweringInputs::primitive_id_varying`),
+     /// and whether the pipeline state is made for indirect command buffers
+     /// (`supportIndirectCommandBuffers`): a vertex function then pulls every attribute it reads
+-    /// and tests its command against the execution range (`LoweringInputs::indirect_range`).
++    /// and tests its command against the execution range (`LoweringInputs::indirect_range`), and
++    /// the descriptor's rotated texture slots (`LoweringInputs::rotated_textures`), which a
++    /// vertex stage refuses at any rotated slot it accesses.
+     Vertex(
+         Option<&'a VertexDescriptor>,
+         &'a VariantKey,
+         u32,
+         bool,
+         bool,
++        &'a BTreeMap<SlotRef, TextureRotation>,
+     ),
+     /// The fragment stage of this render pipeline under a variant key: the key's fragment-stage
+     /// inputs, the attachments among the pipeline's color attachments that the specialized entry
+@@ -132,6 +135,10 @@
+ /// a mesh render pipeline's.
+ pub(crate) static NO_PRIMITIVE_VARYINGS: BTreeSet<VaryingKey> = BTreeSet::new();
+ 
++/// No rotated texture slots: a mesh render pipeline's, and every compile outside a render
++/// pipeline descriptor.
++pub(crate) static NO_ROTATED_TEXTURES: BTreeMap<SlotRef, TextureRotation> = BTreeMap::new();
++
+ /// The pipeline state a fragment stage compiles under ([`InputsFrom::Fragment`]): its render
+ /// pipeline's, or its mesh render pipeline's, which has no call stack depth of its own (Metal's
+ /// default, 1).
+@@ -157,6 +164,9 @@
+     /// a render descriptor, set by the compile layer from the vertex function it compiled; past
+     /// the object and mesh functions' windows for a mesh pipeline's.
+     pub(crate) push_base: u32,
++    /// The pipeline descriptor's rotated texture slots (`LoweringInputs::rotated_textures`);
++    /// empty for a mesh render pipeline.
++    pub(crate) rotated_textures: &'a BTreeMap<SlotRef, TextureRotation>,
+ }
+ 
+ impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
+@@ -175,6 +185,7 @@
+                 .flatten(),
+             depth_compare_clamp_mask: d.private.fragment_depth_compare_clamp_mask,
+             push_base: 0,
++            rotated_textures: &d.rotated_textures,
+         }
+     }
+ }
+@@ -192,6 +203,7 @@
+             alpha_test: None,
+             depth_compare_clamp_mask: 0,
+             push_base: crate::lower::push::MESH_END,
++            rotated_textures: &NO_ROTATED_TEXTURES,
+         }
+     }
+ }
+@@ -2534,6 +2546,7 @@
+     out.texture_write_rounding = d.texture_write_rounding_mode;
+     // The floor's one render range moves the fragment function's fields.
+     out.push_base = d.push_base;
++    out.rotated_textures = d.rotated_textures.clone();
+     out
+ }
+ 
+@@ -2627,7 +2640,7 @@
+     match inputs {
+         InputsFrom::Given(i) => Ok(given_inputs(spec, i)),
+         // A post-tessellation vertex function pulls every attribute it reads.
+-        InputsFrom::Vertex(desc, variant, depth, primitive_id, _)
++        InputsFrom::Vertex(desc, variant, depth, primitive_id, _, rotated_textures)
+             if matches!(spec.ep.stage, AbiStage::Vertex { patch: Some(_) }) =>
+         {
+             let attributes = crate::lower::tessellation::attributes_read(spec);
+@@ -2639,9 +2652,17 @@
+             // A fragment function that reads `[[primitive_id]]` behind it is refused under the
+             // field (`lower::stage_io`).
+             out.primitive_id_varying = primitive_id;
++            out.rotated_textures = rotated_textures.clone();
+             Ok(key::canonical_inputs(&out))
+         }
+-        InputsFrom::Vertex(desc, variant, depth, primitive_id, indirect) => {
++        InputsFrom::Vertex(
++            desc,
++            variant,
++            depth,
++            primitive_id,
++            indirect,
++            rotated_textures,
++        ) => {
+             let attributes = declared_attributes(spec);
+             // The primitive ID's de-indexed form, the private list form and a state made for
+             // indirect command buffers pull every attribute, whatever the caller's projection
+@@ -2662,6 +2683,7 @@
+             // vertex function's fragment function reads Vulkan's, Metal's there.
+             out.primitive_id_varying = primitive_id && primitive_id_varying_on(p);
+             out.indirect_range = indirect;
++            out.rotated_textures = rotated_textures.clone();
+             out.instanced_attributes = instanced_attributes(spec, &out, desc, m)?;
+             Ok(key::canonical_inputs(&out))
+         }
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/pipeline/descriptor.rs b/crates/metal2vulkan/src/pipeline/descriptor.rs
+--- a/crates/metal2vulkan/src/pipeline/descriptor.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/pipeline/descriptor.rs	2026-12-19 17:40:09
+@@ -18,6 +18,7 @@
+ use crate::metal;
+ use crate::pipeline::compile::StageEntries;
+ use crate::pipeline::lower_inputs::LoweringInputs;
++use crate::pipeline::sym::{SlotRef, TextureRotation};
+ 
+ /// A function plus its constant values and the functions its pipeline links
+ /// (`MTLFunctionDescriptor` and the stage's `MTLLinkedFunctions`).
+@@ -435,6 +436,11 @@
+     /// Metal's private fixed-function state of OpenGL on Metal ([`PrivateRenderState`]): Apple
+     /// SPI of `MTLRenderPipelineDescriptor`, Metal's defaults until set.
+     pub private: PrivateRenderState,
++    /// The texture slots whose bound texture is Apple's rotated (`MTLTextureRotation`) plane,
++    /// each with its rotation: the shader's coordinates are in the physical plane's orientation
++    /// and are inverse-rotated onto the logical frame the compiler binds there. Empty for no
++    /// rotation, which changes no key or module.
++    pub rotated_textures: BTreeMap<SlotRef, TextureRotation>,
+ }
+ 
+ /// The private fixed-function properties of Metal's `MTLRenderPipelineDescriptor` that OpenGL on
+@@ -618,6 +624,7 @@
+             fragment_buffers: BTreeMap::new(),
+             texture_write_rounding_mode: metal::TextureWriteRoundingMode::TowardZero,
+             private: PrivateRenderState::new(),
++            rotated_textures: BTreeMap::new(),
+         }
+     }
+ }
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs	2026-12-19 17:40:09
+@@ -17,7 +17,7 @@
+ use crate::pipeline::descriptor::{
+     StageInputDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor,
+ };
+-use crate::pipeline::sym::{SampledType, SlotRef, VaryingKey};
++use crate::pipeline::sym::{SampledType, SlotRef, TextureRotation, VaryingKey};
+ use crate::vk;
+ 
+ /// Per-function lowering inputs, public projection.
+@@ -789,6 +789,12 @@
+     /// 0.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub push_base: u32,
++    /// The texture slots whose bound texture is Apple's rotated (`MTLTextureRotation`) plane, each
++    /// with its rotation: the shader inverse-rotates its sampling coordinates, reads, constant
++    /// texel offsets and width/height queries onto the logical frame. A slot not listed is
++    /// lowered as without rotation, and an empty map changes no key or module.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub rotated_textures: BTreeMap<SlotRef, TextureRotation>,
+ }
+ 
+ /// One channel of the second output a fragment function writes for an attachment held with its
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+--- a/crates/metal2vulkan/src/pipeline/mod.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/pipeline/mod.rs	2026-12-19 17:40:09
+@@ -165,6 +165,7 @@
+     ImageDim, ImageHandleClass, PushField, ResourceKind, ResourceSlot, SampledType, SamplerRef,
+     SlotClass, SlotRef, SpecKey, Stage, StorageFormatClass, Symbol, SyntheticBinding, VaryingKey,
+ };
++pub use sym::TextureRotation;
+ pub use vertex::{PulledAttribute, VertexAttribute, VertexBinding, VertexInputState, VertexStride};
+ 
+ #[cfg(test)]
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
+--- a/crates/metal2vulkan/src/pipeline/sym.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/pipeline/sym.rs	2026-12-19 17:40:09
+@@ -61,6 +61,51 @@
+     pub index: u32,
+ }
+ 
++/// Apple's `MTLTextureRotation`: the turn a rotated texture's physical plane holds over its
++/// logical frame (`NativeMetalRotation.rs`'s store map). The compiler's shader-side
++/// coordinate transform is its inverse.
++#[repr(u8)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
++#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
++pub enum TextureRotation {
++    /// Rotation 1 (`rot1`, 90° clockwise): `PW = H, PH = W`, store
++    /// `(sx, sy) = (H - 1 - y, x)`.
++    Rot90 = 1,
++    /// Rotation 2 (`rot2`, 180°): `PW = W, PH = H`, store
++    /// `(sx, sy) = (W - 1 - x, H - 1 - y)`.
++    Rot180 = 2,
++    /// Rotation 3 (`rot3`, 90° counterclockwise): `PW = H, PH = W`, store
++    /// `(sx, sy) = (y, W - 1 - x)`.
++    Rot270 = 3,
++    /// Rotation 4 (`rot4`, transpose): `PW = H, PH = W`, store
++    /// `(sx, sy) = (H - 1 - y, x)`.
++    Rot90Transpose = 4,
++}
++
++impl TextureRotation {
++    /// The rotation `value` names, or `None` for a value outside `1..=4`.
++    pub fn from_u8(value: u8) -> Option<TextureRotation> {
++        Some(match value {
++            1 => TextureRotation::Rot90,
++            2 => TextureRotation::Rot180,
++            3 => TextureRotation::Rot270,
++            4 => TextureRotation::Rot90Transpose,
++            _ => return None,
++        })
++    }
++
++    /// The rotation's metal2vulkan value (`1` to `4`).
++    pub fn as_u8(self) -> u8 {
++        self as u8
++    }
++
++    /// The rotation exchanges the logical plane's two axes: true for rotations 1, 3 and 4, false
++    /// for rotation 2.
++    pub fn swaps_axes(self) -> bool {
++        !matches!(self, TextureRotation::Rot180)
++    }
++}
++
+ /// Dimensionality of an image handle class.
+ #[non_exhaustive]
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/tests/engine_texture_rotation.rs b/crates/metal2vulkan/src/tests/engine_texture_rotation.rs
+--- a/crates/metal2vulkan/src/tests/engine_texture_rotation.rs	1970-01-01 08:00:00
++++ b/crates/metal2vulkan/src/tests/engine_texture_rotation.rs	2026-12-19 18:49:47
+@@ -0,0 +1,990 @@
++//! M1 rotated-texture lowering (host tests).
++//!
++//! `LoweringInputs::rotated_textures` marks a texture slot whose bound texture is Apple's rotated
++//! (`MTLTextureRotation`) plane: the shader's coordinates are in the physical plane's orientation
++//! and are inverse-rotated onto the logical frame. The tests compile fragment AIR fixtures with
++//! each rotation and check the emitted SPIR-V:
++//!
++//! - the normalized 2D sample coordinate is `(v, 1 - u)`, `(1 - u, 1 - v)`, `(1 - v, u)` for
++//!   rotations 1/4, 2, 3, and the four variants validate;
++//! - the integer read coordinate is the matching inverse map over the logical shadow's size and
++//!   is bounds-checked unsigned, with a shader-side check under every profile;
++//! - `get_width`/`get_height` swap components for rotations 1, 3 and 4 and not for 2;
++//! - a constant texel offset is rotated with the coordinate;
++//! - a normalized runtime sampler (`SamplerRef::Slot`, e.g. `sampling.ll`'s `sample_min_lod`)
++//!   compiles with the same inverse-rotated coordinate as a constexpr one, and passes `spirv-val`;
++//! - an empty map keeps the key and module unchanged, and a marked slot's unsupported accesses
++//!   (gather, gradient sample, compare, dynamic offset, pixel sampler, non-2D, non-fragment) are
++//!   refused while the unmarked slot still compiles.
++//! - a render pipeline accepts a fragment the runtime pre-lowered under the rotated
++//!   `fragment_inputs` as `StageSource::Compiled`, while a `Function` fragment stage compiles with
++//!   the same inverse rotation; a QuartzCore LPH pattern (slot 3, runtime sampler, a bool function
++//!   constant gating `air.get_null_texture_2d()`, Bias with and without a constant offset, and an
++//!   explicit Level) rotates through the pre-lowered path under both constant values.
++//!
++//! `llvm-as` assembles the fixtures; without it the tests skip visibly. The SPIR-V validation is
++//! the crate's own verifier (`crate::spirv::verify`), plus an external `spirv-val` when the tool
++//! is installed (the tests never require it).
++
++use std::collections::BTreeMap;
++
++use crate::budget::Budget;
++use crate::cache::VariantKey;
++use crate::device::profile::DeviceProfile;
++use crate::device::{Device, DevicePolicy};
++use crate::error::Error;
++use crate::library::{FunctionArtifact, FunctionConstantValue, FunctionConstantValues, Library};
++use crate::lower::select::LowerInputs;
++use crate::metal::{DataType, PixelFormat};
++use crate::pipeline::artifact::RenderPipeline;
++use crate::pipeline::compile::StageEntries;
++use crate::pipeline::descriptor::{
++    ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
++};
++use crate::pipeline::sym::{SlotClass, SlotRef, Stage, TextureRotation};
++use crate::pipeline::testing::{
++    compile_with, description, engine_dir, llvm_assemble, llvm_assemble_text, meter, profile,
++    typed_module_with, AssembleError,
++};
++use crate::spv::Op;
++use crate::vk;
++const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
++
++/// Normalized, clamp-to-edge, nearest constexpr sampler (`engine_sampler`'s `EDGE_WORDS`).
++const SAMPLE_WORDS: u64 = 0x007b_ff00_0008_0049;
++/// The same sampler with `coord::pixel` set (`Coordinates::Pixel`).
++const PIXEL_WORDS: u64 = SAMPLE_WORDS | (1 << 15);
++
++fn m3() -> DeviceProfile {
++    profile("moltenvk-m3", DevicePolicy::RESIDENT_TABLES).expect("profile")
++}
++
++fn tex_slot(stage: Stage, index: u32) -> SlotRef {
++    SlotRef {
++        stage,
++        class: SlotClass::Texture,
++        index,
++    }
++}
++
++fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
++    let text = format!(
++        "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
++    );
++    match llvm_assemble_text(&text) {
++        Ok(b) => Some(b),
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED {name}: {why}");
++            None
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
++    }
++}
++
++/// A fragment function of a position input and a 2D sampled texture at index 0, with `body`
++/// returning `<4 x float>`, and a constexpr sampler state when `words` is set.
++fn fragment_module(body: &str, words: Option<u64>) -> String {
++    let (global, sampler_md, sampler_node) = match words {
++        Some(words) => (
++            format!(
++                "@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 {words}, i64 0], align 8\n\n"
++            ),
++            "!air.sampler_states = !{!5}\n".to_owned(),
++            "!5 = !{!\"air.sampler_state\", ptr addrspace(2) @__air_sampler_state}\n".to_owned(),
++        ),
++        None => (String::new(), String::new(), String::new()),
++    };
++    format!(
++        r#"{global}define <4 x float> @frag(<4 x float> %pos, ptr addrspace(1) readonly captures(none) %t) {{
++{body}
++}}
++
++declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
++declare {{ <4 x float>, i8 }} @air.gather_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i32, i32)
++declare {{ <4 x float>, i8 }} @air.sample_texture_2d_grad.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, <2 x float>, <2 x float>, float, i1, <2 x i32>, i32)
++declare ptr addrspace(2) @air.get_read_sampler()
++declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
++declare i32 @air.get_height_texture_2d(ptr addrspace(1), i32)
++
++!air.fragment = !{{!0}}
++{sampler_md}!0 = !{{ptr @frag, !1, !2}}
++!1 = !{{!6}}
++!2 = !{{!3, !4}}
++!3 = !{{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}}
++!4 = !{{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}}
++!6 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}}
++{sampler_node}"#
++    )
++}
++
++fn sample_body(offset: Option<(i32, i32)>) -> String {
++    let off = match offset {
++        Some((x, y)) => format!("<2 x i32> <i32 {x}, i32 {y}>"),
++        None => "<2 x i32> zeroinitializer".to_owned(),
++    };
++    format!(
++        "  %uv = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>\n  %r = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %t, ptr addrspace(2) readonly captures(none) @__air_sampler_state, <2 x float> %uv, i1 true, {off}, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)\n  %v = extractvalue {{ <4 x float>, i8 }} %r, 0\n  ret <4 x float> %v"
++    )
++}
++
++fn read_body() -> String {
++    "  %uv = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>\n  %ic = fptoui <2 x float> %uv to <2 x i32>\n  %s = call ptr addrspace(2) @air.get_read_sampler()\n  %r = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %t, ptr addrspace(2) %s, <2 x i32> %ic, <2 x i32> zeroinitializer, i32 0, i32 1)\n  %v = extractvalue { <4 x float>, i8 } %r, 0\n  ret <4 x float> %v".to_owned()
++}
++
++fn query_body(kind: &str) -> String {
++    format!(
++        "  %q = call i32 @air.get_{kind}_texture_2d(ptr addrspace(1) readonly captures(none) %t, i32 0)\n  %f = sitofp i32 %q to float\n  %v = insertelement <4 x float> poison, float %f, i64 0\n  %s = shufflevector <4 x float> %v, <4 x float> poison, <4 x i32> zeroinitializer\n  ret <4 x float> %s"
++    )
++}
++
++fn gather_body() -> String {
++    "  %uv = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>\n  %r = call { <4 x float>, i8 } @air.gather_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %t, ptr addrspace(2) readonly captures(none) @__air_sampler_state, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i32 0, i32 0)\n  %v = extractvalue { <4 x float>, i8 } %r, 0\n  ret <4 x float> %v".to_owned()
++}
++
++fn sample_grad_body() -> String {
++    "  %uv = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>\n  %r = call { <4 x float>, i8 } @air.sample_texture_2d_grad.v4f32(ptr addrspace(1) readonly captures(none) %t, ptr addrspace(2) readonly captures(none) @__air_sampler_state, <2 x float> %uv, <2 x float> <float 2.500000e-01, float 0.000000e+00>, <2 x float> <float 0.000000e+00, float 2.500000e-01>, float 0.000000e+00, i1 true, <2 x i32> zeroinitializer, i32 0)\n  %v = extractvalue { <4 x float>, i8 } %r, 0\n  ret <4 x float> %v".to_owned()
++}
++
++fn inputs_with(slot: SlotRef, rotation: TextureRotation) -> LowerInputs {
++    let mut inputs = LowerInputs::new();
++    inputs.rotated_textures.insert(slot, rotation);
++    inputs
++}
++
++fn sample_fixture(words: u64, offset: Option<(i32, i32)>) -> Option<Vec<u8>> {
++    assemble("sample", &fragment_module(&sample_body(offset), Some(words)))
++}
++
++fn opcodes(words: &[u32]) -> Vec<u32> {
++    let mut out = Vec::new();
++    let mut i = 5;
++    while i < words.len() {
++        let n = ((words[i] >> 16) as usize).max(1);
++        out.push(words[i] & 0xffff);
++        i += n;
++    }
++    out
++}
++
++fn instructions(words: &[u32]) -> Vec<(u32, &[u32])> {
++    let mut out = Vec::new();
++    let mut i = 5;
++    while i < words.len() {
++        let n = ((words[i] >> 16) as usize).max(1);
++        out.push((words[i] & 0xffff, &words[i..(i + n).min(words.len())]));
++        i += n;
++    }
++    out
++}
++
++type Defs<'a> = BTreeMap<u32, (u32, &'a [u32])>;
++
++fn defs(words: &[u32]) -> Defs<'_> {
++    let wanted = [
++        Op::Constant as u32,
++        Op::ConstantComposite as u32,
++        Op::CompositeConstruct as u32,
++        Op::CompositeExtract as u32,
++        Op::ImageSampleImplicitLod as u32,
++        Op::Select as u32,
++        Op::ImageFetch as u32,
++        Op::ImageQuerySizeLod as u32,
++        Op::FSub as u32,
++        Op::ISub as u32,
++        Op::TypeInt as u32,
++        Op::TypeVector as u32,
++    ];
++    let mut out = BTreeMap::new();
++    for (op, inst) in instructions(words) {
++        if wanted.contains(&op) {
++            if let Some(&id) = inst.get(2) {
++                out.insert(id, (op, inst));
++            }
++        }
++    }
++    out
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum FPat {
++    One,
++    Coord(u32, u32),
++    OneMinus(Box<FPat>),
++    Other,
++}
++
++fn fpat(defs: &Defs<'_>, id: u32) -> FPat {
++    let Some((op, inst)) = defs.get(&id) else {
++        return FPat::Other;
++    };
++    match *op {
++        x if x == Op::Constant as u32 => {
++            if inst.get(3) == Some(&0x3f80_0000) {
++                FPat::One
++            } else {
++                FPat::Other
++            }
++        }
++        x if x == Op::CompositeExtract as u32 => {
++            FPat::Coord(*inst.get(3).unwrap(), *inst.get(4).unwrap())
++        }
++        x if x == Op::FSub as u32 => {
++            let a = fpat(defs, *inst.get(3).unwrap());
++            let b = fpat(defs, *inst.get(4).unwrap());
++            match (a, b) {
++                (FPat::One, other) => FPat::OneMinus(Box::new(other)),
++                (other, FPat::One) => FPat::OneMinus(Box::new(other)),
++                _ => FPat::Other,
++            }
++        }
++        _ => FPat::Other,
++    }
++}
++
++fn fpat_name(p: &FPat) -> String {
++    match p {
++        FPat::One => "1".to_owned(),
++        FPat::Coord(_, i) => format!("C{i}"),
++        FPat::OneMinus(inner) => format!("OM({})", fpat_name(inner)),
++        FPat::Other => "?".to_owned(),
++    }
++}
++
++/// The two constituents of the sample coordinate's `OpCompositeConstruct`, as normalized patterns.
++fn sample_pattern(words: &[u32]) -> (String, String) {
++    let defs = defs(words);
++    let (_, inst) = instructions(words)
++        .into_iter()
++        .find(|(op, _)| *op == Op::ImageSampleImplicitLod as u32)
++        .expect("a sample instruction");
++    // A normalized runtime sampler's coordinate is a `Select` between the rotated logical
++    // coordinate (the normalized arm) and the pixel-scaled one; the constexpr path reaches the
++    // construct directly. Follow either to the construct the rotation emits.
++    fn construct<'a>(defs: &Defs<'a>, id: u32) -> Option<&'a [u32]> {
++        let (op, inst) = defs.get(&id)?;
++        if *op == Op::CompositeConstruct as u32 {
++            return Some(inst);
++        }
++        if *op == Op::Select as u32 {
++            return construct(defs, *inst.get(4)?).or_else(|| construct(defs, *inst.get(5)?));
++        }
++        None
++    }
++    let coord = construct(&defs, inst[4]).expect("the sample coordinate's construct");
++    (
++        fpat_name(&fpat(&defs, coord[3])),
++        fpat_name(&fpat(&defs, coord[4])),
++    )
++}
++
++fn is_u32_vec2(words: &[u32], ty: u32) -> bool {
++    let ints: std::collections::BTreeSet<u32> = instructions(words)
++        .into_iter()
++        .filter(|(op, inst)| {
++            *op == Op::TypeInt as u32 && inst.get(2) == Some(&32) && inst.get(3) == Some(&0)
++        })
++        .filter_map(|(_, inst)| inst.get(1).copied())
++        .collect();
++    instructions(words).into_iter().any(|(op, inst)| {
++        op == Op::TypeVector as u32
++            && inst.get(1) == Some(&ty)
++            && inst.get(3) == Some(&2)
++            && inst.get(2).is_some_and(|c| ints.contains(c))
++    })
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum IPat {
++    One,
++    Coord(u32, u32),
++    Size(u32, u32),
++    Sub(Box<IPat>, Box<IPat>),
++    Other,
++}
++
++fn ipat(defs: &Defs<'_>, id: u32) -> IPat {
++    let Some((op, inst)) = defs.get(&id) else {
++        return IPat::Other;
++    };
++    match *op {
++        x if x == Op::Constant as u32 => {
++            if inst.get(3) == Some(&1) {
++                IPat::One
++            } else {
++                IPat::Other
++            }
++        }
++        x if x == Op::CompositeExtract as u32 => {
++            let src = *inst.get(3).unwrap();
++            let idx = *inst.get(4).unwrap();
++            match defs.get(&src) {
++                Some((sop, _)) if *sop == Op::ImageQuerySizeLod as u32 => IPat::Size(src, idx),
++                _ => IPat::Coord(src, idx),
++            }
++        }
++        x if x == Op::ISub as u32 => {
++            let a = ipat(defs, *inst.get(3).unwrap());
++            let b = ipat(defs, *inst.get(4).unwrap());
++            IPat::Sub(Box::new(a), Box::new(b))
++        }
++        _ => IPat::Other,
++    }
++}
++
++fn ipat_name(p: &IPat) -> String {
++    match p {
++        IPat::One => "1".to_owned(),
++        IPat::Coord(_, i) => format!("C{i}"),
++        IPat::Size(_, i) => format!("S{i}"),
++        IPat::Sub(a, b) => format!("Sub({},{})", ipat_name(a), ipat_name(b)),
++        IPat::Other => "?".to_owned(),
++    }
++}
++
++/// Every `uvec2` `OpCompositeConstruct` whose constituents mention the size query, normalized.
++fn read_patterns(words: &[u32]) -> Vec<(String, String)> {
++    let defs = defs(words);
++    let mut out = Vec::new();
++    for (op, inst) in instructions(words) {
++        if op != Op::CompositeConstruct as u32 || !is_u32_vec2(words, inst[1]) {
++            continue;
++        }
++        let (a, b) = (
++            ipat_name(&ipat(&defs, inst[3])),
++            ipat_name(&ipat(&defs, inst[4])),
++        );
++        if a.contains('S') || b.contains('S') {
++            out.push((a, b));
++        }
++    }
++    out
++}
++
++/// The constant texel offset's two signed lanes, read from the sample instruction's image operands.
++/// Every implicit-LOD sample's constant texel offset, one entry per sample (`None` where it has no
++/// `ConstOffset` image operand): the two signed lanes read from the sample's image operands.
++fn implicit_sample_offsets(words: &[u32]) -> Vec<Option<(i32, i32)>> {
++    let defs = defs(words);
++    instructions(words)
++        .into_iter()
++        .filter(|(op, _)| *op == Op::ImageSampleImplicitLod as u32)
++        .map(|(_, inst)| {
++            let mask = *inst.get(5)?;
++            let mut at = 6;
++            if mask & 0x1 != 0 {
++                at += 1;
++            }
++            if mask & 0x2 != 0 {
++                at += 1;
++            }
++            if mask & 0x4 != 0 {
++                at += 2;
++            }
++            if mask & 0x8 == 0 {
++                return None;
++            }
++            let (op, composite) = defs.get(inst.get(at)?)?;
++            if *op != Op::ConstantComposite as u32 {
++                return None;
++            }
++            let mut lanes = [0i32; 2];
++            for (k, id) in composite[3..5].iter().enumerate() {
++                let (cop, c) = defs.get(id)?;
++                if *cop != Op::Constant as u32 {
++                    return None;
++                }
++                lanes[k] = *c.get(3)? as i32;
++            }
++            Some((lanes[0], lanes[1]))
++        })
++        .collect()
++}
++
++/// The constant texel offset's two signed lanes of the first implicit sample that has one.
++fn sample_offset(words: &[u32]) -> Option<(i32, i32)> {
++    implicit_sample_offsets(words).into_iter().flatten().next()
++}
++
++fn size_extract_indices(words: &[u32]) -> Vec<u32> {
++    let defs = defs(words);
++    instructions(words)
++        .into_iter()
++        .filter(|(op, inst)| {
++            *op == Op::CompositeExtract as u32
++                && defs
++                    .get(&inst[3])
++                    .is_some_and(|(op, _)| *op == Op::ImageQuerySizeLod as u32)
++        })
++        .filter_map(|(_, inst)| inst.get(4).copied())
++        .collect()
++}
++
++fn validate(bc: &[u8], entry: &str, p: &DeviceProfile, inputs: &LowerInputs) {
++    let (_, module) = typed_module_with(bc, entry, p, inputs).expect("compile with typed module");
++    crate::spirv::verify::check(&module, p, &mut meter()).expect("owned SPIR-V verifier");
++}
++
++/// Runs the external `spirv-val` over `words` when the tool is on PATH; otherwise returns silently.
++/// The module has already passed the crate's own verifier in [`validate`]; this is the independent
++/// Khronos check the task asks for, not a test prerequisite.
++fn spirv_val(words: &[u32], what: &str) {
++    use std::io::Write as _;
++    use std::process::{Command, Stdio};
++    let mut child = match Command::new("spirv-val")
++        .arg("-")
++        .stdin(Stdio::piped())
++        .stdout(Stdio::null())
++        .stderr(Stdio::piped())
++        .spawn()
++    {
++        Ok(child) => child,
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
++        Err(error) => panic!("{what}: cannot run spirv-val: {error}"),
++    };
++    let mut bytes = Vec::with_capacity(words.len() * 4);
++    for word in words {
++        bytes.extend_from_slice(&word.to_le_bytes());
++    }
++    child
++        .stdin
++        .take()
++        .expect("spirv-val stdin")
++        .write_all(&bytes)
++        .expect("write SPIR-V to spirv-val");
++    let output = child.wait_with_output().expect("wait for spirv-val");
++    assert!(
++        output.status.success(),
++        "{what}: spirv-val rejected the module:\n{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++}
++
++fn ok(bc: &[u8], entry: &str, p: &DeviceProfile, inputs: &LowerInputs) -> FunctionArtifact {
++    let a = compile_with(bc, entry, p, inputs).unwrap_or_else(|e| panic!("{entry}: {e}"));
++    validate(bc, entry, p, inputs);
++    spirv_val(&a.module.words, entry);
++    (*a).clone()
++}
++
++fn refused(bc: &[u8], entry: &str, p: &DeviceProfile, inputs: &LowerInputs, what: &str) {
++    match compile_with(bc, entry, p, inputs) {
++        Err(Error::Unsupported(_)) => {}
++        other => panic!("{what}: expected Unsupported, got {:?}", other.map(|_| ())),
++    }
++}
++
++#[test]
++fn rotation_values_survive_u8_round_trip() {
++    for (value, rotation, swaps) in [
++        (1, TextureRotation::Rot90, true),
++        (2, TextureRotation::Rot180, false),
++        (3, TextureRotation::Rot270, true),
++        (4, TextureRotation::Rot90Transpose, true),
++    ] {
++        assert_eq!(TextureRotation::from_u8(value), Some(rotation));
++        assert_eq!(rotation.as_u8(), value);
++        assert_eq!(rotation.swaps_axes(), swaps);
++    }
++    assert_eq!(TextureRotation::from_u8(0), None);
++    assert_eq!(TextureRotation::from_u8(5), None);
++}
++
++#[test]
++fn empty_rotated_textures_keep_the_key_and_module() {
++    let Some(bc) = sample_fixture(SAMPLE_WORDS, None) else {
++        return;
++    };
++    let p = m3();
++    let plain = crate::pipeline::testing::compile(&bc, "frag", &p).expect("plain compile");
++    let mut empty = LowerInputs::new();
++    empty.rotated_textures = BTreeMap::new();
++    let explicit = compile_with(&bc, "frag", &p, &empty).expect("explicit empty compile");
++    assert_eq!(plain.key, explicit.key, "empty map keeps the function key");
++    assert_eq!(
++        plain.module.words, explicit.module.words,
++        "empty map keeps the module byte for byte"
++    );
++    // A non-empty map is part of the key and the output.
++    let rotated = inputs_with(tex_slot(Stage::Fragment, 0), TextureRotation::Rot90);
++    let a = compile_with(&bc, "frag", &p, &rotated).expect("rotated compile");
++    assert_ne!(plain.key, a.key, "a rotated variant has its own key");
++    assert_ne!(
++        plain.module.words, a.module.words,
++        "a rotated variant has its own module"
++    );
++    validate(&bc, "frag", &p, &rotated);
++}
++
++#[test]
++fn sample_coordinates_are_inverse_rotated() {
++    let Some(bc) = sample_fixture(SAMPLE_WORDS, None) else {
++        return;
++    };
++    let p = m3();
++    let slot = tex_slot(Stage::Fragment, 0);
++    let expected = [
++        (TextureRotation::Rot90, ("C1", "OM(C0)")),
++        (TextureRotation::Rot180, ("OM(C0)", "OM(C1)")),
++        (TextureRotation::Rot270, ("OM(C1)", "C0")),
++        (TextureRotation::Rot90Transpose, ("C1", "OM(C0)")),
++    ];
++    let mut modules = BTreeMap::new();
++    for (rotation, pattern) in expected {
++        let inputs = inputs_with(slot, rotation);
++        let a = ok(&bc, "frag", &p, &inputs);
++        let got = sample_pattern(&a.module.words);
++        assert_eq!(
++            (got.0.as_str(), got.1.as_str()),
++            pattern,
++            "{rotation:?}: inverse-rotated UV"
++        );
++        let ops = opcodes(&a.module.words);
++        assert!(
++            ops.contains(&(Op::FSub as u32)),
++            "{rotation:?}: the 1 - component subtraction"
++        );
++        modules.insert(rotation, a.module.words.clone());
++    }
++    assert_ne!(modules[&TextureRotation::Rot90], modules[&TextureRotation::Rot270]);
++    assert_eq!(
++        modules[&TextureRotation::Rot90],
++        modules[&TextureRotation::Rot90Transpose],
++        "rotations 1 and 4 share the inverse coordinate map"
++    );
++}
++
++#[test]
++fn read_coordinates_are_inverse_rotated_and_bounds_checked_unsigned() {
++    let Some(bc) = assemble("read", &fragment_module(&read_body(), None)) else {
++        return;
++    };
++    let p = m3();
++    let slot = tex_slot(Stage::Fragment, 0);
++    let expected = [
++        (TextureRotation::Rot90, ("C1", "Sub(Sub(S1,1),C0)")),
++        (
++            TextureRotation::Rot180,
++            ("Sub(Sub(S0,1),C0)", "Sub(Sub(S1,1),C1)"),
++        ),
++        (TextureRotation::Rot270, ("Sub(Sub(S0,1),C1)", "C0")),
++        (TextureRotation::Rot90Transpose, ("C1", "Sub(Sub(S1,1),C0)")),
++    ];
++    for (rotation, pattern) in expected {
++        let inputs = inputs_with(slot, rotation);
++        let a = ok(&bc, "frag", &p, &inputs);
++        let patterns = read_patterns(&a.module.words);
++        assert!(
++            patterns
++                .iter()
++                .any(|(a, b)| (a.as_str(), b.as_str()) == pattern),
++            "{rotation:?}: inverse-rotated integer coordinate, got {patterns:?}"
++        );
++        let ops = opcodes(&a.module.words);
++        assert!(
++            ops.contains(&(Op::ImageQuerySizeLod as u32)),
++            "{rotation:?}: logical size"
++        );
++        assert!(
++            ops.contains(&(Op::ISub as u32)),
++            "{rotation:?}: unsigned coordinate subtraction"
++        );
++        assert!(
++            ops.contains(&(Op::ULessThan as u32)),
++            "{rotation:?}: the bounds check is unsigned"
++        );
++        assert!(
++            !ops.contains(&(Op::SLessThan as u32)),
++            "{rotation:?}: no signed bounds comparison"
++        );
++    }
++}
++
++#[test]
++fn width_and_height_swap_axes_with_rotation() {
++    let p = m3();
++    let slot = tex_slot(Stage::Fragment, 0);
++    let Some(width_bc) = assemble("width", &fragment_module(&query_body("width"), None)) else {
++        return;
++    };
++    let Some(height_bc) = assemble("height", &fragment_module(&query_body("height"), None)) else {
++        return;
++    };
++    for rotation in [
++        TextureRotation::Rot90,
++        TextureRotation::Rot180,
++        TextureRotation::Rot270,
++        TextureRotation::Rot90Transpose,
++    ] {
++        let inputs = inputs_with(slot, rotation);
++        let w = size_extract_indices(&ok(&width_bc, "frag", &p, &inputs).module.words);
++        let h = size_extract_indices(&ok(&height_bc, "frag", &p, &inputs).module.words);
++        let (ew, eh) = if rotation.swaps_axes() { (1, 0) } else { (0, 1) };
++        assert_eq!(w, vec![ew], "{rotation:?}: width component");
++        assert_eq!(h, vec![eh], "{rotation:?}: height component");
++    }
++}
++
++#[test]
++fn constant_offsets_are_rotated() {
++    let Some(bc) = sample_fixture(SAMPLE_WORDS, Some((1, -1))) else {
++        return;
++    };
++    let p = m3();
++    let slot = tex_slot(Stage::Fragment, 0);
++    let expected = [
++        (TextureRotation::Rot90, (-1, -1)),
++        (TextureRotation::Rot180, (-1, 1)),
++        (TextureRotation::Rot270, (1, 1)),
++        (TextureRotation::Rot90Transpose, (-1, -1)),
++    ];
++    for (rotation, want) in expected {
++        let inputs = inputs_with(slot, rotation);
++        let a = ok(&bc, "frag", &p, &inputs);
++        assert_eq!(
++            sample_offset(&a.module.words),
++            Some(want),
++            "{rotation:?}: rotated constant offset"
++        );
++    }
++}
++
++#[test]
++fn rotated_accesses_not_built_are_refused() {
++    let p = m3();
++    let slot = tex_slot(Stage::Fragment, 0);
++    let rotated = inputs_with(slot, TextureRotation::Rot90);
++
++    // Gather: refused marked, compiles unmarked.
++    if let Some(gather) = assemble("gather", &fragment_module(&gather_body(), Some(SAMPLE_WORDS))) {
++        refused(&gather, "frag", &p, &rotated, "gather");
++        validate(&gather, "frag", &p, &LowerInputs::new());
++    }
++    // SampleGrad: refused marked, compiles unmarked.
++    if let Some(grad) = assemble(
++        "sample_grad",
++        &fragment_module(&sample_grad_body(), Some(SAMPLE_WORDS)),
++    ) {
++        refused(&grad, "frag", &p, &rotated, "sample_grad");
++        validate(&grad, "frag", &p, &LowerInputs::new());
++    }
++    // A pixel-coordinate constexpr sampler is refused for a rotated slot.
++    if let Some(pixel) = sample_fixture(PIXEL_WORDS, None) {
++        refused(&pixel, "frag", &p, &rotated, "pixel sampler");
++        // The same pixel sampler on an unmarked slot is the normal lowering.
++        let _ = compile_with(&pixel, "frag", &p, &LowerInputs::new()).expect("unmarked pixel");
++    }
++    // Non-fragment stage (`sampling.ll`'s kernel `sample_level`), a runtime sampler
++    // (`sample_min_lod`) and a non-2D cube (`sample_fragment`'s slot 1): only the runtime sampler
++    // is admitted (covered by `runtime_sampler_rotated_sampling_is_inverse_rotated`); the kernel
++    // and the cube stay refused when the slot is marked.
++    match llvm_assemble(&engine_dir().join("sampling.ll")) {
++        Ok(sampling) => {
++            let kernel = inputs_with(tex_slot(Stage::Kernel, 0), TextureRotation::Rot90);
++            refused(&sampling, "sample_level", &p, &kernel, "non-fragment kernel");
++            // Non-2D (cube slot 1 of `sample_fragment`).
++            let cube = inputs_with(tex_slot(Stage::Fragment, 1), TextureRotation::Rot90);
++            refused(&sampling, "sample_fragment", &p, &cube, "non-2D cube");
++        }
++        Err(AssembleError::Missing(why)) => eprintln!("SKIPPED sampling: {why}"),
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected sampling: {why}"),
++    }
++}
++
++/// A normalized runtime sampler (`[[sampler(0)]]`, `SamplerRef::Slot`) on a rotated 2D slot is
++/// lowered with the same inverse-rotated coordinate as the constexpr sampler, and the emitted
++/// module passes `spirv-val`. The bridge validates the runtime sampler's own safety at draw
++/// planning; the shader itself needs no constexpr state.
++#[test]
++fn runtime_sampler_rotated_sampling_is_inverse_rotated() {
++    let bc = match llvm_assemble(&engine_dir().join("sampling.ll")) {
++        Ok(bc) => bc,
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED sampling: {why}");
++            return;
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected sampling: {why}"),
++    };
++    let p = m3();
++    let slot = tex_slot(Stage::Fragment, 0);
++    let expected = [
++        (TextureRotation::Rot90, ("C1", "OM(C0)")),
++        (TextureRotation::Rot180, ("OM(C0)", "OM(C1)")),
++        (TextureRotation::Rot270, ("OM(C1)", "C0")),
++        (TextureRotation::Rot90Transpose, ("C1", "OM(C0)")),
++    ];
++    // The unmarked runtime-sampler sample is the normal lowering (a sanity baseline).
++    let plain = compile_with(&bc, "sample_min_lod", &p, &LowerInputs::new())
++        .expect("unmarked runtime sampler");
++    spirv_val(&plain.module.words, "sample_min_lod unmarked");
++    for (rotation, pattern) in expected {
++        let inputs = inputs_with(slot, rotation);
++        let a = ok(&bc, "sample_min_lod", &p, &inputs);
++        let got = sample_pattern(&a.module.words);
++        assert_eq!(
++            (got.0.as_str(), got.1.as_str()),
++            pattern,
++            "{rotation:?}: runtime sampler inverse-rotated UV"
++        );
++        let ops = opcodes(&a.module.words);
++        assert!(
++            ops.contains(&(Op::FSub as u32)),
++            "{rotation:?}: the 1 - component subtraction"
++        );
++    }
++}
++
++/// The synthetic module of the two pipeline tests: `@vert` writes `[[position]]` from the vertex
++/// id and `@frag` samples `[[texture(0)]]` through the constexpr sampler of [`SAMPLE_WORDS`].
++const PIPELINE_BODY: &str = r#"@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601017929, i64 0], align 8
++
++define <4 x float> @vert(i32 noundef %vid) {
++  %f = uitofp i32 %vid to float
++  %p = insertelement <4 x float> <float 0.000000e+00, float 0.000000e+00, float 0.000000e+00, float 1.000000e+00>, float %f, i32 0
++  ret <4 x float> %p
++}
++
++define <4 x float> @frag(<4 x float> %pos, ptr addrspace(1) readonly captures(none) %t) {
++  %uv = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
++  %r = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %t, ptr addrspace(2) readonly captures(none) @__air_sampler_state, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
++  %v = extractvalue { <4 x float>, i8 } %r, 0
++  ret <4 x float> %v
++}
++
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
++
++!air.vertex = !{!0}
++!air.fragment = !{!10}
++!air.sampler_states = !{!20}
++!0 = !{ptr @vert, !1, !2}
++!1 = !{!3}
++!2 = !{!4}
++!3 = !{!"air.position", !"air.arg_type_name", !"float4"}
++!4 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
++!10 = !{ptr @frag, !11, !12}
++!11 = !{!13}
++!12 = !{!14, !15}
++!13 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!14 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
++!15 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!20 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
++"#;
++
++/// The minimal synthetic QuartzCore LPH pattern: a bool function constant gates
++/// `air.get_null_texture_2d()` as the fallback of `[[texture(3)]]`, sampled through the runtime
++/// `[[sampler(0)]]` with a Bias and no offset, a Bias and the static offset `<-1, 0>`, and an
++/// explicit Level.
++const QUARTZCORE_LPH_BODY: &str = r#"@frag.MTL_FC_INIT_0_b = internal addrspace(2) externally_initialized constant i8 undef, section "air.fc_initializer", align 1
++
++define <4 x float> @vert(i32 noundef %vid) {
++  %f = uitofp i32 %vid to float
++  %p = insertelement <4 x float> <float 0.000000e+00, float 0.000000e+00, float 0.000000e+00, float 1.000000e+00>, float %f, i32 0
++  ret <4 x float> %p
++}
++
++define <4 x float> @frag(<4 x float> %pos, ptr addrspace(1) readonly captures(none) %t, ptr addrspace(2) readonly captures(none) %s) {
++  %uv = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
++  %f = load i8, ptr addrspace(2) @frag.MTL_FC_INIT_0_b, align 1
++  %on = trunc i8 %f to i1
++  %null = call ptr addrspace(1) @air.get_null_texture_2d()
++  %tex = select i1 %on, ptr addrspace(1) %t, ptr addrspace(1) %null
++  %r0 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %s, <2 x float> %uv, i1 true, <2 x i32> <i32 -1, i32 0>, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
++  %v0 = extractvalue { <4 x float>, i8 } %r0, 0
++  %r1 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %s, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
++  %v1 = extractvalue { <4 x float>, i8 } %r1, 0
++  %r2 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %s, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
++  %v2 = extractvalue { <4 x float>, i8 } %r2, 0
++  %a0 = fadd <4 x float> %v0, %v1
++  %a1 = fadd <4 x float> %a0, %v2
++  ret <4 x float> %a1
++}
++
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
++declare ptr addrspace(1) @air.get_null_texture_2d()
++
++!air.vertex = !{!0}
++!air.fragment = !{!10}
++!air.function_constants = !{!30}
++!0 = !{ptr @vert, !1, !2}
++!1 = !{!3}
++!2 = !{!4}
++!3 = !{!"air.position", !"air.arg_type_name", !"float4"}
++!4 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
++!10 = !{ptr @frag, !11, !12}
++!11 = !{!13}
++!12 = !{!14, !15, !16}
++!13 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!14 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
++!15 = !{i32 1, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!16 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
++!30 = !{ptr addrspace(2) @frag.MTL_FC_INIT_0_b, !"bool", !"fc", i32 0}
++"#;
++
++/// The `moltenvk-m3` device the render-pipeline tests compile on.
++fn pipeline_device() -> Device {
++    Device::from_queries(
++        description("moltenvk-m3").expect("description"),
++        DevicePolicy::RESIDENT_TABLES,
++    )
++    .expect("device")
++}
++
++/// The `FunctionDescriptor` of entry `name` in `bc`.
++fn stage_function(bc: &[u8], name: &str) -> FunctionDescriptor {
++    FunctionDescriptor::new(
++        Library::from_air(bc)
++            .expect("library")
++            .function(name)
++            .expect("function"),
++    )
++}
++
++/// The fragment stage's SPIR-V words of `p`.
++fn fragment_spirv(p: &RenderPipeline) -> &[u32] {
++    &p.stages
++        .iter()
++        .find(|m| m.stage == vk::ShaderStage::FRAGMENT)
++        .expect("a fragment stage")
++        .spirv
++}
++
++/// The descriptor of `vert` and `fragment` drawing `RGBA16Float` with slot `index` rotated by
++/// `rotation`, and `fragment` returned for pre-lowering.
++fn rotated_pipeline(
++    bc: &[u8],
++    index: u32,
++    rotation: TextureRotation,
++    fragment: FunctionDescriptor,
++) -> (RenderPipelineDescriptor, FunctionDescriptor) {
++    let mut d = RenderPipelineDescriptor::new(StageSource::Function(stage_function(bc, "vert")));
++    d.fragment = Some(StageSource::Function(fragment.clone()));
++    d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
++    d.rotated_textures
++        .insert(tex_slot(Stage::Fragment, index), rotation);
++    (d, fragment)
++}
++
++/// The runtime's pre-lowering sequence: `render_variant_key`, compile the fragment with the keys'
++/// `fragment_inputs` (which carry the rotated map), then hand `compile_render_pipeline` the
++/// pipeline with that fragment as `StageSource::Compiled` and the vertex still a `Function`.
++fn prelowered_pipeline(
++    dev: &Device,
++    d: &RenderPipelineDescriptor,
++    fragment: &FunctionDescriptor,
++    what: &str,
++) -> RenderPipeline {
++    let budget = Budget::standard();
++    let keys = dev
++        .render_variant_key(d, &VariantKey::new(), &budget, &StageEntries::new())
++        .unwrap_or_else(|e| panic!("{what}: render_variant_key: {e}"));
++    let inputs = keys
++        .fragment_inputs
++        .as_ref()
++        .unwrap_or_else(|| panic!("{what}: no fragment inputs"));
++    assert_eq!(
++        inputs.rotated_textures, d.rotated_textures,
++        "{what}: the keys' fragment inputs carry the descriptor's rotated map"
++    );
++    let compiled = dev
++        .compile_function(fragment, inputs, &budget)
++        .unwrap_or_else(|e| panic!("{what}: compile_function: {e}"));
++    let mut lowered = d.clone();
++    lowered.fragment = Some(StageSource::Compiled(compiled));
++    dev.compile_render_pipeline(&lowered, &budget)
++        .unwrap_or_else(|e| panic!("{what}: compile_render_pipeline: {e}"))
++}
++
++/// The fragment the runtime lowered under the rotated `fragment_inputs` is accepted by the render
++/// pipeline as `StageSource::Compiled` (the M1 fix: `render_pipeline` no longer refuses it), and
++/// its final fragment SPIR-V is inverse-rotated and passes `spirv-val`.
++#[test]
++fn prelowered_rotated_fragment_is_accepted_by_a_render_pipeline() {
++    let Some(bc) = assemble("prelowered", PIPELINE_BODY) else {
++        return;
++    };
++    let dev = pipeline_device();
++    let (d, frag) = rotated_pipeline(&bc, 0, TextureRotation::Rot270, stage_function(&bc, "frag"));
++    let p = prelowered_pipeline(&dev, &d, &frag, "prelowered rotated fragment");
++    let words = fragment_spirv(&p);
++    assert_eq!(
++        sample_pattern(words),
++        ("OM(C1)".to_owned(), "C0".to_owned()),
++        "prelowered rotated fragment: inverse-rotated UV"
++    );
++    assert!(
++        opcodes(words).contains(&(Op::FSub as u32)),
++        "prelowered rotated fragment: the 1 - component subtraction"
++    );
++    spirv_val(words, "prelowered rotated fragment");
++}
++
++/// The same rotated descriptor with its fragment left a `Function` stage compiles through the
++/// pipeline's own lowering, and its fragment SPIR-V is inverse-rotated and passes `spirv-val`.
++#[test]
++fn function_stage_rotated_fragment_pipeline_applies_rotation() {
++    let Some(bc) = assemble("function_stage", PIPELINE_BODY) else {
++        return;
++    };
++    let dev = pipeline_device();
++    let (d, _) = rotated_pipeline(&bc, 0, TextureRotation::Rot270, stage_function(&bc, "frag"));
++    let p = dev
++        .compile_render_pipeline(&d, &Budget::standard())
++        .unwrap_or_else(|e| panic!("function-stage rotated fragment pipeline: {e}"));
++    let words = fragment_spirv(&p);
++    assert_eq!(
++        sample_pattern(words),
++        ("OM(C1)".to_owned(), "C0".to_owned()),
++        "function-stage rotated fragment: inverse-rotated UV"
++    );
++    assert!(
++        opcodes(words).contains(&(Op::FSub as u32)),
++        "function-stage rotated fragment: the 1 - component subtraction"
++    );
++    spirv_val(words, "function-stage rotated fragment");
++}
++
++/// The minimal QuartzCore LPH pattern (slot 3, runtime sampler, bool function constant gating
++/// `air.get_null_texture_2d()`, Bias with no offset, Bias with a static offset `<-1, 0>`, and an
++/// explicit Level) compiles through the pre-lowered pipeline sequence with the constant true and
++/// false; true keeps the inverse rotation and rotates the offset to `(0, -1)` (Rot270:
++/// `(-oy, ox)`), and both validate.
++#[test]
++fn quartzcore_lph_pattern_prelowered_pipeline_rotates_bias_level_and_const_offset() {
++    let Some(bc) = assemble("quartzcore_lph", QUARTZCORE_LPH_BODY) else {
++        return;
++    };
++    let dev = pipeline_device();
++    for fc in [true, false] {
++        let what = format!("quartzcore LPH fc={fc}");
++        let mut fragment = stage_function(&bc, "frag");
++        fragment.constants = FunctionConstantValues::defaults().with_index(
++            0,
++            FunctionConstantValue::new(DataType::Bool, [u8::from(fc)]),
++        );
++        fragment.specialized = true;
++        let (d, frag) = rotated_pipeline(&bc, 3, TextureRotation::Rot270, fragment);
++        let p = prelowered_pipeline(&dev, &d, &frag, &what);
++        let words = fragment_spirv(&p);
++        spirv_val(words, &what);
++        if fc {
++            let ops = opcodes(words);
++            assert!(
++                ops.contains(&(Op::FSub as u32)),
++                "{what}: inverse rotation subtraction"
++            );
++            assert!(
++                ops.contains(&(Op::ImageSampleImplicitLod as u32)),
++                "{what}: the Bias samples"
++            );
++            assert!(
++                ops.contains(&(Op::ImageSampleExplicitLod as u32)),
++                "{what}: the explicit Level sample"
++            );
++            assert!(
++                implicit_sample_offsets(words).contains(&Some((0, -1))),
++                "{what}: Rot270 rotates offset (-1, 0) to (0, -1), got {:?}",
++                implicit_sample_offsets(words)
++            );
++        }
++    }
++}
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/src/tests/mod.rs b/crates/metal2vulkan/src/tests/mod.rs
+--- a/crates/metal2vulkan/src/tests/mod.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/src/tests/mod.rs	2026-12-19 17:40:09
+@@ -181,6 +181,7 @@
+ mod engine_texture_interp;
+ mod engine_texture_levels;
+ mod engine_texture_oob;
++mod engine_texture_rotation;
+ mod engine_texture_tail;
+ mod engine_texture_ulong;
+ mod engine_texture_unit_bit_test;
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+--- a/crates/metal2vulkan/tests/api_signatures.tsv	2026-12-03 07:09:34
++++ b/crates/metal2vulkan/tests/api_signatures.tsv	2026-12-19 17:40:09
+@@ -625,6 +625,7 @@
+ enum	metal2vulkan-runtime::VisibilityResultMode	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum VisibilityResultMode
+ enum	metal2vulkan-runtime::VisibilityResultType	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum VisibilityResultType
+ enum	metal2vulkan-runtime::floor::Missing	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum Missing
++enum	metal2vulkan::TextureRotation	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[repr(u8)] pub enum TextureRotation
+ enum	metal2vulkan::bind::ArgumentLayoutError	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum ArgumentLayoutError
+ enum	metal2vulkan::bind::ArgumentType	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum ArgumentType
+ enum	metal2vulkan::bind::AstcTexels	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum AstcTexels
+@@ -1682,6 +1683,7 @@
+ field	metal2vulkan-runtime::RenderPipelineDescriptor.private	pub private: PrivateRenderState
+ field	metal2vulkan-runtime::RenderPipelineDescriptor.raster_sample_count	pub raster_sample_count: u32
+ field	metal2vulkan-runtime::RenderPipelineDescriptor.rasterization_enabled	pub rasterization_enabled: bool
++field	metal2vulkan-runtime::RenderPipelineDescriptor.rotated_textures	pub rotated_textures: BTreeMap<SlotRef, TextureRotation>
+ field	metal2vulkan-runtime::RenderPipelineDescriptor.stencil_format	pub stencil_format: Option<metal::PixelFormat>
+ field	metal2vulkan-runtime::RenderPipelineDescriptor.support_adding_fragment_binary_functions	pub support_adding_fragment_binary_functions: bool
+ field	metal2vulkan-runtime::RenderPipelineDescriptor.support_adding_vertex_binary_functions	pub support_adding_vertex_binary_functions: bool
+@@ -2461,6 +2463,7 @@
+ field	metal2vulkan::pipeline::LoweringInputs.rotated_blends	pub rotated_blends: BTreeSet<u32>
+ field	metal2vulkan::pipeline::LoweringInputs.rotated_colors	pub rotated_colors: BTreeSet<u32>
+ field	metal2vulkan::pipeline::LoweringInputs.rotated_factors	pub rotated_factors: BTreeMap<u32, [FactorLane; 4]>
++field	metal2vulkan::pipeline::LoweringInputs.rotated_textures	pub rotated_textures: BTreeMap<SlotRef, TextureRotation>
+ field	metal2vulkan::pipeline::LoweringInputs.rotated_weights	pub rotated_weights: bool
+ field	metal2vulkan::pipeline::LoweringInputs.sample_mask	pub sample_mask: Option<[u32; 4]>
+ field	metal2vulkan::pipeline::LoweringInputs.signed_color_attachments	pub signed_color_attachments: BTreeSet<u32>
+@@ -2584,6 +2587,7 @@
+ field	metal2vulkan::pipeline::RenderPipelineDescriptor.private	pub private: PrivateRenderState
+ field	metal2vulkan::pipeline::RenderPipelineDescriptor.raster_sample_count	pub raster_sample_count: u32
+ field	metal2vulkan::pipeline::RenderPipelineDescriptor.rasterization_enabled	pub rasterization_enabled: bool
++field	metal2vulkan::pipeline::RenderPipelineDescriptor.rotated_textures	pub rotated_textures: BTreeMap<SlotRef, TextureRotation>
+ field	metal2vulkan::pipeline::RenderPipelineDescriptor.stencil_format	pub stencil_format: Option<metal::PixelFormat>
+ field	metal2vulkan::pipeline::RenderPipelineDescriptor.support_adding_fragment_binary_functions	pub support_adding_fragment_binary_functions: bool
+ field	metal2vulkan::pipeline::RenderPipelineDescriptor.support_adding_vertex_binary_functions	pub support_adding_vertex_binary_functions: bool
+@@ -5901,6 +5905,7 @@
+ method	metal2vulkan-runtime::Buffer::contents	pub fn contents(&self) -> Option<NonNull<u8>>
+ method	metal2vulkan-runtime::Buffer::did_modify_range	pub fn did_modify_range(&self, start: u64, length: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::Buffer::gpu_address	pub fn gpu_address(&self) -> u64
++method	metal2vulkan-runtime::Buffer::is_read_only	pub fn is_read_only(&self) -> bool
+ method	metal2vulkan-runtime::Buffer::length	pub fn length(&self) -> u64
+ method	metal2vulkan-runtime::Buffer::new_texture	pub fn new_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Buffer::offset	pub fn offset(&self) -> u64
+@@ -5924,6 +5929,7 @@
+ method	metal2vulkan-runtime::CommandBuffer::kernel_start_time	pub fn kernel_start_time(&self) -> u64
+ method	metal2vulkan-runtime::CommandBuffer::present_drawable	pub unsafe fn present_drawable(&self, drawable: &Texture, ready: vk::Semaphore) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::render_command_encoder	pub fn render_command_encoder(&self, descriptor: &RenderPassDescriptor) -> Result<RenderCommandEncoder, Error>
++method	metal2vulkan-runtime::CommandBuffer::schedule_native_presentation	pub fn schedule_native_presentation(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::set_obs5_context	pub fn set_obs5_context(&self, scene_id: u32, frame_id: u32)
+ method	metal2vulkan-runtime::CommandBuffer::status	pub fn status(&self) -> CommandBufferStatus
+ method	metal2vulkan-runtime::CommandBuffer::wait_until_completed	pub fn wait_until_completed(&self) -> Result<(), Error>
+@@ -6003,6 +6009,7 @@
+ method	metal2vulkan-runtime::Device::import_dma_buf	#[cfg(unix)] pub fn import_dma_buf(&self, fd: std::os::fd::OwnedFd, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
+ method	metal2vulkan-runtime::Device::import_dma_bufs	#[cfg(unix)] pub fn import_dma_bufs(&self, chunks: Vec<(std::os::fd::OwnedFd, u64)>, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
+ method	metal2vulkan-runtime::Device::import_host_memory	pub unsafe fn import_host_memory(&self, pointer: NonNull<u8>, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
++method	metal2vulkan-runtime::Device::import_read_only_host_memory	pub unsafe fn import_read_only_host_memory(&self, pointer: NonNull<u8>, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
+ method	metal2vulkan-runtime::Device::loss	pub fn loss(&self) -> Option<DeviceLoss>
+ method	metal2vulkan-runtime::Device::max_threadgroup_memory_length	pub fn max_threadgroup_memory_length(&self) -> u32
+ method	metal2vulkan-runtime::Device::memory_types	pub fn memory_types(&self) -> floor::MemoryTypes
+@@ -6069,6 +6076,7 @@
+ method	metal2vulkan-runtime::Instance::raw	pub fn raw(&self) -> (&ash::Entry, &ash::Instance)
+ method	metal2vulkan-runtime::Instance::wait_until_devices_torn_down	pub fn wait_until_devices_torn_down(&self, timeout: Duration) -> bool
+ method	metal2vulkan-runtime::Instance::with_drivers	pub unsafe fn with_drivers(loader: Option<&Path>, extensions: &[&CStr], drivers: &[vk::PFN_vkGetInstanceProcAddr]) -> Result<Instance, Error>
++method	metal2vulkan-runtime::Instance::without_presentation	pub unsafe fn without_presentation(loader: Option<&Path>, extensions: &[&CStr], drivers: &[vk::PFN_vkGetInstanceProcAddr]) -> Result<Instance, Error>
+ method	metal2vulkan-runtime::Library::bytes	pub fn bytes(&self) -> &[u8]
+ method	metal2vulkan-runtime::Library::content_hash	pub fn content_hash(&self) -> &Hash256
+ method	metal2vulkan-runtime::Library::dependencies	pub fn dependencies(&self) -> impl Iterator<Item = &str>
+@@ -6201,6 +6209,9 @@
+ method	metal2vulkan::CancelToken::cancel	pub fn cancel(&self)
+ method	metal2vulkan::CancelToken::is_cancelled	pub fn is_cancelled(&self) -> bool
+ method	metal2vulkan::CancelToken::new	pub fn new() -> CancelToken
++method	metal2vulkan::TextureRotation::as_u8	pub fn as_u8(self) -> u8
++method	metal2vulkan::TextureRotation::from_u8	pub fn from_u8(value: u8) -> Option<TextureRotation>
++method	metal2vulkan::TextureRotation::swaps_axes	pub fn swaps_axes(self) -> bool
+ method	metal2vulkan::bind::ArgumentBufferLayout::from_descriptors	pub fn from_descriptors(descriptors: &[ArgumentDescriptor]) -> Result<ArgumentBufferLayout, ArgumentLayoutError>
+ method	metal2vulkan::bind::ArgumentBufferLayout::id_span	pub fn id_span(&self) -> u32
+ method	metal2vulkan::bind::ArgumentDescriptor::new	pub fn new(data_type: DataType, index: u32) -> ArgumentDescriptor
+@@ -8662,6 +8673,7 @@
+ variant	metal2vulkan-runtime::Refusal::OtherDevice	OtherDevice
+ variant	metal2vulkan-runtime::Refusal::PatchDraw	PatchDraw
+ variant	metal2vulkan-runtime::Refusal::PointSizeTopology	PointSizeTopology { class: PrimitiveTopologyClass }
++variant	metal2vulkan-runtime::Refusal::ReadOnlyBuffer	ReadOnlyBuffer
+ variant	metal2vulkan-runtime::Refusal::ResolveFormat	ResolveFormat { pixel_format: PixelFormat }
+ variant	metal2vulkan-runtime::Refusal::ResolveTexture	ResolveTexture
+ variant	metal2vulkan-runtime::Refusal::SamplerArgumentIndex	SamplerArgumentIndex { index: u32 }
+@@ -8799,6 +8811,10 @@
+ variant	metal2vulkan-runtime::floor::Missing::SetLayout	SetLayout { set: u32 }
+ variant	metal2vulkan-runtime::floor::Missing::TimeDomain	TimeDomain(&'static str)
+ variant	metal2vulkan-runtime::floor::Missing::Version	Version(u32)
++variant	metal2vulkan::TextureRotation::Rot180	Rot180 = 2
++variant	metal2vulkan::TextureRotation::Rot270	Rot270 = 3
++variant	metal2vulkan::TextureRotation::Rot90	Rot90 = 1
++variant	metal2vulkan::TextureRotation::Rot90Transpose	Rot90Transpose = 4
+ variant	metal2vulkan::bind::ArgumentLayoutError::ArrayOfArrays	ArrayOfArrays { id: u32 }
+ variant	metal2vulkan::bind::ArgumentLayoutError::Compile	Compile(Error)
+ variant	metal2vulkan::bind::ArgumentLayoutError::ConstantBlockAlignment	ConstantBlockAlignment { position: usize }
+diff -ruN --exclude=Cargo.lock --exclude=target a/crates/metal2vulkan/tests/api_surface.rs b/crates/metal2vulkan/tests/api_surface.rs
+--- a/crates/metal2vulkan/tests/api_surface.rs	2026-12-03 07:08:41
++++ b/crates/metal2vulkan/tests/api_surface.rs	2026-12-19 17:40:09
+@@ -170,6 +170,7 @@
+     "" => metal2vulkan {
+         struct Budget N;
+         struct CancelToken O;
++        enum TextureRotation E;
+     }
+     "error" => metal2vulkan::error {
+         struct DiagName O;
+@@ -424,6 +425,7 @@
+         enum StorageFormatClass N;
+         enum Symbol N;
+         enum SyntheticBinding N;
++        enum TextureRotation E;
+         struct VaryingKey E;
+         struct PulledAttribute N;
+         struct VertexAttribute N;
