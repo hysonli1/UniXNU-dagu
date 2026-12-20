@@ -120,13 +120,13 @@ sudo python3 scripts/dagu/build-single-apfs-image.py --skip-setup
 
 | 想了解 | 入口 |
 |---|---|
-| **当前进度、最新黄金镜像、子系统总览** | [`_work/index.md`](_work/index.md) |
-| 全机模块点亮路线图（M0 → M5） | [`_work/knowledge/dagu-roadmap.md`](_work/knowledge/dagu-roadmap.md) |
-| 四层 SoC 架构规范 / SysHook 契约 | [`_work/knowledge/soc-architecture-refactor.md`](_work/knowledge/soc-architecture-refactor.md) · [`_work/knowledge/syshook-architecture.md`](_work/knowledge/syshook-architecture.md) |
+| 公共底座（DebugUtil / HWMonitor / BootLog） | [`Common/README.md`](package/core/Common/README.md) · [`bootlog/README.md`](package/core/Common/bootlog/README.md) |
 | UFS / GPU / Video 架构与计划 | [`UfsDisk/ARCHITECTURE.md`](package/drivers/UfsDisk/ARCHITECTURE.md) · [`Adreno650/ARCHITECTURE.md`](package/drivers/Adreno650/ARCHITECTURE.md) · [`Video/ARCHITECTURE.md`](package/drivers/Video/ARCHITECTURE.md) |
-| 补丁目录与脚本手册 | [`patches/README.md`](patches/README.md) · [`_work/knowledge/scripts-catalog.md`](_work/knowledge/scripts-catalog.md) |
+| 补丁目录与说明 | [`patches/README.md`](patches/README.md) |
 | 开发与提交规范（四条铁律） | [`AGENTS.md`](AGENTS.md) · [`work-rules.md`](work-rules.md) |
-| 工具用途与用法（构建 / 取证 / 诊断 App） | [`_work/tools/README.md`](_work/tools/README.md) |
+| 已退役归档说明 | [`package/_NO_USE/README.md`](package/_NO_USE/README.md) |
+
+> 完整开发记录、子系统台账、路线图与宿主机工具脚本位于独立工作文档仓 `_work/`（本地配套维护，未公开）。
 
 ---
 
@@ -134,4 +134,3 @@ sudo python3 scripts/dagu/build-single-apfs-image.py --skip-setup
 
 - **官方框架**：[UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) ｜ 官方文档：<https://unixnu.com>
 - **固件仓（Mu-Silicium UEFI）**：[hysonli1/UniXNU-uefi-dagu](https://github.com/hysonli1/UniXNU-uefi-dagu)
-- **工作记录与文档仓（`_work/`）**：[hysonli1/UniXNU-dagu-docs](https://github.com/hysonli1/UniXNU-dagu-docs)
