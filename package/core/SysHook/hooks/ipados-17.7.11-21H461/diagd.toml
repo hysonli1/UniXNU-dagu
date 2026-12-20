@@ -1,10 +1,10 @@
-# 单元 7：诊断守护进程 dagu-diagd + 开机信任恢复进程 dagu-tcrestore 与它们的 launchd job
-# （priority 70）。
+# 单元 7：诊断守护进程 dagu-diagd + 开机信任恢复进程 dagu-tcrestore + 全局悬浮窗守护进程
+# dagu-osd 与它们的 launchd job（priority 70）。
 #
 # 二进制刻意复用 wifi.bin 挂载（wifi-bin -> /usr/libexec），因为 xpcproxy 的 System Policy 拒绝
 # exec /private/var/ 下的路径；复用同一挂载让 addon 路径与现黄金基线 100% 一致，也避免多一条
 # union 把 Data 侧的残留文件叠到 /usr/libexec 上（阴影风险）。
-# 两个产物由 package/core/Common/hwmonitor/diagd/build-diag-daemons.sh 编译并 4K 签名。
+# 三个产物由 package/core/Common/hwmonitor/diagd/build-diag-daemons.sh 编译并 4K 签名。
 [unit]
 id = "diagd"
 priority = 70
@@ -19,6 +19,13 @@ mode = 0o755
 [[files]]
 dst = "wifi-bin/dagu-tcrestore"
 src = "build/dagu-diag/dagu-tcrestore"
+mode = 0o755
+
+# 全局透明悬浮窗守护进程：用 CAContext 直接往主 display 合成，不依赖任何 App 存活。
+# 与 dagu-diagd 一样手动启停：只有 /var/mobile/Media/diag/osd.enable 存在时才由 launchd 拉起。
+[[files]]
+dst = "wifi-bin/dagu-osd"
+src = "build/dagu-diag/dagu-osd"
 mode = 0o755
 
 # 字段与 scripts/dagu/userland/dagu-diag-userland.py:93-105 的 DAEMON_JOB 逐键一致（键序即 CDHash 序）。
@@ -43,6 +50,17 @@ ProgramArguments = ["/usr/libexec/dagu-tcrestore"]
 RunAtLoad = true
 ProcessType = "Background"
 
+# 悬浮窗：由 App 通过 POST /api/osd 写 osd.enable 启停；标记删除后 dagu-osd 自己 exit(0)。
+[[launchd.add_jobs]]
+key = "/System/Library/LaunchDaemons/org.unixnu.dagu-osd.plist"
+[launchd.add_jobs.body]
+Label = "org.unixnu.dagu-osd"
+UserName = "root"
+ProgramArguments = ["/usr/libexec/dagu-osd"]
+RunAtLoad = false
+KeepAlive = { PathState = { "/var/mobile/Media/diag/osd.enable" = true } }
+ProcessType = "Interactive"
+
 [[trust_entries]]
 name = "dagu-diagd"
 entry = "wifi-bin/dagu-diagd"
@@ -51,4 +69,9 @@ category = 7
 [[trust_entries]]
 name = "dagu-tcrestore"
 entry = "wifi-bin/dagu-tcrestore"
+category = 7
+
+[[trust_entries]]
+name = "dagu-osd"
+entry = "wifi-bin/dagu-osd"
 category = 7

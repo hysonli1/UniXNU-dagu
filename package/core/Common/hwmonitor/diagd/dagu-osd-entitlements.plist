@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  dagu-osd entitlements.
+
+  QuartzCore.displayable-context 允许进程用 CAContext 把图层直接交给主 display 合成，
+  从而在不属于任何 App 的情况下显示全局置顶悬浮窗；no-sandbox / no-container 让这个
+  launchd daemon 能以 root 运行并读取 /var/mobile/Media/diag/osd.json。
+
+  三个键与真机验证通过的 _work/tools/dagu-osd-probe/dagu-osd-probe-entitlements.plist 一致。
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.QuartzCore.displayable-context</key>
+	<true/>
+	<key>com.apple.private.security.no-sandbox</key>
+	<true/>
+	<key>com.apple.private.security.no-container</key>
+	<true/>
+</dict>
+</plist>

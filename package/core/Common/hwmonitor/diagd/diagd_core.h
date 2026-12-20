@@ -184,6 +184,64 @@ size_t diagd_trusted_filter(const char *tsv, size_t len, const char *bundle_id,
 /* `{"ok":true,"apps":[{"bundle_id":…,"path":…,"cdhashes":[…]}]}`（按 bundle_id 分组）。 */
 size_t diagd_trusted_json(const char *tsv, size_t len, char *out, size_t cap);
 
+/* ================================================================ /api/osd */
+/* 全局悬浮窗配置：/var/mobile/Media/diag/osd.json 的纯 C 校验/规范化/读写逻辑。
+ * 字段全部可选，缺省回落到 App 侧约定的默认值；非法值兜底、越界值夹紧。
+ * 所有函数不依赖 Foundation，host 单测与设备同一份代码。 */
+#define DIAGD_OSD_CONFIG_MAX (16u * 1024u)   /* osd.json 读取上限 */
+#define DIAGD_OSD_PRESET_LEN 16u
+
+typedef struct diagd_osd_config {
+    int enabled;              /* 与 osd.enable 标记同步的开关 */
+    char preset[DIAGD_OSD_PRESET_LEN];  /* "minimal" | "compact" | "standard" */
+    double scale;             /* [0.75, 2.0]，默认 1.25 */
+    double opacity;           /* [0.30, 0.95]，默认 0.78 */
+    double x;                 /* [0.0, 1.0]，默认 0.03 */
+    double y;                 /* [0.0, 1.0]，默认 0.04 */
+    int follow_rotation;      /* 默认 1 */
+    int refresh_hz;           /* 1 | 2 | 5 | 10 | 20（1s/500ms/200ms/100ms/50ms），默认 1 */
+    int show_fps;             /* 默认 1 */
+    int show_cpu;             /* 默认 1 */
+    int show_gpu;             /* 默认 1 */
+    int show_vpu;             /* 默认 1 */
+    int show_power;           /* 默认 1 */
+    int show_mem;             /* 默认 0 */
+} diagd_osd_config;
+
+/* 填入契约默认值：compact / scale 1.25 / opacity 0.78 / x 0.03 / y 0.04 /
+ * followRotation true / refreshHz 1 / showFps,Cpu,Gpu,Vpu,Power true / showMem false。 */
+void diagd_osd_config_defaults(diagd_osd_config *cfg);
+
+/* 把任意值规范化：非法 preset -> compact，NaN/Inf 回落默认，越界夹紧，
+ * refreshHz 吸附到最近档位 1/2/5/10/20（阈值 1.5/3.5/7.5/15.0），布尔字段归一为 0/1。 */
+void diagd_osd_config_normalize(diagd_osd_config *cfg);
+
+/* 解析 JSON 对象（字段可选）。0=成功（填充 out 并规范化）；-1=不是 JSON 对象。
+ * enabled_present 非 NULL 时写回请求中是否含有合法 enabled 布尔值
+ * （调用方据此同步 osd.enable 标记；缺省或非法值不触碰标记）。 */
+int diagd_osd_config_parse(const char *json, size_t len, diagd_osd_config *cfg,
+                           int *enabled_present);
+
+/* 规范化后的 config 对象 JSON（不含外层 ok/enabled）。
+ * 返回写出长度；out/cap 非法或放不下返回 0。 */
+size_t diagd_osd_config_json(const diagd_osd_config *cfg, char *out, size_t cap);
+
+/* GET /api/osd 同构响应：
+ * {"ok":true,"daemonInstalled":bool,"enabled":bool,"config":{...}}。
+ * 返回写出长度；放不下返回 0。 */
+size_t diagd_osd_status_json(const diagd_osd_config *cfg, int daemon_installed, int enabled,
+                             char *out, size_t cap);
+
+/* 读取 osd.json：1=成功读到并解析；0=不存在或内容不是对象（out 填默认值）；
+ * -1=打开/读取失败、不是常规文件或超过 DIAGD_OSD_CONFIG_MAX（out 填默认值）。 */
+int diagd_osd_read_config(const char *path, diagd_osd_config *cfg);
+
+/* 原子写 osd.json（先确保父目录存在，临时文件写 fsync 后 rename，0644），
+ * 并在 enabled_present 时同步 osd.enable 标记（enabled=true 写 "1\n" 原子创建，
+ * enabled=false unlink，ENOENT 视为成功）。0=成功，-1=失败并填 err。 */
+int diagd_osd_save(const char *config_path, const char *enable_path,
+                   const diagd_osd_config *cfg, int enabled_present, char *err, size_t err_cap);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

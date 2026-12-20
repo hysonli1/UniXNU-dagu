@@ -8,7 +8,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1519,4 +1523,455 @@ int diagd_read_ui_config(const char *path, char *buf, size_t cap, size_t *out_le
     (void)close(fd);
     *out_len = got;
     return 1;
+}
+
+/* ================================================================ /api/osd */
+static void osd_seterr(char *err, size_t cap, const char *format, ...)
+{
+    va_list args;
+
+    if (err == NULL || cap == 0u) return;
+    va_start(args, format);
+    (void)vsnprintf(err, cap, format, args);
+    va_end(args);
+}
+
+static int osd_json_bool(const char *json, size_t len, const char *key, int *out)
+{
+    char text[16];
+    const int rc = diagd_json_get(json, len, key, 1, text, sizeof(text));
+
+    if (rc != 1) return 0;
+    if (strcmp(text, "true") == 0) {
+        *out = 1;
+        return 1;
+    }
+    if (strcmp(text, "false") == 0) {
+        *out = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int osd_json_double(const char *json, size_t len, const char *key, double *out)
+{
+    char text[64];
+    char *end = NULL;
+    double value;
+    const int rc = diagd_json_get(json, len, key, 1, text, sizeof(text));
+
+    if (rc != 1 || text[0] == '\0') return 0;
+    errno = 0;
+    value = strtod(text, &end);
+    if (end == NULL || end == text || *end != '\0' || !isfinite(value)) return 0;
+    *out = value;
+    return 1;
+}
+
+static int osd_looks_like_object(const char *json, size_t len)
+{
+    size_t start = 0, end = len;
+
+    if (json == NULL || len == 0u) return 0;
+    while (start < len && (json[start] == ' ' || json[start] == '\t' || json[start] == '\n' ||
+                           json[start] == '\r')) {
+        ++start;
+    }
+    while (end > start && (json[end - 1u] == ' ' || json[end - 1u] == '\t' ||
+                           json[end - 1u] == '\n' || json[end - 1u] == '\r')) {
+        --end;
+    }
+    return end > start && json[start] == '{' && json[end - 1u] == '}';
+}
+
+void diagd_osd_config_defaults(diagd_osd_config *cfg)
+{
+    if (cfg == NULL) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->enabled = 0;
+    (void)snprintf(cfg->preset, sizeof(cfg->preset), "%s", "compact");
+    cfg->scale = 1.25;
+    cfg->opacity = 0.78;
+    cfg->x = 0.03;
+    cfg->y = 0.04;
+    cfg->follow_rotation = 1;
+    cfg->refresh_hz = 1;
+    cfg->show_fps = 1;
+    cfg->show_cpu = 1;
+    cfg->show_gpu = 1;
+    cfg->show_vpu = 1;
+    cfg->show_power = 1;
+    cfg->show_mem = 0;
+}
+
+static void osd_clamp(double *value, double low, double high, double fallback)
+{
+    if (!isfinite(*value)) {
+        *value = fallback;
+        return;
+    }
+    if (*value < low) *value = low;
+    if (*value > high) *value = high;
+}
+
+static int osd_bool01(int value)
+{
+    return value != 0 ? 1 : 0;
+}
+
+/* refreshHz 统一吸附到最近档位：1 | 2 | 5 | 10 | 20（1s / 500ms / 200ms / 100ms / 50ms）。
+ * 与 dagu_osd.mm 的 OsdSnapRefreshHz 保持逐条一致。 */
+static int osd_refresh_hz_snap(double d)
+{
+    if (!isfinite(d)) return 1;
+    if (d < 1.5) return 1;
+    if (d < 3.5) return 2;
+    if (d < 7.5) return 5;
+    if (d < 15.0) return 10;
+    return 20;
+}
+
+void diagd_osd_config_normalize(diagd_osd_config *cfg)
+{
+    if (cfg == NULL) return;
+    if (strcmp(cfg->preset, "minimal") != 0 && strcmp(cfg->preset, "compact") != 0 &&
+        strcmp(cfg->preset, "standard") != 0) {
+        (void)snprintf(cfg->preset, sizeof(cfg->preset), "%s", "compact");
+    }
+    osd_clamp(&cfg->scale, 0.75, 2.0, 1.25);
+    osd_clamp(&cfg->opacity, 0.30, 0.95, 0.78);
+    osd_clamp(&cfg->x, 0.0, 1.0, 0.03);
+    osd_clamp(&cfg->y, 0.0, 1.0, 0.04);
+    cfg->refresh_hz = osd_refresh_hz_snap((double)cfg->refresh_hz);
+    cfg->enabled = osd_bool01(cfg->enabled);
+    cfg->follow_rotation = osd_bool01(cfg->follow_rotation);
+    cfg->show_fps = osd_bool01(cfg->show_fps);
+    cfg->show_cpu = osd_bool01(cfg->show_cpu);
+    cfg->show_gpu = osd_bool01(cfg->show_gpu);
+    cfg->show_vpu = osd_bool01(cfg->show_vpu);
+    cfg->show_power = osd_bool01(cfg->show_power);
+    cfg->show_mem = osd_bool01(cfg->show_mem);
+}
+
+int diagd_osd_config_parse(const char *json, size_t len, diagd_osd_config *cfg,
+                           int *enabled_present)
+{
+    int present = 0;
+    int b = 0;
+    double d = 0.0;
+    char preset[DIAGD_OSD_PRESET_LEN];
+
+    if (cfg == NULL) return -1;
+    diagd_osd_config_defaults(cfg);
+    if (enabled_present != NULL) *enabled_present = 0;
+    if (!osd_looks_like_object(json, len)) return -1;
+
+    if (osd_json_bool(json, len, "enabled", &b)) {
+        cfg->enabled = b;
+        present = 1;
+    }
+    if (enabled_present != NULL) *enabled_present = present;
+
+    preset[0] = '\0';
+    if (diagd_json_get(json, len, "preset", 0, preset, sizeof(preset)) == 1) {
+        (void)snprintf(cfg->preset, sizeof(cfg->preset), "%s", preset);
+    }
+    if (osd_json_double(json, len, "scale", &d)) cfg->scale = d;
+    if (osd_json_double(json, len, "opacity", &d)) cfg->opacity = d;
+    if (osd_json_double(json, len, "x", &d)) cfg->x = d;
+    if (osd_json_double(json, len, "y", &d)) cfg->y = d;
+    if (osd_json_bool(json, len, "followRotation", &b)) cfg->follow_rotation = b;
+    if (osd_json_double(json, len, "refreshHz", &d)) {
+        cfg->refresh_hz = osd_refresh_hz_snap(d);
+    }
+    if (osd_json_bool(json, len, "showFps", &b)) cfg->show_fps = b;
+    if (osd_json_bool(json, len, "showCpu", &b)) cfg->show_cpu = b;
+    if (osd_json_bool(json, len, "showGpu", &b)) cfg->show_gpu = b;
+    if (osd_json_bool(json, len, "showVpu", &b)) cfg->show_vpu = b;
+    if (osd_json_bool(json, len, "showPower", &b)) cfg->show_power = b;
+    if (osd_json_bool(json, len, "showMem", &b)) cfg->show_mem = b;
+
+    diagd_osd_config_normalize(cfg);
+    return 0;
+}
+
+static void osd_sb_bool(diagd_sb *sb, int value)
+{
+    diagd_sb_puts(sb, value != 0 ? "true" : "false");
+}
+
+static void osd_sb_double(diagd_sb *sb, double value)
+{
+    char text[48];
+
+    if (!isfinite(value)) value = 0.0;
+    (void)snprintf(text, sizeof(text), "%.6g", value);
+    diagd_sb_puts(sb, text);
+}
+
+size_t diagd_osd_config_json(const diagd_osd_config *cfg_in, char *out, size_t cap)
+{
+    diagd_osd_config cfg;
+    diagd_sb sb;
+
+    if (out == NULL || cap == 0u) return 0;
+    if (cfg_in == NULL) {
+        diagd_osd_config_defaults(&cfg);
+    } else {
+        cfg = *cfg_in;
+        diagd_osd_config_normalize(&cfg);
+    }
+    diagd_sb_init(&sb, out, cap);
+    diagd_sb_puts(&sb, "{\"enabled\":");
+    osd_sb_bool(&sb, cfg.enabled);
+    diagd_sb_puts(&sb, ",\"preset\":\"");
+    diagd_sb_escaped(&sb, cfg.preset, strlen(cfg.preset));
+    diagd_sb_puts(&sb, "\",\"scale\":");
+    osd_sb_double(&sb, cfg.scale);
+    diagd_sb_puts(&sb, ",\"opacity\":");
+    osd_sb_double(&sb, cfg.opacity);
+    diagd_sb_puts(&sb, ",\"x\":");
+    osd_sb_double(&sb, cfg.x);
+    diagd_sb_puts(&sb, ",\"y\":");
+    osd_sb_double(&sb, cfg.y);
+    diagd_sb_puts(&sb, ",\"followRotation\":");
+    osd_sb_bool(&sb, cfg.follow_rotation);
+    diagd_sb_puts(&sb, ",\"refreshHz\":");
+    diagd_sb_u64(&sb, (uint64_t)cfg.refresh_hz);
+    diagd_sb_puts(&sb, ",\"showFps\":");
+    osd_sb_bool(&sb, cfg.show_fps);
+    diagd_sb_puts(&sb, ",\"showCpu\":");
+    osd_sb_bool(&sb, cfg.show_cpu);
+    diagd_sb_puts(&sb, ",\"showGpu\":");
+    osd_sb_bool(&sb, cfg.show_gpu);
+    diagd_sb_puts(&sb, ",\"showVpu\":");
+    osd_sb_bool(&sb, cfg.show_vpu);
+    diagd_sb_puts(&sb, ",\"showPower\":");
+    osd_sb_bool(&sb, cfg.show_power);
+    diagd_sb_puts(&sb, ",\"showMem\":");
+    osd_sb_bool(&sb, cfg.show_mem);
+    diagd_sb_addc(&sb, '}');
+    if (sb.overflow) return 0;
+    return sb.len;
+}
+
+size_t diagd_osd_status_json(const diagd_osd_config *cfg, int daemon_installed, int enabled,
+                             char *out, size_t cap)
+{
+    char inner[1024];
+    size_t inner_len;
+    diagd_sb sb;
+
+    if (out == NULL || cap == 0u) return 0;
+    inner_len = diagd_osd_config_json(cfg, inner, sizeof(inner));
+    if (inner_len == 0u) return 0;
+    diagd_sb_init(&sb, out, cap);
+    diagd_sb_puts(&sb, "{\"ok\":true,\"daemonInstalled\":");
+    osd_sb_bool(&sb, daemon_installed);
+    diagd_sb_puts(&sb, ",\"enabled\":");
+    osd_sb_bool(&sb, enabled);
+    diagd_sb_puts(&sb, ",\"config\":");
+    diagd_sb_putmem(&sb, inner, inner_len);
+    diagd_sb_addc(&sb, '}');
+    if (sb.overflow) return 0;
+    return sb.len;
+}
+
+int diagd_osd_read_config(const char *path, diagd_osd_config *cfg)
+{
+    struct stat st;
+    char buf[DIAGD_OSD_CONFIG_MAX + 1u];
+    size_t want, got = 0u;
+    int fd;
+    int present = 0;
+
+    if (cfg == NULL) return -1;
+    diagd_osd_config_defaults(cfg);
+    if (path == NULL) return -1;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return (errno == ENOENT) ? 0 : -1;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > (uint64_t)DIAGD_OSD_CONFIG_MAX) {
+        (void)close(fd);
+        return -1;
+    }
+    want = (size_t)st.st_size;
+    while (got < want) {
+        const ssize_t n = read(fd, buf + got, want - got);
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            (void)close(fd);
+            return -1;
+        }
+        break;
+    }
+    (void)close(fd);
+    if (diagd_osd_config_parse(buf, got, cfg, &present) != 0) {
+        diagd_osd_config_defaults(cfg);
+        return 0;
+    }
+    return 1;
+}
+
+/* 取 dirname（不含结尾 '/'）；没有父目录或放不下返回 0。 */
+static int osd_parent_dir(const char *path, char *out, size_t cap)
+{
+    const char *slash;
+    size_t len;
+
+    if (path == NULL || out == NULL || cap == 0u) return 0;
+    slash = strrchr(path, '/');
+    if (slash == NULL || slash == path) return 0;
+    len = (size_t)(slash - path);
+    if (len == 0u || len >= cap) return 0;
+    memcpy(out, path, len);
+    out[len] = '\0';
+    return 1;
+}
+
+/* 递归建目录（等价 mkdir -p）：已存在则忽略，最终必须是目录。 */
+static int osd_mkdir_p(const char *dir, char *err, size_t err_cap)
+{
+    char tmp[PATH_MAX];
+    char *p;
+    struct stat st;
+    size_t len;
+
+    if (dir == NULL || dir[0] != '/') {
+        osd_seterr(err, err_cap, "directory path is not absolute");
+        return 0;
+    }
+    len = strlen(dir);
+    if (len >= sizeof(tmp)) {
+        osd_seterr(err, err_cap, "directory path is too long");
+        return 0;
+    }
+    memcpy(tmp, dir, len + 1u);
+    for (p = tmp + 1; *p != '\0'; ++p) {
+        if (*p != '/') continue;
+        *p = '\0';
+        if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+            osd_seterr(err, err_cap, "mkdir %s: %s", tmp, strerror(errno));
+            return 0;
+        }
+        *p = '/';
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+        osd_seterr(err, err_cap, "mkdir %s: %s", tmp, strerror(errno));
+        return 0;
+    }
+    if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        osd_seterr(err, err_cap, "%s is not a directory", tmp);
+        return 0;
+    }
+    return 1;
+}
+
+/* 临时文件写完 fsync 再 rename；父目录不存在会先建。1=成功，0=失败。 */
+static int osd_write_atomic(const char *path, const char *data, size_t len, char *err,
+                            size_t err_cap)
+{
+    static unsigned long seq;
+    char dir[PATH_MAX];
+    char tmp[PATH_MAX];
+    unsigned long serial;
+    size_t sent = 0u;
+    int fd;
+    int saved = 0;
+    int ok = 1;
+
+    if (path == NULL || data == NULL) {
+        osd_seterr(err, err_cap, "invalid write arguments");
+        return 0;
+    }
+    if (!osd_parent_dir(path, dir, sizeof(dir))) {
+        osd_seterr(err, err_cap, "cannot derive parent directory of %s", path);
+        return 0;
+    }
+    if (!osd_mkdir_p(dir, err, err_cap)) return 0;
+    serial = __atomic_add_fetch(&seq, 1ul, __ATOMIC_RELAXED);
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp.%d.%lu", path, (int)getpid(), serial) >=
+        (int)sizeof(tmp)) {
+        osd_seterr(err, err_cap, "temp path for %s is too long", path);
+        return 0;
+    }
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        osd_seterr(err, err_cap, "open %s: %s", tmp, strerror(errno));
+        return 0;
+    }
+    while (sent < len) {
+        const ssize_t n = write(fd, data + sent, len - sent);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        saved = errno != 0 ? errno : EIO;
+        ok = 0;
+        break;
+    }
+    if (ok && (fchmod(fd, 0644) != 0 || fsync(fd) != 0)) {
+        saved = errno;
+        ok = 0;
+    }
+    if (close(fd) != 0 && ok) {
+        saved = errno;
+        ok = 0;
+    }
+    if (!ok) {
+        (void)unlink(tmp);
+        osd_seterr(err, err_cap, "write %s: %s", tmp, strerror(saved));
+        return 0;
+    }
+    if (rename(tmp, path) != 0) {
+        saved = errno;
+        (void)unlink(tmp);
+        osd_seterr(err, err_cap, "rename %s -> %s: %s", tmp, path, strerror(saved));
+        return 0;
+    }
+    {
+        const int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+            (void)fsync(dfd);
+            (void)close(dfd);
+        }
+    }
+    return 1;
+}
+
+int diagd_osd_save(const char *config_path, const char *enable_path,
+                   const diagd_osd_config *cfg, int enabled_present, char *err, size_t err_cap)
+{
+    diagd_osd_config copy;
+    char inner[1024];
+    char text[1100];
+    size_t n;
+
+    if (config_path == NULL || enable_path == NULL || cfg == NULL) {
+        osd_seterr(err, err_cap, "invalid osd save arguments");
+        return -1;
+    }
+    copy = *cfg;
+    diagd_osd_config_normalize(&copy);
+    n = diagd_osd_config_json(&copy, inner, sizeof(inner));
+    if (n == 0u || n + 1u >= sizeof(text)) {
+        osd_seterr(err, err_cap, "osd config JSON does not fit in the write buffer");
+        return -1;
+    }
+    memcpy(text, inner, n);
+    text[n++] = '\n';
+    if (!osd_write_atomic(config_path, text, n, err, err_cap)) return -1;
+    if (!enabled_present) return 0;
+    if (copy.enabled) {
+        if (!osd_write_atomic(enable_path, "1\n", 2u, err, err_cap)) return -1;
+    } else if (unlink(enable_path) != 0 && errno != ENOENT) {
+        osd_seterr(err, err_cap, "unlink %s: %s", enable_path, strerror(errno));
+        return -1;
+    }
+    return 0;
 }

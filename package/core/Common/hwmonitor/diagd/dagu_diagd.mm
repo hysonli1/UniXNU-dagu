@@ -10,7 +10,7 @@
  * Network Access 头，方便 Mac 侧通过 `iproxy 8766 8766` 用浏览器或 curl 直接调试。
  *
  * 路由见 kRoutes：/api/health、/api/list、/api/nodes、/api/node（写）、/api/ui/config、
- * /api/mask、/api/logs/{kernel,crashes}、/api/stop。
+ * /api/osd（悬浮窗配置与启停）、/api/mask、/api/logs/{kernel,crashes}、/api/stop。
  * 内核侧出口（kern.hw_mon_read / kern.hw_mon_log）的文本转换全部在 diagd_core.c 里，
  * 那部分可以在 macOS host 上直接跑单测；本文件只做 socket / sysctl 与崩溃日志 JSON 转义。
  *
@@ -58,6 +58,10 @@ const char *const kTrustedDir = "/private/var/db/dagu";
 const char *const kTrustedPath = "/private/var/db/dagu/trusted.tsv";
 /* 随 boot.img 配套的 DaguDiag v2 精选首页布局；不存在时 App 静默回退内置默认配置。 */
 const char *const kUiConfigPath = "/private/var/db/dagu/ui-config.json";
+/* 悬浮窗：App 通过 /api/osd 读写 osd.json，并用 osd.enable 启停 dagu-osd。 */
+const char *const kOsdConfigPath = "/var/mobile/Media/diag/osd.json";
+const char *const kOsdEnablePath = "/var/mobile/Media/diag/osd.enable";
+const char *const kOsdDaemonPath = "/usr/libexec/dagu-osd";
 const char *const kContainerRoot = "/private/var/containers/Bundle/Application";
 const char *const kContainerMeta = ".com.apple.mobile_container_manager.metadata.plist";
 const char *const kCoreServicesDylib =
@@ -99,10 +103,17 @@ int g_active = 0;              /* 当前连接线程数（__atomic 保护） */
 time_t g_started = 0;
 /* /api/app/{install,uninstall,list} 与 trusted.tsv 的读改写串行化。 */
 pthread_mutex_t g_app_lock = PTHREAD_MUTEX_INITIALIZER;
+/* /api/osd 的配置写 + osd.enable 标记同步串行化。 */
+pthread_mutex_t g_osd_lock = PTHREAD_MUTEX_INITIALIZER;
 
 struct AppLockGuard {
     AppLockGuard() { (void)pthread_mutex_lock(&g_app_lock); }
     ~AppLockGuard() { (void)pthread_mutex_unlock(&g_app_lock); }
+};
+
+struct OsdLockGuard {
+    OsdLockGuard() { (void)pthread_mutex_lock(&g_osd_lock); }
+    ~OsdLockGuard() { (void)pthread_mutex_unlock(&g_osd_lock); }
 };
 
 /* ------------------------------------------------------------------ 小工具 */
@@ -1312,6 +1323,65 @@ void handle_ui_config(int fd, const diagd_request *req, const char *req_body,
     free(content);
 }
 
+/* ------------------------------------------------------------------ /api/osd */
+bool osd_daemon_installed(void)
+{
+    return access(kOsdDaemonPath, X_OK) == 0;
+}
+
+bool osd_marker_present(void)
+{
+    return access(kOsdEnablePath, F_OK) == 0;
+}
+
+void send_osd_status(int fd, const diagd_osd_config *cfg)
+{
+    char json[4096];
+    const size_t n = diagd_osd_status_json(cfg, osd_daemon_installed() ? 1 : 0,
+                                           osd_marker_present() ? 1 : 0, json, sizeof(json));
+    if (n == 0u) {
+        send_error(fd, 500, "osd status JSON does not fit in the response buffer");
+        return;
+    }
+    send_json(fd, 200, json, n);
+}
+
+void handle_osd(int fd, const diagd_request *req, const char *req_body, size_t req_body_len)
+{
+    if (strcmp(req->method, "GET") == 0) {
+        diagd_osd_config cfg;
+
+        if (diagd_osd_read_config(kOsdConfigPath, &cfg) < 0) {
+            note("osd: %s is unreadable or too large, using defaults", kOsdConfigPath);
+        }
+        send_osd_status(fd, &cfg);
+        return;
+    }
+    {
+        OsdLockGuard lock;
+        diagd_osd_config cfg;
+        int enabled_present = 0;
+        char err[256];
+
+        if (req_body == nullptr || req_body_len == 0u) {
+            send_error(fd, 400, "POST /api/osd needs a JSON object body");
+            return;
+        }
+        if (diagd_osd_config_parse(req_body, req_body_len, &cfg, &enabled_present) != 0) {
+            send_error(fd, 400,
+                       "body must be a JSON object like {\"preset\":\"compact\",\"enabled\":true}");
+            return;
+        }
+        if (diagd_osd_save(kOsdConfigPath, kOsdEnablePath, &cfg, enabled_present, err,
+                           sizeof(err)) != 0) {
+            note("osd: save failed: %s", err);
+            send_error(fd, 500, err);
+            return;
+        }
+        send_osd_status(fd, &cfg);
+    }
+}
+
 /* ------------------------------------------------------------------ /api/node（写） */
 void handle_node_write(int fd, const diagd_request *req, const char *req_body,
                        size_t req_body_len)
@@ -2115,6 +2185,7 @@ const Route kRoutes[] = {
     { "/api/nodes", handle_nodes, kGet },
     { "/api/list", handle_list, kGet },
     { "/api/ui/config", handle_ui_config, kGet },
+    { "/api/osd", handle_osd, kGet | kPost },
     { "/api/node", handle_node_write, kPost },
     { "/api/mask", handle_mask, kGet | kPost },
     { "/api/logs/kernel", handle_logs_kernel, kGet },

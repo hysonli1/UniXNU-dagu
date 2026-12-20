@@ -6,8 +6,11 @@
 #include "diagd_core.h"
 
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int g_checks;
@@ -1067,6 +1070,340 @@ static void test_trusted_ledger(void)
     }
 }
 
+/* ================================================================ /api/osd */
+static int read_text_file(const char *path, char *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY);
+    ssize_t n;
+
+    if (fd < 0 || cap == 0u) {
+        if (fd >= 0) (void)close(fd);
+        return -1;
+    }
+    n = read(fd, buf, cap - 1u);
+    (void)close(fd);
+    if (n < 0) return -1;
+    buf[n] = '\0';
+    return (int)n;
+}
+
+static void test_osd_config(void)
+{
+    diagd_osd_config cfg;
+    char out[2048];
+    char err[256];
+    char filebuf[2048];
+    char dir[] = "/tmp/dagu-osd-host.XXXXXX";
+    char config_path[512];
+    char enable_path[512];
+    char diag_dir[512];
+    size_t n;
+    int present;
+
+    /* 1. 默认值必须与 App 侧契约逐项一致。 */
+    diagd_osd_config_defaults(&cfg);
+    check(cfg.enabled == 0, "osd default enabled false");
+    check(strcmp(cfg.preset, "compact") == 0, "osd default preset compact");
+    check(cfg.scale == 1.25, "osd default scale 1.25");
+    check(cfg.opacity == 0.78, "osd default opacity 0.78");
+    check(cfg.x == 0.03 && cfg.y == 0.04, "osd default x/y 0.03/0.04");
+    check(cfg.follow_rotation == 1, "osd default followRotation true");
+    check(cfg.refresh_hz == 1, "osd default refreshHz 1");
+    check(cfg.show_fps == 1 && cfg.show_cpu == 1 && cfg.show_gpu == 1 && cfg.show_vpu == 1 &&
+              cfg.show_power == 1,
+          "osd default showFps/Cpu/Gpu/Vpu/Power true");
+    check(cfg.show_mem == 0, "osd default showMem false");
+
+    /* 2. 空对象：全部落默认值，且不触碰 enabled 标记。 */
+    present = 7;
+    check(diagd_osd_config_parse("{}", 2, &cfg, &present) == 0, "osd parse empty object");
+    check(present == 0, "osd empty object has no enabled key");
+    check(cfg.enabled == 0 && strcmp(cfg.preset, "compact") == 0 && cfg.scale == 1.25 &&
+              cfg.opacity == 0.78 && cfg.x == 0.03 && cfg.y == 0.04 && cfg.follow_rotation == 1 &&
+              cfg.refresh_hz == 1 && cfg.show_fps == 1 && cfg.show_cpu == 1 && cfg.show_gpu == 1 &&
+              cfg.show_vpu == 1 && cfg.show_power == 1 && cfg.show_mem == 0,
+          "osd empty object fills every default");
+
+    n = diagd_osd_config_json(&cfg, out, sizeof(out));
+    check(n > 0, "osd default config json non-empty");
+    check_contains(out, "\"enabled\":false", "osd json enabled");
+    check_contains(out, "\"preset\":\"compact\"", "osd json preset");
+    check_contains(out, "\"scale\":1.25", "osd json scale");
+    check_contains(out, "\"opacity\":0.78", "osd json opacity");
+    check_contains(out, "\"x\":0.03", "osd json x");
+    check_contains(out, "\"y\":0.04", "osd json y");
+    check_contains(out, "\"followRotation\":true", "osd json followRotation");
+    check_contains(out, "\"refreshHz\":1", "osd json refreshHz");
+    check_contains(out, "\"showFps\":true", "osd json showFps");
+    check_contains(out, "\"showMem\":false", "osd json showMem");
+    check(diagd_osd_config_json(&cfg, out, 16) == 0, "osd config json small cap -> 0");
+
+    /* 3. 完整合法配置。 */
+    {
+        const char *full =
+            "{\"enabled\":true,\"preset\":\"standard\",\"scale\":1.5,\"opacity\":0.5,"
+            "\"x\":0.2,\"y\":0.9,\"followRotation\":false,\"refreshHz\":2,"
+            "\"showFps\":false,\"showCpu\":false,\"showGpu\":true,\"showVpu\":false,"
+            "\"showPower\":true,\"showMem\":true}";
+        present = 0;
+        check(diagd_osd_config_parse(full, strlen(full), &cfg, &present) == 0,
+              "osd parse full config");
+        check(present == 1 && cfg.enabled == 1, "osd full enabled present + true");
+        check(strcmp(cfg.preset, "standard") == 0, "osd full preset standard");
+        check(cfg.scale == 1.5 && cfg.opacity == 0.5 && cfg.x == 0.2 && cfg.y == 0.9,
+              "osd full numeric fields");
+        check(cfg.follow_rotation == 0 && cfg.refresh_hz == 2, "osd full rotation/refresh");
+        check(cfg.show_fps == 0 && cfg.show_cpu == 0 && cfg.show_gpu == 1 &&
+                  cfg.show_vpu == 0 && cfg.show_power == 1 && cfg.show_mem == 1,
+              "osd full show flags");
+    }
+
+    /* 4. 边界夹紧：下界与上界。 */
+    {
+        const char *low =
+            "{\"scale\":0.1,\"opacity\":0.1,\"x\":-1,\"y\":-0.5,\"refreshHz\":0}";
+        check(diagd_osd_config_parse(low, strlen(low), &cfg, NULL) == 0, "osd parse low bounds");
+        check(cfg.scale == 0.75, "osd scale clamped to 0.75");
+        check(cfg.opacity == 0.30, "osd opacity clamped to 0.30");
+        check(cfg.x == 0.0 && cfg.y == 0.0, "osd x/y clamped to 0");
+        check(cfg.refresh_hz == 1, "osd refreshHz 0 -> 1");
+    }
+    {
+        const char *high =
+            "{\"scale\":9,\"opacity\":2,\"x\":1.7,\"y\":5,\"refreshHz\":99}";
+        check(diagd_osd_config_parse(high, strlen(high), &cfg, NULL) == 0,
+              "osd parse high bounds");
+        check(cfg.scale == 2.0, "osd scale clamped to 2.0");
+        check(cfg.opacity == 0.95, "osd opacity clamped to 0.95");
+        check(cfg.x == 1.0 && cfg.y == 1.0, "osd x/y clamped to 1");
+        check(cfg.refresh_hz == 20, "osd refreshHz 99 -> 20");
+    }
+
+    /* 4b. refreshHz 5 档（1/2/5/10/20）正常解析 + 最近档位吸附。 */
+    {
+        static const struct {
+            const char *json;
+            int hz;
+        } cases[] = {
+            {"{\"refreshHz\":1}", 1},
+            {"{\"refreshHz\":2}", 2},
+            {"{\"refreshHz\":5}", 5},
+            {"{\"refreshHz\":10}", 10},
+            {"{\"refreshHz\":20}", 20},
+            {"{\"refreshHz\":0}", 1},
+            {"{\"refreshHz\":-3}", 1},
+            {"{\"refreshHz\":99}", 20},
+            {"{\"refreshHz\":1.49}", 1},
+            {"{\"refreshHz\":3}", 2},
+            {"{\"refreshHz\":3.4}", 2},
+            {"{\"refreshHz\":4}", 5},
+            {"{\"refreshHz\":7}", 5},
+            {"{\"refreshHz\":7.5}", 10},
+            {"{\"refreshHz\":8}", 10},
+            {"{\"refreshHz\":14}", 10},
+            {"{\"refreshHz\":14.9}", 10},
+            {"{\"refreshHz\":15}", 20},
+            {"{\"refreshHz\":15.0}", 20},
+        };
+        size_t i;
+
+        for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            check(diagd_osd_config_parse(cases[i].json, strlen(cases[i].json), &cfg, NULL) == 0,
+                  "osd refreshHz snap parse ok");
+            check(cfg.refresh_hz == cases[i].hz, "osd refreshHz snap parse value");
+        }
+    }
+    {
+        static const struct {
+            int in;
+            int out;
+        } snaps[] = {
+            {0, 1},   {1, 1},   {2, 2},   {3, 2},   {4, 5},   {5, 5},   {6, 5},
+            {7, 5},   {8, 10},  {10, 10}, {14, 10}, {15, 20}, {20, 20}, {99, 20},
+        };
+        size_t i;
+
+        for (i = 0; i < sizeof(snaps) / sizeof(snaps[0]); ++i) {
+            diagd_osd_config_defaults(&cfg);
+            cfg.refresh_hz = snaps[i].in;
+            diagd_osd_config_normalize(&cfg);
+            check(cfg.refresh_hz == snaps[i].out, "osd normalize refreshHz snap value");
+        }
+    }
+    {
+        diagd_osd_config_defaults(&cfg);
+        cfg.refresh_hz = 20;
+        n = diagd_osd_config_json(&cfg, out, sizeof(out));
+        check(n > 0 && strstr(out, "\"refreshHz\":20") != NULL,
+              "osd json refreshHz 20 emitted");
+    }
+
+    /* 5. 非法 preset / scale / 数值 / 布尔兜底：不报错，回落各自默认值。 */
+    {
+        const char *bad =
+            "{\"preset\":\"huge\",\"scale\":\"fast\",\"opacity\":\"x\",\"x\":null,"
+            "\"refreshHz\":\"fast\",\"showCpu\":\"yes\"}";
+        check(diagd_osd_config_parse(bad, strlen(bad), &cfg, &present) == 0,
+              "osd parse bad values returns ok");
+        check(strcmp(cfg.preset, "compact") == 0, "osd illegal preset -> compact");
+        check(cfg.scale == 1.25, "osd illegal scale -> default 1.25");
+        check(cfg.opacity == 0.78, "osd illegal opacity -> default 0.78");
+        check(cfg.x == 0.03, "osd illegal x -> default 0.03");
+        check(cfg.refresh_hz == 1, "osd illegal refreshHz -> default 1");
+        check(cfg.show_cpu == 1, "osd illegal bool -> default true");
+        check(present == 0, "osd missing enabled leaves marker alone");
+    }
+    {
+        const char *bare = "{\"preset\":standard,\"scale\":1e0}";
+        check(diagd_osd_config_parse(bare, strlen(bare), &cfg, NULL) == 0,
+              "osd parse bare tokens returns ok");
+        check(strcmp(cfg.preset, "compact") == 0, "osd unquoted preset -> default");
+        check(cfg.scale == 1.0, "osd exponent scale accepted within range");
+    }
+
+    /* 6. NaN/Inf 不进入 JSON，规范化时回落默认。 */
+    {
+        diagd_osd_config_defaults(&cfg);
+        cfg.scale = NAN;
+        cfg.opacity = INFINITY;
+        cfg.x = -INFINITY;
+        cfg.y = 0.5;
+        cfg.show_mem = 42;
+        diagd_osd_config_normalize(&cfg);
+        check(cfg.scale == 1.25, "osd NaN scale -> default");
+        check(cfg.opacity == 0.78, "osd Inf opacity -> default");
+        check(cfg.x == 0.03, "osd -Inf x -> default");
+        check(cfg.y == 0.5, "osd valid y preserved");
+        check(cfg.show_mem == 1, "osd bool normalized to 0/1");
+        n = diagd_osd_config_json(&cfg, out, sizeof(out));
+        check(n > 0 && strstr(out, "nan") == NULL && strstr(out, "inf") == NULL,
+              "osd json never emits nan/inf");
+    }
+
+    /* 7. 非对象 body 拒绝。 */
+    {
+        diagd_osd_config_defaults(&cfg);
+        check(diagd_osd_config_parse("[]", 2, &cfg, &present) == -1, "osd parse rejects array");
+        check(diagd_osd_config_parse("", 0, &cfg, &present) == -1, "osd parse rejects empty");
+        check(diagd_osd_config_parse("not json", 8, &cfg, &present) == -1,
+              "osd parse rejects garbage");
+        check(diagd_osd_config_parse(NULL, 0, &cfg, &present) == -1, "osd parse rejects NULL");
+        check(cfg.scale == 1.25, "osd rejected parse still yields defaults");
+    }
+
+    /* 8. GET/POST 同构状态 JSON。 */
+    {
+        diagd_osd_config_defaults(&cfg);
+        n = diagd_osd_status_json(&cfg, 1, 1, out, sizeof(out));
+        check(n > 0, "osd status json non-empty");
+        check_contains(out, "\"ok\":true", "osd status ok");
+        check_contains(out, "\"daemonInstalled\":true", "osd status daemonInstalled");
+        check_contains(out, "\"enabled\":true", "osd status enabled");
+        check_contains(out, "\"config\":{", "osd status config object");
+        n = diagd_osd_status_json(&cfg, 0, 0, out, sizeof(out));
+        check(n > 0, "osd status json unhealthy non-empty");
+        check_contains(out, "\"daemonInstalled\":false", "osd status daemonInstalled false");
+        check_contains(out, "\"enabled\":false", "osd status enabled false");
+        check(diagd_osd_status_json(&cfg, 1, 1, out, 16) == 0,
+              "osd status small cap -> 0");
+    }
+
+    /* 9. 文件读写 + enabled 标记同步（用 /tmp 临时目录）。 */
+    {
+        char *made = mkdtemp(dir);
+        check(made != NULL, "osd mkdtemp");
+        if (made != NULL) {
+            (void)snprintf(config_path, sizeof(config_path), "%s/diag/osd.json", dir);
+            (void)snprintf(enable_path, sizeof(enable_path), "%s/diag/osd.enable", dir);
+            (void)snprintf(diag_dir, sizeof(diag_dir), "%s/diag", dir);
+
+            /* 缺失 osd.json -> 默认值。 */
+            check(diagd_osd_read_config(config_path, &cfg) == 0, "osd read missing -> 0");
+            check(cfg.scale == 1.25 && cfg.enabled == 0 && strcmp(cfg.preset, "compact") == 0,
+                  "osd read missing yields defaults");
+
+            /* 首次保存：自动建 diag/ 目录、原子写 osd.json、创建 osd.enable（内容 "1\n"）。 */
+            diagd_osd_config_defaults(&cfg);
+            cfg.enabled = 1;
+            (void)snprintf(cfg.preset, sizeof(cfg.preset), "%s", "minimal");
+            cfg.scale = 1.75;
+            cfg.opacity = 0.5;
+            cfg.follow_rotation = 0;
+            cfg.refresh_hz = 10;
+            cfg.show_mem = 1;
+            check(diagd_osd_save(config_path, enable_path, &cfg, 1, err, sizeof(err)) == 0,
+                  "osd save enable");
+            check(access(config_path, F_OK) == 0, "osd save wrote config file");
+            check(access(enable_path, F_OK) == 0, "osd save created enable marker");
+            check(read_text_file(enable_path, filebuf, sizeof(filebuf)) == 2 &&
+                      strcmp(filebuf, "1\n") == 0,
+                  "osd enable marker contains 1\\n");
+            check(diagd_osd_read_config(config_path, &cfg) == 1, "osd read saved -> 1");
+            check(cfg.enabled == 1 && strcmp(cfg.preset, "minimal") == 0 &&
+                      cfg.scale == 1.75 && cfg.opacity == 0.5 && cfg.follow_rotation == 0 &&
+                      cfg.refresh_hz == 10 && cfg.show_mem == 1,
+                  "osd saved config round-trips normalized values");
+            check(read_text_file(config_path, filebuf, sizeof(filebuf)) > 0 &&
+                      filebuf[strlen(filebuf) - 1u] == '\n',
+                  "osd config file ends with newline");
+
+            /* enabled=false：删除标记，并写回 config.enabled=false。 */
+            cfg.enabled = 0;
+            check(diagd_osd_save(config_path, enable_path, &cfg, 1, err, sizeof(err)) == 0,
+                  "osd save disable");
+            check(access(enable_path, F_OK) != 0, "osd save removed enable marker");
+            check(diagd_osd_read_config(config_path, &cfg) == 1 && cfg.enabled == 0,
+                  "osd disabled config persisted");
+
+            /* 请求不含 enabled：只改配置，不创建标记。 */
+            cfg.enabled = 1;
+            check(diagd_osd_save(config_path, enable_path, &cfg, 0, err, sizeof(err)) == 0,
+                  "osd save without enabled field");
+            check(access(enable_path, F_OK) != 0,
+                  "osd save without enabled does not create marker");
+            check(diagd_osd_read_config(config_path, &cfg) == 1 && cfg.enabled == 1,
+                  "osd config still written when enabled omitted");
+
+            /* 标记已存在时，请求不含 enabled 不能把它删掉。 */
+            check(diagd_osd_save(config_path, enable_path, &cfg, 1, err, sizeof(err)) == 0,
+                  "osd save re-enable");
+            cfg.enabled = 0;
+            check(diagd_osd_save(config_path, enable_path, &cfg, 0, err, sizeof(err)) == 0,
+                  "osd save keep marker");
+            check(access(enable_path, F_OK) == 0,
+                  "osd save without enabled keeps existing marker");
+
+            /* 配置内容不是 JSON 对象：读取回落默认值（0）。 */
+            {
+                int fd = open(config_path, O_WRONLY | O_TRUNC);
+                check(fd >= 0, "osd invalid config open");
+                if (fd >= 0) {
+                    check(write(fd, "[]", 2) == 2, "osd invalid config write");
+                    (void)close(fd);
+                }
+                check(diagd_osd_read_config(config_path, &cfg) == 0,
+                      "osd read non-object -> 0");
+                check(cfg.scale == 1.25 && cfg.enabled == 0 &&
+                          strcmp(cfg.preset, "compact") == 0,
+                      "osd non-object config yields defaults");
+            }
+
+            /* 参数非法。 */
+            diagd_osd_config_defaults(&cfg);
+            check(diagd_osd_save(NULL, enable_path, &cfg, 0, err, sizeof(err)) == -1,
+                  "osd save NULL config path -> -1");
+            check(diagd_osd_save(config_path, NULL, &cfg, 0, err, sizeof(err)) == -1,
+                  "osd save NULL enable path -> -1");
+            check(diagd_osd_read_config(NULL, &cfg) == -1, "osd read NULL path -> -1");
+
+            (void)unlink(config_path);
+            (void)unlink(enable_path);
+            (void)rmdir(diag_dir);
+            (void)rmdir(dir);
+        }
+    }
+}
+
 int main(void)
 {
     test_headers_end();
@@ -1086,6 +1423,7 @@ int main(void)
     test_app_identifiers();
     test_trusted_lines();
     test_trusted_ledger();
+    test_osd_config();
 
     if (g_failed != 0) {
         fprintf(stderr, "test_diagd_host: %d of %d checks FAILED\n", g_failed, g_checks);
