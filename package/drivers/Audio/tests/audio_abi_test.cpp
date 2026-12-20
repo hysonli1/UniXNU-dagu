@@ -77,7 +77,7 @@ int main() {
     /* ---- magic / identity ---- */
     const char class_name[] = DAGU_AUDIO_CLASS;
     CHECK(std::strcmp(class_name, "DaguAudio") == 0);
-    CHECK(DAGU_AUDIO_ABI_VERSION == 1u);
+    CHECK(DAGU_AUDIO_ABI_VERSION == 2u);
     CHECK(DAGU_AUDIO_CONTROL_BYTES == 4096u);
 
     /* 0x55414744u must be the little-endian read of the four bytes 'D','G','A','U'. */
@@ -93,16 +93,17 @@ int main() {
 
     /* ---- format constants ---- */
     CHECK(DAGU_AUDIO_SAMPLE_RATE == 48000u);
-    CHECK(DAGU_AUDIO_OUT_CHANNELS == 2u);
-    CHECK(DAGU_AUDIO_IN_CHANNELS == 1u);
+    CHECK(DAGU_AUDIO_OUT_CHANNELS == 4u);
+    CHECK(DAGU_AUDIO_IN_CHANNELS == 2u);
     CHECK(DAGU_AUDIO_RING_FRAMES == 65536u);
     CHECK(DAGU_AUDIO_PERIOD_FRAMES == 480u);
     CHECK(DAGU_AUDIO_PERIOD_FRAMES * 1000u / DAGU_AUDIO_SAMPLE_RATE == 10u); /* 10 ms */
     CHECK(DAGU_AUDIO_RING_FRAMES > 2u * DAGU_AUDIO_PERIOD_FRAMES);          /* > 2 periods */
     CHECK(DAGU_AUDIO_RING_FRAMES * 1000u / DAGU_AUDIO_SAMPLE_RATE == 1365u); /* 1.365 s */
-    CHECK(DAGU_AUDIO_RING_FRAMES * DAGU_AUDIO_OUT_CHANNELS * 2u == 256u * 1024u);
-    CHECK(DAGU_AUDIO_RING_FRAMES * DAGU_AUDIO_IN_CHANNELS * 2u == 128u * 1024u);
-    CHECK(DAGU_AUDIO_PERIOD_FRAMES * DAGU_AUDIO_OUT_CHANNELS * 2u == 1920u);
+    CHECK(DAGU_AUDIO_RING_FRAMES * DAGU_AUDIO_OUT_CHANNELS * 2u == 512u * 1024u);
+    CHECK(DAGU_AUDIO_RING_FRAMES * DAGU_AUDIO_IN_CHANNELS * 2u == 256u * 1024u);
+    CHECK(DAGU_AUDIO_PERIOD_FRAMES * DAGU_AUDIO_OUT_CHANNELS * 2u == 3840u);
+    CHECK(DAGU_AUDIO_PERIOD_FRAMES * DAGU_AUDIO_IN_CHANNELS * 2u == 1920u);
 
     /* ---- memory types and selectors are dense and distinct ---- */
     CHECK(DAGU_AUDIO_MEM_CONTROL == 0u);
@@ -142,7 +143,7 @@ int main() {
     control->version = DAGU_AUDIO_ABI_VERSION;
     control->rate = DAGU_AUDIO_SAMPLE_RATE;
     control->out_channels = DAGU_AUDIO_OUT_CHANNELS;
-    control->in_channels = 0u; /* Phase D: no input ring yet */
+    control->in_channels = DAGU_AUDIO_IN_CHANNELS; /* ABI v2 publishes the 2ch capture ring */
     control->period_frames = DAGU_AUDIO_PERIOD_FRAMES;
     control->ring_frames = DAGU_AUDIO_RING_FRAMES;
     control->out_written = 0x1122334455667788ull;
@@ -179,7 +180,7 @@ int main() {
 
     /* The non-volatile header fields the kernel zeroes/initialises keep their byte values. */
     CHECK(control->rate == DAGU_AUDIO_SAMPLE_RATE);
-    CHECK(control->in_channels == 0u);
+    CHECK(control->in_channels == DAGU_AUDIO_IN_CHANNELS);
     CHECK(control->out_channels == DAGU_AUDIO_OUT_CHANNELS);
     CHECK(control->period_frames == DAGU_AUDIO_PERIOD_FRAMES);
     CHECK(control->ring_frames == DAGU_AUDIO_RING_FRAMES);

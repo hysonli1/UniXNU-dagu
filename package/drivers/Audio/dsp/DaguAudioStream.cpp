@@ -5,9 +5,11 @@
  * verified 4x32-bit / 6.144 MHz Tertiary TDM path this file keeps running. The engine is a
  * ring consumer paced by the ADSP's own WRITE_DONE_V2 events:
  *
- *   CoreAudio HAL (user) mixes stereo S16LE [L,R] into out_ring @ frame (t % 65536)
- *     -> this kernel thread reads out_ring @ (monotonic frame, % 65536), expands each frame
- *        to the calibrated four slots [slot0=BR=R, slot1=BL=L, slot2=TL=L, slot3=TR=R]
+ *   CoreAudio HAL (user) mixes native 4ch S16LE [ch0=BL, ch1=BR, ch2=TL, ch3=TR] (J120 native
+ *   AURotationShading 4-channel order) into out_ring @ frame (t % 65536)
+ *     -> this kernel thread reads out_ring @ (monotonic frame, % 65536) and permutes each frame
+ *        1:1 into the hardware TDM slots [slot0=BR, slot1=BL, slot2=TL, slot3=TR]
+ *        (tdm[0]=ring[1], tdm[1]=ring[0], tdm[2]=ring[2], tdm[3]=ring[3])
  *       -> one 480-frame (3840 B) period per 4096 B DMA slot, 4 in flight in a 64 KiB
  *          physically-contiguous <4 GiB buffer mapped into Q6ASM as `pa | (stream << 32)`
  *         -> Q6ADM COPP -> Q6AFE port 0x9020 -> LPASS 0x204 @ 6.144 MHz -> 4x CS35L41.
@@ -30,9 +32,12 @@
  *
  * Phase E adds the input half: ASM session 2 (stream 1) opens a LIVE_REC COPP on Q6AFE port
  * 0xB037 (TX_CODEC_DMA_TX_3), maps the upper 32 KiB of the same persistent DMA window and keeps
- * four READ_V2 commands in flight. Every READ_DONE_V2 lands one 960-byte mono 10 ms period in the
- * shared 128 KiB input ring, published through control->in_written; the write cursor is re-aligned
- * by a bounded three-period drift check exactly like playback.
+ * four READ_V2 commands in flight. HAL START_IN always enables the native 2ch pair (ch0=Top/
+ * AMIC5, ch1=Main/AMIC1, codec DEC0+DEC1, mask 0x03) independently of any console mic selection;
+ * every READ_DONE_V2 lands one 1920-byte 2ch 10 ms period in the shared 256 KiB input ring,
+ * published through control->in_written; the write cursor is re-aligned by a bounded three-period
+ * drift check exactly like playback. The ring is cleared on every START_IN so stale audio from a
+ * previous session cannot surface at the head of a new recording.
  *
  * The four pure helpers below sit OUTSIDE the kernel guard on purpose: the host test links this
  * translation unit directly with no IOKit at all. */
@@ -68,26 +73,30 @@ UINT64 divide128(UINT64 hi, UINT64 lo, UINT64 d)
  * Pure helpers (host-testable)
  * ------------------------------------------------------------------------------------------- */
 
-VOID dagu_audio_stream_expand_stereo_to_tdm4(const INT16 *stereo_in, INT16 *tdm4_out,
-                                             UINT32 frames)
+/* Hardware TDM slot -> native 4ch ring channel. The four CS35L41 sit on slot0=BR, slot1=BL,
+ * slot2=TL, slot3=TR while the J120 native AURotationShading output order is ch0=BL, ch1=BR,
+ * ch2=TL, ch3=TR, so the 1:1 physical permutation is tdm = {ch1, ch0, ch2, ch3}. Keeping the
+ * pairs in that order is load-bearing: swapping the two pairs leaves portrait playback intact
+ * (both legs of a side are the same channel) but reverses left/right in both landscape states. */
+static const UINT8 kQuadToTdmSlot[4] = {1u, 0u, 2u, 3u};
+
+VOID dagu_audio_stream_map_quad_to_tdm4(const INT16 *quad_in, INT16 *tdm4_out, UINT32 frames)
 {
-    if (!stereo_in || !tdm4_out) return;
+    if (!quad_in || !tdm4_out) return;
     for (UINT32 i = 0u; i < frames; ++i) {
-        const INT16 left = stereo_in[2u * i];
-        const INT16 right = stereo_in[2u * i + 1u];
-        /* dagu's calibrated corners: BR = right, BL = left, TL = left, TR = right. */
-        tdm4_out[4u * i] = right;
-        tdm4_out[4u * i + 1u] = left;
-        tdm4_out[4u * i + 2u] = left;
-        tdm4_out[4u * i + 3u] = right;
+        const INT16 *src = quad_in + 4u * i;
+        INT16 *dst = tdm4_out + 4u * i;
+        for (UINT32 slot = 0u; slot < 4u; ++slot) {
+            dst[slot] = src[kQuadToTdmSlot[slot]];
+        }
     }
 }
 
-UINT32 dagu_audio_stream_consume_ring_to_tdm4(const INT16 *ring_stereo, UINT32 ring_frames,
+UINT32 dagu_audio_stream_consume_ring_to_tdm4(const INT16 *ring_quad, UINT32 ring_frames,
                                               UINT64 read_frame, UINT64 written_frame,
                                               INT16 *tdm4_out, UINT32 period_frames)
 {
-    if (!ring_stereo || !tdm4_out || ring_frames == 0u) {
+    if (!ring_quad || !tdm4_out || ring_frames == 0u) {
         if (tdm4_out && period_frames != 0u) {
             for (UINT32 i = 0u; i < period_frames * 4u; ++i) tdm4_out[i] = 0;
         }
@@ -96,23 +105,21 @@ UINT32 dagu_audio_stream_consume_ring_to_tdm4(const INT16 *ring_stereo, UINT32 r
 
     UINT32 taken = 0u;
     for (UINT32 i = 0u; i < period_frames; ++i) {
+        INT16 *dst = tdm4_out + 4u * i;
         const UINT64 frame = read_frame + (UINT64)i;
         if (frame < written_frame) {
-            const INT16 *src = ring_stereo + (UINTN)(UINT32)(frame % (UINT64)ring_frames) * 2u;
-            const INT16 left = src[0];
-            const INT16 right = src[1];
-            tdm4_out[4u * i] = right;
-            tdm4_out[4u * i + 1u] = left;
-            tdm4_out[4u * i + 2u] = left;
-            tdm4_out[4u * i + 3u] = right;
+            const INT16 *src = ring_quad + (UINTN)(UINT32)(frame % (UINT64)ring_frames) * 4u;
+            for (UINT32 slot = 0u; slot < 4u; ++slot) {
+                dst[slot] = src[kQuadToTdmSlot[slot]];
+            }
             taken += 1u;
         } else {
             /* The HAL has not mixed this frame yet: pad with digital silence, never stale
              * samples from the previous lap of the ring. */
-            tdm4_out[4u * i] = 0;
-            tdm4_out[4u * i + 1u] = 0;
-            tdm4_out[4u * i + 2u] = 0;
-            tdm4_out[4u * i + 3u] = 0;
+            dst[0] = 0;
+            dst[1] = 0;
+            dst[2] = 0;
+            dst[3] = 0;
         }
     }
     return taken;
@@ -125,21 +132,25 @@ UINT64 dagu_audio_stream_ticks_per_frame_q32(UINT64 host_hz, UINT32 sample_rate)
     return divide128(host_hz >> 32, host_hz << 32, (UINT64)sample_rate);
 }
 
-VOID dagu_audio_stream_produce_mono_to_ring(INT16 *ring_mono, UINT32 ring_frames,
-                                            UINT64 write_frame, const INT16 *pcm_in,
-                                            UINT32 frames)
+VOID dagu_audio_stream_produce_stereo_to_ring(INT16 *ring_stereo, UINT32 ring_frames,
+                                              UINT64 write_frame, const INT16 *pcm_in,
+                                              UINT32 frames)
 {
-    if (!ring_mono || !pcm_in || ring_frames == 0u || frames == 0u) return;
+    if (!ring_stereo || !pcm_in || ring_frames == 0u || frames == 0u) return;
 
     /* One modulo for the whole period: a 480-frame period can wrap the 65536-frame ring at most
-     * once, so the tail is copied from index 0 with a second iteration. */
+     * once, so the tail is copied from index 0 with a second iteration. Samples stay interleaved:
+     * frame f owns ring[2f] (ch0 Top) and ring[2f+1] (ch1 Main). */
     UINT32 at = (UINT32)(write_frame % (UINT64)ring_frames);
     UINT32 left = frames;
     UINT32 done = 0u;
     while (left != 0u) {
         UINT32 chunk = ring_frames - at;
         if (chunk > left) chunk = left;
-        for (UINT32 i = 0u; i < chunk; ++i) ring_mono[at + i] = pcm_in[done + i];
+        for (UINT32 i = 0u; i < chunk; ++i) {
+            ring_stereo[2u * (at + i)] = pcm_in[2u * (done + i)];
+            ring_stereo[2u * (at + i) + 1u] = pcm_in[2u * (done + i) + 1u];
+        }
         at = 0u;
         done += chunk;
         left -= chunk;
@@ -188,12 +199,13 @@ namespace {
 
 /* ---- geometry ------------------------------------------------------------------------------ */
 constexpr UINT32 kSampleRate = DAGU_AUDIO_SAMPLE_RATE;        /* 48000 */
-constexpr UINT32 kOutChannels = DAGU_AUDIO_OUT_CHANNELS;      /* 2: the HAL's stereo ring */
+constexpr UINT32 kOutChannels = DAGU_AUDIO_OUT_RING_CHANNELS;  /* 4: native J120 4ch ring */
 constexpr UINT32 kRingFrames = DAGU_AUDIO_RING_FRAMES;        /* 65536 frames = 1.365 s */
 constexpr UINT32 kPeriodFrames = DAGU_AUDIO_PERIOD_FRAMES;    /* 480 = 10 ms */
+/* 65536 * 4 ch * 2 B = 512 KiB; derived, never a hard-coded stereo byte count. */
 constexpr UINT32 kRingBytes = kRingFrames * kOutChannels * 2u;
-constexpr UINT32 kTdmChannels = 4u;                           /* 4 CS35L41 slots */
-constexpr UINT32 kTdmFrameBytes = kTdmChannels * 2u;          /* 8 B per stereo frame */
+constexpr UINT32 kTdmChannels = DAGU_AUDIO_TDM_SLOTS;         /* 4 CS35L41 hardware slots */
+constexpr UINT32 kTdmFrameBytes = kTdmChannels * 2u;          /* 8 B per 4-slot TDM frame */
 constexpr UINT32 kPeriodBytes = kPeriodFrames * kTdmFrameBytes; /* 3840 B per period */
 constexpr UINT32 kDmaBytes = 0x10000u;                        /* 64 KiB, 4 GiB window */
 constexpr UINT32 kSlotBytes = 0x1000u;                        /* one period per 4 KiB slot */
@@ -204,11 +216,13 @@ constexpr UINT32 kSlotBytes = 0x1000u;                        /* one period per 
 constexpr UINT32 kOutDmaBytes = 0x8000u;                      /* 32 KiB playback half */
 constexpr UINT32 kSlots = kOutDmaBytes / kSlotBytes;          /* 8 slots, 4 in flight */
 constexpr UINT32 kInFlight = 4u;
-constexpr UINT32 kInChannels = DAGU_AUDIO_IN_CHANNELS;        /* 1: the HAL's mono input ring */
-constexpr UINT32 kInRingBytes = kRingFrames * kInChannels * 2u; /* 128 KiB */
+constexpr UINT32 kInChannels = DAGU_AUDIO_CAP_CHANNELS;        /* 2: native dual-mic input ring */
+constexpr UINT32 kInRingBytes = kRingFrames * kInChannels * 2u; /* 256 KiB */
+/* Codec DEC0 + DEC1 feed the two channels (Q6AFE CODEC_DMA active_channels_mask). */
+constexpr UINT32 kCapActiveChannelMask = (1u << kInChannels) - 1u; /* 0x03 */
 constexpr UINT32 kCapDmaOff = 0x8000u;                        /* 32 KiB capture half */
 constexpr UINT32 kCapDmaBytes = 0x8000u;
-constexpr UINT32 kCapPeriodBytes = kPeriodFrames * kInChannels * 2u; /* 960 B per READ_V2 */
+constexpr UINT32 kCapPeriodBytes = kPeriodFrames * kInChannels * 2u; /* 1920 B per READ_V2 */
 constexpr UINT32 kCapSlots = 8u;
 constexpr UINT32 kCapInFlight = 4u;
 constexpr UINT32 kCapPrimeDones = 2u * kCapInFlight;          /* before capture drift bookkeeping */
@@ -261,7 +275,7 @@ constexpr UINT32 kStageTeardown = 15;
 /* Capture stages continue above the playback range, so one in_last_stage value says which of
  * the two paths (and which step) failed. */
 constexpr UINT32 kStageInControl = 20;
-constexpr UINT32 kStageInDmic = 21;
+constexpr UINT32 kStageInDmic = 21; /* WCD938x dual-mic (DEC0+DEC1) setup */
 constexpr UINT32 kStageInDma = 22;
 constexpr UINT32 kStageInCdcCfg = 23;
 constexpr UINT32 kStageInStart = 24;
@@ -334,7 +348,7 @@ struct StreamPath {
 
 /* One opened ASM session 2 capture path. Like StreamPath it is owned by streamThread alone; the
  * only field read from outside is `up` (dagu_audio_stream_in_active(), which DaguAudioMic checks
- * before it borrows the DMICs). The capture half of the DMA window is part of the same persistent
+ * before it borrows the microphone path). The capture half of the DMA window is part of the same persistent
  * buffer (kCapDmaOff), so it is never freed either. */
 struct CapturePath {
     UINT32 memHandle;
@@ -350,7 +364,7 @@ struct CapturePath {
     UINT32 errors;    /* consecutive READ_DONE_V2 with a non-zero status */
     UINT32 nextSlot;  /* next READ_V2 period index; seq_id is nextSlot + 1 */
     UINT32 lastDoneMs;
-    UINT64 pos;       /* next monotonic frame to publish into the mono ring */
+    UINT64 pos;       /* next monotonic frame to publish into the 2ch input ring */
     INT64 baseGap;    /* framesNow() - pos once primed */
     INT32 error;
 };
@@ -722,8 +736,8 @@ VOID zeroRingFrames(UINT64 from, UINT32 frames)
     }
 }
 
-/* Copy the next period out of the ring, expand it into the DMA slot and queue one WRITE_V2.
- * Returns FALSE only when the packet could not be sent (a fatal transport error). */
+/* Copy the next 4ch period out of the ring, permute it into the 4-slot DMA period and queue one
+ * WRITE_V2. Returns FALSE only when the packet could not be sent (a fatal transport error). */
 BOOL submitPeriod(VOID)
 {
     if (!gDmaVa || !gRing || !gControl) return false;
@@ -1292,7 +1306,7 @@ VOID noteCapturePeak(const INT16 *pcm, UINT32 count)
     }
 }
 
-/* Queue one READ_V2 for the next 960-byte slot of the capture half. The slot is cleaned+invalidated
+/* Queue one READ_V2 for the next 1920-byte (480 frames x 2 ch x 2 B) slot of the capture half. The slot is cleaned+invalidated
  * first: the ADSP is about to DMA into it, so any line the CPU still owns dirty must reach memory
  * now, or the DSP's writes would be lost to a later write-back. */
 BOOL submitCapturePeriod(VOID)
@@ -1320,9 +1334,9 @@ BOOL submitCapturePeriod(VOID)
     return true;
 }
 
-/* Drains every READ_DONE_V2 event, publishes each completed period into the mono ring and refills
- * the in-flight depth. Runs from streamThread only, next to servicePath(), with the same single
- * owner rule for the capture state. */
+/* Drains every READ_DONE_V2 event, publishes each completed 2ch period into the input ring and
+ * refills the in-flight depth. Runs from streamThread only, next to servicePath(), with the same
+ * single owner rule for the capture state. */
 VOID serviceCapturePath(VOID)
 {
     if (!gCap.up) return;
@@ -1362,10 +1376,14 @@ VOID serviceCapturePath(VOID)
         const UINT64 evAddr = ((UINT64)ev.buf_addr_msw << 32) | (UINT64)ev.buf_addr_lsw;
         const UINT64 base = gDspAddr + kCapDmaOff;
         const UINT64 delta = (evAddr >= base) ? (evAddr - base) : ~(UINT64)0;
-        UINT32 frames = (ev.total_size >= 2u && ev.total_size <= kCapPeriodBytes)
-                            ? (ev.total_size / 2u)
-                            : kPeriodFrames;
-        const UINT32 copyBytes = frames * 2u;
+        /* total_size is bytes of interleaved 2ch PCM: 1920 B = 480 frames, so divide by the
+         * frame size (2 ch x 2 B), not by 2. */
+        UINT32 frames = kPeriodFrames;
+        if (ev.total_size >= 2u && ev.total_size <= kCapPeriodBytes) {
+            frames = (UINT32)ev.total_size / (2u * kInChannels);
+            if (frames == 0u) frames = kPeriodFrames;
+        }
+        const UINT32 copyBytes = frames * kInChannels * 2u;
         const UINT64 offset = (delta <= (UINT64)kCapDmaBytes) ? delta + (UINT64)ev.offset
                                                               : ~(UINT64)0;
         if (offset > (UINT64)kCapDmaBytes ||
@@ -1384,7 +1402,7 @@ VOID serviceCapturePath(VOID)
          * resync between periods then never leaves the cursor and the just-written frame out of
          * step. */
         syncCapture();
-        dagu_audio_stream_produce_mono_to_ring(gInRing, kRingFrames, gCap.pos, pcm, frames);
+        dagu_audio_stream_produce_stereo_to_ring(gInRing, kRingFrames, gCap.pos, pcm, frames);
         noteCapturePeak(pcm, frames * kInChannels);
         gCap.pos += (UINT64)frames;
         __atomic_store_n(&gControl->in_written, gCap.pos, __ATOMIC_RELEASE);
@@ -1407,7 +1425,7 @@ VOID serviceCapturePath(VOID)
     }
 }
 
-/* Closes ASM session 2 in reverse order and hands the DMICs back. Deliberately immediate: unlike
+/* Closes ASM session 2 in reverse order and hands the microphones back. Deliberately immediate: unlike
  * playback there is no 5 s keep-alive, because `audio.mic` owns the same TX macro and must be able
  * to run the moment CoreAudio stops recording. Only the in-flight reads get a bounded 60 ms retire
  * window (the same hard-stop window playback uses), so ASM never closes with a live read. */
@@ -1431,7 +1449,7 @@ VOID closeCapturePath(VOID)
     if (wasUp) gStatInLastStage = kStageInTeardown;
 
     /* Reverse of setup: ASM first (stops the reads), then the mapping, the COPP and the port. The
-     * DMIC macros stay configured: they belong to DaguAudioMic and are idempotent there. */
+     * Bolero/WCD mic state stays configured: it belongs to DaguAudioMic and is idempotent there. */
     if (gCap.asmOpened || gCap.memMapped || gCap.admOpened || gCap.afeStarted) {
         UINT8 pkt[128];
         if (gCap.asmOpened) {
@@ -1467,7 +1485,7 @@ VOID closeCapturePath(VOID)
     (VOID)dagu_audio_link_drain_read_done();
 
     /* Publish "not capturing" only after ASM/COPP/port are down: DaguAudioMic uses this to decide
-     * whether it may borrow the DMICs, and it must not start while the ADSP is still tearing the
+     * whether it may borrow the microphones, and it must not start while the ADSP is still tearing the
      * session down. */
     __atomic_store_n(&gActiveIn, 0u, __ATOMIC_RELEASE);
     if (gControl) {
@@ -1491,10 +1509,11 @@ VOID closeCapturePath(VOID)
     gCap.error = kStreamOk;
 }
 
-/* Opens ASM session 2 for the mono DMIC: Q6AFE CODEC_DMA_CONFIG + DEVICE_START on
- * TX_CODEC_DMA_TX_3 -> ADM LIVE_REC COPP -> ASM session 2 (open read, map the upper 32 KiB half,
- * PCM encoder config, matrix map, run) -> four READ_V2 in flight. The capture half of the DMA
- * window is cleared and cleaned as one block before the ADSP is told where it is. */
+/* Opens ASM session 2 for the native 2ch dual-mic pair: Q6AFE CODEC_DMA_CONFIG + DEVICE_START
+ * on TX_CODEC_DMA_TX_3 -> ADM LIVE_REC COPP -> ASM session 2 (open read, map the upper 32 KiB
+ * half, PCM encoder config, matrix map, run) -> four READ_V2 in flight. The capture half of the
+ * DMA window is cleared and cleaned as one block before the ADSP is told where it is; the shared
+ * input ring is cleared too, so a new START_IN never exposes stale audio from a previous session. */
 INT32 openCapturePath(VOID)
 {
     INT32 rc = kStreamOk;
@@ -1504,19 +1523,14 @@ INT32 openCapturePath(VOID)
     memset(&gCap, 0, sizeof gCap);
     gStatInLastStage = kStageInControl;
 
-    /* 1. The Bolero DMIC macros belong to DaguAudioMic: reuse whichever index the console or an
-     * earlier CoreAudio start selected, and default to DMIC0 when the hardware state is not
-     * ready yet. */
+    /* 1. HAL capture is always the native dual-mic pair, independent of any `audio.mic` /
+     * `audio.cap` console selection: ch0 = Top/AMIC5 (WCD ADC4, DEC0), ch1 = Main/AMIC1
+     * (WCD ADC1, DEC1), 2.0 dB analog + 0 dB digital. Never inherit hw.dmic_idx. */
     gStatInLastStage = kStageInDmic;
     {
-        DaguAudioMicHwState hw = {};
-        UINT32 dmicIdx = 0u;
-        dagu_audio_mic_get_hw_state(&hw);
-        if (hw.ready) dmicIdx = hw.dmic_idx;
-        const INT32 micRc = dagu_audio_mic_hw_setup(dmicIdx);
+        const INT32 micRc = dagu_audio_mic_hw_setup_dual();
         if (micRc != 0) {
-            LOG_WARN(TAG_AUDIO, AUDIO_HAL, "stream: DMIC%u setup rc=%d\n", (unsigned)dmicIdx,
-                     (int)micRc);
+            LOG_WARN(TAG_AUDIO, AUDIO_HAL, "stream: dual mic setup rc=%d\n", (int)micRc);
             rc = kStreamAdspError;
             goto fail;
         }
@@ -1531,10 +1545,10 @@ INT32 openCapturePath(VOID)
     memset(gDmaVa + kCapDmaOff, 0, kCapDmaBytes);
     cacheCleanInvalidate(gDmaVa + kCapDmaOff, kCapDmaBytes);
 
-    /* 3. CODEC_DMA_CONFIG: 48 kHz / 16 bit / 1 channel, DEC2's channel selected. Playback's
-     * CLOCK_SET has normally warmed the AFE already, but a cold ADSP can still answer the first
-     * capture command with ADSP_ENOTREADY, so the status-22 retry is kept (shorter than the
-     * playback one, because stalling this thread also stalls playback). */
+    /* 3. CODEC_DMA_CONFIG: 48 kHz / 16 bit / 2 channels, DEC0+DEC1 selected (mask 0x03).
+     * Playback's CLOCK_SET has normally warmed the AFE already, but a cold ADSP can still answer
+     * the first capture command with ADSP_ENOTREADY, so the status-22 retry is kept (shorter than
+     * the playback one, because stalling this thread also stalls playback). */
     gStatInLastStage = kStageInCdcCfg;
     {
         INT32 cfgRc = kStreamOk;
@@ -1548,7 +1562,7 @@ INT32 openCapturePath(VOID)
             const UINT32 length = dagu_q6afe_build_cdc_dma_cfg(
                 pkt, (UINT32)sizeof pkt, token, (UINT16)DAGU_AUDIO_MIC_PORT, kSampleRate,
                 (UINT16)DAGU_AUDIO_MIC_BITS, (UINT16)kInChannels,
-                (UINT16)(1u << DAGU_BOLERO_DECIMATOR));
+                (UINT16)kCapActiveChannelMask);
             if (length == 0u) {
                 cfgRc = kStreamAdspError;
                 break;
@@ -1579,7 +1593,7 @@ INT32 openCapturePath(VOID)
         gCap.afeStarted = true;
     }
 
-    /* 5. ADM: LIVE_REC COPP on the capture port, mono 16-bit at 48 kHz. */
+    /* 5. ADM: LIVE_REC COPP on the capture port, 2ch 16-bit at 48 kHz (channel map FL/FR). */
     gStatInLastStage = kStageInAdmOpen;
     {
         const UINT32 token = nextToken();
@@ -1647,7 +1661,8 @@ INT32 openCapturePath(VOID)
         gCap.memMapped = true;
     }
 
-    /* 8. ENC_CFG_PCM_V2: the mono format the compressor side of ASM expects. */
+    /* 8. ENC_CFG_PCM_V2: the 2ch / 16-bit / 48 kHz format the compressor side of ASM expects
+     * (480 frames x 2 ch x 2 B = 1920 B per period). */
     gStatInLastStage = kStageInFormat;
     {
         const UINT32 token = nextToken();
@@ -1695,8 +1710,15 @@ INT32 openCapturePath(VOID)
 
     /* 11. Publish the cursor on the same frames-since-anchor clock playback uses, then prime the
      * first four reads. Events left over from a previous session (or from `audio.mic`) are
-     * dropped first, so an old READ_DONE can never be mistaken for this session's first period. */
+     * dropped first, so an old READ_DONE can never be mistaken for this session's first period.
+     * The shared 2ch input ring is zeroed here too: without it the HAL's first ~100 ms of a new
+     * recording would read the previous session's samples at the just-published cursor. First
+     * retract the published cursor to 0 with a release store, clear the ring, then publish the
+     * new gCap.pos: a HAL reader can never pair a fresh cursor with the old ring contents. */
     dagu_audio_link_drain_read_done();
+    __atomic_store_n(&gControl->in_written, 0u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (gInRing) memset(gInRing, 0, kInRingBytes);
     gCap.pos = framesNow();
     __atomic_store_n(&gControl->in_written, gCap.pos, __ATOMIC_RELEASE);
     gControl->in_frames = 0u;
@@ -1719,9 +1741,11 @@ INT32 openCapturePath(VOID)
     }
 
     gStatInLastRc = kStreamOk;
-    LOG_INFO(TAG_AUDIO, AUDIO_HAL, "stream: capturing 1ch DMIC pa=0x%llx copp=0x%x mem=0x%x\n",
+    LOG_INFO(TAG_AUDIO, AUDIO_HAL,
+             "stream: capturing 2ch dual mic (ch0=Top/AMIC5 ch1=Main/AMIC1) pa=0x%llx "
+             "copp=0x%x mem=0x%x period=%uB\n",
              (unsigned long long)(gDspAddr + kCapDmaOff), (unsigned)gCap.coppId,
-             (unsigned)gCap.memHandle);
+             (unsigned)gCap.memHandle, (unsigned)kCapPeriodBytes);
     return kStreamOk;
 
 fail:
@@ -1816,7 +1840,7 @@ VOID streamThread(VOID *context, wait_result_t waitResult)
                 gStatInLastRc = capRc;
             }
         } else if (wantIn == 0u && gCap.up) {
-            /* No keep-alive on the capture side: the DMICs are shared with `audio.mic`, so a
+            /* No keep-alive on the capture side: the mic path is shared with `audio.mic`, so a
              * stop hands the hardware back immediately instead of after kSvcKeepMs. */
             closeCapturePath();
         }
@@ -1895,7 +1919,7 @@ INT32 dagu_audio_stream_init(VOID)
                                                                   (IOByteCount)kRingBytes, 4096u);
         }
         if (!gInRingMem) {
-            /* Phase E: the mono capture ring is the same 65536 frames, 1 channel (128 KiB). */
+            /* Phase E: the 2ch capture ring is the same 65536 frames, 2 channels (256 KiB). */
             gInRingMem = IOBufferMemoryDescriptor::inTaskWithOptions(
                 kernel_task, shared, (IOByteCount)kInRingBytes, 4096u);
         }
@@ -1932,7 +1956,7 @@ INT32 dagu_audio_stream_init(VOID)
         gControl->version = DAGU_AUDIO_ABI_VERSION;
         gControl->rate = kSampleRate;
         gControl->out_channels = kOutChannels;
-        gControl->in_channels = kInChannels; /* Phase E publishes the mono capture ring */
+        gControl->in_channels = kInChannels; /* ABI v2 native 2ch dual-mic capture ring */
         gControl->period_frames = kPeriodFrames;
         gControl->ring_frames = kRingFrames;
         gControl->lead_frames = kLeadFrames;

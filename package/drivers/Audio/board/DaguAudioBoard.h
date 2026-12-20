@@ -9,12 +9,13 @@
  * the boot-arg bits that gate each phase.
  *
  * The values are shared with the j716f reference board (same SM8250 LPASS block); the
- * carveout, PAS id and the TDM DAI ids are dagu specific. No code, no includes beyond the
- * project types. */
+ * carveout, PAS id and the TDM DAI ids are dagu specific. No code; the only non-type header
+ * is the shared ABI (DaguAudioAbi.h) so the capture channel count has one source of truth. */
 #ifndef DAGU_AUDIO_BOARD_H
 #define DAGU_AUDIO_BOARD_H
 
 #include "types.h"
+#include "DaguAudioAbi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -117,13 +118,25 @@ extern "C" {
 #define DAGU_BOLERO_MCLK_FALLBACK_HZ  9600000u
 
 /* PCM capture endpoints: TX_CODEC_DMA_TX_3 is the bolero TX macro backend the stock DT wires
- * the four DMICs to (fdt.dts:34536); VA_CODEC_DMA_TX_0 is the VA macro path
+ * the four AMICs (WCD938x) to (fdt.dts:34536); VA_CODEC_DMA_TX_0 is the VA macro path
  * (fdt.dts:34451). */
 #define DAGU_AUDIO_MIC_PORT           0xB037u         /* TX_CODEC_DMA_TX_3 */
 #define DAGU_AUDIO_VA_MIC_PORT        0xB021u         /* VA_CODEC_DMA_TX_0 */
 #define DAGU_AUDIO_MIC_DMIC_COUNT     4u
 #define DAGU_AUDIO_MIC_SAMPLE_RATE    48000u
 #define DAGU_AUDIO_MIC_BITS           16u
+/* Output ring (DAGU_AUDIO_MEM_OUT_RING) is the native 4ch J120 AURotationShading order
+ * (ch0=BL, ch1=BR, ch2=TL, ch3=TR) published by DaguAudioAbi.h; the M2 tertiary TDM has four
+ * fixed hardware slots (slot0=BR, slot1=BL, slot2=TL, slot3=TR), so the kernel maps
+ * tdm = {ring[1], ring[0], ring[2], ring[3]}. The ring byte count derives from the channel
+ * count: 65536 * 4 * 2 = 512 KiB. */
+#define DAGU_AUDIO_OUT_RING_CHANNELS  DAGU_AUDIO_OUT_CHANNELS
+#define DAGU_AUDIO_TDM_SLOTS          4u
+/* HAL capture (DAGU_AUDIO_SEL_START_IN) is the native 2ch pair published by DaguAudioAbi.h:
+ * ch0 = Top/AMIC5 (WCD ADC4, SWR ADC3) -> Bolero DEC0, ch1 = Main/AMIC1 (WCD ADC1, SWR ADC0)
+ * -> Bolero DEC1, both on Q6AFE port 0xB037. */
+#define DAGU_AUDIO_CAP_CHANNELS       DAGU_AUDIO_IN_CHANNELS
+/* `audio.mic` / `audio.cap` single-mic diagnostic: one WCD938x ADC into Bolero DEC0, mono. */
 #define DAGU_AUDIO_MIC_CHANNELS       1u
 
 /* ---- Boot-arg mask: one bit per audio bring-up phase ---- */

@@ -41,3 +41,18 @@ wifi/amss20.bin   | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | dd8d8
 wifi/m3.bin       | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | 936a00c4eb759caa321af63946cb2541bafee19f9066ca1af5dbf94e164ba61b | QCA6390 M3 sensor image
 wifi/bd_l81a.elf  | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | fc3100d41d81cf7ffc0cfe8cf80e3a4db2666fa433c75ab51c15df30da69896f | QCA6390 BDF (ELF, type 1)
 wifi/regdb.bin    | tablet /vendor/firmware_mnt/image (HyperOS 2.0.10.0) | 501b25c39f9a5962fc21eb40cee47ab607fa7034cc5349a85a148738b316c102 | QCA6390 regulatory DB (type 4)
+
+# CS35L41 quad-amp Halo DSP firmware, calibration & Qualcomm audio configs.
+# Kept untracked under package/drivers/Audio/firmware/ (gitignored); per-unit
+# impedance calibration cs35l41_cal_spk{1..4}.{bin,txt} comes from /mnt/vendor/persist/audio.
+audio/cs35l41/cs35l41-dsp1-spk-prot.wmfw | tablet /vendor/firmware (Android) | c11cb3e25825c673a955a3519370ad77fbcd8bcf68808e8e34140a70caefcec4 | CS35L41 Halo DSP speaker protection firmware
+audio/cs35l41/TL-cs35l41-dsp1-spk-prot.bin | tablet /vendor/firmware (Android) | 2dfc6bb5707d66e19e662964a476b64a5f52ad5456ad3f7f002dda3e9de6b226 | CS35L41 TL (3-0041) EQ/CSPL tuning
+audio/cs35l41/TR-cs35l41-dsp1-spk-prot.bin | tablet /vendor/firmware (Android) | 8c3c32c6ae0d51711809b539a7658e9bbe515fe0a4e866261840624f976ae8a2 | CS35L41 TR (3-0043) EQ/CSPL tuning
+audio/cs35l41/BL-cs35l41-dsp1-spk-prot.bin | tablet /vendor/firmware (Android) | c72e752a9b259c8bdfd92b718753bafd4fbe82427a8f26cc5fe48d7dcdbcc5e9 | CS35L41 BL (1-0041) EQ/CSPL tuning
+audio/cs35l41/BR-cs35l41-dsp1-spk-prot.bin | tablet /vendor/firmware (Android) | 4eadfb9bd8438416d0e1f92e4cc3290f49c6b8d277ba905efcfe6af9365d8b49 | CS35L41 BR (1-0040) EQ/CSPL tuning
+audio/cs35l41/cirrus.cfg | tablet /vendor/etc (Android) | 83277e4c0e0e06083ca7d7e527a206a8611dde55a5b5fb7e01859ac4349cdcaa | CS35L41 acoustic/thermal constants
+audio/config/mixer_paths_overlay_static.xml | tablet /vendor/etc (Android) | 0fe8793de2f6569b31c8d758ea5b046f86bc7e4a57c74f14a88d300851080291 | dagu mixer routing & mic/amp gain reference
+audio/config/audio_platform_info.xml | tablet /vendor/etc (Android) | 88d2993407423875b7f62132dc9cd8e4ff6c1a145b9c5bd532892e7ebbc367e5 | dagu ACDB device IDs & backend reference
+audio/acdbdata/adsp_avs_config.acdb | tablet /vendor/etc/acdbdata (Android) | 527d1188937738519c0375981fbe37016b35daecafc04cc669e1c1029c364ece | ADSP AMDB dynamic module registry
+audio/acdbdata/Forte/Forte_Speaker_cal.acdb | tablet /vendor/etc/acdbdata/Forte (Android) | 001884369a4dd6937719c4163e5b1e45f7c3d0fd7059474fe0681242e6777f0c | ADSP speaker/mic COPP topology & cal
+audio/acdbdata/Forte/Forte_Handset_cal.acdb | tablet /vendor/etc/acdbdata/Forte (Android) | 21445c802bbb24d8a4fa5bc5cab9954878a7587f6ce1c3788cf3b156e660c1c9 | ADSP handset/dual-mic COPP topology & cal

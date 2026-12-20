@@ -78,16 +78,20 @@ UINT8 dagu_wcd938x_micbias_vout_code(UINT32 mv)
     return (UINT8)((mv - 1000u) / 50u);
 }
 
-/* ADC volume is WCD938X_ANA_TX_CHn bits 4:0, 0..20. Note the mixer control's TLV is
- * DECLARE_TLV_DB_SCALE(analog_gain, 0, 25, 1) (0.25 dB per step); this API mirrors the control's
- * 0..20 range and saturates it, it does not rescale dB into steps. */
-UINT8 dagu_wcd938x_adc_gain_code(INT32 gain_db)
+/* ADC volume is WCD938X_ANA_TX_CHn bits 4:0, a gain CODE: 0..20 with 0.25 dB per code, i.e.
+ * 0..5.0 dB. The vendor TLV is DECLARE_TLV_DB_SCALE(analog_gain, 0, 25, 1), and its
+ * handset-dmic-endfire/speaker-dmic-endfire mixer paths write "ADC1 Volume" = "ADC4 Volume" = 8,
+ * meaning code 8 = 2.0 dB. The old driver treated the code as dB and wrote code 20 (5.0 dB) while
+ * logging it as "20 dB". Clamp the code only; the caller owns the dB label. */
+UINT8 dagu_wcd938x_adc_gain_code(UINT32 gain_code)
 {
-    INT32 gain = gain_db;
+    if (gain_code > DAGU_WCD938X_ADC_GAIN_CODE_MAX) gain_code = DAGU_WCD938X_ADC_GAIN_CODE_MAX;
+    return (UINT8)(gain_code & 0x1Fu);
+}
 
-    if (gain < 0) gain = 0;
-    if (gain > DAGU_WCD938X_ADC_GAIN_MAX_DB) gain = DAGU_WCD938X_ADC_GAIN_MAX_DB;
-    return (UINT8)((UINT32)gain & 0x1Fu);
+INT32 dagu_wcd938x_adc_gain_mdb(UINT32 gain_code)
+{
+    return (INT32)dagu_wcd938x_adc_gain_code(gain_code) * DAGU_WCD938X_ADC_GAIN_MDB_PER_CODE;
 }
 
 /* DIGITAL_CHIP_ID2 = 0x0d identifies the WCD938x family; dagu's part reports 00 00 0d 01, which is
@@ -153,16 +157,23 @@ UINT32 dagu_wcd938x_tx_ch_ctrl_mask(UINT32 adc_idx)
 /* TX_NEW_AMIC_MUX_CFG: bit 7 = ADC2 INP3, bit 6 = ADC3 INP6, bit 5 = ADC4 INP7, bit 4 = HDR12,
  * bit 3 = HDR34. dagu's map uses INP3 for ADC2 (bit 7 set) and INP4/INP5 for ADC3/ADC4 (index 0,
  * i.e. bit clear); the HDR muxes stay off. */
+UINT32 dagu_wcd938x_amic_mux_update_mask(UINT32 prev, UINT32 adc_mask)
+{
+    UINT32 value = prev & ~0xF8u;
+    /* ADC2 is the only dagu ADC whose input mux needs a non-default code (INP3). ADC3 and ADC4
+     * stay on INP4 and INP5 (bits 6/5 clear) and are hardwired on the other two ADCs. */
+    if ((adc_mask & (1u << 1)) != 0u) {
+        value |= 0x80u;
+    }
+    return value;
+}
+
 UINT32 dagu_wcd938x_amic_mux_update(UINT32 prev, UINT32 adc_idx)
 {
     if (adc_idx > 3u) {
         return prev;
     }
-    UINT32 value = prev & ~0xF8u;
-    if (adc_idx == 1u) {
-        value |= 0x80u;
-    }
-    return value;
+    return dagu_wcd938x_amic_mux_update_mask(prev, 1u << adc_idx);
 }
 
 /* The one ADC table this driver uses. Slave ports/masks and master ports come from
@@ -187,11 +198,11 @@ BOOL dagu_wcd938x_adc_route(UINT32 adc_idx, DaguWcdAdcRoute *out)
         route.mux_bit = 0xFFu;
         route.mux_val = 0u;
         break;
-    case 1u: /* ADC2, INP3, MIC BIAS2 */
+    case 1u: /* ADC2, INP3, MIC BIAS4 (stock DT: AMIC3/AMIC4 -> MICBIAS4) */
         route.slave_port = 0u;
         route.ch_mask = 0x02u;
         route.master_port = 2u;
-        route.micbias = 2u;
+        route.micbias = 4u;
         route.sinterval = 1u;
         route.offset1 = 1u;
         route.mux_bit = 7u;
@@ -223,6 +234,131 @@ BOOL dagu_wcd938x_adc_route(UINT32 adc_idx, DaguWcdAdcRoute *out)
     route.offset2 = 0u;
     *out = route;
     return true;
+}
+
+/* Merge a set of ADC routes into the unique slave/master data-port entries the hardware
+ * programs. Two ADCs on one port (ADC1/ADC2 on slave port 0 + master DP2, ADC3/ADC4 on slave
+ * port 1 + master DP3) only differ by channel mask; the frame parameters of the shared port are
+ * identical (fdt.dts:34841 and kona-port-config.h tx_frame_params_default). */
+BOOL dagu_wcd938x_adc_plan(UINT32 adc_mask, DaguWcdAdcPlan *out)
+{
+    if (!out || adc_mask == 0u || (adc_mask & ~0x0Fu) != 0u) {
+        return false;
+    }
+
+    DaguWcdAdcPlan plan = {};
+
+    plan.adc_mask = adc_mask;
+    for (UINT32 adc = 0u; adc < 4u; ++adc) {
+        if ((adc_mask & (1u << adc)) == 0u) continue;
+        DaguWcdAdcRoute route = {};
+        if (!dagu_wcd938x_adc_route(adc, &route)) {
+            return false;
+        }
+
+        BOOL merged = false;
+        for (UINT32 i = 0u; i < plan.slave_count; ++i) {
+            if (plan.slave[i].slave_port != route.slave_port) continue;
+            plan.slave[i].ch_mask |= route.ch_mask;
+            merged = true;
+            break;
+        }
+        if (!merged) {
+            DaguWcdSlavePortPlan *slave = &plan.slave[plan.slave_count++];
+            slave->slave_port = route.slave_port;
+            slave->ch_mask = route.ch_mask;
+            slave->sinterval = route.sinterval;
+            slave->offset1 = route.offset1;
+            slave->offset2 = route.offset2;
+            slave->lane_ctrl = route.lane_ctrl;
+        }
+
+        merged = false;
+        for (UINT32 i = 0u; i < plan.master_count; ++i) {
+            if (plan.master[i].master_port != route.master_port) continue;
+            plan.master[i].ch_mask |= route.ch_mask;
+            merged = true;
+            break;
+        }
+        if (!merged) {
+            DaguWcdMasterPortPlan *master = &plan.master[plan.master_count++];
+            master->master_port = route.master_port;
+            master->ch_mask = route.ch_mask;
+            master->sinterval = route.sinterval;
+            master->offset1 = route.offset1;
+            master->offset2 = route.offset2;
+            master->lane_ctrl = route.lane_ctrl;
+        }
+
+        if (route.micbias >= 1u && route.micbias <= 4u) {
+            plan.micbias_mask |= (UINT8)(1u << (route.micbias - 1u));
+        }
+    }
+
+    *out = plan;
+    return true;
+}
+
+UINT32 dagu_wcd938x_master_dp_ctrl(UINT32 ch_mask, UINT32 sinterval, UINT32 offset1,
+                                   UINT32 offset2)
+{
+    return ((ch_mask & 0xFFu) << DAGU_SWRM_DP_EN_CHAN_SHIFT) |
+           ((offset2 & 0xFFu) << DAGU_SWRM_DP_OFFSET2_SHIFT) |
+           ((offset1 & 0xFFu) << DAGU_SWRM_DP_OFFSET1_SHIFT) | (sinterval & 0xFFu);
+}
+
+UINT32 dagu_wcd938x_build_dp_writes(UINT32 adc_mask, UINT32 bank, DaguWcdDpWrite *out,
+                                    UINT32 max)
+{
+    if (!out || max == 0u) return 0u;
+
+    DaguWcdAdcPlan plan = {};
+    if (!dagu_wcd938x_adc_plan(adc_mask, &plan)) return 0u;
+
+    const UINT32 need = plan.slave_count * 5u + plan.master_count * 3u;
+    if (plan.slave_count == 0u || plan.master_count == 0u || need > max) return 0u;
+
+    UINT32 count = 0u;
+    for (UINT32 i = 0u; i < plan.slave_count; ++i) {
+        const DaguWcdSlavePortPlan *slave = &plan.slave[i];
+        out[count].is_master = false;
+        out[count].addr = DAGU_SWRS_DP_CHANNEL_ENABLE_BANK(slave->slave_port, bank);
+        out[count].value = slave->ch_mask;
+        ++count;
+        out[count].is_master = false;
+        out[count].addr = DAGU_SWRS_DP_SAMPLE_CONTROL_1_BANK(slave->slave_port, bank);
+        out[count].value = slave->sinterval;
+        ++count;
+        out[count].is_master = false;
+        out[count].addr = DAGU_SWRS_DP_OFFSET_CONTROL_1_BANK(slave->slave_port, bank);
+        out[count].value = slave->offset1;
+        ++count;
+        out[count].is_master = false;
+        out[count].addr = DAGU_SWRS_DP_OFFSET_CONTROL_2_BANK(slave->slave_port, bank);
+        out[count].value = slave->offset2;
+        ++count;
+        out[count].is_master = false;
+        out[count].addr = DAGU_SWRS_DP_LANE_CONTROL_BANK(slave->slave_port, bank);
+        out[count].value = slave->lane_ctrl;
+        ++count;
+    }
+    for (UINT32 i = 0u; i < plan.master_count; ++i) {
+        const DaguWcdMasterPortPlan *master = &plan.master[i];
+        out[count].is_master = true;
+        out[count].addr = DAGU_SWRM_DP_PORT_CTRL_BANK(master->master_port, bank);
+        out[count].value = dagu_wcd938x_master_dp_ctrl(master->ch_mask, master->sinterval,
+                                                       master->offset1, master->offset2);
+        ++count;
+        out[count].is_master = true;
+        out[count].addr = DAGU_SWRM_DP_PORT_CTRL_2_BANK(master->master_port, bank);
+        out[count].value = master->lane_ctrl;
+        ++count;
+        out[count].is_master = true;
+        out[count].addr = DAGU_SWRM_DP_PORT_HCTRL_BANK(master->master_port, bank);
+        out[count].value = 0xF0u;
+        ++count;
+    }
+    return count;
 }
 
 /* ============================================================================================
@@ -287,12 +423,6 @@ constexpr UINT32 kFrameColsMax = DAGU_SWR_COL_16;
  * which the vendor maps through `case 1: default:` to 0 (swr-mstr-ctrl.c:108-142). The
  * divider field is written, not ORed, so a 1 here would put bit 8 into the live frame word. */
 constexpr UINT32 kMasterFrameClkDiv = DAGU_SWRM_FRAME_CLK_DIV_1TO1;
-
-/* Where the per-ADC TX-hold bit is dropped. The vendor sets it at wcd938x.c:1681 and clears it
- * at :1721, both inside the same PRE_PMU and *before* the DP programming, so the register nets
- * to zero. kHoldClearAfterPorts = false is the vendor order (clear right after the set); true
- * keeps the earlier experiment (clear only once the bank switch has landed) for an A/B run. */
-constexpr BOOL kHoldClearAfterPorts = false;
 
 struct Window {
     IOMemoryMap *map;
@@ -694,8 +824,10 @@ INT32 runInitReg(VOID)
 }
 
 /* MICBIAS enable block, wcd938x.c:1912-1950 (MICB_ENABLE). Pull-up is only used by the MBHC
- * accessory path and is not needed for the analog MEMS mics. */
-INT32 enableMicbiasLocked(UINT8 micbias)
+ * accessory path and is not needed for the analog MEMS mics. `micbias_mask` bit 0..3 selects
+ * MICBIAS1..MICBIAS4; the dual-mic pair enables MICBIAS1 (AMIC1) and MICBIAS3 (AMIC5) together,
+ * and each of the four rails is always trimmed to 2750 mV. */
+INT32 enableMicbiasLocked(UINT32 micbias_mask)
 {
     static const UINT16 kMicbRegs[4] = {
         DAGU_WCD938X_ANA_MICB1, DAGU_WCD938X_ANA_MICB2, DAGU_WCD938X_ANA_MICB3,
@@ -707,7 +839,7 @@ INT32 enableMicbiasLocked(UINT8 micbias)
     };
     const UINT8 vout = dagu_wcd938x_micbias_vout_code(DAGU_WCD938X_MICBIAS_MV);
 
-    if (micbias < 1u || micbias > 4u) {
+    if (micbias_mask == 0u || (micbias_mask & ~0x0Fu) != 0u) {
         return DaguWcdArgument;
     }
     for (UINT32 i = 0u; i < 4u; ++i) {
@@ -719,76 +851,63 @@ INT32 enableMicbiasLocked(UINT8 micbias)
     for (UINT32 i = 0u; i < 4u; ++i) {
         if (!codecUpdate(kMicbTest2[i], 0x01u, 0x01u)) return DaguWcdCodec;
     }
-    if (!codecUpdate(kMicbRegs[micbias - 1u], 0xC0u, 0x40u)) return DaguWcdCodec;
+    for (UINT32 i = 0u; i < 4u; ++i) {
+        if ((micbias_mask & (1u << i)) == 0u) continue;
+        if (!codecUpdate(kMicbRegs[i], 0xC0u, 0x40u)) return DaguWcdCodec;
+    }
     IODelay(1000u);
     return DaguWcdOk;
 }
 
-INT32 disableMicbiasLocked(UINT8 micbias)
+INT32 disableMicbiasLocked(UINT32 micbias_mask)
 {
     static const UINT16 kMicbRegs[4] = {
         DAGU_WCD938X_ANA_MICB1, DAGU_WCD938X_ANA_MICB2, DAGU_WCD938X_ANA_MICB3,
         DAGU_WCD938X_ANA_MICB4,
     };
-    if (micbias < 1u || micbias > 4u) {
+    if (micbias_mask == 0u || (micbias_mask & ~0x0Fu) != 0u) {
         return DaguWcdArgument;
     }
-    if (!codecUpdate(kMicbRegs[micbias - 1u], 0xC0u, 0x00u)) return DaguWcdCodec;
+    for (UINT32 i = 0u; i < 4u; ++i) {
+        if ((micbias_mask & (1u << i)) == 0u) continue;
+        if (!codecUpdate(kMicbRegs[i], 0xC0u, 0x00u)) return DaguWcdCodec;
+    }
     return DaguWcdOk;
 }
 
-/* One bank's slave-side TX data port: the five SWRS_DP_* registers swrm_copy_data_port_config()
- * packs for each port request (CHANNEL_ENABLE / SAMPLE_CONTROL_1 / OFFSET1 / OFFSET2 / LANE).
- * `port` is the slave data port index, so ADC1/ADC2 use port 0 and ADC3/ADC4 port 1. */
-INT32 programSlaveDpLocked(const DaguWcdAdcRoute &route, UINT32 bank)
+/* Applies one generated data-port sequence. Slave entries are codec register writes over the
+ * command FIFO, master entries are swr2 MMIO words. */
+INT32 applyDpWritesLocked(const DaguWcdDpWrite *writes, UINT32 count)
 {
-    if (!codecWrite(DAGU_SWRS_DP_CHANNEL_ENABLE_BANK(route.slave_port, bank),
-                    route.ch_mask)) return DaguWcdCodec;
-    if (!codecWrite(DAGU_SWRS_DP_SAMPLE_CONTROL_1_BANK(route.slave_port, bank),
-                    route.sinterval)) return DaguWcdCodec;
-    if (!codecWrite(DAGU_SWRS_DP_OFFSET_CONTROL_1_BANK(route.slave_port, bank),
-                    route.offset1)) return DaguWcdCodec;
-    if (!codecWrite(DAGU_SWRS_DP_OFFSET_CONTROL_2_BANK(route.slave_port, bank),
-                    route.offset2)) return DaguWcdCodec;
-    if (!codecWrite(DAGU_SWRS_DP_LANE_CONTROL_BANK(route.slave_port, bank),
-                    route.lane_ctrl)) return DaguWcdCodec;
+    if (!writes) return DaguWcdArgument;
+    for (UINT32 i = 0u; i < count; ++i) {
+        if (writes[i].is_master) {
+            wrMaster(writes[i].addr, writes[i].value);
+        } else if (!codecWrite((UINT16)writes[i].addr, (UINT8)writes[i].value)) {
+            return DaguWcdCodec;
+        }
+    }
     return DaguWcdOk;
 }
 
-/* One bank's master-side DP: DP_PORT_CTRL (EN_CHAN | OFFSET2 | OFFSET1 | sinterval),
- * DP_PORT_CTRL_2 (lane_ctrl) and DP_PORT_HCTRL. tx_frame_params_default leaves hstart/hstop
- * invalid, so the vendor writes (SWR_HSTOP_MAX_VAL << 4) | SWR_HSTART_MIN_VAL == 0xF0. */
-VOID programMasterDpLocked(const DaguWcdAdcRoute &route, UINT32 bank)
-{
-    const UINT32 portValue = (((UINT32)route.ch_mask) << DAGU_SWRM_DP_EN_CHAN_SHIFT) |
-                             (((UINT32)route.offset2) << DAGU_SWRM_DP_OFFSET2_SHIFT) |
-                             (((UINT32)route.offset1) << DAGU_SWRM_DP_OFFSET1_SHIFT) |
-                             (UINT32)route.sinterval;
-    wrMaster(DAGU_SWRM_DP_PORT_CTRL_BANK(route.master_port, bank), portValue);
-    wrMaster(DAGU_SWRM_DP_PORT_CTRL_2_BANK(route.master_port, bank), route.lane_ctrl);
-    wrMaster(DAGU_SWRM_DP_PORT_HCTRL_BANK(route.master_port, bank), 0xF0u);
-}
-
-/* Slave and master data ports for one ADC on `bank`, then the broadcast frame switch. Mirrors
- * swrm_copy_data_port_config() + enable_bank_switch().
+/* Programs every slave/master data port of a (possibly dual-mic) ADC plan on `bank`, then the
+ * broadcast frame switch. Mirrors swrm_copy_data_port_config() + enable_bank_switch().
  *
- * Once the switch has landed (MCP_STATUS reports `bank`) the same port tuple is replayed onto
- * `bank ^ 1`. swrm_slvdev_datapath_control() does exactly that through
- * swrm_copy_data_port_config(master, inactive_bank) (swr-mstr-ctrl.c:1548-1551): the harness
- * keeps both banks identical so the *next* bank switch before the next enable still finds a
- * complete port. The mirror is plain slave/master writes -- there is no second broadcast. */
-INT32 programPortsLocked(const DaguWcdAdcRoute &route, UINT32 bank, UINT32 adc_idx)
+ * Once the switch has landed (MCP_STATUS reports `bank`) the same sequence is replayed onto
+ * `bank ^ 1` (swr-mstr-ctrl.c:1548-1551) so the next bank switch finds a complete port in both
+ * banks. The mirror is plain slave/master writes -- there is no second broadcast. */
+INT32 programPortsLocked(const DaguWcdAdcPlan &plan, UINT32 bank)
 {
-    BOOL found = false;
-    /* slave */
+    DaguWcdDpWrite writes[32];
+
     if (!groupWrite(DAGU_SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(bank), 0x01u)) return DaguWcdFifo;
-    INT32 rc = programSlaveDpLocked(route, bank);
+    UINT32 count = dagu_wcd938x_build_dp_writes(plan.adc_mask, bank, writes, 32u);
+    if (count == 0u) return DaguWcdArgument;
+    INT32 rc = applyDpWritesLocked(writes, count);
     if (rc != DaguWcdOk) {
         return rc;
     }
 
-    /* master */
-    programMasterDpLocked(route, bank);
     /* 16 columns while a port is live. The clock divider comes from kMasterFrameClkDiv (0 for
      * mclk == bus == 9.6 MHz), so this word reads 0x0005000F. */
     const UINT32 sspPeriod = dagu_swrm_ssp_period(kSwr2MclkHz, kFrameRows, kFrameColsMax,
@@ -804,6 +923,7 @@ INT32 programPortsLocked(const DaguWcdAdcRoute &route, UINT32 bank, UINT32 adc_i
     }
     IOSleep(10u); /* the vendor waits 10 ms for the MSM broadcast */
 
+    BOOL found = false;
     for (UINT32 i = 0u; i < 20u; ++i) {
         if ((rd32(gSwr2.va, DAGU_SWRM_MCP_STATUS) & 0x1u) == bank) {
             gState.active_bank = bank;
@@ -821,31 +941,11 @@ INT32 programPortsLocked(const DaguWcdAdcRoute &route, UINT32 bank, UINT32 adc_i
         return DaguWcdBus;
     }
 
-    /* TX hold, part 2 of 2 -- reached only now that the bank switch has landed. The vendor
-     * raises the per-ADC TX-hold bit at wcd938x.c:1681 and drops it again before the DP
-     * programming at :1721, so the register nets out to zero before the data path runs; dagu
-     * used to leave it set, which parks the ADC's TX output and is exactly why `audio.mic 0..3`
-     * read all zeroes on v18b. The default arm of kHoldClearAfterPorts already cleared it in
-     * enableLocked(); this block is the A/B fallback for an on-hardware comparison. */
-    if (kHoldClearAfterPorts) {
-        if (!codecUpdate(dagu_wcd938x_tx_ch_ctrl_reg(adc_idx),
-                         (UINT8)dagu_wcd938x_tx_ch_ctrl_mask(adc_idx), 0x00u)) {
-            return DaguWcdCodec;
-        }
-    }
-
-    /* Mirror the same tuple onto the idle bank. swrm_slvdev_datapath_control() calls
-     * swrm_copy_data_port_config(master, inactive_bank) right after the switch
-     * (swr-mstr-ctrl.c:1548-1551) so the next bank switch finds a fully programmed port in
-     * both banks. Slave + master writes only: the frame switch is NOT re-broadcast. */
+    /* Mirror the same sequence onto the idle bank. */
     const UINT32 mirror = bank ^ 1u;
-    rc = programSlaveDpLocked(route, mirror);
-    if (rc != DaguWcdOk) {
-        return rc;
-    }
-    programMasterDpLocked(route, mirror);
-
-    return DaguWcdOk;
+    count = dagu_wcd938x_build_dp_writes(plan.adc_mask, mirror, writes, 32u);
+    if (count == 0u) return DaguWcdArgument;
+    return applyDpWritesLocked(writes, count);
 }
 
 INT32 disableLocked(VOID)
@@ -854,14 +954,22 @@ INT32 disableLocked(VOID)
         return DaguWcdOk;
     }
     const UINT32 bank = (rd32(gSwr2.va, DAGU_SWRM_MCP_STATUS) & 0x1u) ? 0u : 1u;
-    DaguWcdAdcRoute route = {};
+    const UINT32 activeMask = gState.active_adc_mask;
+    DaguWcdAdcPlan plan = {};
 
-    if (dagu_wcd938x_adc_route(gState.active_adc, &route)) {
-        /* Both banks: the enable mirrored the port onto bank ^ 1, so clearing only the active
+    if (dagu_wcd938x_adc_plan(activeMask, &plan)) {
+        /* Both banks: the enable mirrored every port onto bank ^ 1, so clearing only the active
          * one would leave a live channel enable behind in the bank the next enable inherits. */
-        for (UINT32 b = 0u; b < 2u; ++b) {
-            (VOID)codecWrite(DAGU_SWRS_DP_CHANNEL_ENABLE_BANK(route.slave_port, b), 0x00u);
-            wrMaster(DAGU_SWRM_DP_PORT_CTRL_BANK(route.master_port, b), 0x0u);
+        for (UINT32 i = 0u; i < plan.slave_count; ++i) {
+            for (UINT32 b = 0u; b < 2u; ++b) {
+                (VOID)codecWrite(
+                    DAGU_SWRS_DP_CHANNEL_ENABLE_BANK(plan.slave[i].slave_port, b), 0x00u);
+            }
+        }
+        for (UINT32 i = 0u; i < plan.master_count; ++i) {
+            for (UINT32 b = 0u; b < 2u; ++b) {
+                wrMaster(DAGU_SWRM_DP_PORT_CTRL_BANK(plan.master[i].master_port, b), 0x0u);
+            }
         }
         const UINT32 sspPeriod = dagu_swrm_ssp_period(kSwr2MclkHz, kFrameRows, kFrameColsMin,
                                                       DAGU_SWR_FRAME_SYNC_HZ);
@@ -873,34 +981,41 @@ INT32 disableLocked(VOID)
         IOSleep(10u);
     }
 
-    /* Power the ADC down in the same order wcd938x_codec_enable_adc() does on POST_PMD. */
-    const UINT16 modeReg = (gState.active_adc < 2u) ? DAGU_WCD938X_DIGITAL_CDC_TX_ANA_MODE_0_1
-                                                    : DAGU_WCD938X_DIGITAL_CDC_TX_ANA_MODE_2_3;
-    const UINT8 modeMask = ((gState.active_adc & 1u) != 0u) ? 0xF0u : 0x0Fu;
-    (VOID)codecUpdate(modeReg, modeMask, 0x00u);
-    (VOID)codecUpdate(DAGU_WCD938X_DIGITAL_CDC_DIG_CLK_CTL,
-                      (UINT8)(0x10u << gState.active_adc), 0x00u);
-    (VOID)codecUpdate(dagu_wcd938x_tx_ch_ctrl_reg(gState.active_adc),
-                      (UINT8)dagu_wcd938x_tx_ch_ctrl_mask(gState.active_adc), 0x00u);
+    /* Power every active ADC down in the order wcd938x_codec_enable_adc() does on POST_PMD. */
+    for (UINT32 adc = 0u; adc < 4u; ++adc) {
+        if ((activeMask & (1u << adc)) == 0u) continue;
+        const UINT16 modeReg = (adc < 2u) ? DAGU_WCD938X_DIGITAL_CDC_TX_ANA_MODE_0_1
+                                          : DAGU_WCD938X_DIGITAL_CDC_TX_ANA_MODE_2_3;
+        const UINT8 modeMask = ((adc & 1u) != 0u) ? 0xF0u : 0x0Fu;
+        (VOID)codecUpdate(modeReg, modeMask, 0x00u);
+        (VOID)codecUpdate(DAGU_WCD938X_DIGITAL_CDC_DIG_CLK_CTL, (UINT8)(0x10u << adc), 0x00u);
+        (VOID)codecUpdate(dagu_wcd938x_tx_ch_ctrl_reg(adc),
+                          (UINT8)dagu_wcd938x_tx_ch_ctrl_mask(adc), 0x00u);
+    }
     (VOID)codecUpdate(DAGU_WCD938X_DIGITAL_CDC_ANA_CLK_CTL, 0x08u, 0x00u);
-    (VOID)disableMicbiasLocked((UINT8)route.micbias);
+    if (plan.micbias_mask != 0u) {
+        (VOID)disableMicbiasLocked(plan.micbias_mask);
+    }
 
     gState.mic_enabled = false;
     gState.active_adc = 0u;
-    LOG_INFO(TAG_AUDIO, AUDIO_DMIC, "wcd: mic off (adc=%u)\n", (unsigned)gState.active_adc);
+    gState.active_adc_mask = 0u;
+    gState.active_gain_code = 0u;
+    LOG_INFO(TAG_AUDIO, AUDIO_DMIC, "wcd: mic off (adc_mask=0x%x)\n", (unsigned)activeMask);
     return DaguWcdOk;
 }
 
-INT32 enableLocked(UINT32 adc_idx, INT32 gain_db)
+INT32 enableMaskLocked(UINT32 adc_mask, UINT32 gain_code)
 {
-    DaguWcdAdcRoute route = {};
+    DaguWcdAdcPlan plan = {};
 
     if (!gState.probed || !gSwrReady) {
         return DaguWcdNotProbed;
     }
-    if (!dagu_wcd938x_adc_route(adc_idx, &route)) {
+    if (!dagu_wcd938x_adc_plan(adc_mask, &plan)) {
         return DaguWcdArgument;
     }
+    const UINT8 gain = dagu_wcd938x_adc_gain_code(gain_code);
     if (gState.mic_enabled) {
         const INT32 rc = disableLocked();
         if (rc != DaguWcdOk) {
@@ -908,87 +1023,100 @@ INT32 enableLocked(UINT32 adc_idx, INT32 gain_db)
         }
     }
 
-    /* MICBIAS1..4 to 2750 mV and the selected bias on. */
+    /* MICBIAS1..4 to 2750 mV and every selected bias on (dual mic: MICBIAS1 + MICBIAS3). */
     gState.last_stage = DaguWcdStageMicbias;
-    INT32 rc = enableMicbiasLocked(route.micbias);
+    INT32 rc = enableMicbiasLocked(plan.micbias_mask);
     if (rc != DaguWcdOk) {
         gState.last_stage = -gState.last_stage;
         return rc;
     }
 
-    /* ADC path: clocks, input mux, TX channel enable, NORMAL mode, 9.6 MHz SWR clock, gain. */
+    /* ADC path: clocks, input mux, TX channel enables, NORMAL mode, 9.6 MHz SWR clock, gain. */
     gState.last_stage = DaguWcdStageAdc;
     if (!codecUpdate(DAGU_WCD938X_DIGITAL_CDC_ANA_CLK_CTL, 0x08u, 0x08u)) return DaguWcdCodec;
     if (!codecUpdate(DAGU_WCD938X_DIGITAL_CDC_ANA_CLK_CTL, 0x10u, 0x10u)) return DaguWcdCodec;
 
+    /* One read-modify-write of TX_NEW_AMIC_MUX_CFG so selecting two ADCs does not clear the
+     * other's mux choice: ADC4 keeps INP5, ADC1 is hard-wired, stale ADC2 INP3 bits clear. */
     UINT8 muxPrevious = 0u;
     if (!codecRead(DAGU_WCD938X_TX_NEW_AMIC_MUX_CFG, &muxPrevious)) return DaguWcdFifo;
     if (!codecWrite(DAGU_WCD938X_TX_NEW_AMIC_MUX_CFG,
-                    (UINT8)dagu_wcd938x_amic_mux_update(muxPrevious, adc_idx))) {
+                    (UINT8)dagu_wcd938x_amic_mux_update_mask(muxPrevious, adc_mask))) {
         return DaguWcdCodec;
     }
-    /* TX hold, part 1 of 2: enable the ADC's TX channel. */
-    if (!codecUpdate(dagu_wcd938x_tx_ch_ctrl_reg(adc_idx),
-                     (UINT8)dagu_wcd938x_tx_ch_ctrl_mask(adc_idx),
-                     (UINT8)dagu_wcd938x_tx_ch_ctrl_mask(adc_idx))) {
-        return DaguWcdCodec;
-    }
-    /* TX hold, part 2 of 2 (vendor order): wcd938x.c:1681 sets the bit and :1721 clears it in
-     * the same PRE_PMU, before any DP programming. Net value 0 -- the hold must not stay set,
-     * or the ADC's TX output is parked and `audio.mic` reads pure zero (the v18b symptom). */
-    if (!kHoldClearAfterPorts) {
-        if (!codecUpdate(dagu_wcd938x_tx_ch_ctrl_reg(adc_idx),
-                         (UINT8)dagu_wcd938x_tx_ch_ctrl_mask(adc_idx), 0x00u)) {
-            return DaguWcdCodec;
-        }
-    }
-    /* CDC_REQ_CTL arm (wcd938x.c:1798-1804): raise the request, then drop it, before the DP
-     * programming; without it the TX CDC never starts its request engine. */
-    if (!codecUpdate(DAGU_WCD938X_DIGITAL_CDC_REQ_CTL, 0x02u, 0x02u)) return DaguWcdCodec;
-    if (!codecUpdate(DAGU_WCD938X_DIGITAL_CDC_REQ_CTL, 0x01u, 0x00u)) return DaguWcdCodec;
-
-
-    const UINT16 modeReg = (adc_idx < 2u) ? DAGU_WCD938X_DIGITAL_CDC_TX_ANA_MODE_0_1
-                                          : DAGU_WCD938X_DIGITAL_CDC_TX_ANA_MODE_2_3;
-    const UINT8 modeMask = ((adc_idx & 1u) != 0u) ? 0xF0u : 0x0Fu;
-    const UINT8 modeValue =
-        ((adc_idx & 1u) != 0u) ? (UINT8)(DAGU_WCD938X_ADC_MODE_NORMAL << 4)
-                               : DAGU_WCD938X_ADC_MODE_NORMAL;
-    if (!codecUpdate(modeReg, modeMask, modeValue)) return DaguWcdCodec;
-
-    /* NORMAL mode runs the TX SWR clock at 9.6 MHz (code 0x00) on both banks. */
+    /* NORMAL mode runs the TX SWR clock at 9.6 MHz (code 0x00) on both banks; one write covers
+     * every selected ADC. */
     if (!codecWrite(DAGU_WCD938X_DIGITAL_SWR_TX_CLK_RATE,
                     (UINT8)(dagu_wcd938x_swr_tx_clk_rate(0u, kSwr2MclkHz) |
                             dagu_wcd938x_swr_tx_clk_rate(1u, kSwr2MclkHz)))) {
         return DaguWcdCodec;
     }
-    if (!codecUpdate(DAGU_WCD938X_DIGITAL_CDC_DIG_CLK_CTL,
-                     (UINT8)(0x10u << adc_idx), (UINT8)(0x10u << adc_idx))) {
-        return DaguWcdCodec;
-    }
-    if (!codecUpdate(DAGU_WCD938X_ANA_TX_CH1 + (UINT16)adc_idx, 0x1Fu,
-                     dagu_wcd938x_adc_gain_code(gain_db))) {
-        return DaguWcdCodec;
+
+    for (UINT32 adc = 0u; adc < 4u; ++adc) {
+        if ((adc_mask & (1u << adc)) == 0u) continue;
+
+        /* TX hold, part 1 of 2: enable the ADC's TX channel before configuring its mode. */
+        if (!codecUpdate(dagu_wcd938x_tx_ch_ctrl_reg(adc),
+                         (UINT8)dagu_wcd938x_tx_ch_ctrl_mask(adc),
+                         (UINT8)dagu_wcd938x_tx_ch_ctrl_mask(adc))) {
+            return DaguWcdCodec;
+        }
+        /* CDC_REQ_CTL arm (wcd938x.c:1798-1804): raise the request, then drop it, before the DP
+         * programming; without it the TX CDC never starts its request engine. */
+        if (!codecUpdate(DAGU_WCD938X_DIGITAL_CDC_REQ_CTL, 0x02u, 0x02u)) return DaguWcdCodec;
+        if (!codecUpdate(DAGU_WCD938X_DIGITAL_CDC_REQ_CTL, 0x01u, 0x00u)) return DaguWcdCodec;
+
+        const UINT16 modeReg = (adc < 2u) ? DAGU_WCD938X_DIGITAL_CDC_TX_ANA_MODE_0_1
+                                          : DAGU_WCD938X_DIGITAL_CDC_TX_ANA_MODE_2_3;
+        const UINT8 modeMask = ((adc & 1u) != 0u) ? 0xF0u : 0x0Fu;
+        const UINT8 modeValue =
+            ((adc & 1u) != 0u) ? (UINT8)(DAGU_WCD938X_ADC_MODE_NORMAL << 4)
+                               : DAGU_WCD938X_ADC_MODE_NORMAL;
+        if (!codecUpdate(modeReg, modeMask, modeValue)) return DaguWcdCodec;
+
+        if (!codecUpdate(DAGU_WCD938X_DIGITAL_CDC_DIG_CLK_CTL,
+                         (UINT8)(0x10u << adc), (UINT8)(0x10u << adc))) {
+            return DaguWcdCodec;
+        }
+        /* WCD938x analog gain is 0.25 dB per code: code 8 = 2.0 dB, the stock endfire value. */
+        if (!codecUpdate(DAGU_WCD938X_ANA_TX_CH1 + (UINT16)adc, 0x1Fu, gain)) {
+            return DaguWcdCodec;
+        }
+        /* TX hold, part 2 of 2 (vendor order, wcd938x.c:1681..1721): the clear happens after the
+         * TX_ANA_MODE / DIG_CLK / analog-gain writes and before any DP programming. Clearing it
+         * earlier (right after the set) left the power-up transient audible; leaving it set parks
+         * the ADC's TX output and makes `audio.mic` read pure zero (the v18b symptom). */
+        if (!codecUpdate(dagu_wcd938x_tx_ch_ctrl_reg(adc),
+                         (UINT8)dagu_wcd938x_tx_ch_ctrl_mask(adc), 0x00u)) {
+            return DaguWcdCodec;
+        }
     }
 
     /* Data ports on the inactive bank, then one broadcast frame switch. */
     gState.last_stage = DaguWcdStagePorts;
     const UINT32 bank = (rd32(gSwr2.va, DAGU_SWRM_MCP_STATUS) & 0x1u) ? 0u : 1u;
-    rc = programPortsLocked(route, bank, adc_idx);
+    rc = programPortsLocked(plan, bank);
     if (rc != DaguWcdOk) {
         gState.last_stage = -gState.last_stage;
         return rc;
     }
 
-    gState.active_adc = adc_idx;
+    UINT32 firstAdc = 0u;
+    while (firstAdc < 4u && (adc_mask & (1u << firstAdc)) == 0u) ++firstAdc;
+    gState.active_adc = (firstAdc < 4u) ? firstAdc : 0u;
+    gState.active_adc_mask = adc_mask;
+    gState.active_gain_code = gain;
     gState.mic_enabled = true;
     gState.last_stage = DaguWcdStageBankSwitch;
     gState.initialized = true;
     gState.last_rc = 0;
+    const INT32 gainMdb = dagu_wcd938x_adc_gain_mdb(gain);
     LOG_INFO(TAG_AUDIO, AUDIO_DMIC,
-             "wcd: mic on adc=%u bias=%u gain=%d bank=%u port=%u mask=0x%x\n",
-             (unsigned)adc_idx, (unsigned)route.micbias, (int)gain_db, (unsigned)gState.active_bank,
-             (unsigned)route.master_port, (unsigned)route.ch_mask);
+             "wcd: mic on adc_mask=0x%x bias_mask=0x%x gain_code=%u (%d.%02d dB) bank=%u "
+             "slave_ports=%u master_ports=%u\n",
+             (unsigned)adc_mask, (unsigned)plan.micbias_mask, (unsigned)gain,
+             (int)(gainMdb / 1000), (int)((gainMdb % 1000) / 10), (unsigned)gState.active_bank,
+             (unsigned)plan.slave_count, (unsigned)plan.master_count);
     return DaguWcdOk;
 }
 
@@ -1149,17 +1277,25 @@ done:
     return rc;
 }
 
-INT32 dagu_wcd938x_enable_mic(UINT32 adc_idx, INT32 gain_db)
+INT32 dagu_wcd938x_enable_mic(UINT32 adc_idx, UINT32 gain_code)
 {
     if (adc_idx > 3u) {
         return DaguWcdArgument;
     }
+    return dagu_wcd938x_enable_mics(1u << adc_idx, gain_code);
+}
+
+INT32 dagu_wcd938x_enable_mics(UINT32 adc_mask, UINT32 gain_code)
+{
+    if (adc_mask == 0u || (adc_mask & ~0x0Fu) != 0u) {
+        return DaguWcdArgument;
+    }
     lockDriver();
-    const INT32 rc = enableLocked(adc_idx, gain_db);
+    const INT32 rc = enableMaskLocked(adc_mask, gain_code);
     if (rc != DaguWcdOk) {
         gState.last_rc = rc;
-        LOG_WARN(TAG_AUDIO, AUDIO_DMIC, "wcd: enable adc=%u failed rc=%d\n", (unsigned)adc_idx,
-                 (int)rc);
+        LOG_WARN(TAG_AUDIO, AUDIO_DMIC, "wcd: enable adc_mask=0x%x gain_code=%u failed rc=%d\n",
+                 (unsigned)adc_mask, (unsigned)gain_code, (int)rc);
     }
     unlockDriver();
     return rc;

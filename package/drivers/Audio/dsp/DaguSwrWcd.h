@@ -194,7 +194,12 @@ extern "C" {
 /* MICBIAS voltage knob: wcd938x.c:1411 `(mv - 1000) / 50`, valid 1000..2850 mV. dagu programs
  * 2750 mV on all four (`qcom,cdc-micbiasN-mv = <0xABE>`). */
 #define DAGU_WCD938X_MICBIAS_MV                    2750u
-#define DAGU_WCD938X_ADC_GAIN_MAX_DB               20
+/* WCD938x "ADCn Volume" TLV is DECLARE_TLV_DB_SCALE(analog_gain, 0, 25, 1): 0.25 dB per code,
+ * 0..20 -> 0..5.0 dB. It is NOT 1 dB per code; the vendor handset/speaker-dmic-endfire paths
+ * write "ADC1 Volume" = "ADC4 Volume" = 8, i.e. code 8 = 2.0 dB. */
+#define DAGU_WCD938X_ADC_GAIN_CODE_MAX             20u
+#define DAGU_WCD938X_ADC_GAIN_CODE_QUARTER_DB      1u
+#define DAGU_WCD938X_ADC_GAIN_MDB_PER_CODE         250   /* one code in milli-dB */
 
 /* wcd938x.c:1580-1600: ADC mode register values. */
 #define DAGU_WCD938X_ADC_MODE_HIFI                 0x01u
@@ -238,8 +243,12 @@ UINT32 dagu_swcd_update_bits(UINT32 prev, UINT32 mask, UINT32 val);
  * (2750 mV -> 35 = 0x23). */
 UINT8 dagu_wcd938x_micbias_vout_code(UINT32 mv);
 
-/* ADC volume field (WCD938X_ANA_TX_CHn bits 4:0) for 0..20 dB, clamped to that range. */
-UINT8 dagu_wcd938x_adc_gain_code(INT32 gain_db);
+/* ADC volume field (WCD938X_ANA_TX_CHn bits 4:0) is a gain CODE, 0.25 dB per step: code 0..20 =
+ * 0..5.0 dB. Only the code is acceptable here; the caller names the real unit (e.g. code 8 = 2.0 dB). */
+UINT8 dagu_wcd938x_adc_gain_code(UINT32 gain_code);
+
+/* The same clamp expressed in milli-dB for logs/telemetry: code 8 -> 2000 ("2.0 dB"). */
+INT32 dagu_wcd938x_adc_gain_mdb(UINT32 gain_code);
 
 /* WCD938x family check: DIGITAL_CHIP_ID2 == 0x0d (00 00 0d 01 is WCD9380/WCD9385 silicon). */
 BOOL dagu_wcd938x_chip_id_valid(const UINT8 id[4]);
@@ -262,6 +271,11 @@ UINT32 dagu_wcd938x_tx_ch_ctrl_mask(UINT32 adc_idx);
  * table) uses INP3 for ADC2 (bit 7 = 1), INP4 for ADC3 and INP5 for ADC4 (both index 0). */
 UINT32 dagu_wcd938x_amic_mux_update(UINT32 prev, UINT32 adc_idx);
 
+/* The same register for a set of concurrently enabled ADCs: ADC2's bit 7 is set when ADC2 is in
+ * the mask, ADC3/ADC4 stay at their INP4/INP5 index 0, and stale bits of ADCs no longer selected
+ * are cleared. The vendor dual-mic route sets ADC1 (hardwired) + ADC4 (INP5) together. */
+UINT32 dagu_wcd938x_amic_mux_update_mask(UINT32 prev, UINT32 adc_mask);
+
 /* One ADC of `dagu`'s TX map: slave data port, channel mask, master DP port and MICBIAS.
  * Derived from fdt.dts:34841 (`qcom,swr-port-mapping`) and :34974 (`qcom,tx_swr_ch_map`), with
  * the master frame parameters from asoc/kona-port-config.h `tx_frame_params_default`. */
@@ -280,6 +294,64 @@ typedef struct {
 
 /* Fills *out for adc_idx 0..3; FALSE (and *out untouched) for a null pointer or bad index. */
 BOOL dagu_wcd938x_adc_route(UINT32 adc_idx, DaguWcdAdcRoute *out);
+
+/* A set of simultaneously enabled ADCs, merged the way swrm_copy_data_port_config() programs the
+ * hardware: one entry per unique slave data port and one per unique master DP port, with the
+ * channel masks ORed when two ADCs share a port. `adc_mask` bit n = ADC(n+1) (0x9 is dagu's
+ * dual-mic pair ADC1 + ADC4). */
+typedef struct {
+    UINT8 slave_port;
+    UINT8 ch_mask;
+    UINT8 sinterval;
+    UINT8 offset1;
+    UINT8 offset2;
+    UINT8 lane_ctrl;
+} DaguWcdSlavePortPlan;
+
+typedef struct {
+    UINT8 master_port;
+    UINT8 ch_mask;
+    UINT8 sinterval;
+    UINT8 offset1;
+    UINT8 offset2;
+    UINT8 lane_ctrl;
+} DaguWcdMasterPortPlan;
+
+typedef struct {
+    UINT32 adc_mask;
+    UINT32 slave_count;
+    DaguWcdSlavePortPlan slave[4];
+    UINT32 master_count;
+    DaguWcdMasterPortPlan master[4];
+    UINT8 micbias_mask; /* bit 0..3 = MICBIAS1..MICBIAS4 */
+} DaguWcdAdcPlan;
+
+/* Merges the routes of every set bit in adc_mask. FALSE (and *out untouched) for a null pointer,
+ * an empty mask or bits outside 0..3. Pure: audio_wcd_test.cpp pins the dual-mic plan. */
+BOOL dagu_wcd938x_adc_plan(UINT32 adc_mask, DaguWcdAdcPlan *out);
+
+/* Master DP_PORT_CTRL word for one merged master port:
+ * EN_CHAN<<24 | OFFSET2<<16 | OFFSET1<<8 | SINTERVAL (SWRM_DP_PORT_CTRL_BANK layout). */
+UINT32 dagu_wcd938x_master_dp_ctrl(UINT32 ch_mask, UINT32 sinterval, UINT32 offset1,
+                                   UINT32 offset2);
+
+/* One generated data-port register write for one bank. is_master == FALSE is a slave codec
+ * register addressed over the SoundWire command FIFO (CHANNEL_ENABLE / SAMPLE_CONTROL_1 /
+ * OFFSET_CONTROL_1 / OFFSET_CONTROL_2 / LANE_CONTROL, 16-bit address, 8-bit value);
+ * is_master == TRUE is an swr2 MMIO offset (DP_PORT_CTRL / DP_PORT_CTRL_2 / DP_PORT_HCTRL,
+ * 32-bit word). */
+typedef struct {
+    BOOL is_master;
+    UINT32 addr;
+    UINT32 value;
+} DaguWcdDpWrite;
+
+/* Complete ordered DP sequence for adc_mask on `bank`: every unique slave port's five SWRS_DP_*
+ * writes, then every unique master port's three DP writes. The two ADCs of the dual-mic pair use
+ * disjoint slave ports (0/1) and master DPs (2/3), so neither overwrites the other. Returns the
+ * write count, or 0 when `out` is null / `max` is too small / adc_mask is invalid (out untouched). */
+UINT32 dagu_wcd938x_build_dp_writes(UINT32 adc_mask, UINT32 bank, DaguWcdDpWrite *out,
+                                    UINT32 max);
 
 #if defined(KERNEL) || defined(DAGU_AUDIO_KERNEL)
 
@@ -330,7 +402,9 @@ typedef struct {
     UINT32 slave_id_lo;
     UINT32 slave_id_hi;
     UINT8 chip_id[4];
-    UINT32 active_adc;
+    UINT32 active_adc;      /* lowest active ADC index (0..3), for the legacy audio.wcd line */
+    UINT32 active_adc_mask; /* bit n = ADC(n+1) enabled; 0x9 = ADC1 + ADC4 dual-mic pair */
+    UINT32 active_gain_code;/* WCD938X ANA_TX_CHn[4:0] gain code written to every active ADC */
     UINT32 mcp_status;
     UINT32 slv_status;
     UINT32 irq_status;
@@ -357,12 +431,19 @@ typedef struct {
 INT32 dagu_wcd938x_probe_and_init(volatile UINT8 *tx_macro_va, volatile UINT8 *lpi_tlmm_va,
                                   DaguWcdProbeState *out);
 
-/* Routes one analog mic: adc_idx 0 = ADC1/AMIC1/MICBIAS1, 1 = ADC2/AMIC2/MICBIAS2,
- * 2 = ADC3/AMIC3/MICBIAS4, 3 = ADC4/AMIC5/MICBIAS3. Sets MICBIAS1..4 to 2750 mV, enables the
- * selected bias, programs the ADC mux/mode/gain, then the slave and master data ports on the
- * inactive bank and broadcasts the bank switch. gain_db is clamped to 0..20. Enabling replaces a
- * previous mic cleanly. */
-INT32 dagu_wcd938x_enable_mic(UINT32 adc_idx, INT32 gain_db);
+/* Routes one analog mic: adc_idx 0 = ADC1/AMIC1/MICBIAS1, 1 = ADC2/INP3/AMIC3/MICBIAS4 (the
+ * stock DT routes AMIC3/AMIC4 -> MICBIAS4), 2 = ADC3/INP4/AMIC4/MICBIAS4, 3 =
+ * ADC4/INP5/AMIC5/MICBIAS3. Sets
+ * MICBIAS1..4 to 2750 mV, enables the selected bias, programs the ADC mux/mode/gain (gain_code
+ * 0..20, 0.25 dB/code; code 8 = 2.0 dB), then the slave and master data ports on the inactive
+ * bank and broadcasts the bank switch. Enabling replaces a previous mic cleanly. */
+INT32 dagu_wcd938x_enable_mic(UINT32 adc_idx, UINT32 gain_code);
+
+/* Concurrent multi-ADC enable: adc_mask bit n = ADC(n+1). Used by the HAL dual-mic capture
+ * (0x9 = ADC1/AMIC1 + ADC4/AMIC5). Programs both biases, both ADC paths, and the merged
+ * slave/master DP ports in one bank switch so neither channel is disabled by the other.
+ * Replaces any previously enabled set cleanly. */
+INT32 dagu_wcd938x_enable_mics(UINT32 adc_mask, UINT32 gain_code);
 
 /* Stops the TX data port (channel enable 0 + bank switch), then powers the ADC and its MICBIAS
  * down. No-op when no mic is enabled. */

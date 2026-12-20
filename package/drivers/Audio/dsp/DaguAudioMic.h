@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Phase E/F on dagu (Xiaomi Pad 6, SM8250-AC): the WCD938x analog microphone path -- four
- * on-board AMICs -> ADC1..4 -> SoundWire v1.5 `swr2 @ 0x03230000` -> Bolero TX macro DEC0 -- and
- * the diagnostic `audio.mic` capture that proves it end to end.
+ * on-board AMICs -> ADC1..4 -> SoundWire v1.5 `swr2 @ 0x03230000` -> Bolero TX macro DEC0/DEC1 --
+ * the native 2ch HAL capture and the single-mic `audio.mic` diagnostic.
  *
  * What this unit owns
  * -------------------
@@ -9,18 +9,25 @@
  *     -> Q6ASM session 2 / stream 1 (OPEN_READ_V3, MEM_MAP, ENC_CFG_PCM_V2, RUN_V2, READ_V2 x N,
  *        one READ_DONE_V2 event per 10 ms period)
  *       -> Q6ADM COPP (DEVICE_OPEN_V5 LIVE_REC, MATRIX_MAP_V5 session 2 -> COPP)
- *         -> Q6AFE port 0xB037 (TX_CODEC_DMA_TX_3, CODEC_DMA_CONFIG 48 kHz / 16-bit / 1 ch,
- *            active channel mask 1 << 2, DEVICE_START)
- *           -> Bolero TX macro DEC0: ADC_MUX0_CFG1 = SWR_MIC, ADC_MUX0_CFG0 = smic_mux_text[n]
- *              TX2_PATH_CFG0 = AMIC (ADC_DMIC_SEL = 0, 75 Hz HPF), +12 dB
- *             -> TX SoundWire master `swr2 @ 0x03230000` (frame 50 x 16, DP ports 2/3)
- *               -> WCD938x TX slave: ADC(adc_idx + 1), MICBIAS1..4 at 2750 mV, AMIC1..3/5 in
+ *         -> Q6AFE port 0xB037 (TX_CODEC_DMA_TX_3, CODEC_DMA_CONFIG 48 kHz / 16-bit)
+ *            HAL capture: 2 ch / active channel mask 0x03 (DEC0 + DEC1)
+ *            `audio.mic` debug: 1 ch / active channel mask 0x01 (DEC0 only)
+ *           -> Bolero TX macro DEC0/DEC1: ADC_MUXn_CFG1 = SWR_MIC,
+ *              ADC_MUXn_CFG0 = smic_mux_text[adc + 1], TX_PATH_CFG0 = AMIC
+ *              (ADC_DMIC_SEL = 0, 75 Hz HPF), TX_VOL_CTL = 0x00 (0 dB)
+ *             -> TX SoundWire master `swr2 @ 0x03230000` (frame 50 x 16, master DP2/DP3)
+ *               -> WCD938x TX slave: MICBIAS1..4 at 2750 mV, analog gain code 8 (2.0 dB)
  *                 -> the four on-board analog MEMS capsules.
+ *
+ * HAL capture channel order (J120 native dual mic, DaguAudioAbi.h):
+ *   ch0 = Top/AMIC5: WCD ADC4 (INP5), MICBIAS3, SWR ADC3 -> Bolero DEC0
+ *   ch1 = Main/AMIC1: WCD ADC1 (INP1), MICBIAS1, SWR ADC0 -> Bolero DEC1
+ * `audio.mic <0..3> <ms>` still selects one codec ADC into DEC0 for single-microphone calibration.
  *
  * The board has no Bolero digital microphones: the four capsules are analog and reach the TX macro
  * through the codec. `DaguSwrWcd` (package/Audio/dsp/DaguSwrWcd.cpp) owns everything from the LPI
  * pads GPIO 0/1/2 (`tx_swr_clk` / `tx_swr_data1` / `tx_swr_data2`) down to the codec's ADC, so this
- * unit only chooses which ADC DEC0 listens to. The LPI GPIO 6/7/8/9 DMIC pads are left untouched
+ * unit only chooses which ADC each Bolero decimator listens to. The LPI GPIO 6/7/8/9 DMIC pads are left untouched
  * (empty copper), and the DMIC register encodings below stay because the host tests pin them and
  * another board may wire the pads.
  *
@@ -81,10 +88,11 @@
 extern "C" {
 #endif
 
-/* ---- capture geometry (the reference board's 10 ms period, one 16-bit mono channel) ----
+/* ---- single-mic diagnostic capture geometry (`audio.mic`): 10 ms, one 16-bit mono channel ----
  * 48 kHz / 100 = 480 frames per 10 ms, x 1 channel x 2 bytes = 960 bytes per DMA slot.
  * Eight slots rotate in the 32 KiB temporary buffer; four reads stay in flight. 200 periods =
- * the 2.0 s default diagnostic capture. */
+ * the 2.0 s default diagnostic capture. The HAL 2ch path lives in DaguAudioStream.cpp and uses
+ * 1920-byte periods (480 frames x 2 ch x 2 B). */
 #define DAGU_AUDIO_MIC_DMA_BYTES       0x8000u  /* 32 KiB physically contiguous, < 4 GiB */
 #define DAGU_AUDIO_MIC_PERIOD_MS       10u
 #define DAGU_AUDIO_MIC_SLOT_BYTES      960u     /* 480 frames x 1 ch x 16 bit */
@@ -134,7 +142,7 @@ enum {
     DaguAudioMicStageSwrWcd = 6,      /* LPI GPIO 0/1/2, swr2 master, WCD938x probe+init */
     DaguAudioMicStageVaMacro = 7,     /* VA macro FSGEN + DMIC0/1 2.4 MHz clocks */
     DaguAudioMicStageTxMacro = 8,     /* TX macro MCLK + FS counter */
-    DaguAudioMicStageDmic = 9,        /* DEC0 -> SWR_MIC(ADCn), AMIC cfg, +12 dB */
+    DaguAudioMicStageDmic = 9,        /* DEC0/DEC1 -> SWR_MIC(ADCn), AMIC cfg, 0 dB */
     DaguAudioMicStageCdcCfg = 10,    /* AFE CODEC_DMA_CONFIG on port 0xB037 */
     DaguAudioMicStageStart = 11,     /* AFE DEVICE_START */
     DaguAudioMicStageAdmOpen = 12,   /* ADM DEVICE_OPEN_V5 (LIVE_REC) */
@@ -171,6 +179,12 @@ UINT32 dagu_bolero_tx_path_ctl_value(UINT32 prev, BOOL clk_en, BOOL mute);
  * (ADC_MODE = default). 0xA0 is the resulting fixed part. */
 UINT32 dagu_bolero_tx_path_cfg0_update(UINT32 prev);
 
+/* CDC_TXx_TX_VOL_CTL: signed 8-bit 1 dB/code digital gain (0x00 = 0 dB, 0x0C = +12 dB, 0xAC =
+ * -84 dB, the value the vendor's mute helper writes). Clamped to [-128, +127]. The stock dagu
+ * endfire capture paths leave TX_DEC0/1 Volume at 84 = 0 dB; the +12 dB the driver used to
+ * hard-code is what amplified the codec noise floor 4x. */
+UINT32 dagu_bolero_tx_vol_ctl_value(INT32 gain_db);
+
 /* ---- the SWR_MIC side of the same two registers (the path `audio.mic` actually drives) --------
  *
  * DEC0 can listen to either the four Bolero DMIC pads or the WCD938x over `swr2`. The three helpers
@@ -206,6 +220,19 @@ UINT32 dagu_bolero_tx_mux_offset(UINT32 dec_idx);
  * 0..3 window the DMIC path used, now naming WCD938x ADC1..ADC4. */
 UINT32 dagu_audio_mic_clamp_dmic(UINT32 idx);
 
+/* ---- native dual-mic HAL capture (2ch, J120 order) ---------------------------------------- */
+#define DAGU_AUDIO_MIC_DUAL_ADC_TOP    3u   /* AMIC5: WCD ADC4 (INP5), MICBIAS3, SWR ADC3 */
+#define DAGU_AUDIO_MIC_DUAL_ADC_MAIN   0u   /* AMIC1: WCD ADC1 (INP1), MICBIAS1, SWR ADC0 */
+#define DAGU_AUDIO_MIC_DUAL_ADC_MASK   ((1u << DAGU_AUDIO_MIC_DUAL_ADC_TOP) | \
+                                        (1u << DAGU_AUDIO_MIC_DUAL_ADC_MAIN))
+/* WCD938x analog gain codes are 0.25 dB/code; code 8 is the vendor endfire 2.0 dB. */
+#define DAGU_AUDIO_MIC_DUAL_GAIN_CODE  8u
+#define DAGU_AUDIO_MIC_DUAL_DECIMATORS 2u
+
+/* Which codec ADC (0..3) the dual-mic pair routes into Bolero DEC `dec_idx`:
+ * DEC0 -> ADC3 (AMIC5/Top, ch0), DEC1 -> ADC0 (AMIC1/Main, ch1). 0xFF for any other decimator. */
+UINT32 dagu_audio_mic_dual_adc_for_dec(UINT32 dec_idx);
+
 /* ---- sample statistics (pure: the capture loop feeds every 10 ms period through this) ---- */
 typedef struct {
     UINT32 samples;   /* total 16-bit samples accumulated */
@@ -230,14 +257,17 @@ VOID dagu_audio_mic_stats_accumulate(DaguAudioMicSampleStats *st, const INT16 *p
 /* The module's cached hardware state. `stage` is the DaguAudioMicStage* the last setup reached
  * (negated on failure), the two handles are the ADSP's opaque LPASS vote clients. */
 typedef struct {
-    BOOL ready;               /* macros configured, swr2 + WCD938x up, DEC0 routed + unmuted */
+    BOOL ready;               /* macros configured, swr2 + WCD938x up, at least one DEC routed */
     INT32 stage;              /* DaguAudioMicStage*, negated when that step failed */
     INT32 last_rc;            /* 0 or the last failure of setup/select */
-    UINT32 dmic_idx;          /* ADC (0..3 = WCD938x ADC1..4) currently routed into DEC0 */
+    UINT32 dmic_idx;          /* single-mic DEC0 ADC (0..3); for dual, the DEC0/Top ADC (3) */
     UINT32 va_core_id;        /* VA macro CORE_ID_0..2, packed 0x00ID0ID1ID2 */
     UINT32 clk_mask;          /* bit i = clock i at 19.2 MHz, bit i+4 = it fell back to 9.6 MHz */
     UINT32 macro_vote_handle; /* AFE LPASS HW VOTE client handle for MACRO_BLOCK */
     UINT32 dcodec_vote_handle;/* ... for DCODEC_BLOCK */
+    BOOL dual;                /* TRUE while DEC0+DEC1 hold the 2ch pair (ch0=AMIC5, ch1=AMIC1) */
+    UINT32 adc_mask;          /* bit n = WCD ADC(n+1) enabled; 0x9 for the dual-mic pair */
+    UINT32 gain_code;         /* WCD938x analog gain code (8 = 2.0 dB) */
 } DaguAudioMicHwState;
 
 /* One diagnostic capture (`audio.mic`): `rc` is the DaguAudioMic* code, `stats` is what the
@@ -265,7 +295,14 @@ typedef struct {
  * `audio.wcd`. */
 INT32 dagu_audio_mic_hw_setup(UINT32 dmic_idx);
 
-/* Selects WCD938x ADC 0..3 into DEC0 (clamped), setting the hardware up on the first call. */
+/* Native HAL capture: brings the same macros/codec up if needed, then enables both WCD938x
+ * ADCs at once (ADC4/AMIC5 + ADC1/AMIC1, MICBIAS3+MICBIAS1, gain code 8 = 2.0 dB) and routes
+ * SWR ADC3 -> DEC0 (ch0 Top) and SWR ADC0 -> DEC1 (ch1 Main), 0 dB digital, both unmuted.
+ * Idempotent; replaces a previous single-mic selection instead of inheriting it. */
+INT32 dagu_audio_mic_hw_setup_dual(VOID);
+
+/* Selects WCD938x ADC 0..3 into DEC0 (clamped), setting the hardware up on the first call.
+ * This is the `audio.mic` single-microphone diagnostic and always returns to 1ch DEC0 mode. */
 INT32 dagu_audio_mic_select_dmic(UINT32 dmic_idx);
 
 /* TRUE once the macros are configured, the WCD938x is up and DEC0 is live. */

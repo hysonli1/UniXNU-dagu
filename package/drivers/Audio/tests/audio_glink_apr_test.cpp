@@ -639,6 +639,14 @@ static void test_dmic_capture_builders(void)
     CHECK(DAGU_AUDIO_MIC_DMIC_COUNT == 4u);
     CHECK(DAGU_AUDIO_MIC_SAMPLE_RATE == 48000u && DAGU_AUDIO_MIC_BITS == 16u &&
           DAGU_AUDIO_MIC_CHANNELS == 1u);
+    /* ABI v2: the HAL capture publishes 2 channels (ch0 Top/AMIC5, ch1 Main/AMIC1); the
+     * single-mic `audio.mic` diagnostic stays 1ch. */
+    CHECK(DAGU_AUDIO_IN_CHANNELS == 2u);
+    CHECK(DAGU_AUDIO_CAP_CHANNELS == DAGU_AUDIO_IN_CHANNELS);
+    CHECK(DAGU_AUDIO_CAP_CHANNELS == 2u);
+    CHECK(DAGU_AUDIO_OUT_RING_CHANNELS == DAGU_AUDIO_OUT_CHANNELS);
+    CHECK(DAGU_AUDIO_OUT_RING_CHANNELS == 4u);
+    CHECK(DAGU_AUDIO_TDM_SLOTS == 4u);
 
     SECTION("Q6AFE CODEC_DMA TX config (AFE_PARAM_CODEC_DMA_CONFIG 0x102B8)");
 
@@ -665,6 +673,16 @@ static void test_dmic_capture_builders(void)
     CHECK(rd16(pkt + 62) == 0xFu);             /* default mask = low 4 bits */
     CHECK(dagu_apr_parse(pkt, len, &msg) == 0);
     CHECK(msg.opcode == DAGU_AFE_CMD_SET_PARAM_V2 && msg.payload_size == 44u);
+
+    /* The HAL 2ch capture config: 2 ch with DEC0+DEC1 selected (active mask 0x03, 1920 B per
+     * 10 ms period at 48 kHz / 16-bit). */
+    len = dagu_q6afe_build_cdc_dma_cfg(pkt, sizeof pkt, 0x43u, DAGU_AFE_PORT_TX_CODEC_DMA_TX_3,
+                                       DAGU_AUDIO_MIC_SAMPLE_RATE, DAGU_AUDIO_MIC_BITS,
+                                       DAGU_AUDIO_CAP_CHANNELS, 0x03u);
+    CHECK(len == 64u && rd16(pkt + 20) == 0xB037u);
+    CHECK(rd16(pkt + 60) == 2u);   /* num_channels */
+    CHECK(rd16(pkt + 62) == 0x03u); /* active_ch_mask DEC0 + DEC1 */
+    CHECK(DAGU_AUDIO_PERIOD_FRAMES * DAGU_AUDIO_CAP_CHANNELS * 2u == 1920u);
 
     /* Explicit mask and the VA macro port travel verbatim. */
     len = dagu_q6afe_build_cdc_dma_cfg(pkt, sizeof pkt, 0x42u, DAGU_AFE_PORT_VA_CODEC_DMA_TX_0,

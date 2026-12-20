@@ -21,6 +21,8 @@
  *      TX_PATH_CFG0 with ADC_DMIC_SEL = 0. The v18d off-by-one bug lived here.
  *   6. The DMIC index clamp (0..3, anything else 0).
  *   7. The capture geometry: 32 KiB / eight 960-byte slots / four in flight / 48 kHz x 10 ms.
+ *   7b. The native dual-mic order: ch0 Top = SWR ADC3 (AMIC5) -> DEC0, ch1 Main = SWR ADC0
+ *       (AMIC1) -> DEC1, and TX_VOL_CTL 0x00 = 0 dB (the +12 dB bug).
  *   8. DaguAudioMicSampleStats: the empty state, digital silence, both full-scale endpoints
  *      (-32768 is the one that overflows a naive INT16 negation), a mixed waveform, multi-chunk
  *      accumulation against one pass, and the null/zero-count guards.
@@ -314,6 +316,46 @@ static void test_clamp(void)
     CHECK(dagu_audio_mic_clamp_dmic(0xFFFFFFFFu) == 0u);
 }
 
+static void test_dual_and_gain(void)
+{
+    SECTION("dual-mic channel order + TX_VOL_CTL 0 dB (ABI v2 native 2ch)");
+
+    /* HAL channel order: ch0 Top = WCD ADC4/SWR ADC3 -> Bolero DEC0, ch1 Main = WCD ADC1/
+     * SWR ADC0 -> Bolero DEC1. The WCD route table in DaguSwrWcd maps ADC1 = 0, ADC4 = 3. */
+    CHECK(DAGU_AUDIO_MIC_DUAL_ADC_TOP == 3u);
+    CHECK(DAGU_AUDIO_MIC_DUAL_ADC_MAIN == 0u);
+    CHECK(DAGU_AUDIO_MIC_DUAL_ADC_MASK == 0x9u);
+    CHECK(DAGU_AUDIO_MIC_DUAL_GAIN_CODE == 8u);
+    CHECK(DAGU_AUDIO_MIC_DUAL_DECIMATORS == 2u);
+
+    CHECK(dagu_audio_mic_dual_adc_for_dec(0u) == 3u); /* DEC0 -> SWR ADC3 = AMIC5/Top */
+    CHECK(dagu_audio_mic_dual_adc_for_dec(1u) == 0u); /* DEC1 -> SWR ADC0 = AMIC1/Main */
+    CHECK(dagu_audio_mic_dual_adc_for_dec(2u) == 0xFFu);
+    CHECK(dagu_audio_mic_dual_adc_for_dec(0xFFFFFFFFu) == 0xFFu);
+
+    /* The one-based smic_mux_text field the driver writes for that pair: 1..4 = ADC0..ADC3.
+     * DEC0 writes 4 (SWR ADC3/AMIC5), DEC1 writes 1 (SWR ADC0/AMIC1). */
+    CHECK(dagu_bolero_tx_mux_cfg0_swr_mic(0u, DAGU_AUDIO_MIC_DUAL_ADC_TOP) == 0x4u);
+    CHECK(dagu_bolero_tx_mux_cfg0_swr_mic(0u, DAGU_AUDIO_MIC_DUAL_ADC_MAIN) == 0x1u);
+
+    /* DEC1 lives at 0x0480 with its mux at 0x0108, so the two routes never alias DEC0. */
+    CHECK(dagu_bolero_tx_dec_offset(0u) == 0x0400u);
+    CHECK(dagu_bolero_tx_dec_offset(1u) == 0x0480u);
+    CHECK(dagu_bolero_tx_mux_offset(0u) == 0x0100u);
+    CHECK(dagu_bolero_tx_mux_offset(1u) == 0x0108u);
+
+    /* TX_VOL_CTL is signed 1 dB/code: 0x00 = 0 dB (the stock endfire value, TX_DEC Volume 84),
+     * 0x0C = +12 dB (the noise-floor bug), 0xAC = -84 dB (the vendor mute helper). */
+    CHECK(dagu_bolero_tx_vol_ctl_value(0) == 0x00u);
+    CHECK(dagu_bolero_tx_vol_ctl_value(12) == 0x0Cu);
+    CHECK(dagu_bolero_tx_vol_ctl_value(-84) == 0xACu);
+    CHECK(dagu_bolero_tx_vol_ctl_value(127) == 0x7Fu);
+    CHECK(dagu_bolero_tx_vol_ctl_value(-128) == 0x80u);
+    CHECK(dagu_bolero_tx_vol_ctl_value(1000) == 0x7Fu);
+    CHECK(dagu_bolero_tx_vol_ctl_value(-1000) == 0x80u);
+    CHECK(dagu_bolero_tx_vol_ctl_value(0) != 0x0Cu);
+}
+
 static void test_geometry(void)
 {
     SECTION("capture geometry");
@@ -511,6 +553,7 @@ int main(void)
     test_lpi_pads();
     test_offsets();
     test_clamp();
+    test_dual_and_gain();
     test_geometry();
     test_stats_init();
     test_stats_silence();

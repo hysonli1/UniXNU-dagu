@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Phase E/F on dagu (Xiaomi Pad 6, SM8250-AC): the WCD938x analog microphone path
- * (`swr2 @ 0x03230000` -> Bolero TX macro DEC0) and the diagnostic `audio.mic` capture.
+ * (`swr2 @ 0x03230000` -> Bolero TX macro DEC0/DEC1), the native 2ch HAL capture and the
+ * single-microphone `audio.mic` diagnostic.
  * DaguAudioMic.h is the map (signal chain, register table, why there is no PMIC
  * DMIC_EN/DMIC_SEL here); this file is the code.
  *
@@ -18,11 +19,13 @@
  *   8. `swr2` + WCD938x                 DaguSwrWcd: LPI GPIO 0/1/2, master init, enumeration,
  *                                       chip ID and the 21-step codec init. GPIO 6/7/8/9 are NOT
  *                                       driven: the DMIC copper on this board is empty
- *   9. DEC0 -> SWR_MIC(ADCn)            codec ADCn channel (MICBIASn 2750 mV, +20 dB), then
- *                                       ADC_MUX2_CFG1 = SWR_MIC, CFG0 = SWR_MICn, AMIC path
- *                                       cfg (ADC_DMIC_SEL = 0, 75 Hz HPF), +12 dB, 100 ms,
- *                                       unmute
- * Capture (`audio.mic`), 2 s default:
+ *   9. DEC0/DEC1 -> SWR_MIC(ADCn)       single debug: ADCn (MICBIASn 2750 mV, code 8 = 2.0 dB)
+ *                                       -> DEC0; HAL dual: ADC4/AMIC5 (MICBIAS3) -> DEC0 (ch0 Top)
+ *                                       + ADC1/AMIC1 (MICBIAS1) -> DEC1 (ch1 Main). Both:
+ *                                       ADC_MUXn_CFG1 = SWR_MIC, CFG0 = SWR_MICn, AMIC path
+ *                                       cfg (ADC_DMIC_SEL = 0, 75 Hz HPF), TX_VOL_CTL = 0 dB,
+ *                                       100 ms, unmute
+ * Capture (`audio.mic`, single ADC, 2 s default; the HAL's 2ch path is DaguAudioStream.cpp):
  *
  *   10. CODEC_DMA_CONFIG                port 0xB037 / 48 kHz / 16 bit / 1 ch / mask 1 << 2
  *   11. DEVICE_START
@@ -85,6 +88,17 @@ UINT32 dagu_bolero_tx_path_cfg0_update(UINT32 prev)
     /* CDC_TX2_TX_PATH_CFG0: bit 7 ADC_DMIC_SEL = 1, bits 6:5 HPF = 1 (75 Hz), bits 2:1
      * ADC_MODE = 0. 0xA0 is the fixed part; 0xE6 is everything this function owns. */
     return (prev & ~0xE6u) | 0xA0u;
+}
+
+UINT32 dagu_bolero_tx_vol_ctl_value(INT32 gain_db)
+{
+    /* CDC_TXx_TX_VOL_CTL is a signed 8-bit 1 dB/code gain: 0x00 = 0 dB, 0x0C = +12 dB (the
+     * noise-floor bug), 0xAC = -84 dB (what the vendor mute helper writes). Clamp rather than
+     * wrap so a bad call can never turn a mute into +124 dB. */
+    INT32 db = gain_db;
+    if (db < -128) db = -128;
+    if (db > 127) db = 127;
+    return (UINT32)(UINT8)db;
 }
 
 UINT32 dagu_bolero_tx_mux_cfg1_swr_mic(UINT32 prev)
@@ -151,6 +165,18 @@ UINT32 dagu_audio_mic_clamp_dmic(UINT32 idx)
     /* DAGU_AUDIO_MIC_DMIC_COUNT is 4; anything else falls back to DMIC0, exactly like the
      * reference's `if (dmicIdx > 3u) dmicIdx = 0u;`. */
     return (idx > 3u) ? 0u : idx;
+}
+
+UINT32 dagu_audio_mic_dual_adc_for_dec(UINT32 dec_idx)
+{
+    /* HAL channel order -- ch0 Top is DEC0 and listens to SWR ADC3 (WCD ADC4/INP5/AMIC5);
+     * ch1 Main is DEC1 and listens to SWR ADC0 (WCD ADC1/INP1/AMIC1).
+     * This ch0=Top(AMIC5/DEC0), ch1=Main(AMIC1/DEC1) order is deliberately aligned with Apple
+     * J120 AUBeam2 (bit0=top, bit1=back). It is the reverse of Android's handset-dmic-endfire
+     * order; that reversal is intentional, not a channel swap bug. */
+    if (dec_idx == 0u) return DAGU_AUDIO_MIC_DUAL_ADC_TOP;
+    if (dec_idx == 1u) return DAGU_AUDIO_MIC_DUAL_ADC_MAIN;
+    return 0xFFu;
 }
 
 VOID dagu_audio_mic_stats_init(DaguAudioMicSampleStats *st)
@@ -229,14 +255,14 @@ constexpr UINT32 kStatusTransport = 0xFFFFFFFFu;
 constexpr UINT32 kStatusForeign = 0xFFFFFFFEu;
 
 /* Bolero fields this unit writes verbatim. */
-constexpr UINT32 kVolCtlPlus12dB = 0x0Cu;     /* CDC_TX2_TX_VOL_CTL, +12 dB digital gain */
 constexpr UINT32 kFsClkEnable = 0x03u;        /* FS_CNT_CONTROL: ENABLE | CLEAR */
 constexpr UINT32 kFsReleaseClear = ~0x02u;    /* ... then release CLEAR with ENABLE still set */
+constexpr INT32 kTxDigitalGainDb = 0;         /* TX_DECn Volume = 84 -> register 0x00 = 0 dB */
 
-/* The WCD938x side of one select. 20 dB is the top of the codec's ADC gain range
- * (DAGU_WCD938X_ADC_GAIN_MAX_DB) and the value the vendor's kona machine driver uses for the
- * built-in AMICs; 100 ms is tx-macro.c:46's analog-mic settle before the decimator is unmuted. */
-constexpr INT32 kWcdMicGainDb = 20;
+/* The WCD938x side of one select. The codec's ADC gain is 0.25 dB per code: code 8 is the vendor
+ * handset-dmic-endfire/speaker-dmic-endfire value, 2.0 dB (NOT the old "20 dB" code 20). 100 ms is
+ * tx-macro.c:46's analog-mic settle before the decimator is unmuted. */
+constexpr UINT32 kWcdMicGainCode = 8u;
 constexpr UINT32 kAmicSettleMs = 100u;
 
 /* VA macro register offsets (lpass-va-macro.h). */
@@ -359,9 +385,9 @@ Window gTxMacro = {};
 
 DaguAudioMicHwState gHw = {};
 
-/* The ADC whose WCD938x channel is live, so re-selecting the same index does not re-run the whole
- * codec program; 0xFFFFFFFF means "nothing enabled yet" (ADC0 is a legal, enabled state). */
-UINT32 gWcdMicAdc = 0xFFFFFFFFu;
+/* The ADC bitmask currently live on the WCD938x, so re-selecting the same set does not re-run
+ * the whole codec program; 0xFFFFFFFF means "nothing enabled yet" (bit 0 is a legal state). */
+UINT32 gWcdMicMask = 0xFFFFFFFFu;
 DaguAudioMicTestResult gLast = {};
 
 IOLock *gMicLock = nullptr;
@@ -626,70 +652,69 @@ VOID configTxMacroLocked(VOID)
     wr32(gTxMacro.va, kTxFsCntControl, rd32(gTxMacro.va, kTxFsCntControl) | 0x01u);
 }
 
-/* Step 9a: the codec half of one select -- MICBIASn at 2750 mV, ADCn mux/mode/gain and the TX
- * data port, all over `swr2` (DaguSwrWcd). gWcdMicAdc caches the live channel so re-selecting the
- * same ADC does not re-run the whole codec program; dagu_wcd938x_enable_mic() replaces a
- * previously enabled channel cleanly on its own. */
-INT32 wcdMicLocked(UINT32 adc_idx)
+/* Step 9a: the codec half of a select -- MICBIASn at 2750 mV, ADCn mux/mode/gain and the TX
+ * data ports, all over `swr2` (DaguSwrWcd). gWcdMicMask caches the live ADC set so re-selecting
+ * the same set does not re-run the codec program; dagu_wcd938x_enable_mics() replaces a
+ * previously enabled set cleanly on its own. */
+INT32 wcdMicLocked(UINT32 adc_mask)
 {
-    if (adc_idx == gWcdMicAdc) return DaguAudioMicOk;
+    if (adc_mask == gWcdMicMask) return DaguAudioMicOk;
 
-    const INT32 rc = dagu_wcd938x_enable_mic(adc_idx, kWcdMicGainDb);
+    const INT32 rc = dagu_wcd938x_enable_mics(adc_mask, kWcdMicGainCode);
     if (rc != DaguWcdOk) {
         DaguWcdProbeState wcd = {};
-        gWcdMicAdc = 0xFFFFFFFFu;
+        gWcdMicMask = 0xFFFFFFFFu;
         dagu_wcd938x_get_state(&wcd);
         LOG_ERROR(TAG_AUDIO, AUDIO_DMIC,
-                  "mic: wcd adc=%u rc=%d stage=%d probed=%u chip=%02x%02x%02x%02x\n",
-                  (unsigned)adc_idx, (int)rc, (int)wcd.last_stage, wcd.probed ? 1u : 0u,
+                  "mic: wcd adc_mask=0x%x rc=%d stage=%d probed=%u chip=%02x%02x%02x%02x\n",
+                  (unsigned)adc_mask, (int)rc, (int)wcd.last_stage, wcd.probed ? 1u : 0u,
                   wcd.chip_id[0], wcd.chip_id[1], wcd.chip_id[2], wcd.chip_id[3]);
         return DaguAudioMicCodec;
     }
 
-    gWcdMicAdc = adc_idx;
-    LOG_DEBUG(TAG_AUDIO, AUDIO_DMIC, "mic: wcd adc=%u gain=%d dB enabled\n", (unsigned)adc_idx,
-              (int)kWcdMicGainDb);
+    gWcdMicMask = adc_mask;
+    LOG_DEBUG(TAG_AUDIO, AUDIO_DMIC,
+              "mic: wcd adc_mask=0x%x gain_code=%u (%d.%02d dB) enabled\n", (unsigned)adc_mask,
+              (unsigned)kWcdMicGainCode,
+              (int)(dagu_wcd938x_adc_gain_mdb(kWcdMicGainCode) / 1000),
+              (int)((dagu_wcd938x_adc_gain_mdb(kWcdMicGainCode) % 1000) / 10));
     return DaguAudioMicOk;
 }
 
-/* Step 9b: point DEC0 at that ADC over the TX SoundWire port instead of the Bolero DMIC pads --
- * mute, SWR_MIC in ADC_MUX2_CFG1, SWR_MICn in ADC_MUX2_CFG0, the AMIC TX2 path config (no
- * ADC_DMIC_SEL, 75 Hz HPF), clock on muted, HPF zero-gate toggle (2 ms + 6 ms per
- * lpass-tx-macro.c), +12 dB, the 100 ms analog settle, unmute. The order matters: writing the mux
- * while the decimator is live pops. */
-INT32 selectDmicLocked(UINT32 dmic_idx)
+/* Mute one Bolero decimator before touching any of its routing registers. */
+VOID muteDecLocked(UINT32 dec_idx)
 {
-    if (!gTxMacro.va) return DaguAudioMicMap;
+    const UINT32 dec = dagu_bolero_tx_dec_offset(dec_idx);
+    volatile UINT8 *base = gTxMacro.va;
+    wr32(base, dec + kDecPathCtl, dagu_bolero_tx_path_ctl_value(rd32(base, dec), false, true));
+}
 
-    dmic_idx = dagu_audio_mic_clamp_dmic(dmic_idx);
-
-    const UINT32 dec = dagu_bolero_tx_dec_offset(DAGU_BOLERO_DECIMATOR);
-    const UINT32 mux = dagu_bolero_tx_mux_offset(DAGU_BOLERO_DECIMATOR);
+/* Point DECn at SWR_MIC(adc_idx): SWR_MIC in ADC_MUXn_CFG1, smic_mux_text[adc+1] in
+ * ADC_MUXn_CFG0 (1-based: 1..4 == the codec's ADC1..4), the AMIC path cfg (ADC_DMIC_SEL = 0,
+ * 75 Hz HPF), clock on muted, the vendor 2 -> 1 HPF zero-gate toggle (2 ms + 6 ms), and TX_VOL_CTL
+ * at 0 dB. The caller has already muted this decimator and unmutes it after the analog settle. */
+INT32 programDecMuxPathLocked(UINT32 dec_idx, UINT32 adc_idx)
+{
+    const UINT32 dec = dagu_bolero_tx_dec_offset(dec_idx);
+    const UINT32 mux = dagu_bolero_tx_mux_offset(dec_idx);
     volatile UINT8 *base = gTxMacro.va;
 
-    /* 1. mute DEC0 so the routing below cannot pop. */
-    wr32(base, dec + kDecPathCtl, dagu_bolero_tx_path_ctl_value(rd32(base, dec), false, true));
-
-    /* 2. the codec channel must be live before the master's mux points at it. */
-    const INT32 codec = wcdMicLocked(dmic_idx);
-    if (codec != DaguAudioMicOk) return codec;
-
-    /* 3. ADC_MUX2_CFG1: SWR_MIC (0b01) instead of MSM_DMIC. */
+    /* ADC_MUXn_CFG1: SWR_MIC (0b01) instead of MSM_DMIC. */
     wr32(base, mux + kMuxCfg1Offset,
          dagu_bolero_tx_mux_cfg1_swr_mic(rd32(base, mux + kMuxCfg1Offset)));
 
-    /* 4. ADC_MUXn_CFG0: smic_mux_text[adc_idx + 1], i.e. ADC0..ADC3 == the codec's ADC1..4.
-     *    The field is 1-based; 0 means ZERO (no input). */
-    wr32(base, mux, dagu_bolero_tx_mux_cfg0_swr_mic(rd32(base, mux), dmic_idx));
+    /* ADC_MUXn_CFG0: smic_mux_text[adc_idx + 1], i.e. ADC0..ADC3 == the codec's ADC1..4.
+     * The field is 1-based; 0 means ZERO (no input). */
+    wr32(base, mux, dagu_bolero_tx_mux_cfg0_swr_mic(rd32(base, mux), adc_idx));
 
-    /* 5. TX2 path: AMIC (ADC_DMIC_SEL = 0) with the 75 Hz HPF. */
+    /* AMIC path: ADC_DMIC_SEL = 0 with the 75 Hz HPF. */
     wr32(base, dec + kDecPathCfg0,
          dagu_bolero_tx_path_cfg0_amic(rd32(base, dec + kDecPathCfg0)));
 
-    /* 6. clock on, still muted. */
+    /* clock on, still muted. */
     wr32(base, dec + kDecPathCtl, dagu_bolero_tx_path_ctl_value(rd32(base, dec), true, true));
 
-    /* 7. HPF zero-gate, the vendor's 2 -> 1 toggle (tx-macro.c:509-525 for the AMIC path and
+    /* HPF zero-gate, the vendor's 2 -> 1 toggle (tx-macro.c:509-525 for the AMIC path and
      * :1076-1091 for the DMIC one). Both do `update_bits(SEC2, 0x03, 0x02)`, wait one gate period
      * for the sample rate, then `update_bits(SEC2, 0x03, 0x01)`. The AMIC branch never writes
      * 0x00 in between: the gate has to pass through 0b10, or the HPF settles on a zero input and
@@ -700,26 +725,125 @@ INT32 selectDmicLocked(UINT32 dmic_idx)
     wr32(base, dec + kDecPathSec2, (rd32(base, dec + kDecPathSec2) & ~0x3u) | 0x1u);
     IOSleep(6);
 
-    /* 8. +12 dB, the analog-mic settle (tx-macro.c:46), then unmute. */
-    wr32(base, dec + kDecVolCtl, kVolCtlPlus12dB);
-    IOSleep(kAmicSettleMs);
-    wr32(base, dec + kDecPathCtl, rd32(base, dec + kDecPathCtl) & ~0x10u);
-
-    gHw.dmic_idx = dmic_idx;
-
-    LOG_DEBUG(TAG_AUDIO, AUDIO_DMIC,
-              "mic: dec%u adc=%u path_ctl=0x%x mux1=0x%x mux0=0x%x cfg0=0x%x vol=0x%x\n",
-              (unsigned)DAGU_BOLERO_DECIMATOR, (unsigned)dmic_idx,
-              (unsigned)rd32(base, dec + kDecPathCtl),
-              (unsigned)rd32(base, mux + kMuxCfg1Offset), (unsigned)rd32(base, mux),
-              (unsigned)rd32(base, dec + kDecPathCfg0), (unsigned)rd32(base, dec + kDecVolCtl));
+    /* 0 dB: the stock endfire paths leave TX_DEC0/1 Volume at 84 = 0 dB. Never +12 dB (0x0C). */
+    wr32(base, dec + kDecVolCtl, dagu_bolero_tx_vol_ctl_value(kTxDigitalGainDb));
     return DaguAudioMicOk;
 }
 
-/* Steps 1..9, caller holds the mic lock. */
-INT32 setupLocked(UINT32 dmic_idx)
+VOID unmuteDecLocked(UINT32 dec_idx)
 {
+    const UINT32 dec = dagu_bolero_tx_dec_offset(dec_idx);
+    volatile UINT8 *base = gTxMacro.va;
+    wr32(base, dec + kDecPathCtl, rd32(base, dec + kDecPathCtl) & ~0x10u);
+}
+
+/* Step 9b: single-microphone diagnostic -- one WCD938x ADC into DEC0, DEC1 muted. */
+INT32 selectDmicLocked(UINT32 dmic_idx)
+{
+    if (!gTxMacro.va) return DaguAudioMicMap;
+
     dmic_idx = dagu_audio_mic_clamp_dmic(dmic_idx);
+
+    /* Mute both decimators so switching from the dual pair cannot leave DEC1 live. */
+    muteDecLocked(0u);
+    muteDecLocked(1u);
+
+    /* Invalidate the cached route before the WCD program: if that program fails, the old
+     * "dual is already live" state must not let a later setup_dual() skip reprogramming and
+     * leave the hardware silent. */
+    gHw.dual = false;
+    gHw.adc_mask = 0u;
+    gHw.gain_code = 0u;
+
+    /* The codec channel must be live before the master's mux points at it. */
+    const INT32 codec = wcdMicLocked(1u << dmic_idx);
+    if (codec != DaguAudioMicOk) return codec;
+
+    const INT32 rc = programDecMuxPathLocked(0u, dmic_idx);
+    if (rc != DaguAudioMicOk) return rc;
+
+    IOSleep(kAmicSettleMs);
+    unmuteDecLocked(0u);
+
+    gHw.dmic_idx = dmic_idx;
+    gHw.dual = false;
+    gHw.adc_mask = 1u << dmic_idx;
+    gHw.gain_code = kWcdMicGainCode;
+
+    LOG_DEBUG(TAG_AUDIO, AUDIO_DMIC,
+              "mic: dec0 adc=%u path_ctl=0x%x mux1=0x%x mux0=0x%x cfg0=0x%x vol=0x%x\n",
+              (unsigned)dmic_idx,
+              (unsigned)rd32(gTxMacro.va,
+                             dagu_bolero_tx_dec_offset(0u) + kDecPathCtl),
+              (unsigned)rd32(gTxMacro.va,
+                             dagu_bolero_tx_mux_offset(0u) + kMuxCfg1Offset),
+              (unsigned)rd32(gTxMacro.va, dagu_bolero_tx_mux_offset(0u)),
+              (unsigned)rd32(gTxMacro.va,
+                             dagu_bolero_tx_dec_offset(0u) + kDecPathCfg0),
+              (unsigned)rd32(gTxMacro.va,
+                             dagu_bolero_tx_dec_offset(0u) + kDecVolCtl));
+    return DaguAudioMicOk;
+}
+
+/* Step 9b (dual): the native HAL 2ch pair -- ch0 Top (WCD ADC4/AMIC5) -> DEC0, ch1 Main
+ * (WCD ADC1/AMIC1) -> DEC1. ch0=Top/ch1=Main deliberately follows Apple J120 AUBeam2
+ * (bit0=top, bit1=back), the reverse of Android's endfire order. Both decimators get the same
+ * AMIC path, 75 Hz HPF, HPF gate toggle, 0 dB digital gain, one 100 ms analog settle, then an
+ * unmute together. */
+INT32 selectDualLocked(VOID)
+{
+    if (!gTxMacro.va) return DaguAudioMicMap;
+
+    muteDecLocked(0u);
+    muteDecLocked(1u);
+
+    /* Invalidate the cached route before the WCD program (same reason as the single path): a
+     * failed dual enable must not look "already dual" to the next setup_dual() call. */
+    gHw.dual = false;
+    gHw.adc_mask = 0u;
+    gHw.gain_code = 0u;
+
+    const INT32 codec = wcdMicLocked(DAGU_AUDIO_MIC_DUAL_ADC_MASK);
+    if (codec != DaguAudioMicOk) return codec;
+
+    for (UINT32 dec = 0u; dec < DAGU_AUDIO_MIC_DUAL_DECIMATORS; ++dec) {
+        const UINT32 adc = dagu_audio_mic_dual_adc_for_dec(dec);
+        if (adc == 0xFFu) return DaguAudioMicArgument;
+        const INT32 rc = programDecMuxPathLocked(dec, adc);
+        if (rc != DaguAudioMicOk) return rc;
+    }
+
+    IOSleep(kAmicSettleMs);
+    for (UINT32 dec = 0u; dec < DAGU_AUDIO_MIC_DUAL_DECIMATORS; ++dec) {
+        unmuteDecLocked(dec);
+    }
+
+    gHw.dmic_idx = DAGU_AUDIO_MIC_DUAL_ADC_TOP;
+    gHw.dual = true;
+    gHw.adc_mask = DAGU_AUDIO_MIC_DUAL_ADC_MASK;
+    gHw.gain_code = kWcdMicGainCode;
+
+    for (UINT32 dec = 0u; dec < DAGU_AUDIO_MIC_DUAL_DECIMATORS; ++dec) {
+        LOG_DEBUG(TAG_AUDIO, AUDIO_DMIC,
+                  "mic: dec%u adc=%u path_ctl=0x%x mux1=0x%x mux0=0x%x cfg0=0x%x vol=0x%x\n",
+                  (unsigned)dec, (unsigned)dagu_audio_mic_dual_adc_for_dec(dec),
+                  (unsigned)rd32(gTxMacro.va,
+                                 dagu_bolero_tx_dec_offset(dec) + kDecPathCtl),
+                  (unsigned)rd32(gTxMacro.va,
+                                 dagu_bolero_tx_mux_offset(dec) + kMuxCfg1Offset),
+                  (unsigned)rd32(gTxMacro.va, dagu_bolero_tx_mux_offset(dec)),
+                  (unsigned)rd32(gTxMacro.va,
+                                 dagu_bolero_tx_dec_offset(dec) + kDecPathCfg0),
+                  (unsigned)rd32(gTxMacro.va,
+                                 dagu_bolero_tx_dec_offset(dec) + kDecVolCtl));
+    }
+    return DaguAudioMicOk;
+}
+
+/* Steps 1..8 (link, votes, clocks, maps, VA/TX macro + swr2/WCD938x probe). Caller holds the mic
+ * lock. Returns a DaguAudioMic* rc; on failure gHw.stage is negated at the stage that stopped. */
+INT32 bringUpLocked(VOID)
+{
     INT32 rc = DaguAudioMicOk;
 
     gHw.stage = DaguAudioMicStageLink;
@@ -764,9 +888,9 @@ INT32 setupLocked(UINT32 dmic_idx)
         configTxMacroLocked();
 
         /* ---- 8. `swr2` + the WCD938x: LPI GPIO 0/1/2, master init, slave enumeration, chip ID
-         * and the codec init. DaguSwrWcd owns the pads and the codec, so it runs before DEC0 is
-         * pointed at one of its ADCs. A failure leaves the probe's own stage/rc in `audio.wcd`,
-         * and va_core_id / clk_mask are already recorded for `audio.mic status`. */
+         * and the codec init. DaguSwrWcd owns the pads and the codec, so it runs before a
+         * decimator is pointed at one of its ADCs. A failure leaves the probe's own stage/rc in
+         * `audio.wcd`, and va_core_id / clk_mask are already recorded for `audio.mic status`. */
         gHw.stage = DaguAudioMicStageSwrWcd;
         {
             DaguWcdProbeState wcd = {};
@@ -783,12 +907,6 @@ INT32 setupLocked(UINT32 dmic_idx)
                 break;
             }
         }
-
-        /* ---- 9. the codec's ADC channel, then DEC0 -> SWR_MIC(ADCn) ---- */
-        gHw.stage = DaguAudioMicStageDmic;
-        rc = wcdMicLocked(dmic_idx);
-        if (rc != DaguAudioMicOk) break;
-        rc = selectDmicLocked(dmic_idx);
     } while (0);
 
     if (rc != DaguAudioMicOk) {
@@ -798,13 +916,60 @@ INT32 setupLocked(UINT32 dmic_idx)
                  (int)gHw.stage);
         return rc;
     }
+    return DaguAudioMicOk;
+}
+
+/* Steps 1..9 for the single-microphone diagnostic. Caller holds the mic lock. */
+INT32 setupLocked(UINT32 dmic_idx)
+{
+    dmic_idx = dagu_audio_mic_clamp_dmic(dmic_idx);
+
+    INT32 rc = bringUpLocked();
+    if (rc != DaguAudioMicOk) return rc;
+
+    gHw.stage = DaguAudioMicStageDmic;
+    rc = selectDmicLocked(dmic_idx);
+    if (rc != DaguAudioMicOk) {
+        gHw.last_rc = rc;
+        gHw.stage = -gHw.stage;
+        LOG_WARN(TAG_AUDIO, AUDIO_DMIC, "mic: setup failed rc=%d stage=%d\n", (int)rc,
+                 (int)gHw.stage);
+        return rc;
+    }
 
     gHw.ready = true;
-    gHw.dmic_idx = dmic_idx;
     gHw.last_rc = 0;
     LOG_INFO(TAG_AUDIO, AUDIO_DMIC, "mic: adc%u ready va=0x%06x clks=0x%x votes=0x%x/0x%x\n",
              (unsigned)dmic_idx, (unsigned)gHw.va_core_id, (unsigned)gHw.clk_mask,
              (unsigned)gHw.macro_vote_handle, (unsigned)gHw.dcodec_vote_handle);
+    return DaguAudioMicOk;
+}
+
+/* Steps 1..9 for the native HAL dual-mic pair. Caller holds the mic lock. */
+INT32 setupDualLocked(VOID)
+{
+    INT32 rc = bringUpLocked();
+    if (rc != DaguAudioMicOk) return rc;
+
+    gHw.stage = DaguAudioMicStageDmic;
+    rc = selectDualLocked();
+    if (rc != DaguAudioMicOk) {
+        gHw.last_rc = rc;
+        gHw.stage = -gHw.stage;
+        LOG_WARN(TAG_AUDIO, AUDIO_DMIC, "mic: dual setup failed rc=%d stage=%d\n", (int)rc,
+                 (int)gHw.stage);
+        return rc;
+    }
+
+    gHw.ready = true;
+    gHw.last_rc = 0;
+    LOG_INFO(TAG_AUDIO, AUDIO_DMIC,
+             "mic: dual ready ch0=AD%u(AMIC5) ch1=AD%u(AMIC1) adc_mask=0x%x va=0x%06x "
+             "clks=0x%x votes=0x%x/0x%x\n",
+             (unsigned)DAGU_AUDIO_MIC_DUAL_ADC_TOP, (unsigned)DAGU_AUDIO_MIC_DUAL_ADC_MAIN,
+             (unsigned)DAGU_AUDIO_MIC_DUAL_ADC_MASK, (unsigned)gHw.va_core_id,
+             (unsigned)gHw.clk_mask, (unsigned)gHw.macro_vote_handle,
+             (unsigned)gHw.dcodec_vote_handle);
     return DaguAudioMicOk;
 }
 
@@ -820,7 +985,11 @@ INT32 dagu_audio_mic_hw_setup(UINT32 dmic_idx)
 
     INT32 rc;
     if (gHw.ready) {
-        rc = (dmic_idx != gHw.dmic_idx) ? selectDmicLocked(dmic_idx) : DaguAudioMicOk;
+        /* From the dual pair or a different ADC, switch to single DEC0; the exact same single
+         * selection is already live and needs no codec reprogramming. */
+        const BOOL same = (!gHw.dual && gHw.dmic_idx == dmic_idx &&
+                           gHw.adc_mask == (1u << dmic_idx));
+        rc = same ? DaguAudioMicOk : selectDmicLocked(dmic_idx);
         if (rc == DaguAudioMicOk) gHw.last_rc = 0;
         else gHw.last_rc = rc;
     } else {
@@ -831,8 +1000,35 @@ INT32 dagu_audio_mic_hw_setup(UINT32 dmic_idx)
     return rc;
 }
 
+INT32 dagu_audio_mic_hw_setup_dual(VOID)
+{
+    lockMic();
+
+    INT32 rc;
+    if (gHw.ready) {
+        const BOOL same = (gHw.dual && gHw.adc_mask == DAGU_AUDIO_MIC_DUAL_ADC_MASK);
+        rc = same ? DaguAudioMicOk : selectDualLocked();
+        if (rc == DaguAudioMicOk) gHw.last_rc = 0;
+        else gHw.last_rc = rc;
+    } else {
+        rc = setupDualLocked();
+    }
+
+    unlockMic();
+    return rc;
+}
+
 INT32 dagu_audio_mic_select_dmic(UINT32 dmic_idx)
 {
+    /* HAL 2ch capture is live: a console single-mic select would mute DEC1 and silence the
+     * recording, so refuse before touching the hardware. */
+    if (dagu_audio_stream_in_active != nullptr && dagu_audio_stream_in_active()) {
+        LOG_WARN(TAG_AUDIO, AUDIO_DMIC,
+                 "mic: stream capture active, refusing single-mic select (adc=%u)\n",
+                 (unsigned)dagu_audio_mic_clamp_dmic(dmic_idx));
+        return DaguAudioMicBusy;
+    }
+
     dmic_idx = dagu_audio_mic_clamp_dmic(dmic_idx);
     lockMic();
 

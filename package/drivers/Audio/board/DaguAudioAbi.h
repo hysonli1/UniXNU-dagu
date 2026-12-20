@@ -7,8 +7,10 @@
  *                               DaguAudioControl @ +0    (128 B, 8-byte aligned)
  *                               DaguAudioDiag    @ +2048 (440 B, 8-byte aligned)
  *                               DaguAudioTrace   @ +2560 (1028 B, 4-byte aligned)
- *   1 DAGU_AUDIO_MEM_OUT_RING : stereo S16LE output ring, 65536 frames * 2 ch * 2 B = 256 KiB
- *   2 DAGU_AUDIO_MEM_IN_RING  : mono   S16LE input  ring, 65536 frames * 1 ch * 2 B = 128 KiB
+ *   1 DAGU_AUDIO_MEM_OUT_RING : 4-ch   S16LE output ring, 65536 frames * 4 ch * 2 B = 512 KiB
+ *                               (J120 native AURotationShading order: ch0=BL, ch1=BR, ch2=TL, ch3=TR)
+ *   2 DAGU_AUDIO_MEM_IN_RING  : 2-ch   S16LE input  ring, 65536 frames * 2 ch * 2 B = 256 KiB
+ *                               (J120 native dual-mic: ch0=Top/AMIC5, ch1=Main/AMIC1)
  *                               (Phase E; Phase D kernels may leave this type unmapped and
  *                               set in_channels = 0 -- the HAL then exposes output only).
  *
@@ -34,14 +36,14 @@
 /* ---- identity ---- */
 #define DAGU_AUDIO_CLASS        "DaguAudio"
 #define DAGU_AUDIO_ABI_MAGIC    0x55414744u /* 'DGAU' in little-endian byte order */
-#define DAGU_AUDIO_ABI_VERSION  1u
+#define DAGU_AUDIO_ABI_VERSION  2u
 
 /* ---- format ---- */
 #define DAGU_AUDIO_SAMPLE_RATE  48000u
-#define DAGU_AUDIO_OUT_CHANNELS 2u
-#define DAGU_AUDIO_IN_CHANNELS  1u
+#define DAGU_AUDIO_OUT_CHANNELS 4u
+#define DAGU_AUDIO_IN_CHANNELS  2u
 #define DAGU_AUDIO_RING_FRAMES  65536u /* 65536 / 48000 = 1.365 s */
-#define DAGU_AUDIO_PERIOD_FRAMES 480u  /* 10 ms @ 48 kHz = 1920 B stereo S16LE */
+#define DAGU_AUDIO_PERIOD_FRAMES 480u  /* 10 ms @ 48 kHz: 3840 B (4ch out) / 1920 B (2ch in) */
 
 /* ---- control page memory types (IOConnectMapMemory64) ---- */
 enum {

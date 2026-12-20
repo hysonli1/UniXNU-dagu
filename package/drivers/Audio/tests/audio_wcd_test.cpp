@@ -11,13 +11,18 @@
  *   4. dagu_swrm_dp_port_ctrl_addr  SWRM_DP_PORT_CTRL_BANK(n, m).
  *   5. dagu_swcd_update_bits   snd_soc_component_update_bits() semantics.
  *   6. dagu_wcd938x_micbias_vout_code  (mv - 1000) / 50, 2750 mV -> 0x23.
- *   7. dagu_wcd938x_adc_gain_code      0..20 clamp into ANA_TX_CHn[4:0].
+ *   7. dagu_wcd938x_adc_gain_code      0.25 dB/code gain code 0..20 clamp into ANA_TX_CHn[4:0]
+ *                                      (code 8 = 2.0 dB, the vendor endfire value).
  *   8. dagu_wcd938x_chip_id_valid      DIGITAL_CHIP_ID2 == 0x0d.
  *   9. dagu_wcd938x_adc_ch_id          ADC1..ADC4 -> 0..3, sentinel 0xFF.
  *  10. dagu_wcd938x_swr_tx_clk_rate    banked 9.6/4.8/2.4/1.2/0.6 MHz nibbles.
  *  11. dagu_wcd938x_tx_ch_ctrl_reg/mask  ANA_TX_CH2/CH4 channel enable bits.
  *  12. dagu_wcd938x_amic_mux_update     TX_NEW_AMIC_MUX_CFG (INP3/INP4/INP5, HDR off).
- *  13. dagu_wcd938x_adc_route           the dagu ADC table (port/mask/master/micbias/frame).
+ *  13. dagu_wcd938x_adc_route           the dagu ADC table (port/mask/master/micbias/frame),
+ *                                      including ADC2 -> MICBIAS4 (AMIC2/3/4 on bias 4).
+ *  13b. dagu_wcd938x_adc_plan / dagu_wcd938x_build_dp_writes: the dual-mic pair (WCD ADC1 +
+ *       ADC4) merges into slave ports 0/1 and master DP2/DP3 with masks 0x1/0x2 and generates
+ *       the exact 16-write SWR DP register sequence on a bank; neither channel is clobbered.
  *  14. dagu_swrm_frame_ctrl_live/active  the live-port word must be 0x0005000F, not 0x0005010F.
  *  15. The register constants themselves, so a typo in DaguSwrWcd.h cannot pass unnoticed.
  *
@@ -199,28 +204,29 @@ static void test_micbias_vout_code(void)
 
 static void test_adc_gain_code(void)
 {
-    SECTION("ADC volume 0..20 dB clamp -> ANA_TX_CHn[4:0]");
+    SECTION("ADC volume is a 0.25 dB/code gain code (0..20 = 0..5.0 dB)");
 
-    CHECK(dagu_wcd938x_adc_gain_code(0) == 0u);
-    CHECK(dagu_wcd938x_adc_gain_code(1) == 1u);
-    CHECK(dagu_wcd938x_adc_gain_code(10) == 10u);
-    CHECK(dagu_wcd938x_adc_gain_code(20) == 20u); /* the mixer control's max */
-    CHECK(dagu_wcd938x_adc_gain_code(21) == 20u);
-    CHECK(dagu_wcd938x_adc_gain_code(-1) == 0u);
-    CHECK(dagu_wcd938x_adc_gain_code(-1000) == 0u);
-    CHECK(dagu_wcd938x_adc_gain_code(0x7FFFFFFF) == 20u);
-    CHECK(dagu_wcd938x_adc_gain_code((INT32)0x80000000u) == 0u);
+    CHECK(dagu_wcd938x_adc_gain_code(0u) == 0u);
+    CHECK(dagu_wcd938x_adc_gain_code(1u) == 1u);
+    CHECK(dagu_wcd938x_adc_gain_code(8u) == 8u);  /* vendor endfire: "ADC1/ADC4 Volume" = 8 */
+    CHECK(dagu_wcd938x_adc_gain_code(20u) == 20u); /* the mixer control's max */
+    CHECK(dagu_wcd938x_adc_gain_code(21u) == 20u);
+    CHECK(dagu_wcd938x_adc_gain_code(0xFFFFFFFFu) == 20u);
 
-    for (INT32 db = -4; db <= 24; ++db) {
-        const UINT8 code = dagu_wcd938x_adc_gain_code(db);
-        CHECK(code <= 20u);
-        if (db <= 0) {
-            CHECK(code == 0u);
-        } else if (db >= 20) {
-            CHECK(code == 20u);
-        } else {
-            CHECK(code == (UINT8)db);
-        }
+    /* The real unit: code 8 is 2.0 dB (8 x 250 milli-dB), NOT 20 dB. Max code 20 = 5.0 dB. */
+    CHECK(DAGU_WCD938X_ADC_GAIN_CODE_MAX == 20u);
+    CHECK(DAGU_WCD938X_ADC_GAIN_MDB_PER_CODE == 250);
+    CHECK(dagu_wcd938x_adc_gain_mdb(0u) == 0);
+    CHECK(dagu_wcd938x_adc_gain_mdb(8u) == 2000);
+    CHECK(dagu_wcd938x_adc_gain_mdb(20u) == 5000);
+    CHECK(dagu_wcd938x_adc_gain_mdb(21u) == 5000);
+    CHECK(dagu_wcd938x_adc_gain_mdb(0xFFFFFFFFu) == 5000);
+
+    for (UINT32 code = 0u; code <= 30u; ++code) {
+        const UINT8 clamped = dagu_wcd938x_adc_gain_code(code);
+        CHECK(clamped <= 20u);
+        CHECK(clamped == ((code <= 20u) ? (UINT8)code : (UINT8)20u));
+        CHECK(dagu_wcd938x_adc_gain_mdb(code) == (INT32)clamped * 250);
     }
 }
 
@@ -339,6 +345,141 @@ static void test_amic_mux(void)
     CHECK((dagu_wcd938x_amic_mux_update(0u, 1u) & 0x30u) == 0u); /* HDR12/HDR34 off */
 }
 
+static void test_amic_mux_mask(void)
+{
+    SECTION("TX_NEW_AMIC_MUX_CFG for a concurrent ADC set (ADC2 INP3 bit, stale bits cleared)");
+
+    CHECK(dagu_wcd938x_amic_mux_update_mask(0xFFu, 0x1u) == 0x07u);
+    CHECK(dagu_wcd938x_amic_mux_update_mask(0xFFu, 0x2u) == 0x87u); /* ADC2 -> INP3 */
+    CHECK(dagu_wcd938x_amic_mux_update_mask(0xFFu, 0x9u) == 0x07u); /* ADC1 + ADC4: INP1/INP5 */
+    CHECK(dagu_wcd938x_amic_mux_update_mask(0x80u, 0x9u) == 0x00u); /* clears a stale ADC2 bit */
+    CHECK(dagu_wcd938x_amic_mux_update_mask(0u, 0x1u | 0x2u | 0x4u | 0x8u) == 0x80u);
+    CHECK(dagu_wcd938x_amic_mux_update_mask(0xABCDu, 0x9u) == 0xAB05u);
+    CHECK(dagu_wcd938x_amic_mux_update_mask(0x5Au, 0u) == 0x02u); /* mask 0 still clears 0xF8 */
+
+    /* The single-index helper is exactly the one-bit case. */
+    for (UINT32 adc = 0u; adc < 4u; ++adc) {
+        CHECK(dagu_wcd938x_amic_mux_update_mask(0xFFFFu, 1u << adc) ==
+              dagu_wcd938x_amic_mux_update(0xFFFFu, adc));
+    }
+}
+
+static void test_adc_plan_and_dp_sequence(void)
+{
+    SECTION("dual-mic ADC plan + SWR DP register sequence (WCD ADC1 + ADC4)");
+
+    DaguWcdAdcPlan plan = {};
+    CHECK(dagu_wcd938x_adc_plan(0x9u, &plan) == (BOOL)true);
+    CHECK(plan.adc_mask == 0x9u);
+    /* Slave ports: ADC1 on port 0 mask 0x1, ADC4 on port 1 mask 0x2 (never merged). */
+    CHECK(plan.slave_count == 2u);
+    CHECK(plan.slave[0].slave_port == 0u && plan.slave[0].ch_mask == 0x01u);
+    CHECK(plan.slave[0].sinterval == 1u && plan.slave[0].offset1 == 1u);
+    CHECK(plan.slave[0].offset2 == 0u && plan.slave[0].lane_ctrl == 0u);
+    CHECK(plan.slave[1].slave_port == 1u && plan.slave[1].ch_mask == 0x02u);
+    CHECK(plan.slave[1].sinterval == 1u && plan.slave[1].offset1 == 0u);
+    CHECK(plan.slave[1].offset2 == 0u && plan.slave[1].lane_ctrl == 1u);
+    /* Master ports: DP2 (ADC1/2, mask 0x1) and DP3 (ADC3/4, mask 0x2). */
+    CHECK(plan.master_count == 2u);
+    CHECK(plan.master[0].master_port == 2u && plan.master[0].ch_mask == 0x01u);
+    CHECK(plan.master[0].sinterval == 1u && plan.master[0].offset1 == 1u &&
+          plan.master[0].offset2 == 0u && plan.master[0].lane_ctrl == 0u);
+    CHECK(plan.master[1].master_port == 3u && plan.master[1].ch_mask == 0x02u);
+    CHECK(plan.master[1].sinterval == 1u && plan.master[1].offset1 == 0u &&
+          plan.master[1].offset2 == 0u && plan.master[1].lane_ctrl == 1u);
+    /* MICBIAS1 (AMIC1) + MICBIAS3 (AMIC5) = bits 0 and 2. */
+    CHECK(plan.micbias_mask == 0x05u);
+
+    /* Two ADCs sharing a port OR their channel masks instead of overwriting. */
+    CHECK(dagu_wcd938x_adc_plan(0x3u, &plan) == (BOOL)true); /* ADC1 + ADC2 */
+    CHECK(plan.slave_count == 1u && plan.slave[0].slave_port == 0u &&
+          plan.slave[0].ch_mask == 0x03u);
+    CHECK(plan.master_count == 1u && plan.master[0].master_port == 2u &&
+          plan.master[0].ch_mask == 0x03u);
+    CHECK(plan.micbias_mask == 0x09u); /* MICBIAS1 + MICBIAS4 */
+    CHECK(dagu_wcd938x_adc_plan(0xCu, &plan) == (BOOL)true); /* ADC3 + ADC4 */
+    CHECK(plan.slave_count == 1u && plan.slave[0].slave_port == 1u &&
+          plan.slave[0].ch_mask == 0x03u);
+    CHECK(plan.master_count == 1u && plan.master[0].master_port == 3u &&
+          plan.master[0].ch_mask == 0x03u);
+    CHECK(plan.micbias_mask == 0x0Cu); /* MICBIAS3 + MICBIAS4 */
+
+    /* Invalid masks leave *out untouched. */
+    DaguWcdAdcPlan sentinel = {};
+    sentinel.adc_mask = 0xAAu;
+    CHECK(dagu_wcd938x_adc_plan(0u, &sentinel) == (BOOL)false);
+    CHECK(dagu_wcd938x_adc_plan(0x10u, &sentinel) == (BOOL)false);
+    CHECK(dagu_wcd938x_adc_plan(0xFFFFFFFFu, &sentinel) == (BOOL)false);
+    CHECK(dagu_wcd938x_adc_plan(0x9u, nullptr) == (BOOL)false);
+    CHECK(sentinel.adc_mask == 0xAAu);
+
+    /* Master DP_PORT_CTRL word layout: EN_CHAN<<24 | OFFSET2<<16 | OFFSET1<<8 | SINTERVAL. */
+    CHECK(dagu_wcd938x_master_dp_ctrl(0x1u, 1u, 1u, 0u) == 0x01000101u);
+    CHECK(dagu_wcd938x_master_dp_ctrl(0x2u, 1u, 0u, 0u) == 0x02000001u);
+    CHECK(dagu_wcd938x_master_dp_ctrl(0x3u, 1u, 1u, 0u) == 0x03000101u);
+
+    /* The complete 16-write sequence for the dual-mic pair on bank 0. */
+    DaguWcdDpWrite writes[32];
+    UINT32 count = dagu_wcd938x_build_dp_writes(0x9u, 0u, writes, 32u);
+    CHECK(count == 16u);
+    /* Slave port 0: CHANNEL_ENABLE / SAMPLE_CONTROL_1 / OFFSET1 / OFFSET2 / LANE. */
+    CHECK(!writes[0].is_master && writes[0].addr == 0x0120u && writes[0].value == 0x01u);
+    CHECK(!writes[1].is_master && writes[1].addr == 0x0122u && writes[1].value == 1u);
+    CHECK(!writes[2].is_master && writes[2].addr == 0x0124u && writes[2].value == 1u);
+    CHECK(!writes[3].is_master && writes[3].addr == 0x0125u && writes[3].value == 0u);
+    CHECK(!writes[4].is_master && writes[4].addr == 0x0128u && writes[4].value == 0u);
+    /* Slave port 1: the AMIC5/ADC4 channel, mask 0x02, lane 1. */
+    CHECK(!writes[5].is_master && writes[5].addr == 0x0220u && writes[5].value == 0x02u);
+    CHECK(!writes[6].is_master && writes[6].addr == 0x0222u && writes[6].value == 1u);
+    CHECK(!writes[7].is_master && writes[7].addr == 0x0224u && writes[7].value == 0u);
+    CHECK(!writes[8].is_master && writes[8].addr == 0x0225u && writes[8].value == 0u);
+    CHECK(!writes[9].is_master && writes[9].addr == 0x0228u && writes[9].value == 1u);
+    /* Master DP2 (AMIC1/ADC1): 0x1224, 0x1228, 0x1234. */
+    CHECK(writes[10].is_master && writes[10].addr == 0x1224u && writes[10].value == 0x01000101u);
+    CHECK(writes[11].is_master && writes[11].addr == 0x1228u && writes[11].value == 0u);
+    CHECK(writes[12].is_master && writes[12].addr == 0x1234u && writes[12].value == 0xF0u);
+    /* Master DP3 (AMIC5/ADC4): 0x1324, 0x1328, 0x1334. */
+    CHECK(writes[13].is_master && writes[13].addr == 0x1324u && writes[13].value == 0x02000001u);
+    CHECK(writes[14].is_master && writes[14].addr == 0x1328u && writes[14].value == 1u);
+    CHECK(writes[15].is_master && writes[15].addr == 0x1334u && writes[15].value == 0xF0u);
+
+    /* Every write targets a distinct register: no channel can clobber the other. */
+    for (UINT32 i = 0u; i < count; ++i) {
+        for (UINT32 j = i + 1u; j < count; ++j) {
+            CHECK(!(writes[i].is_master == writes[j].is_master &&
+                    writes[i].addr == writes[j].addr));
+        }
+    }
+
+    /* Bank 1 is the mirror: slave +0x10, master +0x40, same values. */
+    count = dagu_wcd938x_build_dp_writes(0x9u, 1u, writes, 32u);
+    CHECK(count == 16u);
+    CHECK(writes[0].addr == 0x0130u && writes[0].value == 0x01u);
+    CHECK(writes[5].addr == 0x0230u && writes[5].value == 0x02u);
+    CHECK(writes[10].addr == 0x1264u && writes[10].value == 0x01000101u);
+    CHECK(writes[13].addr == 0x1364u && writes[13].value == 0x02000001u);
+
+    /* Single-ADC debug still generates one 8-write path for either corner. */
+    count = dagu_wcd938x_build_dp_writes(0x1u, 0u, writes, 32u);
+    CHECK(count == 8u);
+    CHECK(writes[0].addr == 0x0120u && writes[0].value == 0x01u);
+    CHECK(writes[5].addr == 0x1224u && writes[5].value == 0x01000101u);
+    count = dagu_wcd938x_build_dp_writes(0x8u, 0u, writes, 32u);
+    CHECK(count == 8u);
+    CHECK(writes[0].addr == 0x0220u && writes[0].value == 0x02u);
+    CHECK(writes[5].addr == 0x1324u && writes[5].value == 0x02000001u);
+
+    /* Capacity / argument guards leave out untouched and report 0. */
+    DaguWcdDpWrite guard[32];
+    guard[0].addr = 0xDEADu;
+    CHECK(dagu_wcd938x_build_dp_writes(0x9u, 0u, guard, 15u) == 0u);
+    CHECK(guard[0].addr == 0xDEADu);
+    CHECK(dagu_wcd938x_build_dp_writes(0x9u, 0u, nullptr, 32u) == 0u);
+    CHECK(dagu_wcd938x_build_dp_writes(0x9u, 0u, guard, 0u) == 0u);
+    CHECK(dagu_wcd938x_build_dp_writes(0x10u, 0u, guard, 32u) == 0u);
+    CHECK(dagu_wcd938x_build_dp_writes(0u, 0u, guard, 32u) == 0u);
+}
+
 static void test_adc_route(void)
 {
     SECTION("dagu ADC route table (fdt.dts:34841/34974 + kona tx_frame_params_default)");
@@ -359,7 +500,7 @@ static void test_adc_route(void)
     CHECK(route.slave_port == 0u);
     CHECK(route.ch_mask == 0x02u);
     CHECK(route.master_port == 2u);
-    CHECK(route.micbias == 2u);
+    CHECK(route.micbias == 4u); /* stock DT: AMIC3/AMIC4 -> MICBIAS4 (was wrongly 2) */
     CHECK(route.sinterval == 1u);
     CHECK(route.offset1 == 1u);
     CHECK(route.lane_ctrl == 0u);
@@ -603,7 +744,9 @@ int main(void)
     test_swr_tx_clk_rate();
     test_tx_ch_ctrl();
     test_amic_mux();
+    test_amic_mux_mask();
     test_adc_route();
+    test_adc_plan_and_dp_sequence();
     test_frame_ctrl_live();
     test_constants();
 

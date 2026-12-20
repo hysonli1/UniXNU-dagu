@@ -1,7 +1,7 @@
 #!/bin/sh
 # Host unit tests for package/Media/Audio (no IOKit, no device).
 #
-# Nine device-free suites. Every one ends with its own summary line ("<n> checks" for eight of
+# Ten device-free suites. Every one ends with its own summary line ("<n> checks" for nine of
 # them, "<n> passed, <m> failed" for the amplifier suite) and this script parses that count, so
 # the banner below reports what actually ran instead of a hard-coded total that drifts every
 # time a suite grows:
@@ -22,10 +22,10 @@
 #   3. audio_glink_apr_test.cpp  the GLINK state machine over a loopback pair of SMEM FIFOs
 #                                (VERSION/OPEN/intents/TX_DATA/RX_DONE, a corrupt stream), the
 #                                APR v2 + Q6AFE/Q6ADM/Q6ASM wire layouts including the Phase B
-#                                probe packet and both of its legal answers, and the Phase E DMIC
-#                                capture builders (CODEC_DMA TX config, remote LPASS HW
-#                                vote/devote, ASM read session, READ_DONE_V2, and the 1-channel
-#                                LIVE_REC ADM open).
+#                                probe packet and both of its legal answers, and the Phase E
+#                                capture builders (CODEC_DMA TX config for 1ch debug and 2ch HAL
+#                                mask 0x03, remote LPASS HW vote/devote, ASM read session,
+#                                READ_DONE_V2, and the LIVE_REC ADM open).
 #   4. audio_cmddb_test.cpp      the SM8250 command database (144-byte header, 24-byte
 #                                entries, per-resource ARC level table) and the level-to-index
 #                                rule the ADSP proxy vote depends on.
@@ -39,23 +39,36 @@
 #                                kernel user client both compile against: structure sizes, field
 #                                offsets (static_assert), the three control-page regions, 'DGAU'
 #                                byte order and every duplicated constant.
-#   7. audio_stream_test.cpp     the Phase D streaming engine's pure half, linked as a real
-#                                DaguAudioStream.cpp: expand_stereo_to_tdm4's [R,L,L,R] slot
-#                                calibration, consume_ring_to_tdm4 (wrap, 64-bit frame counter,
-#                                partial/full underrun padding, no stale bytes), and
-#                                ticks_per_frame_q32 for 19.2 MHz / 24 MHz / 44.1 kHz.
+#   7. audio_stream_test.cpp     the Phase D/E streaming engine's pure half, linked as a real
+#                                DaguAudioStream.cpp: the 4ch hardware permutation map_quad_to_tdm4
+#                                ([BL,BR,TL,TR] -> [BR,BL,TL,TR]), consume_ring_to_tdm4 (4ch
+#                                ring, wrap, 64-bit frame counter, underrun padding, no stale
+#                                bytes), produce_stereo_to_ring (native 2ch capture ring, wrap,
+#                                boundaries), ticks_per_frame_q32 and the ABI v2 geometry
+#                                (512 KiB out ring / 256 KiB in ring / 1920 B 2ch period).
 #   8. audio_mic_test.cpp        the Phase E microphone path's pure half, linked as a real
-#                                DaguAudioMic.cpp: the Bolero DMIC_CTL / TX mux / DEC2 path
-#                                register encodings, the three LPI TLMM pad words, the DEC/MUX
-#                                offset math, the DMIC index clamp, the capture geometry and the
-#                                DaguAudioMicSampleStats accumulator `audio.mic` feeds.
+#                                DaguAudioMic.cpp: the Bolero DMIC_CTL / TX mux / DECN path
+#                                register encodings, TX_VOL_CTL 0 dB (the +12 dB fix), the
+#                                native dual-mic channel order (DEC0=AMIC5, DEC1=AMIC1), the LPI
+#                                pad words, DEC/MUX offsets, the ADC clamp, the capture geometry
+#                                and the DaguAudioMicSampleStats accumulator `audio.mic` feeds.
 #   9. audio_wcd_test.cpp        the Phase E SoundWire/WCD938x core's pure half, linked as a real
-#                                DaguSwrWcd.cpp: the SWRM command packing, the 50x2 -> 50x16 frame
-#                                control words and SSP period, the DP port address math, the
-#                                update_bits semantics, the MICBIAS / ADC-gain encodings, the chip
-#                                ID check, the SWR TX clock-rate nibbles, the ANA_TX_CHn channel
-#                                enable, the AMIC mux update, the full dagu ADC route table, and
-#                                every DaguSwrWcd.h register constant.
+#                                DaguSwrWcd.cpp: SWRM command packing, the 50x2 -> 50x16 frame
+#                                control words and SSP period, DP port address math, update_bits,
+#                                MICBIAS / 0.25 dB-per-code ADC gain encodings, chip ID, SWR TX
+#                                clock-rate nibbles, ANA_TX_CHn enables, the AMIC mux (single and
+#                                concurrent masks), the full dagu ADC route table (ADC2 ->
+#                                MICBIAS4), the dual-mic ADC plan and its 16-write SWR DP
+#                                register sequence, and every DaguSwrWcd.h register constant.
+#  10. audio_plugin_test.c      the userland AudioServerPlugIn's J120 SubPortPolicy contract,
+#                                linked with DaguAudioPlugIn.c and a fake control page/input ring:
+#                                the 4*N-byte device 'ssrc' array (default 1-ch 'imi1', 8 B dual
+#                                -> 2-ch, 4 B 'imi2' -> 1-ch from ring ch1, invalid/duplicate IDs
+#                                rejected), the device-level 'sfmt'/'slay' geometry and the
+#                                device/stream/control PropertiesChanged notification set, the
+#                                1-ch/2-ch kInStream format list and negotiation, the preferred
+#                                stereo/layout, and lock-free ReadInput sample routing (including
+#                                missing-frame zeros, IN_RUNNING-off silence and clamp edges).
 # Every suite is built with -Wall -Wextra -Werror against the host SDK, because a warning
 # here is a warning in the kernel build (scripts/dagu/dagu-media-audio.py compiles the same sources
 # with the XNU record's flags). The script returns non-zero as soon as one assertion fails.
@@ -257,7 +270,7 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     -o "$OUT/audio-abi-test"
 run_suite "$OUT/audio-abi-test"
 
-echo "== audio: Phase D stream engine (stereo->TDM4 expansion, ring drain, host-clock ticks)"
+echo "== audio: Phase D/E stream engine (4ch TDM permutation, 2ch capture ring, host-clock ticks)"
 # DaguAudioStream.cpp is linked as shipped: without KERNEL/DAGU_AUDIO_KERNEL the IOKit half is
 # compiled out, so this pins the three helpers the period loop calls and nothing else.
 # shellcheck disable=SC2086
@@ -270,7 +283,7 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     -o "$OUT/audio-stream-test"
 run_suite "$OUT/audio-stream-test"
 
-echo "== audio: Phase E microphone path (Bolero DMIC/TX registers, LPI pads, capture stats)"
+echo "== audio: Phase E microphone path (0 dB TX gain, dual-mic order, LPI pads, capture stats)"
 # DaguAudioMic.cpp is linked as shipped: without KERNEL/DAGU_AUDIO_KERNEL the IOKit/APR half is
 # compiled out, so this pins the register arithmetic and the sample accumulator the `audio.mic`
 # capture loop feeds, and nothing else.
@@ -283,7 +296,7 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     -o "$OUT/audio-mic-test"
 run_suite "$OUT/audio-mic-test"
 
-echo "== audio: WCD938x + SoundWire v1.5 core (SWRM encoding, codec tables, ADC routes)"
+echo "== audio: WCD938x + SoundWire v1.5 core (SWRM, dual-mic plan/DP sequence, ADC routes)"
 # DaguSwrWcd.cpp is linked as shipped: without KERNEL/DAGU_AUDIO_KERNEL only the pure register
 # arithmetic exists, which is exactly what `audio.wcd` reports over and DaguAudioMic.cpp drives.
 # shellcheck disable=SC2086
@@ -295,4 +308,18 @@ $CXX $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c++17 -O1 \
     -o "$OUT/audio-wcd-test"
 run_suite "$OUT/audio-wcd-test"
 
-echo "== audio: all 9 host test suites PASS ($CHECKS checks)"
+echo "== audio: DaguAudioPlugIn userland contract (dynamic 1/2-ch mic, ssrc array, sfmt/slay)"
+# The plug-in is compiled into the test translation unit against a fake DaguAudioControl page
+# and input ring, so the real property handlers and DoIOOperation ReadInput run with no IOKit
+# service. It pins the 4*N-byte 'ssrc' array and the device/stream notifications J120's
+# SubPortPolicy waits for when its active mic count switches between 1 and 2.
+# shellcheck disable=SC2086
+$CC $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c11 -O1 \
+    -I"$REPO/package/core/Common" \
+    -I"$AUDIO/board" \
+    "$AUDIO/tests/audio_plugin_test.c" \
+    -framework CoreFoundation -framework CoreAudio -framework IOKit \
+    -o "$OUT/audio-plugin-test"
+run_suite "$OUT/audio-plugin-test"
+
+echo "== audio: all 10 host test suites PASS ($CHECKS checks)"
