@@ -57,6 +57,8 @@
 #include "debug/DebugTrace.h"
 /* HWMonitor v3：`disp.*` 只读节点走 package/Common/hwmonitor 的注册中心。 */
 #include "hwmonitor/HWMonitor.h"
+/* 内核全局真实送屏 FPS：纯算法 header（DaguDispFpsTracker.h），无内核头依赖，可宿主单测。 */
+#include "DaguDispFpsTracker.h"
 /* Layer-2 board boot manifest (Wave 4 W4-2 / D8-4): owns L0..L6 peripheral and late-GPU hooks. */
 #include "core/Board/DaguBoardInit.h"
 /* OS-profile sandbox client list (same helper DaguBacklight uses for AppleARMBacklight). */
@@ -643,6 +645,8 @@ static VOID dagu_paint(void)
 }
 
 static unsigned gTransferCalls, gCopyCalls, gRetireCalls;
+/* 送屏退休时间戳环形窗口（1 s 滑动 FPS）：POD 零初始化，无静态构造器。 */
+static DaguDispFpsTracker gDispFpsTracker;
 static UINT64 gCopyUsLast, gCopyUsTotal;
 static unsigned gVsyncEvents, gVsyncSent, gVsyncHzLast;
 VOID native_legacy_transfer_observed(IOReturn status, const VOID *request, UINT64 bytes)
@@ -742,6 +746,13 @@ VOID native_legacy_retirement_observed(IOService *)
 		LOG_VERBOSE(TAG_DISPLAY, DISP_PAINT, "retire=%u\n", gRetireCalls + 1);
 	}
 	__atomic_fetch_add(&gRetireCalls, 1u, __ATOMIC_RELAXED);
+	/* 无锁 O(1) 记录本帧退休时刻：mach 绝对时间换算 ns，写入 256 槽环形窗口。
+	 * 每帧只多两次原子写：不分配、不加锁、不打印，对 120 Hz 送屏零干扰。 */
+	{
+		UINT64 now_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		dagu_disp_fps_tracker_record(&gDispFpsTracker, now_ns);
+	}
 	/* 每帧一帧退休：arg0 是累计退休次数，配合 DISP_SURF 的拷贝事件可以对出
 	 * "拷贝了 N 次但只退休了 M 帧" 这种掉帧。 */
 	TRACE_MARK(TAG_DISPLAY, DISP_PAINT, TraceEv_DISP_PAINT_Retire,
@@ -797,6 +808,8 @@ VOID dagu_display_get_monitor_stats(UINT64 *copy_calls,
  *
  * 语义对齐 Android/Linux sysfs：`disp.hz` 是标称刷新率，`disp.vsync` 是已投递的 vsync 计数，
  * `disp.copy_calls` / `disp.copy_us_last` / `disp.copy_us_total` 是 CPU 拷贝路径的次数与耗时。
+ * 真实送屏 FPS：`disp.fps` / `disp.frame_us` / `disp.retire_count` 来自送屏退休热路径的
+ * 无锁 1 s 环形窗口（DaguDispFpsTracker），供 DaguDiag v3 与全局 OSD 直接读取。
  * 注册之后 `kern.hw_mon_read`、`hwmon.*`、HUD 都能读，不需要新增 sysctl OID。
  * ------------------------------------------------------------------------------------------- */
 namespace {
@@ -841,6 +854,36 @@ BOOL DispNodeCopyUsTotal(VOID *, UINT64 *out)
 	return true;
 }
 
+/* 送屏 FPS 采样：传入当前 mach 绝对时间，窗口由 DaguDispFpsTracker 计算。 */
+VOID DispFpsSampleNow(DaguDispFpsSample *sample)
+{
+	UINT64 now_ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	dagu_disp_fps_tracker_sample(&gDispFpsTracker, now_ns, sample);
+}
+
+BOOL DispNodeFps(VOID *, UINT64 *out)
+{
+	DaguDispFpsSample sample = {};
+	DispFpsSampleNow(&sample);
+	*out = sample.fps;
+	return true;
+}
+
+BOOL DispNodeFrameUs(VOID *, UINT64 *out)
+{
+	DaguDispFpsSample sample = {};
+	DispFpsSampleNow(&sample);
+	*out = sample.frame_us;
+	return true;
+}
+
+BOOL DispNodeRetireCount(VOID *, UINT64 *out)
+{
+	*out = __atomic_load_n(&gRetireCalls, __ATOMIC_RELAXED);
+	return true;
+}
+
 bool gDispMonNodesRegistered;
 
 void RegisterDisplayNodes()
@@ -849,8 +892,9 @@ void RegisterDisplayNodes()
 	gDispMonNodesRegistered = true;
 
 	/* 背光并入 disp 组（disp.bl.*，由 package/Backlight 注册）。这里是 DPU 面板侧：
-	 * 型号/标称刷新率是 BASIC，vsync 计数是 DETAIL，拷贝耗时是 DEBUG。 */
-	(void)hw_mon_register_str("disp.model", "disp", "", HW_MON_LVL_BASIC, "DPU · KTZ8866");
+	 * 型号/标称刷新率/真实送屏 FPS 是 BASIC，vsync 计数与退休计数是 DETAIL，拷贝耗时是 DEBUG。 */
+	(void)hw_mon_register_str("disp.model", DAGU_DISP_NODE_GROUP, "", HW_MON_LVL_BASIC,
+	                          "DPU · KTZ8866");
 
 	struct Entry {
 		const CHAR8 *path;
@@ -859,6 +903,12 @@ void RegisterDisplayNodes()
 		HwMonReadU64Fn fn;
 	};
 	const Entry nodes[] = {
+	    /* 内核全局真实送屏 FPS（DaguDiag v3 / 全局 OSD）：路径必须与蓝图对齐。
+	     * 容量已核对 HwMonRegistry.h：path 17 < 48，group 4 < 16，unit 3 < 16。 */
+	    {DAGU_DISP_NODE_FPS_PATH, DAGU_DISP_NODE_FPS_UNIT, HW_MON_LVL_BASIC, &DispNodeFps},
+	    {DAGU_DISP_NODE_FRAME_US_PATH, DAGU_DISP_NODE_FRAME_US_UNIT, HW_MON_LVL_BASIC,
+	     &DispNodeFrameUs},
+	    {DAGU_DISP_NODE_RETIRE_PATH, "", HW_MON_LVL_DETAIL, &DispNodeRetireCount},
 	    {"disp.panel.hz", "Hz", HW_MON_LVL_BASIC, &DispNodeHz},
 	    {"disp.panel.vsync", "", HW_MON_LVL_DETAIL, &DispNodeVsync},
 	    {"disp.panel.copy_calls", "", HW_MON_LVL_DEBUG, &DispNodeCopyCalls},
@@ -868,7 +918,7 @@ void RegisterDisplayNodes()
 	for (UINTN i = 0; i < sizeof(nodes) / sizeof(nodes[0]); ++i) {
 		HwMonNodeDesc desc{};
 		desc.path = nodes[i].path;
-		desc.group = "disp";
+		desc.group = DAGU_DISP_NODE_GROUP;
 		desc.unit = nodes[i].unit;
 		desc.kind = HW_MON_PULL;
 		desc.level = nodes[i].level;
