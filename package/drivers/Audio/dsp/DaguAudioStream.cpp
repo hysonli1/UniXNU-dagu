@@ -180,6 +180,7 @@ BOOL dagu_audio_stream_ring_distance(UINT64 ring_frames, UINT64 from, UINT64 to,
 #include "DaguAudioLink.h"
 #include "DaguAudioTone.h"
 #include "DaguAudioMic.h"
+#include "DaguAcdb.h"
 #include "../amp/DaguAudioAmpProbe.h"
 #include "../board/DaguAudioBoard.h"
 #include "../ipc/DaguQ6Apr.h"
@@ -395,6 +396,20 @@ UINT64 gHostHz = 0u;
 UINT64 gTicksPerFrame = 0u;
 StreamPath gPath = {};
 CapturePath gCap = {};
+
+/* ACDB custom topologies are sent once per ADSP boot, not once per stream open. */
+BOOL gAcdbToposSent = false;
+
+/* Persistent 32 KiB <4 GiB DMA buffer for out-of-band commands (AVCS topology table 148 B on
+ * Q6CORE, SET_PP_PARAMS_V6 <= 3.2 KiB on the ADM COPP). Allocated and prepared once like
+ * gDmaMem and never released, with the SM8250 SMMU stream tag (`SID 1 << 32`) applied to every
+ * ADSP address. */
+constexpr UINT32 kAdmOobBytes = 32768u;
+IOBufferMemoryDescriptor *gAdmOobMem = nullptr;
+BOOL gAdmOobPrepared = false;
+UINT8 *gAdmOobVa = nullptr;
+UINT64 gAdmOobPa = 0u;
+UINT64 gAdmOobDspAddr = 0u;
 
 /* ---- the persistent 64 KiB <4 GiB DMA buffer ------------------------------------------------
  *
@@ -696,6 +711,251 @@ BOOL waitDrain(UINT32 want, UINT32 timeoutMs)
     }
 }
 
+/* ---- ACDB COPP calibration (DaguAcdb) ------------------------------------------------------ */
+BOOL ensureAdmOobDma(VOID)
+{
+    if (!gAdmOobMem) {
+        gAdmOobMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task,
+            (IOOptionBits)(kIODirectionInOut) | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+            (IOByteCount)kAdmOobBytes, 0x00000000FFFFF000ULL);
+    }
+    if (!gAdmOobMem) {
+        LOG_WARN(TAG_AUDIO, AUDIO_HAL, "stream: ADM OOB %u-byte DMA buffer unavailable\n",
+                 (unsigned)kAdmOobBytes);
+        return FALSE;
+    }
+    if (!gAdmOobPrepared) {
+        if (gAdmOobMem->prepare() != kIOReturnSuccess) {
+            LOG_WARN(TAG_AUDIO, AUDIO_HAL, "stream: ADM OOB DMA prepare failed\n");
+            return FALSE;
+        }
+        gAdmOobPrepared = true;
+    }
+    IOByteCount segment = 0u;
+    gAdmOobPa = (UINT64)gAdmOobMem->getPhysicalSegment(0, &segment);
+    gAdmOobVa = static_cast<UINT8 *>(gAdmOobMem->getBytesNoCopy());
+    if (!gAdmOobVa || gAdmOobPa == 0u || segment < (IOByteCount)kAdmOobBytes ||
+        (gAdmOobPa + (UINT64)kAdmOobBytes) > 0x100000000ULL ||
+        (gAdmOobPa & ~0xFFFFF000ULL) != 0u) {
+        LOG_WARN(TAG_AUDIO, AUDIO_HAL, "stream: ADM OOB DMA unusable pa=0x%llx seg=%llu\n",
+                 (unsigned long long)gAdmOobPa, (unsigned long long)segment);
+        gAdmOobVa = nullptr;
+        return FALSE;
+    }
+    gAdmOobDspAddr =
+        gAdmOobPa | ((UINT64)DAGU_AUDIO_TONE_DSP_STREAM << DAGU_AUDIO_TONE_DSP_SID_SHIFT);
+    return TRUE;
+}
+
+/* Sends one out-of-band command through the persistent 32 KiB <4 GiB buffer with SM8250 SMMU
+ * stream tag `SID 1 << 32`. addTopologies == TRUE registers the ACDB AVCS topology table on
+ * Q6CORE (0x03): AVCS map/unmap (0x12924/0x12926) + AVCS_CMD_REGISTER_TOPOLOGIES (0x12923).
+ * addTopologies == FALSE keeps the ADM path for SET_PP_PARAMS_V6 (0x1035D) on the COPP. */
+INT32 sendAdmOobCommand(BOOL addTopologies, UINT16 coppId, const UINT8 *payload, UINT32 bytes,
+                        UINT32 *stageStatus)
+{
+    if (stageStatus) *stageStatus = 0u;
+    if (!payload || bytes == 0u || bytes > kAdmOobBytes) return kStreamAdspError;
+
+    const UINT32 pageAlignedLen = (bytes + 0xFFFu) & ~0xFFFu;
+    if (pageAlignedLen > kAdmOobBytes || !ensureAdmOobDma()) {
+        return kStreamNoMemory;
+    }
+
+    memset(gAdmOobVa, 0, pageAlignedLen);
+    memcpy(gAdmOobVa, payload, bytes);
+    cacheCleanInvalidate(gAdmOobVa, pageAlignedLen);
+
+    UINT8 pkt[128];
+    UINT8 rsp[128];
+    INT32 rc = kStreamOk;
+    UINT32 handle = 0u;
+    BOOL mapped = FALSE;
+
+    do {
+        const UINT32 mapToken = nextToken();
+        const UINT32 mapLen =
+            addTopologies ? dagu_q6core_build_mem_map(pkt, (UINT32)sizeof pkt, mapToken,
+                                                      gAdmOobDspAddr, pageAlignedLen)
+                          : dagu_q6adm_build_mem_map(pkt, (UINT32)sizeof pkt, mapToken,
+                                                     gAdmOobDspAddr, pageAlignedLen);
+        if (mapLen == 0u) {
+            rc = kStreamAdspError;
+            break;
+        }
+        UINTN rspLen = 0u;
+        UINT32 status = 0u;
+        const UINT32 mapRspOpcode = addTopologies ? DAGU_AVCS_CMDRSP_SHARED_MEM_MAP_REGIONS
+                                                  : DAGU_ADM_CMDRSP_SHARED_MEM_MAP_REGIONS;
+        rc = command(mapToken, pkt, mapLen, mapRspOpcode, &status, rsp, (UINTN)sizeof rsp,
+                     &rspLen);
+        if (stageStatus) *stageStatus = status;
+        if (rc != kStreamOk) break;
+        if (dagu_q6adm_parse_mem_map_rsp(rsp, (UINT32)rspLen, &handle) != 0 || handle == 0u) {
+            rc = kStreamAdspError;
+            break;
+        }
+        mapped = TRUE;
+
+        const UINT32 cmdToken = nextToken();
+        UINT32 cmdLen;
+        if (addTopologies) {
+            cmdLen = dagu_q6core_build_register_topologies(pkt, (UINT32)sizeof pkt, cmdToken,
+                                                           gAdmOobDspAddr, handle, bytes);
+        } else {
+            cmdLen = dagu_q6adm_build_set_pp_params_v6_oob(
+                pkt, (UINT32)sizeof pkt, cmdToken, coppId, gAdmOobDspAddr, handle, bytes);
+        }
+        if (cmdLen == 0u) {
+            rc = kStreamAdspError;
+            break;
+        }
+        UINT32 cmdStatus = 0u;
+        rc = commandBasic(cmdToken, pkt, cmdLen, &cmdStatus);
+        if (stageStatus) *stageStatus = cmdStatus;
+    } while (0);
+
+    if (mapped) {
+        const UINT32 unmapToken = nextToken();
+        const UINT32 unmapLen =
+            addTopologies ? dagu_q6core_build_mem_unmap(pkt, (UINT32)sizeof pkt, unmapToken,
+                                                        handle)
+                          : dagu_q6adm_build_mem_unmap(pkt, (UINT32)sizeof pkt, unmapToken,
+                                                       handle);
+        if (unmapLen != 0u) (VOID)commandBasic(unmapToken, pkt, unmapLen, nullptr);
+    }
+    return rc;
+}
+
+/* Sends the extracted AVCS topology table (global 0x132ac, Speaker + Mic entries) once per
+ * ADSP boot through Q6CORE's AVCS_CMD_REGISTER_TOPOLOGIES. */
+VOID ensureAcdbCustomTopologiesLocked(VOID)
+{
+    if (gAcdbToposSent) return;
+    const UINT8 *topos = nullptr;
+    UINT32 bytes = 0u;
+    if (!dagu_acdb_get_custom_topologies(&topos, &bytes) || !topos || bytes == 0u) return;
+
+    gAcdbToposSent = true;
+    UINT32 status = 0u;
+    const INT32 rc = sendAdmOobCommand(TRUE, 0u, topos, bytes, &status);
+    INT32 resultRc = rc;
+    if (rc == kStreamAdspError && status != 0u && status < 0xFFFFFF00u) {
+        resultRc = (INT32)status;
+    }
+    if (rc == kStreamOk) {
+        LOG_INFO(TAG_AUDIO, AUDIO_HAL, "acdb: custom topologies %u bytes registered\n",
+                 (unsigned)bytes);
+    } else {
+        LOG_WARN(TAG_AUDIO, AUDIO_HAL,
+                 "acdb: custom topologies %u bytes failed rc=%d status=%u\n",
+                 (unsigned)bytes, (int)rc, (unsigned)status);
+    }
+    dagu_acdb_note_custom_topos_result(rc == kStreamOk, resultRc);
+}
+
+INT32 admErrorRc(INT32 rc, UINT32 status)
+{
+    if (rc == kStreamAdspError && status != 0u && status < 0xFFFFFF00u) {
+        return (INT32)status;
+    }
+    return rc;
+}
+
+/* Opens the playback/capture COPP.  When ACDB policy and profile are valid, tries the ACDB
+ * topology + SET_PP_PARAMS_V6 first; any failure closes the ACDB COPP, records one fallback and
+ * opens the standard NULL COPP topology 0x10312 instead. */
+INT32 openAdmCoppWithAcdbLocked(UINT16 portId, UINT16 mode, UINT16 channels, UINT16 bits,
+                                UINT32 rate, BOOL isCapture, UINT32 *outCoppId)
+{
+    UINT8 pkt[128];
+    UINT8 rsp[128];
+    DaguAcdbProfileView prof;
+    if (dagu_acdb_get_profile(isCapture, &prof) && prof.cal_buf && prof.cal_bytes != 0u &&
+        prof.topology_id != 0u) {
+        ensureAcdbCustomTopologiesLocked();
+
+        INT32 openRc = kStreamAdspError;
+        UINT32 openStatus = 0u;
+        UINT16 coppId = 0u;
+        BOOL opened = FALSE;
+        {
+            const UINT32 token = nextToken();
+            const UINT32 length = dagu_q6adm_build_open_v5_topo(
+                pkt, (UINT32)sizeof pkt, token, portId, mode, channels, bits, rate,
+                prof.topology_id);
+            if (length == 0u) {
+                openRc = kStreamAdspError;
+            } else {
+                UINTN rspLen = 0u;
+                openRc = command(token, pkt, length, DAGU_ADM_CMDRSP_DEVICE_OPEN_V5, &openStatus,
+                                 rsp, (UINTN)sizeof rsp, &rspLen);
+                if (openRc == kStreamOk) {
+                    DaguAprMsg msg = {};
+                    DaguAprAdmOpenRsp openRsp = {};
+                    replyView(DAGU_ADM_CMDRSP_DEVICE_OPEN_V5, rsp, rspLen, &msg);
+                    if (dagu_apr_decode_adm_open_rsp(&msg, &openRsp) != 0 ||
+                        openRsp.status != 0u) {
+                        openRc = kStreamAdspError;
+                        if (openRsp.status != 0u) openStatus = openRsp.status;
+                    } else {
+                        coppId = openRsp.copp_id;
+                        opened = TRUE;
+                    }
+                }
+            }
+        }
+
+        if (opened) {
+            UINT32 ppStatus = 0u;
+            const INT32 ppRc = sendAdmOobCommand(FALSE, coppId, prof.cal_buf, prof.cal_bytes,
+                                                 &ppStatus);
+            if (ppRc == kStreamOk) {
+                LOG_INFO(TAG_AUDIO, AUDIO_HAL,
+                         "acdb: %s topo=0x%x params=%u bytes=%u applied\n",
+                         isCapture ? "mic" : "speaker", (unsigned)prof.topology_id,
+                         (unsigned)prof.param_count, (unsigned)prof.cal_bytes);
+                dagu_acdb_note_apply_result(isCapture, TRUE, 0, FALSE);
+                if (outCoppId) *outCoppId = coppId;
+                return kStreamOk;
+            }
+            /* SET_PP_PARAMS failed: close the ACDB COPP before falling back. */
+            const UINT32 closeToken = nextToken();
+            const UINT32 closeLen = dagu_q6adm_build_close_v5(
+                pkt, (UINT32)sizeof pkt, closeToken, portId, coppId);
+            if (closeLen != 0u) (VOID)commandBasic(closeToken, pkt, closeLen, nullptr);
+            openRc = ppRc;
+            openStatus = ppStatus;
+        }
+
+        const INT32 errRc = admErrorRc(openRc, openStatus);
+        LOG_WARN(TAG_AUDIO, AUDIO_HAL,
+                 "acdb: %s topo=0x%x apply failed rc=%d status=%u; falling back to null COPP\n",
+                 isCapture ? "mic" : "speaker", (unsigned)prof.topology_id, (int)errRc,
+                 (unsigned)openStatus);
+        dagu_acdb_note_apply_result(isCapture, FALSE, errRc, FALSE);
+        /* Fall through to the standard NULL COPP open below. */
+    }
+
+    const UINT32 token = nextToken();
+    const UINT32 length = dagu_q6adm_build_open_v5(pkt, (UINT32)sizeof pkt, token, portId, mode,
+                                                   channels, bits, rate);
+    if (length == 0u) return kStreamAdspError;
+    UINTN rspLen = 0u;
+    INT32 rc = command(token, pkt, length, DAGU_ADM_CMDRSP_DEVICE_OPEN_V5, nullptr, rsp,
+                       (UINTN)sizeof rsp, &rspLen);
+    if (rc != kStreamOk) return rc;
+    DaguAprMsg msg = {};
+    DaguAprAdmOpenRsp openRsp = {};
+    replyView(DAGU_ADM_CMDRSP_DEVICE_OPEN_V5, rsp, rspLen, &msg);
+    if (dagu_apr_decode_adm_open_rsp(&msg, &openRsp) != 0 || openRsp.status != 0u) {
+        return kStreamAdspError;
+    }
+    if (outCoppId) *outCoppId = openRsp.copp_id;
+    return kStreamOk;
+}
+
 /* ---- TLMM: the four tertiary TDM pads ------------------------------------------------------ */
 INT32 setupPins(VOID)
 {
@@ -934,6 +1194,8 @@ INT32 openPath(VOID)
     gStatLastStage = kStageControl;
 
     if (!dagu_audio_link_open()) {
+        /* A freshly booted/rebuilt ADSP has not received the custom topologies yet. */
+        gAcdbToposSent = false;
         for (UINT32 attempt = 0u; attempt < 3u && !dagu_audio_link_open(); ++attempt) {
             const INT32 bootRc = dagu_audio_boot_and_ping(nullptr);
             if (dagu_audio_link_open()) break;
@@ -1035,30 +1297,16 @@ INT32 openPath(VOID)
         gPath.ampUp = true;
     }
 
-    /* ADM: playback COPP on the TDM endpoint. */
+    /* ADM: playback COPP on the TDM endpoint (ACDB topology when valid, NULL COPP fallback). */
     gStatLastStage = kStageAdmOpen;
     {
-        const UINT32 token = nextToken();
-        const UINT32 length = dagu_q6adm_build_open_v5(
-            pkt, (UINT32)sizeof pkt, token, (UINT16)DAGU_AUDIO_TONE_PORT,
-            (UINT16)DAGU_ADM_COPP_OPEN_RX, (UINT16)kTdmChannels, (UINT16)DAGU_AUDIO_TONE_BITS,
-            DAGU_AUDIO_TONE_SAMPLE_RATE);
-        if (length == 0u) {
-            rc = kStreamAdspError;
-            goto fail;
-        }
-        UINTN rspLen = 0u;
-        rc = command(token, pkt, length, DAGU_ADM_CMDRSP_DEVICE_OPEN_V5, nullptr, rsp,
-                     (UINTN)sizeof rsp, &rspLen);
+        UINT32 coppId = 0u;
+        rc = openAdmCoppWithAcdbLocked(
+            (UINT16)DAGU_AUDIO_TONE_PORT, (UINT16)DAGU_ADM_COPP_OPEN_RX,
+            (UINT16)kTdmChannels, (UINT16)DAGU_AUDIO_TONE_BITS, DAGU_AUDIO_TONE_SAMPLE_RATE,
+            FALSE, &coppId);
         if (rc != kStreamOk) goto fail;
-        DaguAprMsg msg = {};
-        DaguAprAdmOpenRsp openRsp = {};
-        replyView(DAGU_ADM_CMDRSP_DEVICE_OPEN_V5, rsp, rspLen, &msg);
-        if (dagu_apr_decode_adm_open_rsp(&msg, &openRsp) != 0 || openRsp.status != 0u) {
-            rc = kStreamAdspError;
-            goto fail;
-        }
-        gPath.coppId = openRsp.copp_id;
+        gPath.coppId = coppId;
         gPath.admOpened = true;
     }
 
@@ -1594,30 +1842,16 @@ INT32 openCapturePath(VOID)
         gCap.afeStarted = true;
     }
 
-    /* 5. ADM: LIVE_REC COPP on the capture port, 2ch 16-bit at 48 kHz (channel map FL/FR). */
+    /* 5. ADM: LIVE_REC COPP on the capture port, 2ch 16-bit at 48 kHz (channel map FL/FR).
+     * ACDB mic calibration is used when valid; any failure falls back to NULL COPP 0x10312. */
     gStatInLastStage = kStageInAdmOpen;
     {
-        const UINT32 token = nextToken();
-        const UINT32 length = dagu_q6adm_build_open_v5(
-            pkt, (UINT32)sizeof pkt, token, (UINT16)DAGU_AUDIO_MIC_PORT,
-            (UINT16)DAGU_ADM_COPP_OPEN_TX_LIVE, (UINT16)kInChannels,
-            (UINT16)DAGU_AUDIO_MIC_BITS, kSampleRate);
-        if (length == 0u) {
-            rc = kStreamAdspError;
-            goto fail;
-        }
-        UINTN rspLen = 0u;
-        rc = command(token, pkt, length, DAGU_ADM_CMDRSP_DEVICE_OPEN_V5, nullptr, rsp,
-                     (UINTN)sizeof rsp, &rspLen);
+        UINT32 coppId = 0u;
+        rc = openAdmCoppWithAcdbLocked(
+            (UINT16)DAGU_AUDIO_MIC_PORT, (UINT16)DAGU_ADM_COPP_OPEN_TX_LIVE,
+            (UINT16)kInChannels, (UINT16)DAGU_AUDIO_MIC_BITS, kSampleRate, TRUE, &coppId);
         if (rc != kStreamOk) goto fail;
-        DaguAprMsg msg = {};
-        DaguAprAdmOpenRsp openRsp = {};
-        replyView(DAGU_ADM_CMDRSP_DEVICE_OPEN_V5, rsp, rspLen, &msg);
-        if (dagu_apr_decode_adm_open_rsp(&msg, &openRsp) != 0 || openRsp.status != 0u) {
-            rc = kStreamAdspError;
-            goto fail;
-        }
-        gCap.coppId = openRsp.copp_id;
+        gCap.coppId = coppId;
         gCap.admOpened = true;
     }
 

@@ -14,6 +14,7 @@
 #ifndef DAGU_AUDIO_AMP_PROBE_H
 #define DAGU_AUDIO_AMP_PROBE_H
 #include "types.h"
+#include "DaguCs35l41Dsp.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -114,6 +115,19 @@ INT32 dagu_audio_amp_power_down(UINT32 amp_mask);
 /* Read-only: fills out with the four board identities and the key registers of every chip
  * that answers, without writing anything. Returns 0 when at least one chip answered. */
 INT32 dagu_audio_amp_dump_regs(DaguAudioAmpPlayState *out);
+
+/* ---- Halo DSP console helpers (DaguCs35l41Dsp.h) ---------------------------------------
+ * These open the I2C buses through the same BusSet/ensureBus preparation the survey and
+ * power-up use. mask bits 0..3 select amps; mask 0 selects all four.
+ *   reset:  stop the Halo core and restore DAC_PCM1_SRC = ASPRX1 (0x08) on each selected amp.
+ *   reload: mark selected amps UNLOADED and, for amps still powered (GLOBAL_EN set), cold
+ *           load the DSP immediately; the rest load on their next power-up.
+ *   refresh_status: read live HALO_STATE / CAL_R_SELECTED / CAL_SET_STATUS / DAC_PCM1_SRC
+ *           for every amp that has a loaded/failed state, then snapshot the loader status
+ *           into *out (out may be NULL). */
+INT32 dagu_audio_amp_dsp_reset(UINT32 mask);
+INT32 dagu_audio_amp_dsp_reload(UINT32 mask);
+INT32 dagu_audio_amp_dsp_refresh_status(DaguCs35l41DspStatus *out);
 
 #ifdef __cplusplus
 }

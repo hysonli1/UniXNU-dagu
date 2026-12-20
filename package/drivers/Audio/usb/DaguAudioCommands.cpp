@@ -44,6 +44,8 @@
 #include "../dsp/DaguAudioMic.h"
 #include "../dsp/DaguSwrWcd.h"
 #include "../amp/DaguAudioAmpProbe.h"
+#include "../amp/DaguCs35l41Dsp.h"
+#include "../dsp/DaguAcdb.h"
 
 /* The kernel builds with -nostdlibinc, so the libc++ wrappers (<cstdarg>/<cstdio>) are not on
  * the include path. <stdarg.h> is the compiler's own header and the one function this file
@@ -1115,6 +1117,184 @@ BOOL runCap(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor)
              (unsigned)DAGU_AUDIO_STREAM_IN_RING_FRAMES);
     return true;
 }
+
+/* ---- Halo DSP / ACDB console helpers -------------------------------------------- */
+
+/* Optional decimal or 0x-prefixed hex mask, defaulting to 0xF when the token is absent. */
+BOOL parseOptionalMask(const CHAR8 *text, BOOL present, UINT32 minValue, UINT32 maxValue,
+                       UINT32 *out)
+{
+    UINT32 value = 0xFu;
+    if (present && !parseCount(text, &value)) return false;
+    if (value < minValue || value > maxValue) return false;
+    *out = value;
+    return true;
+}
+
+BOOL runAmpDsp(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor)
+{
+    const CHAR8 *usage =
+        "[audio] usage: audio.amp dsp [status|on [mask]|off [mask]|reload [mask]|"
+        "reset [mask]]\r\n";
+    CHAR8 action[kTokenBytes];
+    const BOOL hasAction = nextToken(&cursor, action, sizeof(action));
+    CHAR8 extra[kTokenBytes];
+
+    if (!hasAction || strEqNoCase(action, "status")) {
+        if (nextToken(&cursor, extra, sizeof(extra))) {
+            emit(ctx, usage);
+            return true;
+        }
+        DaguCs35l41DspStatus st = {};
+        (VOID)dagu_audio_amp_dsp_refresh_status(&st);
+        emitLine(emit, ctx,
+                 "[audio] amp dsp: loaded=%u empty=%u size=%u flags=0x%x fw=0x%x "
+                 "v%u.%u.%u policy=0x%x\r\n",
+                 st.pack_loaded ? 1u : 0u, st.pack_empty ? 1u : 0u, (unsigned)st.pack_size,
+                 (unsigned)st.pack_flags, (unsigned)st.fw_id,
+                 (unsigned)((st.fw_ver >> 16) & 0xFFu), (unsigned)((st.fw_ver >> 8) & 0xFFu),
+                 (unsigned)(st.fw_ver & 0xFFu), (unsigned)st.policy_mask);
+        const DaguAudioAmpSurvey *survey = dagu_audio_amp_last_survey();
+        for (UINT32 index = 0u; index < DAGU_CS35L41_DSP_AMP_COUNT; ++index) {
+            const DaguCs35l41DspAmpStatus *amp = &st.amp[index];
+            const CHAR8 *name = (survey && survey->amp[index].name) ? survey->amp[index].name
+                                                                    : "??";
+            emitLine(emit, ctx,
+                     "[audio] amp dsp[%u %s]: st=%u halo=%u cal=%u(sel=%u,set=%u) dac=0x%x "
+                     "ld=%u res=%u fb=%u rc=%d\r\n",
+                     (unsigned)index, name, (unsigned)amp->state, (unsigned)amp->halo_state,
+                     amp->cal_valid ? 1u : 0u, (unsigned)amp->cal_r_selected,
+                     (unsigned)amp->cal_set_status, (unsigned)amp->dac_src,
+                     (unsigned)amp->loads, (unsigned)amp->resumes, (unsigned)amp->fallbacks,
+                     (int)amp->last_rc);
+        }
+        return true;
+    }
+
+    CHAR8 maskText[kTokenBytes];
+    const BOOL hasMask = nextToken(&cursor, maskText, sizeof(maskText));
+    if (nextToken(&cursor, extra, sizeof(extra))) {
+        emit(ctx, usage);
+        return true;
+    }
+
+    if (strEqNoCase(action, "on")) {
+        UINT32 mask = 0xFu;
+        if (!parseOptionalMask(maskText, hasMask, 1u, 0xFu, &mask)) {
+            emit(ctx, usage);
+            return true;
+        }
+        const UINT32 policy = dagu_cs35l41_dsp_get_policy_mask() | mask;
+        dagu_cs35l41_dsp_set_policy_mask(policy);
+        emitLine(emit, ctx, "[audio] amp dsp: policy=0x%x\r\n",
+                 (unsigned)dagu_cs35l41_dsp_get_policy_mask());
+        return true;
+    }
+    if (strEqNoCase(action, "off")) {
+        UINT32 mask = 0xFu;
+        if (!parseOptionalMask(maskText, hasMask, 0u, 0xFu, &mask)) {
+            emit(ctx, usage);
+            return true;
+        }
+        const UINT32 policy = dagu_cs35l41_dsp_get_policy_mask() & ~mask;
+        dagu_cs35l41_dsp_set_policy_mask(policy);
+        const INT32 rc = dagu_audio_amp_dsp_reset(mask);
+        emitLine(emit, ctx, "[audio] amp dsp: off mask=0x%x policy=0x%x rc=%d\r\n",
+                 (unsigned)mask, (unsigned)dagu_cs35l41_dsp_get_policy_mask(), (int)rc);
+        return true;
+    }
+    if (strEqNoCase(action, "reload")) {
+        UINT32 mask = 0xFu;
+        if (!parseOptionalMask(maskText, hasMask, 0u, 0xFu, &mask)) {
+            emit(ctx, usage);
+            return true;
+        }
+        const INT32 rc = dagu_audio_amp_dsp_reload(mask);
+        emitLine(emit, ctx, "[audio] amp dsp: reload mask=0x%x rc=%d\r\n", (unsigned)mask,
+                 (int)rc);
+        return true;
+    }
+    if (strEqNoCase(action, "reset")) {
+        UINT32 mask = 0xFu;
+        if (!parseOptionalMask(maskText, hasMask, 0u, 0xFu, &mask)) {
+            emit(ctx, usage);
+            return true;
+        }
+        const INT32 rc = dagu_audio_amp_dsp_reset(mask);
+        emitLine(emit, ctx, "[audio] amp dsp: reset mask=0x%x rc=%d\r\n", (unsigned)mask,
+                 (int)rc);
+        return true;
+    }
+    emit(ctx, usage);
+    return true;
+}
+
+BOOL runAcdb(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor)
+{
+    const CHAR8 *usage = "[audio] usage: audio.acdb [status|on|off|mask <0..3>]\r\n";
+    CHAR8 action[kTokenBytes];
+    const BOOL hasAction = nextToken(&cursor, action, sizeof(action));
+    CHAR8 extra[kTokenBytes];
+
+    if (!hasAction || strEqNoCase(action, "status")) {
+        if (nextToken(&cursor, extra, sizeof(extra))) {
+            emit(ctx, usage);
+            return true;
+        }
+        DaguAcdbStatusInfo st = {};
+        dagu_acdb_ensure_loaded();
+        dagu_acdb_get_status(&st);
+        emitLine(emit, ctx,
+                 "[audio] acdb: loaded=%u flags=0x%x err=%d policy=0x%x topos=%uB "
+                 "reg=%u(rc=%d)\r\n",
+                 st.loaded ? 1u : 0u, (unsigned)st.pack_flags, (int)st.pack_errno,
+                 (unsigned)st.policy_mask, (unsigned)st.custom_topos_bytes,
+                 st.custom_topos_registered ? 1u : 0u, (int)st.custom_topos_rc);
+        emitLine(emit, ctx,
+                 "[audio] acdb spk: valid=%u topo=0x%x act=0x%x params=%u bytes=%u "
+                 "ok=%u fb=%u rc=%d\r\n",
+                 st.speaker.valid ? 1u : 0u, (unsigned)st.speaker.topology_id,
+                 (unsigned)st.speaker.active_topology_id, (unsigned)st.speaker.param_count,
+                 (unsigned)st.speaker.packed_bytes, (unsigned)st.speaker.applied,
+                 (unsigned)st.speaker.fallbacks, (int)st.speaker.last_rc);
+        emitLine(emit, ctx,
+                 "[audio] acdb mic: valid=%u topo=0x%x act=0x%x params=%u bytes=%u "
+                 "ok=%u fb=%u rc=%d\r\n",
+                 st.mic.valid ? 1u : 0u, (unsigned)st.mic.topology_id,
+                 (unsigned)st.mic.active_topology_id, (unsigned)st.mic.param_count,
+                 (unsigned)st.mic.packed_bytes, (unsigned)st.mic.applied,
+                 (unsigned)st.mic.fallbacks, (int)st.mic.last_rc);
+        return true;
+    }
+
+    if (strEqNoCase(action, "on") || strEqNoCase(action, "off")) {
+        if (nextToken(&cursor, extra, sizeof(extra))) {
+            emit(ctx, usage);
+            return true;
+        }
+        dagu_acdb_set_policy_mask(strEqNoCase(action, "on") ? 3u : 0u);
+        emitLine(emit, ctx, "[audio] acdb: policy=0x%x\r\n",
+                 (unsigned)dagu_acdb_get_policy_mask());
+        return true;
+    }
+
+    if (strEqNoCase(action, "mask")) {
+        CHAR8 maskText[kTokenBytes];
+        UINT32 mask = 0u;
+        if (!nextToken(&cursor, maskText, sizeof(maskText)) || !parseCount(maskText, &mask) ||
+            mask > 3u || nextToken(&cursor, extra, sizeof(extra))) {
+            emit(ctx, usage);
+            return true;
+        }
+        dagu_acdb_set_policy_mask(mask);
+        emitLine(emit, ctx, "[audio] acdb: policy=0x%x\r\n",
+                 (unsigned)dagu_acdb_get_policy_mask());
+        return true;
+    }
+
+    emit(ctx, usage);
+    return true;
+}
 }  // namespace
 
 extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
@@ -1131,7 +1311,7 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
         !strEqNoCase(family, "audio.adsp") && !strEqNoCase(family, "audio.ping") &&
         !strEqNoCase(family, "audio.tone") && !strEqNoCase(family, "audio.hal") &&
         !strEqNoCase(family, "audio.mic") && !strEqNoCase(family, "audio.wcd") &&
-        !strEqNoCase(family, "audio.cap")) {
+        !strEqNoCase(family, "audio.cap") && !strEqNoCase(family, "audio.acdb")) {
         return false;
     }
 
@@ -1142,10 +1322,11 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
 
     if (strEqNoCase(family, "audio.help")) {
         emit(ctx,
-             "[audio] commands: audio.survey [run] | audio.amp [probe|nopulse|regs|off] |"
+             "[audio] commands: audio.survey [run] | audio.amp [probe|nopulse|regs|off|dsp ...] |"
              " audio.tone [mask] [hz] [ms] [gain_db] [slots] [inv] | audio.mic [adc] [ms] |"
              " audio.mic gain [0..20] | audio.wcd [reg <hex>] | audio.cap [adc] [ms] |"
-             " audio.boot | audio.adsp | audio.ping | audio.hal | audio.help\r\n");
+             " audio.boot | audio.adsp | audio.ping | audio.hal | audio.acdb [status|on|off|"
+             "mask <0..3>] | audio.help\r\n");
         emit(ctx,
              "[audio] audio.boot starts the ADSP, opens GLINK \"apr_audio_svc\" and runs one"
              " read-only Q6AFE probe (blocking, ~10 s)\r\n");
@@ -1172,6 +1353,10 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
              " START_IN/STOP_IN for ms (default 1000) and prints the 2ch capture periods, peak"
              " and 256 KiB input ring; rc=-10 means no period was captured\r\n");
         emit(ctx,
+             "[audio] audio.amp dsp [status|on [mask]|off [mask]|reload [mask]|reset [mask]]"
+             " drives the CS35L41 Halo DSP policy (mask 0x1..0xf, default 0xf);"
+             " audio.acdb [status|on|off|mask <0..3>] sets the ACDB calibration policy\r\n");
+        emit(ctx,
              "[audio] audio.amp regs reads the live registers, audio.amp off forces all four"
              " down; the board boots with dagu-audio=3, so nothing above runs unless asked\r\n");
         return true;
@@ -1188,6 +1373,9 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
 
     /* audio.cap consumes the rest of the line too (an optional ADC index and duration). */
     if (strEqNoCase(family, "audio.cap")) return runCap(emit, ctx, cursor);
+
+    /* audio.acdb consumes the rest of the line too (an optional action or mask). */
+    if (strEqNoCase(family, "audio.acdb")) return runAcdb(emit, ctx, cursor);
 
     CHAR8 argument[kTokenBytes];
     const BOOL hasArgument = nextToken(&cursor, argument, sizeof(argument));
@@ -1252,6 +1440,7 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
 
     /* audio.amp: the bare form prints what the boot survey recorded. */
     if (hasArgument) {
+        if (strEqNoCase(argument, "dsp")) return runAmpDsp(emit, ctx, cursor);
         if (strEqNoCase(argument, "regs")) {
             DaguAudioAmpPlayState state = {};
             const INT32 rc = dagu_audio_amp_dump_regs(&state);
@@ -1270,7 +1459,7 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
         if (strEqNoCase(argument, "probe")) {
             pulse = true;
         } else if (!strEqNoCase(argument, "nopulse")) {
-            emit(ctx, "[audio] usage: audio.amp [probe|nopulse|regs|off]\r\n");
+            emit(ctx, "[audio] usage: audio.amp [probe|nopulse|regs|off|dsp ...]\r\n");
             return true;
         }
         dagu_audio_amp_probe_run(pulse, nullptr);

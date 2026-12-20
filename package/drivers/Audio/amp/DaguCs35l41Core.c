@@ -281,15 +281,18 @@ UINT32 dagu_cs35l41_build_tdm_init(const DaguCs35l41TdmConfig *cfg, DaguCs35l41S
     /* Unused SDOUT slots high-Z (stock cirrus,asp-sdout-hiz = 3). */
     emit_update(&p, DAGU_CS35L41_REG_SP_HIZ_CTRL, 0x00000003u, DAGU_CS35L41_ASP_SDOUT_HIZ);
 
-    /* DSP_A slave, 32-bit slots, 16-bit RX words, FSYNC polarity from the board. */
+    /* DSP_A slave, 32-bit slots, 16-bit RX/TX words, FSYNC polarity from the board. */
     emit_update(&p, DAGU_CS35L41_REG_SP_FORMAT, DAGU_CS35L41_SP_FORMAT_TDM_MASK,
                 dagu_cs35l41_sp_format(c.invert_fsync));
     emit_update(&p, DAGU_CS35L41_REG_SP_RX_WL, 0x0000003Fu, DAGU_CS35L41_SP_RX_WL_16);
+    /* k81 hw_params keeps RX and TX on the same word length. */
+    emit_update(&p, DAGU_CS35L41_REG_SP_TX_WL, 0x0000003Fu, DAGU_CS35L41_SP_RX_WL_16);
     emit_update(&p, DAGU_CS35L41_REG_SP_RATE_CTRL, 0x0000003Fu,
                 dagu_cs35l41_sp_rate_code(c.bclk_hz));
     emit_update(&p, DAGU_CS35L41_REG_GLOBAL_CLK_CTRL, 0x0000001Fu, DAGU_CS35L41_GLOBAL_CLK_48K);
 
-    /* PLL: open-loop tune, select the 6.144 MHz BCLK, then lock and force-enable. */
+    /* PLL: open-loop tune, select the 6.144 MHz BCLK, then lock. FORCE_EN stays clear
+     * (PLL_CLK_CTRL == 0x510), matching the stock k81 component_set_sysclk(). */
     emit_update(&p, DAGU_CS35L41_REG_PLL_CLK_CTRL, DAGU_CS35L41_PLL_OPENLOOP,
                 DAGU_CS35L41_PLL_OPENLOOP);
     emit_update(&p, DAGU_CS35L41_REG_PLL_CLK_CTRL, DAGU_CS35L41_PLL_REFCLK_FREQ_MASK,
@@ -300,8 +303,6 @@ UINT32 dagu_cs35l41_build_tdm_init(const DaguCs35l41TdmConfig *cfg, DaguCs35l41S
     emit_update(&p, DAGU_CS35L41_REG_PLL_CLK_CTRL, DAGU_CS35L41_PLL_OPENLOOP, 0u);
     emit_update(&p, DAGU_CS35L41_REG_PLL_CLK_CTRL, DAGU_CS35L41_PLL_CLK_EN,
                 DAGU_CS35L41_PLL_CLK_EN);
-    emit_update(&p, DAGU_CS35L41_REG_PLL_CLK_CTRL, DAGU_CS35L41_PLL_FORCE_EN,
-                DAGU_CS35L41_PLL_FORCE_EN);
 
     /* ASP RX1 straight into DAC PCM1 (no Halo DSP / .wmfw): this amplifier's slot, then volume. */
     emit_update(&p, DAGU_CS35L41_REG_SP_FRAME_RX_SLOT, DAGU_CS35L41_SP_FRAME_RX_SLOT_MASK, slot);

@@ -593,7 +593,8 @@ static void TestTdmPrograms()
     CHECK(IndexOf(init, count, DAGU_CS35L41_OP_UPDATE, DAGU_CS35L41_REG_AMP_OUT_MUTE,
                   DAGU_CS35L41_AMP_OUT_MUTE_EN) == 2u);
 
-    /* 6.144 MHz PLL: the five field updates end at 0x00010510 under mask 0x000107F7. */
+    /* 6.144 MHz PLL: the field updates end at 0x00000510 under mask 0x000107F7. The stock
+     * k81 component_set_sysclk() leaves FORCE_EN (bit 16) clear, so init must not write it. */
     const UINT32 pllRef = IndexOf(init, count, DAGU_CS35L41_OP_UPDATE,
                                  DAGU_CS35L41_REG_PLL_CLK_CTRL, 0x28u << 5);
     CHECK(pllRef != 0xFFFFFFFFu);
@@ -603,10 +604,9 @@ static void TestTdmPrograms()
     CHECK(pllEn != 0xFFFFFFFFu);
     const UINT32 pllForce = IndexOf(init, count, DAGU_CS35L41_OP_UPDATE,
                                     DAGU_CS35L41_REG_PLL_CLK_CTRL, DAGU_CS35L41_PLL_FORCE_EN);
-    CHECK(pllForce != 0xFFFFFFFFu);
-    CHECK(pllEn < pllForce);
+    CHECK(pllForce == 0xFFFFFFFFu);
 
-    /* SP_FORMAT / SP_RATE_CTRL / GLOBAL_CLK_CTRL / SP_RX_WL. */
+    /* SP_FORMAT / SP_RATE_CTRL / GLOBAL_CLK_CTRL / SP_RX_WL / SP_TX_WL. */
     const UINT32 format = IndexOf(init, count, DAGU_CS35L41_OP_UPDATE,
                                   DAGU_CS35L41_REG_SP_FORMAT, 0x20200004u);
     CHECK(format != 0xFFFFFFFFu);
@@ -616,6 +616,8 @@ static void TestTdmPrograms()
     CHECK(IndexOf(init, count, DAGU_CS35L41_OP_UPDATE, DAGU_CS35L41_REG_GLOBAL_CLK_CTRL,
                   DAGU_CS35L41_GLOBAL_CLK_48K) != 0xFFFFFFFFu);
     CHECK(IndexOf(init, count, DAGU_CS35L41_OP_UPDATE, DAGU_CS35L41_REG_SP_RX_WL,
+                  DAGU_CS35L41_SP_RX_WL_16) != 0xFFFFFFFFu);
+    CHECK(IndexOf(init, count, DAGU_CS35L41_OP_UPDATE, DAGU_CS35L41_REG_SP_TX_WL,
                   DAGU_CS35L41_SP_RX_WL_16) != 0xFFFFFFFFu);
     CHECK(IndexOf(init, count, DAGU_CS35L41_OP_UPDATE, DAGU_CS35L41_REG_SP_HIZ_CTRL,
                   DAGU_CS35L41_ASP_SDOUT_HIZ) != 0xFFFFFFFFu);
@@ -828,8 +830,9 @@ static void TestTdmSequenceOnGeni()
     CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_SP_FORMAT) == 0x20200004u);
     CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_SP_RATE_CTRL) == 0x28u);
     CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_SP_RX_WL) == 16u);
+    CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_SP_TX_WL) == 16u);
     CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_SP_FRAME_RX_SLOT) == 3u);
-    CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_PLL_CLK_CTRL) == 0x00010510u);
+    CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_PLL_CLK_CTRL) == 0x00000510u);
     CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_GLOBAL_CLK_CTRL) == DAGU_CS35L41_GLOBAL_CLK_48K);
     CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_DAC_PCM1_SRC) == 0x08u);
     CHECK(FakeGetAmp(&se, DAGU_CS35L41_REG_AMP_DIG_VOL_CTRL) == 0x00003B84u);

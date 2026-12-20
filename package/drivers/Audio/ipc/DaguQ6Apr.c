@@ -486,9 +486,10 @@ VOID dagu_afe_slot_map_default(UINT16 channels, UINT16 bit_width, const UINT16 *
 
 /* ---------------- Q6ADM ---------------- */
 
-UINT32 dagu_q6adm_build_open_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
-                                UINT16 mode_of_operation, UINT16 channels, UINT16 bit_width,
-                                UINT32 sample_rate)
+UINT32 dagu_q6adm_build_open_v5_topo(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 endpoint_id,
+                                     UINT16 mode_of_operation, UINT16 channels,
+                                     UINT16 bits_per_sample, UINT32 sample_rate,
+                                     UINT32 topology_id)
 {
     /* struct adm_cmd_device_open_v5 payload (apr_audio-v2.h:290, 28 bytes packed):
      *   u16 flags(0), u16 mode_of_operation, u16 endpoint_id_1, u16 endpoint_id_2,
@@ -498,18 +499,27 @@ UINT32 dagu_q6adm_build_open_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 por
     UINT8 *p;
     if (!dst || cap < total || channels == 0u || channels > 8u) return 0;
     zero(dst, total);
-    wr_hdr(dst, total, DAGU_APR_SVC_ADM, port_id, port_id, token, DAGU_ADM_CMD_DEVICE_OPEN_V5);
+    wr_hdr(dst, total, DAGU_APR_SVC_ADM, endpoint_id, endpoint_id, token,
+           DAGU_ADM_CMD_DEVICE_OPEN_V5);
     p = dst + DAGU_APR_HDR_BYTES;
     put16(p + 0, 0u); /* flags */
     put16(p + 2, mode_of_operation);
-    put16(p + 4, port_id);
+    put16(p + 4, endpoint_id);
     put16(p + 6, DAGU_ADM_END_POINT_ID_2_IGNORE);
-    put32(p + 8, DAGU_ADM_NULL_COPP_TOPOLOGY);
+    put32(p + 8, topology_id);
     put16(p + 12, channels);
-    put16(p + 14, bit_width);
+    put16(p + 14, bits_per_sample);
     put32(p + 16, sample_rate);
     fill_pcm_channel_map(p + 20, channels);
     return total;
+}
+
+UINT32 dagu_q6adm_build_open_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
+                                UINT16 mode_of_operation, UINT16 channels, UINT16 bit_width,
+                                UINT32 sample_rate)
+{
+    return dagu_q6adm_build_open_v5_topo(dst, cap, token, port_id, mode_of_operation, channels,
+                                         bit_width, sample_rate, DAGU_ADM_NULL_COPP_TOPOLOGY);
 }
 
 UINT32 dagu_q6adm_build_matrix_map_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 matrix_id,
@@ -543,6 +553,158 @@ UINT32 dagu_q6adm_build_close_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 po
     wr_hdr(dst, total, DAGU_APR_SVC_ADM, port_id, copp_id, token,
            DAGU_ADM_CMD_DEVICE_CLOSE_V5);
     return total;
+}
+
+UINT32 dagu_q6adm_build_mem_map(UINT8 *dst, UINT32 cap, UINT32 token, UINT64 phys_addr,
+                                UINT32 region_bytes)
+{
+    /* struct avs_cmd_shared_mem_map_regions (apr_audio-v2.h:5517: hdr + 8) followed by one
+     * struct avs_shared_map_region_payload (:5564, 12): 20-byte payload, 40-byte packet.
+     * Same layout as dagu_q6asm_build_mem_map(), only the destination service is ADM. */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 20u;
+    UINT8 *p;
+    if (!dst || cap < total) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_ADM, 0u, 0u, token,
+           DAGU_ADM_CMD_SHARED_MEM_MAP_REGIONS);
+    p = dst + DAGU_APR_HDR_BYTES;
+    put16(p + 0, (UINT16)DAGU_ADM_SHMEM8_4K_POOL);
+    put16(p + 2, 1u);  /* num_regions */
+    put32(p + 4, 0u);  /* property_flag: physical address */
+    put32(p + 8, (UINT32)(phys_addr & 0xFFFFFFFFu));
+    put32(p + 12, (UINT32)(phys_addr >> 32));
+    put32(p + 16, region_bytes);
+    return total;
+}
+
+INT32 dagu_q6adm_parse_mem_map_rsp(const UINT8 *payload, UINT32 payload_len, UINT32 *out_handle)
+{
+    /* struct avs_cmdrsp_shared_mem_map_regions (apr_audio-v2.h:5603): u32 mem_map_handle. */
+    if (!payload || !out_handle || payload_len < 4u) return -1;
+    *out_handle = get32(payload + 0);
+    return 0;
+}
+
+UINT32 dagu_q6adm_build_mem_unmap(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 mem_map_handle)
+{
+    /* struct avs_cmd_shared_mem_unmap_regions (apr_audio-v2.h:5588): hdr + u32 handle. */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 4u;
+    if (!dst || cap < total) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_ADM, 0u, 0u, token,
+           DAGU_ADM_CMD_SHARED_MEM_UNMAP_REGIONS);
+    put32(dst + DAGU_APR_HDR_BYTES, mem_map_handle);
+    return total;
+}
+
+UINT32 dagu_q6adm_build_add_topologies(UINT8 *dst, UINT32 cap, UINT32 token, UINT64 phys_addr,
+                                       UINT32 mem_map_handle, UINT32 payload_bytes)
+{
+    /* struct cmd_set_topologies (apr_audio-v2.h:10820): apr_hdr(20) + payload_addr_lsw(4) +
+     * payload_addr_msw(4) + mem_map_handle(4) + payload_size(4) = 36 bytes. Out of band: the
+     * topology data lives in the mapped shared-memory region at phys_addr. */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 16u;
+    UINT8 *p;
+    if (!dst || cap < total) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_ADM, 0u, 0u, token, DAGU_ADM_CMD_ADD_TOPOLOGIES);
+    p = dst + DAGU_APR_HDR_BYTES;
+    put32(p + 0, (UINT32)(phys_addr & 0xFFFFFFFFu));
+    put32(p + 4, (UINT32)(phys_addr >> 32));
+    put32(p + 8, mem_map_handle);
+    put32(p + 12, payload_bytes);
+    return total;
+}
+
+UINT32 dagu_q6core_build_mem_map(UINT8 *dst, UINT32 cap, UINT32 token, UINT64 phys_addr,
+                                 UINT32 region_bytes)
+{
+    /* AVCS_CMD_SHARED_MEM_MAP_REGIONS (q6core.c / struct avs_cmd_shared_mem_map_regions):
+     * identical 20-byte payload to the ADM/ASM builders, addressed to the CORE service. */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 20u;
+    UINT8 *p;
+    if (!dst || cap < total) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_CORE, 0u, 0u, token,
+           DAGU_AVCS_CMD_SHARED_MEM_MAP_REGIONS);
+    p = dst + DAGU_APR_HDR_BYTES;
+    put16(p + 0, (UINT16)DAGU_ADM_SHMEM8_4K_POOL);
+    put16(p + 2, 1u);  /* num_regions */
+    put32(p + 4, 0u);  /* property_flag: physical address */
+    put32(p + 8, (UINT32)(phys_addr & 0xFFFFFFFFu));
+    put32(p + 12, (UINT32)(phys_addr >> 32));
+    put32(p + 16, region_bytes);
+    return total;
+}
+
+UINT32 dagu_q6core_build_mem_unmap(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 mem_map_handle)
+{
+    /* AVCS_CMD_SHARED_MEM_UNMAP_REGIONS: 4-byte payload {mem_map_handle}. */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 4u;
+    if (!dst || cap < total) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_CORE, 0u, 0u, token,
+           DAGU_AVCS_CMD_SHARED_MEM_UNMAP_REGIONS);
+    put32(dst + DAGU_APR_HDR_BYTES, mem_map_handle);
+    return total;
+}
+
+UINT32 dagu_q6core_build_register_topologies(UINT8 *dst, UINT32 cap, UINT32 token,
+                                             UINT64 phys_addr, UINT32 mem_map_handle,
+                                             UINT32 payload_bytes)
+{
+    /* AVCS_CMD_REGISTER_TOPOLOGIES (q6core.c): apr_hdr(20) + payload_addr_lsw(4) +
+     * payload_addr_msw(4) + mem_map_handle(4) + payload_size(4) = 36 bytes. Out of band: the
+     * version-2 topology table lives in the mapped CORE shared-memory region. */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 16u;
+    UINT8 *p;
+    if (!dst || cap < total) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_CORE, 0u, 0u, token,
+           DAGU_AVCS_CMD_REGISTER_TOPOLOGIES);
+    p = dst + DAGU_APR_HDR_BYTES;
+    put32(p + 0, (UINT32)(phys_addr & 0xFFFFFFFFu));
+    put32(p + 4, (UINT32)(phys_addr >> 32));
+    put32(p + 8, mem_map_handle);
+    put32(p + 12, payload_bytes);
+    return total;
+}
+
+static UINT32 build_pp_params_oob(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 copp_id,
+                                  UINT64 phys_addr, UINT32 mem_map_handle, UINT32 payload_bytes,
+                                  UINT32 opcode)
+{
+    /* struct adm_cmd_set_pp_params (apr_audio-v2.h:620; identical layout to
+     * adm_cmd_set_pp_params_v5 at :854): apr_hdr(20) + mem_mapping_hdr(12:
+     * data_payload_addr_lsw, data_payload_addr_msw, mem_map_handle) + payload_size(4) = 36
+     * bytes. V5 and V6 differ only by opcode; the COPP is the destination APR port. */
+    const UINT32 total = DAGU_APR_HDR_BYTES + 16u;
+    UINT8 *p;
+    if (!dst || cap < total) return 0;
+    zero(dst, total);
+    wr_hdr(dst, total, DAGU_APR_SVC_ADM, 0u, copp_id, token, opcode);
+    p = dst + DAGU_APR_HDR_BYTES;
+    put32(p + 0, (UINT32)(phys_addr & 0xFFFFFFFFu));
+    put32(p + 4, (UINT32)(phys_addr >> 32));
+    put32(p + 8, mem_map_handle);
+    put32(p + 12, payload_bytes);
+    return total;
+}
+
+UINT32 dagu_q6adm_build_set_pp_params_v6_oob(UINT8 *dst, UINT32 cap, UINT32 token,
+                                             UINT16 copp_id, UINT64 phys_addr,
+                                             UINT32 mem_map_handle, UINT32 payload_bytes)
+{
+    return build_pp_params_oob(dst, cap, token, copp_id, phys_addr, mem_map_handle,
+                               payload_bytes, DAGU_ADM_CMD_SET_PP_PARAMS_V6);
+}
+
+UINT32 dagu_q6adm_build_set_pp_params_v5_oob(UINT8 *dst, UINT32 cap, UINT32 token,
+                                             UINT16 copp_id, UINT64 phys_addr,
+                                             UINT32 mem_map_handle, UINT32 payload_bytes)
+{
+    return build_pp_params_oob(dst, cap, token, copp_id, phys_addr, mem_map_handle,
+                               payload_bytes, DAGU_ADM_CMD_SET_PP_PARAMS_V5);
 }
 
 /* ---------------- Q6ASM ---------------- */

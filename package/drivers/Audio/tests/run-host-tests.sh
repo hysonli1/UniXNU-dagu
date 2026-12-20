@@ -1,7 +1,7 @@
 #!/bin/sh
 # Host unit tests for package/Media/Audio (no IOKit, no device).
 #
-# Ten device-free suites. Every one ends with its own summary line ("<n> checks" for nine of
+# Twelve device-free suites. Every one ends with its own summary line ("<n> checks" for eleven of
 # them, "<n> passed, <m> failed" for the amplifier suite) and this script parses that count, so
 # the banner below reports what actually ran instead of a hard-coded total that drifts every
 # time a suite grows:
@@ -69,6 +69,16 @@
 #                                1-ch/2-ch kInStream format list and negotiation, the preferred
 #                                stereo/layout, and lock-free ReadInput sample routing (including
 #                                missing-frame zeros, IN_RUNNING-off silence and clamp edges).
+#  11. audio_cs35l41_dsp_test.cpp the CS35L41 Halo DSP firmware/tuning/calibration core,
+#                                linked with DaguCs35l41DspCore.c: CSFW/WMFW/WMDR headers,
+#                                24-bit XM unpacking and region addressing, MPU writes, the
+#                                calibration checksum, malformed-input rejection and the real
+#                                cs35l41 firmware files when present.
+#  12. audio_acdb_test.cpp      the Qualcomm QCMSNDDB ACDB parser, linked with DaguAcdbParser.c:
+#                                ACFP headers, container/chunk scanning, device/global property
+#                                lookups, topology mapping, AMDB dynamic-module detection,
+#                                param_hdr_v3 packing, corrupt-input rejection and the real
+#                                dagu ACDB blobs under firmware/acdbdata/.
 # Every suite is built with -Wall -Wextra -Werror against the host SDK, because a warning
 # here is a warning in the kernel build (scripts/dagu/dagu-media-audio.py compiles the same sources
 # with the XNU record's flags). The script returns non-zero as soon as one assertion fails.
@@ -322,4 +332,36 @@ $CC $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c11 -O1 \
     -o "$OUT/audio-plugin-test"
 run_suite "$OUT/audio-plugin-test"
 
-echo "== audio: all 10 host test suites PASS ($CHECKS checks)"
+echo "== audio: CS35L41 Halo DSP firmware core (CSFW/WMFW/WMDR parsing, 24-bit unpack, calibration)"
+# DaguCs35l41DspCore.c is the pure-C parser/emitter half: no IOKit, no MMIO, no logging.
+# shellcheck disable=SC2086
+$CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
+    -I"$REPO/package/core/Common" \
+    -I"$AUDIO/amp" \
+    -c "$AUDIO/amp/DaguCs35l41DspCore.c" -o "$OUT/DaguCs35l41DspCore.o"
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c++17 -O1 \
+    -I"$REPO/package/core/Common" \
+    -I"$AUDIO/amp" \
+    "$AUDIO/tests/audio_cs35l41_dsp_test.cpp" \
+    "$OUT/DaguCs35l41DspCore.o" \
+    -o "$OUT/audio-cs35l41-dsp-test"
+run_suite "$OUT/audio-cs35l41-dsp-test"
+
+echo "== audio: Qualcomm ACDB parser (ACFP/QCMSNDDB, topology map, param_hdr_v3)"
+# DaguAcdbParser.c is freestanding: no IOKit, no heap allocation, no static constructors.
+# shellcheck disable=SC2086
+$CC $SYSROOT_FLAG $COMMON_FLAGS -std=c11 -O1 \
+    -I"$REPO/package/core/Common" \
+    -I"$AUDIO/dsp" \
+    -c "$AUDIO/dsp/DaguAcdbParser.c" -o "$OUT/DaguAcdbParser.o"
+# shellcheck disable=SC2086
+$CXX $SYSROOT_FLAG $CODESIGN_FLAG $COMMON_FLAGS -std=c++17 -O1 \
+    -I"$REPO/package/core/Common" \
+    -I"$AUDIO/dsp" \
+    "$AUDIO/tests/audio_acdb_test.cpp" \
+    "$OUT/DaguAcdbParser.o" \
+    -o "$OUT/audio-acdb-test"
+run_suite "$OUT/audio-acdb-test"
+
+echo "== audio: all 12 host test suites PASS ($CHECKS checks)"

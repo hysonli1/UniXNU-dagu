@@ -74,6 +74,7 @@ extern "C" {
 #define DAGU_APR_DOMAIN_ADSP      4u
 #define DAGU_APR_DOMAIN_APPS      5u
 #define DAGU_APR_SVC_ADSP_CORE    3u
+#define DAGU_APR_SVC_CORE         0x03u /* APR_SVC_ADSP_CORE: Q6CORE / AVCS */
 #define DAGU_APR_SVC_AFE          4u
 #define DAGU_APR_SVC_ASM          7u
 #define DAGU_APR_SVC_ADM          8u
@@ -183,6 +184,14 @@ extern "C" {
 #define DAGU_ADM_CMD_DEVICE_OPEN_V5         0x00010326u /* :196, struct :290 */
 #define DAGU_ADM_CMD_DEVICE_CLOSE_V5        0x00010327u /* :608 */
 #define DAGU_ADM_CMDRSP_DEVICE_OPEN_V5      0x00010329u /* :715 */
+#define DAGU_ADM_CMD_SHARED_MEM_MAP_REGIONS    0x00010322u /* :128, struct :5517/:5564 */
+#define DAGU_ADM_CMDRSP_SHARED_MEM_MAP_REGIONS 0x00010323u /* :129, struct :5603 */
+#define DAGU_ADM_CMD_SHARED_MEM_UNMAP_REGIONS  0x00010324u /* :130, struct :5588 */
+#define DAGU_ADM_CMD_SET_PP_PARAMS_V5          0x00010328u /* :611, struct :620/:854 */
+#define DAGU_ADM_CMD_ADD_TOPOLOGIES            0x00010335u /* :10817, struct :10820 */
+#define DAGU_ADM_CMD_SET_PP_PARAMS_V6          0x0001035Du /* :612 */
+#define DAGU_ADM_PARAM_HDR_V3_BYTES            16u         /* struct param_hdr_v3 :89 */
+#define DAGU_ADM_SHMEM8_4K_POOL                3u          /* ADSP_MEMORY_MAP_SHMEM8_4K_POOL :5480 */
 #define DAGU_ADM_NULL_COPP_TOPOLOGY         0x00010312u /* :5490 */
 #define DAGU_ADM_LEGACY_DEVICE_SESSION      0u
 #define DAGU_ADM_END_POINT_ID_2_IGNORE      0xFFFFu
@@ -190,6 +199,12 @@ extern "C" {
 #define DAGU_ADM_COPP_OPEN_TX_LIVE          2u
 #define DAGU_ADM_MATRIX_AUDIO_RX            0u
 #define DAGU_ADM_MATRIX_AUDIO_TX            1u
+
+/* ---------------- AVCS / Q6CORE (include/ipc/q6core.h:105-124) ---------------- */
+#define DAGU_AVCS_CMD_REGISTER_TOPOLOGIES        0x00012923u
+#define DAGU_AVCS_CMD_SHARED_MEM_MAP_REGIONS     0x00012924u
+#define DAGU_AVCS_CMDRSP_SHARED_MEM_MAP_REGIONS  0x00012925u
+#define DAGU_AVCS_CMD_SHARED_MEM_UNMAP_REGIONS   0x00012926u
 
 /* ---------------- Q6ASM (apr_audio-v2.h) ---------------- */
 #define DAGU_ASM_CMD_OPEN_WRITE_V3      0x00010DB3u /* :7870 */
@@ -352,6 +367,12 @@ UINT32 dagu_q6afe_build_device_start(UINT8 *dst, UINT32 cap, UINT32 token, UINT1
                                      UINT8 start);
 
 /* Q6ADM: open a playback COPP on the TDM endpoint, map an ASM session onto it, close. */
+/* Same as dagu_q6adm_build_open_v5() but with a caller-chosen COPP topology_id, needed for
+ * ACDB COPP calibration (the default builder always sends DAGU_ADM_NULL_COPP_TOPOLOGY). */
+UINT32 dagu_q6adm_build_open_v5_topo(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 endpoint_id,
+                                     UINT16 mode_of_operation, UINT16 channels,
+                                     UINT16 bits_per_sample, UINT32 sample_rate,
+                                     UINT32 topology_id);
 UINT32 dagu_q6adm_build_open_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
                                 UINT16 mode_of_operation, UINT16 channels, UINT16 bit_width,
                                 UINT32 sample_rate);
@@ -359,6 +380,45 @@ UINT32 dagu_q6adm_build_matrix_map_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT
                                       UINT16 session_id, UINT16 copp_id);
 UINT32 dagu_q6adm_build_close_v5(UINT8 *dst, UINT32 cap, UINT32 token, UINT16 port_id,
                                  UINT16 copp_id);
+
+/* Q6ADM shared memory map/unmap (ADM_CMD_SHARED_MEM_MAP_REGIONS 0x00010322 /
+ * ADM_CMDRSP_SHARED_MEM_MAP_REGIONS 0x00010323 / ADM_CMD_SHARED_MEM_UNMAP_REGIONS 0x00010324):
+ * identical wire layout to the ASM pair, only the service differs. The map response decoder
+ * reads the leading u32 mem_map_handle from the APR response payload (payload >= 4 bytes). */
+UINT32 dagu_q6adm_build_mem_map(UINT8 *dst, UINT32 cap, UINT32 token, UINT64 phys_addr,
+                                UINT32 region_bytes);
+INT32 dagu_q6adm_parse_mem_map_rsp(const UINT8 *payload, UINT32 payload_len,
+                                   UINT32 *out_handle);
+UINT32 dagu_q6adm_build_mem_unmap(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 mem_map_handle);
+
+/* Q6ADM custom topology upload (ADM_CMD_ADD_TOPOLOGIES 0x00010335, out of band):
+ * struct cmd_set_topologies is a 16-byte body carrying the shared-memory payload address, the
+ * map handle returned by dagu_q6adm_build_mem_map() and the payload byte count. */
+UINT32 dagu_q6adm_build_add_topologies(UINT8 *dst, UINT32 cap, UINT32 token, UINT64 phys_addr,
+                                       UINT32 mem_map_handle, UINT32 payload_bytes);
+
+/* Q6CORE / AVCS shared memory and topology registration, on APR_SVC_ADSP_CORE (0x03).
+ * SM8250's ADSP rejects the legacy ADM_CMD_ADD_TOPOLOGIES (0x10335) with EBADPARAM and
+ * instead expects AVCS_CMD_REGISTER_TOPOLOGIES (0x12923) over a CORE-service shared-memory
+ * mapping. The wire bodies are identical to the ADM mem_map / add_topologies / mem_unmap
+ * commands; only src_svc/dest_svc (CORE) and the opcodes differ. All ports are 0. */
+UINT32 dagu_q6core_build_mem_map(UINT8 *dst, UINT32 cap, UINT32 token, UINT64 phys_addr,
+                                 UINT32 region_bytes);
+UINT32 dagu_q6core_build_mem_unmap(UINT8 *dst, UINT32 cap, UINT32 token, UINT32 mem_map_handle);
+UINT32 dagu_q6core_build_register_topologies(UINT8 *dst, UINT32 cap, UINT32 token,
+                                             UINT64 phys_addr, UINT32 mem_map_handle,
+                                             UINT32 payload_bytes);
+
+/* Q6ADM COPP post-processing params, out of band (ADM_CMD_SET_PP_PARAMS_V6 0x0001035D, and the
+ * V5 fallback 0x00010328 for ADSPs without instance-ID support). The parameter block (a
+ * 16-byte param_hdr_v3 followed by the COPP parameter payload) lives in the shared-memory
+ * region; the command only carries its address, handle and byte count. dest_port is the COPP id. */
+UINT32 dagu_q6adm_build_set_pp_params_v6_oob(UINT8 *dst, UINT32 cap, UINT32 token,
+                                             UINT16 copp_id, UINT64 phys_addr,
+                                             UINT32 mem_map_handle, UINT32 payload_bytes);
+UINT32 dagu_q6adm_build_set_pp_params_v5_oob(UINT8 *dst, UINT32 cap, UINT32 token,
+                                             UINT16 copp_id, UINT64 phys_addr,
+                                             UINT32 mem_map_handle, UINT32 payload_bytes);
 
 /* Q6ASM: session/stream = (session_id << 8) | stream_id. */
 static inline UINT16 dagu_q6asm_port(UINT8 session_id, UINT8 stream_id)

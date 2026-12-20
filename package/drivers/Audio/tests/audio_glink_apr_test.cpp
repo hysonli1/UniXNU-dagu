@@ -896,6 +896,289 @@ static void test_dmic_capture_builders(void)
     CHECK(dagu_q6asm_build_read_v2(0, sizeof pkt, 0, 1u, 1u, 0u, 0u, 16u, 1u) == 0u);
 }
 
+static void test_adm_calibration_builders(void)
+{
+    UINT8 pkt[128];
+    UINT32 len;
+
+    SECTION("Q6ADM ACDB calibration opcodes and constants");
+
+    CHECK(DAGU_ADM_CMD_SHARED_MEM_MAP_REGIONS == 0x00010322u);
+    CHECK(DAGU_ADM_CMDRSP_SHARED_MEM_MAP_REGIONS == 0x00010323u);
+    CHECK(DAGU_ADM_CMD_SHARED_MEM_UNMAP_REGIONS == 0x00010324u);
+    CHECK(DAGU_ADM_CMD_SET_PP_PARAMS_V5 == 0x00010328u);
+    CHECK(DAGU_ADM_CMD_ADD_TOPOLOGIES == 0x00010335u);
+    CHECK(DAGU_ADM_CMD_SET_PP_PARAMS_V6 == 0x0001035Du);
+    CHECK(DAGU_ADM_PARAM_HDR_V3_BYTES == 16u); /* module(4)+instance(2)+rsvd(2)+param(4)+size(4) */
+    CHECK(DAGU_ADM_SHMEM8_4K_POOL == 3u);      /* ADSP_MEMORY_MAP_SHMEM8_4K_POOL */
+    CHECK(DAGU_ADM_SHMEM8_4K_POOL == DAGU_ASM_SHMEM8_4K_POOL);
+
+    SECTION("Q6ADM device open v5 with a custom COPP topology_id");
+
+    len = dagu_q6adm_build_open_v5_topo(pkt, sizeof pkt, 0xA1B2C3D4u,
+                                        DAGU_AFE_PORT_TERT_TDM_RX0, DAGU_ADM_COPP_OPEN_RX, 2u,
+                                        16u, 48000u, 0x10028000u);
+    CHECK(len == 48u);
+    CHECK(rd16(pkt + 0) == 0x0250u); /* seq cmd, 5 header words, version 0 */
+    CHECK(rd16(pkt + 2) == 48u);
+    CHECK(pkt[4] == DAGU_APR_SVC_ADM && pkt[5] == DAGU_APR_DOMAIN_APPS);
+    CHECK(pkt[8] == DAGU_APR_SVC_ADM && pkt[9] == DAGU_APR_DOMAIN_ADSP);
+    CHECK(rd16(pkt + 6) == 0x9020u && rd16(pkt + 10) == 0x9020u);
+    CHECK(rd32(pkt + 12) == 0xA1B2C3D4u);
+    CHECK(rd32(pkt + 16) == DAGU_ADM_CMD_DEVICE_OPEN_V5);
+    CHECK(rd16(pkt + 20) == 0u);                            /* flags */
+    CHECK(rd16(pkt + 22) == DAGU_ADM_COPP_OPEN_RX);         /* mode_of_operation */
+    CHECK(rd16(pkt + 24) == 0x9020u);                       /* endpoint_id_1 */
+    CHECK(rd16(pkt + 26) == 0xFFFFu);                       /* endpoint_id_2 ignored */
+    CHECK(rd32(pkt + 28) == 0x10028000u);                   /* caller topology_id */
+    CHECK(rd16(pkt + 32) == 2u && rd16(pkt + 34) == 16u);
+    CHECK(rd32(pkt + 36) == 48000u);
+    CHECK(pkt[40] == DAGU_PCM_CHANNEL_FL && pkt[41] == DAGU_PCM_CHANNEL_FR);
+    CHECK(pkt[42] == 0u && pkt[47] == 0u);
+
+    /* The legacy builder stays byte-identical to open_v5_topo(..., NULL_COPP_TOPOLOGY). */
+    {
+        UINT8 legacy[64];
+        UINT8 topo[64];
+        const UINT32 legacyLen = dagu_q6adm_build_open_v5(legacy, sizeof legacy, 0xA1B2C3D4u,
+                                                          DAGU_AFE_PORT_TERT_TDM_RX0,
+                                                          DAGU_ADM_COPP_OPEN_RX, 2u, 16u,
+                                                          48000u);
+        const UINT32 topoLen = dagu_q6adm_build_open_v5_topo(topo, sizeof topo, 0xA1B2C3D4u,
+                                                             DAGU_AFE_PORT_TERT_TDM_RX0,
+                                                             DAGU_ADM_COPP_OPEN_RX, 2u, 16u,
+                                                             48000u, DAGU_ADM_NULL_COPP_TOPOLOGY);
+        CHECK(legacyLen == 48u && topoLen == 48u);
+        CHECK(std::memcmp(legacy, topo, 48u) == 0);
+        CHECK(rd32(legacy + 28) == DAGU_ADM_NULL_COPP_TOPOLOGY);
+    }
+
+    /* Mono open_v5_topo still maps to FC. */
+    len = dagu_q6adm_build_open_v5_topo(pkt, sizeof pkt, 0xA2u, DAGU_AFE_PORT_TX_CODEC_DMA_TX_3,
+                                        DAGU_ADM_COPP_OPEN_TX_LIVE, 1u, 16u, 48000u,
+                                        0x10015002u);
+    CHECK(len == 48u);
+    CHECK(rd32(pkt + 28) == 0x10015002u);
+    CHECK(pkt[40] == DAGU_PCM_CHANNEL_FC && pkt[41] == 0u);
+
+    CHECK(dagu_q6adm_build_open_v5_topo(pkt, 47u, 0, 0x9020u, 1u, 2u, 16u, 48000u,
+                                        0x10028000u) == 0u);
+    CHECK(dagu_q6adm_build_open_v5_topo(0, sizeof pkt, 0, 0x9020u, 1u, 2u, 16u, 48000u,
+                                        0x10028000u) == 0u);
+    CHECK(dagu_q6adm_build_open_v5_topo(pkt, sizeof pkt, 0, 0x9020u, 1u, 0u, 16u, 48000u,
+                                        0x10028000u) == 0u);
+    CHECK(dagu_q6adm_build_open_v5_topo(pkt, sizeof pkt, 0, 0x9020u, 1u, 9u, 16u, 48000u,
+                                        0x10028000u) == 0u);
+
+    SECTION("Q6ADM shared memory map / unmap (0x10322 / 0x10323 / 0x10324)");
+
+    len = dagu_q6adm_build_mem_map(pkt, sizeof pkt, 0xB1u, 0x000000018BB00000ULL, 0x4000u);
+    CHECK(len == 40u);
+    CHECK(rd16(pkt + 0) == 0x0250u && rd16(pkt + 2) == 40u);
+    CHECK(pkt[4] == DAGU_APR_SVC_ADM && pkt[5] == DAGU_APR_DOMAIN_APPS);
+    CHECK(rd16(pkt + 6) == 0u);
+    CHECK(pkt[8] == DAGU_APR_SVC_ADM && pkt[9] == DAGU_APR_DOMAIN_ADSP);
+    CHECK(rd16(pkt + 10) == 0u);
+    CHECK(rd32(pkt + 12) == 0xB1u);
+    CHECK(rd32(pkt + 16) == DAGU_ADM_CMD_SHARED_MEM_MAP_REGIONS);
+    CHECK(rd16(pkt + 20) == DAGU_ADM_SHMEM8_4K_POOL);
+    CHECK(rd16(pkt + 22) == 1u);   /* num_regions */
+    CHECK(rd32(pkt + 24) == 0u);   /* property_flag: physical address */
+    CHECK(rd32(pkt + 28) == 0x8BB00000u); /* shm_addr_lsw */
+    CHECK(rd32(pkt + 32) == 0x1u);        /* shm_addr_msw */
+    CHECK(rd32(pkt + 36) == 0x4000u);     /* mem_size_bytes */
+
+    /* Same body as the ASM builder; only the service and opcode differ. */
+    {
+        UINT8 asmPkt[64];
+        const UINT32 asmLen = dagu_q6asm_build_mem_map(asmPkt, sizeof asmPkt, 0xB1u,
+                                                       0x000000018BB00000ULL, 0x4000u);
+        CHECK(asmLen == 40u);
+        CHECK(rd32(asmPkt + 16) == DAGU_ASM_CMD_SHARED_MEM_MAP_REGIONS);
+        CHECK(std::memcmp(asmPkt + 20, pkt + 20, 20u) == 0);
+    }
+
+    {
+        DaguAprMsg msg;
+        UINT32 handle = 0u;
+
+        /* ADM_CMDRSP_SHARED_MEM_MAP_REGIONS: status-less u32 mem_map_handle payload. */
+        std::memset(pkt, 0, sizeof pkt);
+        wr16(pkt + 0, DAGU_APR_HDR_FIELD(DAGU_APR_MSG_TYPE_CMD_RSP, DAGU_APR_HDR_WORDS, 0));
+        wr16(pkt + 2, 24u);
+        pkt[4] = (UINT8)DAGU_APR_SVC_ADM;
+        pkt[5] = (UINT8)DAGU_APR_DOMAIN_ADSP;
+        pkt[8] = (UINT8)DAGU_APR_SVC_ADM;
+        pkt[9] = (UINT8)DAGU_APR_DOMAIN_APPS;
+        wr32(pkt + 12, 0xB1u);
+        wr32(pkt + 16, DAGU_ADM_CMDRSP_SHARED_MEM_MAP_REGIONS);
+        wr32(pkt + 20, 0xCAFEBABEu);
+        CHECK(dagu_apr_parse(pkt, 24u, &msg) == 0);
+        CHECK(msg.opcode == DAGU_ADM_CMDRSP_SHARED_MEM_MAP_REGIONS);
+        CHECK(msg.payload_size == 4u);
+        CHECK(dagu_q6adm_parse_mem_map_rsp(msg.payload, msg.payload_size, &handle) == 0);
+        CHECK(handle == 0xCAFEBABEu);
+
+        /* Longer response accepted: the handle is the leading word. */
+        wr16(pkt + 2, 28u);
+        wr32(pkt + 24, 0x11111111u);
+        CHECK(dagu_apr_parse(pkt, 28u, &msg) == 0);
+        handle = 0u;
+        CHECK(dagu_q6adm_parse_mem_map_rsp(msg.payload, msg.payload_size, &handle) == 0);
+        CHECK(handle == 0xCAFEBABEu);
+
+        /* Malformed / null arguments are rejected and leave the output untouched. */
+        CHECK(dagu_q6adm_parse_mem_map_rsp(msg.payload, 3u, &handle) != 0);
+        CHECK(dagu_q6adm_parse_mem_map_rsp(0, 4u, &handle) != 0);
+        CHECK(dagu_q6adm_parse_mem_map_rsp(msg.payload, 4u, 0) != 0);
+        CHECK(handle == 0xCAFEBABEu);
+    }
+
+    len = dagu_q6adm_build_mem_unmap(pkt, sizeof pkt, 0xB2u, 0x55AA55AAu);
+    CHECK(len == 24u);
+    CHECK(rd16(pkt + 0) == 0x0250u && rd16(pkt + 2) == 24u);
+    CHECK(pkt[4] == DAGU_APR_SVC_ADM && pkt[5] == DAGU_APR_DOMAIN_APPS);
+    CHECK(rd16(pkt + 6) == 0u);
+    CHECK(pkt[8] == DAGU_APR_SVC_ADM && pkt[9] == DAGU_APR_DOMAIN_ADSP);
+    CHECK(rd16(pkt + 10) == 0u);
+    CHECK(rd32(pkt + 12) == 0xB2u);
+    CHECK(rd32(pkt + 16) == DAGU_ADM_CMD_SHARED_MEM_UNMAP_REGIONS);
+    CHECK(rd32(pkt + 20) == 0x55AA55AAu);
+
+    CHECK(dagu_q6adm_build_mem_map(pkt, 39u, 0, 0x1000u, 0x1000u) == 0u);
+    CHECK(dagu_q6adm_build_mem_map(0, sizeof pkt, 0, 0x1000u, 0x1000u) == 0u);
+    CHECK(dagu_q6adm_build_mem_unmap(pkt, 23u, 0, 0x55AA55AAu) == 0u);
+    CHECK(dagu_q6adm_build_mem_unmap(0, sizeof pkt, 0, 0x55AA55AAu) == 0u);
+
+    SECTION("Q6ADM add custom topologies out of band (0x10335)");
+
+    len = dagu_q6adm_build_add_topologies(pkt, sizeof pkt, 0xC1u, 0x0000000210001000ULL, 0x77u,
+                                          0x200u);
+    CHECK(len == 36u);
+    CHECK(rd16(pkt + 0) == 0x0250u && rd16(pkt + 2) == 36u);
+    CHECK(pkt[4] == DAGU_APR_SVC_ADM && pkt[5] == DAGU_APR_DOMAIN_APPS);
+    CHECK(rd16(pkt + 6) == 0u);
+    CHECK(pkt[8] == DAGU_APR_SVC_ADM && pkt[9] == DAGU_APR_DOMAIN_ADSP);
+    CHECK(rd16(pkt + 10) == 0u);
+    CHECK(rd32(pkt + 12) == 0xC1u);
+    CHECK(rd32(pkt + 16) == DAGU_ADM_CMD_ADD_TOPOLOGIES);
+    CHECK(rd32(pkt + 20) == 0x10001000u); /* payload_addr_lsw */
+    CHECK(rd32(pkt + 24) == 0x2u);        /* payload_addr_msw */
+    CHECK(rd32(pkt + 28) == 0x77u);       /* mem_map_handle */
+    CHECK(rd32(pkt + 32) == 0x200u);      /* payload_size */
+
+    CHECK(dagu_q6adm_build_add_topologies(pkt, 35u, 0, 0x1000u, 1u, 16u) == 0u);
+    CHECK(dagu_q6adm_build_add_topologies(0, sizeof pkt, 0, 0x1000u, 1u, 16u) == 0u);
+
+    SECTION("Q6ADM set PP params V6/V5 out of band (0x1035D / 0x10328)");
+
+    len = dagu_q6adm_build_set_pp_params_v6_oob(pkt, sizeof pkt, 0xD1u, 0x1234u,
+                                                0x0000000100002000ULL, 0x88u, 16u);
+    CHECK(len == 36u);
+    CHECK(rd16(pkt + 0) == 0x0250u && rd16(pkt + 2) == 36u);
+    CHECK(pkt[4] == DAGU_APR_SVC_ADM && pkt[5] == DAGU_APR_DOMAIN_APPS);
+    CHECK(rd16(pkt + 6) == 0u); /* src_port */
+    CHECK(pkt[8] == DAGU_APR_SVC_ADM && pkt[9] == DAGU_APR_DOMAIN_ADSP);
+    CHECK(rd16(pkt + 10) == 0x1234u); /* dest_port = copp_id */
+    CHECK(rd32(pkt + 12) == 0xD1u);
+    CHECK(rd32(pkt + 16) == DAGU_ADM_CMD_SET_PP_PARAMS_V6);
+    CHECK(rd32(pkt + 20) == 0x2000u); /* data_payload_addr_lsw */
+    CHECK(rd32(pkt + 24) == 0x1u);    /* data_payload_addr_msw */
+    CHECK(rd32(pkt + 28) == 0x88u);   /* mem_map_handle */
+    CHECK(rd32(pkt + 32) == 16u);     /* payload_size: one param_hdr_v3 */
+
+    {
+        UINT8 v5[64];
+        const UINT32 v5Len = dagu_q6adm_build_set_pp_params_v5_oob(v5, sizeof v5, 0xD1u, 0x1234u,
+                                                                   0x0000000100002000ULL, 0x88u,
+                                                                   16u);
+        CHECK(v5Len == 36u);
+        CHECK(rd32(v5 + 16) == DAGU_ADM_CMD_SET_PP_PARAMS_V5);
+        /* V5/V6 differ only by opcode: same header prefix (except opcode) and same body. */
+        CHECK(std::memcmp(v5, pkt, 16u) == 0);
+        CHECK(std::memcmp(v5 + 20, pkt + 20, 16u) == 0);
+    }
+
+    CHECK(dagu_q6adm_build_set_pp_params_v6_oob(pkt, 35u, 0, 1u, 0x1000u, 1u, 16u) == 0u);
+    CHECK(dagu_q6adm_build_set_pp_params_v6_oob(0, sizeof pkt, 0, 1u, 0x1000u, 1u, 16u) == 0u);
+    CHECK(dagu_q6adm_build_set_pp_params_v5_oob(pkt, 35u, 0, 1u, 0x1000u, 1u, 16u) == 0u);
+    CHECK(dagu_q6adm_build_set_pp_params_v5_oob(0, sizeof pkt, 0, 1u, 0x1000u, 1u, 16u) == 0u);
+}
+
+static void test_q6core_builders(void)
+{
+    UINT8 pkt[64];
+    UINT32 len;
+
+    CHECK(DAGU_APR_SVC_CORE == 0x03u);
+    CHECK(DAGU_AVCS_CMD_REGISTER_TOPOLOGIES == 0x00012923u);
+    CHECK(DAGU_AVCS_CMD_SHARED_MEM_MAP_REGIONS == 0x00012924u);
+    CHECK(DAGU_AVCS_CMDRSP_SHARED_MEM_MAP_REGIONS == 0x00012925u);
+    CHECK(DAGU_AVCS_CMD_SHARED_MEM_UNMAP_REGIONS == 0x00012926u);
+
+    SECTION("Q6CORE AVCS map/unmap/register topologies (0x12924 / 0x12925 / 0x12923 / 0x12926)");
+
+    len = dagu_q6core_build_mem_map(pkt, sizeof pkt, 0xE1u, 0x000000018BB00000ULL, 0x4000u);
+    CHECK(len == 40u);
+    CHECK(rd16(pkt + 0) == 0x0250u && rd16(pkt + 2) == 40u);
+    CHECK(pkt[4] == DAGU_APR_SVC_CORE && pkt[5] == DAGU_APR_DOMAIN_APPS);
+    CHECK(rd16(pkt + 6) == 0u);
+    CHECK(pkt[8] == DAGU_APR_SVC_CORE && pkt[9] == DAGU_APR_DOMAIN_ADSP);
+    CHECK(rd16(pkt + 10) == 0u);
+    CHECK(rd32(pkt + 12) == 0xE1u);
+    CHECK(rd32(pkt + 16) == DAGU_AVCS_CMD_SHARED_MEM_MAP_REGIONS);
+    CHECK(rd16(pkt + 20) == DAGU_ADM_SHMEM8_4K_POOL);
+    CHECK(rd16(pkt + 22) == 1u);   /* num_regions */
+    CHECK(rd32(pkt + 24) == 0u);   /* property_flag: physical address */
+    CHECK(rd32(pkt + 28) == 0x8BB00000u);
+    CHECK(rd32(pkt + 32) == 0x1u);
+    CHECK(rd32(pkt + 36) == 0x4000u);
+
+    /* Same body as the ADM builder; only the CORE service and AVCS opcode differ. */
+    {
+        UINT8 admPkt[64];
+        const UINT32 admLen = dagu_q6adm_build_mem_map(admPkt, sizeof admPkt, 0xE1u,
+                                                       0x000000018BB00000ULL, 0x4000u);
+        CHECK(admLen == 40u);
+        CHECK(rd32(admPkt + 16) == DAGU_ADM_CMD_SHARED_MEM_MAP_REGIONS);
+        CHECK(std::memcmp(admPkt + 20, pkt + 20, 20u) == 0);
+    }
+
+    len = dagu_q6core_build_mem_unmap(pkt, sizeof pkt, 0xE2u, 0x55AA55AAu);
+    CHECK(len == 24u);
+    CHECK(rd16(pkt + 0) == 0x0250u && rd16(pkt + 2) == 24u);
+    CHECK(pkt[4] == DAGU_APR_SVC_CORE && pkt[5] == DAGU_APR_DOMAIN_APPS);
+    CHECK(rd16(pkt + 6) == 0u);
+    CHECK(pkt[8] == DAGU_APR_SVC_CORE && pkt[9] == DAGU_APR_DOMAIN_ADSP);
+    CHECK(rd16(pkt + 10) == 0u);
+    CHECK(rd32(pkt + 12) == 0xE2u);
+    CHECK(rd32(pkt + 16) == DAGU_AVCS_CMD_SHARED_MEM_UNMAP_REGIONS);
+    CHECK(rd32(pkt + 20) == 0x55AA55AAu);
+
+    len = dagu_q6core_build_register_topologies(pkt, sizeof pkt, 0xE3u,
+                                                0x000000018BB00000ULL, 0x77u, 148u);
+    CHECK(len == 36u);
+    CHECK(rd16(pkt + 0) == 0x0250u && rd16(pkt + 2) == 36u);
+    CHECK(pkt[4] == DAGU_APR_SVC_CORE && pkt[5] == DAGU_APR_DOMAIN_APPS);
+    CHECK(rd16(pkt + 6) == 0u);
+    CHECK(pkt[8] == DAGU_APR_SVC_CORE && pkt[9] == DAGU_APR_DOMAIN_ADSP);
+    CHECK(rd16(pkt + 10) == 0u);
+    CHECK(rd32(pkt + 12) == 0xE3u);
+    CHECK(rd32(pkt + 16) == DAGU_AVCS_CMD_REGISTER_TOPOLOGIES);
+    CHECK(rd32(pkt + 20) == 0x8BB00000u); /* payload_addr_lsw */
+    CHECK(rd32(pkt + 24) == 0x1u);        /* payload_addr_msw */
+    CHECK(rd32(pkt + 28) == 0x77u);       /* mem_map_handle */
+    CHECK(rd32(pkt + 32) == 148u);        /* payload_size */
+
+    /* Short/null arguments are rejected. */
+    CHECK(dagu_q6core_build_mem_map(pkt, 39u, 0, 0x1000u, 0x1000u) == 0u);
+    CHECK(dagu_q6core_build_mem_map(0, sizeof pkt, 0, 0x1000u, 0x1000u) == 0u);
+    CHECK(dagu_q6core_build_mem_unmap(pkt, 23u, 0, 0x55AA55AAu) == 0u);
+    CHECK(dagu_q6core_build_mem_unmap(0, sizeof pkt, 0, 0x55AA55AAu) == 0u);
+    CHECK(dagu_q6core_build_register_topologies(pkt, 35u, 0, 0x1000u, 1u, 148u) == 0u);
+    CHECK(dagu_q6core_build_register_topologies(0, sizeof pkt, 0, 0x1000u, 1u, 148u) == 0u);
+}
+
 static void test_tone(void)
 {
     INT16 stereo[2 * 4800];
@@ -962,6 +1245,8 @@ int main(void)
     test_afe_builders();
     test_adm_asm_builders();
     test_dmic_capture_builders();
+    test_adm_calibration_builders();
+    test_q6core_builders();
     test_tone();
     if (g_failures == 0) {
         std::printf("PASS: %d checks\n", g_checks);

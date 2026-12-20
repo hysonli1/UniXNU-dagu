@@ -6,6 +6,7 @@
 [unit]
 id = "audio-hal"
 priority = 20
+builder = "scripts/dagu/userland/build-dagu-audio-fw.py"
 
 [[files]]
 dst = "audio/DaguAudio.driver/DaguAudio"
@@ -20,6 +21,16 @@ mode = 0o644
 [[files]]
 dst = "audio/DaguAudio.driver/_CodeSignature/CodeResources"
 src = "build/dagu-audio-hal/DaguAudio.driver/_CodeSignature/CodeResources"
+mode = 0o644
+
+[[files]]
+dst = "audio-fw/cs35l41-fw.bin"
+src = "build/hooks/stage/audio-hal/cs35l41-fw.bin"
+mode = 0o644
+
+[[files]]
+dst = "audio-fw/acdb-fw.bin"
+src = "build/hooks/stage/audio-hal/acdb-fw.bin"
 mode = 0o644
 
 [[mounts]]

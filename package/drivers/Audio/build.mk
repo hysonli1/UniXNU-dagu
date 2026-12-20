@@ -6,8 +6,10 @@ INCS := amp board dsp ipc kernel userland usb core/Common/mmio core/Common/fs \
 SRCS := \
 	kernel/DaguAudioProbe.cpp usb/DaguAudioCommands.cpp \
 	amp/DaguAudioAmpProbe.cpp amp/DaguCs35l41Core.c \
+	amp/DaguCs35l41DspCore.c amp/DaguCs35l41Dsp.cpp \
 	dsp/DaguAdspLoad.cpp dsp/DaguAudioLink.cpp dsp/DaguAudioTone.cpp \
 	dsp/DaguAudioMic.cpp dsp/DaguAudioStream.cpp dsp/DaguSwrWcd.cpp dsp/DaguRpmhVote.cpp \
+	dsp/DaguAcdbParser.c dsp/DaguAcdb.cpp \
 	ipc/DaguQ6Apr.c
 CTOR_SRCS := kernel/DaguAudioService.cpp
 

@@ -32,6 +32,7 @@
 #include "types.h"
 #include "DaguAudioAmpProbe.h"
 #include "DaguCs35l41Core.h"
+#include "DaguCs35l41Dsp.h"
 #include "debug/DebugUtil.h"
 
 /* package/_Qcom on the include path (the build that stages these sources passes
@@ -254,6 +255,97 @@ BOOL writeRegister(BusRuntime &runtime, UINT8 address, UINT32 reg, UINT32 value)
     dagu_cs35l41_be32_encode(frame, reg);
     dagu_cs35l41_be32_encode(frame + 4, value);
     return qcom_i2c_write_raw(&runtime.bus, address, frame, 8u) == QCOM_I2C_OK;
+}
+
+/* ---- CS35L41 Halo DSP I2C callbacks (DaguCs35l41DspIo) --------------------------------
+ * The loader's chunk writes are {be32(reg), data[len]} with len <= 4080, so one frame is
+ * at most 4084 bytes. The frame is file-scope (not on the 16 KiB kernel stack) and the
+ * lock serialises only the frame build + single transfer; the bus owns the per-SE lock. */
+struct DspIoContext {
+    BusRuntime *runtime;
+    UINT8 address;
+};
+
+/* 480 B is divisible by both 12 (XM/YM packed) and 20 (PM packed) and completes in ~11 ms at
+ * 400 kHz I2C (~44 ms at 100 kHz), staying well inside kDspBlockTimeoutUs (100 ms) without
+ * pinning a CPU core for ~92 ms per transfer as a 4080 B write would. */
+constexpr UINT32 kDspI2cSubChunkBytes = 480u;
+constexpr UINT32 kDspBlockTimeoutUs = 100000u;
+constexpr UINT32 kDspFrameBytes = 4u + kDspI2cSubChunkBytes; /* 484 */
+UINT8 gDspFrame[kDspFrameBytes];
+DaguMmioLock gDspFrameLock = DAGU_MMIO_LOCK_INIT;
+
+BOOL dspIoRead32(VOID *ctx, UINT32 reg, UINT32 *value)
+{
+    DspIoContext *context = static_cast<DspIoContext *>(ctx);
+    if (context == nullptr || context->runtime == nullptr || value == nullptr) return false;
+    return readRegister(*context->runtime, context->address, reg, value) ? TRUE : FALSE;
+}
+
+BOOL dspIoWrite32(VOID *ctx, UINT32 reg, UINT32 value)
+{
+    DspIoContext *context = static_cast<DspIoContext *>(ctx);
+    if (context == nullptr || context->runtime == nullptr) return false;
+    return writeRegister(*context->runtime, context->address, reg, value) ? TRUE : FALSE;
+}
+
+BOOL dspIoWriteBlock(VOID *ctx, UINT32 reg, const UINT8 *data, UINT32 len)
+{
+    DspIoContext *context = static_cast<DspIoContext *>(ctx);
+    if (context == nullptr || context->runtime == nullptr || data == nullptr || len == 0u ||
+        len > DAGU_CS35L41_DSP_BLOCK_MAX_BYTES) {
+        return false;
+    }
+
+    UINT32 curReg = reg;
+    const UINT8 *curData = data;
+    UINT32 remain = len;
+    UINT32 subChunks = 0u;
+
+    while (remain > 0u) {
+        const UINT32 subLen = (remain > kDspI2cSubChunkBytes) ? kDspI2cSubChunkBytes : remain;
+        daguMmioLockAcquire(&gDspFrameLock);
+        dagu_cs35l41_be32_encode(gDspFrame, curReg);
+        for (UINT32 i = 0u; i < subLen; ++i) gDspFrame[4u + i] = curData[i];
+        const UINT32 savedTimeoutUs = context->runtime->bus.timeoutUs;
+        context->runtime->bus.timeoutUs = kDspBlockTimeoutUs;
+        const INT32 rc =
+            qcom_i2c_write_raw(&context->runtime->bus, context->address, gDspFrame, 4u + subLen);
+        context->runtime->bus.timeoutUs = savedTimeoutUs;
+        daguMmioLockRelease(&gDspFrameLock);
+        if (rc != QCOM_I2C_OK) return FALSE;
+
+        curReg += subLen;
+        curData += subLen;
+        remain -= subLen;
+        subChunks++;
+        if (remain > 0u && (subChunks & 3u) == 0u) {
+            IOSleep(1u);
+        }
+    }
+    return TRUE;
+}
+
+VOID dspIoDelayUs(VOID *ctx, UINT32 us)
+{
+    (void)ctx;
+    IODelay(us);
+}
+
+VOID dspIoSleepMs(VOID *ctx, UINT32 ms)
+{
+    (void)ctx;
+    IOSleep(ms);
+}
+
+void makeDspIo(DspIoContext *context, DaguCs35l41DspIo *io)
+{
+    io->ctx = context;
+    io->read32 = dspIoRead32;
+    io->write32 = dspIoWrite32;
+    io->writeBlock = dspIoWriteBlock;
+    io->delayUs = dspIoDelayUs;
+    io->sleepMs = dspIoSleepMs;
 }
 
 /* The two engines of one call, mapped only while that call runs. */
@@ -569,7 +661,7 @@ void copyPlayState(DaguAudioAmpPlayState *destination, const DaguAudioAmpPlaySta
 /* One amplifier: TDM init, then the pup patch and GLOBAL_EN, then up to 50 ms of PUP_DONE
  * polling, then the register read-back the caller logs. Never retried: a chip that does not
  * answer is reported as ERR_BUS, one that answers but never finishes as ERR_PUP. */
-INT32 powerUpChip(BusSet &set, UINT8 slot, INT32 gain_db, BOOL invert_fsync,
+INT32 powerUpChip(BusSet &set, UINT32 index, UINT8 slot, INT32 gain_db, BOOL invert_fsync,
                   DaguAudioAmpChipState *chip)
 {
     DaguCs35l41TdmConfig config;
@@ -587,6 +679,17 @@ INT32 powerUpChip(BusSet &set, UINT8 slot, INT32 gain_db, BOOL invert_fsync,
 
     UINT32 count = dagu_cs35l41_build_tdm_init(&config, steps, DAGU_CS35L41_MAX_STEPS);
     if (!runProgram(runtime, chip->addr, steps, count, &result)) return DAGU_AUDIO_AMP_ERR_BUS;
+
+    /* Lazy Halo DSP load: after TDM init (which already selected the verified ASPRX1
+     * bypass) and before the amplifier is powered up. Non-fatal: any loader failure has
+     * already forced DAC_PCM1_SRC back to 0x08 and the normal power-up proceeds in bypass. */
+    if ((dagu_cs35l41_dsp_get_policy_mask() & BIT(index)) != 0u) {
+        DspIoContext dspContext = {&runtime, chip->addr};
+        DaguCs35l41DspIo dspIo;
+        makeDspIo(&dspContext, &dspIo);
+        (void)dagu_cs35l41_dsp_ensure_running(index, &dspIo);
+    }
+
     count = dagu_cs35l41_build_power_up(&config, steps, DAGU_CS35L41_MAX_STEPS);
     if (!runProgram(runtime, chip->addr, steps, count, &result)) return DAGU_AUDIO_AMP_ERR_BUS;
 
@@ -629,6 +732,15 @@ INT32 powerDownChip(BusSet &set, UINT32 index)
     const UINT32 bus = info->bus;
     if (!ensureBus(set, bus)) return DAGU_AUDIO_AMP_ERR_BUS;
     BusRuntime &runtime = set.runtime[bus];
+
+    /* Keep the loaded firmware across playback sessions: pause the Halo core before the
+     * existing mute/power-down program cuts the amplifier. */
+    {
+        DspIoContext dspContext = {&runtime, info->addr};
+        DaguCs35l41DspIo dspIo;
+        makeDspIo(&dspContext, &dspIo);
+        dagu_cs35l41_dsp_pause_if_running(index, &dspIo);
+    }
 
     DaguCs35l41Step steps[DAGU_CS35L41_MAX_STEPS];
     ProgramResult result = {0u, false};
@@ -697,7 +809,7 @@ extern "C" INT32 dagu_audio_amp_power_up(UINT32 amp_mask, const UINT8 slots[4], 
             continue;
         }
         const UINT8 slot = slots ? slots[index] : (UINT8)index;
-        const INT32 chipRc = powerUpChip(set, slot, gain_db, invert_fsync, chip);
+        const INT32 chipRc = powerUpChip(set, index, slot, gain_db, invert_fsync, chip);
         chip->rc = chipRc;
         if (chipRc == DAGU_AUDIO_AMP_OK) {
             state.active_mask |= BIT(index);
@@ -791,4 +903,107 @@ extern "C" INT32 dagu_audio_amp_dump_regs(DaguAudioAmpPlayState *out)
              state.chip[3].enabled ? 1 : 0);
     if (out) copyPlayState(out, &state);
     return (state.active_mask != 0u) ? DAGU_AUDIO_AMP_OK : DAGU_AUDIO_AMP_ERR_BUS;
+}
+
+/* ---- Halo DSP console helpers: open the same BusSet/ensureBus the probe uses -------------- */
+
+extern "C" INT32 dagu_audio_amp_dsp_reset(UINT32 amp_mask)
+{
+    enableAmpMasks();
+    const UINT32 requested = (amp_mask & 0xFu) ? (amp_mask & 0xFu) : 0xFu;
+    if (!gSurvey.probed) dagu_audio_amp_probe_run(false, nullptr);
+    if (!voteClocks()) {
+        LOG_ERROR(TAG_AUDIO, AUDIO_AMP, "gcc window map failed; I2C engines may stay gated\n");
+    }
+
+    BusSet set = {};
+    INT32 rc = DAGU_AUDIO_AMP_OK;
+    for (UINT32 index = 0u; index < DAGU_AUDIO_AMP_COUNT; ++index) {
+        if ((requested & BIT(index)) == 0u) continue;
+        const DaguCs35l41Info *info = &gSurvey.amp[index];
+        if (!ensureBus(set, info->bus)) {
+            if (rc == DAGU_AUDIO_AMP_OK) rc = DAGU_AUDIO_AMP_ERR_BUS;
+            continue;
+        }
+        DspIoContext dspContext = {&set.runtime[info->bus], info->addr};
+        DaguCs35l41DspIo dspIo;
+        makeDspIo(&dspContext, &dspIo);
+        const INT32 ampRc = dagu_cs35l41_dsp_stop_amp(index, &dspIo);
+        if (ampRc != DAGU_CS35L41_DSP_OK && rc == DAGU_AUDIO_AMP_OK) rc = ampRc;
+    }
+    closeBuses(set);
+
+    LOG_INFO(TAG_AUDIO, AUDIO_AMP, "DSP reset mask=0x%x rc=%d\n", (unsigned)requested, (int)rc);
+    return rc;
+}
+
+extern "C" INT32 dagu_audio_amp_dsp_reload(UINT32 amp_mask)
+{
+    enableAmpMasks();
+    const UINT32 requested = (amp_mask & 0xFu) ? (amp_mask & 0xFu) : 0xFu;
+    if (!gSurvey.probed) dagu_audio_amp_probe_run(false, nullptr);
+    if (!voteClocks()) {
+        LOG_ERROR(TAG_AUDIO, AUDIO_AMP, "gcc window map failed; I2C engines may stay gated\n");
+    }
+
+    BusSet set = {};
+    INT32 rc = DAGU_AUDIO_AMP_OK;
+    for (UINT32 index = 0u; index < DAGU_AUDIO_AMP_COUNT; ++index) {
+        if ((requested & BIT(index)) == 0u) continue;
+        const DaguCs35l41Info *info = &gSurvey.amp[index];
+        if (!ensureBus(set, info->bus)) {
+            if (rc == DAGU_AUDIO_AMP_OK) rc = DAGU_AUDIO_AMP_ERR_BUS;
+            continue;
+        }
+        DspIoContext dspContext = {&set.runtime[info->bus], info->addr};
+        DaguCs35l41DspIo dspIo;
+        makeDspIo(&dspContext, &dspIo);
+        const INT32 ampRc = dagu_cs35l41_dsp_reload_amp(index, &dspIo);
+        if (ampRc != DAGU_CS35L41_DSP_OK && rc == DAGU_AUDIO_AMP_OK) rc = ampRc;
+    }
+    closeBuses(set);
+
+    LOG_INFO(TAG_AUDIO, AUDIO_AMP, "DSP reload mask=0x%x rc=%d\n", (unsigned)requested, (int)rc);
+    return rc;
+}
+
+extern "C" INT32 dagu_audio_amp_dsp_refresh_status(DaguCs35l41DspStatus *out)
+{
+    enableAmpMasks();
+
+    DaguCs35l41DspStatus status;
+    dagu_cs35l41_dsp_get_status(&status);
+    UINT32 mask = 0u;
+    for (UINT32 index = 0u; index < DAGU_AUDIO_AMP_COUNT; ++index) {
+        if (status.amp[index].state != DaguCsDspAmpUnloaded) mask |= BIT(index);
+    }
+    if (mask == 0u) {
+        if (out) dagu_cs35l41_dsp_get_status(out);
+        return DAGU_AUDIO_AMP_OK;
+    }
+
+    if (!voteClocks()) {
+        LOG_ERROR(TAG_AUDIO, AUDIO_AMP, "gcc window map failed; I2C engines may stay gated\n");
+    }
+
+    BusSet set = {};
+    INT32 rc = DAGU_AUDIO_AMP_OK;
+    for (UINT32 index = 0u; index < DAGU_AUDIO_AMP_COUNT; ++index) {
+        if ((mask & BIT(index)) == 0u) continue;
+        const DaguCs35l41Info *info = &gSurvey.amp[index];
+        if (!ensureBus(set, info->bus)) {
+            if (rc == DAGU_AUDIO_AMP_OK) rc = DAGU_AUDIO_AMP_ERR_BUS;
+            continue;
+        }
+        DspIoContext dspContext = {&set.runtime[info->bus], info->addr};
+        DaguCs35l41DspIo dspIo;
+        makeDspIo(&dspContext, &dspIo);
+        const INT32 ampRc = dagu_cs35l41_dsp_refresh_amp(index, &dspIo);
+        if (ampRc != DAGU_CS35L41_DSP_OK && rc == DAGU_AUDIO_AMP_OK) rc = ampRc;
+    }
+    closeBuses(set);
+
+    if (out) dagu_cs35l41_dsp_get_status(out);
+    LOG_INFO(TAG_AUDIO, AUDIO_AMP, "DSP refresh mask=0x%x rc=%d\n", (unsigned)mask, (int)rc);
+    return rc;
 }
