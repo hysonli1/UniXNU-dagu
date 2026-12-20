@@ -1087,14 +1087,14 @@ static VOID SandboxContract(VOID)
     const CHAR8 *video = dagu_syshook_sandbox_clients(SYSHOOK_ROLE_VIDEO);
     const CHAR8 *sensors = dagu_syshook_sandbox_clients(SYSHOOK_ROLE_SENSORS);
 
-    /* 与 AGXAccelerator.cpp:84-90 逐字节相同的黄金串：任何"顺手改长/改短"都在这里失败。 */
+    /* 与 SysHookProfileIpados17.cpp 逐字节相同的黄金串（含 SharingUIService，共 35 项）。 */
     static const CHAR8 kGpuGolden[] =
         "backboardd,SpringBoard,MobileSafari,com.apple.WebKit,InputUI,MobileSlideShow,"
         "Preferences,iconservicesagen,PosterBoard,PridePosterExten,CollectionsPoste,"
         "AegirPoster,KaleidoscopePost,PhotosPosterProv,UnityPosterExten,GradientPosterEx,"
         "EmojiPosterExten,WidgetRenderer_D,MTLCompilerServi,chronod,"
         "PhotosUIService,Spotlight,MobileNotes,MobileTimer,MobileCal,Weather,Files,Maps,"
-        "Books,Music,Tips,Reminders,Contacts,Shortcuts";
+        "Books,Music,Tips,Reminders,Contacts,Shortcuts,SharingUIService";
 
     CheckStr(gpu, kGpuGolden, "GPU sandbox string equals the AGXAccelerator.cpp golden copy");
     CheckStr(dagu_syshook_sandbox_clients(SYSHOOK_ROLE_BACKLIGHT), "backboardd",
@@ -1118,7 +1118,7 @@ static VOID SandboxContract(VOID)
     CheckSandboxRole(SYSHOOK_ROLE_BACKLIGHT, "backboardd", "backlight role contract");
     CheckSandboxRole(SYSHOOK_ROLE_AUDIO, "audiomxd,mediaserverd", "audio role contract");
 
-    /* 条目数与内容：34 项（不是 39 —— 现存串就是 34 项，按代码逐字节复制，不擅自增删）。 */
+    /* 条目数与内容：35 项（原 34 项 + SharingUIService）。 */
     {
         UINTN count = 0u;
         for (UINTN i = 0u; gpu[i] != '\0'; i++) {
@@ -1126,7 +1126,8 @@ static VOID SandboxContract(VOID)
                 count++;
             }
         }
-        CheckEqU(count + 1u, 34u, "the GPU whitelist has exactly 34 entries");
+        CheckEqU(count + 1u, 35u, "the GPU whitelist has exactly 35 entries");
+        CheckContains(gpu, ",SharingUIService", "SharingUIService is granted AGXDeviceUserClient for ShareSheet");
         CheckContains(gpu, "iconservicesagen,", "16-char truncated iconservicesagent is preserved");
         CheckContains(gpu, "CollectionsPoste,", "16-char truncated CollectionsPoster is preserved");
         CheckContains(gpu, "PridePosterExten,", "16-char truncated PridePosterExtension preserved");
@@ -1177,7 +1178,7 @@ static VOID ConsoleCommands(VOID)
     CheckContains(out, "video=-", "sandbox prints '-' for a role with no grant");
     CheckContains(out, "gpu=", "sandbox prints the GPU role label");
     CheckContains(out, "backboardd", "sandbox prints backboardd");
-    CheckContains(out, "Shortcuts", "sandbox prints the last GPU client (list not truncated)");
+    CheckContains(out, "SharingUIService", "sandbox prints the last GPU client (list not truncated)");
     CheckContains(out, "backlight=backboardd", "sandbox prints the backlight role on its own line");
     CheckContains(out, "audio=audiomxd,mediaserverd", "sandbox prints the audio role");
     {

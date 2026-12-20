@@ -36,14 +36,14 @@
 namespace {
 
 /* NativeSandboxGrantProcess：GPU（Metal 前端 + 渲染/壁纸/编译器相关进程）。
- * 与 AGXAccelerator.cpp:84-90 / A650Publish.cpp:1539-1544 逐字节相同（34 项）。 */
+ * 基础 34 项 + SharingUIService（ShareSheet 图标合成，16 字节完整匹配，共 35 项）。 */
 const CHAR8 gGpuSandboxClients[] =
     "backboardd,SpringBoard,MobileSafari,com.apple.WebKit,InputUI,MobileSlideShow,"
     "Preferences,iconservicesagen,PosterBoard,PridePosterExten,CollectionsPoste,"
     "AegirPoster,KaleidoscopePost,PhotosPosterProv,UnityPosterExten,GradientPosterEx,"
     "EmojiPosterExten,WidgetRenderer_D,MTLCompilerServi,chronod,"
     "PhotosUIService,Spotlight,MobileNotes,MobileTimer,MobileCal,Weather,Files,Maps,"
-    "Books,Music,Tips,Reminders,Contacts,Shortcuts";
+    "Books,Music,Tips,Reminders,Contacts,Shortcuts,SharingUIService";
 
 /* 背光：backboardd 是唯一 owner（原 DaguBacklight.cpp:327 的硬编码）。 */
 const CHAR8 gBacklightSandboxClients[] = "backboardd";
