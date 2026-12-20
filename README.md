@@ -133,5 +133,5 @@ sudo python3 scripts/dagu/build-single-apfs-image.py --skip-setup
 ## 🔗 相关仓库
 
 - **官方框架**：[UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) ｜ 官方文档：<https://unixnu.com>
-- **固件仓（Mu-Silicium UEFI）**：[lihaisong1/UniXNU-uefi-dagu](https://github.com/lihaisong1/UniXNU-uefi-dagu)
-- **工作记录与文档仓（`_work/`）**：[lihaisong1/UniXNU-dagu-docs](https://github.com/lihaisong1/UniXNU-dagu-docs)
+- **固件仓（Mu-Silicium UEFI）**：[hysonli1/UniXNU-uefi-dagu](https://github.com/hysonli1/UniXNU-uefi-dagu)
+- **工作记录与文档仓（`_work/`）**：[hysonli1/UniXNU-dagu-docs](https://github.com/hysonli1/UniXNU-dagu-docs)
