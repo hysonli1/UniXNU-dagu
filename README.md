@@ -8,7 +8,7 @@
 ![SoC](https://img.shields.io/badge/SoC-SM8250--AC%20%7C%20Adreno%20650-blue?style=flat-square)
 ![OS](https://img.shields.io/badge/iPadOS-17.7.11%20(21H461%20%7C%20iPad7%2C1)-black?style=flat-square)
 ![Upstream](https://img.shields.io/badge/UniXNU%20Upstream-Zero%20Modifications-brightgreen?style=flat-square)
-![Updated](https://img.shields.io/badge/Updated-2026--12--20-lightgrey?style=flat-square)
+![Updated](https://img.shields.io/badge/Updated-2026--12--21-lightgrey?style=flat-square)
 
 基于 [UniXNU](https://github.com/UniXNU/UniXNU) 的设备仓库，与原厂 Android 双系统共存（`boot_a` / `boot_b`，独立 48 GiB `unixnu` 分区），官方框架仓 `../UniXNU/` 严格保持**零修改**。
 
@@ -42,7 +42,7 @@
 | **触控 / 按键** | 🟡 | HX83121A SPI 触控（~110 Hz + 边缘手势）、PM8150 实体按键 |
 | **传感器（SLPI + AP）** | ✅ | SLPI PAS-12 / FastRPC + Qualcomm SEE 开机自启（LSM6DSO 25 Hz、AK0991x 10 Hz、TCS3701 前光感直通 `CoreBrightness`、BU27030 后光感）+ TSENS / ADC5 温感与 4 路霍尔 |
 | **电源 / 充电 / RTC** | 🟡 | 双 BQ27Z561 电量计、PM8150B SMB5 充电与 SW JEITA 温控、PM8150 硬件只读 RTC、PSCI 关机/重启 |
-| **音频（Audio）** | ✅ | ADSP PAS 1 + 4×CS35L41 四声道功放 + WCD938x 模拟麦全双工录音 + 原生 J120 CoreAudio HAL 插件 |
+| **音频（Audio）** | ✅ | ADSP PAS 1 + 4×CS35L41 Halo DSP 功放保护（OTP 解包 + 阻抗校准 `dac=0x32`）+ 高通 ACDB 扬声器/双麦校准 + WCD938x 模拟麦全双工录音 + 原生 J120 CoreAudio HAL 插件 |
 | **视频（Video IRIS2）** | 🟡 | `AppleD5500` H.264/HEVC 零拷贝硬解 + 动态 4 档 OPP；`VtParavirt`（`,ver=3`）H.264/HEVC 硬件编码 |
 | **Wi-Fi / 蓝牙** | ✅ | QCA6390 `ath11k` PCIe/MSI `en0` 5 GHz 联网（`unixnu-wpa_supplicant`）；SE6 UART + Skywalk 蓝牙全栈配对连接 |
 | **USB / 调试 / 诊断** | ✅ | Apple 复合身份（CDC 控制台 + 原生 `usbmux` + `lockdownd` 自动配对信任、`pymobiledevice3` 全通）、零 XNU 补丁动态 TrustCache + USB 装 App、`HWMonitor` v3 + `dagu-diagd` / `dagu-osd` 全局悬浮窗 |
@@ -63,7 +63,6 @@
 | **电池与充电** | 🟡 | 未适配 67W 快充，目前仅支持约 `10W` 左右 USB-PD 充电；充电过程中电量上升时不会实时更新状态栏电量百分比。 |
 | **VPU（视频硬解）** | 🟡 | 视频硬解前几帧存在 stride 绿边问题，导致预览行错位花图，尾帧偶尔也存在同样问题；硬件解码能力（尤其是 **4K** 场景）尚未完全适配好。 |
 | **UFS 与引导** | 🟡 | 重写整块 APFS 分区（单 47 GiB 整盘镜像方案）的长期完备性仍有待验证；UniXNU 引导侧需要新增一个 **Reset 系统**功能。 |
-| **Audio（外放功放）** | 🟡 | 4×CS35L41 当前走 ASP 直通 DAC（旁路 Halo DSP），暂未加载 `.wmfw` 固件与出厂 `spk-prot` / `R0` 校准文件；后续计划对照 Linux 主线 `cs35l41` / `wm_adsp` 补齐 SmartPA 喇叭保护与原厂 EQ 调音。 |
 | **未适配外围器件** | ⬜ | 磁吸键盘（`nanosic,803`）、主动触控笔与侧边无线充笔（`HX83121A` 笔模式 / `idt,p9418`）、线性马达（`aw8697`）、双电荷泵 67W 快充（`bq2597x` / `usbpd-pm`）、USB Host (OTG) & DP 输出（`ps5169` / `sde-dp`）、GNSS（`bcm4775`）、SLPI SAR 人体电容感应（`SX932x ×2`）。 |
 | **Camera / Flash LED** | 🗓️ | 前后摄像头与闪光灯（Spectra 480）待计划。 |
 
