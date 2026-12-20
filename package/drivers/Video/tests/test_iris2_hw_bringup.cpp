@@ -620,6 +620,35 @@ void TestClockSnapshot()
     CHECK_EQ(0u, snap.mvs0_cmd_rcgr & Iris2Power::kRcgCmdUpdate, "snapshot CMD_UPDATE");
     CHECK_EQ(2u, snap.mvs0_div, "snapshot mvs0_div (2 == /3)");
     CHECK_EQ(2u, snap.mvs0c_div, "snapshot mvs0c_div (2 == /3)");
+
+    /* Hardware truth: the read-back PLL0 L/alpha pair names the corner even when the cached
+     * corner disagrees, as long as the RCG is on PLL0 and LOCK_DET is set. */
+    CHECK_EQ(Iris2Power::kOk, power.SetOppLevel(2), "opp 2 for the snapshot");
+    CHECK(power.ReadClockSnapshot(&snap));
+    CHECK_EQ(2u, snap.opp, "snapshot follows latched PLL pair (opp 2)");
+    CHECK_EQ(0x39u, snap.pll_l, "snapshot opp2 L");
+    CHECK_EQ(0x3000u, snap.pll_alpha, "snapshot opp2 alpha");
+
+    /* Change only the PLL registers behind the class' back to opp 3: the snapshot reports 3
+     * from hardware, not the stale cached 2 (and does not mutate the cache). */
+    mmio.Write(Iris2Power::kVideoPll0LVal, 0x45u);
+    mmio.Write(Iris2Power::kVideoPll0AlphaVal, 0x6000u);
+    CHECK(power.ReadClockSnapshot(&snap));
+    CHECK_EQ(3u, snap.opp, "snapshot derives opp from the PLL registers");
+    CHECK_EQ(2, power.CurrentOpp(), "snapshot read does not change the cached corner");
+
+    /* A pair matching no table entry falls back to the cached corner. */
+    mmio.Write(Iris2Power::kVideoPll0LVal, 0x99u);
+    mmio.Write(Iris2Power::kVideoPll0AlphaVal, 0x1234u);
+    CHECK(power.ReadClockSnapshot(&snap));
+    CHECK_EQ(2u, snap.opp, "unmatched pair falls back to the cached opp");
+
+    /* The RCG is not on PLL0 (src=0): PLL0's pair is not the active source, so fall back. */
+    mmio.Write(Iris2Power::kVideoPll0LVal, 0x39u);
+    mmio.Write(Iris2Power::kVideoPll0AlphaVal, 0x3000u);
+    mmio.Store(Iris2Power::kVideoCcMvs0CfgRcgr, 0u);
+    CHECK(power.ReadClockSnapshot(&snap));
+    CHECK_EQ(2u, snap.opp, "RCG off PLL0 falls back to the cached opp");
 }
 
 void TestOppRiseVotesBeforePll()
@@ -697,6 +726,30 @@ void TestOppFallLatchesBeforeVote()
     CHECK_EQ(64u, mmio.vote_mmcx, "mmcx LOW_SVS");
     CHECK_EQ(128u, mmio.vote_mx, "mx LOW_SVS");
     CHECK_EQ(0, power.CurrentOpp(), "current opp 0");
+}
+
+void TestOppFallVoteRefusalKeepsCorner()
+{
+    FakeMmio mmio;
+    mmio.Reset();
+    Iris2Power power;
+    Iris2Power::MmioOps ops;
+    CHECK(BringUp720(&power, &mmio, &ops, true));
+    CHECK_EQ(Iris2Power::kOk, power.SetOppLevel(2), "rise to opp 2");
+    CHECK_EQ(2, power.CurrentOpp(), "current opp 2");
+
+    /* Falling: the PLL latch succeeds, then the rail vote is refused. The clock is already
+     * down at 720 MHz, so the cached corner must follow the PLL instead of staying on 2. */
+    mmio.vote_rc = -16;
+    CHECK_EQ(-16, power.SetOppLevel(0), "fall vote refusal returned verbatim");
+    CHECK_EQ(0x25u, mmio.Load(Iris2Power::kVideoPll0LVal), "PLL already down to 0x25");
+    CHECK_EQ(0x8000u, mmio.Load(Iris2Power::kVideoPll0AlphaVal), "PLL alpha already down");
+    CHECK_EQ(0, power.CurrentOpp(), "cache follows the latched PLL, not the refused vote");
+    CHECK_EQ(-16, power.LastOppError(), "last opp error carries the refusal");
+    Iris2Power::Iris2ClockSnapshot snap;
+    CHECK(power.ReadClockSnapshot(&snap));
+    CHECK_EQ(0u, snap.opp, "snapshot also reads the down clock");
+    mmio.vote_rc = 0;
 }
 
 void TestOppVoteRefusalIsAZeroWriteLine()
@@ -2376,6 +2429,7 @@ int main()
     TestClockSnapshot();
     TestOppRiseVotesBeforePll();
     TestOppFallLatchesBeforeVote();
+    TestOppFallVoteRefusalKeepsCorner();
     TestOppVoteRefusalIsAZeroWriteLine();
     TestOppPllLatchRollback();
     TestPowerOffClearsVotes();

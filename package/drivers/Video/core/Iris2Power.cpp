@@ -617,6 +617,10 @@ int Iris2Power::SetOppLevel(UINT32 opp_level)
         last_opp_err_ = rc;
         return rc;
     }
+    /* The PLL is already latched at the target, so the hardware corner has changed: update the
+     * cached corner now. A later vote_opp refusal is a rail-bookkeeping problem, not a clock
+     * problem, and must not leave current_opp_ stuck on the old higher corner. */
+    current_opp_ = opp_level;
     if (ops_->vote_opp) {
         const int vrc = ops_->vote_opp(ops_->ctx, target.mmcx_vlvl, target.mx_vlvl);
         if (vrc != kOk) {
@@ -626,7 +630,6 @@ int Iris2Power::SetOppLevel(UINT32 opp_level)
             return vrc;
         }
     }
-    current_opp_ = opp_level;
     last_opp_err_ = kOk;
     return kOk;
 }
@@ -650,7 +653,6 @@ bool Iris2Power::ReadClockSnapshot(Iris2ClockSnapshot *out) const
     if (!Valid() || !powered_ || !ops_->read32) {
         return false;
     }
-    out->opp = current_opp_;
     out->pll_mode = ops_->read32(ops_->ctx, kVideoPll0Mode);
     out->pll_opmode = ops_->read32(ops_->ctx, kVideoPll0Opmode);
     out->pll_l = ops_->read32(ops_->ctx, kVideoPll0LVal);
@@ -661,6 +663,22 @@ bool Iris2Power::ReadClockSnapshot(Iris2ClockSnapshot *out) const
      * width 2 at shift 0, so the readback is the raw divider field (value 2 == /3). */
     out->mvs0_div = ops_->read32(ops_->ctx, kVideoCcMvs0Div);
     out->mvs0c_div = ops_->read32(ops_->ctx, kVideoCcMvs0cDiv2);
+    /* The hardware PLL0 L/alpha pair is the truth: when the RCG is sourced from video_pll0
+     * and the PLL reports LOCK_DET, identify the corner by matching that pair against the OPP
+     * table. Only a pair that matches no table entry (e.g. mid-transition) falls back to the
+     * corner cached by SetOppLevel, so a stale cache can never mask a real clock change. */
+    out->opp = current_opp_;
+    const bool rcgOnPll0 = (out->mvs0_cfg_rcgr & kRcgCfgMask) == kRcgCfgPll0Div1;
+    const bool pllLocked = (out->pll_mode & kPllLockDet) != 0u;
+    if (rcgOnPll0 && pllLocked) {
+        for (UINT32 i = 0u; i < kIris2OppCount; ++i) {
+            if (out->pll_l == kIris2OppTable[i].pll_l &&
+                out->pll_alpha == kIris2OppTable[i].pll_alpha) {
+                out->opp = i;
+                break;
+            }
+        }
+    }
     return true;
 }
 

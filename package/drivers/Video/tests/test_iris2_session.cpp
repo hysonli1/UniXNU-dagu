@@ -3357,6 +3357,17 @@ void TestConsoleOpp() {
   CHECK(strstr(reply, "pll0 L=0x25 alpha=0x8000") != nullptr);
   CHECK(strstr(reply, "div(mvs0=2 /3, mvs0c=2 /3)") != nullptr);
 
+  // A refused switch must leave AutoOpp unlocked: only a landed corner pins the scheduler.
+  mock.opp_rc = -16;
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.opp 1", emit, &sink) == true);
+  CHECK(strstr(reply, "opp rc=-16 refused; corner unchanged") != nullptr);
+  CHECK(!OppManualLock());
+  CHECK(mock.opp_set_count == 1u);
+  CHECK(mock.opp_last_level == 1u);
+  mock.opp_rc = 0;
+
   sink.used = 0;
   reply[0] = '\0';
   CHECK(dagu_video_handle_command("video.opp 3", emit, &sink) == true);
@@ -3364,7 +3375,8 @@ void TestConsoleOpp() {
   CHECK(strstr(reply, "opp rc=0 latched") != nullptr);
   CHECK(strstr(reply, "opp=3 (NOM)") != nullptr);
   CHECK(strstr(reply, "pll0 L=0x45 alpha=0x6000") != nullptr);
-  CHECK(mock.opp_set_count == 1u);
+  CHECK(OppManualLock());
+  CHECK(mock.opp_set_count == 2u);
   CHECK(mock.opp_last_level == 3u);
 
   // A refused vote is printed with its raw errno (-16: both Active TCS busy) and the corner
@@ -3374,9 +3386,18 @@ void TestConsoleOpp() {
   reply[0] = '\0';
   CHECK(dagu_video_handle_command("video.opp 1", emit, &sink) == true);
   CHECK(strstr(reply, "opp rc=-16 refused; corner unchanged") != nullptr);
-  CHECK(mock.opp_set_count == 2u);
+  CHECK(mock.opp_set_count == 3u);
   CHECK(mock.opp_last_level == 1u);
   CHECK(strstr(reply, "opp=3 (NOM)") != nullptr);  // unchanged readback
+  CHECK(OppManualLock());  // already pinned by the earlier success: refusal does not unpin
+
+  // `video.opp auto` releases the manual pin and falls back to LOW_SVS while idle.
+  mock.opp_rc = 0;
+  sink.used = 0;
+  reply[0] = '\0';
+  CHECK(dagu_video_handle_command("video.opp auto", emit, &sink) == true);
+  CHECK(!OppManualLock());
+  CHECK(strstr(reply, "opp mode=auto idle -> 0 (LOW_SVS 240MHz) rc=0") != nullptr);
 
   // --- `dagu-video-opp` plumbing: BringUp hands the corner to Boot(), which applies it ---
   // Boot() applies the corner right after the power hook's 720 MHz boost, so a fresh boot

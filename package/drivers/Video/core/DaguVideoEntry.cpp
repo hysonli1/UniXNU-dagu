@@ -549,6 +549,9 @@ BOOL AutoOppRaise(UINT32 want, UINT32 width, UINT32 height, UINT32 fps, UINT32 f
 // from under a running 4K stream), never down mid-frame; only the last close lowers to LOW_SVS.
 
 VOID AutoOppOnSessionOpen(UINT32 width, UINT32 height, UINT32 initial_fps) {
+#if defined(KERNEL)
+  DaguVideoPublishMonitorFreq(); /* keep the frequency push slot live across early returns */
+#endif
   const UINT64 px = static_cast<UINT64>(width) * static_cast<UINT64>(height);
   if (px > kAutoOppPixelsAbove1080p && g_auto_high_sessions != 0xFFFFFFFFu) {
     ++g_auto_high_sessions;  // display only: how many >1080p sessions are open
@@ -577,6 +580,7 @@ VOID AutoOppOnDecodeFrame(UINT32 width, UINT32 height, UINT32 fps, UINT32 frame_
 VOID AutoOppOnSessionClose(UINT32 remaining_active_sessions) {
 #if defined(KERNEL)
   DaguVideoPublishMonitorActive(); /* the caller already closed the slot */
+  DaguVideoPublishMonitorFreq();   /* keep the frequency push slot live across early returns */
 #endif
   if (remaining_active_sessions != 0u) return;  // another session still runs: hold the corner
   g_auto_high_sessions = 0u;                    // last session gone -> no high-res session left
@@ -1129,11 +1133,11 @@ BOOL ParseOppAuto(const char* arg) {
   return (*arg == '\0') ? true : false;
 }
 
-void SwitchOpp(void (*out)(VOID*, const char*), VOID* ctx, UINT32 level) {
+BOOL SwitchOpp(void (*out)(VOID*, const char*), VOID* ctx, UINT32 level) {
   Iris2Device* d = dagu_video::Device();
   if (!d->booted()) {
     Emit(out, ctx, "[vid] opp refused: not booted (run video.bringup first)\r\n");
-    return;
+    return false;
   }
   // `active` is printed, not gated on: the Lucid latch is a hardware glitch-free update, so
   // switching between frames is legal. The line tells the reader what state the switch
@@ -1144,6 +1148,7 @@ void SwitchOpp(void (*out)(VOID*, const char*), VOID* ctx, UINT32 level) {
        OppName(level), (unsigned)active,
        (active != 0u) ? " (mid-stream: PLL0 dynamic latch)" : " (idle)");
   const INT32 rc = d->SetOppLevel(level);
+  const BOOL latched = (rc == 0) ? true : false;
   if (rc != 0) {
     Emit(out, ctx, "[vid] opp rc=%d refused; corner unchanged\r\n", (int)rc);
   } else {
@@ -1157,6 +1162,7 @@ void SwitchOpp(void (*out)(VOID*, const char*), VOID* ctx, UINT32 level) {
   }
   PrintOppSnapshot(out, ctx);
   PrintRpmhRails(out, ctx);
+  return latched;
 }
 
 // `video.opp auto` (v151): hand the corner back to the workload scheduler. With nothing open this
@@ -1455,10 +1461,10 @@ extern "C" BOOL dagu_video_handle_command(const char* cmd, void (*out)(VOID*, co
            arg);
       return true;
     }
-    // v151: an explicit corner pins the mode; the workload scheduler stops overriding it until
-    // `video.opp auto`. The refusal text above is deliberately unchanged (console tests match it).
-    g_opp_manual_lock = true;
-    SwitchOpp(out, ctx, level);
+    // v151: an explicit corner pins the mode only after SetOppLevel actually succeeds; a refused
+    // switch must not lock AutoOpp out. The refusal text above is deliberately unchanged (console
+    // tests match it).
+    if (SwitchOpp(out, ctx, level)) g_opp_manual_lock = true;
     return true;
   }
   if (Is(sub, "help")) {
@@ -1513,7 +1519,9 @@ UINT32 VideoLiveVpuMhz()
 
 BOOL VideoNodeActive(VOID*, UINT64* out)
 {
-  *out = Device()->booted() ? 1u : 0u;
+  Iris2Device* const d = Device();
+  const UINT32 active = d->booted() ? d->ActiveSessionCount() : 0u;
+  *out = (active != 0u) ? 1u : 0u;
   return true;
 }
 

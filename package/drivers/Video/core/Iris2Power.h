@@ -107,9 +107,11 @@ public:
         kErrNoVoltageVote  = -7   /* SetOppLevel(>0) with no rail-vote callback installed */
     };
 
-    /* Read-only videocc snapshot printed by `video.opp`. opp is the corner this class last
-     * latched; the rest are raw register values, so a /3 divider becomes a measured fact
-     * instead of an inference. */
+    /* Read-only videocc snapshot printed by `video.opp`. opp is derived from the read-back
+     * PLL0 L/alpha pair when the RCG is sourced from video_pll0 and LOCK_DET is set, falling
+     * back to the corner this class last latched only when no table entry matches; the rest
+     * are raw register values, so a /3 divider becomes a measured fact instead of an
+     * inference. */
     struct Iris2ClockSnapshot {
         UINT32 opp;
         UINT32 pll_mode;
@@ -226,13 +228,15 @@ public:
      *   rising  - vote mmcx.lvl + mx.lvl FIRST, wait 50 us, only then latch PLL0. A vote
      *             failure writes NO PLL register (rc is returned verbatim and the clock
      *             stays where it was).
-     *   falling - latch PLL0 down first (and verify the readback), only then drop Video's
-     *             own vote. DaguRpmh aggregates max(all clients), so this can never pull a
-     *             rail below another client's request.
+     *   falling - latch PLL0 down first (and verify the readback), update the cached corner
+     *             immediately, only then drop Video's own vote. DaguRpmh aggregates max(all
+     *             clients), so this can never pull a rail below another client's request; a
+     *             refused vote is reported but does not roll the cached corner back.
      * A PLL latch or readback failure while rising rolls back to 720 MHz and reports the
      * error rather than leaving an unverified corner programmed. */
     int SetOppLevel(UINT32 opp_level);
-    /* Corner last latched by this class (0 before/after PowerOff). */
+    /* Corner last latched by this class (0 before/after PowerOff). Updated as soon as the
+     * PLL latch itself succeeds, before any rail vote. */
     int CurrentOpp() const { return static_cast<int>(current_opp_); }
     /* Last SetOppLevel verdict: 0, a Status code, or a negative RPMh errno. */
     int LastOppError() const { return last_opp_err_; }
