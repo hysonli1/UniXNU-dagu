@@ -24,7 +24,8 @@
  *   audio.hal             Phase D: HAL mount stage/status, DaguAudio service, host clock,
  *                         the HAL's volume, and the streaming engine's counters
  *   audio.mic [...]       Phase E: the single-mic ADC capture (`audio.mic [adc] [ms]`, default
- *                         2 s of ADC0/AMIC1), `audio.mic select <0..3>` and `audio.mic status`
+ *                         2 s of ADC0/AMIC1), `audio.mic select <0..3>`, `audio.mic status` and
+ *                         `audio.mic gain [0..20]` (WCD938x analog gain, default code 12)
  *   audio.wcd [reg <hex>] Phase E: bring up `swr2` + the WCD938x and print the codec probe (or
  *                         read one codec register over the command FIFO)
  *   audio.cap [adc] [ms]  Phase E self-test of the HAL *input* path: the dual-mic hw setup,
@@ -668,14 +669,15 @@ VOID emitMicHw(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const DaguAudioMi
              (unsigned)hw->gain_code, (int)(gainMdb / 1000), (int)((gainMdb % 1000) / 10));
 }
 
-/* `audio.mic` (ADC0/AMIC1, 2000 ms), `audio.mic <0..3> [ms]`, `audio.mic select <0..3>` and
- * `audio.mic status`. The duration is clamped by the capture itself (0 = 2000, 200..5000 ms), so
- * only the ADC index is validated here; a status/select keyword is matched before the
- * positional form because neither word parses as a number. */
+/* `audio.mic` (ADC0/AMIC1, 2000 ms), `audio.mic <0..3> [ms]`, `audio.mic select <0..3>`,
+ * `audio.mic status` and `audio.mic gain [0..20]`. The duration is clamped by the capture itself
+ * (0 = 2000, 200..5000 ms), so only the ADC index is validated here; a status/select/gain keyword
+ * is matched before the positional form because none of them parses as a number. */
 BOOL runMic(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor)
 {
     static const CHAR8 kUsage[] =
-        "[audio] usage: audio.mic [adc 0..3] [ms] | audio.mic select <0..3> | audio.mic status\r\n";
+        "[audio] usage: audio.mic [adc 0..3] [ms] | audio.mic select <0..3> | audio.mic status |"
+        " audio.mic gain [0..20]\r\n";
 
     CHAR8 token[kTokenBytes];
     BOOL haveToken = nextToken(&cursor, token, sizeof(token));
@@ -698,6 +700,32 @@ BOOL runMic(VOID (*emit)(VOID *, const CHAR8 *), VOID *ctx, const CHAR8 *cursor)
             const INT32 selectRc = dagu_audio_mic_select_dmic(index);
             emitLine(emit, ctx, "[audio] mic select: dmic=%u rc=%d\r\n", (unsigned)index,
                      (int)selectRc);
+            return true;
+        }
+        if (strEqNoCase(token, "gain")) {
+            CHAR8 arg[kTokenBytes];
+            if (!nextToken(&cursor, arg, sizeof(arg))) {
+                const UINT32 cfg = dagu_audio_mic_get_gain_code();
+                DaguAudioMicHwState hw = {};
+                dagu_audio_mic_get_hw_state(&hw);
+                const INT32 cfgMdb = dagu_wcd938x_adc_gain_mdb(cfg);
+                emitLine(emit, ctx, "[audio] mic gain: cfg=%u (%d.%02d dB) hw=%u\r\n",
+                         (unsigned)cfg, (int)(cfgMdb / 1000), (int)((cfgMdb % 1000) / 10),
+                         (unsigned)hw.gain_code);
+                return true;
+            }
+            UINT32 code = 0u;
+            CHAR8 extra[kTokenBytes];
+            if (!parseCount(arg, &code) || code > DAGU_WCD938X_ADC_GAIN_CODE_MAX ||
+                nextToken(&cursor, extra, sizeof(extra))) {
+                emit(ctx, kUsage);
+                return true;
+            }
+            const INT32 setRc = dagu_audio_mic_set_gain_code(code);
+            const INT32 codeMdb = dagu_wcd938x_adc_gain_mdb(code);
+            emitLine(emit, ctx, "[audio] mic gain: set code=%u (%d.%02d dB) rc=%d\r\n",
+                     (unsigned)code, (int)(codeMdb / 1000), (int)((codeMdb % 1000) / 10),
+                     (int)setRc);
             return true;
         }
     }
@@ -1116,8 +1144,8 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
         emit(ctx,
              "[audio] commands: audio.survey [run] | audio.amp [probe|nopulse|regs|off] |"
              " audio.tone [mask] [hz] [ms] [gain_db] [slots] [inv] | audio.mic [adc] [ms] |"
-             " audio.wcd [reg <hex>] | audio.cap [adc] [ms] | audio.boot | audio.adsp |"
-             " audio.ping | audio.hal | audio.help\r\n");
+             " audio.mic gain [0..20] | audio.wcd [reg <hex>] | audio.cap [adc] [ms] |"
+             " audio.boot | audio.adsp | audio.ping | audio.hal | audio.help\r\n");
         emit(ctx,
              "[audio] audio.boot starts the ADSP, opens GLINK \"apr_audio_svc\" and runs one"
              " read-only Q6AFE probe (blocking, ~10 s)\r\n");
@@ -1132,10 +1160,12 @@ extern "C" BOOL dagu_audio_handle_command(const CHAR8 *cmd,
              " (4ch ring ch0..3 are BL,BR,TL,TR)\r\n");
         emit(ctx,
              "[audio] audio.mic captures 2 s of AMIC1/ADC1 (audio.mic <0..3> [ms]); audio.mic"
-             " select <0..3> routes one mic into DEC0, audio.mic status prints the hw state\r\n");
+             " select <0..3> routes one mic into DEC0, audio.mic status prints the hw state,"
+             " audio.mic gain [0..20] sets/prints the WCD938x analog gain (default code 12 ="
+             " 18.0 dB)\r\n");
         emit(ctx,
              "[audio] audio.wcd brings swr2 + the WCD938x up in the HAL dual-mic mode (cleanup:"
-             " ch0=AMIC5/ch1=AMIC1, gain code 8 = 2.0 dB) and prints the codec probe;"
+             " ch0=AMIC5/ch1=AMIC1, gain code 12 = 18.0 dB) and prints the codec probe;"
              " audio.wcd reg 3401 reads DIGITAL_CHIP_ID0\r\n");
         emit(ctx,
              "[audio] audio.cap is the HAL input self-test: brings the dual-mic pair up, runs"

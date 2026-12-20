@@ -55,7 +55,7 @@
 #   9. audio_wcd_test.cpp        the Phase E SoundWire/WCD938x core's pure half, linked as a real
 #                                DaguSwrWcd.cpp: SWRM command packing, the 50x2 -> 50x16 frame
 #                                control words and SSP period, DP port address math, update_bits,
-#                                MICBIAS / 0.25 dB-per-code ADC gain encodings, chip ID, SWR TX
+#                                MICBIAS / 1.5 dB-per-code ADC gain encodings, chip ID, SWR TX
 #                                clock-rate nibbles, ANA_TX_CHn enables, the AMIC mux (single and
 #                                concurrent masks), the full dagu ADC route table (ADC2 ->
 #                                MICBIAS4), the dual-mic ADC plan and its 16-write SWR DP

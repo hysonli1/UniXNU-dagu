@@ -325,7 +325,7 @@ static void test_dual_and_gain(void)
     CHECK(DAGU_AUDIO_MIC_DUAL_ADC_TOP == 3u);
     CHECK(DAGU_AUDIO_MIC_DUAL_ADC_MAIN == 0u);
     CHECK(DAGU_AUDIO_MIC_DUAL_ADC_MASK == 0x9u);
-    CHECK(DAGU_AUDIO_MIC_DUAL_GAIN_CODE == 8u);
+    CHECK(DAGU_AUDIO_MIC_DUAL_GAIN_CODE == 12u);
     CHECK(DAGU_AUDIO_MIC_DUAL_DECIMATORS == 2u);
 
     CHECK(dagu_audio_mic_dual_adc_for_dec(0u) == 3u); /* DEC0 -> SWR ADC3 = AMIC5/Top */

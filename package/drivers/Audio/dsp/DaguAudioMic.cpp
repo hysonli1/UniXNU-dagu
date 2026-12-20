@@ -19,7 +19,7 @@
  *   8. `swr2` + WCD938x                 DaguSwrWcd: LPI GPIO 0/1/2, master init, enumeration,
  *                                       chip ID and the 21-step codec init. GPIO 6/7/8/9 are NOT
  *                                       driven: the DMIC copper on this board is empty
- *   9. DEC0/DEC1 -> SWR_MIC(ADCn)       single debug: ADCn (MICBIASn 2750 mV, code 8 = 2.0 dB)
+ *   9. DEC0/DEC1 -> SWR_MIC(ADCn)       single debug: ADCn (MICBIASn 2750 mV, code 12 = +18.0 dB)
  *                                       -> DEC0; HAL dual: ADC4/AMIC5 (MICBIAS3) -> DEC0 (ch0 Top)
  *                                       + ADC1/AMIC1 (MICBIAS1) -> DEC1 (ch1 Main). Both:
  *                                       ADC_MUXn_CFG1 = SWR_MIC, CFG0 = SWR_MICn, AMIC path
@@ -259,10 +259,12 @@ constexpr UINT32 kFsClkEnable = 0x03u;        /* FS_CNT_CONTROL: ENABLE | CLEAR 
 constexpr UINT32 kFsReleaseClear = ~0x02u;    /* ... then release CLEAR with ENABLE still set */
 constexpr INT32 kTxDigitalGainDb = 0;         /* TX_DECn Volume = 84 -> register 0x00 = 0 dB */
 
-/* The WCD938x side of one select. The codec's ADC gain is 0.25 dB per code: code 8 is the vendor
- * handset-dmic-endfire/speaker-dmic-endfire value, 2.0 dB (NOT the old "20 dB" code 20). 100 ms is
- * tx-macro.c:46's analog-mic settle before the decimator is unmuted. */
-constexpr UINT32 kWcdMicGainCode = 8u;
+/* The WCD938x side of one select. The codec's ADC gain is 1.5 dB per code (0..20 = 0..+30.0 dB).
+ * The board default is DAGU_AUDIO_MIC_DUAL_GAIN_CODE = 12 (+18.0 dB), the measured sweet spot
+ * under the iPadOS J120 DSP chain's ~+20 dB digital makeup (stock Android's code 20 = +30.0 dB
+ * was +12 dB hotter; the old endfire code 8 = +12.0 dB was 6 dB below this default).
+ * `audio.mic gain [0..20]` tunes it live. 100 ms is tx-macro.c:46's analog-mic settle before the
+ * decimator is unmuted. */
 constexpr UINT32 kAmicSettleMs = 100u;
 
 /* VA macro register offsets (lpass-va-macro.h). */
@@ -377,7 +379,7 @@ VOID cacheRange(const VOID *p, UINTN len, UINT32 op)
 }
 
 /* ---------------------------------------------------------------------------------------------
- * State (all zero-initialised: no static constructor)
+ * State (constant-initialised PODs: no static constructor)
  * ------------------------------------------------------------------------------------------- */
 Window gLpiTlmm = {};
 Window gVaMacro = {};
@@ -388,6 +390,10 @@ DaguAudioMicHwState gHw = {};
 /* The ADC bitmask currently live on the WCD938x, so re-selecting the same set does not re-run
  * the whole codec program; 0xFFFFFFFF means "nothing enabled yet" (bit 0 is a legal state). */
 UINT32 gWcdMicMask = 0xFFFFFFFFu;
+/* Configured analog gain code (`audio.mic gain`) and the code last written to the live WCD938x
+ * ADC set; 0xFFFFFFFF means "not written yet". Both are constant-initialised PODs. */
+UINT32 gMicGainCode = DAGU_AUDIO_MIC_DUAL_GAIN_CODE;
+UINT32 gWcdMicGainCode = 0xFFFFFFFFu;
 DaguAudioMicTestResult gLast = {};
 
 IOLock *gMicLock = nullptr;
@@ -658,12 +664,23 @@ VOID configTxMacroLocked(VOID)
  * previously enabled set cleanly on its own. */
 INT32 wcdMicLocked(UINT32 adc_mask)
 {
-    if (adc_mask == gWcdMicMask) return DaguAudioMicOk;
+    const UINT32 gain = dagu_wcd938x_adc_gain_code(gMicGainCode);
 
-    const INT32 rc = dagu_wcd938x_enable_mics(adc_mask, kWcdMicGainCode);
+    if (adc_mask == gWcdMicMask) {
+        if (gain == gWcdMicGainCode) return DaguAudioMicOk;
+        /* Same ADC set, new gain: live-update ANA_TX_CHn[4:0] only, never the DP ports. */
+        const INT32 setRc = dagu_wcd938x_set_mic_gain(gain);
+        if (setRc != DaguWcdOk) return DaguAudioMicCodec;
+        gWcdMicGainCode = gain;
+        gHw.gain_code = gain;
+        return DaguAudioMicOk;
+    }
+
+    const INT32 rc = dagu_wcd938x_enable_mics(adc_mask, gain);
     if (rc != DaguWcdOk) {
         DaguWcdProbeState wcd = {};
         gWcdMicMask = 0xFFFFFFFFu;
+        gWcdMicGainCode = 0xFFFFFFFFu;
         dagu_wcd938x_get_state(&wcd);
         LOG_ERROR(TAG_AUDIO, AUDIO_DMIC,
                   "mic: wcd adc_mask=0x%x rc=%d stage=%d probed=%u chip=%02x%02x%02x%02x\n",
@@ -673,11 +690,11 @@ INT32 wcdMicLocked(UINT32 adc_mask)
     }
 
     gWcdMicMask = adc_mask;
+    gWcdMicGainCode = gain;
     LOG_DEBUG(TAG_AUDIO, AUDIO_DMIC,
               "mic: wcd adc_mask=0x%x gain_code=%u (%d.%02d dB) enabled\n", (unsigned)adc_mask,
-              (unsigned)kWcdMicGainCode,
-              (int)(dagu_wcd938x_adc_gain_mdb(kWcdMicGainCode) / 1000),
-              (int)((dagu_wcd938x_adc_gain_mdb(kWcdMicGainCode) % 1000) / 10));
+              (unsigned)gain, (int)(dagu_wcd938x_adc_gain_mdb(gain) / 1000),
+              (int)((dagu_wcd938x_adc_gain_mdb(gain) % 1000) / 10));
     return DaguAudioMicOk;
 }
 
@@ -768,11 +785,12 @@ INT32 selectDmicLocked(UINT32 dmic_idx)
     gHw.dmic_idx = dmic_idx;
     gHw.dual = false;
     gHw.adc_mask = 1u << dmic_idx;
-    gHw.gain_code = kWcdMicGainCode;
+    gHw.gain_code = gMicGainCode;
 
     LOG_DEBUG(TAG_AUDIO, AUDIO_DMIC,
-              "mic: dec0 adc=%u path_ctl=0x%x mux1=0x%x mux0=0x%x cfg0=0x%x vol=0x%x\n",
-              (unsigned)dmic_idx,
+              "mic: dec0 adc=%u gain_code=%u path_ctl=0x%x mux1=0x%x mux0=0x%x cfg0=0x%x "
+              "vol=0x%x\n",
+              (unsigned)dmic_idx, (unsigned)gMicGainCode,
               (unsigned)rd32(gTxMacro.va,
                              dagu_bolero_tx_dec_offset(0u) + kDecPathCtl),
               (unsigned)rd32(gTxMacro.va,
@@ -821,12 +839,14 @@ INT32 selectDualLocked(VOID)
     gHw.dmic_idx = DAGU_AUDIO_MIC_DUAL_ADC_TOP;
     gHw.dual = true;
     gHw.adc_mask = DAGU_AUDIO_MIC_DUAL_ADC_MASK;
-    gHw.gain_code = kWcdMicGainCode;
+    gHw.gain_code = gMicGainCode;
 
     for (UINT32 dec = 0u; dec < DAGU_AUDIO_MIC_DUAL_DECIMATORS; ++dec) {
         LOG_DEBUG(TAG_AUDIO, AUDIO_DMIC,
-                  "mic: dec%u adc=%u path_ctl=0x%x mux1=0x%x mux0=0x%x cfg0=0x%x vol=0x%x\n",
+                  "mic: dec%u adc=%u gain_code=%u path_ctl=0x%x mux1=0x%x mux0=0x%x cfg0=0x%x "
+                  "vol=0x%x\n",
                   (unsigned)dec, (unsigned)dagu_audio_mic_dual_adc_for_dec(dec),
+                  (unsigned)gMicGainCode,
                   (unsigned)rd32(gTxMacro.va,
                                  dagu_bolero_tx_dec_offset(dec) + kDecPathCtl),
                   (unsigned)rd32(gTxMacro.va,
@@ -1040,6 +1060,30 @@ INT32 dagu_audio_mic_select_dmic(UINT32 dmic_idx)
         rc = setupLocked(dmic_idx);
     }
 
+    unlockMic();
+    return rc;
+}
+
+UINT32 dagu_audio_mic_get_gain_code(VOID)
+{
+    return __atomic_load_n(&gMicGainCode, __ATOMIC_ACQUIRE);
+}
+
+INT32 dagu_audio_mic_set_gain_code(UINT32 gain_code)
+{
+    const UINT32 clamped = dagu_wcd938x_adc_gain_code(gain_code);
+    lockMic();
+    __atomic_store_n(&gMicGainCode, clamped, __ATOMIC_RELEASE);
+    INT32 rc = DaguAudioMicOk;
+    if (gHw.ready && gHw.adc_mask != 0u) {
+        const INT32 setRc = dagu_wcd938x_set_mic_gain(clamped);
+        if (setRc == DaguWcdOk) {
+            gWcdMicGainCode = clamped;
+            gHw.gain_code = clamped;
+        } else {
+            rc = DaguAudioMicCodec;
+        }
+    }
     unlockMic();
     return rc;
 }

@@ -11,8 +11,9 @@
  *   4. dagu_swrm_dp_port_ctrl_addr  SWRM_DP_PORT_CTRL_BANK(n, m).
  *   5. dagu_swcd_update_bits   snd_soc_component_update_bits() semantics.
  *   6. dagu_wcd938x_micbias_vout_code  (mv - 1000) / 50, 2750 mV -> 0x23.
- *   7. dagu_wcd938x_adc_gain_code      0.25 dB/code gain code 0..20 clamp into ANA_TX_CHn[4:0]
- *                                      (code 8 = 2.0 dB, the vendor endfire value).
+ *   7. dagu_wcd938x_adc_gain_code      1.5 dB/code gain code 0..20 clamp into ANA_TX_CHn[4:0]
+ *                                      (board default code 12 = +18.0 dB; code 20 = +30.0 dB
+ *                                      is the dagu stock Android value).
  *   8. dagu_wcd938x_chip_id_valid      DIGITAL_CHIP_ID2 == 0x0d.
  *   9. dagu_wcd938x_adc_ch_id          ADC1..ADC4 -> 0..3, sentinel 0xFF.
  *  10. dagu_wcd938x_swr_tx_clk_rate    banked 9.6/4.8/2.4/1.2/0.6 MHz nibbles.
@@ -204,29 +205,33 @@ static void test_micbias_vout_code(void)
 
 static void test_adc_gain_code(void)
 {
-    SECTION("ADC volume is a 0.25 dB/code gain code (0..20 = 0..5.0 dB)");
+    SECTION("ADC volume is a 1.5 dB/code gain code (0..20 = 0..+30.0 dB)");
 
     CHECK(dagu_wcd938x_adc_gain_code(0u) == 0u);
     CHECK(dagu_wcd938x_adc_gain_code(1u) == 1u);
-    CHECK(dagu_wcd938x_adc_gain_code(8u) == 8u);  /* vendor endfire: "ADC1/ADC4 Volume" = 8 */
-    CHECK(dagu_wcd938x_adc_gain_code(20u) == 20u); /* the mixer control's max */
+    CHECK(dagu_wcd938x_adc_gain_code(8u) == 8u);  /* idle/endfire code: 8 x 1.5 = +12.0 dB */
+    CHECK(dagu_wcd938x_adc_gain_code(12u) == 12u); /* board default: 12 x 1.5 = +18.0 dB */
+    CHECK(dagu_wcd938x_adc_gain_code(16u) == 16u);
+    CHECK(dagu_wcd938x_adc_gain_code(20u) == 20u); /* dagu stock handset-mic/voice-rec-mic/top-mic */
     CHECK(dagu_wcd938x_adc_gain_code(21u) == 20u);
     CHECK(dagu_wcd938x_adc_gain_code(0xFFFFFFFFu) == 20u);
 
-    /* The real unit: code 8 is 2.0 dB (8 x 250 milli-dB), NOT 20 dB. Max code 20 = 5.0 dB. */
+    /* Hardware step is 1.5 dB/code: code 8 = +12.0 dB, code 20 = +30.0 dB (mainline 0..3000 TLV). */
     CHECK(DAGU_WCD938X_ADC_GAIN_CODE_MAX == 20u);
-    CHECK(DAGU_WCD938X_ADC_GAIN_MDB_PER_CODE == 250);
+    CHECK(DAGU_WCD938X_ADC_GAIN_MDB_PER_CODE == 1500);
     CHECK(dagu_wcd938x_adc_gain_mdb(0u) == 0);
-    CHECK(dagu_wcd938x_adc_gain_mdb(8u) == 2000);
-    CHECK(dagu_wcd938x_adc_gain_mdb(20u) == 5000);
-    CHECK(dagu_wcd938x_adc_gain_mdb(21u) == 5000);
-    CHECK(dagu_wcd938x_adc_gain_mdb(0xFFFFFFFFu) == 5000);
+    CHECK(dagu_wcd938x_adc_gain_mdb(8u) == 12000);
+    CHECK(dagu_wcd938x_adc_gain_mdb(12u) == 18000);
+    CHECK(dagu_wcd938x_adc_gain_mdb(16u) == 24000);
+    CHECK(dagu_wcd938x_adc_gain_mdb(20u) == 30000);
+    CHECK(dagu_wcd938x_adc_gain_mdb(21u) == 30000);
+    CHECK(dagu_wcd938x_adc_gain_mdb(0xFFFFFFFFu) == 30000);
 
     for (UINT32 code = 0u; code <= 30u; ++code) {
         const UINT8 clamped = dagu_wcd938x_adc_gain_code(code);
         CHECK(clamped <= 20u);
         CHECK(clamped == ((code <= 20u) ? (UINT8)code : (UINT8)20u));
-        CHECK(dagu_wcd938x_adc_gain_mdb(code) == (INT32)clamped * 250);
+        CHECK(dagu_wcd938x_adc_gain_mdb(code) == (INT32)clamped * 1500);
     }
 }
 

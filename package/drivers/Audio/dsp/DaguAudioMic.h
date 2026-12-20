@@ -16,7 +16,7 @@
  *              ADC_MUXn_CFG0 = smic_mux_text[adc + 1], TX_PATH_CFG0 = AMIC
  *              (ADC_DMIC_SEL = 0, 75 Hz HPF), TX_VOL_CTL = 0x00 (0 dB)
  *             -> TX SoundWire master `swr2 @ 0x03230000` (frame 50 x 16, master DP2/DP3)
- *               -> WCD938x TX slave: MICBIAS1..4 at 2750 mV, analog gain code 8 (2.0 dB)
+ *               -> WCD938x TX slave: MICBIAS1..4 at 2750 mV, analog gain code 12 (+18.0 dB)
  *                 -> the four on-board analog MEMS capsules.
  *
  * HAL capture channel order (J120 native dual mic, DaguAudioAbi.h):
@@ -225,8 +225,11 @@ UINT32 dagu_audio_mic_clamp_dmic(UINT32 idx);
 #define DAGU_AUDIO_MIC_DUAL_ADC_MAIN   0u   /* AMIC1: WCD ADC1 (INP1), MICBIAS1, SWR ADC0 */
 #define DAGU_AUDIO_MIC_DUAL_ADC_MASK   ((1u << DAGU_AUDIO_MIC_DUAL_ADC_TOP) | \
                                         (1u << DAGU_AUDIO_MIC_DUAL_ADC_MAIN))
-/* WCD938x analog gain codes are 0.25 dB/code; code 8 is the vendor endfire 2.0 dB. */
-#define DAGU_AUDIO_MIC_DUAL_GAIN_CODE  8u
+/* WCD938x analog gain is 1.5 dB/code (0..20 = 0..+30.0 dB). The default is code 12 = +18.0 dB,
+ * the measured sweet spot under the iPadOS J120 DSP chain (whose ~+20 dB digital makeup made
+ * stock Android's code 20 = +30.0 dB read +12 dB hotter); `audio.mic gain [0..20]` tunes it
+ * live. */
+#define DAGU_AUDIO_MIC_DUAL_GAIN_CODE  12u
 #define DAGU_AUDIO_MIC_DUAL_DECIMATORS 2u
 
 /* Which codec ADC (0..3) the dual-mic pair routes into Bolero DEC `dec_idx`:
@@ -267,7 +270,7 @@ typedef struct {
     UINT32 dcodec_vote_handle;/* ... for DCODEC_BLOCK */
     BOOL dual;                /* TRUE while DEC0+DEC1 hold the 2ch pair (ch0=AMIC5, ch1=AMIC1) */
     UINT32 adc_mask;          /* bit n = WCD ADC(n+1) enabled; 0x9 for the dual-mic pair */
-    UINT32 gain_code;         /* WCD938x analog gain code (8 = 2.0 dB) */
+    UINT32 gain_code;         /* WCD938x analog gain code (12 = +18.0 dB default, tunable 0..20) */
 } DaguAudioMicHwState;
 
 /* One diagnostic capture (`audio.mic`): `rc` is the DaguAudioMic* code, `stats` is what the
@@ -296,7 +299,7 @@ typedef struct {
 INT32 dagu_audio_mic_hw_setup(UINT32 dmic_idx);
 
 /* Native HAL capture: brings the same macros/codec up if needed, then enables both WCD938x
- * ADCs at once (ADC4/AMIC5 + ADC1/AMIC1, MICBIAS3+MICBIAS1, gain code 8 = 2.0 dB) and routes
+ * ADCs at once (ADC4/AMIC5 + ADC1/AMIC1, MICBIAS3+MICBIAS1, gain code 12 = +18.0 dB) and routes
  * SWR ADC3 -> DEC0 (ch0 Top) and SWR ADC0 -> DEC1 (ch1 Main), 0 dB digital, both unmuted.
  * Idempotent; replaces a previous single-mic selection instead of inheriting it. */
 INT32 dagu_audio_mic_hw_setup_dual(VOID);
@@ -304,6 +307,13 @@ INT32 dagu_audio_mic_hw_setup_dual(VOID);
 /* Selects WCD938x ADC 0..3 into DEC0 (clamped), setting the hardware up on the first call.
  * This is the `audio.mic` single-microphone diagnostic and always returns to 1ch DEC0 mode. */
 INT32 dagu_audio_mic_select_dmic(UINT32 dmic_idx);
+
+/* Runtime WCD938x analog ADC gain tuning (`audio.mic gain [0..20]`): code 0..20 = 0..+30.0 dB at
+ * 1.5 dB/code, clamped. The configured default is DAGU_AUDIO_MIC_DUAL_GAIN_CODE (12 = +18.0 dB).
+ * get returns the configured code; set stores it and, when the mic path is live, rewrites
+ * ANA_TX_CHn[4:0] on every active ADC without reprogramming the DP ports. */
+UINT32 dagu_audio_mic_get_gain_code(VOID);
+INT32 dagu_audio_mic_set_gain_code(UINT32 gain_code);
 
 /* TRUE once the macros are configured, the WCD938x is up and DEC0 is live. */
 BOOL dagu_audio_mic_hw_ready(VOID);

@@ -78,11 +78,13 @@ UINT8 dagu_wcd938x_micbias_vout_code(UINT32 mv)
     return (UINT8)((mv - 1000u) / 50u);
 }
 
-/* ADC volume is WCD938X_ANA_TX_CHn bits 4:0, a gain CODE: 0..20 with 0.25 dB per code, i.e.
- * 0..5.0 dB. The vendor TLV is DECLARE_TLV_DB_SCALE(analog_gain, 0, 25, 1), and its
- * handset-dmic-endfire/speaker-dmic-endfire mixer paths write "ADC1 Volume" = "ADC4 Volume" = 8,
- * meaning code 8 = 2.0 dB. The old driver treated the code as dB and wrote code 20 (5.0 dB) while
- * logging it as "20 dB". Clamp the code only; the caller owns the dB label. */
+/* ADC volume is WCD938X_ANA_TX_CHn bits 4:0, a gain CODE: 0..20 with 1.5 dB per code, i.e.
+ * 0..+30.0 dB (code 20 = +30.0 dB). Linux mainline wcd938x.c declares the TLV as
+ * SNDRV_CTL_TLVD_DECLARE_DB_MINMAX(analog_gain, 0, 3000); the Android vendor 0.25 dB TLV was
+ * wrong. dagu stock Android handset-mic/voice-rec-mic/camcorder-mic/top-mic paths write code 20;
+ * the old driver's endfire code 8 only gave +12.0 dB (an 18 dB deficit). This board's default is
+ * code 12 (+18.0 dB), correct for the iPadOS J120 DSP chain's +20 dB digital makeup. Clamp the
+ * code only; the caller owns the dB label. */
 UINT8 dagu_wcd938x_adc_gain_code(UINT32 gain_code)
 {
     if (gain_code > DAGU_WCD938X_ADC_GAIN_CODE_MAX) gain_code = DAGU_WCD938X_ADC_GAIN_CODE_MAX;
@@ -1078,7 +1080,7 @@ INT32 enableMaskLocked(UINT32 adc_mask, UINT32 gain_code)
                          (UINT8)(0x10u << adc), (UINT8)(0x10u << adc))) {
             return DaguWcdCodec;
         }
-        /* WCD938x analog gain is 0.25 dB per code: code 8 = 2.0 dB, the stock endfire value. */
+        /* WCD938x analog gain is 1.5 dB per code: code 20 = +30.0 dB, the dagu stock Android value. */
         if (!codecUpdate(DAGU_WCD938X_ANA_TX_CH1 + (UINT16)adc, 0x1Fu, gain)) {
             return DaguWcdCodec;
         }
@@ -1299,6 +1301,35 @@ INT32 dagu_wcd938x_enable_mics(UINT32 adc_mask, UINT32 gain_code)
     }
     unlockDriver();
     return rc;
+}
+
+INT32 dagu_wcd938x_set_mic_gain(UINT32 gain_code)
+{
+    lockDriver();
+    const UINT8 gain = dagu_wcd938x_adc_gain_code(gain_code);
+    if (!gState.probed || !gSwr2.va) {
+        unlockDriver();
+        return DaguWcdNotReady;
+    }
+    if (!gState.mic_enabled || gState.active_adc_mask == 0u) {
+        gState.active_gain_code = gain;
+        unlockDriver();
+        return DaguWcdOk;
+    }
+    for (UINT32 adc = 0u; adc < 4u; ++adc) {
+        if ((gState.active_adc_mask & (1u << adc)) == 0u) continue;
+        if (!codecUpdate(DAGU_WCD938X_ANA_TX_CH1 + (UINT16)adc, 0x1Fu, gain)) {
+            unlockDriver();
+            return DaguWcdCodec;
+        }
+    }
+    gState.active_gain_code = gain;
+    const INT32 gainMdb = dagu_wcd938x_adc_gain_mdb(gain);
+    LOG_INFO(TAG_AUDIO, AUDIO_DMIC, "wcd: mic gain adc_mask=0x%x gain_code=%u (%d.%02d dB)\n",
+             (unsigned)gState.active_adc_mask, (unsigned)gain, (int)(gainMdb / 1000),
+             (int)((gainMdb % 1000) / 10));
+    unlockDriver();
+    return DaguWcdOk;
 }
 
 INT32 dagu_wcd938x_disable_mic(VOID)

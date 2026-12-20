@@ -1525,7 +1525,8 @@ INT32 openCapturePath(VOID)
 
     /* 1. HAL capture is always the native dual-mic pair, independent of any `audio.mic` /
      * `audio.cap` console selection: ch0 = Top/AMIC5 (WCD ADC4, DEC0), ch1 = Main/AMIC1
-     * (WCD ADC1, DEC1), 2.0 dB analog + 0 dB digital. Never inherit hw.dmic_idx. */
+     * (WCD ADC1, DEC1), +18.0 dB analog (default code 12, tunable 0..20) + 0 dB digital. Never
+     * inherit hw.dmic_idx. */
     gStatInLastStage = kStageInDmic;
     {
         const INT32 micRc = dagu_audio_mic_hw_setup_dual();

@@ -194,12 +194,15 @@ extern "C" {
 /* MICBIAS voltage knob: wcd938x.c:1411 `(mv - 1000) / 50`, valid 1000..2850 mV. dagu programs
  * 2750 mV on all four (`qcom,cdc-micbiasN-mv = <0xABE>`). */
 #define DAGU_WCD938X_MICBIAS_MV                    2750u
-/* WCD938x "ADCn Volume" TLV is DECLARE_TLV_DB_SCALE(analog_gain, 0, 25, 1): 0.25 dB per code,
- * 0..20 -> 0..5.0 dB. It is NOT 1 dB per code; the vendor handset/speaker-dmic-endfire paths
- * write "ADC1 Volume" = "ADC4 Volume" = 8, i.e. code 8 = 2.0 dB. */
+/* WCD938x "ADCn Volume" hardware gain is 1.5 dB/code (0..20 = 0..+30.0 dB; code 20 = +30.0 dB),
+ * per Linux mainline wcd938x.c SNDRV_CTL_TLVD_DECLARE_DB_MINMAX(analog_gain, 0, 3000). The
+ * Android vendor 0.25 dB TLV was incorrect metadata. dagu stock Android mixer_paths
+ * handset-mic / voice-rec-mic / camcorder-mic / top-mic write code 20 (the idle/endfire code 8
+ * was +12.0 dB, an 18 dB deficit). This board defaults to code 12 (+18.0 dB), the measured
+ * sweet spot under the iPadOS J120 DSP chain's ~+20 dB digital makeup; `audio.mic gain [0..20]`
+ * tunes it live. */
 #define DAGU_WCD938X_ADC_GAIN_CODE_MAX             20u
-#define DAGU_WCD938X_ADC_GAIN_CODE_QUARTER_DB      1u
-#define DAGU_WCD938X_ADC_GAIN_MDB_PER_CODE         250   /* one code in milli-dB */
+#define DAGU_WCD938X_ADC_GAIN_MDB_PER_CODE         1500  /* one code in milli-dB: 1.5 dB */
 
 /* wcd938x.c:1580-1600: ADC mode register values. */
 #define DAGU_WCD938X_ADC_MODE_HIFI                 0x01u
@@ -243,11 +246,13 @@ UINT32 dagu_swcd_update_bits(UINT32 prev, UINT32 mask, UINT32 val);
  * (2750 mV -> 35 = 0x23). */
 UINT8 dagu_wcd938x_micbias_vout_code(UINT32 mv);
 
-/* ADC volume field (WCD938X_ANA_TX_CHn bits 4:0) is a gain CODE, 0.25 dB per step: code 0..20 =
- * 0..5.0 dB. Only the code is acceptable here; the caller names the real unit (e.g. code 8 = 2.0 dB). */
+/* ADC volume field (WCD938X_ANA_TX_CHn bits 4:0) is a gain CODE, 1.5 dB per step: code 0..20 =
+ * 0..+30.0 dB (code 12 = +18.0 dB board default, code 20 = +30.0 dB). Only the code is
+ * acceptable here; the caller names the real unit. */
 UINT8 dagu_wcd938x_adc_gain_code(UINT32 gain_code);
 
-/* The same clamp expressed in milli-dB for logs/telemetry: code 8 -> 2000 ("2.0 dB"). */
+/* The same clamp expressed in milli-dB for logs/telemetry: code 12 -> 18000 ("18.0 dB"), code
+ * 20 -> 30000 ("30.0 dB"). */
 INT32 dagu_wcd938x_adc_gain_mdb(UINT32 gain_code);
 
 /* WCD938x family check: DIGITAL_CHIP_ID2 == 0x0d (00 00 0d 01 is WCD9380/WCD9385 silicon). */
@@ -370,6 +375,7 @@ enum {
     DaguWcdFifo = -6,       /* a command-FIFO read/write did not complete */
     DaguWcdBus = -7,        /* a SoundWire bank switch did not take effect */
     DaguWcdCodec = -8,      /* a codec register write failed */
+    DaguWcdNotReady = -9,   /* probe has not completed, or the swr2 window is not mapped */
 };
 
 /* `last_stage` values (negated when that stage failed). */
@@ -435,7 +441,7 @@ INT32 dagu_wcd938x_probe_and_init(volatile UINT8 *tx_macro_va, volatile UINT8 *l
  * stock DT routes AMIC3/AMIC4 -> MICBIAS4), 2 = ADC3/INP4/AMIC4/MICBIAS4, 3 =
  * ADC4/INP5/AMIC5/MICBIAS3. Sets
  * MICBIAS1..4 to 2750 mV, enables the selected bias, programs the ADC mux/mode/gain (gain_code
- * 0..20, 0.25 dB/code; code 8 = 2.0 dB), then the slave and master data ports on the inactive
+ * 0..20, 1.5 dB/code, code 20 = +30.0 dB), then the slave and master data ports on the inactive
  * bank and broadcasts the bank switch. Enabling replaces a previous mic cleanly. */
 INT32 dagu_wcd938x_enable_mic(UINT32 adc_idx, UINT32 gain_code);
 
@@ -444,6 +450,11 @@ INT32 dagu_wcd938x_enable_mic(UINT32 adc_idx, UINT32 gain_code);
  * slave/master DP ports in one bank switch so neither channel is disabled by the other.
  * Replaces any previously enabled set cleanly. */
 INT32 dagu_wcd938x_enable_mics(UINT32 adc_mask, UINT32 gain_code);
+
+/* Live gain update on the currently enabled ADC set: rewrites only ANA_TX_CHn[4:0] on every ADC
+ * in active_adc_mask, so no DP port or channel reprogramming happens. With no mic enabled it
+ * just records the code for the next enable. `audio.mic gain [0..20]` drives this. */
+INT32 dagu_wcd938x_set_mic_gain(UINT32 gain_code);
 
 /* Stops the TX data port (channel enable 0 + bank switch), then powers the ADC and its MICBIAS
  * down. No-op when no mic is enabled. */
